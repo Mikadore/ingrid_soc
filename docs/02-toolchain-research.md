@@ -1,0 +1,87 @@
+# 02 — Toolchain research and compatibility matrix
+
+Date: 2026-12-18. Primary sources: altera.com download pages (fetched live),
+the old projects' transcripts, and empirical runs on this machine.
+
+## The landscape has changed (important findings)
+
+1. **Intel FPGA tooling moved to altera.com.** `fpgasoftware.intel.com` is dead
+   (404). Downloads are now at `https://www.altera.com/downloads/fpga-development-tools/...`
+   and are **SSO-gated** behind a "MyAltera" sign-in (Okta). There is no
+   known unauthenticated direct-tarball URL anymore; the historical
+   `download.intel.com/FPGA/...` pattern returns S3 `AccessDenied`.
+2. **Quartus Prime Lite is still alive.** The current Lite release is
+   **25.1std** (`quartus-lite-25.1std.0.1129-linux.tar`, 8.86 GB tar,
+   ~22 GB installed; the full page states 40 GB total space requirement).
+   Its included device list is: Arria II, Cyclone IV, Cyclone 10 LP,
+   **Cyclone V**, MAX II/V, MAX 10 — i.e. the DE10-Nano device
+   (5CSEBA6U23I7) is supported by the current free edition.
+   (Pro is at 26.3.1; Standard/Pro pages list newer versions than Lite.)
+3. **The bundled simulator is now 64-bit.** Lite 25.1 bundles
+   "Questa*-Altera FPGA and Starter Editions" — the rebranded successor of
+   Questa-Intel FPGA Starter Edition. The 32-bit ModelSim problem that
+   plagued Quartus 20.1 era does not exist in anything current. The old
+   transcripts already prove Questa-Intel Starter 64-bit 2021.2 and 2024.1
+   working on this user's projects.
+4. Lite edition is marked "subject to removal from the web when support for
+   all devices in this release are available in a newer version" — Cyclone V
+   is legacy silicon, so the current Lite release should be pinned and the
+   installer archived locally (see docs/03-manual-actions.md).
+
+## Version choice decision
+
+| Candidate | Verdict |
+|---|---|
+| Quartus Lite 20.1 + ModelSim ASE 32-bit | **Rejected** — reproduces the known 32-bit Python pain; no benefit |
+| Quartus 23.1std.1 Lite (user's previous) | Known-good historically; but 25.1std is the *current* Lite, still has Cyclone V, and ships newer Questa. 23.1std remains downloadable as a fallback |
+| **Quartus Lite 25.1std (chosen)** | Current Lite, Cyclone V included in the complete tar, bundles 64-bit Questa-Altera Starter; pin compatibility with 23.1-generated IP needs verification |
+| Pure open-source (Verilator 5.054 + cocotb 2.0.1 + cocotbext-axi 0.1.28) | **Working now** (tested); primary daily driver |
+| edalize-based flows | Rejected — previously abandoned mid-way; adds indirection without benefit at this scale |
+
+Rationale: "newer is not automatically better" applied here means *newer
+versions that still support Cyclone V and still bundle a 64-bit simulator*.
+25.1std satisfies both and is the last-line defense against Lite removal.
+
+## Compatibility matrix
+
+Legend: ✅ tested working · 🟡 partially tested · 📄 documented, untested · ❌ failed/blocked
+
+| Combination | Status | Notes |
+|---|---|---|
+| Verilator 5.054 (brew bottle) + cocotb 2.0.1 (uv venv, py3.12) | ✅ | blinky + AXI4-Lite + AXI4 memory smoke tests pass (5/5 tests) |
+| cocotbext-axi 0.1.28 with cocotb 2.0.1 | ✅ | `AxiLiteMaster`, `AxiMaster` used; API notes in docs/04 |
+| xPack riscv-none-elf-gcc 15.2.0-1, `-march=rv32i_zicsr -mabi=ilp32` | ✅ | ELF + dis + bin + hex; ELF runs under QEMU |
+| QEMU riscv32 (10.2.2) `-M virt -bios none` | ✅ | bare-metal hello executes and prints |
+| Quartus Lite 25.1std Linux install on Bazzite (Fedora 44) | 📄 | download gated; not yet installed |
+| Questa-Altera Starter (25.1 bundle) + cocotb 2.x 64-bit Python | 📄 | expected to work; must be tested after install (old data point: Questa-Intel Starter 64 2024.1 + cocotb 1.9.2 worked) |
+| Quartus 23.1-generated IP simulated in Questa 25.x | 📄 | historically worked in one direction (23.1 libs + Questa 2024.1); reverse direction untested |
+| Lite 25.1 synthesizing the 23.1 BRAM IP (`ingsoc/ip/bram`) | 📄 | re-generate the IP under 25.1 instead (recommended) |
+| Quartus inside Podman container | 📄 | planned recipe (`toolchain/Containerfile.quartus`); native install under `/var/data` is the primary plan because Bazzite's `/var/home` is writable |
+| HPS Linux (U-Boot v2026.07 + kernel + FPGA manager flow) | 📄 | see docs/04; per zangman guide (updated for 2026 tags) |
+
+## Bazzite (immutable OS) strategy
+
+- Host is Bazzite 44 (Silverblue variant), kernel 7.2.11, immutable `/usr`.
+- Everything lives under `/var/data/code/ingrid_soc_reborn` and `~/.local`:
+  - `uv` manages the Python venv **inside the repo** (`env/.venv`).
+  - Verilator and QEMU installed via **linuxbrew** (`~/.linuxbrew`), already
+    present on the host — no rpm-ostree layering, no host mutation.
+  - xPack RISC-V toolchain extracted into `toolchain/` (self-contained).
+  - Quartus (when installed) goes to `/var/data/ingrid-tools/quartus-lite-25.1`
+    (outside the repo so installers/licenses never enter git).
+- No 32-bit anything. No rpm-ostree layering. Everything scriptable/headless.
+
+## Known cocotb 2.x API deltas encountered (relevant when porting old tests)
+
+- `cocotb.runner` → `cocotb_tools.runner`; runner test modules need the repo
+  root on `PYTHONPATH` (done in `sim/run_tests.py`).
+- `cocotb.fork()` is gone → `cocotb.start_soon()` / await the task.
+- `cocotb.get_sim_time` → `cocotb.utils.get_sim_time`.
+- `Clock(dut.clk, 10, unit="ns")` (new `unit=` kwarg).
+- cocotbext-axi: buses resolve via `from_prefix(dut, "s_axi")` — **the prefix
+  must NOT include the trailing underscore** (the library inserts `_` itself).
+  Signal names follow AXI camelCase (`awaddr`, `awlen`…), required signals
+  (`awid`/`arid`/`bid`/`rid` for AXI4) must exist in the DUT or handles come
+  back `None` and construction crashes.
+- `AxiLiteMaster.read(addr, length)`/`write(addr, bytes)` — length in bytes,
+  write data as `bytes`, read returns a response object with `.data`.

@@ -1,0 +1,54 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+.envrc
+uv.lock
+
+# Verilator / cocotb build products
+obj_dir/
+sim_build/
+results.xml
+*.wlf
+transcript
+
+# Quartus build products
+quartus/output_files/
+*.sof
+*.rbf
+*.rpt
+*.summary
+*.done
+*.pin
+*.smsg
+*.qdb
+qdb/
+db/
+incremental_db/
+*.qws
+
+# Platform Designer / qsys
+platform/**/qsys_generated*
+*.sopcinfo
+
+# Toolchain downloads (never commit installers or licenses)
+toolchain/dl/
+*.tar
+*.tar.gz
+*.run
+*.qdz
+*.dat
+!license-required-README.dat
+*.lic
+license.dat
+
+# Misc
+*.vcd
+*.fst
+*.wdb
+
+# Old project archive (large; kept locally, not committed)
+old-stuff/
+
+# Built RISC-V artifacts
+sw/hello/build/

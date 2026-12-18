@@ -1,0 +1,20 @@
+# Python environment for the ingrid_soc_reborn verification workflow.
+# Managed with uv. Everything here is open-source and license-free.
+#
+#   uv sync --project env
+#
+[project]
+name = "ingrid-soc-reborn-env"
+version = "0.1.0"
+description = "cocotb/verilator verification environment for ingrid_soc_reborn"
+requires-python = ">=3.12"
+dependencies = [
+    "cocotb==2.0.1",
+    "cocotbext-axi>=0.1.7",
+    "cocotbext-eth>=0.1.4",
+    "cocotb-bus>=0.2.1",
+]
+
+[tool.uv]
+# Keep the environment self-contained inside the repo checkout.
+package = false

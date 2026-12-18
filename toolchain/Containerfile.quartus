@@ -1,0 +1,40 @@
+# toolchain/Containerfile.quartus -- Quartus runtime container.
+#
+# Status: recipe prepared, NOT yet built/tested (Quartus installer is gated on
+# a manual download, docs/03-manual-actions.md).
+#
+# Purpose: run the headless Quartus flow (quartus_sh/qsys-script/quartus_cpf)
+# inside a container with all Linux runtime deps, instead of installing
+# dependencies on the immutable Bazzite host. Install the Quartus tree once
+# (via toolchain/install-quartus.sh or the installer GUI) into a host path,
+# then mount it:
+#
+#   podman build -t ingrid-quartus -f toolchain/Containerfile.quartus
+#   podman run --rm -it \
+#     -v /var/data/ingrid-tools/quartus-lite-25.1std:/opt/quartus:z \
+#     -v "$PWD":/work:z ingrid-quartus \
+#     make -C /work/quartus QUARTUS_ROOTDIR=/opt/quartus/quartus bitstream
+#
+# Programming a real board (USB-Blaster) from inside the container additionally
+# needs USB passthrough; flashing from the HPS (FPGA manager .rbf) does not.
+
+FROM fedora:44
+
+# Libraries Quartus headless tools are known to need on Fedora-family hosts.
+RUN dnf -y install \
+        glibc.i686 libgcc.i686 libstdc++.i686 \
+        ncurses-compat-libs \
+        libnsl2 \
+        perl perl-Digest-MD5 perl-Switch \
+        libX11 libXext libXft libXrender fontconfig freetype \
+        zlib compat-zstd \
+        which tar gzip \
+        && dnf clean all
+
+# Quartus tree is NOT baked into the image (keep proprietary installers out of
+# layers); it is mounted at /opt/quartus at run time.
+ENV QUARTUS_ROOTDIR=/opt/quartus/quartus
+ENV PATH=${QUARTUS_ROOTDIR}/bin:${QUARTUS_ROOTDIR}/sopc_builder/bin:${PATH}
+
+WORKDIR /work
+CMD ["/bin/bash"]

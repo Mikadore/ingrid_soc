@@ -1,0 +1,129 @@
+# 04 — Repo guide, porting plan, and HPS Linux notes
+
+## What's in this repo
+
+```
+Makefile                 top-level entry points (setup/test/test-verilator/test-sw/...)
+env/pyproject.toml       pinned cocotb environment (uv)
+rtl/                     smoke-test RTL
+  smoke_blinky.sv          counter/LED (Verilator+cocotb sanity)
+  smoke_axil_periph.sv     AXI4-Lite register block (ID/SCRATCH/COUNT/CTRL)
+  smoke_axi_mem.sv         AXI4 slave RAM with W-backpressure + variable R latency
+  de10_nano_blinky.sv      board-facing top matching the ported pin constraints
+sim/                     cocotb testbenches + run_tests.py (per-test independent filesets)
+quartus/                 headless Quartus project scripts + ported SDC/pins
+platform/                Platform Designer (Qsys) HPS Tcl skeleton
+sw/                      bare-metal RISC-V software (hello) + bin2hex tool
+toolchain/               vendored xPack RISC-V gcc; downloads dir; container recipes
+docs/                    this documentation set
+old-stuff/               original ingrid/ingsoc/ingrid-new — untouched
+```
+
+## Proven commands (run today, all passing)
+
+```bash
+make setup          # uv sync env/ + version report
+make test-verilator # 5 cocotb tests over Verilator 5.054 (blinky, AXI4-Lite, AXI4 mem)
+make test-sw        # build RV32I bare-metal hello + run under qemu-system-riscv32
+make test           # both of the above
+```
+
+See docs/02-toolchain-research.md for the full tested/pending matrix and
+docs/03-manual-actions.md for the single manual step (Quartus download).
+
+Once Quartus is installed and `QUARTUS_ROOTDIR` is set:
+
+```bash
+make bitstream            # headless compile of de10_nano_blinky -> SOF -> RBF
+make generate-platform    # qsys-script + qsys-generate of the minimal HPS system
+make test-questa          # (to be added) cocotb over Questa-Altera Starter
+```
+
+## cocotb/Verilator flow notes (hard-won API details)
+
+- `sim/run_tests.py` builds each test with its own minimal fileset in its own
+  `sim_build/<dut>/` directory and always rebuilds (cheap, avoids staleness).
+- Verilator build args: `-Wno-fatal --timing` (timing is needed for
+  `always @(posedge)` style RTL; -Wno-fatal keeps lint noise non-fatal until
+  the code is cleaned deliberately).
+- cocotbext-axi buses: `AxiLiteBus.from_prefix(dut, "s_axil")` — **no trailing
+  underscore** in the prefix (the library adds `_`). AXI4 requires
+  `awid/arid/bid/rid` present in the DUT or the bus constructor crashes.
+- Transaction API: `read(address, length_in_bytes)` returns an object whose
+  `.data` is `bytes`; `write(address, bytes)`.
+- Event-driven measurement of handshakes beats polling (`RisingEdge(signal)`
+  works on non-clock signals; polling after `RisingEdge(clk)` races with
+  one-cycle-long valid pulses).
+
+## Porting the old work (recommended order)
+
+1. **RTL skeleton**: copy `old-stuff/ingsoc/src/ingrid/rtl/{common,ingrid_regfile,ingrid_alu}.sv`
+   into `rtl/ingrid/` as the first "real" ingrid modules. Port
+   `old-stuff/ingrid/mdl.sv` as `rtl/ingrid/reference/mdl.sv` for use as a
+   scoreboard model in cocotb tests.
+2. **Tests**: port `old-stuff/ingrid-new/src/tb/test_riscv_alu.py`,
+   `test_riscv_register_file.py`, `test_riscv_memory.py` (good quality) and
+   adapt to cocotb 2.x (see API deltas in docs/02). The old fetch test failure
+   (`test_pc_fetch_cycle`) was a DUT bug, not tooling.
+3. **Memory**: decide between plain-synthesizable BRAM (like
+   `ingrid-new/riscv_memory.sv`) and Quartus BRAM IP (like `ingsoc`). For
+   dual-processor access (RISC-V + HPS) we will need true dual-port BRAM —
+   either hand-rolled (Verilator-friendly) or Intel `ram:tp` IP (HPS-only).
+   Recommendation: hand-rolled for the core, Intel IP only where HPS
+   integration demands it.
+4. Do **not** port: edalize flows, the `pybuild` config, `modelsim.ini`,
+   `verilog_libs/` (recompile per Quartus install), any build artifacts.
+
+## HPS Linux integration notes (from zangman guide, verified current 2026)
+
+The guide is maintained and now references 2026-era tags (U-Boot `v2026.07`).
+Key points relevant to our architecture:
+
+- **Boot chain**: BootROM → SPL+U-Boot (`u-boot-with-spl.sfp` from
+  `make ARCH=arm socfpga_de10_nano_defconfig`), then kernel. U-Boot can flash
+  the FPGA at boot from `soc_system.rbf` on the FAT partition (`fpga load 0
+  0x2000000 0x700000`), or better, via a `u-boot.scr` boot script so we never
+  rebuild U-Boot to change the design.
+- **Runtime FPGA reconfiguration from Linux (FPGA manager)**:
+  1. MSEL switches all ON (so BootROM doesn't consume the config image).
+  2. Generate `.rbf` from the `.sof` (`quartus_cpf` — wired up in
+     `quartus/Makefile` `rbf` target once Quartus exists).
+  3. Copy `.rbf` + a small device-tree overlay (`.dtbo`) setting
+     `firmware-name` under `/soc/base_fpga_region` to `/lib/firmware`.
+  4. Apply via configfs: `mkdir /config/device-tree/overlays/<name>`;
+     `echo -n <name>.dtbo > <name>/path`; check `<name>/status` == `applied`.
+  - Kernel must be built with FPGA manager + FPGA bridge + configfs-overlay
+    support (zangman's kernel build page covers the options).
+- **Handoff data**: the `soc_system.rbf` used by U-Boot and the `.rbf` used by
+  FPGA manager are both produced from the same `.sof`. The HPS handoff file
+  (`hps-isocrd`/`handoff` data) matters only for *boot-time* FPGA
+  configuration via the BootROM/U-Boot path; with the FPGA-manager runtime
+  flow the bootloader does not need per-design handoff. The Quartus-generated
+  `hps.xml`/`.sopcinfo` (Platform Designer handoff) feeds U-Boot's
+  `socfpga_plat_ipc`/clock configuration — i.e. U-Boot builds stay coupled to
+  the Platform Designer configuration, but **not** to Quartus point releases.
+- **Coupling summary**:
+  - Coupled to Quartus release: `qsys-generate` output (RTL + handoff),
+    precompiled IP simulation libraries, `sopcinfo` for U-Boot clock config.
+  - Independent: U-Boot (upstream `v2026.07` works), Linux kernel
+    (5.15+ has the FPGA manager/bridge drivers for Cyclone V; newer is fine),
+    device tree overlays, userspace tooling (UIO for MMIO, `uio_pdrv_genirq`
+    + interrupt handling for f2h IRQs), Zig userspace (cross with
+    `zig build -Dtarget=arm-linux-gnueabihf`; musl bundled).
+- **MMIO/interrupts from userspace**: UIO (`uio_pdrv_genirq`) bound to the
+  FPGA-region device-tree node exposing our AXI4-Lite control registers;
+  FPGA→HPS interrupt lines appear as UIO IRQs. Zig tooling will mmap UIO
+  device + read/write registers, `epoll`/`read()` on the UIO fd for IRQs.
+  (Detailed in docs/05 when the HPS image is built.)
+
+## Untested / blocked items (do not trust until re-verified)
+
+- Everything under `quartus/` and `platform/` — the Tcl flow is written and
+  reviewed but **has not executed** (Quartus not yet installed). Expected
+  first-run issues: qsys component naming in 25.1, missing Perl/lib deps on
+  Fedora 44, `quartus_cpf` RBF flag syntax differences between versions.
+- LED pin `W15` from the old project — verify against the DE10-Nano manual
+  before wiring real I/O.
+- Questa-Altera Starter simulation of cocotb 2.x on this machine — historically
+  analogous combo worked (Questa-Intel Starter 64 2024.1 + cocotb 1.9.2), but
+  the 25.1 bundle must be re-validated.

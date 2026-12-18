@@ -1,0 +1,34 @@
+# toolchain/Containerfile.oss -- reproducible open-source toolchain container.
+#
+# This is the *portable/reproducible* alternative to the native brew/uv setup
+# that is already working on this host. Use when you want the environment to
+# survive host reinstalls or to run on another machine:
+#
+#   podman build -t ingrid-oss -f toolchain/Containerfile.oss
+#   podman run --rm -it -v "$PWD":/work:z ingrid-oss make -C /work test
+#
+# Pinned versions match the validated native baseline:
+#   verilator 5.054, cocotb 2.0.1, cocotbext-axi 0.1.28,
+#   xPack riscv-none-elf-gcc 15.2.0-1, qemu 10.x
+
+FROM fedora:44
+
+RUN dnf -y install \
+        verilator \
+        qemu-system-riscv \
+        uv \
+        git make which \
+        && dnf clean all
+
+# xPack RISC-V toolchain (pinned)
+ARG XPACK_VER=15.2.0-1
+RUN curl -sL \
+    "https://github.com/xpack-dev-tools/riscv-none-elf-gcc-xpack/releases/download/v${XPACK_VER}/xpack-riscv-none-elf-gcc-${XPACK_VER}-linux-x64.tar.gz" \
+    -o /tmp/xpack.tar.gz \
+    && mkdir -p /opt/xpack \
+    && tar xzf /tmp/xpack.tar.gz -C /opt/xpack \
+    && rm /tmp/xpack.tar.gz
+ENV PATH=/opt/xpack/xpack-riscv-none-elf-gcc-${XPACK_VER}/bin:${PATH}
+
+WORKDIR /work
+CMD ["/bin/bash"]
