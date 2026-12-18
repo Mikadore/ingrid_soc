@@ -8,7 +8,7 @@ ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 PY   := uv run --project $(ROOT)/env
 SIM  := $(PY) $(ROOT)/sim/run_tests.py
 
-.PHONY: help setup test test-verilator test-sw version-info \
+.PHONY: help setup test test-verilator test-sw test-questa version-info \
         bitstream generate-platform quartus-versions
 
 help:
@@ -17,6 +17,7 @@ help:
 	@echo "  test               - everything: verilator+cocotb smoke tests and RISC-V sw tests"
 	@echo "  test-verilator     - cocotb smoke tests (blinky, AXI4-Lite, AXI4 memory)"
 	@echo "  test-sw            - build sw/hello and run it in QEMU riscv32"
+	@echo "  test-questa        - (blocked until Questa-Altera Starter install; see docs/03)"
 	@echo "  version-info       - print installed tool versions"
 	@echo "  bitstream          - headless Quartus compile (requires Quartus install)"
 	@echo "  generate-platform  - headless Platform Designer HPS generation (requires Quartus)"
@@ -35,6 +36,16 @@ test-sw:
 	$(ROOT)/sw/hello/build.sh
 	timeout 10 qemu-system-riscv32 -nographic -M virt -bios none \
 		-kernel $(ROOT)/sw/hello/build/hello.elf
+
+# Blocked until Quartus Lite 25.1std is installed (docs/03-manual-actions.md).
+# Plan: cocotb_tools.runner with get_runner("questa") + Questa-Altera Starter
+# (64-bit) + precompiled Cyclone V sim libs. The smoke RTL here is
+# vendor-free, so the same testbenches should run unchanged under Questa.
+test-questa:
+	@if [ -z "$(QUARTUS_ROOTDIR)" ]; then \
+		echo "BLOCKED: Questa-Altera Starter ships with Quartus Lite 25.1std."; \
+		echo "See docs/03-manual-actions.md for the manual download step."; exit 1; fi
+	@echo "TODO: implement Questa runner path in sim/run_tests.py after install"
 
 version-info:
 	@echo "== tool versions =="

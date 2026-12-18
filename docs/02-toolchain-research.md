@@ -52,7 +52,7 @@ Legend: ✅ tested working · 🟡 partially tested · 📄 documented, untested
 | cocotbext-axi 0.1.28 with cocotb 2.0.1 | ✅ | `AxiLiteMaster`, `AxiMaster` used; API notes in docs/04 |
 | xPack riscv-none-elf-gcc 15.2.0-1, `-march=rv32i_zicsr -mabi=ilp32` | ✅ | ELF + dis + bin + hex; ELF runs under QEMU |
 | QEMU riscv32 (10.2.2) `-M virt -bios none` | ✅ | bare-metal hello executes and prints |
-| Podman container `ingrid-oss` (fedora 44: dnf verilator 5.046 + gcc-c++ + uv + xpack gcc + qemu) | ✅ | full `make test-verilator` + `make test-sw` pass in-container (fresh `sim_build` required — see below) |
+| Podman container `ingrid-oss` (fedora 44: dnf verilator 5.046 + gcc-c++ + uv + xpack gcc + qemu) | ✅ | full `make test-verilator` + `make test-sw` pass in-container; native↔container alternation now works (container venv lives at `/opt/venv` via `UV_PROJECT_ENVIRONMENT`, and the runner wipes stale build dirs) |
 | Zig 0.17.1 cross → `arm-linux-gnueabihf -mcpu cortex_a9` (static musl) | ✅ | built `sw/deploy/build/ingrid-deploy`; same source builds+runs natively |
 | cocotb 2.0.1 on Python ≥3.14 | ❌ | hard version cap (`requires-python >=3.12,<3.14` now pinned in env/pyproject.toml) |
 | Reusing host-generated `sim_build/` inside a container | ❌ | baked absolute paths; wipe `sim_build/` when switching host↔container |
@@ -83,8 +83,12 @@ Legend: ✅ tested working · 🟡 partially tested · 📄 documented, untested
     (`UV_PYTHON_DOWNLOADS=automatic` needed in container since uv defaults to
     manual downloads there).
   - dnf's `verilator` package does not pull `gcc-c++`; added explicitly.
-  - `sim_build/` contains baked absolute host paths — wipe it when moving
-    between host and container runs.
+  - A repo-mounted venv breaks native runs (and vice versa): the container
+    sets `UV_PROJECT_ENVIRONMENT=/opt/venv` so its venv never lands in
+    `env/.venv`.
+  - Verilator's generated `Vtop.mk` bakes absolute paths; `sim/run_tests.py`
+    now wipes each per-test build dir before building, making host↔container
+    alternation automatic.
 
 ## Known cocotb 2.x API deltas encountered (relevant when porting old tests)
 

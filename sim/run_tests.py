@@ -8,6 +8,7 @@ Usage:
 Intended to be executed with the project venv:
     uv run --project env sim/run_tests.py
 """
+import shutil
 import sys
 from pathlib import Path
 
@@ -52,6 +53,10 @@ def main() -> int:
 
     for test in tests:
         dut = DUT_FOR_TEST[test]
+        # Wipe the build dir: Verilator's generated Makefiles bake absolute
+        # paths, so stale dirs break when the tree is used from a different
+        # root (e.g. native vs container mount). Builds are cheap.
+        shutil.rmtree(str(ROOT / "sim_build" / dut), ignore_errors=True)
         runner.build(
             sources=sources_for(test),
             hdl_toplevel=dut,
