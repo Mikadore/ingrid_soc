@@ -1,0 +1,87 @@
+# 05 — HPS Linux integration notes (DE10-Nano)
+
+Status: **documented / not yet executed on hardware**. Sources: zangman
+de10-nano guide (checked live today — it is maintained, now referencing
+2026-era tags like U-Boot `v2026.07`), plus Intel/Altera SoC FPGA conventions.
+
+## Component inventory and coupling to Quartus
+
+| Component | Source | Coupled to Quartus release? |
+|---|---|---|
+| U-Boot + SPL | upstream `u-boot/u-boot` or `altera-opensource/u-boot-socfpga`, tag `v2026.07` | **No.** `make ARCH=arm socfpga_de10_nano_defconfig && make ARCH=arm CROSS_COMPILE=arm-none-eabi-`. HPS clock config comes from devicetree/`socfpga.dtsi`, not from per-release handoff |
+| Linux kernel | `altera-opensource/linux-socfpga` branch or **mainstream** linux (defconfig `socfpga_defconfig` + options) | **No** — FPGA manager/bridge drivers for Cyclone V have been mainline for years |
+| Device tree | linux-socfpga `socfpga.dtsi` + board dts/overlays | Only if using the `socfpga.dtsi` HPS node matching the Platform Designer export (addreses/IRQs); the core HPS nodes are stable |
+| FPGA fabric image | `.sof` → `.rbf` via `quartus_cpf` | **Yes** — always from the matching Quartus compile |
+| Platform Designer system | `qsys-script`/`qsys-generate` from Tcl in `platform/` | **Yes** — and its interface naming is what RTL must match |
+| IP simulation libs | `quartus/eda/sim_lib` compiled by Questa | **Yes** — recompile per Quartus version |
+| Userspace tooling (Zig) | `sw/deploy`, cross via Zig musl | **No** |
+
+Conclusion: the *only* things pinned to a Quartus release are the generated
+Platform Designer RTL/handoff, the fabric bitstream, and vendor sim libs.
+U-Boot, kernel, device tree, rootfs and userspace tooling upgrade
+independently.
+
+## Kernel config needed for runtime FPGA reconfiguration
+
+On top of `socfpga_defconfig`:
+
+```
+CONFIG_FPGA=y
+CONFIG_FPGA_MGR_SOCFPGA=y        # Cyclone V FPGA manager
+CONFIG_FPGA_BRIDGE=y
+CONFIG_ALTERA_FREEZE_BRIDGE=y    # freezes fabric during reconfig
+CONFIG_FPGA_REGION=y
+CONFIG_OF_OVERLAY=y              # device tree overlay support
+CONFIG_CONFIGFS_FS=y             # configfs for overlays
+```
+(plus `CONFIG_UIO=y` and `CONFIG_UIO_PDRV_GENIRQ=y` for userspace MMIO/IRQ).
+
+The zangman guide additionally stresses: MSEL switches all ON, and overlayfs
++ configfs enabled in the kernel; that guide's `socfpga-5.12` branch reference
+is dated — any modern kernel works with the options above.
+
+## Runtime FPGA programming flow (from Linux, no reboot)
+
+1. Compile design → `.sof` (headless: `make -C quartus bitstream`).
+2. Convert: `quartus_cpf -c -o design.rbf design.sof` (wired as `make -C quartus rbf`).
+3. Device tree overlay `design.dtso` targeting `/soc/base_fpga_region` with
+   `firmware-name = "design.rbf";` (+ `#address-cells/#size-cells = <1>`).
+   Compile: `dtc -O dtb -o design.dtbo -b 0 -@ design.dtso`.
+4. Copy `.rbf` + `.dtbo` to `/lib/firmware` on the board.
+5. Apply via configfs:
+   ```bash
+   mount -t configfs none /config
+   mkdir /config/device-tree/overlays/ingrid
+   echo -n design.dtbo > /config/device-tree/overlays/ingrid/path
+   cat /config/device-tree/overlays/ingrid/status   # -> applied
+   ```
+6. Re-programming: `rmdir` the overlay dir, update files, repeat.
+
+Alternative at boot time: U-Boot `fpga load` from a `u-boot.scr` boot script
+(preferred over editing `config_distro_bootcmd.h` per zangman's example —
+the script survives kernel/U-Boot upgrades).
+
+## MMIO + interrupts from userspace
+
+- Expose the FPGA fabric's AXI4-Lite register block via a device tree overlay
+  node (`compatible = "ingrid,ctrl-reg"`, reg = <bridge base, size>,
+  interrupts for FPGA→HPS lines), driver = `uio_pdrv_genirq`.
+- Userspace (Zig, `sw/deploy`): `open("/dev/uio0")` → `mmap` → volatile
+  register access; IRQ handling via `read()`/`epoll` on the UIO fd.
+- The 0xFF200000 lw-bridge window from the classic GHRD map is the expected
+  home of the first control registers; final address comes from the Platform
+  Designer system we generate.
+
+## Boot medium layout (SD card, from zangman guide)
+
+- p1: FAT — `u-boot-with-spl.sfp`, `zImage`, `socfpga.dtb`, `u-boot.scr`,
+  optionally `soc_system.rbf` for boot-time FPGA load.
+- p2: ext4 rootfs (Debian or Arch ARM per guide, or a minimal custom rootfs
+  with our Zig tooling).
+
+## Zig cross-compilation (validated)
+
+`toolchain/zig-0.17.1` cross-compiles to `arm-linux-gnueabihf -mcpu cortex_a9`
+with statically-linked musl output, no external sysroot
+(`bash sw/deploy/build.sh`). Zig 0.17 std API is Io-based; UIO code must be
+written against that API when hardware work starts.

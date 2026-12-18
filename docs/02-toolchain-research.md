@@ -52,12 +52,16 @@ Legend: ✅ tested working · 🟡 partially tested · 📄 documented, untested
 | cocotbext-axi 0.1.28 with cocotb 2.0.1 | ✅ | `AxiLiteMaster`, `AxiMaster` used; API notes in docs/04 |
 | xPack riscv-none-elf-gcc 15.2.0-1, `-march=rv32i_zicsr -mabi=ilp32` | ✅ | ELF + dis + bin + hex; ELF runs under QEMU |
 | QEMU riscv32 (10.2.2) `-M virt -bios none` | ✅ | bare-metal hello executes and prints |
+| Podman container `ingrid-oss` (fedora 44: dnf verilator 5.046 + gcc-c++ + uv + xpack gcc + qemu) | ✅ | full `make test-verilator` + `make test-sw` pass in-container (fresh `sim_build` required — see below) |
+| Zig 0.17.1 cross → `arm-linux-gnueabihf -mcpu cortex_a9` (static musl) | ✅ | built `sw/deploy/build/ingrid-deploy`; same source builds+runs natively |
+| cocotb 2.0.1 on Python ≥3.14 | ❌ | hard version cap (`requires-python >=3.12,<3.14` now pinned in env/pyproject.toml) |
+| Reusing host-generated `sim_build/` inside a container | ❌ | baked absolute paths; wipe `sim_build/` when switching host↔container |
 | Quartus Lite 25.1std Linux install on Bazzite (Fedora 44) | 📄 | download gated; not yet installed |
 | Questa-Altera Starter (25.1 bundle) + cocotb 2.x 64-bit Python | 📄 | expected to work; must be tested after install (old data point: Questa-Intel Starter 64 2024.1 + cocotb 1.9.2 worked) |
 | Quartus 23.1-generated IP simulated in Questa 25.x | 📄 | historically worked in one direction (23.1 libs + Questa 2024.1); reverse direction untested |
 | Lite 25.1 synthesizing the 23.1 BRAM IP (`ingsoc/ip/bram`) | 📄 | re-generate the IP under 25.1 instead (recommended) |
-| Quartus inside Podman container | 📄 | planned recipe (`toolchain/Containerfile.quartus`); native install under `/var/data` is the primary plan because Bazzite's `/var/home` is writable |
-| HPS Linux (U-Boot v2026.07 + kernel + FPGA manager flow) | 📄 | see docs/04; per zangman guide (updated for 2026 tags) |
+| Quartus inside Podman container | 📄 | recipe prepared (`toolchain/Containerfile.quartus`, not yet built) |
+| HPS Linux (U-Boot v2026.07 + kernel + FPGA manager flow) | 📄 | see docs/05; per zangman guide (updated for 2026 tags) |
 
 ## Bazzite (immutable OS) strategy
 
@@ -66,10 +70,21 @@ Legend: ✅ tested working · 🟡 partially tested · 📄 documented, untested
   - `uv` manages the Python venv **inside the repo** (`env/.venv`).
   - Verilator and QEMU installed via **linuxbrew** (`~/.linuxbrew`), already
     present on the host — no rpm-ostree layering, no host mutation.
-  - xPack RISC-V toolchain extracted into `toolchain/` (self-contained).
-  - Quartus (when installed) goes to `/var/data/ingrid-tools/quartus-lite-25.1`
+  - xPack RISC-V toolchain and Zig 0.17.1 extracted into `toolchain/`
+    (self-contained; `toolchain/install-zig.sh` re-fetches Zig).
+  - Quartus (when installed) goes to `/var/data/ingrid-tools/quartus-lite-25.1std`
     (outside the repo so installers/licenses never enter git).
-- No 32-bit anything. No rpm-ostree layering. Everything scriptable/headless.
+- Fully containerized alternative validated: `toolchain/Containerfile.oss`
+  builds `ingrid-oss` (fedora 44 + dnf verilator 5.046 + gcc-c++ + uv + xpack
+  gcc + qemu-system-riscv) and the whole open-source test suite passes
+  inside it. Container caveats learned empirically:
+  - cocotb 2.0.1 refuses Python ≥3.14 → `requires-python` pinned to
+    `>=3.12,<3.14` so uv fetches a compatible interpreter
+    (`UV_PYTHON_DOWNLOADS=automatic` needed in container since uv defaults to
+    manual downloads there).
+  - dnf's `verilator` package does not pull `gcc-c++`; added explicitly.
+  - `sim_build/` contains baked absolute host paths — wipe it when moving
+    between host and container runs.
 
 ## Known cocotb 2.x API deltas encountered (relevant when porting old tests)
 

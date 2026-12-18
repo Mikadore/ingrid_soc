@@ -15,6 +15,7 @@ FROM fedora:44
 
 RUN dnf -y install \
         verilator \
+        gcc-c++ \
         qemu-system-riscv \
         uv \
         git make which \

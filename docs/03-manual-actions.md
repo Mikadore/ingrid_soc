@@ -58,6 +58,8 @@ for Lite.
 - cocotb 2.0.1 / cocotbext-axi 0.1.28 — installed (`make setup`). ✅
 - xPack riscv-none-elf-gcc 15.2.0-1 — installed (`toolchain/`). ✅
 - QEMU riscv32 10.2.2 — installed (brew). ✅
+- Zig 0.17.1 — installed (`toolchain/install-zig.sh`). ✅
+- Podman image `ingrid-oss` — built and validated (`toolchain/Containerfile.oss`). ✅
 
 ## Red flags to watch during the Quartus install on Bazzite
 

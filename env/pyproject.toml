@@ -7,7 +7,9 @@
 name = "ingrid-soc-reborn-env"
 version = "0.1.0"
 description = "cocotb/verilator verification environment for ingrid_soc_reborn"
-requires-python = ">=3.12"
+# cocotb 2.0.1 supports Python up to 3.13 — pin the range so uv picks a
+# compatible interpreter both natively and in containers.
+requires-python = ">=3.12,<3.14"
 dependencies = [
     "cocotb==2.0.1",
     "cocotbext-axi>=0.1.7",
