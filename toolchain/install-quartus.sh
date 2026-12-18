@@ -45,6 +45,10 @@ chmod +x "$installer"
 echo "Quartus installed to $INSTALL_DIR"
 echo "Add to your shell (or make/Makefile env):"
 echo "  export QUARTUS_ROOTDIR=$INSTALL_DIR/quartus"
+echo
+echo "Questa Starter needs the node-locked license (renews annually!):"
+echo "  toolchain/setup-license.sh <your-license.dat>"
+echo "  export MGLS_LICENSE_FILE=/var/data/ingrid-tools/licenses/questa-starter.dat"
 
 # cleanup staging
 rm -rf "$workdir"

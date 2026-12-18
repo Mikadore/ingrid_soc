@@ -41,10 +41,17 @@ test-sw:
 # Plan: cocotb_tools.runner with get_runner("questa") + Questa-Altera Starter
 # (64-bit) + precompiled Cyclone V sim libs. The smoke RTL here is
 # vendor-free, so the same testbenches should run unchanged under Questa.
+#
+# Licensing: Questa Starter requires the free node-locked FlexLM license
+# (feature intelqsimstarter, currently valid until 2027-11-29). Deploy it with
+# toolchain/setup-license.sh and ensure MGLS_LICENSE_FILE is exported.
 test-questa:
 	@if [ -z "$(QUARTUS_ROOTDIR)" ]; then \
 		echo "BLOCKED: Questa-Altera Starter ships with Quartus Lite 25.1std."; \
 		echo "See docs/03-manual-actions.md for the manual download step."; exit 1; fi
+	@if [ -z "$$MGLS_LICENSE_FILE" ] && [ -z "$$LM_LICENSE_FILE" ]; then \
+		echo "BLOCKED: no Questa license configured."; \
+		echo "Run toolchain/setup-license.sh and export MGLS_LICENSE_FILE."; exit 1; fi
 	@echo "TODO: implement Questa runner path in sim/run_tests.py after install"
 
 version-info:

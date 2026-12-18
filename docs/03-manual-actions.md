@@ -16,10 +16,32 @@ SSO-gated. Precise details:
 | File | `quartus-lite-25.1std.0.1129-linux.tar` ("Quartus Prime Lite Edition Software (Device support included)", ~8.86 GB tar) |
 | Page | https://www.altera.com/downloads/fpga-development-tools/quartus-prime-lite-edition-design-software-version-25-1-linux |
 | Entry point | https://www.altera.com/downloads/fpga-development-tools/quartus-prime-lite-current → "Linux" tab |
-| Login | MyAltera account (SSO). Free. The "Lite" edition needs **no license file** (free edition). Questa-Altera **Starter** Edition bundled with it also needs no license; the **FPGA** Edition (full Questa) does |
+| Login | MyAltera account (SSO). Free. |
 | Devices included in this tar | Arria II, Cyclone IV, Cyclone 10 LP, **Cyclone V**, MAX II/V, MAX 10 — no separate device package needed |
 | Save the tar to | `/var/data/code/ingrid_soc_reborn/toolchain/dl/quartus-lite-25.1std.0.1129-linux.tar` (git-ignored) |
-| Install to | `/var/data/ingrid-tools/quartus-lite-25.1` (outside the repo, writable on Bazzite) |
+| Install to | `/var/data/ingrid-tools/quartus-lite-25.1std` (outside the repo, writable on Bazzite) |
+
+## 1b. Questa Starter license (REQUIRED — free, renewable, node-locked)
+
+CORRECTION to earlier notes: the bundled **Questa-Altera/Starter Edition does
+require a free license file** — renewable annually, FlexLM node-locked
+(`INCREMENT intelqsimstarter`, "Questa*- FPGA Starter Edition", SW-QUESTA).
+Quartus Lite itself needs none, and the open-source stack needs none.
+
+- A valid license is **already renewed** (issued 29-Nov-2026, expires
+  **29-Nov-2027**), node-locked to NIC `c0180385345a` (Bazzite Laptop) with
+  companion NIC `f02f74d1aedc` (this desktop's `enp4s0` — verified present).
+- Deploy it once Questa is installed:
+  ```bash
+  toolchain/setup-license.sh <path-to-downloaded-license.dat>
+  export MGLS_LICENSE_FILE=/var/data/ingrid-tools/licenses/questa-starter.dat
+  export LM_LICENSE_FILE=$MGLS_LICENSE_FILE
+  ```
+- The script normalizes CRLF, strips the `DAEMON` line (our license is
+  uncounted/node-locked — no `mgcld` daemon is run), and stores the file
+  outside the repo. License files must never be committed.
+- **Renewal deadline: 29-Nov-2027.** Without a valid license, Questa Starter
+  refuses to run (no grace period). Add a reminder.
 
 After download, run (or ask me to run it):
 
@@ -42,9 +64,11 @@ tar is present.)
 
 License requirements to expect:
 - Quartus Prime Lite: free, no `*.dat` license, no host-id locking.
-- Questa-Altera Starter Edition: free, no license; **if** you later want the
-  full Questa-Altera FPGA Edition, that needs a (free-on-request) license tied
-  to your NIC MAC / disk ID — obtainable from the same portal.
+- Questa-Altera **Starter** Edition (bundled): free **but** requires the
+  renewable node-locked license described in section 1b (already in hand,
+  expires 2027-11-29).
+- Questa-Altera **FPGA** Edition (full Questa): separate, larger license from
+  the same portal — not needed for this project.
 
 ## 2. Optional: a MyAltera account
 
