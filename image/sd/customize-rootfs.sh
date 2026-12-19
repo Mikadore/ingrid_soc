@@ -61,6 +61,18 @@ test -f "$TREE/etc/pam.d/login" || {
   echo "ERROR: /etc/pam.d/login is missing; the serial console cannot authenticate" >&2
   exit 1
 }
+test -x "$TREE/usr/bin/apt" || {
+  echo "ERROR: /usr/bin/apt is missing; add Debian package 'apt'" >&2
+  exit 1
+}
+test -x "$TREE/usr/bin/growpart" || {
+  echo "ERROR: /usr/bin/growpart is missing; add Debian package 'cloud-guest-utils'" >&2
+  exit 1
+}
+test -x "$TREE/usr/sbin/resize2fs" || {
+  echo "ERROR: /usr/sbin/resize2fs is missing; add Debian package 'e2fsprogs'" >&2
+  exit 1
+}
 
 # --- kernel modules (staged by the kernel-modules edge) ----------------------
 mkdir -p "$TREE/lib/modules"
@@ -82,6 +94,37 @@ cat > "$TREE/etc/fstab" <<EOF
 # ingrid DE10-Nano SD layout (see docs/06)
 /dev/mmcblk0p2  /boot   vfat    defaults,nofail 0 2
 EOF
+
+# --- grow the root partition and ext4 filesystem to the physical card size --
+# The image is kept small for flashing. On the first boot from a larger card,
+# growpart extends p3 to the card's end and resize2fs grows the mounted root.
+mkdir -p "$TREE/usr/local/sbin" "$TREE/etc/systemd/system/multi-user.target.wants"
+cat > "$TREE/usr/local/sbin/ingrid-grow-rootfs" <<'EOF'
+#!/bin/sh
+set -eu
+/usr/bin/growpart /dev/mmcblk0 3
+/usr/sbin/resize2fs /dev/mmcblk0p3
+mkdir -p /var/lib/ingrid
+touch /var/lib/ingrid/rootfs-grown
+EOF
+chmod 0755 "$TREE/usr/local/sbin/ingrid-grow-rootfs"
+cat > "$TREE/etc/systemd/system/ingrid-grow-rootfs.service" <<'EOF'
+[Unit]
+Description=Expand Ingrid root filesystem to the SD card capacity
+After=local-fs.target
+ConditionPathExists=/dev/mmcblk0p3
+ConditionPathExists=!/var/lib/ingrid/rootfs-grown
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/ingrid-grow-rootfs
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+ln -sfn ../ingrid-grow-rootfs.service \
+  "$TREE/etc/systemd/system/multi-user.target.wants/ingrid-grow-rootfs.service"
 
 # --- apt sources for the TARGET: moving suite (the BUILD pinned the snapshot;
 #     record the pin in a comment so the provenance stays visible) -------------

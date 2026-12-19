@@ -159,7 +159,7 @@ The first image configuration is decided and implemented:
 | `arm-cross-toolchain` | Debian **gcc-arm-linux-gnueabihf 14.2.0** from the pinned `ingrid-image` container, declared through the typed toolchain system (`container_tool` records, batched in-container probe). |
 | `rootfs-distribution` | **Debian 13 "trixie" armhf** from the pinned snapshot.debian.org run **20261218T204649Z** (Debian 13.8 stable; armhf verified in its `dists/trixie/Release`), minimal explicit headless package list in `config/image.py`. |
 | `rootfs-fill-method` | The rootfs tree is produced **inside the container as its real root** (uid 0), so numeric ownership, setuid modes, symlinks and device nodes are genuine; the ext4 partition is populated with **`mkfs.ext4 -d`** — no loop mounts, no host privileges. Validated read-only with `e2fsck -fn` + `debugfs`. |
-| `sd-image-first-config` | Upstream U-Boot **v2026.07** (commit `ece349ade2973e220f524ce59e59711cc919263f`), `image/uboot-fragment.config`, and the tracked guard correction in `image/uboot-fix-dead-socfpga-guard.patch`; layout: p1 type **0xa2** (4 MiB) with `u-boot-with-spl.sfp` at the partition start, p2 FAT32 (128 MiB) with zImage/DTB/`boot.scr`, p3 ext4 remainder of a 4 GiB image; U-Boot env at card offset 0x4400 (MBR gap). |
+| `sd-image-first-config` | Upstream U-Boot **v2026.07** (commit `ece349ade2973e220f524ce59e59711cc919263f`), `image/uboot-fragment.config`, and the tracked guard correction in `image/uboot-fix-dead-socfpga-guard.patch`; layout: p1 type **0xa2** (4 MiB) with `u-boot-with-spl.sfp` at the partition start, p2 FAT32 (128 MiB) with zImage/DTB/`boot.scr`, p3 ext4 remainder of the 4 GiB image; a first-boot systemd unit grows p3 and ext4 to the SD card's full capacity; U-Boot env at card offset 0x4400 (MBR gap). |
 
 ### Boot flow grounding (verified, not assumed)
 
@@ -272,11 +272,15 @@ on this board, while serial password login remains pending the corrected image.
 `build/image/ingrid-de10-nano-sd.img` (4 GiB) + `build/image/image-info.txt`
 (typed provenance: exact source commits, snapshot URL, package list, tool
 versions, layout).  Rootfs contents: minimal headless Debian (systemd, SSH,
-networkd+resolved DHCP, serial getty, and an APT source list pointing at
-deb.debian.org with the build pin recorded; the `apt` executable is not
-installed), the 6.18.68 kernel + matching modules
-(`/lib/modules`, depmod'ed), i2c-tools/dtc/u-boot-tools/busybox for FPGA
-bring-up.  Nothing is flashed to any physical card by the build.
+`apt`, networkd+resolved DHCP, serial getty, and the 6.18.68 kernel with its
+matching modules (`/lib/modules`, depmod'ed). The rootfs also includes
+i2c-tools/dtc/u-boot-tools/busybox for FPGA bring-up. Its APT source list
+points at deb.debian.org; package indexes are cleared during the build, so run
+`apt update` before installing packages. On first boot, a one-time systemd
+service uses `growpart` and `resize2fs` to expand p3 and ext4 to the card's
+capacity. The remaining card space then becomes available in `/` for packages,
+programs, and user data. This resize still needs hardware verification.
+Nothing is flashed to any physical card by the build.
 
 ## QSys/HPS revision one: facts still needed
 

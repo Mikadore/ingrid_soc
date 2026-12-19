@@ -120,12 +120,18 @@ class PackageList:
         "login",
         # headless access: SSH + serial console
         "openssh-server",
+        # package management on the running board; the image build itself is
+        # pinned separately to the Debian snapshot below.
+        "apt",
         # networking
         "iproute2",
         "iputils-ping",
         # boot maintenance
         "kmod",  # modprobe/depmod on the target
         "e2fsprogs",  # fsck for the ext4 rootfs
+        # grow p3 to the actual SD-card size on first boot; resize2fs then
+        # makes the newly available ext4 capacity usable.
+        "cloud-guest-utils",
         # FPGA bring-up tools (devmem/hexdump via busybox, I2C, DT overlays)
         "busybox",
         "i2c-tools",

@@ -1025,7 +1025,13 @@ def _sd_image(
         # All Debian inputs are already reflected in the generated command.
         # Depending on the whole image config module makes unrelated boot
         # settings rerun mmdebstrap against an existing, non-empty rootfs.
-        command=mm_cmd + f" && touch {shq(str(img.rootfs_dir_stamp))}",
+        # mmdebstrap requires an empty destination directory, so recreate its
+        # generated tree whenever the package list or snapshot changes.
+        command=(
+            f"rm -rf {shq(str(tree))} {shq(str(img.rootfs_dir_stamp))} && "
+            + mm_cmd
+            + f" && touch {shq(str(img.rootfs_dir_stamp))}"
+        ),
         description=f"mmdebstrap {img.debian.codename} armhf @ {img.debian.snapshot_timestamp}",
     ))
 
@@ -1197,21 +1203,23 @@ def _write_image_info(project: ProjectConfig, inv) -> None:
         f"binfmt: {inv.version(ToolId.QEMU_ARM_BINFMT).version or 'kernel handler (no version)'}",
         "",
         "[image]",
-        "layout: MBR; p1 0xa2 (raw u-boot-with-spl.sfp) + p2 FAT32 boot + p3 ext4 rootfs",
+        "layout: MBR; p1 0xa2 (raw u-boot-with-spl.sfp) + p2 FAT32 boot + p3 ext4 rootfs; first boot grows p3 and ext4 to the SD-card capacity",
         f"size: {img.layout.image_size_mib} MiB",
         f"boot: console={img.boot.console} root={img.boot.root_device} "
         f"script={img.boot.boot_script} kernel-load={img.boot.kernel_addr} "
         f"fdt-load={img.boot.fdt_addr}",
         f"credentials: {img.credentials.mode.value if img.credentials.mode else 'none'}"
         " (hash/keys from ingrid.local.toml; never stored here)",
+        "runtime package management: apt installed; APT package indexes are omitted, run apt update before installing",
         "",
-        "HARDWARE STATUS: image SHA-256 5ff7f97a25cad13bebad74d8c22d0ad3d5ae0b58dd5a0172a5533b4b7b535766",
+        "HARDWARE STATUS: predecessor image SHA-256 5ff7f97a25cad13bebad74d8c22d0ad3d5ae0b58dd5a0172a5533b4b7b535766",
         "was flashed and reached Debian 13 multi-user.target; the ext4 root",
         "mounted, serial-getty and ssh.service started, and SSH login succeeded.",
         "Serial username entry returned to the greeter because Debian's separate",
-        "login package was omitted. This candidate adds login and checks",
-        "/usr/bin/login plus /etc/pam.d/login during customization; serial login",
-        "on the rebuilt candidate still needs hardware retesting.",
+        "login package was omitted. The current candidate adds login and checks",
+        "/usr/bin/login plus /etc/pam.d/login during customization; it also",
+        "installs apt and cloud-guest-utils and enables a one-time root expansion",
+        "service. Serial login and SD-card expansion still need hardware retesting.",
     ]
     info_path = project.root / str(img.info_file)
     write_if_changed(info_path, "\n".join(lines) + "\n")
