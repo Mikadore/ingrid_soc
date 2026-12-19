@@ -85,3 +85,37 @@ the script survives kernel/U-Boot upgrades).
 with statically-linked musl output, no external sysroot
 (`bash sw/deploy/build.sh`). Zig 0.17 std API is Io-based; UIO code must be
 written against that API when hardware work starts.
+
+## Board inventory: current SD-card image (identified 2026-12-19)
+
+The card currently flashed is the **Terasic factory image** (the stock SD
+image that ships with the DE10-Nano):
+
+| Property | Value |
+|---|---|
+| Login | `root`, **empty password** (any password is accepted) |
+| Hostname | `de10-nano` |
+| Kernel | `4.1.33-ltsi-altera` (build 2017-03-30), armv7l |
+| Userland | BusyBox 1.24.1 Yocto console image, ~1.9 GB rootfs |
+| FPGA programming | legacy `/dev/fpga0` (`dd`-based GSRD flow) — **no** FPGA-manager/configfs overlay support |
+| Network | DHCP (`eth0`), MAC randomized per boot → IP changes on reboot |
+
+Current address: **192.168.1.226** (find it after a reboot by re-scanning
+the /24 for an OpenSSH 7.x banner, or pin it via a router DHCP reservation).
+
+```bash
+ssh root@192.168.1.226   # any password
+```
+
+Default-credentials cheat sheet for the common DE10-Nano SD images:
+
+| Image | Login |
+|---|---|
+| Terasic factory / Intel GSRD Yocto (this card) | `root`, no password |
+| zangman Debian v5.12 / Arch v5.13 releases | `root` / `root` |
+| zangman Debian v5.8 (older release) | `root` / `hey` |
+| Generic Arch Linux ARM | `alarm` / `alarm` |
+
+Upgrade path for our architecture (FPGA-manager overlays, modern kernel,
+configfs, Zig userspace) is the zangman Debian/Arch image or our own build —
+see the kernel/FPGA-manager sections above.
