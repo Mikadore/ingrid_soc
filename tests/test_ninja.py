@@ -201,6 +201,13 @@ class TestImageGraph:
         assert "podman run --rm -v" in content
         assert "/work/build/src/u-boot" in content
         assert "/work/image/uboot-fragment.config" in content
+        assert "/work/image/uboot-fix-dead-socfpga-guard.patch" in content
+        assert "board_spl_mmc_get_uboot_raw_sector" in Path(
+            "image/uboot-fix-dead-socfpga-guard.patch"
+        ).read_text()
+        assert "CONFIG_ARCH_SOCFPGA_GEN5" in Path(
+            "image/uboot-fix-dead-socfpga-guard.patch"
+        ).read_text()
         assert "SYS_MMCSD_RAW_MODE_U_BOOT_USE_PARTITION_TYPE=y" in Path(
             "image/uboot-fragment.config"
         ).read_text()

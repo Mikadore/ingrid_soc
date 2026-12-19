@@ -159,7 +159,7 @@ The first image configuration is decided and implemented:
 | `arm-cross-toolchain` | Debian **gcc-arm-linux-gnueabihf 14.2.0** from the pinned `ingrid-image` container, declared through the typed toolchain system (`container_tool` records, batched in-container probe). |
 | `rootfs-distribution` | **Debian 13 "trixie" armhf** from the pinned snapshot.debian.org run **20261218T204649Z** (Debian 13.8 stable; armhf verified in its `dists/trixie/Release`), minimal explicit headless package list in `config/image.py`. |
 | `rootfs-fill-method` | The rootfs tree is produced **inside the container as its real root** (uid 0), so numeric ownership, setuid modes, symlinks and device nodes are genuine; the ext4 partition is populated with **`mkfs.ext4 -d`** — no loop mounts, no host privileges. Validated read-only with `e2fsck -fn` + `debugfs`. |
-| `sd-image-first-config` | Upstream U-Boot **v2026.07** (commit `ece349ade2973e220f524ce59e59711cc919263f`) plus `image/uboot-fragment.config` to load U-Boot proper from the first MBR partition of type **0xa2**; layout: p1 type **0xa2** (4 MiB) with `u-boot-with-spl.sfp` at the partition start, p2 FAT32 (128 MiB) with zImage/DTB/`boot.scr`, p3 ext4 remainder of a 4 GiB image; U-Boot env at card offset 0x4400 (MBR gap). |
+| `sd-image-first-config` | Upstream U-Boot **v2026.07** (commit `ece349ade2973e220f524ce59e59711cc919263f`), `image/uboot-fragment.config`, and the tracked guard correction in `image/uboot-fix-dead-socfpga-guard.patch`; layout: p1 type **0xa2** (4 MiB) with `u-boot-with-spl.sfp` at the partition start, p2 FAT32 (128 MiB) with zImage/DTB/`boot.scr`, p3 ext4 remainder of a 4 GiB image; U-Boot env at card offset 0x4400 (MBR gap). |
 
 ### Boot flow grounding (verified, not assumed)
 
@@ -169,13 +169,16 @@ The first image configuration is decided and implemented:
   (`~/intelFPGA/20.1/embedded/host_tools/altera/diskutils/alt_boot_disk_util.py`:
   MBR parse, `type == 0xa2`, ≥ 256 KiB, image written at `start_sector`).
   Placing `u-boot-with-spl.sfp` on FAT alone does **not** boot.
-- U-Boot `socfpga_de10_nano_defconfig` (verified in the pinned tree) uses
-  `CONFIG_DISTRO_DEFAULTS`: it scans the SD partitions and finds our
-  `boot.scr` on the FAT partition. Its raw sector load default does not account
-  for the A2 partition start, so the project fragment enables partition-type
-  loading; SPL then reads U-Boot proper at sector `A2.start + 0x200`, matching
-  the image layout. `CONFIG_ENV_OFFSET=0x4400` lives in the MBR gap, which is
-  why partition 1 starts at sector 2048.
+- U-Boot is built from the pinned source with the official
+  `socfpga_de10_nano_defconfig`, then `image/uboot-fragment.config` is merged
+  before `olddefconfig`, and the combined `u-boot-with-spl.sfp` target is built.
+  The fragment selects the MBR partition by type `0xa2`. Its SPL hook must add
+  the padded U-Boot payload offset to that partition's start: with
+  `CONFIG_SPL_PAD_TO=0x10000`, the source formula `(CONFIG_SPL_PAD_TO * 4) /
+  512` is 512 sectors (`0x200`). Thus the expected read is LBA 2560
+  (`A2.start` 2048 + 512), not LBA 2048, where the SPL itself begins.
+  `CONFIG_ENV_OFFSET=0x4400` lives in the MBR gap, which is why partition 1
+  starts at sector 2048.
 - `boot.scr` (generated from the typed config, wrapped by `mkimage -T script`)
   loads `zImage` + the kernel DTB (`socfpga_cyclone5_de10nano.dtb`) and boots
   with `console=ttyS0,115200 root=/dev/mmcblk0p3 rootwait rw`.
@@ -185,11 +188,32 @@ The first image configuration is decided and implemented:
   has the full FPGA-manager/configfs stack per docs/05).
 
 The first hardware boot attempt reached U-Boot SPL and printed `Trying to boot
-from MMC1`, but did not reach U-Boot proper. Inspection found the SPL defconfig
-was reading the second stage from an absolute sector instead of relative to the
-A2 partition. The U-Boot configuration fragment now selects the A2 partition
-by type; the rebuilt image still needs to be flashed and tested on the board.
-Static image checks alone do not verify a hardware boot. The built DTB enables GMAC1
+from MMC1`, but did not reach U-Boot proper. The first attempted correction
+only enabled partition-type loading. Source inspection then showed why that
+was insufficient in the pinned v2026.07 source: `board.c` guarded
+`board_spl_mmc_get_uboot_raw_sector()` with undefined
+`CONFIG_TARGET_SOCFPGA_ARRIA10` / `CONFIG_TARGET_SOCFPGA_GEN5` symbols, while
+the DE10-Nano defconfig sets `CONFIG_ARCH_SOCFPGA_GEN5`. SPL consequently
+linked the weak default hook, which returns no padded-payload offset, and read
+the SPL bytes at A2's start. The Ninja U-Boot config edge now applies the
+tracked upstream guard correction before configuration/build; it is a
+repeatable, idempotent patch step against the pinned source. Rebuild evidence
+must show a strong `board_spl_mmc_get_uboot_raw_sector` in SPL and the payload
+at LBA 2560 before this image is offered for another flash. Static checks do
+not verify that the board boots; hardware status remains **not verified**
+until a fresh image reaches U-Boot proper on serial.
+
+This follows the useful sequence in
+[Zangman's U-Boot guide](https://github.com/zangman/de10-nano/blob/master/docs/Building-the-Universal-Bootloader-U-Boot.md)
+and [SD-card image guide](https://github.com/zangman/de10-nano/blob/master/docs/Building-the-SD-Card-image.md): use the DE10-Nano defconfig, build the combined SPL/U-Boot
+image, place it raw at the start of the MBR partition of type `0xa2`, then
+populate separate FAT and root partitions. Zangman's guide uses U-Boot v2021.07;
+this project pins v2026.07, so it retains that packaging and build method while
+carrying a small source compatibility fix for the newer hook guard. The first
+serial checkpoint is U-Boot proper's prompt; Linux/network checks come only
+after that checkpoint succeeds.
+
+The built DTB enables GMAC1
 with `rgmii-id` and the DE10-Nano DTS describes its KSZ9031, but the DTB has no
 `ethernet0` alias or explicit `phy-handle`/MDIO child. The pinned stmmac driver
 uses its legacy MDIO scan when no PHY handle is present. The rootfs networkd

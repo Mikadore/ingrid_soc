@@ -825,8 +825,14 @@ def _linux(
 
     # --- U-Boot --------------------------------------------------------------
     uboot_frag = k.uboot_config_fragment
+    uboot_patch = k.uboot_source_patch
     uboot_config_cmd = _container_run(project, inv, [
         "bash", "-c",
+        f"if patch --dry-run --reverse -p1 -d /work/{uboot.dest} "
+        f"< /work/{uboot_patch} >/dev/null 2>&1; then "
+        f"echo 'U-Boot SoCFPGA source fix already applied'; "
+        f"else patch --batch --forward -p1 -d /work/{uboot.dest} "
+        f"< /work/{uboot_patch}; fi && "
         f"cd /work/{k.uboot_build_dir} && "
         f"make -f /work/{uboot.dest}/Makefile O=/work/{k.uboot_build_dir} ARCH=arm "
         f"CROSS_COMPILE={k.cross_prefix} {k.uboot_defconfig} && "
@@ -838,7 +844,7 @@ def _linux(
     edges.append(NinjaEdge(
         rule="UBOOT_CONFIG",
         outputs=(k.uboot_build_dir / ".config",),
-        implicit=(_source_stamp_path(uboot), uboot_frag),
+        implicit=(_source_stamp_path(uboot), uboot_frag, uboot_patch),
         command=uboot_config_cmd,
         description=f"u-boot {k.uboot_defconfig} + fragment ({uboot_frag})",
         pool=POOL_KBUILD,
@@ -847,7 +853,7 @@ def _linux(
         rule="UBOOT_BUILD",
         outputs=(k.uboot_build_dir / k.uboot_target,),
         inputs=(k.uboot_build_dir / ".config",),
-        implicit=(_source_stamp_path(uboot),),
+        implicit=(_source_stamp_path(uboot), uboot_patch),
         command=make_cmd(uboot.dest, k.uboot_build_dir, k.uboot_target),
         description=f"u-boot {k.uboot_target} (SPL + U-Boot, SoC BootROM image)",
         pool=POOL_KBUILD,
@@ -1175,6 +1181,7 @@ def _write_image_info(project: ProjectConfig, inv) -> None:
         f"kernel release: {_kernel_release(project)}",
         f"kernel defconfig: {k.kernel_defconfig} + {k.kernel_config_fragment}",
         f"uboot defconfig: {k.uboot_defconfig} + {k.uboot_config_fragment}",
+        f"uboot source fix: {k.uboot_source_patch} (SoCFPGA raw MMC offset hook)",
         "",
         "[debian]",
         f"codename: {img.debian.codename} ({img.debian.release_version} stable at pin time)",
@@ -1196,8 +1203,9 @@ def _write_image_info(project: ProjectConfig, inv) -> None:
         " (hash/keys from ingrid.local.toml; never stored here)",
         "",
         "HARDWARE STATUS: the earlier flashed image reached U-Boot SPL but stalled",
-        "before U-Boot proper. This build selects U-Boot proper from the A2",
-        "partition; it still needs a fresh flash and hardware boot verification.",
+        "before U-Boot proper. This build includes the corrected SPL offset hook",
+        "and places U-Boot proper at A2.start + 512 sectors. Hardware boot remains",
+        "unverified until a fresh flash reaches U-Boot proper on the board.",
     ]
     info_path = project.root / str(img.info_file)
     write_if_changed(info_path, "\n".join(lines) + "\n")

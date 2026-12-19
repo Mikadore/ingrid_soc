@@ -171,6 +171,7 @@ class LinuxFlowConfig:
     uboot_defconfig: str = "socfpga_de10_nano_defconfig"
     uboot_target: str = "u-boot-with-spl.sfp"
     uboot_config_fragment: PurePosixPath = _P("image/uboot-fragment.config")
+    uboot_source_patch: PurePosixPath = _P("image/uboot-fix-dead-socfpga-guard.patch")
     cross_prefix: str = "arm-linux-gnueabihf-"  # provided by the container
     kernel_defconfig: str = "socfpga_defconfig"
     kernel_config_fragment: PurePosixPath = _P("image/kernel-fragment.config")
