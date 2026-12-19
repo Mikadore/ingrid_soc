@@ -122,6 +122,40 @@ Key points relevant to our architecture:
   device + read/write registers, `epoll`/`read()` on the UIO fd for IRQs.
   (Detailed in docs/05 when the HPS image is built.)
 
+## JTAG / USB-Blaster II bring-up (verified on hardware 2026-12-19)
+
+The DE10-Nano's onboard USB-Blaster II enumerates as `09fb:6810` (sometimes
+`09fb:6010` "DE-SoC" after re-enumeration). Without a udev rule the device
+node is `root:root 0660` and the user-level `jtagd` cannot open it — Quartus
+reports "No JTAG hardware available".
+
+Fix (already installed on this host):
+
+```bash
+sudo toolchain/install-jtag-udev.sh   # installs toolchain/60-altera-usb-blaster.rules
+                                      # + udevadm reload/trigger
+```
+
+Verified result:
+
+```
+$ jtagconfig
+1) DE-SoC [1-3]
+  4BA00477   SOCVHPS              # ARM Cortex-A9 HPS JTAG TAP
+  02D020DD   5CSEBA6(.|ES)/5CSEMA6/..   # Cyclone V fabric TAP
+$ quartus_pgm -l
+1) DE-SoC [1-3]
+```
+
+Programming the fabric from the host (SOFA→SOF over JTAG):
+
+```bash
+source toolchain/env-quartus.sh
+quartus_pgm -m jtag -o "p;quartus/build/output_files/ingrid_smoke.sof"
+```
+
+(Only do this with explicit approval — it reconfigures the FPGA fabric.)
+
 ## Untested / blocked items (do not trust until re-verified)
 
 - ~~Everything under `quartus/` and `platform/`~~ — the headless **Quartus
