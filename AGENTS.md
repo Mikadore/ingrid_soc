@@ -2,10 +2,14 @@
 
 ## GitHub workflow
 
-- Do project work on feature branches and submit it through pull requests; do
-  not commit directly to the default branch. Continue on an existing PR branch
-  when the task belongs to that PR. For new work, use the `codex/` branch
-  prefix unless the user specifies another name.
+- Do all repository work, including documentation-only changes, on feature
+  branches and submit it through pull requests; do not commit or push directly
+  to the default branch. Continue on an existing PR branch when the task
+  belongs to that PR. For new work, use the `codex/` branch prefix unless the
+  user specifies another name.
+- Rebase feature branches onto the latest base branch and use the PR rebase
+  merge method (`gh pr merge --rebase`). Do not create merge commits unless a
+  Git emergency requires one; document the reason when that exception applies.
 - Use the `gh` CLI to inspect, create, and update pull requests. Keep PR titles
   and descriptions current with the branch contents and verified results.
 - When `agent-run` is configured, prefer `agent-run git ...` and
