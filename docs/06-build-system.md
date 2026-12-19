@@ -272,8 +272,9 @@ on this board, while serial password login remains pending the corrected image.
 `build/image/ingrid-de10-nano-sd.img` (4 GiB) + `build/image/image-info.txt`
 (typed provenance: exact source commits, snapshot URL, package list, tool
 versions, layout).  Rootfs contents: minimal headless Debian (systemd, SSH,
-networkd+resolved DHCP, serial getty, apt pointed at deb.debian.org with the
-build pin recorded), the 6.18.68 kernel + matching modules
+networkd+resolved DHCP, serial getty, and an APT source list pointing at
+deb.debian.org with the build pin recorded; the `apt` executable is not
+installed), the 6.18.68 kernel + matching modules
 (`/lib/modules`, depmod'ed), i2c-tools/dtc/u-boot-tools/busybox for FPGA
 bring-up.  Nothing is flashed to any physical card by the build.
 
