@@ -47,6 +47,9 @@ license.dat
 *.fst
 *.wdb
 
+# Quartus smoke project build products
+quartus/build/
+
 # Old project archive (large; kept locally, not committed)
 old-stuff/
 

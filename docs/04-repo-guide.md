@@ -19,14 +19,20 @@ docs/                    this documentation set
 old-stuff/               original ingrid/ingsoc/ingrid-new — untouched
 ```
 
-## Proven commands (run today, all passing)
+## Proven commands (all passing)
 
 ```bash
 make setup          # uv sync env/ + version report
-make test-verilator # 5 cocotb tests over Verilator 5.054 (blinky, AXI4-Lite, AXI4 mem)
+make test-verilator # 5 cocotb tests over Verilator 5.054
+make test-questa    # the same 5 tests under Questa-Altera Starter 2025.2
 make test-sw        # build RV32I bare-metal hello + run under qemu-system-riscv32
-make test           # both of the above
+make test           # verilator + sw (questa runs separately; see below)
+make -C quartus bitstream   # headless Quartus compile -> SOF -> RBF
 ```
+
+Vendor toolchain env: `source toolchain/env-quartus.sh` (Quartus/Questa on PATH
++ `SALT_LICENSE_SERVER`). `make test-questa` and the `quartus` Makefile call
+it implicitly through the environment.
 
 See docs/02-toolchain-research.md for the full tested/pending matrix and
 docs/03-manual-actions.md for the single manual step (Quartus download).
@@ -118,10 +124,10 @@ Key points relevant to our architecture:
 
 ## Untested / blocked items (do not trust until re-verified)
 
-- Everything under `quartus/` and `platform/` — the Tcl flow is written and
-  reviewed but **has not executed** (Quartus not yet installed). Expected
-  first-run issues: qsys component naming in 25.1, missing Perl/lib deps on
-  Fedora 44, `quartus_cpf` RBF flag syntax differences between versions.
+- ~~Everything under `quartus/` and `platform/`~~ — the headless **Quartus
+  compile flow is now verified working** (SOF + RBF, 2026-12-19). Still
+  untested: `platform/` (qsys-script HPS generation — component names must be
+  confirmed against 25.1's HPS IP), and compiling the old 23.1 BRAM IP.
 - LED pin `W15` from the old project — verify against the DE10-Nano manual
   before wiring real I/O.
 - Questa-Altera Starter simulation of cocotb 2.x on this machine — historically

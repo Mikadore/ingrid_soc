@@ -56,8 +56,10 @@ Legend: ✅ tested working · 🟡 partially tested · 📄 documented, untested
 | Zig 0.17.1 cross → `arm-linux-gnueabihf -mcpu cortex_a9` (static musl) | ✅ | built `sw/deploy/build/ingrid-deploy`; same source builds+runs natively |
 | cocotb 2.0.1 on Python ≥3.14 | ❌ | hard version cap (`requires-python >=3.12,<3.14` now pinned in env/pyproject.toml) |
 | Reusing host-generated `sim_build/` inside a container | ❌ | baked absolute paths; wipe `sim_build/` when switching host↔container |
-| Quartus Lite 25.1std Linux install on Bazzite (Fedora 44) | 📄 | download gated; not yet installed |
-| Questa-Altera Starter (25.1 bundle) + cocotb 2.x 64-bit Python | 📄 | expected to work; must be tested after install (old data point: Questa-Intel Starter 64 2024.1 + cocotb 1.9.2 worked) |
+| Quartus Prime Lite 25.1std Linux install on Bazzite (Fedora 44) | ✅ | installed via SFX .run installers at `~/altera_lite/25.1std`; `quartus_sh --version` = 25.1std.0 Build 1129 |
+| Questa-Altera Starter 2025.2 + cocotb 2.0.1 64-bit Python | ✅ | all 5 smoke tests pass under Questa (`make test-questa`); SALT licensing works with a node-locked `.dat` |
+| Headless Quartus compile → SOF → RBF (Cyclone V 5CSEBA6U23I7) | ✅ | `make -C quartus bitstream`: full compile 39 s, 0 errors, positive timing slack; `quartus_cpf -c in.sof out.rbf` produces a valid RBF |
+| Questa 2025.2 licensing mechanics | ✅ verified | reads `SALT_LICENSE_SERVER` only (ignores `LM_LICENSE_FILE`); no license server for node-locked uncounted licenses; HOSTID on the `INCREMENT` line is strict |
 | Quartus 23.1-generated IP simulated in Questa 25.x | 📄 | historically worked in one direction (23.1 libs + Questa 2024.1); reverse direction untested |
 | Lite 25.1 synthesizing the 23.1 BRAM IP (`ingsoc/ip/bram`) | 📄 | re-generate the IP under 25.1 instead (recommended) |
 | Quartus inside Podman container | 📄 | recipe prepared (`toolchain/Containerfile.quartus`, not yet built) |

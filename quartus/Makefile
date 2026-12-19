@@ -21,16 +21,16 @@ check:
 
 # create .qpf/.qsf then run the full compile (syn/fit/asm/sta), headless
 bitstream: check
-	$(QSH) -t scripts/create_project.tcl -project $(PROJ) -device $(DEVICE)
-	$(QSH) --flow compile $(PROJ)
-	@ls -la $(PROJ).sof
+	$(QSH) -t scripts/create_project.tcl -device $(DEVICE)
+	$(QSH) --flow compile build/ingrid_smoke
+	@ls -la build/output_files/ingrid_smoke.sof
 	@$(MAKE) --no-print-directory rbf
 
 # SOF -> RBF for HPS FPGA-manager runtime loading
+# (quartus_cpf 25.1 uses the plain two-argument convert syntax)
 rbf: check
-	$(CPF) -c --device $(DEVICE) --bitstream_compression off \
-		-o $(PROJ).rbf $(PROJ).sof
-	@ls -la $(PROJ).rbf
+	$(CPF) -c build/output_files/ingrid_smoke.sof build/ingrid_smoke.rbf
+	@ls -la build/ingrid_smoke.rbf
 
 clean:
 	rm -rf build
