@@ -1,0 +1,16 @@
+From: Ingrid SoC project
+Subject: [PATCH] arm: socfpga: use architecture symbols for raw MMC offset hook
+
+Upstream U-Boot v2026.07 guards this hook with CONFIG_TARGET_SOCFPGA_* symbols,
+which are not defined by the DE10-Nano defconfig. Use the actual ARCH symbols
+so SPL adds the padded U-Boot payload offset to the A2 partition start.
+
+Reference: https://www.mail-archive.com/u-boot%40lists.u-boot-project.org/msg01705.html
+
+--- a/arch/arm/mach-socfpga/board.c
++++ b/arch/arm/mach-socfpga/board.c
+@@ -214,2 +214,2 @@
+-#if (defined(CONFIG_TARGET_SOCFPGA_ARRIA10) || \
+-     defined(CONFIG_TARGET_SOCFPGA_GEN5)) && defined(CONFIG_XPL_BUILD)
++#if (defined(CONFIG_ARCH_SOCFPGA_ARRIA10) || \
++     defined(CONFIG_ARCH_SOCFPGA_GEN5)) && defined(CONFIG_XPL_BUILD)

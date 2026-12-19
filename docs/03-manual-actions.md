@@ -40,27 +40,24 @@ Quartus Lite itself needs none, and the open-source stack needs none.
   node-locked uncounted licenses require no `lmgrd`/vendor daemon.
   `SALT_LICENSE_SERVER` just points at the `.dat` file path.
 - **Host-ID binding is strict**: only the `HOSTID=` on the `INCREMENT` line
-  counts. The header's "Companion ID" entries are informational — a license
-  issued for NIC `c0180385345a` (Bazzite Laptop) will NOT check out on a
-  machine whose FlexNet host IDs are `f02f74d1aedc` (desktop wired) /
-  `96a756efa4c6` (desktop wifi). Use
+  counts. The header's "Companion ID" entries are informational. Use
   `questa_fse/linux_x86_64/lmutil lmhostid` to list the IDs Questa sees.
 - SALT accepts the portal `.dat` as-is (BOM/CRLF included), but
   `toolchain/setup-license.sh` normalizes it anyway (strips BOM, CRLF, and
   the placeholder `DAEMON` line).
 
-### Current status / required action
+### Current status / environment setup
 
-- `vsim -version` and license *discovery* work on this desktop; actual
-  **design-load license checkout fails with "Invalid host"** because the
-  renewed license (issued 29-Nov-2026, expires 29-Nov-2027) covers only the
-  laptop's NIC.
-- **Fix: reissue the license on the Altera licensing portal, adding this
-  desktop's NIC `f02f74d1aedc`** (primary or companion) → download the new
-  `.dat` → `toolchain/setup-license.sh <new-file>` → re-run
-  `make test-questa`. Alternatively, run Questa on the laptop.
-- The Questa runner path is **implemented** (`sim/run_tests.py --sim questa`,
-  wired to `make test-questa`) — it is only the host-ID that is pending.
+- Verified on this desktop on 2026-12-19: after sourcing
+  `toolchain/env-quartus.sh`, the installed node-locked license checked out
+  successfully and `uv run ingrid test smoke --sim questa` passed all five
+  cocotb simulation targets, including the RV64 ALU and decoder tests.
+- The CLI requires `SALT_LICENSE_SERVER` in its invoking environment. A fresh
+  shell that has not sourced `toolchain/env-quartus.sh` will report Questa as
+  blocked even though the simulator and license file are installed. The
+  legacy `LM_LICENSE_FILE` variable alone is not sufficient.
+- The Questa runner path is implemented through the generated Ninja graph and
+  serializes licensed runs through the single-slot `questa` pool.
 - **Renewal deadline: 29-Nov-2027.** Without a valid license, Questa Starter
   refuses to run (no grace period).
 
@@ -79,6 +76,10 @@ Then point the repo at it:
 ```bash
 export QUARTUS_ROOTDIR=/var/data/ingrid-tools/quartus-lite-25.1/quartus
 ```
+
+(The install script in `toolchain/install-quartus.sh` automates this once the
+tar is present. The `ingrid` CLI also auto-discovers the vendor-default
+`~/altera_lite/<ver>/quartus` install location.)
 
 (The install script in `toolchain/install-quartus.sh` automates this once the
 tar is present.)
@@ -100,10 +101,15 @@ for Lite.
 ## 3. Nothing else
 
 - Verilator 5.054 — installed (brew). ✅
-- cocotb 2.0.1 / cocotbext-axi 0.1.28 — installed (`make setup`). ✅
+- Ninja 1.13 — installed (distro). ✅ (executes the generated graph)
+- cocotb 2.0.1 / cocotbext-axi 0.1.28 — installed (`uv sync`). ✅
 - xPack riscv-none-elf-gcc 15.2.0-1 — installed (`toolchain/`). ✅
 - QEMU riscv32 10.2.2 — installed (brew). ✅
 - Zig 0.17.1 — installed (`toolchain/install-zig.sh`). ✅
+- `mkimage` — **missing**; install Fedora `uboot-tools` (or build the
+  fetched U-Boot host tools). Policy: never copy it into the SoC EDS
+  install tree (`~/intelFPGA/20.1/embedded` on this host is missing its
+  `host_tools/altera/mkimage` anyway — that is fine and expected).
 - Podman image `ingrid-oss` — built and validated (`toolchain/Containerfile.oss`). ✅
 
 ## Red flags to watch during the Quartus install on Bazzite

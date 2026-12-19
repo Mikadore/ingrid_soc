@@ -42,8 +42,9 @@ is dated — any modern kernel works with the options above.
 
 ## Runtime FPGA programming flow (from Linux, no reboot)
 
-1. Compile design → `.sof` (headless: `make -C quartus bitstream`).
-2. Convert: `quartus_cpf -c -o design.rbf design.sof` (wired as `make -C quartus rbf`).
+1. Compile design → `.sof` (headless: `uv run ingrid build soc`).
+2. Convert: `quartus_cpf -c design.sof design.rbf` (the `rbf` ninja target,
+   wired into `ingrid build soc`).
 3. Device tree overlay `design.dtso` targeting `/soc/base_fpga_region` with
    `firmware-name = "design.rbf";` (+ `#address-cells/#size-cells = <1>`).
    Compile: `dtc -O dtb -o design.dtbo -b 0 -@ design.dtso`.
@@ -72,12 +73,16 @@ the script survives kernel/U-Boot upgrades).
   home of the first control registers; final address comes from the Platform
   Designer system we generate.
 
-## Boot medium layout (SD card, from zangman guide)
+## Boot medium layout (implemented — see docs/06)
 
-- p1: FAT — `u-boot-with-spl.sfp`, `zImage`, `socfpga.dtb`, `u-boot.scr`,
-  optionally `soc_system.rbf` for boot-time FPGA load.
-- p2: ext4 rootfs (Debian or Arch ARM per guide, or a minimal custom rootfs
-  with our Zig tooling).
+The source-built image implements the Cyclone V BootROM requirements
+(verified against Intel SoC EDS 20.1 `alt-boot-disk-util`, not just the
+guide): MBR with one partition of type 0xa2 carrying `u-boot-with-spl.sfp`
+raw at its start, a FAT32 partition with `zImage`/DTB/`boot.scr`, and an
+ext4 rootfs.  U-Boot env sits at card offset 0x4400 (defconfig
+`CONFIG_ENV_OFFSET`), in the MBR gap.  Layout constants live in
+`src/ingrid_soc/config/image.py`; the build is
+`uv run ingrid build sd-image` (docs/06).
 
 ## Zig cross-compilation (validated)
 
@@ -85,3 +90,37 @@ the script survives kernel/U-Boot upgrades).
 with statically-linked musl output, no external sysroot
 (`bash sw/deploy/build.sh`). Zig 0.17 std API is Io-based; UIO code must be
 written against that API when hardware work starts.
+
+## Board inventory: current SD-card image (identified 2026-12-19)
+
+The card currently flashed is the **Terasic factory image** (the stock SD
+image that ships with the DE10-Nano):
+
+| Property | Value |
+|---|---|
+| Login | `root`, **empty password** (any password is accepted) |
+| Hostname | `de10-nano` |
+| Kernel | `4.1.33-ltsi-altera` (build 2017-03-30), armv7l |
+| Userland | BusyBox 1.24.1 Yocto console image, ~1.9 GB rootfs |
+| FPGA programming | legacy `/dev/fpga0` (`dd`-based GSRD flow) — **no** FPGA-manager/configfs overlay support |
+| Network | DHCP (`eth0`), MAC randomized per boot → IP changes on reboot |
+
+Current address: **192.168.1.226** (find it after a reboot by re-scanning
+the /24 for an OpenSSH 7.x banner, or pin it via a router DHCP reservation).
+
+```bash
+ssh root@192.168.1.226   # any password
+```
+
+Default-credentials cheat sheet for the common DE10-Nano SD images:
+
+| Image | Login |
+|---|---|
+| Terasic factory / Intel GSRD Yocto (this card) | `root`, no password |
+| zangman Debian v5.12 / Arch v5.13 releases | `root` / `root` |
+| zangman Debian v5.8 (older release) | `root` / `hey` |
+| Generic Arch Linux ARM | `alarm` / `alarm` |
+
+Upgrade path for our architecture (FPGA-manager overlays, modern kernel,
+configfs, Zig userspace) is the zangman Debian/Arch image or our own build —
+see the kernel/FPGA-manager sections above.

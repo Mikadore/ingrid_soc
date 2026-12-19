@@ -3,14 +3,25 @@
 ## What's in this repo
 
 ```
-Makefile                 top-level entry points (setup/test/test-verilator/test-sw/...)
-env/pyproject.toml       pinned cocotb environment (uv)
+pyproject.toml           single uv project: ingrid CLI + cocotb env (python 3.12/3.13)
+src/ingrid_soc/          the typed build system package (see docs/06)
+  config/                  board/filesets/sources/decisions/project (dataclasses)
+    maps.py                declarative local register map; no HPS base assumed
+  mapgen.py                generated SystemVerilog/C views of the local map
+  tools/                   tool specs + resolution order + version probing
+  ninja/                   manifest model, emitter, graph generator
+  sim/runner.py            cocotb runner (port of the old sim/run_tests.py)
+  cli.py                   Typer CLI (doctor/graph/build/test/sources/...)
+tests/                   pytest: config, tools, ninja graph, CLI behavior
+build/                   generated build.ninja + stamps/logs (disposable, git-ignored)
 rtl/                     smoke-test RTL
   smoke_blinky.sv          counter/LED (Verilator+cocotb sanity)
   smoke_axil_periph.sv     AXI4-Lite register block (ID/SCRATCH/COUNT/CTRL)
   smoke_axi_mem.sv         AXI4 slave RAM with W-backpressure + variable R latency
   de10_nano_blinky.sv      board-facing top matching the ported pin constraints
-sim/                     cocotb testbenches + run_tests.py (per-test independent filesets)
+Bender.yml                 ordered HDL source sets; Bender.lock pins HDL dependencies
+  ingrid/                  native RV64 core components (see rtl/ingrid/README.md)
+sim/                     cocotb testbenches + run_tests.py (thin wrapper)
 quartus/                 headless Quartus project scripts + ported SDC/pins
 platform/                Platform Designer (Qsys) HPS Tcl skeleton
 sw/                      bare-metal RISC-V software (hello) + bin2hex tool
@@ -21,34 +32,41 @@ old-stuff/               original ingrid/ingsoc/ingrid-new — untouched
 
 ## Proven commands (all passing)
 
+The workflow is `uv run ingrid ...` (docs/06). The old handwritten
+Makefiles are retired; every entry point now goes through the generated
+Ninja graph:
+
 ```bash
-make setup          # uv sync env/ + version report
-make test-verilator # 5 cocotb tests over Verilator 5.054
-make test-questa    # the same 5 tests under Questa-Altera Starter 2025.2
-make test-sw        # build RV32I bare-metal hello + run under qemu-system-riscv32
-make test           # verilator + sw (questa runs separately; see below)
-make -C quartus bitstream   # headless Quartus compile -> SOF -> RBF
+uv sync                          # python env (uv): cocotb 2.0.1, typer, rich
+toolchain/install-bender.sh      # pinned Bender in ignored build/tools/
+uv run ingrid doctor             # per-target dependency report (versions, paths, blockers)
+uv run ingrid test               # Bender/Verilator lint + cocotb tests + QEMU sw run
+uv run ingrid test smoke --sim questa   # cocotb tests under licensed Questa-Altera Starter
+uv run ingrid build firmware     # RV32 hello (elf/dis/bin/hex) + Zig HPS cross-build
+uv run ingrid build soc          # headless Quartus compile -> SOF -> RBF
 ```
 
-Vendor toolchain env: `source toolchain/env-quartus.sh` (Quartus/Questa on PATH
-+ `SALT_LICENSE_SERVER`). `make test-questa` and the `quartus` Makefile call
-it implicitly through the environment.
+Vendor toolchain env: `source toolchain/env-quartus.sh` (Quartus/Questa on
+PATH + `SALT_LICENSE_SERVER`). The CLI also auto-discovers the
+vendor-default install locations (`~/altera_lite/<ver>/...`) and honors
+`QUARTUS_ROOTDIR`/`QUESTA_HOME`/`INGRID_TOOL_*` env overrides (docs/06).
 
-See docs/02-toolchain-research.md for the full tested/pending matrix and
-docs/03-manual-actions.md for the single manual step (Quartus download).
+See docs/02-toolchain-research.md for the full tested/pending matrix,
+docs/03-manual-actions.md for the single manual step (Quartus download),
+and docs/06-build-system.md for the build-system architecture.
 
 Once Quartus is installed and `QUARTUS_ROOTDIR` is set:
 
 ```bash
-make bitstream            # headless compile of de10_nano_blinky -> SOF -> RBF
-make generate-platform    # qsys-script + qsys-generate of the minimal HPS system
-make test-questa          # (to be added) cocotb over Questa-Altera Starter
+uv run ingrid build soc           # headless compile of de10_nano_blinky -> SOF -> RBF
+uv run ingrid graph soc           # shows the QSys/HPS platform target and its blockers
 ```
 
 ## cocotb/Verilator flow notes (hard-won API details)
 
-- `sim/run_tests.py` builds each test with its own minimal fileset in its own
-  `sim_build/<dut>/` directory and always rebuilds (cheap, avoids staleness).
+- Ninja asks Bender for each ordered HDL fileset; the cocotb runner builds
+  each test in its own `sim_build/<dut>/` directory and always rebuilds
+  (cheap, avoids staleness).
 - Verilator build args: `-Wno-fatal --timing` (timing is needed for
   `always @(posedge)` style RTL; -Wno-fatal keeps lint noise non-fatal until
   the code is cleaned deliberately).
@@ -63,22 +81,24 @@ make test-questa          # (to be added) cocotb over Questa-Altera Starter
 
 ## Porting the old work (recommended order)
 
-1. **RTL skeleton**: copy `old-stuff/ingsoc/src/ingrid/rtl/{common,ingrid_regfile,ingrid_alu}.sv`
-   into `rtl/ingrid/` as the first "real" ingrid modules. Port
-   `old-stuff/ingrid/mdl.sv` as `rtl/ingrid/reference/mdl.sv` for use as a
-   scoreboard model in cocotb tests.
-2. **Tests**: port `old-stuff/ingrid-new/src/tb/test_riscv_alu.py`,
-   `test_riscv_register_file.py`, `test_riscv_memory.py` (good quality) and
-   adapt to cocotb 2.x (see API deltas in docs/02). The old fetch test failure
-   (`test_pc_fetch_cycle`) was a DUT bug, not tooling.
-3. **Memory**: decide between plain-synthesizable BRAM (like
-   `ingrid-new/riscv_memory.sv`) and Quartus BRAM IP (like `ingsoc`). For
-   dual-processor access (RISC-V + HPS) we will need true dual-port BRAM —
-   either hand-rolled (Verilator-friendly) or Intel `ram:tp` IP (HPS-only).
-   Recommendation: hand-rolled for the core, Intel IP only where HPS
-   integration demands it.
-4. Do **not** port: edalize flows, the `pybuild` config, `modelsim.ini`,
-   `verilog_libs/` (recompile per Quartus install), any build artifacts.
+1. **RV64 conversion** — the core, architectural PC/registers, ALU,
+   immediates, and RAM datapath use XLEN; instruction encoding and external
+   address widths are separate. Directed cocotb ALU/decoder checks cover RV64
+   shifts, word sign extension, loads, and stores. The core is still not
+   integrated with the synchronous RAM; see `docs/07`.
+2. **Close the core/memory latency contract** with a small controller or
+   pipeline stage and add architectural execution tests. Do not insert a cache
+   as a shortcut for the one-cycle RAM read.
+3. **Add privilege behavior only after its contract is agreed:** traps, CSRs,
+   misalignment exceptions, and interrupts remain absent. The local register
+   map generator does not decide the HPS/global memory map.
+4. **Verify synthesis and hardware in stages:** Quartus RAM inference and
+   read-during-write, then a confirmed Platform Designer revision, then FPGA
+   programming and a real board boot. Static image and RTL checks do not
+   establish hardware behavior.
+5. Keep caches and RISC-V Linux execution in the documented roadmap; the
+   current Debian image is for the HPS ARM cores. Do **not** port edalize,
+   `pybuild`, `modelsim.ini`, `verilog_libs/`, or build artifacts.
 
 ## HPS Linux integration notes (from zangman guide, verified current 2026)
 
@@ -92,8 +112,8 @@ Key points relevant to our architecture:
   rebuild U-Boot to change the design.
 - **Runtime FPGA reconfiguration from Linux (FPGA manager)**:
   1. MSEL switches all ON (so BootROM doesn't consume the config image).
-  2. Generate `.rbf` from the `.sof` (`quartus_cpf` — wired up in
-     `quartus/Makefile` `rbf` target once Quartus exists).
+  2. Generate `.rbf` from the `.sof` (`quartus_cpf` — the `rbf` target of the
+     generated Ninja graph, part of `ingrid build soc`).
   3. Copy `.rbf` + a small device-tree overlay (`.dtbo`) setting
      `firmware-name` under `/soc/base_fpga_region` to `/lib/firmware`.
   4. Apply via configfs: `mkdir /config/device-tree/overlays/<name>`;
@@ -121,6 +141,40 @@ Key points relevant to our architecture:
   FPGA→HPS interrupt lines appear as UIO IRQs. Zig tooling will mmap UIO
   device + read/write registers, `epoll`/`read()` on the UIO fd for IRQs.
   (Detailed in docs/05 when the HPS image is built.)
+
+## JTAG / USB-Blaster II bring-up (verified on hardware 2026-12-19)
+
+The DE10-Nano's onboard USB-Blaster II enumerates as `09fb:6810` (sometimes
+`09fb:6010` "DE-SoC" after re-enumeration). Without a udev rule the device
+node is `root:root 0660` and the user-level `jtagd` cannot open it — Quartus
+reports "No JTAG hardware available".
+
+Fix (already installed on this host):
+
+```bash
+sudo toolchain/install-jtag-udev.sh   # installs toolchain/60-altera-usb-blaster.rules
+                                      # + udevadm reload/trigger
+```
+
+Verified result:
+
+```
+$ jtagconfig
+1) DE-SoC [1-3]
+  4BA00477   SOCVHPS              # ARM Cortex-A9 HPS JTAG TAP
+  02D020DD   5CSEBA6(.|ES)/5CSEMA6/..   # Cyclone V fabric TAP
+$ quartus_pgm -l
+1) DE-SoC [1-3]
+```
+
+Programming the fabric from the host (SOFA→SOF over JTAG):
+
+```bash
+source toolchain/env-quartus.sh
+quartus_pgm -m jtag -o "p;quartus/build/output_files/ingrid_smoke.sof"
+```
+
+(Only do this with explicit approval — it reconfigures the FPGA fabric.)
 
 ## Untested / blocked items (do not trust until re-verified)
 

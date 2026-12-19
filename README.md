@@ -3,21 +3,32 @@
 Reborn workspace for the `ingrid` custom RISC-V processor targeting the
 Terasic DE10-Nano (Cyclone V SoC, 5CSEBA6U23I7).
 
-- Docs index: `docs/01`–`04` (audit of old work, toolchain research + compat
-  matrix, manual actions required, repo guide + porting plan + HPS notes).
+- Docs index: `docs/01`–`07` (audit of old work, toolchain research +
+  compat matrix, manual actions required, repo guide + porting plan,
+  HPS Linux notes, build system, and RV64 architecture roadmap).
 - The previous iterations live untouched in `old-stuff/`.
 
 ## Quick start (open-source flow — all working today)
 
 ```bash
-make setup          # python env (uv): cocotb 2.0.1, cocotbext-axi 0.1.28
-make test-verilator # 5 cocotb tests over Verilator 5.054
-make test-sw        # RV32I bare-metal hello built by xPack GCC 15.2 + run in QEMU
-make test           # everything above
+uv sync                                # python env (uv): cocotb 2.0.1, typer, rich
+toolchain/install-bender.sh           # pinned HDL dependency/source-set manager (cargo)
+uv run ingrid doctor                   # tool/dependency report (required vs optional)
+uv run ingrid test                     # Bender/Verilator lint + cocotb tests + QEMU sw run
+uv run ingrid test smoke --sim questa  # cocotb tests under Questa (license-gated)
+uv run ingrid build firmware           # RV32 bare-metal hello + Zig HPS userspace cross-build
 ```
+Requirements: `uv`, `ninja`, `verilator`, `qemu-system-riscv32` — already
+installed on this host; the xPack RISC-V GCC and Zig are vendored under
+`toolchain/`. Bender 0.31.0 is installed into ignored `build/tools/` by the
+script above. Python remains the typed build configuration and Ninja executes
+the graph; Bender supplies the ordered HDL source sets. See `docs/06` and
+`docs/07`.
 
-Requirements: `uv`, `verilator` (brew), `qemu-system-riscv32` (brew) — already
-installed on this host; vendored RISC-V gcc lives in `toolchain/`.
+The RTL core is native RV64: `XLEN=64`, 32-bit instruction encoding, and
+`ADDR_WIDTH=32` are separate. The RV32 firmware smoke program and Zig HPS
+userspace build remain separate workflows. The core is not yet integrated
+with the synchronous RAM; see [the RV64 architecture notes](docs/07-rv64-architecture.md).
 
 ## Vendor flow (one manual download required)
 
@@ -26,12 +37,35 @@ See `docs/03-manual-actions.md` for the exact product/version/URL, then:
 
 ```bash
 ./toolchain/install-quartus.sh     # headless install from the downloaded tar
-export QUARTUS_ROOTDIR=/var/data/ingrid-tools/quartus-lite-25.1std/quartus
-make bitstream                     # headless compile -> SOF -> RBF
-make generate-platform             # qsys-script HPS system generation
+source toolchain/env-quartus.sh    # QUARTUS_ROOTDIR/QUESTA_HOME + SALT license env
+uv run ingrid build soc            # headless Quartus compile -> SOF -> RBF (via ninja)
+uv run ingrid graph soc            # QSys/HPS platform target + its blockers
 ```
+
+Programming the fabric over JTAG stays an explicit manual step (docs/04);
+nothing in the CLI ever flashes or deploys implicitly.
+
+## Source-built SD image (builds; hardware boot remains unverified)
+
+```bash
+uv run ingrid sources fetch linux            # pinned v6.18.68 (mirror-aware)
+uv run ingrid sources fetch uboot            # pinned v2026.07
+sudo toolchain/install-qemu-binfmt.sh        # one-time armhf binfmt (reversible)
+uv run ingrid build linux                    # U-Boot + kernel + modules
+uv run ingrid build sd-image                 # + Debian rootfs + image file
+uv run ingrid graph image                    # introspection + blockers
+```
+
+The image builds **from pinned sources** into `build/image/ingrid-de10-nano-sd.img`;
+first-boot credentials come from the git-ignored `ingrid.local.toml` (see
+docs/06 — no shared default password is ever baked in).  Flashing a physical
+card stays an explicit manual step (`ingrid deploy` is an honest stub). Static
+image validation does not establish a DE10-Nano boot; no hardware boot has
+been performed.
 
 ## Layout
 
-See `docs/04-repo-guide.md` for the full tree, cocotb API notes, and the
-plan for porting the surviving RTL/testbench parts of the old projects.
+See `docs/04-repo-guide.md` for the full tree and `docs/06-build-system.md`
+for the Python/Ninja architecture, tool discovery order, and the list of
+open configuration decisions (kernel pin, cross toolchain, rootfs, QSys/HPS
+revision one).

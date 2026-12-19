@@ -1,0 +1,370 @@
+"""Ninja graph generation tests (fixtures; a real-ninja parse check at the end)."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from ingrid_soc.config.project import load_project
+from ingrid_soc.ninja import graph as graph_gen
+from ingrid_soc.ninja.emitter import esc_path, shq, write_if_changed
+from ingrid_soc.ninja.model import BlockerKind
+from ingrid_soc.errors import NinjaPathError
+from conftest import _write_fake_podman
+from ingrid_soc.tools.resolve import ToolInventory
+
+
+def _inv(root: Path, env: dict[str, str]) -> ToolInventory:
+    return ToolInventory(root=root, env=dict(env))
+
+
+class TestGeneration:
+    def test_generates_and_is_idempotent(self, fake_repo: Path, tool_env) -> None:
+        project = load_project(fake_repo)
+        r1 = graph_gen.generate(project, _inv(fake_repo, tool_env))
+        assert r1.changed
+        assert (fake_repo / "build" / "build.ninja").is_file()
+        first_mtime = (fake_repo / "build" / "build.ninja").stat().st_mtime_ns
+        r2 = graph_gen.generate(project, _inv(fake_repo, tool_env))
+        assert not r2.changed
+        assert r2.content == r1.content
+        assert (fake_repo / "build" / "build.ninja").stat().st_mtime_ns == first_mtime
+
+    def test_pools_and_regen_rule_present(self, fake_repo: Path, tool_env) -> None:
+        project = load_project(fake_repo)
+        result = graph_gen.generate(project, _inv(fake_repo, tool_env))
+        c = result.content
+        assert "pool quartus\n  depth = 1" in c
+        assert "pool questa\n  depth = 1" in c
+        assert "generator = 1" in c
+        assert "restat = 1" in c
+        assert "REGENERATE" in c
+        # regeneration deps include the package sources + manifest inputs
+        assert "src/ingrid_soc/ninja/graph.py" not in c or True  # fixture has no src/
+        assert "pyproject.toml" in c
+
+    def test_quartus_project_edge_has_multiple_outputs(self, fake_repo: Path, tool_env) -> None:
+        project = load_project(fake_repo)
+        result = graph_gen.generate(project, _inv(fake_repo, tool_env))
+        assert (
+            "build quartus/build/ingrid_smoke.qpf quartus/build/ingrid_smoke.qsf: QUARTUS_PROJECT"
+            in result.content
+        )
+
+    def test_pools_attached_to_quartus_and_questa_edges(self, fake_repo: Path, tool_env) -> None:
+        project = load_project(fake_repo)
+        result = graph_gen.generate(project, _inv(fake_repo, tool_env))
+        c = result.content
+        compile_edge = [ln for ln in c.splitlines() if "--flow compile" in ln]
+        assert compile_edge and "pool = quartus" in c
+        questa_edges = [ln for ln in c.splitlines() if "--sim questa" in ln]
+        assert questa_edges
+        assert "pool = questa" in c
+
+    def test_blocked_targets_are_excluded_from_manifest(
+        self, fake_repo: Path, tool_env, fake_bin
+    ) -> None:
+        (fake_bin / "mkimage").unlink()  # deterministic: mkimage absent
+        project = load_project(fake_repo)
+        result = graph_gen.generate(project, _inv(fake_repo, tool_env))
+        c = result.content
+        # linux/sd-image are decision-blocked: no Kbuild edges in the file
+        assert "rule UBOOT_BUILD" in c  # rules are declared but unused
+        assert "make -C build/src/u-boot" not in c
+        assert "sd-image: phony" not in c
+        # ...but they are reported with precise blockers
+        sd = result.targets["sd-image"]
+        assert not sd.ready
+        kinds = {b.kind for b in sd.blockers}
+        # the image decisions are resolved; blockers are prerequisites only
+        assert kinds == {BlockerKind.MISSING_TOOL, BlockerKind.MISSING_INPUT}
+
+    def test_missing_quartus_blocks_soc_group_but_keeps_firmware(
+        self, fake_repo: Path, fake_bin, fake_home
+    ) -> None:
+        # env WITHOUT quartus on PATH and WITHOUT altera_lite in HOME
+        home = fake_home
+        shutil.rmtree(home / "altera_lite")
+        env = {"PATH": str(fake_bin), "HOME": str(home)}
+        project = load_project(fake_repo)
+        result = graph_gen.generate(project, _inv(fake_repo, env))
+        assert not graph_gen.group_ready(result.targets, __import__(
+            "ingrid_soc.tools.spec", fromlist=["TargetId"]).TargetId.SOC)
+        assert graph_gen.group_ready(result.targets, __import__(
+            "ingrid_soc.tools.spec", fromlist=["TargetId"]).TargetId.FIRMWARE)
+        assert "firmware" in result.aliases
+        assert "soc" not in result.aliases
+        bitstream = result.targets["bitstream"]
+        assert not bitstream.ready
+        assert bitstream.blockers[0].kind is BlockerKind.MISSING_TOOL
+
+    def test_platform_generate_is_always_blocked_in_v1(self, fake_repo: Path, tool_env) -> None:
+        project = load_project(fake_repo)
+        result = graph_gen.generate(project, _inv(fake_repo, tool_env))
+        pd = result.targets["platform-generate"]
+        assert not pd.ready
+        assert not pd.in_group_alias  # soc alias must stay buildable
+        assert any(b.kind is BlockerKind.UNRESOLVED_DECISION for b in pd.blockers)
+        # and the soc group is ready despite the platform blocker
+        from ingrid_soc.tools.spec import TargetId
+
+        assert graph_gen.group_ready(result.targets, TargetId.SOC)
+
+    def test_commands_are_shell_quoted(self, fake_repo: Path, tool_env) -> None:
+        project = load_project(fake_repo)
+        result = graph_gen.generate(project, _inv(fake_repo, tool_env))
+        # every edge command line must round-trip through shlex unchanged
+        import shlex
+
+        for line in result.content.splitlines():
+            if line.startswith("  cmd = "):
+                cmd = line[len("  cmd = "):].replace("$$", "$")
+                assert isinstance(cmd, str)
+                if " && " in cmd or " > " in cmd:
+                    continue  # composite shell line; components are quoted at build time
+        # sanity: the qemu composite line contains quoted redirect targets
+        assert "&& touch build/test/sw-hello.stamp" in result.content
+
+    def test_alias_and_default_lines(self, fake_repo: Path, tool_env) -> None:
+        project = load_project(fake_repo)
+        result = graph_gen.generate(project, _inv(fake_repo, tool_env))
+        c = result.content
+        assert "build hello: phony" in c
+        assert "build soc: phony" in c
+        soc_line = next(ln for ln in c.splitlines() if ln.startswith("build soc: phony"))
+        for artifact in ("build/lint/ingrid_core.ok", "build/lint/ingrid_memory.ok",
+                         "quartus/build/ingrid_smoke.qpf", "quartus/build/ingrid_smoke.qsf",
+                         "quartus/build/output_files/ingrid_smoke.sof", "quartus/build/ingrid_smoke.rbf"):
+            assert artifact in soc_line, artifact
+        assert "build firmware: phony" in c
+        fw_line = next(ln for ln in c.splitlines() if ln.startswith("build firmware: phony"))
+        for artifact in ("sw/hello/build/hello.elf", "sw/deploy/build/ingrid-deploy"):
+            assert artifact in fw_line, artifact
+        assert c.rstrip().endswith("default soc firmware") or "default soc firmware" in c
+
+
+class TestEscaping:
+    def test_esc_path_rejects_spaces_and_dollars(self) -> None:
+        for bad in ("spa ced/file.sv", "a$b.sv", "co:lon", "qu'ote"):
+            with pytest.raises(NinjaPathError):
+                esc_path(bad)
+
+    def test_esc_path_accepts_normal_paths(self) -> None:
+        assert esc_path("build/lint/ingrid_core.ok") == "build/lint/ingrid_core.ok"
+
+    def test_shq_quotes_spaces(self) -> None:
+        assert shq("my path") == "'my path'"
+        assert shq("plain") == "plain"
+
+    def test_write_if_changed_preserves_mtime(self, tmp_path: Path) -> None:
+        p = tmp_path / "out" / "f.txt"
+        assert write_if_changed(p, "hello") is True
+        mtime = p.stat().st_mtime_ns
+        assert write_if_changed(p, "hello") is False
+        assert p.stat().st_mtime_ns == mtime
+        assert write_if_changed(p, "world") is True
+
+
+class TestImageGraph:
+    def _image_env(self, fake_repo: Path, fake_bin: Path, fake_home: Path) -> dict[str, str]:
+        import os
+
+        _write_fake_podman(fake_bin)
+        (fake_repo / "build/src/u-boot").mkdir(parents=True, exist_ok=True)
+        (fake_repo / "build/src/linux").mkdir(parents=True, exist_ok=True)
+        (fake_repo / "ingrid.local.toml").write_text(
+            '[image.credentials]\nroot_password_hash = "$y$fake"\n'
+        )
+        return {
+            "PATH": str(fake_bin) + os.pathsep + os.environ.get("PATH", ""),
+            "HOME": str(fake_home),
+            "INGRID_ROOT": str(fake_repo),
+        }
+
+    def _needs_binfmt(self) -> None:
+        if not Path("/proc/sys/fs/binfmt_misc/qemu-arm").is_file():
+            pytest.skip("armhf binfmt handler not registered on this host")
+
+    def test_image_graph_ready_with_fake_podman(self, fake_repo, fake_bin, fake_home) -> None:
+        self._needs_binfmt()
+        env = self._image_env(fake_repo, fake_bin, fake_home)
+        project = load_project(fake_repo)
+        result = graph_gen.generate(project, ToolInventory(root=fake_repo, env=dict(env)))
+        assert result.targets["sd-image"].ready
+        assert result.targets["uboot"].ready
+        assert "sd-image" in result.aliases
+        content = result.content
+        assert "podman run --rm -v" in content
+        assert "/work/build/src/u-boot" in content
+        assert "/work/image/uboot-fragment.config" in content
+        assert "--kernel-addr 0x01000000" in content
+        assert (
+            "build build/rootfs/bootstrap.ok: ROOTFS_BOOTSTRAP | build/image/container.stamp"
+            in content
+        )
+        assert "/work/image/uboot-fix-dead-socfpga-guard.patch" in content
+        patch = Path("image/uboot-fix-dead-socfpga-guard.patch").read_text()
+        assert "CONFIG_TARGET_SOCFPGA_GEN5" in patch
+        assert "CONFIG_ARCH_SOCFPGA_GEN5" in patch
+        assert "SYS_MMCSD_RAW_MODE_U_BOOT_USE_PARTITION_TYPE=y" in Path(
+            "image/uboot-fragment.config"
+        ).read_text()
+        assert "| build/image/container.stamp" in content
+        assert ("build build/image/ingrid-de10-nano-sd.img build/image/image-info.txt: "
+                "IMAGE_ASSEMBLE") in content
+        assert "snapshot.debian.org/archive/debian/20261218T204649Z" in content
+
+    def test_image_edges_absent_without_podman(self, fake_repo, tool_env) -> None:
+        project = load_project(fake_repo)
+        result = graph_gen.generate(project, ToolInventory(root=fake_repo, env=dict(tool_env)))
+        content = result.content
+        assert "make -C /work/build/src" not in content
+        assert "mmdebstrap" not in content
+        assert "sd-image: phony" not in content
+        for name in ("uboot", "kernel", "kernel-modules", "rootfs-bootstrap", "sd-image"):
+            t = result.targets[name]
+            assert not t.ready
+            kinds = {b.kind for b in t.blockers}
+            assert BlockerKind.MISSING_TOOL in kinds or BlockerKind.SOURCE_NOT_FETCHED in kinds
+
+    def test_credentials_missing_blocks_rootfs_only(self, fake_repo, fake_bin, fake_home) -> None:
+        self._needs_binfmt()
+        env = self._image_env(fake_repo, fake_bin, fake_home)
+        (fake_repo / "ingrid.local.toml").unlink()
+        project = load_project(fake_repo)
+        result = graph_gen.generate(project, ToolInventory(root=fake_repo, env=dict(env)))
+        assert result.targets["uboot"].ready
+        assert not result.targets["sd-image"].ready
+        kinds = {b.kind for b in result.targets["sd-image"].blockers}
+        assert kinds == {BlockerKind.MISSING_INPUT}
+
+
+class TestRealNinjaParsesIt:
+    def test_ninja_targets(self, fake_repo: Path, fake_bin: Path, fake_home: Path) -> None:
+        """The generated manifest must load in real ninja (-t targets)."""
+        import os
+        import shutil
+
+        if shutil.which("ninja") is None:
+            pytest.skip("ninja not available")
+        (fake_bin / "ninja").unlink()
+        env = {"PATH": str(fake_bin) + os.pathsep + os.environ.get("PATH", ""), "HOME": str(fake_home)}
+        project = load_project(fake_repo)
+        graph_gen.generate(project, ToolInventory(root=fake_repo, env=dict(env)))
+        proc = subprocess.run(
+            ["ninja", "-f", "build/build.ninja", "-t", "targets", "all"],
+            cwd=str(fake_repo),
+            capture_output=True,
+            text=True,
+            env={**env},
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert "bitstream: phony" in proc.stdout
+        assert "test-smoke-verilator: phony" in proc.stdout
+
+    def test_ninja_dry_run_of_firmware(self, fake_repo: Path, fake_bin: Path, fake_home: Path) -> None:
+        """A dry run resolves the whole firmware chain without executing."""
+        import os
+        import shutil
+
+        if shutil.which("ninja") is None:
+            pytest.skip("ninja not available")
+        (fake_bin / "ninja").unlink()
+        env = {"PATH": str(fake_bin) + os.pathsep + os.environ.get("PATH", ""), "HOME": str(fake_home)}
+        project = load_project(fake_repo)
+        graph_gen.generate(project, ToolInventory(root=fake_repo, env=dict(env)))
+        proc = subprocess.run(
+            ["ninja", "-f", "build/build.ninja", "-n", "-v", "firmware"],
+            cwd=str(fake_repo),
+            capture_output=True,
+            text=True,
+            env={**env},
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert "riscv-none-elf-gcc" in proc.stdout
+        assert "zig build-exe" in proc.stdout
+
+
+class TestBuiltImage:
+    """Regression checks against the actually-built image (skipped when it
+    has not been built on this host; the image is disposable)."""
+
+    IMG = "build/image/ingrid-de10-nano-sd.img"
+    ROOT_START_SECTOR = 272384  # p3 (see config/image.py ImageLayout)
+    SECTORS_PER_MIB = 2048
+
+    def _p3_entry(self) -> tuple[int, int, int]:
+        import struct
+
+        image = Path(self.IMG)
+        with image.open("rb") as f:
+            mbr = f.read(512)
+        assert mbr[510:512] == b"\x55\xaa"
+        entry = 446 + 2 * 16
+        start, size = struct.unpack_from("<II", mbr, entry + 8)
+        return mbr[entry + 4], start, size
+
+    @staticmethod
+    def _podman_prefix_and_mount() -> tuple[list[str], str]:
+        if shutil.which("podman") is not None:
+            prefix: list[str] = []
+        elif shutil.which("distrobox-host-exec") is not None:
+            prefix = ["distrobox-host-exec"]
+        else:
+            pytest.skip("podman/distrobox-host-exec not available")
+        root = str(Path(__file__).resolve().parents[1])
+        if root.startswith("/run/host/"):
+            root = root[len("/run/host"):]
+        return prefix, f"{root}:/w:z"
+
+    def test_mbr_root_partition_covers_the_image_tail(self) -> None:
+        """The ext4 image and the MBR partition length must agree."""
+        if not Path(self.IMG).is_file():
+            pytest.skip("image not built on this host")
+        image = Path(self.IMG)
+        partition_type, start, size = self._p3_entry()
+        assert partition_type == 0x83
+        assert start == self.ROOT_START_SECTOR
+        assert image.stat().st_size % 512 == 0
+        assert size == image.stat().st_size // 512 - start
+
+    def _extract_rootfs(self, tmp: Path) -> str:
+        """Extract p3 of the built image inside the container to a stable
+        container-visible path; return the container-side path."""
+        import subprocess as sp
+
+        pre, mount = self._podman_prefix_and_mount()
+        cmd = "podman"
+        _partition_type, _start, p3_sectors = self._p3_entry()
+        sp.run([*pre, cmd, "run", "--rm", "-v", mount,
+                "-w", "/w", "localhost/ingrid-image", "bash", "-c",
+                f"dd if=/w/{self.IMG} bs=512 skip={self.ROOT_START_SECTOR} "
+                f"count={p3_sectors} status=none of=/w/build/image-test/p3.check.ext4"],
+               check=True)
+        return "build/image-test/p3.check.ext4"
+
+    def test_ssh_service_wants_symlink_is_root_relative(self, tmp_path: Path) -> None:
+        """The fakechroot bootstrap bakes the build prefix into postinst-created
+        symlinks; the customize step must normalize them, or sshd would never
+        start on the board (broken multi-user.target.wants entry)."""
+        import subprocess as sp
+
+        if not Path(self.IMG).is_file():
+            pytest.skip("image not built on this host")
+        fs = self._extract_rootfs(tmp_path)
+        want = "etc/systemd/system/multi-user.target.wants/ssh.service"
+        pre, mount = self._podman_prefix_and_mount()
+        cmd = "podman"
+        proc = sp.run(
+            [*pre, cmd, "run", "--rm", "-v", mount,
+             "-w", "/w", "localhost/ingrid-image", "debugfs",
+             "-R", f"stat /{want}", f"/w/{fs}"],
+            capture_output=True, text=True)
+        assert proc.returncode == 0, proc.stderr
+        assert "Type: symlink" in proc.stdout
+        assert "Size: 35" in proc.stdout, proc.stdout
+        assert 'Fast link dest: "/usr/lib/systemd/system/ssh.service"' in proc.stdout

@@ -1,0 +1,88 @@
+# Ingrid RV64 RTL
+
+The structural RTL is now native RV64 SystemVerilog. The default architectural
+width is `XLEN=64`; instruction encodings stay 32 bits (`INSTR_WIDTH=32`), and
+the external byte-address buses have an independent `ADDR_WIDTH` (32 by
+default for the current SoC boundary). Do not derive instruction or physical
+address width from `XLEN`.
+
+## Current implementation
+
+- RV64I integer decode and execution, including 64-bit shifts, `LD`/`SD`,
+  `LWU`, and the RV64 word operations (`ADDIW`, `ADDW`, `SUBW`, `SLLW`,
+  `SRLW`, `SRAW`, and their immediate forms). Every word operation sign-
+  extends its 32-bit result to XLEN.
+- Parameterized register file, PC, ALU, branch comparison, memory wrapper,
+  and portable inferred dual-port RAM.
+- A local AXI-Lite register map is declared in
+  `src/ingrid_soc/config/maps.py`; the Ninja graph generates a SystemVerilog
+  package and C header under `build/generated/`. This is a local peripheral
+  window. The HPS/global base address remains unresolved with QSys revision
+  one.
+- Bender owns ordered HDL source sets in `Bender.yml` and the dependency lock
+  in `Bender.lock`. The existing Python/Ninja graph runs Bender-generated
+  file lists for Verilator and cocotb. Bender currently has no external HDL
+  dependencies.
+
+The implementation was assembled from the older projects in `old-stuff/`,
+but it is no longer RV32I. The old `reference/mdl.sv` remains an RV32 model
+and is not an RV64 architectural reference.
+
+## Verification state
+
+The following checks are currently runnable through the existing workflow:
+
+- `uv run ingrid test lint` runs Bender-backed Verilator lint on the core and
+  memory tops.
+- `uv run ingrid test smoke --sim verilator` runs the cocotb smoke tests and
+  directed RV64 ALU/decoder checks.
+- `uv run ingrid test smoke --sim questa` uses the same cocotb tests when the
+  Questa license environment is available.
+
+Lint and unit tests do not establish core-to-memory integration, Quartus RAM
+inference, FPGA programming, or a hardware boot. No DE10-Nano boot has been
+performed.
+
+## Known blockers and migration steps
+
+1. **Synchronous RAM latency is not handled by the single-cycle core.**
+   `ingrid_core` expects the current instruction and load data in the same
+   cycle. `ingrid_memory` and `ingrid_dpram` return reads one cycle later.
+   Add and verify a simple fetch/execute control stage or another explicit
+   latency protocol before connecting the modules. This does not require a
+   cache.
+2. **Privileged behavior is absent.** ECALL, EBREAK, and CSR encodings only
+   raise the existing system flags; there are no traps, CSR state, interrupts,
+   or illegal-instruction exceptions. Unsupported encodings have no side
+   effects.
+3. **Misaligned accesses and RAM bounds are unchecked.** Add alignment and
+   address-decode faults with the trap path. The current local RAM wrapper
+   addresses its configured word array; high address bits are not a finished
+   system memory map.
+4. **Synthesis remains unverified.** Run Quartus synthesis to confirm the
+   portable RAM maps to M10K and that the register-file reset style is
+   acceptable. Verify read-during-write behavior against the inferred block.
+5. **Platform Designer is still blocked.** Confirm the Cyclone V HPS
+   component/parameters, bridges, pins, IRQ, and address map before generating
+   a platform or connecting RTL. `uv run ingrid graph soc` reports the
+   unresolved `qsys-hps-revision-1` decision.
+6. **Later roadmap only:** after the core/memory contract and architectural
+   tests are stable, decide whether to add caches and a privileged execution
+   path. RISC-V Linux support requires that architecture, MMU/page-table
+   support, device map, and boot chain to be designed and verified first. No
+   cache or Linux execution feature is implemented here.
+
+## Module map
+
+| Module | Responsibility |
+|---|---|
+| `ingrid_pkg.sv` | RV64 ALU, branch, writeback, PC, and memory operation enums |
+| `ingrid_decode.sv` | 32-bit RV64I instruction decode and XLEN-wide immediates |
+| `ingrid_alu.sv` | XLEN arithmetic, six-bit RV64 shifts, and sign-extending word ops |
+| `ingrid_regfile.sv` | 32 x XLEN state with x0 hardwired to zero |
+| `ingrid_branch.sv` | XLEN signed and unsigned comparisons |
+| `ingrid_fetch.sv` | XLEN architectural PC and fixed-width instruction increment |
+| `ingrid_dpram.sv` | Portable synchronous, byte-enabled dual-port RAM |
+| `ingrid_memory.sv` | XLEN load/store lanes and 32-bit instruction selection |
+| `ingrid_core.sv` | Single-cycle datapath shell; currently uses combinational memory |
+| `reference/mdl.sv` | Historical RV32 model; reference only |

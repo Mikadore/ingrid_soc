@@ -7,9 +7,10 @@
 //   0x0C CTRL    (read/write, write COUNT increment)
 //
 // 32-bit data bus, no bursts. Deterministic, synthesizable style.
+import smoke_axil_regs_pkg::*;
+
 module smoke_axil_periph #(
-    // 0x4E_6752_44 spells "n" "g" "R" "D" -- a signature value for regression checks
-    parameter logic [31:0] ID_VALUE = 32'h4E_67_52_44
+    parameter logic [31:0] ID_VALUE = SMOKE_AXIL_ID_RESET_VALUE
 ) (
     input  logic        clk,
     input  logic        rst_n,
@@ -84,10 +85,13 @@ module smoke_axil_periph #(
     logic [31:0] count_q;
     logic [31:0] ctrl_q;
 
-    wire wr_exec = wr_fire && (aw_addr_q[3:2] == 2'b00 || aw_addr_q[3:2] == 2'b01 ||
-                               aw_addr_q[3:2] == 2'b10 || aw_addr_q[3:2] == 2'b11);
+    wire wr_exec = wr_fire &&
+        ((aw_addr_q == SMOKE_AXIL_ID_OFFSET) ||
+         (aw_addr_q == SMOKE_AXIL_SCRATCH_OFFSET) ||
+         (aw_addr_q == SMOKE_AXIL_COUNT_OFFSET) ||
+         (aw_addr_q == SMOKE_AXIL_CTRL_OFFSET));
 
-    wire wr_ctrl = wr_exec && aw_addr_q[3:2] == 2'b11;
+    wire wr_ctrl = wr_exec && (aw_addr_q == SMOKE_AXIL_CTRL_OFFSET);
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -96,11 +100,12 @@ module smoke_axil_periph #(
             ctrl_q    <= '0;
         end else begin
             if (wr_exec) begin
-                case (aw_addr_q[3:2])
-                    2'b00: ;  // 0x00: ID is read-only
-                    2'b01: scratch_q <= w_data_q;
-                    2'b10: ;  // 0x08: COUNT is read-only
-                    2'b11: ctrl_q <= w_data_q;
+                case (aw_addr_q)
+                    SMOKE_AXIL_ID_OFFSET: ;  // read-only
+                    SMOKE_AXIL_SCRATCH_OFFSET: scratch_q <= w_data_q;
+                    SMOKE_AXIL_COUNT_OFFSET: ;  // read-only
+                    SMOKE_AXIL_CTRL_OFFSET: ctrl_q <= w_data_q;
+                    default: ;
                 endcase
             end
             if (wr_ctrl) begin
@@ -133,11 +138,12 @@ module smoke_axil_periph #(
     end
 
     always_comb begin
-        case (ar_addr_q[3:2])
-            2'b00: r_data_q = ID_VALUE;
-            2'b01: r_data_q = scratch_q;
-            2'b10: r_data_q = count_q;
-            2'b11: r_data_q = ctrl_q;
+        case (ar_addr_q)
+            SMOKE_AXIL_ID_OFFSET: r_data_q = ID_VALUE;
+            SMOKE_AXIL_SCRATCH_OFFSET: r_data_q = scratch_q;
+            SMOKE_AXIL_COUNT_OFFSET: r_data_q = count_q;
+            SMOKE_AXIL_CTRL_OFFSET: r_data_q = ctrl_q;
+            default: r_data_q = '0;
         endcase
     end
 endmodule

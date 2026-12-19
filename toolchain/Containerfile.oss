@@ -5,15 +5,18 @@
 # survive host reinstalls or to run on another machine:
 #
 #   podman build -t ingrid-oss -f toolchain/Containerfile.oss
-#   podman run --rm -it -v "$PWD":/work:z ingrid-oss make -C /work test
+#   podman run --rm -it -v "$PWD":/work:z ingrid-oss \
+#     bash -c "cd /work && uv run ingrid doctor && uv run ingrid test"
 #
-# Pinned versions match the validated native baseline:
-#   verilator 5.054, cocotb 2.0.1, cocotbext-axi 0.1.28,
-#   xPack riscv-none-elf-gcc 15.2.0-1, qemu 10.x
+# The image provides the ingrid CLI's open-source dependencies (ninja,
+# verilator, qemu, uv, git, the xPack RISC-V GCC). Pinned versions match the
+# validated native baseline:
+#   verilator 5.046 (fedora 44 dnf), cocotb 2.0.1, cocotbext-axi 0.1.28,
+#   xPack riscv-none-elf-gcc 15.2.0-1, qemu 10.x, ninja 1.x
 
 FROM fedora:44
 
-# Keep the container's venv OUT of the mounted repo: a venv built at /work/env
+# Keep the container's venv OUT of the mounted repo: a venv built at /work
 # inside the container bakes container paths and breaks native runs
 # (and vice versa). This is the same class of problem as sim_build/.
 ENV UV_PROJECT_ENVIRONMENT=/opt/venv
@@ -24,6 +27,7 @@ ENV PATH=/opt/venv/bin:${PATH}
 RUN dnf -y install \
         verilator \
         gcc-c++ \
+        ninja-build \
         qemu-system-riscv \
         uv \
         git make which \

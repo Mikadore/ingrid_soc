@@ -13,7 +13,7 @@
 #   podman run --rm -it \
 #     -v /var/data/ingrid-tools/quartus-lite-25.1std:/opt/quartus:z \
 #     -v "$PWD":/work:z ingrid-quartus \
-#     make -C /work/quartus QUARTUS_ROOTDIR=/opt/quartus/quartus bitstream
+#     bash -c "cd /work && QUARTUS_ROOTDIR=/opt/quartus/quartus uv run ingrid build soc"
 #
 # Programming a real board (USB-Blaster) from inside the container additionally
 # needs USB passthrough; flashing from the HPS (FPGA manager .rbf) does not.

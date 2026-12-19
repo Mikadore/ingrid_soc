@@ -1,0 +1,400 @@
+# 06 — Build system: the `ingrid` CLI + generated Ninja graph
+
+Status: implemented (version 1). This document describes the Python/Ninja
+build system that replaced the handwritten Makefiles (root `Makefile`,
+`quartus/Makefile`, `platform/Makefile` are retired — their behavior lives
+in the CLI + generated Ninja targets, all validated on this host).
+
+## Principles
+
+- **Python is the authoritative configuration and orchestration layer.**
+  All configuration is strongly typed (`dataclasses`, `enums`, `pathlib`,
+  explicit result types) in `src/ingrid_soc/config/`. No loose
+  `dict[str, Any]` anywhere.
+- **Ninja is generated, never hand-edited.** `uv run ingrid graph`
+  regenerates `build/build.ninja` from the typed configuration. The file is
+  disposable and git-ignored. It is only rewritten when its content
+  actually changes (mtime-stable, so no-op regenerations do not disturb
+  Ninja's scheduling).
+- **Own the build policy, not the build engine.** Native tools keep their
+  specialized machinery: cocotb's runner builds/loads simulations,
+  `quartus_sh --flow compile` runs the vendor flow, Kbuild owns U-Boot/Linux
+  internals. ingrid declares edges with explicit inputs/outputs and lets
+  the tools work.
+- **Bender manages HDL dependencies and source sets inside Ninja.** It does
+  not replace Python configuration or the generated Ninja graph.
+- **Nothing is faked.** Blocked targets are *reported* with the exact
+  missing tool, unfetched source, or open decision — never silently
+  substituted or claimed to work.
+
+## Commands
+
+```
+uv run ingrid --help
+uv run ingrid doctor [--target soc|firmware|linux|sd-image|all]
+uv run ingrid graph [soc|firmware|image|all] [--list] [--no-generate]
+uv run ingrid build [soc|firmware|linux|sd-image] [--dry-run] [-j N]
+uv run ingrid test [smoke|sw|lint|all] [--sim verilator|questa]
+uv run ingrid sources list | status | fetch [--source NAME] [--dry-run]
+uv run ingrid deploy          # planned; reports blockers, does nothing
+uv run ingrid test-hardware   # planned; reports blockers, does nothing
+```
+
+- `doctor` reports tool health per target, separating **required** from
+  **optional** dependencies; a missing *optional* tool is never fatal.
+  It also lists the open configuration decisions and pinned sources. It
+  never downloads anything and never mutates the system.
+- `graph` regenerates the manifest and prints every target with its
+  outputs, state, and blockers. `--list` prints a plain
+  `name<TAB>state<TAB>outputs` list. Ninja's own introspection also works:
+  `ninja -f build/build.ninja -t targets all`, `-t query <target>`.
+- `build` regenerates, then runs Ninja on the group alias (`soc`,
+  `firmware`, ...). If the group is blocked it prints the exact blockers
+  and exits 1 **without running Ninja and without downloading anything**.
+- `test` runs suites through the same graph:
+  - `smoke` — cocotb smoke tests and RV64 ALU/decoder tests (5 DUTs), simulator selectable with
+    `--sim verilator|questa`; Questa runs are serialized through the
+    single-slot `questa` pool and pre-flight the `SALT_LICENSE_SERVER`
+    license env (same BLOCKED messages as the old `make test-questa`).
+  - `sw` — builds `sw/hello` and runs it in `qemu-system-riscv32 -M virt`
+    (the program exits through the sifive-test finisher, so the edge
+    succeeds cleanly).
+  - `lint` — Verilator `-Wall -Wno-fatal --lint-only` of the RV64 core and
+    memory tops using Bender-generated, package-first source lists.
+  - `all` (default) — lint + smoke + sw.
+- `sources fetch` is the **only** place sources are downloaded, always as
+  pinned immutable refs (tags/commits; branch refs are refused by the
+  configuration types). Dry-run supported.
+
+## Tool discovery
+
+Resolution order (first hit wins), centralized in
+`src/ingrid_soc/tools/`:
+
+1. `--tool NAME=PATH` CLI overrides (repeatable),
+2. `INGRID_TOOL_<NAME>` environment variables (e.g. `INGRID_TOOL_MKIMAGE`),
+3. documented install-root variables: `QUARTUS_ROOTDIR` (quartus_sh/
+   quartus_cpf/quartus_pgm/qsys-*), `QUESTA_HOME` (vsim),
+4. `ingrid.toml` / `ingrid.local.toml` `[tools]` overrides
+   (`<tool-id> = "/path"`; unknown ids are rejected loudly),
+5. repository-local toolchains (`toolchain/riscv-none-elf-gcc-*/`,
+   `toolchain/zig-*/`) and build outputs (Bender at
+   `build/tools/bender/bin/bender`; U-Boot host tools at
+   `build/src/u-boot/tools/mkimage`),
+6. the vendors' default Linux install locations under `$HOME`
+   (`~/altera_lite/<ver>/quartus|questa_fse`, `~/intelFPGA/<ver>/...`),
+   newest version first,
+7. `PATH` lookup.
+
+No user home directory or machine-specific absolute path is hardcoded:
+host-specific values enter through env vars or `ingrid.local.toml`.
+
+## HDL source sets and register-map generation
+
+- `Bender.yml` declares the RV64 core, portable memory, unit-test, and smoke
+  source sets. `Bender.lock` is committed; it is currently empty because the
+  project has no external HDL packages. Add resolved revisions there when an
+  external dependency is introduced.
+- `toolchain/install-bender.sh` installs Bender 0.31.0 into ignored
+  `build/tools/`. Ninja generates `build/hdl/*.f` through `bender script
+  flist`, then passes those files to Verilator or the cocotb runner. Questa
+  uses the same cocotb source sets.
+- `src/ingrid_soc/config/maps.py` is the declarative source for the local
+  AXI-Lite smoke register window. The Ninja `register-map` alias generates
+  `build/generated/smoke_axil_regs_pkg.sv` and
+  `build/generated/ingrid_smoke_axil_regs.h`; RTL and the Python cocotb test
+  consume the same declaration. The values are local offsets only. No HPS
+  physical base, bridge map, or IRQ is invented while QSys revision one is
+  unresolved.
+
+**Policy:** `mkimage` must never come from the SoC EDS install tree
+(`~/intelFPGA/.../embedded/host_tools/...`). The resolver refuses
+candidates whose path matches the EDS tree and reports the refusal.
+Preferred sources: the distro U-Boot host tools (Fedora: `uboot-tools`) or
+the U-Boot build output of the fetched source tree. The SoC EDS 20.1
+install on the current host is detected and reported as informational
+only.
+
+Per-target requirements (required/optional) are declared per tool in the
+registry. Notably: **Arm DS and the Linaro-style ARM cross compilers are
+optional for every target** — the documented flow does not require them.
+
+## Generated Ninja graph
+
+`build/build.ninja` is emitted from the typed configuration. Properties:
+
+- Every edge declares explicit inputs, outputs, and implicit dependencies
+  (e.g. the Quartus compile edge tracks the `.qsf`, the RTL fileset, and
+  the SDC; cocotb edges track the testbench module and the runner code).
+- Commands are built as argv lists and shell-quoted with `shlex` — no
+  shell string is ever assembled from untrusted paths. Paths that cannot
+  be represented safely in the Ninja manifest (spaces/`$`/`:`) are rejected
+  with a clear error.
+- A `REGENERATE` edge rebuilds `build/build.ninja` when any package source
+  (`src/ingrid_soc/**/*.py`), `pyproject.toml`, `uv.lock`, or an
+  `ingrid.toml`/`ingrid.local.toml` override changes. The rule is
+  `generator = 1` + `restat = 1`, and the writer only touches the file on
+  content changes.
+- Vendor commands that genuinely produce several files together use
+  multiple outputs (the Quartus project edge emits `.qpf` + `.qsf` on one
+  edge).
+- Resource pools: `pool quartus` (depth 1 — heavyweight synthesis) and
+  `pool questa` (depth 1 — one license seat). Licensed sim and synthesis
+  work can never run concurrently with itself.
+- Blocked targets are excluded from the manifest and surfaced through
+  `ingrid graph` / the build commands.
+- Default Ninja targets: the ready group aliases (`soc`, `firmware`).
+
+Aliases: `soc`, `firmware`, `hello`, `deploy-tool`, `lint`,
+`quartus-project`, `bitstream`, `rbf`, `test-smoke-verilator`,
+`test-smoke-questa`, `test-sw`, `register-map`.
+
+## Source-built SD-card image: implemented
+
+The first image configuration is decided and implemented:
+
+| Decision | Resolution (verified) |
+|---|---|
+| `linux-kernel-source` | Linux **6.18.68** (mainline stable LTS; commit `a3c82e3f4eda6662daba4bc5b67b4078cc76aa60`, verified against kernel.org stable tag v6.18.68). Built from source with `socfpga_defconfig` + `image/kernel-fragment.config` (configfs overlays, UIO, IPv6). A local full-history checkout may be reused for git objects (`[sources.linux] mirror` in `ingrid.local.toml`); the fetch adds an `ingrid-stable` remote + tag and creates a detached worktree under `build/src/linux` — the mirror's checked-out branch is never touched. |
+| `arm-cross-toolchain` | Debian **gcc-arm-linux-gnueabihf 14.2.0** from the pinned `ingrid-image` container, declared through the typed toolchain system (`container_tool` records, batched in-container probe). |
+| `rootfs-distribution` | **Debian 13 "trixie" armhf** from the pinned snapshot.debian.org run **20261218T204649Z** (Debian 13.8 stable; armhf verified in its `dists/trixie/Release`), minimal explicit headless package list in `config/image.py`. |
+| `rootfs-fill-method` | The rootfs tree is produced **inside the container as its real root** (uid 0), so numeric ownership, setuid modes, symlinks and device nodes are genuine; the ext4 partition is populated with **`mkfs.ext4 -d`** — no loop mounts, no host privileges. Validated read-only with `e2fsck -fn` + `debugfs`. |
+| `sd-image-first-config` | Upstream U-Boot **v2026.07** (commit `ece349ade2973e220f524ce59e59711cc919263f`), `image/uboot-fragment.config`, and the tracked guard correction in `image/uboot-fix-dead-socfpga-guard.patch`; layout: p1 type **0xa2** (4 MiB) with `u-boot-with-spl.sfp` at the partition start, p2 FAT32 (128 MiB) with zImage/DTB/`boot.scr`, p3 ext4 remainder of the 4 GiB image; a first-boot systemd unit grows p3 and ext4 to the SD card's full capacity; U-Boot env at card offset 0x4400 (MBR gap). |
+
+### Boot flow grounding (verified, not assumed)
+
+- The Cyclone V SoC BootROM scans the **MBR** for exactly **one partition of
+  type 0xa2** and loads the boot image from its very first sector — verified
+  against Intel SoC EDS 20.1's own tooling
+  (`~/intelFPGA/20.1/embedded/host_tools/altera/diskutils/alt_boot_disk_util.py`:
+  MBR parse, `type == 0xa2`, ≥ 256 KiB, image written at `start_sector`).
+  Placing `u-boot-with-spl.sfp` on FAT alone does **not** boot.
+- U-Boot is built from the pinned source with the official
+  `socfpga_de10_nano_defconfig`, then `image/uboot-fragment.config` is merged
+  before `olddefconfig`, and the combined `u-boot-with-spl.sfp` target is built.
+  The fragment selects the MBR partition by type `0xa2`. Its SPL hook must add
+  the padded U-Boot payload offset to that partition's start: with
+  `CONFIG_SPL_PAD_TO=0x10000`, the source formula `(CONFIG_SPL_PAD_TO * 4) /
+  512` is 512 sectors (`0x200`). Thus the expected read is LBA 2560
+  (`A2.start` 2048 + 512), not LBA 2048, where the SPL itself begins.
+  `CONFIG_ENV_OFFSET=0x4400` lives in the MBR gap, which is why partition 1
+  starts at sector 2048.
+- The boot script loads `zImage` at `0x01000000`, inside the first 128 MiB of
+  HPS RAM. This kernel has `CONFIG_AUTO_ZRELADDR`; its ARM decompressor
+  estimates the RAM base by aligning its current address to 128 MiB. Loading
+  the image at `0x10000000` made it infer a false RAM base of 256 MiB. The
+  kernel then excluded physical address zero, and SoCFPGA's SMP startup faulted
+  while copying the CPU1 trampoline to `phys_to_virt(0)` (`0xb0000000`).
+  Keeping the zImage in the first 128 MiB lets the decompressor infer the real
+  RAM base at zero.
+- `boot.scr` (generated from the typed config, wrapped by `mkimage -T script`)
+  loads `zImage` + the kernel DTB (`socfpga_cyclone5_de10nano.dtb`) and boots
+  with `console=ttyS0,115200 root=/dev/mmcblk0p3 rootwait rw`.
+- The DE10-Nano defconfig leaves `CONFIG_USE_BOOTCOMMAND` unset, so the
+  compiled default environment has no `bootcmd`; when the saved environment has
+  a bad CRC U-Boot falls back to those defaults and stops at its prompt. The
+  image fragment now enables a two-second autoboot command that loads
+  `boot.scr` from `mmc 0:2` and sources it. Press a key during the countdown to
+  interrupt autoboot and reach the prompt. The automatic path needs hardware
+  verification on the rebuilt candidate.
+- Boot-time FPGA loading is deliberately NOT wired in: the v2026.07 DE10-Nano
+  defconfig has no `CONFIG_FPGA`, so there is no `fpga load` command.  The
+  image supports the Linux-side FPGA-manager flow instead (kernel fragment
+  has the full FPGA-manager/configfs stack per docs/05).
+
+The first hardware boot attempt reached U-Boot SPL and printed `Trying to boot
+from MMC1`, but did not reach U-Boot proper. The first attempted correction
+only enabled partition-type loading. Source inspection then showed why that
+was insufficient in the pinned v2026.07 source: `board.c` guarded
+`board_spl_mmc_get_uboot_raw_sector()` with undefined
+`CONFIG_TARGET_SOCFPGA_ARRIA10` / `CONFIG_TARGET_SOCFPGA_GEN5` symbols, while
+the DE10-Nano defconfig sets `CONFIG_ARCH_SOCFPGA_GEN5`. SPL consequently
+linked the weak default hook, which returns no padded-payload offset, and read
+the SPL bytes at A2's start. The Ninja U-Boot config edge now applies the
+tracked upstream guard correction before configuration/build; it is a
+repeatable, idempotent patch step against the pinned source. The rebuilt SPL
+had a strong `board_spl_mmc_get_uboot_raw_sector` symbol, and the board reached
+U-Boot proper and Linux 6.18.68. Early console then caught an SMP startup panic:
+the zImage had been loaded at `0x10000000`, causing `CONFIG_AUTO_ZRELADDR` to
+infer a 256 MiB RAM base. The kernel excluded physical address zero and faulted
+copying its CPU1 trampoline to `phys_to_virt(0)` (`0xb0000000`). `BootConfig`
+now loads zImage at `0x01000000`, in the first 128 MiB so the decompressor
+infers the board's actual RAM base at zero. The hardware-tested image
+(`5ff7f97a25cad13bebad74d8c22d0ad3d5ae0b58dd5a0172a5533b4b7b535766`) brought up
+both CPUs, mounted the ext4 root, reached Debian's `multi-user.target`, started
+`ssh.service`, and accepted an SSH login. This confirms a hardware userspace
+boot. Its serial getty displayed the username prompt, but restarted before
+asking for a password. Inspection of the live rootfs found `/usr/bin/login` and
+`/etc/pam.d/login` absent: Debian 13 no longer includes the `login` package in
+its Essential closure. The image added that package, and a later flashed
+candidate reached a serial root shell, confirming the login fix.
+
+That candidate's first-boot growth service succeeded: p3 grew from 8,116,224
+sectors to 124,770,271, and `resize2fs` expanded `/` to 59 GiB with about 56 GiB
+free on the nominal 64 GB card. `apt update` then failed to resolve Debian
+mirrors. Inspection of the generated rootfs found the `systemd-resolved.service`
+and `resolvectl` missing even though customization enabled the service and
+linked `/etc/resolv.conf` to the resolver stub. Debian 13 splits the resolver
+into a separate package; the image now includes `systemd-resolved` and
+`ca-certificates`, with customization checks for the resolver unit, CLI, and
+CA bundle. The rebuilt candidate needs a fresh flash to verify DNS and APT.
+The earlier ext4 orphan-checksum panic came from a different card image; the
+card's root UUID and MBR partition ID matched the hardware-tested image only
+after it was rewritten.
+
+This follows the useful sequence in
+[Zangman's U-Boot guide](https://github.com/zangman/de10-nano/blob/master/docs/Building-the-Universal-Bootloader-U-Boot.md)
+and [SD-card image guide](https://github.com/zangman/de10-nano/blob/master/docs/Building-the-SD-Card-image.md): use the DE10-Nano defconfig, build the combined SPL/U-Boot
+image, place it raw at the start of the MBR partition of type `0xa2`, then
+populate separate FAT and root partitions. Zangman's guide uses U-Boot v2021.07;
+this project pins v2026.07, so it retains that packaging and build method while
+carrying a small source compatibility fix for the newer hook guard. The first
+serial checkpoint is U-Boot proper's prompt; Linux/network checks come only
+after that checkpoint succeeds.
+
+The built DTB enables GMAC1
+with `rgmii-id` and the DE10-Nano DTS describes its KSZ9031, but the DTB has no
+`ethernet0` alias or explicit `phy-handle`/MDIO child. The pinned stmmac driver
+uses its legacy MDIO scan when no PHY handle is present. The rootfs networkd
+file matches `eth0`; serial login and DHCP on the LAN have been observed, but
+DNS and external APT access still need verification on the corrected image.
+
+### Prerequisites (explicit, visible)
+
+1. `ingrid sources fetch uboot` / `fetch linux` — always explicit, pinned
+   commits only (verified; mutable branches are refused by the types).
+2. The toolchain container `ingrid-image` is a regular Ninja edge
+   (`image-container`) built from the digest-pinned `toolchain/Containerfile.image`.
+3. **One reversible host setup step** (like the JTAG udev rule): the kernel
+   binfmt_misc handler for armhf,
+   `sudo toolchain/install-qemu-binfmt.sh` — it extracts the container's
+   static `qemu-arm` to `/var/usrlocal/bin` and registers one handler so
+   `mmdebstrap --architectures=armhf --mode=fakechroot` can execute Debian
+   armhf maintainer scripts (the documented mmdebstrap foreign-arch path;
+   the kernel already ships an aarch64 handler but not armv7).  Reversible:
+   `sudo rm /proc/sys/fs/binfmt_misc/qemu-arm`.  A pinned upstream
+   `proot` 5.5.0 static build (`toolchain/dl/proot-5.5.0-x86_64`,
+   sha256-verified) is kept as the no-sudo fallback analysis path.
+4. First-boot credentials — `[image.credentials]` in `ingrid.local.toml`
+   (git-ignored): `root_password_hash` (from `openssl passwd -6`) and/or
+   `root_authorized_keys`.  The build **refuses** to produce an image
+   without them; there is no shared default password.  sshd policy follows
+   the mode (`prohibit-password` when keys are present), the serial console
+   (systemd getty on `console=ttyS0,115200`) uses Debian's `login` package and
+   the configured password hash.
+
+### What `ingrid build sd-image` produces
+
+`build/image/ingrid-de10-nano-sd.img` (4 GiB) + `build/image/image-info.txt`
+(typed provenance: exact source commits, snapshot URL, package list, tool
+versions, layout).  Rootfs contents: minimal headless Debian (systemd, SSH,
+`apt`, `ca-certificates`, systemd-networkd DHCP with systemd-resolved DNS,
+serial getty, and the 6.18.68 kernel with its
+matching modules (`/lib/modules`, depmod'ed). The rootfs also includes
+i2c-tools/dtc/u-boot-tools/busybox for FPGA bring-up. Its APT source list
+points at deb.debian.org; package indexes are cleared during the build, so run
+`apt update` before installing packages. On first boot, a one-time systemd
+service uses `growpart` and `resize2fs` to expand p3 and ext4 to the card's
+capacity. The remaining card space then becomes available in `/` for packages,
+programs, and user data. The expansion has been hardware-verified on the
+nominal 64 GB card; the resolver fix still needs hardware verification.
+Nothing is flashed to any physical card by the build.
+
+## QSys/HPS revision one: facts still needed
+
+`platform/hps_minimal.tcl` remains the starting point; it is a documented
+skeleton and `platform-generate` stays **blocked** (visible in
+`ingrid graph soc`). Before any generation can run, revision one must
+settle (decision `qsys-hps-revision-1`):
+
+- the exact Cyclone V HPS IP **component and parameter names** in Quartus
+  25.1 Lite (the file's `altera_arria10_hps` is a known-wrong placeholder —
+  confirm from the HPS IP wizard or `qsys-script`),
+- which FPGA-facing interfaces revision one actually exports
+  (lw bridge / full AXI / f2sdram / user clock / reset / f2h IRQ0 are listed
+  as *planned* in the Tcl, commented out),
+- HPS pin assignments, address map, IRQ assignment and bridge
+  parameterization (none are decided anywhere in the repo — they must not
+  be invented),
+- the first RTL that matches the generated interface names.
+
+The shared facts that *are* settled stay in one place: DE10-Nano device
+`5CSEBA6U23I7` (Cyclone V), 50 MHz input clock, Quartus project
+`ingrid_smoke` with top `de10_nano_blinky`, the smoke RTL filesets, and
+the boot flow preferences from docs/05 (u-boot.scr boot script, FAT+ext4
+two-partition layout). When revision one lands, the qsys edges
+(`qsys-script`/`qsys-generate`, pool `quartus`) activate from the same
+typed configuration — no second handwritten graph.
+
+## Remaining manual steps
+
+- Quartus download/install + `QUARTUS_ROOTDIR` (docs/03) — the GUI flow and
+  native Quartus project files remain usable directly; ingrid only wraps the
+  headless compile.  The `platform-generate` target stays blocked until
+  QSys/HPS revision 1 is settled (below).
+- Questa Starter license: `SALT_LICENSE_SERVER` must point at the
+  node-locked `.dat` (docs/03 §1b; renewal 2027-11-29).
+- The **one-time reversible binfmt step** for the armhf rootfs bootstrap
+  (see above): `sudo toolchain/install-qemu-binfmt.sh`.
+- Flashing the built image to a physical SD card — deliberate manual step:
+  `ingrid deploy` stays an honest not-implemented stub; nothing writes to a
+  device implicitly.
+- First-boot credentials for each built image (`ingrid.local.toml`).
+- Everything for the first QSys/HPS revision (below).
+
+## Tool boundary: host, distrobox, container
+
+The image toolchain lives in the `ingrid-image` container, so the build works
+from the host shell **and** from inside a distrobox where host tools are not
+visible:
+
+- `podman` is resolved via PATH, and — when absent — via
+  `distrobox-host-exec` (typed `ToolOrigin.DISTROBOX` resolution).  Paths
+  crossing the boundary are translated (`/run/host/...` -> host path).
+- Container-provided tools (cross GCC, mmdebstrap, mkimage, sfdisk, mtools,
+  mkfs/e2fsck, dtc, dd, fakeroot) are declared with `container_tool=True`
+  and probed with ONE batched `podman run` (cached) — `doctor` shows each
+  tool's version from inside the pinned container.
+- Host-provided tools (python, uv, ninja, git, podman, quartus, verilator,
+  questa, zig, riscv gcc) keep their existing discovery order.
+- Never copied anywhere: no binaries are installed into the SoC EDS tree;
+  `mkimage` policy (no EDS paths) is enforced by `forbid_substrings`.
+
+## The `zig cc` cross-compilation experiment
+
+Zig 0.17.1 (repo-local) was evaluated as the C cross toolchain for
+U-Boot/Linux.  Verdict (empirical, inside the pinned container):
+
+- sanity: `zig cc -target arm-linux-gnueabihf` compiles plain C to ARM
+  objects (verified); `zig build-exe` also builds the Zig-native HPS
+  userspace (sw/deploy, validated in v1).
+- U-Boot attempt with `CROSS_COMPILE` pointing at a `zig cc` wrapper:
+  kbuild's arch/arm Makefile passes `-march=armv7-a`/`-msoft-float`/
+  `-mgeneral-regs-only` style flags; zig cc (clang-based, Zig-native CPU
+  model) answers `unknown CPU feature: 'armv7'` and
+  `unsupported option '-mgeneral-regs-only'`.  GCC's two-argument
+  `-mcpu cortex_a9` form is rejected outright (`unknown clang option`).
+  **Not viable for U-Boot or the kernel without a maintained
+  flag-translation layer and upstream porting work** -- both trees are
+  GCC/Clang-first.
+- Conclusion: `zig cc` stays available for the HPS userspace tooling
+  (Zig-native, sw/deploy); the Linux/U-Boot cross builds use the
+  container's Debian arm GCC 14.2.0.
+
+## Package layout
+
+```
+pyproject.toml        single uv project (CLI + cocotb env, python >=3.12,<3.14)
+src/ingrid_soc/
+  cli.py              Typer CLI (Annotated params, Rich output)
+  reporting.py        Rich panels/tables (all dynamic text escaped)
+  errors.py           user-facing error types
+  config/             typed configuration (board, filesets, sources,
+                      decisions, project, TOML overrides)
+  tools/              tool specs, resolution order, version probing
+  ninja/              manifest model, emitter, graph generator, runner
+  sim/runner.py       cocotb runner (port of the old sim/run_tests.py)
+  sources_ops.py      explicit pinned-source fetch
+tests/                pytest: config, tools, ninja graph, CLI
+build/                generated build.ninja + stamps/logs (git-ignored)
+```

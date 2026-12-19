@@ -1,0 +1,55 @@
+# Bender manages HDL dependencies and ordered source sets. Python/Ninja still
+# owns project policy and executes the generated compiler/simulator actions.
+package:
+  name: ingrid-soc
+  authors:
+    - Mikadore
+
+# This package currently has no external HDL dependencies. Add them here and
+# commit the resolved Bender.lock when an external IP package is introduced.
+sources:
+  - target: rv64_core
+    files:
+      - rtl/ingrid/ingrid_pkg.sv
+      - rtl/ingrid/ingrid_alu.sv
+      - rtl/ingrid/ingrid_regfile.sv
+      - rtl/ingrid/ingrid_fetch.sv
+      - rtl/ingrid/ingrid_branch.sv
+      - rtl/ingrid/ingrid_decode.sv
+      - rtl/ingrid/ingrid_dpram.sv
+      - rtl/ingrid/ingrid_memory.sv
+      - rtl/ingrid/ingrid_core.sv
+
+  - target: rv64_memory
+    files:
+      - rtl/ingrid/ingrid_pkg.sv
+      - rtl/ingrid/ingrid_dpram.sv
+      - rtl/ingrid/ingrid_memory.sv
+
+  - target: rv64_alu
+    files:
+      - rtl/ingrid/ingrid_pkg.sv
+      - rtl/ingrid/ingrid_alu.sv
+
+  - target: rv64_decode
+    files:
+      - rtl/ingrid/ingrid_pkg.sv
+      - rtl/ingrid/ingrid_decode.sv
+
+  - target: smoke_blinky
+    files:
+      - rtl/smoke_blinky.sv
+
+  - target: smoke_axil_periph
+    files:
+      - build/generated/smoke_axil_regs_pkg.sv
+      - rtl/smoke_axil_periph.sv
+
+  - target: smoke_axi_mem
+    files:
+      - rtl/smoke_axi_mem.sv
+
+  - target: de10_nano_blinky
+    files:
+      - rtl/smoke_blinky.sv
+      - rtl/de10_nano_blinky.sv
