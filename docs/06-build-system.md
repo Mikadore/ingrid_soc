@@ -219,12 +219,21 @@ both CPUs, mounted the ext4 root, reached Debian's `multi-user.target`, started
 boot. Its serial getty displayed the username prompt, but restarted before
 asking for a password. Inspection of the live rootfs found `/usr/bin/login` and
 `/etc/pam.d/login` absent: Debian 13 no longer includes the `login` package in
-its Essential closure. The image configuration now includes that package, and
-rootfs customization fails early if either file is missing. The rebuilt
-candidate needs a fresh flash and serial-console retest. The earlier ext4
-orphan-checksum panic came from a different card image; the card's root UUID
-and MBR partition ID matched the hardware-tested image only after it was
-rewritten.
+its Essential closure. The image added that package, and a later flashed
+candidate reached a serial root shell, confirming the login fix.
+
+That candidate's first-boot growth service succeeded: p3 grew from 8,116,224
+sectors to 124,770,271, and `resize2fs` expanded `/` to 59 GiB with about 56 GiB
+free on the nominal 64 GB card. `apt update` then failed to resolve Debian
+mirrors. Inspection of the generated rootfs found the `systemd-resolved.service`
+and `resolvectl` missing even though customization enabled the service and
+linked `/etc/resolv.conf` to the resolver stub. Debian 13 splits the resolver
+into a separate package; the image now includes `systemd-resolved` and
+`ca-certificates`, with customization checks for the resolver unit, CLI, and
+CA bundle. The rebuilt candidate needs a fresh flash to verify DNS and APT.
+The earlier ext4 orphan-checksum panic came from a different card image; the
+card's root UUID and MBR partition ID matched the hardware-tested image only
+after it was rewritten.
 
 This follows the useful sequence in
 [Zangman's U-Boot guide](https://github.com/zangman/de10-nano/blob/master/docs/Building-the-Universal-Bootloader-U-Boot.md)
@@ -240,8 +249,8 @@ The built DTB enables GMAC1
 with `rgmii-id` and the DE10-Nano DTS describes its KSZ9031, but the DTB has no
 `ethernet0` alias or explicit `phy-handle`/MDIO child. The pinned stmmac driver
 uses its legacy MDIO scan when no PHY handle is present. The rootfs networkd
-file matches `eth0`; the successful SSH session confirms usable network access
-on this board, while serial password login remains pending the corrected image.
+file matches `eth0`; serial login and DHCP on the LAN have been observed, but
+DNS and external APT access still need verification on the corrected image.
 
 ### Prerequisites (explicit, visible)
 
@@ -272,14 +281,16 @@ on this board, while serial password login remains pending the corrected image.
 `build/image/ingrid-de10-nano-sd.img` (4 GiB) + `build/image/image-info.txt`
 (typed provenance: exact source commits, snapshot URL, package list, tool
 versions, layout).  Rootfs contents: minimal headless Debian (systemd, SSH,
-`apt`, networkd+resolved DHCP, serial getty, and the 6.18.68 kernel with its
+`apt`, `ca-certificates`, systemd-networkd DHCP with systemd-resolved DNS,
+serial getty, and the 6.18.68 kernel with its
 matching modules (`/lib/modules`, depmod'ed). The rootfs also includes
 i2c-tools/dtc/u-boot-tools/busybox for FPGA bring-up. Its APT source list
 points at deb.debian.org; package indexes are cleared during the build, so run
 `apt update` before installing packages. On first boot, a one-time systemd
 service uses `growpart` and `resize2fs` to expand p3 and ext4 to the card's
 capacity. The remaining card space then becomes available in `/` for packages,
-programs, and user data. This resize still needs hardware verification.
+programs, and user data. The expansion has been hardware-verified on the
+nominal 64 GB card; the resolver fix still needs hardware verification.
 Nothing is flashed to any physical card by the build.
 
 ## QSys/HPS revision one: facts still needed

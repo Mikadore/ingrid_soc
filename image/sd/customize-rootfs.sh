@@ -65,6 +65,18 @@ test -x "$TREE/usr/bin/apt" || {
   echo "ERROR: /usr/bin/apt is missing; add Debian package 'apt'" >&2
   exit 1
 }
+test -f "$TREE/usr/lib/systemd/system/systemd-resolved.service" || {
+  echo "ERROR: systemd-resolved.service is missing; add Debian package 'systemd-resolved'" >&2
+  exit 1
+}
+test -x "$TREE/usr/bin/resolvectl" || {
+  echo "ERROR: /usr/bin/resolvectl is missing; add Debian package 'systemd-resolved'" >&2
+  exit 1
+}
+test -s "$TREE/etc/ssl/certs/ca-certificates.crt" || {
+  echo "ERROR: CA certificate bundle is missing; add Debian package 'ca-certificates'" >&2
+  exit 1
+}
 test -x "$TREE/usr/bin/growpart" || {
   echo "ERROR: /usr/bin/growpart is missing; add Debian package 'cloud-guest-utils'" >&2
   exit 1

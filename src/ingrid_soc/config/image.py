@@ -123,6 +123,11 @@ class PackageList:
         # package management on the running board; the image build itself is
         # pinned separately to the Debian snapshot below.
         "apt",
+        # Debian 13 splits this resolver out of the systemd Essential closure.
+        # networkd supplies DHCP DNS to resolved, which serves /etc/resolv.conf.
+        "systemd-resolved",
+        # Runtime APT sources use HTTPS; install Debian's trust store explicitly.
+        "ca-certificates",
         # networking
         "iproute2",
         "iputils-ping",

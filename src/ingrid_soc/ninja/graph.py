@@ -1210,16 +1210,17 @@ def _write_image_info(project: ProjectConfig, inv) -> None:
         f"fdt-load={img.boot.fdt_addr}",
         f"credentials: {img.credentials.mode.value if img.credentials.mode else 'none'}"
         " (hash/keys from ingrid.local.toml; never stored here)",
-        "runtime package management: apt installed; APT package indexes are omitted, run apt update before installing",
+        "runtime package management: apt and ca-certificates installed; APT indexes are omitted, run apt update before installing",
+        "runtime DNS: systemd-networkd DHCP feeds systemd-resolved; /etc/resolv.conf uses its stub resolver",
         "",
         "HARDWARE STATUS: predecessor image SHA-256 5ff7f97a25cad13bebad74d8c22d0ad3d5ae0b58dd5a0172a5533b4b7b535766",
-        "was flashed and reached Debian 13 multi-user.target; the ext4 root",
-        "mounted, serial-getty and ssh.service started, and SSH login succeeded.",
-        "Serial username entry returned to the greeter because Debian's separate",
-        "login package was omitted. The current candidate adds login and checks",
-        "/usr/bin/login plus /etc/pam.d/login during customization; it also",
-        "installs apt and cloud-guest-utils and enables a one-time root expansion",
-        "service. Serial login and SD-card expansion still need hardware retesting.",
+        "reached Debian 13 multi-user.target and accepted SSH login. A later",
+        "candidate was flashed; serial root login worked and the first-boot service",
+        "expanded the card to a 59 GiB root filesystem. APT DNS failed because the",
+        "rootfs lacked systemd-resolved (split into its own Debian 13 package).",
+        "The current source adds systemd-resolved and ca-certificates, and checks",
+        "that the resolver unit, resolvectl, and CA bundle exist. DNS on the",
+        "rebuilt candidate still needs hardware retesting.",
     ]
     info_path = project.root / str(img.info_file)
     write_if_changed(info_path, "\n".join(lines) + "\n")
