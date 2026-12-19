@@ -1,3 +1,6 @@
+# CommandCode `cmd`
+.commandcode
+
 # Python
 __pycache__/
 *.pyc
