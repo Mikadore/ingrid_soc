@@ -31,16 +31,23 @@ incremental_db/
 platform/**/qsys_generated*
 *.sopcinfo
 
-# Toolchain downloads (never commit installers or licenses)
-toolchain/dl/
+# Toolchain downloads and vendored binaries (never commit installers,
+# licenses, or extracted toolchains). Whitelist only scripts/recipes.
+toolchain/*
+!toolchain/*.sh
+!toolchain/Containerfile.*
+!toolchain/README.md
+
+# Sensitive/large file types -- never commit anywhere in the repo
 *.tar
 *.tar.gz
+*.tar.xz
 *.run
 *.qdz
 *.dat
-!license-required-README.dat
 *.lic
 license.dat
+license-ca.dat
 
 # Misc
 *.vcd
