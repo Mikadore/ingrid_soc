@@ -10,6 +10,7 @@ rtl/                     smoke-test RTL
   smoke_axil_periph.sv     AXI4-Lite register block (ID/SCRATCH/COUNT/CTRL)
   smoke_axi_mem.sv         AXI4 slave RAM with W-backpressure + variable R latency
   de10_nano_blinky.sv      board-facing top matching the ported pin constraints
+  ingrid/                  assembled RV32I core components (see rtl/ingrid/README.md)
 sim/                     cocotb testbenches + run_tests.py (per-test independent filesets)
 quartus/                 headless Quartus project scripts + ported SDC/pins
 platform/                Platform Designer (Qsys) HPS Tcl skeleton
@@ -63,14 +64,19 @@ make test-questa          # (to be added) cocotb over Questa-Altera Starter
 
 ## Porting the old work (recommended order)
 
-1. **RTL skeleton**: copy `old-stuff/ingsoc/src/ingrid/rtl/{common,ingrid_regfile,ingrid_alu}.sv`
-   into `rtl/ingrid/` as the first "real" ingrid modules. Port
-   `old-stuff/ingrid/mdl.sv` as `rtl/ingrid/reference/mdl.sv` for use as a
-   scoreboard model in cocotb tests.
+1. **RTL assembly** — DONE (2026-12-19); functional verification pending.
+   Scope expanded beyond the original plan: `rtl/ingrid/` now holds the full
+   assembled component set
+   (pkg, ALU, regfile, fetch, branch, decode, dpram, memory, core) plus
+   `reference/` (old mdl.sv golden model, riscv_instr package). Provenance,
+   bug fixes, and the open-items list (single-cycle core vs sync RAM latency,
+   no traps/CSRs, no misalignment check, zero verification) are documented in
+   `rtl/ingrid/README.md`. Nothing from `old-stuff/` was modified.
 2. **Tests**: port `old-stuff/ingrid-new/src/tb/test_riscv_alu.py`,
    `test_riscv_register_file.py`, `test_riscv_memory.py` (good quality) and
    adapt to cocotb 2.x (see API deltas in docs/02). The old fetch test failure
-   (`test_pc_fetch_cycle`) was a DUT bug, not tooling.
+   (`test_pc_fetch_cycle`) was a DUT bug, not tooling. Add an equivalence
+   check of `ingrid_core` against `reference/mdl.sv` as a scoreboard.
 3. **Memory**: decide between plain-synthesizable BRAM (like
    `ingrid-new/riscv_memory.sv`) and Quartus BRAM IP (like `ingsoc`). For
    dual-processor access (RISC-V + HPS) we will need true dual-port BRAM —
