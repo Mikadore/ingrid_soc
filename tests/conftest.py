@@ -53,7 +53,13 @@ def _touch(path: Path, content: str = "// placeholder\n") -> None:
 def fake_repo(tmp_path: Path) -> Path:
     """Minimal repo checkout with the layout the configuration expects."""
     root = tmp_path / "repo"
-    for name in ("smoke_blinky", "smoke_axil_periph", "smoke_axi_mem", "de10_nano_blinky"):
+    for name in (
+        "smoke_blinky",
+        "smoke_axil_periph",
+        "smoke_axi_mem",
+        "avalon_mm_fixture",
+        "de10_nano_blinky",
+    ):
         _touch(root / "rtl" / f"{name}.sv")
     for name in (
         "ingrid_pkg",
@@ -71,6 +77,7 @@ def fake_repo(tmp_path: Path) -> Path:
         "test_smoke_blinky",
         "test_smoke_axil",
         "test_smoke_axi_mem",
+        "test_avalon_mm_fixture",
         "test_rv64_alu",
         "test_rv64_decode",
     ):

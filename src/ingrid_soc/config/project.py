@@ -15,6 +15,7 @@ from pathlib import Path, PurePosixPath
 from ingrid_soc.config.board import BoardConfig
 from ingrid_soc.config.decisions import ALL_DECISIONS, Decision, DecisionId
 from ingrid_soc.config.filesets import (
+    AVALON_MM_FIXTURE,
     DE10_NANO_BLINKY,
     INGRID_ALU,
     INGRID_CORE,
@@ -86,6 +87,7 @@ class SimConfig:
         ("test_smoke_blinky", "smoke_blinky"),
         ("test_smoke_axil", "smoke_axil_periph"),
         ("test_smoke_axi_mem", "smoke_axi_mem"),
+        ("test_avalon_mm_fixture", AVALON_MM_FIXTURE.name),
         ("test_rv64_alu", "ingrid_alu"),
         ("test_rv64_decode", "ingrid_decode"),
     )
@@ -204,6 +206,7 @@ class ProjectConfig:
             SMOKE_BLINKY,
             SMOKE_AXIL_PERIPH,
             SMOKE_AXI_MEM,
+            AVALON_MM_FIXTURE,
             DE10_NANO_BLINKY,
             INGRID_CORE,
             INGRID_MEMORY,

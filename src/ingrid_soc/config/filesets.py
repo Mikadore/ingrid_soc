@@ -35,6 +35,11 @@ SMOKE_AXI_MEM = FileSet(
     "AXI4 slave RAM DUT (W-backpressure, variable R latency)",
     (_P("rtl/smoke_axi_mem.sv"),),
 )
+AVALON_MM_FIXTURE = FileSet(
+    "avalon_mm_fixture",
+    "handwritten portable Avalon-MM test fixture (not generated vendor IP)",
+    (_P("rtl/avalon_mm_fixture.sv"),),
+)
 
 #: Quartus smoke design (quartus/scripts/create_project.tcl).
 DE10_NANO_BLINKY = FileSet(
@@ -87,6 +92,7 @@ ALL_FILESETS: tuple[FileSet, ...] = (
     SMOKE_BLINKY,
     SMOKE_AXIL_PERIPH,
     SMOKE_AXI_MEM,
+    AVALON_MM_FIXTURE,
     DE10_NANO_BLINKY,
     INGRID_CORE,
     INGRID_MEMORY,
