@@ -1205,10 +1205,13 @@ def _write_image_info(project: ProjectConfig, inv) -> None:
         f"credentials: {img.credentials.mode.value if img.credentials.mode else 'none'}"
         " (hash/keys from ingrid.local.toml; never stored here)",
         "",
-        "HARDWARE STATUS: the board reached U-Boot proper and Linux 6.18.68, then",
-        "panicked during CPU1 startup because zImage at 0x10000000 made",
-        "CONFIG_AUTO_ZRELADDR infer a false 256 MiB RAM base. This image loads",
-        "zImage at 0x01000000; fresh flash and Linux userspace boot remain unverified.",
+        "HARDWARE STATUS: image SHA-256 5ff7f97a25cad13bebad74d8c22d0ad3d5ae0b58dd5a0172a5533b4b7b535766",
+        "was flashed and reached Debian 13 multi-user.target; the ext4 root",
+        "mounted, serial-getty and ssh.service started, and SSH login succeeded.",
+        "Serial username entry returned to the greeter because Debian's separate",
+        "login package was omitted. This candidate adds login and checks",
+        "/usr/bin/login plus /etc/pam.d/login during customization; serial login",
+        "on the rebuilt candidate still needs hardware retesting.",
     ]
     info_path = project.root / str(img.info_file)
     write_if_changed(info_path, "\n".join(lines) + "\n")

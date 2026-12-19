@@ -115,8 +115,10 @@ class PackageList:
     packages: tuple[str, ...] = (
         # PID 1 + boot chain (the board boots straight into the rootfs)
         "systemd-sysv",
-        # headless access: SSH + serial console (systemd getty-generator
-        # spawns a getty on the console= device; no extra package needed)
+        # Debian 13 no longer includes login in its Essential package closure.
+        # systemd's agetty starts the prompt, then execs /usr/bin/login.
+        "login",
+        # headless access: SSH + serial console
         "openssh-server",
         # networking
         "iproute2",

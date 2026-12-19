@@ -212,9 +212,19 @@ the zImage had been loaded at `0x10000000`, causing `CONFIG_AUTO_ZRELADDR` to
 infer a 256 MiB RAM base. The kernel excluded physical address zero and faulted
 copying its CPU1 trampoline to `phys_to_virt(0)` (`0xb0000000`). `BootConfig`
 now loads zImage at `0x01000000`, in the first 128 MiB so the decompressor
-infers the board's actual RAM base at zero. The rebuilt image still needs a
-fresh flash and verification through Linux userspace; static image and kernel
-build checks are not a hardware boot.
+infers the board's actual RAM base at zero. The hardware-tested image
+(`5ff7f97a25cad13bebad74d8c22d0ad3d5ae0b58dd5a0172a5533b4b7b535766`) brought up
+both CPUs, mounted the ext4 root, reached Debian's `multi-user.target`, started
+`ssh.service`, and accepted an SSH login. This confirms a hardware userspace
+boot. Its serial getty displayed the username prompt, but restarted before
+asking for a password. Inspection of the live rootfs found `/usr/bin/login` and
+`/etc/pam.d/login` absent: Debian 13 no longer includes the `login` package in
+its Essential closure. The image configuration now includes that package, and
+rootfs customization fails early if either file is missing. The rebuilt
+candidate needs a fresh flash and serial-console retest. The earlier ext4
+orphan-checksum panic came from a different card image; the card's root UUID
+and MBR partition ID matched the hardware-tested image only after it was
+rewritten.
 
 This follows the useful sequence in
 [Zangman's U-Boot guide](https://github.com/zangman/de10-nano/blob/master/docs/Building-the-Universal-Bootloader-U-Boot.md)
@@ -230,8 +240,8 @@ The built DTB enables GMAC1
 with `rgmii-id` and the DE10-Nano DTS describes its KSZ9031, but the DTB has no
 `ethernet0` alias or explicit `phy-handle`/MDIO child. The pinned stmmac driver
 uses its legacy MDIO scan when no PHY handle is present. The rootfs networkd
-file matches `eth0`; verify the actual interface name, PHY link, DHCP lease,
-root mount, serial console, and `ssh.service` after a board boot.
+file matches `eth0`; the successful SSH session confirms usable network access
+on this board, while serial password login remains pending the corrected image.
 
 ### Prerequisites (explicit, visible)
 
@@ -254,7 +264,8 @@ root mount, serial console, and `ssh.service` after a board boot.
    `root_authorized_keys`.  The build **refuses** to produce an image
    without them; there is no shared default password.  sshd policy follows
    the mode (`prohibit-password` when keys are present), the serial console
-   (systemd getty on `console=ttyS0,115200`) works with the password hash.
+   (systemd getty on `console=ttyS0,115200`) uses Debian's `login` package and
+   the configured password hash.
 
 ### What `ingrid build sd-image` produces
 

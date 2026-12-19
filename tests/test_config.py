@@ -8,6 +8,7 @@ import pytest
 
 from ingrid_soc.config.decisions import DecisionId, decision_for
 from ingrid_soc.config.filesets import INGRID_CORE, INGRID_MEMORY, fileset
+from ingrid_soc.config.image import PackageList
 from ingrid_soc.config.project import (
     HelloConfig,
     ProjectConfig,
@@ -81,6 +82,11 @@ class TestDecisions:
 
         assert [d.id.value for d in open_decisions()] == ["qsys-hps-revision-1"]
         assert resolved_decisions()
+
+
+class TestImagePackages:
+    def test_serial_getty_has_the_login_program_it_execs(self) -> None:
+        assert "login" in PackageList().packages
 
 
 class TestProject:

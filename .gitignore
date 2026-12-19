@@ -58,6 +58,7 @@ license-ca.dat
 *.vcd
 *.fst
 *.wdb
+.codex-attachments/
 
 # Quartus smoke project build products
 quartus/build/

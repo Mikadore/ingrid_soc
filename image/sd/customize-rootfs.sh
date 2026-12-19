@@ -50,6 +50,17 @@ done
 
 echo "==> customizing rootfs tree: $TREE (kernel $KREL)"
 test -d "$TREE/etc" || { echo "rootfs tree looks wrong" >&2; exit 1; }
+# Debian Trixie no longer installs the login executable as part of the
+# Essential package closure. agetty needs it to proceed from the username
+# prompt to password authentication; without it the console prompt restarts.
+test -x "$TREE/usr/bin/login" || {
+  echo "ERROR: /usr/bin/login is missing; add Debian package 'login'" >&2
+  exit 1
+}
+test -f "$TREE/etc/pam.d/login" || {
+  echo "ERROR: /etc/pam.d/login is missing; the serial console cannot authenticate" >&2
+  exit 1
+}
 
 # --- kernel modules (staged by the kernel-modules edge) ----------------------
 mkdir -p "$TREE/lib/modules"
