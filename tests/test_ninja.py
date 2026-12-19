@@ -200,6 +200,10 @@ class TestImageGraph:
         content = result.content
         assert "podman run --rm -v" in content
         assert "/work/build/src/u-boot" in content
+        assert "/work/image/uboot-fragment.config" in content
+        assert "SYS_MMCSD_RAW_MODE_U_BOOT_USE_PARTITION_TYPE=y" in Path(
+            "image/uboot-fragment.config"
+        ).read_text()
         assert "| build/image/container.stamp" in content
         assert ("build build/image/ingrid-de10-nano-sd.img build/image/image-info.txt: "
                 "IMAGE_ASSEMBLE") in content

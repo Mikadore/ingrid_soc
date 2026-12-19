@@ -159,7 +159,7 @@ The first image configuration is decided and implemented:
 | `arm-cross-toolchain` | Debian **gcc-arm-linux-gnueabihf 14.2.0** from the pinned `ingrid-image` container, declared through the typed toolchain system (`container_tool` records, batched in-container probe). |
 | `rootfs-distribution` | **Debian 13 "trixie" armhf** from the pinned snapshot.debian.org run **20261218T204649Z** (Debian 13.8 stable; armhf verified in its `dists/trixie/Release`), minimal explicit headless package list in `config/image.py`. |
 | `rootfs-fill-method` | The rootfs tree is produced **inside the container as its real root** (uid 0), so numeric ownership, setuid modes, symlinks and device nodes are genuine; the ext4 partition is populated with **`mkfs.ext4 -d`** — no loop mounts, no host privileges. Validated read-only with `e2fsck -fn` + `debugfs`. |
-| `sd-image-first-config` | Upstream U-Boot **v2026.07** (commit `ece349ade2973e220f524ce59e59711cc919263f`); MBR layout: p1 type **0xa2** (4 MiB) with `u-boot-with-spl.sfp` at the partition start, p2 FAT32 (128 MiB) with zImage/DTB/`boot.scr`, p3 ext4 remainder of a 4 GiB image; U-Boot env at card offset 0x4400 (MBR gap). |
+| `sd-image-first-config` | Upstream U-Boot **v2026.07** (commit `ece349ade2973e220f524ce59e59711cc919263f`) plus `image/uboot-fragment.config` to load U-Boot proper from the first MBR partition of type **0xa2**; layout: p1 type **0xa2** (4 MiB) with `u-boot-with-spl.sfp` at the partition start, p2 FAT32 (128 MiB) with zImage/DTB/`boot.scr`, p3 ext4 remainder of a 4 GiB image; U-Boot env at card offset 0x4400 (MBR gap). |
 
 ### Boot flow grounding (verified, not assumed)
 
@@ -171,8 +171,11 @@ The first image configuration is decided and implemented:
   Placing `u-boot-with-spl.sfp` on FAT alone does **not** boot.
 - U-Boot `socfpga_de10_nano_defconfig` (verified in the pinned tree) uses
   `CONFIG_DISTRO_DEFAULTS`: it scans the SD partitions and finds our
-  `boot.scr` on the FAT partition.  Its `CONFIG_ENV_OFFSET=0x4400` lives in
-  the MBR gap, which is why partition 1 starts at sector 2048.
+  `boot.scr` on the FAT partition. Its raw sector load default does not account
+  for the A2 partition start, so the project fragment enables partition-type
+  loading; SPL then reads U-Boot proper at sector `A2.start + 0x200`, matching
+  the image layout. `CONFIG_ENV_OFFSET=0x4400` lives in the MBR gap, which is
+  why partition 1 starts at sector 2048.
 - `boot.scr` (generated from the typed config, wrapped by `mkimage -T script`)
   loads `zImage` + the kernel DTB (`socfpga_cyclone5_de10nano.dtb`) and boots
   with `console=ttyS0,115200 root=/dev/mmcblk0p3 rootwait rw`.
@@ -181,8 +184,12 @@ The first image configuration is decided and implemented:
   image supports the Linux-side FPGA-manager flow instead (kernel fragment
   has the full FPGA-manager/configfs stack per docs/05).
 
-This verifies the static image inputs and boot chain only. No SD card has been
-flashed and no DE10-Nano boot has been observed. The built DTB enables GMAC1
+The first hardware boot attempt reached U-Boot SPL and printed `Trying to boot
+from MMC1`, but did not reach U-Boot proper. Inspection found the SPL defconfig
+was reading the second stage from an absolute sector instead of relative to the
+A2 partition. The U-Boot configuration fragment now selects the A2 partition
+by type; the rebuilt image still needs to be flashed and tested on the board.
+Static image checks alone do not verify a hardware boot. The built DTB enables GMAC1
 with `rgmii-id` and the DE10-Nano DTS describes its KSZ9031, but the DTB has no
 `ethernet0` alias or explicit `phy-handle`/MDIO child. The pinned stmmac driver
 uses its legacy MDIO scan when no PHY handle is present. The rootfs networkd

@@ -824,15 +824,23 @@ def _linux(
         ])
 
     # --- U-Boot --------------------------------------------------------------
+    uboot_frag = k.uboot_config_fragment
+    uboot_config_cmd = _container_run(project, inv, [
+        "bash", "-c",
+        f"cd /work/{k.uboot_build_dir} && "
+        f"make -f /work/{uboot.dest}/Makefile O=/work/{k.uboot_build_dir} ARCH=arm "
+        f"CROSS_COMPILE={k.cross_prefix} {k.uboot_defconfig} && "
+        f"/work/{uboot.dest}/scripts/kconfig/merge_config.sh -m .config /work/{uboot_frag} "
+        f"> /dev/null && "
+        f"make -f /work/{uboot.dest}/Makefile O=/work/{k.uboot_build_dir} ARCH=arm "
+        f"CROSS_COMPILE={k.cross_prefix} olddefconfig",
+    ])
     edges.append(NinjaEdge(
         rule="UBOOT_CONFIG",
         outputs=(k.uboot_build_dir / ".config",),
-        implicit=(_source_stamp_path(uboot),),
-        command=_container_run(project, inv, [
-            "make", "-C", f"/work/{uboot.dest}", f"O=/work/{k.uboot_build_dir}",
-            "ARCH=arm", f"CROSS_COMPILE={k.cross_prefix}", k.uboot_defconfig,
-        ]),
-        description=f"u-boot {k.uboot_defconfig} (O={k.uboot_build_dir})",
+        implicit=(_source_stamp_path(uboot), uboot_frag),
+        command=uboot_config_cmd,
+        description=f"u-boot {k.uboot_defconfig} + fragment ({uboot_frag})",
         pool=POOL_KBUILD,
     ))
     edges.append(NinjaEdge(
@@ -1166,7 +1174,7 @@ def _write_image_info(project: ProjectConfig, inv) -> None:
         f"linux: {linux.repo} @ {linux.ref.value} (tag {linux.tag})",
         f"kernel release: {_kernel_release(project)}",
         f"kernel defconfig: {k.kernel_defconfig} + {k.kernel_config_fragment}",
-        f"uboot defconfig: {k.uboot_defconfig}",
+        f"uboot defconfig: {k.uboot_defconfig} + {k.uboot_config_fragment}",
         "",
         "[debian]",
         f"codename: {img.debian.codename} ({img.debian.release_version} stable at pin time)",
@@ -1187,8 +1195,9 @@ def _write_image_info(project: ProjectConfig, inv) -> None:
         f"credentials: {img.credentials.mode.value if img.credentials.mode else 'none'}"
         " (hash/keys from ingrid.local.toml; never stored here)",
         "",
-        "NOT VALIDATED: this file records build inputs only. Booting the image on",
-        "the DE10-Nano is a separate, explicit hardware step that has not run.",
+        "HARDWARE STATUS: the earlier flashed image reached U-Boot SPL but stalled",
+        "before U-Boot proper. This build selects U-Boot proper from the A2",
+        "partition; it still needs a fresh flash and hardware boot verification.",
     ]
     info_path = project.root / str(img.info_file)
     write_if_changed(info_path, "\n".join(lines) + "\n")
