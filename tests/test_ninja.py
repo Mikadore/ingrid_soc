@@ -134,8 +134,16 @@ class TestGeneration:
         result = graph_gen.generate(project, _inv(fake_repo, tool_env))
         c = result.content
         assert "build hello: phony" in c
-        assert "build soc: phony lint quartus-project bitstream rbf" in c
-        assert "build firmware: phony hello deploy-tool" in c
+        assert "build soc: phony" in c
+        soc_line = next(ln for ln in c.splitlines() if ln.startswith("build soc: phony"))
+        for artifact in ("build/lint/ingrid_core.ok", "build/lint/ingrid_memory.ok",
+                         "quartus/build/ingrid_smoke.qpf", "quartus/build/ingrid_smoke.qsf",
+                         "quartus/build/output_files/ingrid_smoke.sof", "quartus/build/ingrid_smoke.rbf"):
+            assert artifact in soc_line, artifact
+        assert "build firmware: phony" in c
+        fw_line = next(ln for ln in c.splitlines() if ln.startswith("build firmware: phony"))
+        for artifact in ("sw/hello/build/hello.elf", "sw/deploy/build/ingrid-deploy"):
+            assert artifact in fw_line, artifact
         assert c.rstrip().endswith("default soc firmware") or "default soc firmware" in c
 
 
