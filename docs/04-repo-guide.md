@@ -3,15 +3,22 @@
 ## What's in this repo
 
 ```
-Makefile                 top-level entry points (setup/test/test-verilator/test-sw/...)
-env/pyproject.toml       pinned cocotb environment (uv)
+pyproject.toml           single uv project: ingrid CLI + cocotb env (python 3.12/3.13)
+src/ingrid_soc/          the typed build system package (see docs/06)
+  config/                  board/filesets/sources/decisions/project (dataclasses)
+  tools/                   tool specs + resolution order + version probing
+  ninja/                   manifest model, emitter, graph generator
+  sim/runner.py            cocotb runner (port of the old sim/run_tests.py)
+  cli.py                   Typer CLI (doctor/graph/build/test/sources/...)
+tests/                   pytest: config, tools, ninja graph, CLI behavior
+build/                   generated build.ninja + stamps/logs (disposable, git-ignored)
 rtl/                     smoke-test RTL
   smoke_blinky.sv          counter/LED (Verilator+cocotb sanity)
   smoke_axil_periph.sv     AXI4-Lite register block (ID/SCRATCH/COUNT/CTRL)
   smoke_axi_mem.sv         AXI4 slave RAM with W-backpressure + variable R latency
   de10_nano_blinky.sv      board-facing top matching the ported pin constraints
   ingrid/                  assembled RV32I core components (see rtl/ingrid/README.md)
-sim/                     cocotb testbenches + run_tests.py (per-test independent filesets)
+sim/                     cocotb testbenches + run_tests.py (thin wrapper)
 quartus/                 headless Quartus project scripts + ported SDC/pins
 platform/                Platform Designer (Qsys) HPS Tcl skeleton
 sw/                      bare-metal RISC-V software (hello) + bin2hex tool
@@ -22,28 +29,33 @@ old-stuff/               original ingrid/ingsoc/ingrid-new — untouched
 
 ## Proven commands (all passing)
 
+The workflow is `uv run ingrid ...` (docs/06). The old handwritten
+Makefiles are retired; every entry point now goes through the generated
+Ninja graph:
+
 ```bash
-make setup          # uv sync env/ + version report
-make test-verilator # 5 cocotb tests over Verilator 5.054
-make test-questa    # the same 5 tests under Questa-Altera Starter 2025.2
-make test-sw        # build RV32I bare-metal hello + run under qemu-system-riscv32
-make test           # verilator + sw (questa runs separately; see below)
-make -C quartus bitstream   # headless Quartus compile -> SOF -> RBF
+uv sync                          # python env (uv): cocotb 2.0.1, typer, rich
+uv run ingrid doctor             # per-target dependency report (versions, paths, blockers)
+uv run ingrid test               # lint + cocotb/verilator smoke tests + QEMU sw run
+uv run ingrid test smoke --sim questa   # the same tests under Questa-Altera Starter 2025.2
+uv run ingrid build firmware     # RV32 hello (elf/dis/bin/hex) + Zig HPS cross-build
+uv run ingrid build soc          # headless Quartus compile -> SOF -> RBF
 ```
 
-Vendor toolchain env: `source toolchain/env-quartus.sh` (Quartus/Questa on PATH
-+ `SALT_LICENSE_SERVER`). `make test-questa` and the `quartus` Makefile call
-it implicitly through the environment.
+Vendor toolchain env: `source toolchain/env-quartus.sh` (Quartus/Questa on
+PATH + `SALT_LICENSE_SERVER`). The CLI also auto-discovers the
+vendor-default install locations (`~/altera_lite/<ver>/...`) and honors
+`QUARTUS_ROOTDIR`/`QUESTA_HOME`/`INGRID_TOOL_*` env overrides (docs/06).
 
-See docs/02-toolchain-research.md for the full tested/pending matrix and
-docs/03-manual-actions.md for the single manual step (Quartus download).
+See docs/02-toolchain-research.md for the full tested/pending matrix,
+docs/03-manual-actions.md for the single manual step (Quartus download),
+and docs/06-build-system.md for the build-system architecture.
 
 Once Quartus is installed and `QUARTUS_ROOTDIR` is set:
 
 ```bash
-make bitstream            # headless compile of de10_nano_blinky -> SOF -> RBF
-make generate-platform    # qsys-script + qsys-generate of the minimal HPS system
-make test-questa          # (to be added) cocotb over Questa-Altera Starter
+uv run ingrid build soc           # headless compile of de10_nano_blinky -> SOF -> RBF
+uv run ingrid graph soc           # shows the QSys/HPS platform target and its blockers
 ```
 
 ## cocotb/Verilator flow notes (hard-won API details)
@@ -98,8 +110,8 @@ Key points relevant to our architecture:
   rebuild U-Boot to change the design.
 - **Runtime FPGA reconfiguration from Linux (FPGA manager)**:
   1. MSEL switches all ON (so BootROM doesn't consume the config image).
-  2. Generate `.rbf` from the `.sof` (`quartus_cpf` — wired up in
-     `quartus/Makefile` `rbf` target once Quartus exists).
+  2. Generate `.rbf` from the `.sof` (`quartus_cpf` — the `rbf` target of the
+     generated Ninja graph, part of `ingrid build soc`).
   3. Copy `.rbf` + a small device-tree overlay (`.dtbo`) setting
      `firmware-name` under `/soc/base_fpga_region` to `/lib/firmware`.
   4. Apply via configfs: `mkdir /config/device-tree/overlays/<name>`;

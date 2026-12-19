@@ -1,0 +1,175 @@
+"""Tool resolution and version-probe tests (fully fake environment)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from ingrid_soc.config.toml import load_tool_overrides
+from ingrid_soc.errors import ToolConfigError
+from ingrid_soc.tools.resolve import ToolInventory, ToolOrigin
+from ingrid_soc.tools.spec import TargetId, ToolId
+
+
+class TestResolutionOrder:
+    def test_path_lookup(self, inventory_factory, tool_env) -> None:
+        inv = inventory_factory(tool_env)
+        r = inv.resolve(ToolId.VERILATOR)
+        assert r.found and r.origin is ToolOrigin.PATH
+
+    def test_env_override_beats_path(self, inventory_factory, tool_env, fake_bin) -> None:
+        env = dict(tool_env)
+        env["INGRID_TOOL_VERILATOR"] = str(fake_bin / "verilator")
+        inv = inventory_factory(env)
+        assert inv.resolve(ToolId.VERILATOR).origin is ToolOrigin.ENV
+
+    def test_cli_override_beats_env(self, inventory_factory, tool_env, fake_bin, tmp_path) -> None:
+        custom = tmp_path / "custom-verilator"
+        custom.write_text("#!/bin/sh\necho 'Verilator custom'\n")
+        custom.chmod(0o755)
+        env = dict(tool_env)
+        env["INGRID_TOOL_VERILATOR"] = str(fake_bin / "verilator")
+        inv = inventory_factory(env, cli={ToolId.VERILATOR: custom})
+        r = inv.resolve(ToolId.VERILATOR)
+        assert r.origin is ToolOrigin.CLI
+        assert r.path == custom
+
+    def test_root_env_quartus(self, inventory_factory, tool_env, tmp_path) -> None:
+        fake_root = tmp_path / "qroot"
+        sh = fake_root / "bin" / "quartus_sh"
+        sh.parent.mkdir(parents=True)
+        sh.write_text("#!/bin/sh\necho 'Version 25.1std'\n")
+        sh.chmod(0o755)
+        env = dict(tool_env)
+        env["QUARTUS_ROOTDIR"] = str(fake_root)
+        inv = inventory_factory(env)
+        assert inv.resolve(ToolId.QUARTUS_SH).origin is ToolOrigin.ROOT_ENV
+
+    def test_repo_local_toolchain_wins_for_riscv_gcc(self, inventory_factory, tool_env, fake_repo) -> None:
+        inv = inventory_factory(tool_env)
+        r = inv.resolve(ToolId.RISCV_NONE_ELF_GCC)
+        assert r.origin is ToolOrigin.REPO
+        assert "toolchain/riscv-none-elf-gcc-15.2.0-1" in str(r.path)
+
+    def test_home_vendor_default_quartus(self, inventory_factory, tool_env, fake_home) -> None:
+        inv = inventory_factory(tool_env)
+        r = inv.resolve(ToolId.QUARTUS_SH)
+        assert r.origin is ToolOrigin.HOME
+        assert "altera_lite/25.1std" in str(r.path)
+
+    def test_home_version_newest_wins(self, inventory_factory, tool_env, fake_home) -> None:
+        old = fake_home / "altera_lite" / "20.1" / "quartus" / "bin" / "quartus_sh"
+        old.parent.mkdir(parents=True, exist_ok=True)
+        old.write_text("#!/bin/sh\necho 'Version 20.1'\n")
+        old.chmod(0o755)
+        inv = inventory_factory(tool_env)
+        assert "25.1std" in str(inv.resolve(ToolId.QUARTUS_SH).path)
+
+    def test_vsim_via_questa_home(self, inventory_factory, tool_env) -> None:
+        r = inventory_factory(tool_env).resolve(ToolId.VSIM)
+        assert r.found and "questa_fse" in str(r.path)
+
+
+class TestMkimagePolicy:
+    def test_never_resolved_from_soc_eds_tree(self, inventory_factory, tool_env, fake_home) -> None:
+        """The SoC EDS host_tools dir contains a (fake) mkimage on PATH;
+        the resolver must refuse it by policy."""
+        env = dict(tool_env)
+        env["PATH"] = str(fake_home / "intelFPGA" / "20.1" / "embedded" / "host_tools" / "altera")
+        inv = inventory_factory(env)
+        r = inv.resolve(ToolId.MKIMAGE)
+        assert not r.found, "must not pick mkimage out of the EDS install tree"
+        note = inv.policy_note(ToolId.MKIMAGE)
+        assert note is not None and "policy" in note
+
+    def test_resolved_from_path_when_present(self, inventory_factory, tool_env, fake_bin) -> None:
+        inv = inventory_factory(tool_env)
+        r = inv.resolve(ToolId.MKIMAGE)
+        assert r.found and r.origin is ToolOrigin.PATH
+
+    def test_resolved_from_uboot_build_output(self, inventory_factory, tool_env, fake_repo) -> None:
+        out = fake_repo / "build/src/u-boot/tools/mkimage"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text("#!/bin/sh\necho 'mkimage version 2026.07'\n")
+        out.chmod(0o755)
+        env = dict(tool_env)
+        env["PATH"] = ""  # force repo-glob discovery
+        inv = inventory_factory(env)
+        r = inv.resolve(ToolId.MKIMAGE)
+        assert r.found and r.origin is ToolOrigin.REPO
+
+
+def _fake_tool(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("#!/bin/sh\necho 'mkimage version 2026.07'\n")
+    path.chmod(0o755)
+
+
+class TestVersionProbes:
+    def test_probe_returns_version_line(self, inventory_factory, tool_env) -> None:
+        v = inventory_factory(tool_env).version(ToolId.VERILATOR)
+        assert v.version == "Verilator 5.054 2026-11-01"
+
+    def test_quartus_siblings_share_the_quartus_sh_probe(self, inventory_factory, tool_env) -> None:
+        inv = inventory_factory(tool_env)
+        assert "25.1std" in (inv.version(ToolId.QUARTUS_CPF).version or "")
+
+    def test_qsys_tools_are_never_probed(self, inventory_factory, tool_env) -> None:
+        v = inventory_factory(tool_env).version(ToolId.QSYS_SCRIPT)
+        assert v.version is None
+
+    def test_soc_eds_version_from_file(self, inventory_factory, tool_env) -> None:
+        v = inventory_factory(tool_env).version(ToolId.SOC_EDS)
+        assert v.version == "Version: 20.1, Build: 711"
+
+    def test_python_version_came_from_sys(self, inventory_factory, tool_env) -> None:
+        import sys
+
+        v = inventory_factory(tool_env).version(ToolId.PYTHON)
+        assert v.version == sys.version.split()[0]
+
+
+class TestRequirements:
+    def test_required_vs_optional_split(self, inventory_factory, tool_env) -> None:
+        inv = inventory_factory(tool_env)
+        vsim = inv.resolve(ToolId.VSIM)
+        assert vsim.found
+        assert inv.requirement(ToolId.VSIM, TargetId.SOC).value == "optional"
+        assert inv.requirement(ToolId.VERILATOR, TargetId.SOC).value == "required"
+        # Arm DS / Linaro-style cross compilers must be optional everywhere.
+        for tool in (ToolId.ARMCLANG, ToolId.ARM_NONE_EABI_GCC, ToolId.ARM_LINUX_GNUEABIHF_GCC):
+            for target in TargetId:
+                kind = inv.requirement(tool, target)
+                assert kind is None or kind.value == "optional"
+
+    def test_missing_required_for_target(self, inventory_factory, tool_env, fake_bin) -> None:
+        # no mkimage visible: sd-image must report it, soc must not
+        (fake_bin / "mkimage").unlink()
+        inv = inventory_factory(tool_env)
+        assert [t.id for t, _ in inv.missing_required(TargetId.SD_IMAGE)] == [ToolId.MKIMAGE]
+        assert inv.missing_required(TargetId.SOC) == []
+
+
+class TestTomlOverrides:
+    def test_ingrid_toml_override(self, fake_repo: Path, tool_env, inventory_factory, fake_bin) -> None:
+        (fake_repo / "ingrid.toml").write_text(f'[tools]\ndtc = "{fake_bin / "dtc"}"\n')
+        ov = load_tool_overrides(fake_repo)
+        assert ov.tools[ToolId.DTC] == fake_bin / "dtc"
+        inv = inventory_factory(tool_env, file_ov=ov.tools)
+        assert inv.resolve(ToolId.DTC).origin is ToolOrigin.CONFIG
+
+    def test_local_toml_wins(self, fake_repo: Path) -> None:
+        (fake_repo / "ingrid.toml").write_text('[tools]\ndtc = "/a/dtc"\n')
+        (fake_repo / "ingrid.local.toml").write_text('[tools]\ndtc = "/b/dtc"\n')
+        ov = load_tool_overrides(fake_repo)
+        assert ov.tools[ToolId.DTC] == Path("/b/dtc")
+
+    def test_unknown_tool_id_is_rejected(self, fake_repo: Path) -> None:
+        (fake_repo / "ingrid.toml").write_text('[tools]\nflux-capacitor = "/x"\n')
+        with pytest.raises(ToolConfigError):
+            load_tool_overrides(fake_repo)
+
+    def test_no_override_files_is_empty(self, fake_repo: Path) -> None:
+        ov = load_tool_overrides(fake_repo)
+        assert ov.tools == {}

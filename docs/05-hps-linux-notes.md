@@ -42,8 +42,9 @@ is dated — any modern kernel works with the options above.
 
 ## Runtime FPGA programming flow (from Linux, no reboot)
 
-1. Compile design → `.sof` (headless: `make -C quartus bitstream`).
-2. Convert: `quartus_cpf -c -o design.rbf design.sof` (wired as `make -C quartus rbf`).
+1. Compile design → `.sof` (headless: `uv run ingrid build soc`).
+2. Convert: `quartus_cpf -c design.sof design.rbf` (the `rbf` ninja target,
+   wired into `ingrid build soc`).
 3. Device tree overlay `design.dtso` targeting `/soc/base_fpga_region` with
    `firmware-name = "design.rbf";` (+ `#address-cells/#size-cells = <1>`).
    Compile: `dtc -O dtb -o design.dtbo -b 0 -@ design.dtso`.

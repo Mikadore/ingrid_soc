@@ -52,13 +52,13 @@ Legend: ✅ tested working · 🟡 partially tested · 📄 documented, untested
 | cocotbext-axi 0.1.28 with cocotb 2.0.1 | ✅ | `AxiLiteMaster`, `AxiMaster` used; API notes in docs/04 |
 | xPack riscv-none-elf-gcc 15.2.0-1, `-march=rv32i_zicsr -mabi=ilp32` | ✅ | ELF + dis + bin + hex; ELF runs under QEMU |
 | QEMU riscv32 (10.2.2) `-M virt -bios none` | ✅ | bare-metal hello executes and prints |
-| Podman container `ingrid-oss` (fedora 44: dnf verilator 5.046 + gcc-c++ + uv + xpack gcc + qemu) | ✅ | full `make test-verilator` + `make test-sw` pass in-container; native↔container alternation now works (container venv lives at `/opt/venv` via `UV_PROJECT_ENVIRONMENT`, and the runner wipes stale build dirs) |
+| Podman container `ingrid-oss` (fedora 44: dnf verilator 5.046 + gcc-c++ + ninja + uv + xpack gcc + qemu) | ✅ | full `uv run ingrid test` passes in-container; native↔container alternation now works (container venv lives at `/opt/venv` via `UV_PROJECT_ENVIRONMENT`, and the runner wipes stale build dirs) |
 | Zig 0.17.1 cross → `arm-linux-gnueabihf -mcpu cortex_a9` (static musl) | ✅ | built `sw/deploy/build/ingrid-deploy`; same source builds+runs natively |
-| cocotb 2.0.1 on Python ≥3.14 | ❌ | hard version cap (`requires-python >=3.12,<3.14` now pinned in env/pyproject.toml) |
+| cocotb 2.0.1 on Python ≥3.14 | ❌ | hard version cap (`requires-python >=3.12,<3.14` now pinned in pyproject.toml) |
 | Reusing host-generated `sim_build/` inside a container | ❌ | baked absolute paths; wipe `sim_build/` when switching host↔container |
 | Quartus Prime Lite 25.1std Linux install on Bazzite (Fedora 44) | ✅ | installed via SFX .run installers at `~/altera_lite/25.1std`; `quartus_sh --version` = 25.1std.0 Build 1129 |
-| Questa-Altera Starter 2025.2 + cocotb 2.0.1 64-bit Python | ✅ | all 5 smoke tests pass under Questa (`make test-questa`); SALT licensing works with a node-locked `.dat` |
-| Headless Quartus compile → SOF → RBF (Cyclone V 5CSEBA6U23I7) | ✅ | `make -C quartus bitstream`: full compile 39 s, 0 errors, positive timing slack; `quartus_cpf -c in.sof out.rbf` produces a valid RBF |
+| Questa-Altera Starter 2025.2 + cocotb 2.0.1 64-bit Python | ✅ | all 5 smoke tests pass under Questa (`ingrid test smoke --sim questa`); SALT licensing works with a node-locked `.dat` |
+| Headless Quartus compile → SOF → RBF (Cyclone V 5CSEBA6U23I7) | ✅ | `ingrid build soc`: full compile ~39 s, 0 errors, positive timing slack; `quartus_cpf -c in.sof out.rbf` produces a valid RBF |
 | Questa 2025.2 licensing mechanics | ✅ verified | reads `SALT_LICENSE_SERVER` only (ignores `LM_LICENSE_FILE`); no license server for node-locked uncounted licenses; HOSTID on the `INCREMENT` line is strict |
 | Quartus 23.1-generated IP simulated in Questa 25.x | 📄 | historically worked in one direction (23.1 libs + Questa 2024.1); reverse direction untested |
 | Lite 25.1 synthesizing the 23.1 BRAM IP (`ingsoc/ip/bram`) | 📄 | re-generate the IP under 25.1 instead (recommended) |

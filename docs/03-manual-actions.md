@@ -58,9 +58,10 @@ Quartus Lite itself needs none, and the open-source stack needs none.
 - **Fix: reissue the license on the Altera licensing portal, adding this
   desktop's NIC `f02f74d1aedc`** (primary or companion) → download the new
   `.dat` → `toolchain/setup-license.sh <new-file>` → re-run
-  `make test-questa`. Alternatively, run Questa on the laptop.
-- The Questa runner path is **implemented** (`sim/run_tests.py --sim questa`,
-  wired to `make test-questa`) — it is only the host-ID that is pending.
+  `ingrid test smoke --sim questa`. Alternatively, run Questa on the laptop.
+- The Questa runner path is **implemented** (`ingrid test smoke --sim questa`,
+  via the generated Ninja graph; license env pre-flight preserved) — it is
+  only the host-ID that is pending.
 - **Renewal deadline: 29-Nov-2027.** Without a valid license, Questa Starter
   refuses to run (no grace period).
 
@@ -79,6 +80,10 @@ Then point the repo at it:
 ```bash
 export QUARTUS_ROOTDIR=/var/data/ingrid-tools/quartus-lite-25.1/quartus
 ```
+
+(The install script in `toolchain/install-quartus.sh` automates this once the
+tar is present. The `ingrid` CLI also auto-discovers the vendor-default
+`~/altera_lite/<ver>/quartus` install location.)
 
 (The install script in `toolchain/install-quartus.sh` automates this once the
 tar is present.)
@@ -100,10 +105,15 @@ for Lite.
 ## 3. Nothing else
 
 - Verilator 5.054 — installed (brew). ✅
-- cocotb 2.0.1 / cocotbext-axi 0.1.28 — installed (`make setup`). ✅
+- Ninja 1.13 — installed (distro). ✅ (executes the generated graph)
+- cocotb 2.0.1 / cocotbext-axi 0.1.28 — installed (`uv sync`). ✅
 - xPack riscv-none-elf-gcc 15.2.0-1 — installed (`toolchain/`). ✅
 - QEMU riscv32 10.2.2 — installed (brew). ✅
 - Zig 0.17.1 — installed (`toolchain/install-zig.sh`). ✅
+- `mkimage` — **missing**; install Fedora `uboot-tools` (or build the
+  fetched U-Boot host tools). Policy: never copy it into the SoC EDS
+  install tree (`~/intelFPGA/20.1/embedded` on this host is missing its
+  `host_tools/altera/mkimage` anyway — that is fine and expected).
 - Podman image `ingrid-oss` — built and validated (`toolchain/Containerfile.oss`). ✅
 
 ## Red flags to watch during the Quartus install on Bazzite

@@ -1,0 +1,153 @@
+"""Test fixtures: a minimal fake repo + deterministic tool environment.
+
+The fake environment makes every test independent of the host machine:
+tool resolution sees only fake executables on a fake PATH, a fake $HOME
+(vendor-default install patterns), and a fake repo checkout with the
+same layout the real one has.
+"""
+
+from __future__ import annotations
+
+import os
+import textwrap
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+# Fake version lines printed by the fake executables for any invocation.
+FAKE_TOOLS: dict[str, str] = {
+    "uv": "uv 0.12.13",
+    "ninja": "1.13.2",
+    "git": "git version 2.56.0",
+    "gcc": "gcc (GCC) 16.2.1",
+    "verilator": "Verilator 5.054 2026-11-01",
+    "qemu-system-riscv32": "QEMU emulator version 10.2.2",
+    "dtc": "Version: DTC 1.7.3-dirty",
+    "sgdisk": "GPT fdisk (sgdisk) version 1.0.10",
+    "parted": "parted (GNU parted) 3.6",
+    "mkfs.ext4": "mke2fs 1.47.3 (8-Jul-2025)",
+    "dd": "dd (coreutils) 9.10",
+    "mcopy": "mcopy (GNU mtools) 4.0.49",
+    "mkfs.vfat": "mkfs.fat 4.2 (no version probe configured)",
+    "mkimage": "mkimage version 2026.07",
+    "arm-none-eabi-gcc": "arm-none-eabi-gcc (GCC) 13.2.0",
+    "arm-linux-gnueabihf-gcc": "arm-linux-gnueabihf-gcc (Linaro GCC 7.5.0)",
+}
+
+
+def _fake_exe(path: Path, version_line: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"#!/bin/sh\necho '{version_line}'\n")
+    path.chmod(0o755)
+
+
+def _touch(path: Path, content: str = "// placeholder\n") -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content)
+
+
+@pytest.fixture
+def fake_repo(tmp_path: Path) -> Path:
+    """Minimal repo checkout with the layout the configuration expects."""
+    root = tmp_path / "repo"
+    for name in ("smoke_blinky", "smoke_axil_periph", "smoke_axi_mem", "de10_nano_blinky"):
+        _touch(root / "rtl" / f"{name}.sv")
+    for name in (
+        "ingrid_pkg",
+        "ingrid_alu",
+        "ingrid_regfile",
+        "ingrid_fetch",
+        "ingrid_branch",
+        "ingrid_decode",
+        "ingrid_dpram",
+        "ingrid_memory",
+        "ingrid_core",
+    ):
+        _touch(root / "rtl" / "ingrid" / f"{name}.sv")
+    for name in ("test_smoke_blinky", "test_smoke_axil", "test_smoke_axi_mem"):
+        _touch(root / "sim" / f"{name}.py", "# cocotb test module placeholder\n")
+    for name in ("start.S", "main.c", "link.ld"):
+        _touch(root / "sw" / "hello" / name)
+    _touch(root / "sw" / "tools" / "bin2hex.py", "#!/usr/bin/env python3\n")
+    _touch(root / "sw" / "deploy" / "src" / "main.zig")
+    _touch(root / "quartus" / "scripts" / "create_project.tcl")
+    _touch(root / "quartus" / "de10_nano_pins.tcl")
+    _touch(root / "quartus" / "de10_nano.sdc")
+    _touch(root / "platform" / "hps_minimal.tcl")
+    _touch(root / "pyproject.toml", '[project]\nname = "ingrid-soc"\n')
+
+    # repo-local toolchains (xPack + Zig, matching the real layout)
+    tc = root / "toolchain" / "riscv-none-elf-gcc-15.2.0-1" / "bin"
+    _fake_exe(tc / "riscv-none-elf-gcc", "riscv-none-elf-gcc (xPack) 15.2.0")
+    _fake_exe(tc / "riscv-none-elf-objcopy", "GNU objcopy 2.44")
+    _fake_exe(tc / "riscv-none-elf-objdump", "GNU objdump 2.44")
+    _fake_exe(root / "toolchain" / "zig-0.17.1" / "zig", "0.17.1")
+    return root
+
+
+@pytest.fixture
+def fake_home(tmp_path: Path) -> Path:
+    """Fake $HOME with vendor-default install locations."""
+    home = tmp_path / "home"
+    quartus_bin = home / "altera_lite" / "25.1std" / "quartus" / "bin"
+    _fake_exe(quartus_bin / "quartus_sh", "Version 25.1std.0 Build 1129 SC Lite Edition")
+    _fake_exe(quartus_bin / "quartus_cpf", "ignored")
+    _fake_exe(quartus_bin / "quartus_pgm", "ignored")
+    sopc = home / "altera_lite" / "25.1std" / "quartus" / "sopc_builder" / "bin"
+    _fake_exe(sopc / "qsys-script", "ignored")
+    _fake_exe(sopc / "qsys-generate", "ignored")
+    _fake_exe(
+        home / "altera_lite" / "25.1std" / "questa_fse" / "bin" / "vsim",
+        "Questa Altera Starter FPGA Edition-64 vsim 2025.2 Simulator",
+    )
+    eds = home / "intelFPGA" / "20.1" / "embedded"
+    (eds / "host_tools" / "altera").mkdir(parents=True)
+    # The SoC EDS on the real host is missing host_tools/altera/mkimage; we
+    # place a (policy-forbidden) one to prove the resolver refuses it.
+    _fake_exe(eds / "host_tools" / "altera" / "mkimage", "mkimage version 20.1")
+    _touch(eds / "version.txt", "Version: 20.1, Build: 711\n")
+    return home
+
+
+@pytest.fixture
+def fake_bin(tmp_path: Path) -> Path:
+    bin_dir = tmp_path / "fakebin"
+    bin_dir.mkdir(parents=True)
+    for exe, line in FAKE_TOOLS.items():
+        _fake_exe(bin_dir / exe, line)
+    return bin_dir
+
+
+@pytest.fixture
+def tool_env(fake_bin: Path, fake_home: Path) -> dict[str, str]:
+    """Environment with only fake tools visible (no host leakage)."""
+    return {
+        "PATH": str(fake_bin),
+        "HOME": str(fake_home),
+    }
+
+
+@pytest.fixture
+def full_env(fake_bin: Path, fake_home: Path) -> dict[str, str]:
+    """Fake tools shadowing, but real PATH preserved (for real ninja runs)."""
+    return {
+        "PATH": str(fake_bin) + os.pathsep + os.environ.get("PATH", ""),
+        "HOME": str(fake_home),
+    }
+
+
+@pytest.fixture
+def inventory_factory(fake_repo: Path):
+    from ingrid_soc.tools.resolve import ToolInventory
+
+    def make(env: dict[str, str], cli: dict | None = None, file_ov: dict | None = None) -> ToolInventory:
+        return ToolInventory(
+            root=fake_repo,
+            env=dict(env),
+            cli_overrides=cli or {},
+            file_overrides=file_ov or {},
+        )
+
+    return make
