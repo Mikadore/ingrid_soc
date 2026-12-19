@@ -1,5 +1,20 @@
 # Project guidance
 
+## GitHub workflow
+
+- Do project work on feature branches and submit it through pull requests; do
+  not commit directly to the default branch. Continue on an existing PR branch
+  when the task belongs to that PR. For new work, use the `codex/` branch
+  prefix unless the user specifies another name.
+- Use the `gh` CLI to inspect, create, and update pull requests. Keep PR titles
+  and descriptions current with the branch contents and verified results.
+- When `agent-run` is configured, prefer `agent-run git ...` and
+  `agent-run gh ...` for commits, pushes, and PR changes so the GitHub App bot
+  is the author. Check availability with `agent-run doctor`; if unavailable,
+  use the available authenticated `gh` identity and report that limitation.
+- Do not create bot attribution manually or bypass the configured wrapper to
+  make a commit or PR appear bot-authored.
+
 ## Project shape
 
 - Keep Python as the typed source of build policy and Ninja as the command
