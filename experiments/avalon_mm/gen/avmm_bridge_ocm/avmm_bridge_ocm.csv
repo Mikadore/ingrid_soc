@@ -1,0 +1,31 @@
+# system info avmm_bridge_ocm on 2026.12.19.15:53:06
+system_info:
+name,value
+DEVICE,5CSEBA6U23I7
+DEVICE_FAMILY,Cyclone V
+GENERATION_ID,1797695586
+#
+#
+# Files generated for avmm_bridge_ocm on 2026.12.19.15:53:06
+files:
+filepath,kind,attributes,module,is_top
+simulation/avmm_bridge_ocm.v,VERILOG,,avmm_bridge_ocm,true
+simulation/submodules/altera_avalon_mm_bridge.v,VERILOG,,altera_avalon_mm_bridge,false
+simulation/submodules/avmm_bridge_ocm_ocm.hex,HEX,,avmm_bridge_ocm_ocm,false
+simulation/submodules/avmm_bridge_ocm_ocm.v,VERILOG,,avmm_bridge_ocm_ocm,false
+simulation/submodules/avmm_bridge_ocm_mm_interconnect_0.v,VERILOG,,avmm_bridge_ocm_mm_interconnect_0,false
+simulation/submodules/altera_reset_controller.v,VERILOG,,altera_reset_controller,false
+simulation/submodules/altera_reset_synchronizer.v,VERILOG,,altera_reset_controller,false
+simulation/submodules/altera_reset_controller.sdc,SDC,,altera_reset_controller,false
+simulation/submodules/altera_merlin_master_translator.sv,SYSTEM_VERILOG,,altera_merlin_master_translator,false
+simulation/submodules/altera_merlin_slave_translator.sv,SYSTEM_VERILOG,,altera_merlin_slave_translator,false
+#
+# Map from instance-path to kind of module
+instances:
+instancePath,module
+avmm_bridge_ocm.bridge,altera_avalon_mm_bridge
+avmm_bridge_ocm.ocm,avmm_bridge_ocm_ocm
+avmm_bridge_ocm.mm_interconnect_0,avmm_bridge_ocm_mm_interconnect_0
+avmm_bridge_ocm.mm_interconnect_0.bridge_m0_translator,altera_merlin_master_translator
+avmm_bridge_ocm.mm_interconnect_0.ocm_s1_translator,altera_merlin_slave_translator
+avmm_bridge_ocm.rst_controller,altera_reset_controller
