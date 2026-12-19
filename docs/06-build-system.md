@@ -190,6 +190,13 @@ The first image configuration is decided and implemented:
 - `boot.scr` (generated from the typed config, wrapped by `mkimage -T script`)
   loads `zImage` + the kernel DTB (`socfpga_cyclone5_de10nano.dtb`) and boots
   with `console=ttyS0,115200 root=/dev/mmcblk0p3 rootwait rw`.
+- The DE10-Nano defconfig leaves `CONFIG_USE_BOOTCOMMAND` unset, so the
+  compiled default environment has no `bootcmd`; when the saved environment has
+  a bad CRC U-Boot falls back to those defaults and stops at its prompt. The
+  image fragment now enables a two-second autoboot command that loads
+  `boot.scr` from `mmc 0:2` and sources it. Press a key during the countdown to
+  interrupt autoboot and reach the prompt. The automatic path needs hardware
+  verification on the rebuilt candidate.
 - Boot-time FPGA loading is deliberately NOT wired in: the v2026.07 DE10-Nano
   defconfig has no `CONFIG_FPGA`, so there is no `fpga load` command.  The
   image supports the Linux-side FPGA-manager flow instead (kernel fragment

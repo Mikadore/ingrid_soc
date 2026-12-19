@@ -1208,6 +1208,7 @@ def _write_image_info(project: ProjectConfig, inv) -> None:
         f"boot: console={img.boot.console} root={img.boot.root_device} "
         f"script={img.boot.boot_script} kernel-load={img.boot.kernel_addr} "
         f"fdt-load={img.boot.fdt_addr}",
+        "autoboot: 2-second default delay, load mmc 0:2 0x02100000 boot.scr, source 0x02100000",
         f"credentials: {img.credentials.mode.value if img.credentials.mode else 'none'}"
         " (hash/keys from ingrid.local.toml; never stored here)",
         "runtime package management: apt and ca-certificates installed; APT indexes are omitted, run apt update before installing",
