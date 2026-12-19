@@ -179,6 +179,14 @@ The first image configuration is decided and implemented:
   (`A2.start` 2048 + 512), not LBA 2048, where the SPL itself begins.
   `CONFIG_ENV_OFFSET=0x4400` lives in the MBR gap, which is why partition 1
   starts at sector 2048.
+- The boot script loads `zImage` at `0x01000000`, inside the first 128 MiB of
+  HPS RAM. This kernel has `CONFIG_AUTO_ZRELADDR`; its ARM decompressor
+  estimates the RAM base by aligning its current address to 128 MiB. Loading
+  the image at `0x10000000` made it infer a false RAM base of 256 MiB. The
+  kernel then excluded physical address zero, and SoCFPGA's SMP startup faulted
+  while copying the CPU1 trampoline to `phys_to_virt(0)` (`0xb0000000`).
+  Keeping the zImage in the first 128 MiB lets the decompressor infer the real
+  RAM base at zero.
 - `boot.scr` (generated from the typed config, wrapped by `mkimage -T script`)
   loads `zImage` + the kernel DTB (`socfpga_cyclone5_de10nano.dtb`) and boots
   with `console=ttyS0,115200 root=/dev/mmcblk0p3 rootwait rw`.
@@ -197,11 +205,16 @@ the DE10-Nano defconfig sets `CONFIG_ARCH_SOCFPGA_GEN5`. SPL consequently
 linked the weak default hook, which returns no padded-payload offset, and read
 the SPL bytes at A2's start. The Ninja U-Boot config edge now applies the
 tracked upstream guard correction before configuration/build; it is a
-repeatable, idempotent patch step against the pinned source. Rebuild evidence
-must show a strong `board_spl_mmc_get_uboot_raw_sector` in SPL and the payload
-at LBA 2560 before this image is offered for another flash. Static checks do
-not verify that the board boots; hardware status remains **not verified**
-until a fresh image reaches U-Boot proper on serial.
+repeatable, idempotent patch step against the pinned source. The rebuilt SPL
+had a strong `board_spl_mmc_get_uboot_raw_sector` symbol, and the board reached
+U-Boot proper and Linux 6.18.68. Early console then caught an SMP startup panic:
+the zImage had been loaded at `0x10000000`, causing `CONFIG_AUTO_ZRELADDR` to
+infer a 256 MiB RAM base. The kernel excluded physical address zero and faulted
+copying its CPU1 trampoline to `phys_to_virt(0)` (`0xb0000000`). `BootConfig`
+now loads zImage at `0x01000000`, in the first 128 MiB so the decompressor
+infers the board's actual RAM base at zero. The rebuilt image still needs a
+fresh flash and verification through Linux userspace; static image and kernel
+build checks are not a hardware boot.
 
 This follows the useful sequence in
 [Zangman's U-Boot guide](https://github.com/zangman/de10-nano/blob/master/docs/Building-the-Universal-Bootloader-U-Boot.md)

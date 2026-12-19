@@ -201,13 +201,15 @@ class TestImageGraph:
         assert "podman run --rm -v" in content
         assert "/work/build/src/u-boot" in content
         assert "/work/image/uboot-fragment.config" in content
+        assert "--kernel-addr 0x01000000" in content
+        assert (
+            "build build/rootfs/bootstrap.ok: ROOTFS_BOOTSTRAP | build/image/container.stamp"
+            in content
+        )
         assert "/work/image/uboot-fix-dead-socfpga-guard.patch" in content
-        assert "board_spl_mmc_get_uboot_raw_sector" in Path(
-            "image/uboot-fix-dead-socfpga-guard.patch"
-        ).read_text()
-        assert "CONFIG_ARCH_SOCFPGA_GEN5" in Path(
-            "image/uboot-fix-dead-socfpga-guard.patch"
-        ).read_text()
+        patch = Path("image/uboot-fix-dead-socfpga-guard.patch").read_text()
+        assert "CONFIG_TARGET_SOCFPGA_GEN5" in patch
+        assert "CONFIG_ARCH_SOCFPGA_GEN5" in patch
         assert "SYS_MMCSD_RAW_MODE_U_BOOT_USE_PARTITION_TYPE=y" in Path(
             "image/uboot-fragment.config"
         ).read_text()

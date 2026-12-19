@@ -178,7 +178,7 @@ class BootConfig:
     console: str = "ttyS0,115200"  # DE10-Nano HPS UART0 (micro-USB)
     root_device: str = "/dev/mmcblk0p3"
     boot_partition: str = "0:2"  # mmc 0, MBR partition 2 (FAT)
-    kernel_addr: str = "0x10000000"  # within 1 GiB HPS DDR, below U-Boot
+    kernel_addr: str = "0x01000000"  # zImage must load in RAM's first 128 MiB for AUTO_ZRELADDR
     fdt_addr: str = "0x18000000"
     kernel_image: str = "zImage"
     fdt_file: str = "socfpga_cyclone5_de10nano.dtb"  # kernel-built DTB name

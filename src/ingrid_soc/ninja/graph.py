@@ -1022,7 +1022,9 @@ def _sd_image(
     edges.append(NinjaEdge(
         rule="ROOTFS_BOOTSTRAP",
         outputs=(img.rootfs_dir_stamp,),
-        implicit=(_P("src/ingrid_soc/config/image.py"), _P("src/ingrid_soc/config/decisions.py")),
+        # All Debian inputs are already reflected in the generated command.
+        # Depending on the whole image config module makes unrelated boot
+        # settings rerun mmdebstrap against an existing, non-empty rootfs.
         command=mm_cmd + f" && touch {shq(str(img.rootfs_dir_stamp))}",
         description=f"mmdebstrap {img.debian.codename} armhf @ {img.debian.snapshot_timestamp}",
     ))
@@ -1198,14 +1200,15 @@ def _write_image_info(project: ProjectConfig, inv) -> None:
         "layout: MBR; p1 0xa2 (raw u-boot-with-spl.sfp) + p2 FAT32 boot + p3 ext4 rootfs",
         f"size: {img.layout.image_size_mib} MiB",
         f"boot: console={img.boot.console} root={img.boot.root_device} "
-        f"script={img.boot.boot_script}",
+        f"script={img.boot.boot_script} kernel-load={img.boot.kernel_addr} "
+        f"fdt-load={img.boot.fdt_addr}",
         f"credentials: {img.credentials.mode.value if img.credentials.mode else 'none'}"
         " (hash/keys from ingrid.local.toml; never stored here)",
         "",
-        "HARDWARE STATUS: the earlier flashed image reached U-Boot SPL but stalled",
-        "before U-Boot proper. This build includes the corrected SPL offset hook",
-        "and places U-Boot proper at A2.start + 512 sectors. Hardware boot remains",
-        "unverified until a fresh flash reaches U-Boot proper on the board.",
+        "HARDWARE STATUS: the board reached U-Boot proper and Linux 6.18.68, then",
+        "panicked during CPU1 startup because zImage at 0x10000000 made",
+        "CONFIG_AUTO_ZRELADDR infer a false 256 MiB RAM base. This image loads",
+        "zImage at 0x01000000; fresh flash and Linux userspace boot remain unverified.",
     ]
     info_path = project.root / str(img.info_file)
     write_if_changed(info_path, "\n".join(lines) + "\n")
