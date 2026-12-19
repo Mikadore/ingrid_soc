@@ -145,6 +145,23 @@ if [ -n "$AUTHKEYS" ]; then
 fi
 
 # --- reproducibility / image hygiene -------------------------------------------
+# Rewrite symlink targets that fakechroot baked with the build-tree prefix
+# (update-alternatives, systemd .wants links, profile.d, ...). On the board the
+# root is /, so any target pointing into the build location must become
+# root-relative.
+BUILD_PREFIX="/work/build/rootfs/tree"
+find "$TREE" -type l | while read -r link; do
+  t=$(readlink "$link")
+  case "$t" in
+    "$BUILD_PREFIX"/*)
+      rel=${t#"$BUILD_PREFIX"}
+      ln -sfn "$rel" "$link"
+      ;;
+  esac
+done
+n_bad=$(find "$TREE" -type l -print0 2>/dev/null | xargs -0 -r -n1 sh -c 'readlink "$1"' _ | grep -c "^$BUILD_PREFIX/" || true)
+[ "$n_bad" -eq 0 ] || { echo "ERROR: $n_bad symlinks still carry the build prefix" >&2; exit 1; }
+
 rm -f "$TREE"/var/cache/apt/archives/*.deb
 rm -rf "$TREE"/var/lib/apt/lists/*
 mkdir -p "$TREE/var/lib/apt/lists/partial"

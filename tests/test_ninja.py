@@ -266,3 +266,52 @@ class TestRealNinjaParsesIt:
         assert proc.returncode == 0, proc.stderr
         assert "riscv-none-elf-gcc" in proc.stdout
         assert "zig build-exe" in proc.stdout
+
+
+class TestBuiltImage:
+    """Regression checks against the actually-built image (skipped when it
+    has not been built on this host; the image is disposable)."""
+
+    IMG = "build/image/ingrid-de10-nano-sd.img"
+    ROOT_START_SECTOR = 272384  # p3 (see config/image.py ImageLayout)
+
+    def _extract_rootfs(self, tmp: Path) -> str:
+        """Extract p3 of the built image inside the container to a stable
+        container-visible path; return the container-side path."""
+        import subprocess as sp
+
+        pre, cmd = ([], "podman")
+        if shutil.which("podman") is None and shutil.which("distrobox-host-exec") is None:
+            pytest.skip("podman/distrobox-host-exec not available")
+        if shutil.which("podman") is None:
+            pre = ["distrobox-host-exec"]
+        p3_mib = 4096 - 4 - 128
+        sp.run([*pre, cmd, "run", "--rm", "-v", "/var/data/code/ingrid_soc_reborn:/w:z",
+                "-w", "/w", "localhost/ingrid-image", "bash", "-c",
+                f"dd if=/w/{self.IMG} bs=512 skip={self.ROOT_START_SECTOR} "
+                f"count={p3_mib * 2048} status=none of=/w/build/image-test/p3.check.ext4"],
+               check=True)
+        return "build/image-test/p3.check.ext4"
+
+    def test_ssh_service_wants_symlink_is_root_relative(self, tmp_path: Path) -> None:
+        """The fakechroot bootstrap bakes the build prefix into postinst-created
+        symlinks; the customize step must normalize them, or sshd would never
+        start on the board (broken multi-user.target.wants entry)."""
+        import subprocess as sp
+
+        if not Path(self.IMG).is_file():
+            pytest.skip("image not built on this host")
+        fs = self._extract_rootfs(tmp_path)
+        want = "etc/systemd/system/multi-user.target.wants/ssh.service"
+        pre, cmd = ([], "podman")
+        if shutil.which("podman") is None:
+            pre = ["distrobox-host-exec"]
+        proc = sp.run(
+            [*pre, cmd, "run", "--rm", "-v", "/var/data/code/ingrid_soc_reborn:/w:z",
+             "-w", "/w", "localhost/ingrid-image", "debugfs",
+             "-R", f"stat /{want}", f"/w/{fs}"],
+            capture_output=True, text=True)
+        assert "Type: symlink" in proc.stdout
+        # 35 = len("/usr/lib/systemd/system/ssh.service"); the broken
+        # build-prefixed target is 58 bytes
+        assert "Size: 35" in proc.stdout, proc.stdout

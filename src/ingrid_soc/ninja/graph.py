@@ -1176,15 +1176,16 @@ def build_graph(
     collect((_sd_image(project, inv),))
 
     # Group aliases exist only when every member is ready -- a blocked group
-    # is reported, never partially built.
+    # is reported, never partially built.  They depend on the members' REAL
+    # artifact paths (not nested alias names), so requesting the group always
+    # reaches every producing edge.
     for group, alias_name in ((TargetId.SOC, ALIAS_SOC), (TargetId.FIRMWARE, ALIAS_FIRMWARE),
                               (TargetId.LINUX, "linux"), (TargetId.SD_IMAGE, "sd-image")):
         members = [r for r in targets.values() if r.group is group and r.in_group_alias]
         if members and all(r.ready for r in members):
-            deps = [r.ninja_target for r in members
-                    if r.ninja_target and r.ninja_target != alias_name]
+            deps = [str(o) for m in members for o in m.outputs]
             if group in (TargetId.LINUX, TargetId.SD_IMAGE) and "image-container" in targets:
-                deps.insert(0, "image-container")
+                deps.insert(0, "build/image/container.stamp")
             aliases.append(NinjaAlias(alias_name, tuple(deps)))
 
     edges.append(_regenerate_edge(project, inv))
