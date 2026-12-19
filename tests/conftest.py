@@ -71,6 +71,7 @@ def fake_repo(tmp_path: Path) -> Path:
         "ingrid_dpram",
         "ingrid_memory",
         "ingrid_core",
+        "ingrid_core_slot",
     ):
         _touch(root / "rtl" / "ingrid" / f"{name}.sv")
     for name in (
@@ -80,6 +81,7 @@ def fake_repo(tmp_path: Path) -> Path:
         "test_avalon_mm_fixture",
         "test_rv64_alu",
         "test_rv64_decode",
+        "test_ingrid_core_slot",
     ):
         _touch(root / "sim" / f"{name}.py", "# cocotb test module placeholder\n")
     for name in ("start.S", "main.c", "link.ld"):

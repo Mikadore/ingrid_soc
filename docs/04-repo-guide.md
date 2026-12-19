@@ -21,6 +21,9 @@ rtl/                     smoke-test RTL
   de10_nano_blinky.sv      board-facing top matching the ported pin constraints
 Bender.yml                 ordered HDL source sets; Bender.lock pins HDL dependencies
   ingrid/                  native RV64 core components (see rtl/ingrid/README.md)
+                           incl. ingrid_core_slot.sv — the valid/ready core-slot
+                           contract with its RAM-backed reference endpoint
+                           (docs/core-slot-v0.md)
 sim/                     cocotb testbenches + run_tests.py (thin wrapper)
 quartus/                 headless Quartus project scripts + ported SDC/pins
 platform/                Platform Designer (Qsys) HPS Tcl skeleton

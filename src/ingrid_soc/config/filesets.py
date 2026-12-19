@@ -75,6 +75,12 @@ INGRID_MEMORY = FileSet(
     (_P("rtl/ingrid/ingrid_pkg.sv"), _P("rtl/ingrid/ingrid_dpram.sv"), _P("rtl/ingrid/ingrid_memory.sv")),
     "rv64_memory",
 )
+INGRID_CORE_SLOT = FileSet(
+    "ingrid_core_slot",
+    "core-slot v0 RAM-backed reference endpoint (dpram before endpoint)",
+    (_P("rtl/ingrid/ingrid_dpram.sv"), _P("rtl/ingrid/ingrid_core_slot.sv")),
+    "ingrid_core_slot",
+)
 INGRID_ALU = FileSet(
     "ingrid_alu",
     "RV64I ALU unit verification",
@@ -96,6 +102,7 @@ ALL_FILESETS: tuple[FileSet, ...] = (
     DE10_NANO_BLINKY,
     INGRID_CORE,
     INGRID_MEMORY,
+    INGRID_CORE_SLOT,
     INGRID_ALU,
     INGRID_DECODE,
 )

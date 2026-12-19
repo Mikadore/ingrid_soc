@@ -26,6 +26,11 @@ sources:
       - rtl/ingrid/ingrid_dpram.sv
       - rtl/ingrid/ingrid_memory.sv
 
+  - target: ingrid_core_slot
+    files:
+      - rtl/ingrid/ingrid_dpram.sv
+      - rtl/ingrid/ingrid_core_slot.sv
+
   - target: rv64_alu
     files:
       - rtl/ingrid/ingrid_pkg.sv

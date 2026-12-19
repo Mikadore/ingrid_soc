@@ -52,7 +52,7 @@ uv run ingrid test-hardware   # planned; reports blockers, does nothing
   `firmware`, ...). If the group is blocked it prints the exact blockers
   and exits 1 **without running Ninja and without downloading anything**.
 - `test` runs suites through the same graph:
-  - `smoke` — cocotb smoke tests and RV64 ALU/decoder tests (5 DUTs), simulator selectable with
+  - `smoke` — cocotb smoke tests and RV64 ALU/decoder tests (6 DUTs), simulator selectable with
     `--sim verilator|questa`; Questa runs are serialized through the
     single-slot `questa` pool and pre-flight the `SALT_LICENSE_SERVER`
     license env (same BLOCKED messages as the old `make test-questa`).

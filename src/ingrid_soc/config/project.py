@@ -19,6 +19,7 @@ from ingrid_soc.config.filesets import (
     DE10_NANO_BLINKY,
     INGRID_ALU,
     INGRID_CORE,
+    INGRID_CORE_SLOT,
     INGRID_DECODE,
     INGRID_MEMORY,
     SMOKE_AXI_MEM,
@@ -90,6 +91,7 @@ class SimConfig:
         ("test_avalon_mm_fixture", AVALON_MM_FIXTURE.name),
         ("test_rv64_alu", "ingrid_alu"),
         ("test_rv64_decode", "ingrid_decode"),
+        ("test_ingrid_core_slot", "ingrid_core_slot"),
     )
 
     def dut_for(self, test_module: str) -> str:
@@ -210,6 +212,7 @@ class ProjectConfig:
             DE10_NANO_BLINKY,
             INGRID_CORE,
             INGRID_MEMORY,
+            INGRID_CORE_SLOT,
             INGRID_ALU,
             INGRID_DECODE,
         )
