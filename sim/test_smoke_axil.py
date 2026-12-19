@@ -9,8 +9,10 @@ from cocotb.clock import Clock
 from cocotb.triggers import RisingEdge
 
 from cocotbext.axi import AxiLiteBus, AxiLiteMaster
+from ingrid_soc.config.maps import SMOKE_AXIL_REGISTERS
 
-ID_VALUE = 0x4E675244
+REGISTERS = {register.name: register for register in SMOKE_AXIL_REGISTERS}
+ID_VALUE = REGISTERS["ID"].reset_value
 
 
 def words(resp) -> list[int]:
@@ -35,31 +37,31 @@ async def test_axil_registers(dut):
                          dut.rst_n, reset_active_level=False)
 
     # ID register: read-only signature
-    val = words(await axil.read(0x00, 4))[0]
+    val = words(await axil.read(REGISTERS["ID"].offset, 4))[0]
     assert val == ID_VALUE, f"ID mismatch: {val:#x} != {ID_VALUE:#x}"
 
     # SCRATCH: write/readback both values
     for v in (0xDEADBEEF, 0x00000001, 0x55AA55AA):
-        await axil.write(0x04, (v).to_bytes(4, "little"))
-        val = words(await axil.read(0x04, 4))[0]
+        await axil.write(REGISTERS["SCRATCH"].offset, (v).to_bytes(4, "little"))
+        val = words(await axil.read(REGISTERS["SCRATCH"].offset, 4))[0]
         assert val == v, f"SCRATCH mismatch: {val:#x} != {v:#x}"
 
     # COUNT: read-only, must be 0 before any CTRL write
-    val = words(await axil.read(0x08, 4))[0]
+    val = words(await axil.read(REGISTERS["COUNT"].offset, 4))[0]
     assert val == 0, f"COUNT not zero initially: {val:#x}"
 
     # CTRL writes must increment COUNT
     for _ in range(3):
-        await axil.write(0x0C, (0x1).to_bytes(4, "little"))
-    val = words(await axil.read(0x08, 4))[0]
+        await axil.write(REGISTERS["CTRL"].offset, (0x1).to_bytes(4, "little"))
+    val = words(await axil.read(REGISTERS["COUNT"].offset, 4))[0]
     assert val == 3, f"COUNT should be 3 after 3 CTRL writes: {val:#x}"
 
     # Writes to read-only registers must not corrupt state
-    await axil.write(0x00, (0xFFFFFFFF).to_bytes(4, "little"))
-    await axil.write(0x08, (0xFFFFFFFF).to_bytes(4, "little"))
-    val = words(await axil.read(0x00, 4))[0]
+    await axil.write(REGISTERS["ID"].offset, (0xFFFFFFFF).to_bytes(4, "little"))
+    await axil.write(REGISTERS["COUNT"].offset, (0xFFFFFFFF).to_bytes(4, "little"))
+    val = words(await axil.read(REGISTERS["ID"].offset, 4))[0]
     assert val == ID_VALUE, "ID register was writable!"
-    val = words(await axil.read(0x08, 4))[0]
+    val = words(await axil.read(REGISTERS["COUNT"].offset, 4))[0]
     assert val == 3, "COUNT register was writable!"
 
     dut._log.info("AXI4-Lite register smoke test PASSED")

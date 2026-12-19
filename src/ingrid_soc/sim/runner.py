@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import os
 import shutil
+import shlex
 import sys
 from pathlib import Path
 
@@ -28,7 +29,15 @@ _QUESTA_ENV_HINT = (
 )
 
 
-def _sources_for(project: ProjectConfig, dut: str) -> list[Path]:
+def _sources_for(
+    project: ProjectConfig, dut: str, sources_file: Path | None = None
+) -> list[Path]:
+    if sources_file is not None:
+        raw_sources = shlex.split(sources_file.read_text())
+        return [
+            Path(source) if Path(source).is_absolute() else project.root / source
+            for source in raw_sources
+        ]
     fs = project.filesets[dut]
     return [project.root / str(p) for p in fs.files]
 
@@ -66,7 +75,13 @@ def _ensure_questa_path(inv: ToolInventory) -> None:
         os.environ["PATH"] = bin_dir + os.pathsep + path
 
 
-def run_dut(project: ProjectConfig, inv: ToolInventory, dut: str, sim: str) -> int:
+def run_dut(
+    project: ProjectConfig,
+    inv: ToolInventory,
+    dut: str,
+    sim: str,
+    sources_file: Path | None = None,
+) -> int:
     """Build + run one cocotb test; returns the runner's exit code."""
     from cocotb_tools.runner import get_runner  # imported lazily: sim-only dep
 
@@ -96,7 +111,7 @@ def run_dut(project: ProjectConfig, inv: ToolInventory, dut: str, sim: str) -> i
         test_args = ["-voptargs=+acc"]  # keep visibility for cocotb VPI access
 
     runner.build(
-        sources=_sources_for(project, dut),
+        sources=_sources_for(project, dut, sources_file),
         hdl_toplevel=dut,
         build_dir=str(build_dir),
         build_args=build_args,
@@ -121,6 +136,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("--root", default=None, help="repo root (default: INGRID_ROOT or CWD)")
     ap.add_argument("--dut", default=None, help="single DUT (default: all mapped DUTs)")
+    ap.add_argument("--sources-file", default=None, help="Bender-generated flist (default: typed fallback fileset)")
     ap.add_argument("--sim", default="verilator", choices=["verilator", "questa"])
     ap.add_argument("--stamp", default=None, help="write this stamp file after all runs pass")
     ap.add_argument("filter", nargs="?", default=None, help="substring filter on DUT names")
@@ -147,8 +163,11 @@ def main(argv: list[str] | None = None) -> int:
             print(_QUESTA_ENV_HINT, file=sys.stderr)
             return 1
 
+    sources_file = Path(args.sources_file) if args.sources_file else None
+    if sources_file is not None and not sources_file.is_absolute():
+        sources_file = root / sources_file
     for dut in duts:
-        rc = run_dut(project, inv, dut, args.sim)
+        rc = run_dut(project, inv, dut, args.sim, sources_file)
         if rc != 0:
             return rc
 

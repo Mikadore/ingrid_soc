@@ -11,6 +11,7 @@ class FileSet:
     name: str
     description: str
     files: tuple[PurePosixPath, ...]  # repo-relative, ordered
+    bender_target: str | None = None
 
     def as_paths(self) -> tuple[str, ...]:
         return tuple(str(p) for p in self.files)
@@ -27,7 +28,7 @@ SMOKE_BLINKY = FileSet(
 SMOKE_AXIL_PERIPH = FileSet(
     "smoke_axil_periph",
     "AXI4-Lite register block DUT (ID/SCRATCH/COUNT/CTRL)",
-    (_P("rtl/smoke_axil_periph.sv"),),
+    (_P("build/generated/smoke_axil_regs_pkg.sv"), _P("rtl/smoke_axil_periph.sv")),
 )
 SMOKE_AXI_MEM = FileSet(
     "smoke_axi_mem",
@@ -59,13 +60,27 @@ _INGRID = tuple(
 )
 INGRID_CORE = FileSet(
     "ingrid_core",
-    "assembled RV32I core -- lint order: package before use",
+    "RV64I core -- lint order: package before use",
     _INGRID,
+    "rv64_core",
 )
 INGRID_MEMORY = FileSet(
     "ingrid_memory",
-    "core memory subsystem (pkg + dpram + wrapper)",
+    "XLEN-wide portable RAM subsystem (pkg + dpram + wrapper)",
     (_P("rtl/ingrid/ingrid_pkg.sv"), _P("rtl/ingrid/ingrid_dpram.sv"), _P("rtl/ingrid/ingrid_memory.sv")),
+    "rv64_memory",
+)
+INGRID_ALU = FileSet(
+    "ingrid_alu",
+    "RV64I ALU unit verification",
+    (_P("rtl/ingrid/ingrid_pkg.sv"), _P("rtl/ingrid/ingrid_alu.sv")),
+    "rv64_alu",
+)
+INGRID_DECODE = FileSet(
+    "ingrid_decode",
+    "RV64I decoder unit verification",
+    (_P("rtl/ingrid/ingrid_pkg.sv"), _P("rtl/ingrid/ingrid_decode.sv")),
+    "rv64_decode",
 )
 
 ALL_FILESETS: tuple[FileSet, ...] = (
@@ -75,6 +90,8 @@ ALL_FILESETS: tuple[FileSet, ...] = (
     DE10_NANO_BLINKY,
     INGRID_CORE,
     INGRID_MEMORY,
+    INGRID_ALU,
+    INGRID_DECODE,
 )
 
 FILESETS: dict[str, FileSet] = {fs.name: fs for fs in ALL_FILESETS}

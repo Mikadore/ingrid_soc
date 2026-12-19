@@ -1,0 +1,57 @@
+# Project guidance
+
+## Project shape
+
+- Keep Python as the typed source of build policy and Ninja as the command
+  runner. New build steps belong in the generated Ninja graph; do not replace
+  this flow with a second top-level build system.
+- Use Bender for HDL dependencies and ordered, target-specific HDL source
+  sets. Bender feeds the existing Ninja graph.
+- Keep HPS userspace tooling in Zig (`sw/deploy`). Do not replace its cross
+  build with the RISC-V GCC or the Linux image cross compiler.
+- Keep generated files under `build/` or other documented output directories.
+  Edit their declarations or generators, not generated copies.
+
+## RTL architecture
+
+- The core is native RV64 SystemVerilog. Architectural registers, the PC,
+  immediates, ALU operands/results, and register-file values use `XLEN`.
+- RV32 instruction encoding width is a separate fixed parameter
+  (`INSTR_WIDTH=32`). Physical fetch/data address width is separately
+  configurable as `ADDR_WIDTH`; do not infer either width from `XLEN`.
+- Implement the RV64I base integer behavior and RV64 word operations with
+  their required 32-bit result sign extension. Keep unsupported extensions
+  and privileged behavior explicit in decode/documentation.
+- Keep RAM wrappers portable and inferred from synthesizable RTL. Do not
+  bind the core to Quartus-generated memory IP. Keep memory/register maps
+  declarative and generate their RTL/software constants through Ninja.
+- The current synchronous RAM and single-cycle core have a read-latency
+  integration gap. Do not claim a working system until that contract is
+  closed and functionally verified.
+
+## Build and verification
+
+- Preserve the `uv` project, `ingrid` CLI, generated Ninja graph, and existing
+  smoke flows. Typical checks are `uv run pytest`, `uv run ingrid test`, and
+  `uv run ingrid build firmware`.
+- Keep cocotb tests runnable under Verilator and Questa. Questa remains
+  license-gated; report that blocker instead of silently substituting another
+  simulator.
+- Keep the existing Zig HPS userspace build and its host/native smoke path.
+- Keep RTL source ordering explicit through Bender targets; package files
+  must precede modules that import them.
+- A lint result is not functional verification. A built SD image and static
+  partition/filesystem checks are not evidence of a DE10-Nano hardware boot.
+  State which level was actually checked.
+
+## Platform and scope boundaries
+
+- Do not invent Platform Designer HPS component parameters, bridge choices,
+  pin assignments, address maps, or IRQ assignments. Keep
+  `qsys-hps-revision-1` blocked until those facts are confirmed.
+- Document caches, traps/CSRs, Linux support, and other later features as
+  roadmap items. Do not implement caches or Linux execution features before
+  their architecture and verification plan are agreed.
+- Never write to an SD card or program hardware as a side effect of a build,
+  test, or validation command. Keep flashing and board boot explicit.
+- Keep first-boot credentials machine-local and out of source control.

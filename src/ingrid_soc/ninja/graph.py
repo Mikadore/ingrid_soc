@@ -272,6 +272,7 @@ def _soc(
     aliases: list[NinjaAlias] = []
     results: list[TargetResult] = []
     verilator = inv.resolve(ToolId.VERILATOR)
+    bender = inv.resolve(ToolId.BENDER)
     quartus_sh = inv.resolve(ToolId.QUARTUS_SH)
     quartus_cpf = inv.resolve(ToolId.QUARTUS_CPF)
     qsys_script = inv.resolve(ToolId.QSYS_SCRIPT)
@@ -280,11 +281,23 @@ def _soc(
     # --- lint (Verilator) ------------------------------------------------
     lint_stamp_core = _P("build/lint/ingrid_core.ok")
     lint_stamp_mem = _P("build/lint/ingrid_memory.ok")
-    if verilator.found:
+    if verilator.found and bender.found:
         for fs, top, stamp in (
             (INGRID_CORE, "ingrid_core", lint_stamp_core),
             (INGRID_MEMORY, "ingrid_memory", lint_stamp_mem),
         ):
+            target = fs.bender_target or fs.name
+            flist = _P(f"build/hdl/{target}.f")
+            flist_cmd = shjoin([str(bender.path), "script", "flist", "-t", target])
+            edges.append(
+                NinjaEdge(
+                    rule="BENDER_FLIST",
+                    outputs=(flist,),
+                    inputs=(_P("Bender.yml"), _P("Bender.lock")),
+                    command=f"mkdir -p build/hdl && {flist_cmd} > {shq(str(flist))}",
+                    description=f"bender sources {target}",
+                )
+            )
             # -Wno-fatal matches the documented lint result (rtl/ingrid/README.md):
             # warnings -- incl. the retained IMPORTSTAR idiom -- are reported
             # but do not fail the edge.
@@ -296,14 +309,16 @@ def _soc(
                     "-Wno-fatal",
                     "--top-module",
                     top,
-                    *fs.as_paths(),
+                    "-f",
+                    str(flist),
                 ]
             )
             edges.append(
                 NinjaEdge(
                     rule="VERILATOR_LINT",
                     outputs=(stamp,),
-                    inputs=tuple(_P(p) for p in fs.as_paths()),
+                    inputs=(flist,),
+                    implicit=fs.files,
                     command=f"{cmd} && touch {shq(str(stamp))}",
                     description=f"verilator lint {top} (-Wall)",
                 )
@@ -313,22 +328,28 @@ def _soc(
             TargetResult(
                 name=ALIAS_LINT,
                 group=TargetId.SOC,
-                description="Verilator -Wall lint of the assembled core (two tops)",
+                description="Verilator -Wall lint of the RV64 RTL using Bender source sets",
                 ready=True,
                 outputs=(str(lint_stamp_core), str(lint_stamp_mem)),
                 ninja_target=ALIAS_LINT,
             )
         )
     else:
-        b = _missing_tool_blocker(inv, ToolId.VERILATOR, "required for RTL lint (and the default cocotb simulator)")
-        assert b is not None
+        blockers = []
+        for tool_id, context in (
+            (ToolId.VERILATOR, "required for RTL lint (and the default cocotb simulator)"),
+            (ToolId.BENDER, "required to resolve ordered RTL source sets"),
+        ):
+            b = _missing_tool_blocker(inv, tool_id, context)
+            if b is not None:
+                blockers.append(b)
         results.append(
             TargetResult(
                 name=ALIAS_LINT,
                 group=TargetId.SOC,
-                description="Verilator -Wall lint of the assembled core (two tops)",
+                description="Verilator -Wall lint of the RV64 core using Bender source sets",
                 ready=False,
-                blockers=(b,),
+                blockers=tuple(blockers),
             )
         )
 
@@ -470,23 +491,77 @@ def _tests(
     aliases: list[NinjaAlias] = []
     results: list[TargetResult] = []
     python = inv.resolve(ToolId.PYTHON)
+    bender = inv.resolve(ToolId.BENDER)
     assert python.path is not None
     py = str(python.path)
     runner_src = project.root / "src" / "ingrid_soc" / "sim" / "runner.py"
     runner_dep = _P("src/ingrid_soc/sim/runner.py") if runner_src.is_file() else None
+
+    map_sv = _P("build/generated/smoke_axil_regs_pkg.sv")
+    map_header = _P("build/generated/ingrid_smoke_axil_regs.h")
+    map_inputs = (
+        _P("src/ingrid_soc/config/maps.py"),
+        _P("src/ingrid_soc/mapgen.py"),
+    )
+    edges.append(
+        NinjaEdge(
+            rule="MAP_GENERATE",
+            outputs=(map_sv, map_header),
+            inputs=map_inputs,
+            command=shjoin([py, "-m", "ingrid_soc.mapgen", "--root", str(project.root)]),
+            description="generate declarative register-map views",
+        )
+    )
+    aliases.append(NinjaAlias("register-map", (str(map_sv), str(map_header))))
+    results.append(
+        TargetResult(
+            name="register-map",
+            group=None,
+            description="generated SystemVerilog/C views of the local smoke AXI-Lite map",
+            ready=True,
+            outputs=(str(map_sv), str(map_header)),
+            ninja_target="register-map",
+        )
+    )
+
+    flist_by_dut: dict[str, PurePosixPath] = {}
+    if bender.found:
+        emitted_targets: set[str] = set()
+        for _test_module, dut in project.sim.tests:
+            fs = project.filesets[dut]
+            target = fs.bender_target or fs.name
+            flist = _P(f"build/hdl/{target}.f")
+            flist_by_dut[dut] = flist
+            if target in emitted_targets:
+                continue
+            emitted_targets.add(target)
+            flist_cmd = shjoin([str(bender.path), "script", "flist", "-t", target])
+            flist_inputs = [_P("Bender.yml"), _P("Bender.lock")]
+            if dut == "smoke_axil_periph":
+                flist_inputs.append(map_sv)
+            edges.append(
+                NinjaEdge(
+                    rule="BENDER_FLIST",
+                    outputs=(flist,),
+                    inputs=tuple(flist_inputs),
+                    command=f"mkdir -p build/hdl && {flist_cmd} > {shq(str(flist))}",
+                    description=f"bender sources {target}",
+                )
+            )
 
     sim_tools = (("verilator", ToolId.VERILATOR), ("questa", ToolId.VSIM))
     for sim_name, tool_id in sim_tools:
         tool = inv.resolve(tool_id)
         stamps: list[str] = []
         blockers: list[Blocker] = []
-        if tool.found:
+        if tool.found and bender.found:
             for test_module, dut in project.sim.tests:
                 fs = project.filesets[dut]
+                flist = flist_by_dut[dut]
                 stamp = _P(f"build/test/{dut}-{sim_name}.stamp")
                 results_xml = project.sim.build_dir / dut / project.sim.results_name
                 tb = _P(f"{project.sim.test_package}/{test_module}.py")
-                implicit = [tb, *([runner_dep] if runner_dep else [])]
+                implicit = [*fs.files, tb, *([runner_dep] if runner_dep else [])]
                 pool = POOL_QUESTA if sim_name == "questa" else None
                 edges.append(
                     NinjaEdge(
@@ -497,7 +572,7 @@ def _tests(
                         # every invocation (per-test build dir, see docs/04),
                         # so it is a byproduct, not a tracked output.
                         outputs=(stamp,),
-                        inputs=tuple(fs.files),
+                        inputs=(flist,),
                         implicit=tuple(implicit),
                         pool=pool,
                         command=shjoin(
@@ -509,6 +584,8 @@ def _tests(
                                 str(project.root),
                                 "--dut",
                                 dut,
+                                "--sources-file",
+                                str(flist),
                                 "--sim",
                                 sim_name,
                                 "--stamp",
@@ -532,10 +609,15 @@ def _tests(
                 )
             )
         else:
-            kind = "required" if sim_name == "verilator" else "optional (license-gated)"
-            b = _missing_tool_blocker(inv, tool_id, f"{kind} simulator for the cocotb smoke tests")
-            assert b is not None
-            blockers.append(b)
+            if not tool.found:
+                kind = "required" if sim_name == "verilator" else "optional (license-gated)"
+                b = _missing_tool_blocker(inv, tool_id, f"{kind} simulator for the cocotb smoke tests")
+                if b is not None:
+                    blockers.append(b)
+            if not bender.found:
+                b = _missing_tool_blocker(inv, ToolId.BENDER, "required to resolve cocotb HDL source sets")
+                if b is not None:
+                    blockers.append(b)
             results.append(
                 TargetResult(
                     name=f"test-smoke-{sim_name}",
@@ -1114,6 +1196,8 @@ def _write_image_info(project: ProjectConfig, inv) -> None:
 
 _RULES: tuple[NinjaRule, ...] = (
     NinjaRule("REGENERATE", "regenerating build.ninja", generator=True, restat=True),
+    NinjaRule("BENDER_FLIST", "bender source list $out"),
+    NinjaRule("MAP_GENERATE", "generate declarative register map"),
     NinjaRule("RV32_COMPILE", "RV32 compile $out"),
     NinjaRule("RV32_LINK", "RV32 link $out"),
     NinjaRule("RV32_OBJDUMP", "RV32 disassemble $out"),

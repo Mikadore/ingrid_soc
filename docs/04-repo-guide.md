@@ -6,6 +6,8 @@
 pyproject.toml           single uv project: ingrid CLI + cocotb env (python 3.12/3.13)
 src/ingrid_soc/          the typed build system package (see docs/06)
   config/                  board/filesets/sources/decisions/project (dataclasses)
+    maps.py                declarative local register map; no HPS base assumed
+  mapgen.py                generated SystemVerilog/C views of the local map
   tools/                   tool specs + resolution order + version probing
   ninja/                   manifest model, emitter, graph generator
   sim/runner.py            cocotb runner (port of the old sim/run_tests.py)
@@ -17,7 +19,8 @@ rtl/                     smoke-test RTL
   smoke_axil_periph.sv     AXI4-Lite register block (ID/SCRATCH/COUNT/CTRL)
   smoke_axi_mem.sv         AXI4 slave RAM with W-backpressure + variable R latency
   de10_nano_blinky.sv      board-facing top matching the ported pin constraints
-  ingrid/                  assembled RV32I core components (see rtl/ingrid/README.md)
+Bender.yml                 ordered HDL source sets; Bender.lock pins HDL dependencies
+  ingrid/                  native RV64 core components (see rtl/ingrid/README.md)
 sim/                     cocotb testbenches + run_tests.py (thin wrapper)
 quartus/                 headless Quartus project scripts + ported SDC/pins
 platform/                Platform Designer (Qsys) HPS Tcl skeleton
@@ -35,9 +38,10 @@ Ninja graph:
 
 ```bash
 uv sync                          # python env (uv): cocotb 2.0.1, typer, rich
+toolchain/install-bender.sh      # pinned Bender in ignored build/tools/
 uv run ingrid doctor             # per-target dependency report (versions, paths, blockers)
-uv run ingrid test               # lint + cocotb/verilator smoke tests + QEMU sw run
-uv run ingrid test smoke --sim questa   # the same tests under Questa-Altera Starter 2025.2
+uv run ingrid test               # Bender/Verilator lint + cocotb tests + QEMU sw run
+uv run ingrid test smoke --sim questa   # cocotb tests under licensed Questa-Altera Starter
 uv run ingrid build firmware     # RV32 hello (elf/dis/bin/hex) + Zig HPS cross-build
 uv run ingrid build soc          # headless Quartus compile -> SOF -> RBF
 ```
@@ -60,8 +64,9 @@ uv run ingrid graph soc           # shows the QSys/HPS platform target and its b
 
 ## cocotb/Verilator flow notes (hard-won API details)
 
-- `sim/run_tests.py` builds each test with its own minimal fileset in its own
-  `sim_build/<dut>/` directory and always rebuilds (cheap, avoids staleness).
+- Ninja asks Bender for each ordered HDL fileset; the cocotb runner builds
+  each test in its own `sim_build/<dut>/` directory and always rebuilds
+  (cheap, avoids staleness).
 - Verilator build args: `-Wno-fatal --timing` (timing is needed for
   `always @(posedge)` style RTL; -Wno-fatal keeps lint noise non-fatal until
   the code is cleaned deliberately).
@@ -76,27 +81,24 @@ uv run ingrid graph soc           # shows the QSys/HPS platform target and its b
 
 ## Porting the old work (recommended order)
 
-1. **RTL assembly** — DONE (2026-12-19); functional verification pending.
-   Scope expanded beyond the original plan: `rtl/ingrid/` now holds the full
-   assembled component set
-   (pkg, ALU, regfile, fetch, branch, decode, dpram, memory, core) plus
-   `reference/` (old mdl.sv golden model, riscv_instr package). Provenance,
-   bug fixes, and the open-items list (single-cycle core vs sync RAM latency,
-   no traps/CSRs, no misalignment check, zero verification) are documented in
-   `rtl/ingrid/README.md`. Nothing from `old-stuff/` was modified.
-2. **Tests**: port `old-stuff/ingrid-new/src/tb/test_riscv_alu.py`,
-   `test_riscv_register_file.py`, `test_riscv_memory.py` (good quality) and
-   adapt to cocotb 2.x (see API deltas in docs/02). The old fetch test failure
-   (`test_pc_fetch_cycle`) was a DUT bug, not tooling. Add an equivalence
-   check of `ingrid_core` against `reference/mdl.sv` as a scoreboard.
-3. **Memory**: decide between plain-synthesizable BRAM (like
-   `ingrid-new/riscv_memory.sv`) and Quartus BRAM IP (like `ingsoc`). For
-   dual-processor access (RISC-V + HPS) we will need true dual-port BRAM —
-   either hand-rolled (Verilator-friendly) or Intel `ram:tp` IP (HPS-only).
-   Recommendation: hand-rolled for the core, Intel IP only where HPS
-   integration demands it.
-4. Do **not** port: edalize flows, the `pybuild` config, `modelsim.ini`,
-   `verilog_libs/` (recompile per Quartus install), any build artifacts.
+1. **RV64 conversion** — the core, architectural PC/registers, ALU,
+   immediates, and RAM datapath use XLEN; instruction encoding and external
+   address widths are separate. Directed cocotb ALU/decoder checks cover RV64
+   shifts, word sign extension, loads, and stores. The core is still not
+   integrated with the synchronous RAM; see `docs/07`.
+2. **Close the core/memory latency contract** with a small controller or
+   pipeline stage and add architectural execution tests. Do not insert a cache
+   as a shortcut for the one-cycle RAM read.
+3. **Add privilege behavior only after its contract is agreed:** traps, CSRs,
+   misalignment exceptions, and interrupts remain absent. The local register
+   map generator does not decide the HPS/global memory map.
+4. **Verify synthesis and hardware in stages:** Quartus RAM inference and
+   read-during-write, then a confirmed Platform Designer revision, then FPGA
+   programming and a real board boot. Static image and RTL checks do not
+   establish hardware behavior.
+5. Keep caches and RISC-V Linux execution in the documented roadmap; the
+   current Debian image is for the HPS ARM cores. Do **not** port edalize,
+   `pybuild`, `modelsim.ini`, `verilog_libs/`, or build artifacts.
 
 ## HPS Linux integration notes (from zangman guide, verified current 2026)
 

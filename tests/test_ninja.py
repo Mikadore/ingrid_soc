@@ -282,22 +282,55 @@ class TestBuiltImage:
 
     IMG = "build/image/ingrid-de10-nano-sd.img"
     ROOT_START_SECTOR = 272384  # p3 (see config/image.py ImageLayout)
+    SECTORS_PER_MIB = 2048
+
+    def _p3_entry(self) -> tuple[int, int, int]:
+        import struct
+
+        image = Path(self.IMG)
+        with image.open("rb") as f:
+            mbr = f.read(512)
+        assert mbr[510:512] == b"\x55\xaa"
+        entry = 446 + 2 * 16
+        start, size = struct.unpack_from("<II", mbr, entry + 8)
+        return mbr[entry + 4], start, size
+
+    @staticmethod
+    def _podman_prefix_and_mount() -> tuple[list[str], str]:
+        if shutil.which("podman") is not None:
+            prefix: list[str] = []
+        elif shutil.which("distrobox-host-exec") is not None:
+            prefix = ["distrobox-host-exec"]
+        else:
+            pytest.skip("podman/distrobox-host-exec not available")
+        root = str(Path(__file__).resolve().parents[1])
+        if root.startswith("/run/host/"):
+            root = root[len("/run/host"):]
+        return prefix, f"{root}:/w:z"
+
+    def test_mbr_root_partition_covers_the_image_tail(self) -> None:
+        """The ext4 image and the MBR partition length must agree."""
+        if not Path(self.IMG).is_file():
+            pytest.skip("image not built on this host")
+        image = Path(self.IMG)
+        partition_type, start, size = self._p3_entry()
+        assert partition_type == 0x83
+        assert start == self.ROOT_START_SECTOR
+        assert image.stat().st_size % 512 == 0
+        assert size == image.stat().st_size // 512 - start
 
     def _extract_rootfs(self, tmp: Path) -> str:
         """Extract p3 of the built image inside the container to a stable
         container-visible path; return the container-side path."""
         import subprocess as sp
 
-        pre, cmd = ([], "podman")
-        if shutil.which("podman") is None and shutil.which("distrobox-host-exec") is None:
-            pytest.skip("podman/distrobox-host-exec not available")
-        if shutil.which("podman") is None:
-            pre = ["distrobox-host-exec"]
-        p3_mib = 4096 - 4 - 128
-        sp.run([*pre, cmd, "run", "--rm", "-v", "/var/data/code/ingrid_soc_reborn:/w:z",
+        pre, mount = self._podman_prefix_and_mount()
+        cmd = "podman"
+        _partition_type, _start, p3_sectors = self._p3_entry()
+        sp.run([*pre, cmd, "run", "--rm", "-v", mount,
                 "-w", "/w", "localhost/ingrid-image", "bash", "-c",
                 f"dd if=/w/{self.IMG} bs=512 skip={self.ROOT_START_SECTOR} "
-                f"count={p3_mib * 2048} status=none of=/w/build/image-test/p3.check.ext4"],
+                f"count={p3_sectors} status=none of=/w/build/image-test/p3.check.ext4"],
                check=True)
         return "build/image-test/p3.check.ext4"
 
@@ -311,15 +344,14 @@ class TestBuiltImage:
             pytest.skip("image not built on this host")
         fs = self._extract_rootfs(tmp_path)
         want = "etc/systemd/system/multi-user.target.wants/ssh.service"
-        pre, cmd = ([], "podman")
-        if shutil.which("podman") is None:
-            pre = ["distrobox-host-exec"]
+        pre, mount = self._podman_prefix_and_mount()
+        cmd = "podman"
         proc = sp.run(
-            [*pre, cmd, "run", "--rm", "-v", "/var/data/code/ingrid_soc_reborn:/w:z",
+            [*pre, cmd, "run", "--rm", "-v", mount,
              "-w", "/w", "localhost/ingrid-image", "debugfs",
              "-R", f"stat /{want}", f"/w/{fs}"],
             capture_output=True, text=True)
+        assert proc.returncode == 0, proc.stderr
         assert "Type: symlink" in proc.stdout
-        # 35 = len("/usr/lib/systemd/system/ssh.service"); the broken
-        # build-prefixed target is 58 bytes
         assert "Size: 35" in proc.stdout, proc.stdout
+        assert 'Fast link dest: "/usr/lib/systemd/system/ssh.service"' in proc.stdout

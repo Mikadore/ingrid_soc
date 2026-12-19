@@ -16,7 +16,9 @@ from ingrid_soc.config.board import BoardConfig
 from ingrid_soc.config.decisions import ALL_DECISIONS, Decision, DecisionId
 from ingrid_soc.config.filesets import (
     DE10_NANO_BLINKY,
+    INGRID_ALU,
     INGRID_CORE,
+    INGRID_DECODE,
     INGRID_MEMORY,
     SMOKE_AXI_MEM,
     SMOKE_AXIL_PERIPH,
@@ -74,7 +76,7 @@ class PlatformDesignerConfig:
 
 @dataclass(frozen=True)
 class SimConfig:
-    """cocotb smoke tests (per-test minimal filesets, sim_build/<dut>/)."""
+    """cocotb tests (per-test Bender filesets, sim_build/<dut>/)."""
 
     build_dir: PurePosixPath = _P("sim_build")
     results_name: str = "results.xml"
@@ -84,6 +86,8 @@ class SimConfig:
         ("test_smoke_blinky", "smoke_blinky"),
         ("test_smoke_axil", "smoke_axil_periph"),
         ("test_smoke_axi_mem", "smoke_axi_mem"),
+        ("test_rv64_alu", "ingrid_alu"),
+        ("test_rv64_decode", "ingrid_decode"),
     )
 
     def dut_for(self, test_module: str) -> str:
@@ -194,7 +198,16 @@ class ProjectConfig:
     name: str = "ingrid_soc_reborn"
     board: BoardConfig = field(default_factory=BoardConfig)
     filesets: dict[str, FileSet] = field(default_factory=lambda: {
-        fs.name: fs for fs in (SMOKE_BLINKY, SMOKE_AXIL_PERIPH, SMOKE_AXI_MEM, DE10_NANO_BLINKY, INGRID_CORE, INGRID_MEMORY)
+        fs.name: fs for fs in (
+            SMOKE_BLINKY,
+            SMOKE_AXIL_PERIPH,
+            SMOKE_AXI_MEM,
+            DE10_NANO_BLINKY,
+            INGRID_CORE,
+            INGRID_MEMORY,
+            INGRID_ALU,
+            INGRID_DECODE,
+        )
     })
     quartus: QuartusFlowConfig = field(default_factory=QuartusFlowConfig)
     platform: PlatformDesignerConfig = field(default_factory=PlatformDesignerConfig)

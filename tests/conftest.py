@@ -22,6 +22,7 @@ FAKE_TOOLS: dict[str, str] = {
     "ninja": "1.13.2",
     "git": "git version 2.56.0",
     "gcc": "gcc (GCC) 16.2.1",
+    "bender": "Bender 0.31.0",
     "verilator": "Verilator 5.054 2026-11-01",
     "qemu-system-riscv32": "QEMU emulator version 10.2.2",
     "dtc": "Version: DTC 1.7.3-dirty",
@@ -66,7 +67,13 @@ def fake_repo(tmp_path: Path) -> Path:
         "ingrid_core",
     ):
         _touch(root / "rtl" / "ingrid" / f"{name}.sv")
-    for name in ("test_smoke_blinky", "test_smoke_axil", "test_smoke_axi_mem"):
+    for name in (
+        "test_smoke_blinky",
+        "test_smoke_axil",
+        "test_smoke_axi_mem",
+        "test_rv64_alu",
+        "test_rv64_decode",
+    ):
         _touch(root / "sim" / f"{name}.py", "# cocotb test module placeholder\n")
     for name in ("start.S", "main.c", "link.ld"):
         _touch(root / "sw" / "hello" / name)
@@ -76,6 +83,8 @@ def fake_repo(tmp_path: Path) -> Path:
     _touch(root / "quartus" / "de10_nano_pins.tcl")
     _touch(root / "quartus" / "de10_nano.sdc")
     _touch(root / "platform" / "hps_minimal.tcl")
+    _touch(root / "Bender.yml", "package:\n  name: fake-ingrid\n")
+    _touch(root / "Bender.lock", "packages: {}\n")
     _touch(root / "pyproject.toml", '[project]\nname = "ingrid-soc"\n')
 
     # repo-local toolchains (xPack + Zig, matching the real layout)

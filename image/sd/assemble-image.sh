@@ -38,9 +38,16 @@ for req in IMAGE SIZE_MIB SFP BOOTFILES TREE A2_START A2_SIZE_MIB FAT_START \
   [ -n "${!req}" ] || { echo "missing --$(echo "$req" | tr _ - | tr A-Z a-z)" >&2; exit 2; }
 done
 
-ROOT_MIB=$(( SIZE_MIB - A2_SIZE_MIB - FAT_SIZE_MIB ))
+TOTAL_SECTORS=$(( SIZE_MIB * 2048 ))
+ROOT_SECTORS=$(( TOTAL_SECTORS - ROOT_START ))
+ROOT_MIB=$(( ROOT_SECTORS / 2048 ))
 A2_SECTORS=$(( A2_SIZE_MIB * 2048 ))
 FAT_SECTORS=$(( FAT_SIZE_MIB * 2048 ))
+
+if [ "$ROOT_SECTORS" -le 0 ] || [ $(( ROOT_SECTORS % 2 )) -ne 0 ]; then
+  echo "ERROR: root partition must occupy a positive whole number of KiB sectors" >&2
+  exit 1
+fi
 
 echo "==> image: $IMAGE ($SIZE_MIB MiB; a2 ${A2_SIZE_MIB}MiB @s$A2_START, fat ${FAT_SIZE_MIB}MiB @s$FAT_START, ext4 ${ROOT_MIB}MiB @s$ROOT_START)"
 
@@ -53,7 +60,7 @@ sfdisk --quiet "$IMAGE" <<EOF
 label: dos
 start=$A2_START, size=$A2_SECTORS, type=0xa2
 start=$FAT_START, size=$FAT_SECTORS, type=0x0c
-start=$ROOT_START, size=0, type=0x83
+start=$ROOT_START, size=$ROOT_SECTORS, type=0x83
 EOF
 
 # --- p1: raw SPL + U-Boot at the A2 partition start ------------------------------
@@ -78,7 +85,7 @@ rootfs="$work/rootfs.ext4"
 rm -f "$rootfs"
 mkfs.ext4 -F -q -d "$TREE" -L ingrid-root -b 4096 \
   -E lazy_itable_init=0,lazy_journal_init=0 \
-  "$rootfs" "$(( ROOT_MIB * 1024 ))k"
+  "$rootfs" "$(( ROOT_SECTORS / 2 ))k"
 e2fsck -fn "$rootfs" | tail -2
 dd if="$rootfs" of="$IMAGE" bs=512 seek="$ROOT_START" conv=notrunc status=none
 

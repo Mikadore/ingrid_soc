@@ -21,6 +21,8 @@ in the CLI + generated Ninja targets, all validated on this host).
   `quartus_sh --flow compile` runs the vendor flow, Kbuild owns U-Boot/Linux
   internals. ingrid declares edges with explicit inputs/outputs and lets
   the tools work.
+- **Bender manages HDL dependencies and source sets inside Ninja.** It does
+  not replace Python configuration or the generated Ninja graph.
 - **Nothing is faked.** Blocked targets are *reported* with the exact
   missing tool, unfetched source, or open decision — never silently
   substituted or claimed to work.
@@ -50,16 +52,15 @@ uv run ingrid test-hardware   # planned; reports blockers, does nothing
   `firmware`, ...). If the group is blocked it prints the exact blockers
   and exits 1 **without running Ninja and without downloading anything**.
 - `test` runs suites through the same graph:
-  - `smoke` — cocotb smoke tests (3 DUTs), simulator selectable with
+  - `smoke` — cocotb smoke tests and RV64 ALU/decoder tests (5 DUTs), simulator selectable with
     `--sim verilator|questa`; Questa runs are serialized through the
     single-slot `questa` pool and pre-flight the `SALT_LICENSE_SERVER`
     license env (same BLOCKED messages as the old `make test-questa`).
   - `sw` — builds `sw/hello` and runs it in `qemu-system-riscv32 -M virt`
     (the program exits through the sifive-test finisher, so the edge
     succeeds cleanly).
-  - `lint` — Verilator `-Wall -Wno-fatal --lint-only` of the assembled
-    `rtl/ingrid/` core (both tops, package-first file order; the retained
-    IMPORTSTAR idiom is reported, not fatal — matches rtl/ingrid/README.md).
+  - `lint` — Verilator `-Wall -Wno-fatal --lint-only` of the RV64 core and
+    memory tops using Bender-generated, package-first source lists.
   - `all` (default) — lint + smoke + sw.
 - `sources fetch` is the **only** place sources are downloaded, always as
   pinned immutable refs (tags/commits; branch refs are refused by the
@@ -77,7 +78,8 @@ Resolution order (first hit wins), centralized in
 4. `ingrid.toml` / `ingrid.local.toml` `[tools]` overrides
    (`<tool-id> = "/path"`; unknown ids are rejected loudly),
 5. repository-local toolchains (`toolchain/riscv-none-elf-gcc-*/`,
-   `toolchain/zig-*/`) and build outputs (U-Boot host tools at
+   `toolchain/zig-*/`) and build outputs (Bender at
+   `build/tools/bender/bin/bender`; U-Boot host tools at
    `build/src/u-boot/tools/mkimage`),
 6. the vendors' default Linux install locations under `$HOME`
    (`~/altera_lite/<ver>/quartus|questa_fse`, `~/intelFPGA/<ver>/...`),
@@ -86,6 +88,24 @@ Resolution order (first hit wins), centralized in
 
 No user home directory or machine-specific absolute path is hardcoded:
 host-specific values enter through env vars or `ingrid.local.toml`.
+
+## HDL source sets and register-map generation
+
+- `Bender.yml` declares the RV64 core, portable memory, unit-test, and smoke
+  source sets. `Bender.lock` is committed; it is currently empty because the
+  project has no external HDL packages. Add resolved revisions there when an
+  external dependency is introduced.
+- `toolchain/install-bender.sh` installs Bender 0.31.0 into ignored
+  `build/tools/`. Ninja generates `build/hdl/*.f` through `bender script
+  flist`, then passes those files to Verilator or the cocotb runner. Questa
+  uses the same cocotb source sets.
+- `src/ingrid_soc/config/maps.py` is the declarative source for the local
+  AXI-Lite smoke register window. The Ninja `register-map` alias generates
+  `build/generated/smoke_axil_regs_pkg.sv` and
+  `build/generated/ingrid_smoke_axil_regs.h`; RTL and the Python cocotb test
+  consume the same declaration. The values are local offsets only. No HPS
+  physical base, bridge map, or IRQ is invented while QSys revision one is
+  unresolved.
 
 **Policy:** `mkimage` must never come from the SoC EDS install tree
 (`~/intelFPGA/.../embedded/host_tools/...`). The resolver refuses
@@ -127,7 +147,7 @@ optional for every target** — the documented flow does not require them.
 
 Aliases: `soc`, `firmware`, `hello`, `deploy-tool`, `lint`,
 `quartus-project`, `bitstream`, `rbf`, `test-smoke-verilator`,
-`test-smoke-questa`, `test-sw`.
+`test-smoke-questa`, `test-sw`, `register-map`.
 
 ## Source-built SD-card image: implemented
 
@@ -160,6 +180,14 @@ The first image configuration is decided and implemented:
   defconfig has no `CONFIG_FPGA`, so there is no `fpga load` command.  The
   image supports the Linux-side FPGA-manager flow instead (kernel fragment
   has the full FPGA-manager/configfs stack per docs/05).
+
+This verifies the static image inputs and boot chain only. No SD card has been
+flashed and no DE10-Nano boot has been observed. The built DTB enables GMAC1
+with `rgmii-id` and the DE10-Nano DTS describes its KSZ9031, but the DTB has no
+`ethernet0` alias or explicit `phy-handle`/MDIO child. The pinned stmmac driver
+uses its legacy MDIO scan when no PHY handle is present. The rootfs networkd
+file matches `eth0`; verify the actual interface name, PHY link, DHCP lease,
+root mount, serial console, and `ssh.service` after a board boot.
 
 ### Prerequisites (explicit, visible)
 

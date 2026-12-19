@@ -28,6 +28,7 @@ class ToolId(enum.StrEnum):
     PODMAN = "podman"
     CONTAINER_IMAGE = "container-image"
     VERILATOR = "verilator"
+    BENDER = "bender"
     VSIM = "vsim"
     QUARTUS_SH = "quartus-sh"
     QUARTUS_CPF = "quartus-cpf"
@@ -208,6 +209,15 @@ SPECS: dict[ToolId, ToolSpec] = {
             required_by=_reqs(((TargetId.LINUX, _R), (TargetId.SD_IMAGE, _R))),
         ),
         # --- simulation ----------------------------------------------------
+        ToolSpec(
+            id=ToolId.BENDER,
+            exe="bender",
+            description="Bender -- pinned HDL dependencies and source sets",
+            version_args=("--version",),
+            required_by=_reqs(((TargetId.SOC, _R),)),
+            repo_globs=("build/tools/bender/bin/bender",),
+            missing_hint="Run toolchain/install-bender.sh (pinned Bender 0.31.0).",
+        ),
         ToolSpec(
             id=ToolId.VERILATOR,
             exe="verilator",
