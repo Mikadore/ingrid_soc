@@ -7,7 +7,12 @@ from pathlib import Path
 import pytest
 
 from ingrid_soc.config.decisions import DecisionId, decision_for
-from ingrid_soc.config.filesets import INGRID_CORE, INGRID_MEMORY, fileset
+from ingrid_soc.config.filesets import (
+    AVALON_MM_FIXTURE,
+    INGRID_CORE,
+    INGRID_MEMORY,
+    fileset,
+)
 from ingrid_soc.config.image import PackageList
 from ingrid_soc.config.project import (
     HelloConfig,
@@ -31,6 +36,15 @@ class TestFilesetsAgainstRealRepo:
     def test_ingrid_fileset_is_ordered_package_first(self) -> None:
         assert INGRID_CORE.files[0].name == "ingrid_pkg.sv"
         assert INGRID_CORE.files[-1].name == "ingrid_core.sv"
+
+    def test_avalon_fixture_is_a_single_handwritten_source(self) -> None:
+        assert AVALON_MM_FIXTURE.bender_target is None
+        assert AVALON_MM_FIXTURE.as_paths() == ("rtl/avalon_mm_fixture.sv",)
+        assert (REPO_ROOT / str(AVALON_MM_FIXTURE.files[0])).is_file()
+        assert (
+            load_project(REPO_ROOT).sim.dut_for("test_avalon_mm_fixture")
+            == AVALON_MM_FIXTURE.name
+        )
 
     def test_unknown_fileset_raises(self) -> None:
         with pytest.raises(KeyError):

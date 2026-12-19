@@ -47,6 +47,22 @@ class TestGeneration:
         assert "src/ingrid_soc/ninja/graph.py" not in c or True  # fixture has no src/
         assert "pyproject.toml" in c
 
+    def test_avalon_fixture_has_bender_flist_and_verilator_edge(
+        self, fake_repo: Path, tool_env
+    ) -> None:
+        project = load_project(fake_repo)
+        result = graph_gen.generate(project, _inv(fake_repo, tool_env))
+        content = result.content
+        assert (
+            "build build/hdl/avalon_mm_fixture.f: BENDER_FLIST Bender.yml Bender.lock"
+            in content
+        )
+        assert "bender script flist -t avalon_mm_fixture" in content
+        assert (
+            "build build/test/avalon_mm_fixture-verilator.stamp: COCOTB_RUN "
+            "build/hdl/avalon_mm_fixture.f"
+        ) in content
+
     def test_quartus_project_edge_has_multiple_outputs(self, fake_repo: Path, tool_env) -> None:
         project = load_project(fake_repo)
         result = graph_gen.generate(project, _inv(fake_repo, tool_env))

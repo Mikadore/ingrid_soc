@@ -49,6 +49,10 @@ sources:
     files:
       - rtl/smoke_axi_mem.sv
 
+  - target: avalon_mm_fixture
+    files:
+      - rtl/avalon_mm_fixture.sv
+
   - target: de10_nano_blinky
     files:
       - rtl/smoke_blinky.sv
