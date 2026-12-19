@@ -6,6 +6,8 @@ Terasic DE10-Nano (Cyclone V SoC, 5CSEBA6U23I7).
 - Docs index: `docs/01`–`07` (audit of old work, toolchain research +
   compat matrix, manual actions required, repo guide + porting plan,
   HPS Linux notes, build system, and RV64 architecture roadmap).
+- [Next-stage sprint plan](docs/08-next-stage-sprint.md) covers the platform,
+  core interface, verification, live deployment, and repository layout.
 - The previous iterations live untouched in `old-stuff/`.
 
 ## Quick start (open-source flow — all working today)
