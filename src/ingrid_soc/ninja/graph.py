@@ -761,7 +761,9 @@ def _linux(
         command=make_cmd(uboot.dest, k.uboot_build_dir, k.uboot_target),
         description=f"u-boot {k.uboot_target} (SPL + U-Boot, SoC BootROM image)",
         pool=POOL_KBUILD,
-    ))
+        restat=True,
+    )
+    )
     aliases.append(NinjaAlias("uboot-defconfig", (str(k.uboot_build_dir / ".config"),)))
     aliases.append(NinjaAlias("uboot", (str(k.uboot_build_dir / k.uboot_target),)))
     results.append(TargetResult(
@@ -814,7 +816,9 @@ def _linux(
         command=kern_make("zImage", "dtbs"),
         description="kernel zImage + socfpga_cyclone5_de10nano.dtb",
         pool=POOL_KBUILD,
-    ))
+        restat=True,
+    )
+    )
     edges.append(NinjaEdge(
         rule="KERNEL_MODULES",
         outputs=(k.modules_dir / "modules.ok",),
