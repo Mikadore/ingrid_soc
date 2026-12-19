@@ -1,0 +1,256 @@
+# DE10-Nano HPS and Platform Designer baseline
+
+Status: **reference inspection only; `qsys-hps-revision-1` remains blocked.**
+This note records the supplied candidate and the current source-built image.
+It does not approve their pairing or describe a hardware boot with this
+candidate bitstream. No Platform Designer component has been edited.
+
+## Evidence set and limits
+
+The reference project is
+`/home/mikadore/Documents/ingrid/ghrd-ignore-partitions-test-2026-12-19/`.
+An independent 100 MiB working copy was made at
+`/home/mikadore/Documents/ingrid/ghrd-ignore-partitions-test-2026-12-19-ingrid-working-copy/`.
+The original is preserved. The candidate project targets Cyclone V
+`5CSEBA6U23I7`; its fitter and assembler logs identify Quartus Prime
+Standard `25.1std.0 Build 1129`.
+
+The saved `soc_system.qsys` is timestamped 08:11 on 2026-12-19 and its
+`.sopcinfo` is timestamped 08:12. The checked-in-with-the-candidate
+`soc_system.dts` and `.dtb` are timestamped 07:44, before that saved Qsys
+file. Treat those device-tree exports as stale until Platform Designer
+regenerates them from the saved system. The current fitter wrote
+`hps_isw_handoff/soc_system_hps_0/` at 09:08. The fitter/assembler logs are
+from 09:08.
+
+The project has not been opened and confirmed in the GUI yet. File-derived
+values below are the starting ledger to compare against the HPS component
+editor and Platform Designer System Contents view.
+
+## HPS configuration observed in the candidate
+
+### DDR and clocks
+
+The HPS component parameters and generated EMIF handoff report:
+
+- DDR type: DDR3, 32-bit DQ bus, 8 DQ bits per DQS group (four DQS groups),
+  15 row-address bits, 10 column-address bits, and 3 bank-address bits.
+- One DIMM, one rank per DIMM/device, one chip-select bit; 1.5 V DDR3;
+  configured memory clock 400 MHz, CL 7, and write CL 7.
+- `MEM_DEVICE=MISSING_MODEL` and `MEM_VENDOR=Other`: the exact memory part
+  is **unknown from this project export** and must not be inferred.
+- The saved Qsys system's `clk_0` is 50 MHz. It supplies the HPS bridge
+  clocks and fabric peripherals. The HPS handoff lists OSC1 and OSC2 at
+  25 MHz, the configured MPU target at 800 MHz, and 50 MHz for the H2F,
+  lightweight H2F, F2H, and F2SDRAM0 bridge clocks.
+
+`hps_sdram_p0_summary.csv` reports positive setup and hold margins for its
+listed DDR timing paths and corners. This is static report evidence, not
+proof that the preloader initializes this DDR configuration or that the
+board trained and accessed RAM successfully.
+
+### Enabled peripheral muxes
+
+The HPS component selects these functions on HPS I/O Set 0:
+
+| HPS function | Candidate setting | Handoff pad selection |
+| --- | --- | --- |
+| EMAC1 | RGMII | MIXED1IO0–13: TX clock/data, RX data/control/clock, MDIO and MDC |
+| SDIO | 4-bit data | FLASHIO0=CMD, FLASHIO2/3/10/11=D0/D1/D2/D3, FLASHIO9=CLK |
+| USB1 | SDR | EMACIO1–8=data[0:7], EMACIO10=CLK, EMACIO11=STP, EMACIO12=DIR, EMACIO13=NXT |
+| SPI master 1 | Single slave select | GENERALIO15=CLK, 16=MOSI, 17=MISO, 18=SS0 |
+| UART0 | No flow control | GENERALIO1=RX, GENERALIO2=TX |
+| I2C0 | I2C | GENERALIO7=SDA, GENERALIO8=SCL |
+| I2C1 | I2C | GENERALIO3=SDA, GENERALIO4=SCL |
+
+The candidate marks EMAC0, UART1, CAN0/1, I2C2/3, QSPI, SPI master 0,
+SPI slaves 0/1, and USB0 unused (`N/A`/`Unused`). Handoff GPIO/LoanIO
+selections also exist; their complete board-level use still needs to be
+checked in the GUI and the top-level pin assignments. No package-ball
+locations are inferred here.
+
+### UART0 and Linux console
+
+The candidate HPS handoff enables UART0 RX/TX with no flow control, muxed to
+GENERALIO1/2. The generated top-level wrapper exposes these as
+`HPS_UART_RX` and `HPS_UART_TX`; the candidate QSF gives them 3.3-V LVTTL
+I/O standards. These are HPS I/O signals, not an Avalon fabric UART.
+
+The source-built image has a separate, board-level Linux device tree:
+`build/src/linux/arch/arm/boot/dts/intel/socfpga/socfpga_cyclone5_de10nano.dts`
+selects `stdout-path = "serial0:115200n8"`, and the image boot arguments
+select `console=ttyS0,115200`. Its included SoC device tree aliases
+`serial0` to UART0. The DE10-Nano DTS describes UART0 at the Mini-USB J4
+FT232R console connector. This establishes intended console ownership in
+the image build; it does not report what is currently running on the board.
+
+The candidate also has a *fabric* `jtag_uart`, separate from HPS UART0.
+The current source-built kernel has `CONFIG_SERIAL_ALTERA_JTAGUART` unset,
+so this image does not currently bind that candidate JTAG UART as a Linux
+serial port. It can still be considered as a Quartus/JTAG debug endpoint;
+that is a different output path from the Linux console.
+
+## Bridges, resets, interrupts, and existing fabric peripherals
+
+The HPS handoff marks the full H2F AXI master, lightweight H2F AXI master,
+and F2H AXI slave as used. The Qsys system also routes the F2SDRAM0 data
+interface to a JTAG Avalon master. The saved Qsys connections show:
+
+- HPS `h2f_lw_axi_master` → `mm_bridge_0.s0`, then the bridge's Avalon-MM
+  master reaches the existing slaves below. This is the current HPS-to-
+  fabric control path.
+- The full H2F bridge has a window in the older generated device tree, but
+  no connection from that master to these control peripherals appears in
+  the saved Qsys connection list.
+- `hps_only_master` (a JTAG Avalon master) connects to the HPS `f2h_axi_slave`;
+  `f2sdram_only_master` connects to HPS `f2h_sdram0_data` (256-bit setting).
+  These are present as debug/test access paths, not as the Ingrid core's
+  memory interface.
+- The Qsys `clk_0.clk` reset input is external. Its associated reset fans
+  out to the fabric bridge, PIO, JTAG UART, System ID, interrupt monitor,
+  and JTAG masters. HPS `h2f_reset` is exported; HPS cold-, warm-, and
+  debug-reset request inputs are also exported. Their polarity and board
+  reset sequencing still need GUI inspection.
+- The HPS `f2h_irq0` connection is used by the existing peripherals.
+  Qsys assigns dipswitch PIO IRQ slot 0, button PIO slot 1, and JTAG UART
+  slot 2; the `ILC` component is the interrupt-latency monitor. The older
+  generated DTS translates those to GIC IDs 40, 41, and 42 respectively.
+  Do not reuse or assign a new IRQ until the current HPS interrupt bus and
+  connection are inspected in Platform Designer.
+
+| Component | Purpose in this candidate | H2F lightweight offset |
+| --- | --- | ---: |
+| `sysid_qsys` | Readable system ID/revision check | `0x1000` |
+| `jtag_uart` | Debug character I/O over FPGA JTAG | `0x2000` |
+| `led_pio` | Memory-mapped FPGA LED output PIO | `0x3000` |
+| `dipsw_pio` | Memory-mapped switch input PIO | `0x4000` |
+| `button_pio` | Memory-mapped button input PIO | `0x5000` |
+| `ILC` | Interrupt-latency counter/monitor | `0x30000` |
+
+Other components: `hps_0` is the hard ARM/HPS, DDR, and HPS peripheral
+subsystem; `mm_bridge_0` adapts its lightweight AXI-Lite control path to
+Avalon-MM; `clk_0` supplies the 50-MHz fabric clock/reset; and the
+`fpga_only_master`, `hps_only_master`, and `f2sdram_only_master` blocks are
+JTAG-based debug masters. A future Ingrid Avalon-MM slave could eventually
+attach behind `mm_bridge_0.m0`, after address allocation and the Linux
+description/driver are designed. No Ingrid address or IRQ is allocated by
+this baseline.
+
+## Quartus report interpretation
+
+- The fitter status is **Successful** for `5CSEBA6U23I7`; it reports 2,791
+  ALMs (7%) and final timing models. That says Quartus produced a fitted
+  result, not that the board boots this HPS setup.
+- The fitter reports critical warning 169085: 72 of 172 pins have no exact
+  location assignment. It also reports critical warning 174073 for
+  `HPS_DDR3_RZQ`, plus incomplete I/O assignments. The I/O warning table
+  includes HDMI, HPS DDR, Ethernet, SD, SPI, UART, USB, LED, and other
+  signals missing drive strength/slew settings. These assignments must be
+  reviewed before treating this as a board-ready compile.
+- The QSF contains `set_global_assignment -name IGNORE_PARTITIONS ON`.
+  Quartus documents this as ignoring design-partition assignments and
+  compiling without regard to partition boundaries or netlists. The
+  candidate QSF contains no other explicit partition assignment, so the
+  practical effect in this project remains to be confirmed from the full
+  project/report view. This setting does not itself mean HPS logic was
+  omitted.
+- The assembler succeeded with 0 errors and 2 warnings, and the report
+  lists only `DE10_NANO_SoC_GHRD.sof` as generated. Warning 11713 says the
+  HPS configuration changed and that preloader software must be updated
+  from `hps_isw_handoff/soc_system_hps_0/`. Comparing `soc_system.BAK.qsys`
+  with the saved Qsys shows one HPS parameter removed
+  (`FPGA_PERIPHERAL_INPUT_CLOCK_FREQ_SDIO_CLK_IN`); the assembler message
+  does not say whether that change is the cause or whether it is material.
+  The original preloader and its matching configuration were not supplied,
+  so the exact mismatch is **unknown**.
+
+`IGNORE_PARTITIONS` is documented in the [Quartus Standard design
+compilation guide](https://docs.altera.com/r/docs/683283/18.1/design-compilation-user-guide-quartus-prime-standard-edition/enabling-or-disabling-design-partition-assignments-during-compilation).
+Altera describes the handoff folder as the source for HPS peripheral,
+pin-mux, IOCSR, and memory settings used by the preloader generator in its
+[SoC FPGA hardware/software flow](https://docs.altera.com/r/docs/683187/20.1/altera-soc-fpga-embedded-development-suite-soc-eds-user-guide/hardware-software-development-flow).
+
+## Relationship to the current source-built SD image
+
+`build/image/image-info.txt` records a source-built image using U-Boot
+`v2026.07` with `socfpga_de10_nano_defconfig`, Linux `v6.18.68` with
+`socfpga_defconfig`, and the board DTB described above. This image build
+uses U-Boot SPL settings and the upstream board device tree; it does not
+consume this external candidate's HPS handoff. Its kernel configuration
+enables the Cyclone V FPGA manager, SoC FPGA bridge, FPGA region, device-tree
+overlays, configfs, and UIO generic IRQ support. The board DTS contains an
+empty FPGA bus at `0xff200000`, intended for device nodes supplied when an
+FPGA image is integrated.
+
+The image provenance file records successful board login and first-boot
+filesystem expansion for an earlier candidate, but says the rebuilt image's
+DNS fix still needs hardware retesting. That history is not a boot test of
+the current image with this candidate SOF.
+
+Therefore, the assembler warning is directly relevant: a successful SOF
+does not update the image's U-Boot SPL or kernel DTB. Compatibility requires
+checking the handoff DDR/mux/clock/reset values against the SPL's actual
+initialization, and the generated hardware map against the DTB or overlay
+that Linux will use. The current image build's UART0 console intent is
+known, but pairing this candidate HPS handoff with its SPL has not been
+verified. The current image also does not include this candidate's `.sof`
+as an FPGA programming file by default.
+
+## Compatibility evidence still required
+
+Before claiming a bitstream/image pairing is compatible, gather all of the
+following from the exact final revision:
+
+1. Regenerate Platform Designer HDL, HPS handoff, `.sopcinfo`, and Linux
+   device-tree inputs from the saved `.qsys`. Confirm they share one
+   generation and check DDR timing/width, peripheral muxes, bridges,
+   clocks, reset, and address/IRQ assignments.
+2. Compare that handoff to the actual U-Boot SPL/QTS initialization used in
+   `u-boot-with-spl.sfp`. If it differs, update the source-built SPL/HPS
+   setup through the project's chosen workflow and rebuild the image.
+3. Ensure the kernel DTB or overlay describes the same UART0 ownership,
+   HPS peripherals, fabric `reg` window, clocks, bridge, and any IRQs. The
+   currently supplied candidate `.dts`/`.dtb` predates the saved Qsys.
+4. Review Quartus pin, I/O standard, drive/slew, DDR, timing, and fitter
+   reports; resolve or explicitly justify the current unplaced pins and
+   HPS_DDR3_RZQ warning. Recompile the final source set with the intended
+   partition policy.
+5. On a later explicitly authorized board session, verify the running
+   kernel/DTB, `/proc/cmdline`, UART0 console and DDR operation, then verify
+   the FPGA manager/bridge state and the mapped peripheral nodes. No such
+   runtime check has been made for this candidate.
+
+### Visible output route under consideration
+
+The HPS owns UART0 and Linux currently targets it as `ttyS0`. Fabric logic
+should not be assumed to drive those UART0 pins. Two evidence-backed paths
+remain available to evaluate:
+
+- Use a fabric debug endpoint such as the candidate's JTAG UART for output
+  visible through a JTAG terminal. It remains separate from the Linux
+  console, and the current image has no Linux Altera JTAG UART driver.
+- Add a mailbox/FIFO-style Avalon-MM slave behind the existing lightweight
+  H2F bridge. A Linux driver or UIO client could read fabric-produced data,
+  optionally wake on a confirmed F2H IRQ, and forward text to the existing
+  Linux console. The current kernel has UIO generic IRQ support, but the
+  mailbox register contract, compatible string, address, IRQ, and software
+  path are not designed yet.
+
+This establishes a plausible route for later design work; it does not select
+the mailbox protocol or allocate any address/IRQ.
+
+## First GUI inspection session
+
+Open the **working copy** in Quartus Prime Standard 25.1:
+
+1. Open `DE10_NANO_SoC_GHRD.qpf` from the copied directory.
+2. In Project Navigator, open `soc_system.qsys` in Platform Designer.
+3. For now, inspect only: note any migration/IP-upgrade prompts; scan the
+   System Contents names; open `hps_0` and compare the DDR, peripheral pins,
+   bridges, clocks, and reset settings with this ledger; return to System
+   Contents and trace the lightweight H2F connections and IRQs.
+4. Do not save an upgrade or change parameters yet. Record any differences
+   and prompts first. The next revision remains blocked until those facts
+   and the board/software contracts are checked.
+
+No board programming or SD-card writes have been performed.
