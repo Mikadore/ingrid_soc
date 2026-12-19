@@ -73,12 +73,16 @@ the script survives kernel/U-Boot upgrades).
   home of the first control registers; final address comes from the Platform
   Designer system we generate.
 
-## Boot medium layout (SD card, from zangman guide)
+## Boot medium layout (implemented — see docs/06)
 
-- p1: FAT — `u-boot-with-spl.sfp`, `zImage`, `socfpga.dtb`, `u-boot.scr`,
-  optionally `soc_system.rbf` for boot-time FPGA load.
-- p2: ext4 rootfs (Debian or Arch ARM per guide, or a minimal custom rootfs
-  with our Zig tooling).
+The source-built image implements the Cyclone V BootROM requirements
+(verified against Intel SoC EDS 20.1 `alt-boot-disk-util`, not just the
+guide): MBR with one partition of type 0xa2 carrying `u-boot-with-spl.sfp`
+raw at its start, a FAT32 partition with `zImage`/DTB/`boot.scr`, and an
+ext4 rootfs.  U-Boot env sits at card offset 0x4400 (defconfig
+`CONFIG_ENV_OFFSET`), in the MBR gap.  Layout constants live in
+`src/ingrid_soc/config/image.py`; the build is
+`uv run ingrid build sd-image` (docs/06).
 
 ## Zig cross-compilation (validated)
 

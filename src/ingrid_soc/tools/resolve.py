@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import enum
 import os
+import shlex
 import subprocess
 import sys
 from collections.abc import Mapping
@@ -47,6 +48,9 @@ class ToolOrigin(enum.StrEnum):
     HOME = "home"  # vendor-default install location under $HOME
     PATH = "path"  # PATH lookup
     BUILTIN = "builtin"  # the running interpreter
+    CONTAINER = "container"  # provided by the ingrid-image container
+    BINFMT = "binfmt"  # kernel binfmt_misc handler
+    DISTROBOX = "distrobox"  # reached through distrobox-host-exec
 
 
 @dataclass(frozen=True)
@@ -55,10 +59,24 @@ class ResolvedTool:
     path: Path | None
     origin: ToolOrigin | None
     detail: str = ""
+    #: command prefix for wrapped invocations (e.g. distrobox-host-exec)
+    argv_prefix: tuple[str, ...] = ()
+    #: for tools provided by the ingrid-image container: the exe name inside it
+    container_exe: str | None = None
 
     @property
     def found(self) -> bool:
-        return self.path is not None
+        return self.path is not None or self.container_exe is not None
+
+    def argv(self) -> tuple[str, ...]:
+        """Full argv prefix to invoke this tool (argument-safe)."""
+        if self.container_exe is not None:
+            base: tuple[str, ...] = (self.container_exe,)
+        elif self.path is not None:
+            base = (str(self.path),)
+        else:
+            base = ()
+        return (*self.argv_prefix, *base)
 
 
 @dataclass(frozen=True)
@@ -70,6 +88,36 @@ class ToolVersion:
 
 def _is_executable(path: Path) -> bool:
     return path.is_file() and os.access(path, os.X_OK)
+
+
+def host_visible_path(path: Path) -> Path:
+    """Translate a distrobox-mounted path to the host-visible one.
+
+    Inside a distrobox the host filesystem appears under /run/host; commands
+    forwarded to the host (distrobox-host-exec) must use the real host path.
+    """
+    text = str(path)
+    marker = "/run/host/"
+    if text.startswith(marker):
+        return Path("/" + text[len(marker):])
+    return path
+
+
+#: batched probe of the container-provided tools; "id:exe|version" lines
+_CONTAINER_PROBE_SCRIPT = (
+    'PATH="$PATH:/usr/sbin:/sbin"\n'
+    'for t in "mkimage|mkimage|-V" "dtc|dtc|--version" "sfdisk|sfdisk|--version" '
+    '"sgdisk|sgdisk|--version" "parted|parted|--version" "dd|dd|--version" '
+    '"mkfs.vfat|mkfs.vfat|" "mkfs.ext4|mkfs.ext4|-V" "mtools|mcopy|--version" '
+    '"fakeroot|fakeroot|--version" "mmdebstrap|mmdebstrap|--version" '
+    '"arm-linux-gnueabihf-gcc|arm-linux-gnueabihf-gcc|--version"; do\n'
+    '  id="${t%%|*}"; rest="${t#*|}"; exe="${rest%%|*}"; vargs="${rest#*|}"\n'
+    '  if command -v "$exe" >/dev/null 2>&1; then\n'
+    '    v="$($exe $vargs 2>&1 | head -1)"\n'
+    '    echo "$id:$exe|$v"\n'
+    '  fi\n'
+    'done'
+)
 
 
 def _which_on(exe: str, env: Mapping[str, str]) -> Path | None:
@@ -119,6 +167,7 @@ class ToolInventory:
     env: Mapping[str, str] = field(default_factory=dict)
     cli_overrides: Mapping[ToolId, Path] = field(default_factory=dict)
     file_overrides: Mapping[ToolId, Path] = field(default_factory=dict)
+    container_name: str = "localhost/ingrid-image"
 
     def __post_init__(self) -> None:
         if not self.env:
@@ -126,6 +175,54 @@ class ToolInventory:
         self._resolved: dict[ToolId, ResolvedTool] = {}
         self._versions: dict[ToolId, ToolVersion] = {}
         self._policy_notes: dict[ToolId, str] = {}
+        self._wrapped_versions: dict[ToolId, str] = {}
+        self._container_probe: dict[ToolId, tuple[str, str | None]] | None = None
+
+    # -- container batched probe ----------------------------------------------
+
+    def _probe_container(self) -> dict[ToolId, tuple[str, str | None]]:
+        """One batched probe of all container-provided tools (cached)."""
+        if self._container_probe is not None:
+            return self._container_probe
+        self._container_probe = {}
+        container = self.resolve(ToolId.CONTAINER_IMAGE)
+        if container.path is None:
+            return self._container_probe
+        podman = self.resolve(ToolId.PODMAN)
+        argv = [*podman.argv(), "run", "--rm", self.container_name,
+                "sh", "-c", _CONTAINER_PROBE_SCRIPT]
+        try:
+            proc = subprocess.run(argv, capture_output=True, text=True, timeout=120,
+                                  env=dict(self.env))
+        except (OSError, subprocess.TimeoutExpired):
+            return self._container_probe
+        for line in (proc.stdout or "").splitlines():
+            if ":" not in line:
+                continue
+            key, _, rest = line.partition(":")
+            try:
+                tool_id = ToolId(key)
+            except ValueError:
+                continue
+            exe, _, version = rest.partition("|")
+            self._container_probe[tool_id] = (exe.strip(), version.strip() or None)
+        return self._container_probe
+
+    def _resolve_container_image(self, spec: ToolSpec) -> ResolvedTool:
+        podman = self.resolve(ToolId.PODMAN)
+        if podman.path is None:
+            self._policy_note(spec, "podman is missing; cannot check the toolchain container")
+            return ResolvedTool(spec, None, None)
+        argv = [*podman.argv(), "image", "inspect", self.container_name]
+        try:
+            proc = subprocess.run(argv, capture_output=True, text=True, timeout=60,
+                                  env=dict(self.env))
+        except (OSError, subprocess.TimeoutExpired):
+            return ResolvedTool(spec, None, None)
+        if proc.returncode != 0:
+            return ResolvedTool(spec, None, None)
+        return ResolvedTool(spec, Path(self.container_name), ToolOrigin.CONTAINER,
+                            detail=f"podman image present ({self.container_name})")
 
     # -- resolution ---------------------------------------------------------
 
@@ -139,6 +236,30 @@ class ToolInventory:
         return resolved
 
     def _resolve_spec(self, spec: ToolSpec) -> ResolvedTool:
+        if spec.id is ToolId.PYTHON:
+            return ResolvedTool(spec, Path(sys.executable), ToolOrigin.BUILTIN, "running interpreter")
+        if spec.container_tool:
+            container = self.resolve(ToolId.CONTAINER_IMAGE)
+            if container.path is not None:
+                return self._resolve_in_container(spec)
+            # container missing: fall through to the full host resolution
+            # order (env/root-env/config/repo/home/PATH), policy-checked
+            return self._resolve_spec_on_host(spec)
+        if spec.id is ToolId.CONTAINER_IMAGE:
+            return self._resolve_container_image(spec)
+        if spec.binfmt_handler:
+            return self._resolve_binfmt(spec)
+        return self._resolve_spec_on_host(spec)
+
+    def _resolve_in_container(self, spec: ToolSpec) -> ResolvedTool:
+        found = self._probe_container().get(spec.id)
+        if found is None:
+            return ResolvedTool(spec, None, None)
+        exe, _version = found
+        return ResolvedTool(spec, None, ToolOrigin.CONTAINER, container_exe=exe,
+                            detail=f"{self.container_name}: {exe}")
+
+    def _resolve_spec_on_host(self, spec: ToolSpec) -> ResolvedTool:
         if spec.id is ToolId.PYTHON:
             return ResolvedTool(spec, Path(sys.executable), ToolOrigin.BUILTIN, "running interpreter")
 
@@ -209,8 +330,85 @@ class ToolInventory:
                     self._policy_note(spec, f"ignored {p} from PATH (policy: must not come from '{violation}')")
                 else:
                     return ResolvedTool(spec, p, ToolOrigin.PATH, "PATH")
+            # distrobox boundary: the tool may only exist on the host
+            resolved = self._resolve_via_distrobox(spec)
+            if resolved.found:
+                return resolved
 
         return ResolvedTool(spec, None, None)
+
+    def _resolve_via_distrobox(self, spec: ToolSpec) -> ResolvedTool:
+        """Last resort: the binary may exist on the host but not in this
+        namespace (running inside a distrobox)."""
+        if not spec.path_lookup or not spec.exe or spec.version_args is None:
+            return ResolvedTool(spec, None, None)
+        wrapper = _which_on("distrobox-host-exec", self.env)
+        if wrapper is None:
+            return ResolvedTool(spec, None, None)
+        try:
+            probe = subprocess.run(
+                [str(wrapper), spec.exe, *spec.version_args],
+                capture_output=True, text=True, timeout=60, env=dict(self.env),
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return ResolvedTool(spec, None, None)
+        if probe.returncode == 0 and probe.stdout.strip():
+            version = probe.stdout.strip().splitlines()[0]
+            self._wrapped_versions[spec.id] = version
+            return ResolvedTool(
+                spec, Path(spec.exe), ToolOrigin.DISTROBOX,
+                detail=f"via distrobox-host-exec ({version})",
+                argv_prefix=(str(wrapper),),
+            )
+        return ResolvedTool(spec, None, None)
+
+    def _resolve_container_tool(self, spec: ToolSpec) -> ResolvedTool:
+        container = self.resolve(ToolId.CONTAINER_IMAGE)
+        if container.path is None:
+            # the container is missing: fall back to the host, policy-checked
+            if spec.path_lookup and spec.exe:
+                p = _which_on(spec.exe, self.env)
+                if p is not None and not _policy_violation(p, spec):
+                    return ResolvedTool(spec, p, ToolOrigin.PATH, "host fallback (container missing)")
+            for pattern in spec.repo_globs:
+                for cand in _glob_candidates(self.root, pattern):
+                    if _policy_violation(cand, spec):
+                        continue
+                    if cand.is_file() and os.access(cand, os.X_OK):
+                        return ResolvedTool(spec, cand, ToolOrigin.REPO, pattern)
+            return ResolvedTool(spec, None, None)
+        found = self._probe_container().get(spec.id)
+        if found is None:
+            return ResolvedTool(spec, None, None)
+        exe, _version = found
+        return ResolvedTool(spec, None, ToolOrigin.CONTAINER, container_exe=exe,
+                            detail=f"{self.container_name}: {exe}")
+
+    def _resolve_binfmt(self, spec: ToolSpec) -> ResolvedTool:
+        handler = spec.binfmt_handler
+        entry = Path("/proc/sys/fs/binfmt_misc") / handler
+        if not entry.is_file():
+            self._policy_note(spec, f"no binfmt_misc handler '{handler}' registered on this kernel")
+            return ResolvedTool(spec, None, None)
+        try:
+            text = entry.read_text()
+        except OSError as exc:
+            self._policy_note(spec, f"cannot read binfmt entry: {exc}")
+            return ResolvedTool(spec, None, None)
+        interpreter = next((ln for ln in text.splitlines() if ln.startswith("interpreter ")), "")
+        ipath = interpreter.partition(" ")[2].strip()
+        detail = f"/proc/sys/fs/binfmt_misc/{handler} -> {ipath}"
+        if ipath and Path(ipath).is_file():
+            return ResolvedTool(spec, Path(ipath), ToolOrigin.BINFMT, detail=detail)
+        if ipath and not Path(ipath).is_file() and Path(ipath).parent.exists():
+            # the interpreter path is visible in this namespace but missing
+            self._policy_note(spec, f"binfmt handler '{handler}' points at missing interpreter '{ipath}'")
+            return ResolvedTool(spec, None, None)
+        # The interpreter lives on the host filesystem, which this namespace
+        # may not mount (e.g. inside a distrobox).  The kernel resolves it at
+        # exec time on the host; the enabled handler is the check.
+        return ResolvedTool(spec, Path(ipath), ToolOrigin.BINFMT, detail=detail)
+
 
     def _policy_note(self, spec: ToolSpec, note: str) -> None:
         self._policy_notes.setdefault(spec.id, note)
@@ -220,11 +418,11 @@ class ToolInventory:
         return self._policy_notes.get(tool_id)
 
     def resolve_argv(self, tool_id: ToolId) -> str:
-        """Resolved command path as a string usable in a generated command."""
+        """Resolved command line prefix usable in a generated command."""
         resolved = self.resolve(tool_id)
-        if resolved.path is None:
+        if not resolved.found:
             raise NinjaPathError(f"tool {tool_id.value} is not resolved; cannot build a command")
-        return str(resolved.path)
+        return shjoin(resolved.argv())
 
     # -- version probing ------------------------------------------------------
 
@@ -234,10 +432,17 @@ class ToolInventory:
             return cached
         spec = SPECS[tool_id]
         resolved = self.resolve(tool_id)
-        if resolved.path is None:
+        if resolved.path is None and not resolved.container_exe:
             ver = ToolVersion(None, "", "not found")
         elif tool_id is ToolId.PYTHON:
             ver = ToolVersion(sys.version.split()[0], sys.version)
+        elif spec.container_tool:
+            entry = self._probe_container().get(tool_id)
+            ver = ToolVersion(entry[1] if entry else None, "", None if entry else "not present in container")
+        elif tool_id is ToolId.CONTAINER_IMAGE:
+            ver = self._container_image_version()
+        elif tool_id in self._wrapped_versions:
+            ver = ToolVersion(self._wrapped_versions[tool_id], "", None)
         elif spec.version_file is not None and spec.is_dir:
             ver = self._version_from_file(resolved.path / spec.version_file)
         elif spec.version_via is not None:
@@ -246,6 +451,16 @@ class ToolInventory:
             ver = self._probe(resolved)
         self._versions[tool_id] = ver
         return ver
+
+    def _container_image_version(self) -> ToolVersion:
+        podman = self.resolve(ToolId.PODMAN)
+        argv = [*podman.argv(), "image", "inspect", "--format", "{{.Digest}} {{.Id}}", self.container_name]
+        try:
+            proc = subprocess.run(argv, capture_output=True, text=True, timeout=60, env=dict(self.env))
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return ToolVersion(None, "", f"probe failed: {exc}")
+        first = next((ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()), "")
+        return ToolVersion(first or None, first[:200])
 
     def _version_from_file(self, path: Path) -> ToolVersion:
         try:

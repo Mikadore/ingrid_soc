@@ -37,39 +37,50 @@ class TestFilesetsAgainstRealRepo:
 
 
 class TestSources:
-    def test_uboot_is_pinned_to_the_documented_tag(self) -> None:
+    def test_uboot_is_pinned_to_the_documented_tag_commit(self) -> None:
         assert UBOOT.repo == "https://github.com/u-boot/u-boot.git"
         assert UBOOT.ref is not None
-        assert UBOOT.ref.kind is RefKind.TAG
-        assert UBOOT.ref.value == "v2026.07"
+        assert UBOOT.ref.kind is RefKind.COMMIT
+        assert UBOOT.ref.value == "ece349ade2973e220f524ce59e59711cc919263f"
+        assert UBOOT.tag == "v2026.07"
 
     def test_mutable_branch_refs_are_refused(self) -> None:
         with pytest.raises(ValueError):
             RefKind("branch")
 
-    def test_linux_source_is_explicitly_unresolved(self) -> None:
+    def test_linux_is_pinned_to_the_verified_6_18_68_commit(self) -> None:
         linux = {s.name: s for s in ALL_SOURCES}["linux"]
-        assert not linux.is_resolved
-        assert "decision" in (linux.unresolved_reason or "")
+        assert linux.is_resolved
+        assert linux.ref is not None
+        assert linux.ref.value == "a3c82e3f4eda6662daba4bc5b67b4078cc76aa60"
+        assert linux.tag == "v6.18.68"
+        assert linux.mirror_env == "INGRID_LINUX_MIRROR"
 
     def test_pinned_ref_str(self) -> None:
         assert str(PinnedRef(RefKind.TAG, "v1")) == "tag v1"
 
 
 class TestDecisions:
-    def test_every_decision_blocks_at_least_one_target(self) -> None:
+    def test_image_decisions_are_recorded_with_resolutions(self) -> None:
         for decision in ProjectConfig(root=REPO_ROOT).decisions:
-            assert decision.blocks, decision.id
             assert decision.recommendation
             assert decision.docs
+            if decision.id.value != "qsys-hps-revision-1":
+                assert decision.resolution, decision.id
+                assert decision.blocks == (), decision.id
+            else:
+                assert decision.resolution is None
+                assert TargetId.SOC in decision.blocks
 
     def test_decision_lookup(self) -> None:
         d = decision_for(DecisionId.QSYS_HPS_REVISION)
         assert TargetId.SOC in d.blocks
 
-    def test_linux_and_sd_image_are_blocked_by_kernel_decision(self) -> None:
-        d = decision_for(DecisionId.LINUX_KERNEL_SOURCE)
-        assert set(d.blocks) == {TargetId.LINUX, TargetId.SD_IMAGE}
+    def test_open_vs_resolved_split(self) -> None:
+        from ingrid_soc.config.decisions import open_decisions, resolved_decisions
+
+        assert [d.id.value for d in open_decisions()] == ["qsys-hps-revision-1"]
+        assert resolved_decisions()
 
 
 class TestProject:
@@ -116,3 +127,24 @@ class TestProject:
         project = load_project(REPO_ROOT)
         assert str(project.ninja_file) == "build/build.ninja"
         assert str(project.build_dir) == "build"
+
+    def test_image_layout_grounding(self) -> None:
+        project = load_project(REPO_ROOT)
+        layout = project.image.layout
+        # BootROM: exactly one 0xa2 partition, >= 256 KiB, image at its start;
+        # U-Boot env at 0x4400 must stay outside the partitions
+        assert layout.sector_of(1) == 2048  # p1 starts after the env area
+        assert layout.partitions[0].size_mib * 1024 >= 256
+        assert layout.uboot_env_offset < layout.sector_of(1) * 512
+        assert layout.partitions[1].type.value == "0c"
+        assert layout.partitions[2].type.value == "83"
+        sizes = [p.size_mib for p in layout.partitions]
+        assert sum(s for s in sizes if s > 0) <= layout.image_size_mib
+
+    def test_debian_pin_is_the_verified_snapshot(self) -> None:
+        project = load_project(REPO_ROOT)
+        d = project.image.debian
+        assert d.snapshot_timestamp == "20261218T204649Z"
+        assert d.release_version == "13.8"
+        assert d.codename == "trixie"
+        assert "armhf" in ("amd64 arm64 armel armhf i386 ppc64el riscv64 s390x")

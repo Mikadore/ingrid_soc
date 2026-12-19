@@ -120,6 +120,54 @@ def fake_bin(tmp_path: Path) -> Path:
     return bin_dir
 
 
+def _write_fake_podman(bin_dir: Path) -> None:
+    """A podman fake sufficient for graph generation:
+    - `image inspect` succeeds (container present),
+    - `run ... sh -c <probe>` emits canned tool-inventory lines,
+    - anything else succeeds (commands never execute in graph tests).
+    """
+    script = bin_dir / "podman"
+    script.write_text(textwrap.dedent("""\
+        #!/bin/sh
+        if [ "$1" = "image" ]; then
+          if [ "$2" = "inspect" ]; then
+            echo "sha256:fakecontainerdigest"; exit 0
+          fi
+          exit 0
+        fi
+        if [ "$1" = "run" ]; then
+          last="$#"
+          eval "arg=\\$$last"
+          case "$arg" in
+            *mkimage*)
+              echo "mkimage:mkimage|fake-mkimage 1.0"
+              echo "dtc:dtc|Version: fake 1.2.3"
+              echo "sfdisk:sfdisk|sfdisk from util-linux 9.9"
+              echo "sgdisk:sgdisk|GPT fdisk (sgdisk) version 9.9"
+              echo "parted:parted|parted (GNU parted) 9.9"
+              echo "dd:dd|(coreutils) 9.9"
+              echo "mkfs.vfat:mkfs.vfat|mkfs.fat 9.9"
+              echo "mkfs.ext4:mkfs.ext4|mke2fs 9.9"
+              echo "mtools:mcopy|mcopy (GNU mtools) 9.9"
+              echo "fakeroot:fakeroot|fakeroot version 9.9"
+              echo "mmdebstrap:mmdebstrap|mmdebstrap 9.9"
+              echo "arm-linux-gnueabihf-gcc:arm-linux-gnueabihf-gcc|gcc (fake) 9.9.0"
+              ;;
+          esac
+          exit 0
+        fi
+        exit 0
+    """))
+    script.chmod(0o755)
+
+
+@pytest.fixture
+def podman_bin(fake_bin: Path) -> Path:
+    """fake_bin + a graph-capable podman fake (container 'present')."""
+    _write_fake_podman(fake_bin)
+    return fake_bin
+
+
 @pytest.fixture
 def tool_env(fake_bin: Path, fake_home: Path) -> dict[str, str]:
     """Environment with only fake tools visible (no host leakage)."""

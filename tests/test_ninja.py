@@ -14,6 +14,7 @@ from ingrid_soc.ninja import graph as graph_gen
 from ingrid_soc.ninja.emitter import esc_path, shq, write_if_changed
 from ingrid_soc.ninja.model import BlockerKind
 from ingrid_soc.errors import NinjaPathError
+from conftest import _write_fake_podman
 from ingrid_soc.tools.resolve import ToolInventory
 
 
@@ -79,9 +80,8 @@ class TestGeneration:
         sd = result.targets["sd-image"]
         assert not sd.ready
         kinds = {b.kind for b in sd.blockers}
-        assert BlockerKind.UNRESOLVED_DECISION in kinds
-        assert BlockerKind.MISSING_TOOL in kinds  # mkimage is absent in this env
-        assert BlockerKind.NOT_IMPLEMENTED in kinds
+        # the image decisions are resolved; blockers are prerequisites only
+        assert kinds == {BlockerKind.MISSING_TOOL, BlockerKind.MISSING_INPUT}
 
     def test_missing_quartus_blocks_soc_group_but_keeps_firmware(
         self, fake_repo: Path, fake_bin, fake_home
@@ -159,6 +159,67 @@ class TestEscaping:
         assert write_if_changed(p, "hello") is False
         assert p.stat().st_mtime_ns == mtime
         assert write_if_changed(p, "world") is True
+
+
+class TestImageGraph:
+    def _image_env(self, fake_repo: Path, fake_bin: Path, fake_home: Path) -> dict[str, str]:
+        import os
+
+        _write_fake_podman(fake_bin)
+        (fake_repo / "build/src/u-boot").mkdir(parents=True, exist_ok=True)
+        (fake_repo / "build/src/linux").mkdir(parents=True, exist_ok=True)
+        (fake_repo / "ingrid.local.toml").write_text(
+            '[image.credentials]\nroot_password_hash = "$y$fake"\n'
+        )
+        return {
+            "PATH": str(fake_bin) + os.pathsep + os.environ.get("PATH", ""),
+            "HOME": str(fake_home),
+            "INGRID_ROOT": str(fake_repo),
+        }
+
+    def _needs_binfmt(self) -> None:
+        if not Path("/proc/sys/fs/binfmt_misc/qemu-arm").is_file():
+            pytest.skip("armhf binfmt handler not registered on this host")
+
+    def test_image_graph_ready_with_fake_podman(self, fake_repo, fake_bin, fake_home) -> None:
+        self._needs_binfmt()
+        env = self._image_env(fake_repo, fake_bin, fake_home)
+        project = load_project(fake_repo)
+        result = graph_gen.generate(project, ToolInventory(root=fake_repo, env=dict(env)))
+        assert result.targets["sd-image"].ready
+        assert result.targets["uboot"].ready
+        assert "sd-image" in result.aliases
+        content = result.content
+        assert "podman run --rm -v" in content
+        assert "/work/build/src/u-boot" in content
+        assert "| build/image/container.stamp" in content
+        assert ("build build/image/ingrid-de10-nano-sd.img build/image/image-info.txt: "
+                "IMAGE_ASSEMBLE") in content
+        assert "snapshot.debian.org/archive/debian/20261218T204649Z" in content
+
+    def test_image_edges_absent_without_podman(self, fake_repo, tool_env) -> None:
+        project = load_project(fake_repo)
+        result = graph_gen.generate(project, ToolInventory(root=fake_repo, env=dict(tool_env)))
+        content = result.content
+        assert "make -C /work/build/src" not in content
+        assert "mmdebstrap" not in content
+        assert "sd-image: phony" not in content
+        for name in ("uboot", "kernel", "kernel-modules", "rootfs-bootstrap", "sd-image"):
+            t = result.targets[name]
+            assert not t.ready
+            kinds = {b.kind for b in t.blockers}
+            assert BlockerKind.MISSING_TOOL in kinds or BlockerKind.SOURCE_NOT_FETCHED in kinds
+
+    def test_credentials_missing_blocks_rootfs_only(self, fake_repo, fake_bin, fake_home) -> None:
+        self._needs_binfmt()
+        env = self._image_env(fake_repo, fake_bin, fake_home)
+        (fake_repo / "ingrid.local.toml").unlink()
+        project = load_project(fake_repo)
+        result = graph_gen.generate(project, ToolInventory(root=fake_repo, env=dict(env)))
+        assert result.targets["uboot"].ready
+        assert not result.targets["sd-image"].ready
+        kinds = {b.kind for b in result.targets["sd-image"].blockers}
+        assert kinds == {BlockerKind.MISSING_INPUT}
 
 
 class TestRealNinjaParsesIt:

@@ -129,31 +129,70 @@ Aliases: `soc`, `firmware`, `hello`, `deploy-tool`, `lint`,
 `quartus-project`, `bitstream`, `rbf`, `test-smoke-verilator`,
 `test-smoke-questa`, `test-sw`.
 
-## Source-built SD-card image: status and blockers
+## Source-built SD-card image: implemented
 
-The first milestone for `ingrid build sd-image` is a **source-driven
-custom image** (never the factory image, never a mutable branch). The
-plumbing (pinned sources, explicit fetch, image tools, partition layout
-from docs/05) is in place, but image production is **blocked by explicit
-open decisions** — `ingrid build sd-image` fails early with this exact
-list:
+The first image configuration is decided and implemented:
 
-| Decision | Candidates | Recommendation |
-|---|---|---|
-| `linux-kernel-source` | mainline stable / linux-socfpga branch | pin a mainline LTS; FPGA-manager/bridge drivers for Cyclone V have been mainline for years (docs/05 lists the required CONFIG options) |
-| `arm-cross-toolchain` | distro `arm-linux-gnueabihf-` GCC / `arm-none-eabi-` / `zig cc` (unvalidated) / SoC EDS, Arm DS, Linaro (optional) | distro cross GCC as the low-risk default; validate `zig cc` on the side for a self-contained repo |
-| `rootfs-distribution` | Debian armhf (zangman) / Arch ARM / minimal custom (busybox+Zig) | Debian per the zangman guide first, custom minimal later |
-| `rootfs-fill-method` | privileged loop-mount / libguestfs / genext2fs-style | mtools for FAT (no root); documented privileged loop-mount for ext4 until a no-root method is validated |
+| Decision | Resolution (verified) |
+|---|---|
+| `linux-kernel-source` | Linux **6.18.68** (mainline stable LTS; commit `a3c82e3f4eda6662daba4bc5b67b4078cc76aa60`, verified against kernel.org stable tag v6.18.68). Built from source with `socfpga_defconfig` + `image/kernel-fragment.config` (configfs overlays, UIO, IPv6). A local full-history checkout may be reused for git objects (`[sources.linux] mirror` in `ingrid.local.toml`); the fetch adds an `ingrid-stable` remote + tag and creates a detached worktree under `build/src/linux` — the mirror's checked-out branch is never touched. |
+| `arm-cross-toolchain` | Debian **gcc-arm-linux-gnueabihf 14.2.0** from the pinned `ingrid-image` container, declared through the typed toolchain system (`container_tool` records, batched in-container probe). |
+| `rootfs-distribution` | **Debian 13 "trixie" armhf** from the pinned snapshot.debian.org run **20261218T204649Z** (Debian 13.8 stable; armhf verified in its `dists/trixie/Release`), minimal explicit headless package list in `config/image.py`. |
+| `rootfs-fill-method` | The rootfs tree is produced **inside the container as its real root** (uid 0), so numeric ownership, setuid modes, symlinks and device nodes are genuine; the ext4 partition is populated with **`mkfs.ext4 -d`** — no loop mounts, no host privileges. Validated read-only with `e2fsck -fn` + `debugfs`. |
+| `sd-image-first-config` | Upstream U-Boot **v2026.07** (commit `ece349ade2973e220f524ce59e59711cc919263f`); MBR layout: p1 type **0xa2** (4 MiB) with `u-boot-with-spl.sfp` at the partition start, p2 FAT32 (128 MiB) with zImage/DTB/`boot.scr`, p3 ext4 remainder of a 4 GiB image; U-Boot env at card offset 0x4400 (MBR gap). |
 
-Also pending: image/boot-partition sizes (docs/05 settles the 2-partition
-layout — FAT boot + ext4 rootfs — but not sizes) and `mkimage` (install
-`uboot-tools` or build the fetched U-Boot's host tools).
+### Boot flow grounding (verified, not assumed)
 
-U-Boot itself is already pinned (upstream tag `v2026.07`,
-`socfpga_de10_nano_defconfig`); `ingrid sources fetch uboot` fetches it
-explicitly. The typed edge builders for `uboot-defconfig`/`uboot`/`kernel`
-exist and activate as soon as the decisions are pinned in the
-configuration. Until then no bootable image is emitted or claimed.
+- The Cyclone V SoC BootROM scans the **MBR** for exactly **one partition of
+  type 0xa2** and loads the boot image from its very first sector — verified
+  against Intel SoC EDS 20.1's own tooling
+  (`~/intelFPGA/20.1/embedded/host_tools/altera/diskutils/alt_boot_disk_util.py`:
+  MBR parse, `type == 0xa2`, ≥ 256 KiB, image written at `start_sector`).
+  Placing `u-boot-with-spl.sfp` on FAT alone does **not** boot.
+- U-Boot `socfpga_de10_nano_defconfig` (verified in the pinned tree) uses
+  `CONFIG_DISTRO_DEFAULTS`: it scans the SD partitions and finds our
+  `boot.scr` on the FAT partition.  Its `CONFIG_ENV_OFFSET=0x4400` lives in
+  the MBR gap, which is why partition 1 starts at sector 2048.
+- `boot.scr` (generated from the typed config, wrapped by `mkimage -T script`)
+  loads `zImage` + the kernel DTB (`socfpga_cyclone5_de10nano.dtb`) and boots
+  with `console=ttyS0,115200 root=/dev/mmcblk0p3 rootwait rw`.
+- Boot-time FPGA loading is deliberately NOT wired in: the v2026.07 DE10-Nano
+  defconfig has no `CONFIG_FPGA`, so there is no `fpga load` command.  The
+  image supports the Linux-side FPGA-manager flow instead (kernel fragment
+  has the full FPGA-manager/configfs stack per docs/05).
+
+### Prerequisites (explicit, visible)
+
+1. `ingrid sources fetch uboot` / `fetch linux` — always explicit, pinned
+   commits only (verified; mutable branches are refused by the types).
+2. The toolchain container `ingrid-image` is a regular Ninja edge
+   (`image-container`) built from the digest-pinned `toolchain/Containerfile.image`.
+3. **One reversible host setup step** (like the JTAG udev rule): the kernel
+   binfmt_misc handler for armhf,
+   `sudo toolchain/install-qemu-binfmt.sh` — it extracts the container's
+   static `qemu-arm` to `/var/usrlocal/bin` and registers one handler so
+   `mmdebstrap --architectures=armhf --mode=fakechroot` can execute Debian
+   armhf maintainer scripts (the documented mmdebstrap foreign-arch path;
+   the kernel already ships an aarch64 handler but not armv7).  Reversible:
+   `sudo rm /proc/sys/fs/binfmt_misc/qemu-arm`.  A pinned upstream
+   `proot` 5.5.0 static build (`toolchain/dl/proot-5.5.0-x86_64`,
+   sha256-verified) is kept as the no-sudo fallback analysis path.
+4. First-boot credentials — `[image.credentials]` in `ingrid.local.toml`
+   (git-ignored): `root_password_hash` (from `openssl passwd -6`) and/or
+   `root_authorized_keys`.  The build **refuses** to produce an image
+   without them; there is no shared default password.  sshd policy follows
+   the mode (`prohibit-password` when keys are present), the serial console
+   (systemd getty on `console=ttyS0,115200`) works with the password hash.
+
+### What `ingrid build sd-image` produces
+
+`build/image/ingrid-de10-nano-sd.img` (4 GiB) + `build/image/image-info.txt`
+(typed provenance: exact source commits, snapshot URL, package list, tool
+versions, layout).  Rootfs contents: minimal headless Debian (systemd, SSH,
+networkd+resolved DHCP, serial getty, apt pointed at deb.debian.org with the
+build pin recorded), the 6.18.68 kernel + matching modules
+(`/lib/modules`, depmod'ed), i2c-tools/dtc/u-boot-tools/busybox for FPGA
+bring-up.  Nothing is flashed to any physical card by the build.
 
 ## QSys/HPS revision one: facts still needed
 
@@ -183,13 +222,58 @@ typed configuration — no second handwritten graph.
 
 ## Remaining manual steps
 
-- Quartus download/install + `QUARTUS_ROOTDIR` (docs/03) — the GUI flow
-  and native Quartus project files remain usable directly; ingrid only
-  wraps the headless compile.
+- Quartus download/install + `QUARTUS_ROOTDIR` (docs/03) — the GUI flow and
+  native Quartus project files remain usable directly; ingrid only wraps the
+  headless compile.  The `platform-generate` target stays blocked until
+  QSys/HPS revision 1 is settled (below).
 - Questa Starter license: `SALT_LICENSE_SERVER` must point at the
   node-locked `.dat` (docs/03 §1b; renewal 2027-11-29).
-- `mkimage`: install `uboot-tools` (or use the fetched U-Boot's host tools).
-- The four image decisions above.
+- The **one-time reversible binfmt step** for the armhf rootfs bootstrap
+  (see above): `sudo toolchain/install-qemu-binfmt.sh`.
+- Flashing the built image to a physical SD card — deliberate manual step:
+  `ingrid deploy` stays an honest not-implemented stub; nothing writes to a
+  device implicitly.
+- First-boot credentials for each built image (`ingrid.local.toml`).
+- Everything for the first QSys/HPS revision (below).
+
+## Tool boundary: host, distrobox, container
+
+The image toolchain lives in the `ingrid-image` container, so the build works
+from the host shell **and** from inside a distrobox where host tools are not
+visible:
+
+- `podman` is resolved via PATH, and — when absent — via
+  `distrobox-host-exec` (typed `ToolOrigin.DISTROBOX` resolution).  Paths
+  crossing the boundary are translated (`/run/host/...` -> host path).
+- Container-provided tools (cross GCC, mmdebstrap, mkimage, sfdisk, mtools,
+  mkfs/e2fsck, dtc, dd, fakeroot) are declared with `container_tool=True`
+  and probed with ONE batched `podman run` (cached) — `doctor` shows each
+  tool's version from inside the pinned container.
+- Host-provided tools (python, uv, ninja, git, podman, quartus, verilator,
+  questa, zig, riscv gcc) keep their existing discovery order.
+- Never copied anywhere: no binaries are installed into the SoC EDS tree;
+  `mkimage` policy (no EDS paths) is enforced by `forbid_substrings`.
+
+## The `zig cc` cross-compilation experiment
+
+Zig 0.17.1 (repo-local) was evaluated as the C cross toolchain for
+U-Boot/Linux.  Verdict (empirical, inside the pinned container):
+
+- sanity: `zig cc -target arm-linux-gnueabihf` compiles plain C to ARM
+  objects (verified); `zig build-exe` also builds the Zig-native HPS
+  userspace (sw/deploy, validated in v1).
+- U-Boot attempt with `CROSS_COMPILE` pointing at a `zig cc` wrapper:
+  kbuild's arch/arm Makefile passes `-march=armv7-a`/`-msoft-float`/
+  `-mgeneral-regs-only` style flags; zig cc (clang-based, Zig-native CPU
+  model) answers `unknown CPU feature: 'armv7'` and
+  `unsupported option '-mgeneral-regs-only'`.  GCC's two-argument
+  `-mcpu cortex_a9` form is rejected outright (`unknown clang option`).
+  **Not viable for U-Boot or the kernel without a maintained
+  flag-translation layer and upstream porting work** -- both trees are
+  GCC/Clang-first.
+- Conclusion: `zig cc` stays available for the HPS userspace tooling
+  (Zig-native, sw/deploy); the Linux/U-Boot cross builds use the
+  container's Debian arm GCC 14.2.0.
 
 ## Package layout
 

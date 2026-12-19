@@ -9,7 +9,7 @@ unresolved decision, never as an invented default.
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 
 from ingrid_soc.config.board import BoardConfig
@@ -23,6 +23,8 @@ from ingrid_soc.config.filesets import (
     SMOKE_BLINKY,
     FileSet,
 )
+from ingrid_soc.config.image import ImageConfig, ImageCredentials
+from ingrid_soc.config.toml import load_build_overrides
 from ingrid_soc.config.sources import ALL_SOURCES, SourceCheckout
 from ingrid_soc.errors import ProjectRootError
 
@@ -154,39 +156,34 @@ class DeployToolConfig:
 
 @dataclass(frozen=True)
 class LinuxFlowConfig:
-    """U-Boot/Linux source-build configuration.
+    """U-Boot/Linux source-build configuration (all pins resolved).
 
-    U-Boot is pinned (sources.py: upstream tag v2026.07, per docs/04/05).
-    The ARM cross prefix and the kernel source are *unset on purpose* --
-    they are pending documented decisions (docs/06) and remain ``None``
-    here until they are settled in the configuration.
+    The cross toolchain is provided by the pinned toolchain container
+    (ingrid-image): ``arm-linux-gnueabihf-`` (Debian GCC 14.2.0).  U-Boot and
+    the kernel are built out-of-tree (``O=``) so the source worktrees stay
+    pristine.
     """
 
     uboot_defconfig: str = "socfpga_de10_nano_defconfig"
-    cross_prefix: str | None = None  # decision 'arm-cross-toolchain' pending
-    kernel_source: str | None = None  # decision 'linux-kernel-source' pending
+    uboot_target: str = "u-boot-with-spl.sfp"
+    cross_prefix: str = "arm-linux-gnueabihf-"  # provided by the container
+    kernel_defconfig: str = "socfpga_defconfig"
+    kernel_config_fragment: PurePosixPath = _P("image/kernel-fragment.config")
+    kernel_dtb: str = "socfpga_cyclone5_de10nano.dtb"  # kernel-built name
+    uboot_build_dir: PurePosixPath = _P("build/uboot")
+    kernel_build_dir: PurePosixPath = _P("build/linux")
+    modules_dir: PurePosixPath = _P("build/rootfs/modules")  # staging
 
 
 @dataclass(frozen=True)
 class SdImageConfig:
-    """SD-card image assembly (blocked until the image decisions settle).
+    """Source-built SD-card image (docs/06; values in config/image.py)."""
 
-    The two-partition layout (FAT boot + ext4 rootfs) and the boot-script
-    preference (u-boot.scr) are documented in docs/05; sizes and the ext4
-    population method are not settled and stay ``None``/decision-gated.
-    """
-
-    boot_partition_fs: str = "fat"
-    root_partition_fs: str = "ext4"
-    boot_script: str = "u-boot.scr"  # documented preference (docs/05)
-    image_size_mb: int | None = None
-    boot_part_size_mb: int | None = None
-    blocks_on: tuple[DecisionId, ...] = (
-        DecisionId.LINUX_KERNEL_SOURCE,
-        DecisionId.ARM_CROSS_TOOLCHAIN,
-        DecisionId.ROOTFS_DISTRIBUTION,
-        DecisionId.ROOTFS_FILL_METHOD,
-    )
+    config_dir: PurePosixPath = _P("image/sd")
+    build_dir: PurePosixPath = _P("build/image")
+    container_name: str = "ingrid-image"
+    containerfile: PurePosixPath = _P("toolchain/Containerfile.image")
+    blocks_on: tuple[DecisionId, ...] = ()  # all image decisions resolved
 
 
 @dataclass(frozen=True)
@@ -205,7 +202,7 @@ class ProjectConfig:
     hello: HelloConfig = field(default_factory=HelloConfig)
     deploy: DeployToolConfig = field(default_factory=DeployToolConfig)
     linux: LinuxFlowConfig = field(default_factory=LinuxFlowConfig)
-    sd_image: SdImageConfig = field(default_factory=SdImageConfig)
+    image: ImageConfig = field(default_factory=ImageConfig)
     sources: tuple[SourceCheckout, ...] = ALL_SOURCES
     decisions: tuple[Decision, ...] = ALL_DECISIONS
 
@@ -226,6 +223,12 @@ class ProjectConfig:
             if d.id is decision_id:
                 return d
         raise KeyError(decision_id)
+
+    def source(self, name: str) -> SourceCheckout:
+        for s in self.sources:
+            if s.name == name:
+                return s
+        raise KeyError(name)
 
 
 def find_project_root(env: dict[str, str] | None = None) -> Path:
@@ -250,4 +253,19 @@ def is_project_root(path: Path) -> bool:
 def load_project(root: Path) -> ProjectConfig:
     if not is_project_root(root):
         raise ProjectRootError(f"'{root}' is not an ingrid_soc_reborn checkout (rtl/ + sw/hello/ missing)")
-    return ProjectConfig(root=root)
+    overrides = load_build_overrides(root)
+    cfg = ProjectConfig(root=root)
+    if overrides.credentials.mode is not None:
+        cfg = replace(cfg, image=ImageConfig(credentials=overrides.credentials))
+    return cfg
+
+
+def source_mirror(project: ProjectConfig, name: str) -> Path | None:
+    """Machine-local mirror tree for object reuse (env wins over the file)."""
+    import os
+
+    src = project.source(name)
+    if src.mirror_env and os.environ.get(src.mirror_env):
+        return Path(os.environ[src.mirror_env]).expanduser()
+    overrides = load_build_overrides(project.root)
+    return overrides.source_mirrors.get(name)

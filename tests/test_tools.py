@@ -83,10 +83,10 @@ class TestMkimagePolicy:
         note = inv.policy_note(ToolId.MKIMAGE)
         assert note is not None and "policy" in note
 
-    def test_resolved_from_path_when_present(self, inventory_factory, tool_env, fake_bin) -> None:
+    def test_resolved_from_path_when_container_missing(self, inventory_factory, tool_env, fake_bin) -> None:
         inv = inventory_factory(tool_env)
         r = inv.resolve(ToolId.MKIMAGE)
-        assert r.found and r.origin is ToolOrigin.PATH
+        assert r.found and r.origin is ToolOrigin.PATH  # host fallback (no container)
 
     def test_resolved_from_uboot_build_output(self, inventory_factory, tool_env, fake_repo) -> None:
         out = fake_repo / "build/src/u-boot/tools/mkimage"
@@ -137,17 +137,28 @@ class TestRequirements:
         assert vsim.found
         assert inv.requirement(ToolId.VSIM, TargetId.SOC).value == "optional"
         assert inv.requirement(ToolId.VERILATOR, TargetId.SOC).value == "required"
-        # Arm DS / Linaro-style cross compilers must be optional everywhere.
-        for tool in (ToolId.ARMCLANG, ToolId.ARM_NONE_EABI_GCC, ToolId.ARM_LINUX_GNUEABIHF_GCC):
+        # Arm DS / bare-metal cross compilers stay optional everywhere;
+        # the arm-linux-gnueabihf GCC is the REQUIRED container toolchain.
+        for tool in (ToolId.ARMCLANG, ToolId.ARM_NONE_EABI_GCC):
             for target in TargetId:
                 kind = inv.requirement(tool, target)
                 assert kind is None or kind.value == "optional"
+        for target in (TargetId.LINUX, TargetId.SD_IMAGE):
+            assert inv.requirement(ToolId.ARM_LINUX_GNUEABIHF_GCC, target).value == "required"
+            assert inv.requirement(ToolId.ARM_LINUX_GNUEABIHF_GCC, TargetId.SOC) is None
 
     def test_missing_required_for_target(self, inventory_factory, tool_env, fake_bin) -> None:
-        # no mkimage visible: sd-image must report it, soc must not
-        (fake_bin / "mkimage").unlink()
+        # with no podman, the sd-image flow reports the container-provided
+        # toolchain as missing; soc is unaffected.  The armhf binfmt handler
+        # is a kernel-wide prerequisite: it counts as present when the host
+        # has it registered, missing otherwise.
         inv = inventory_factory(tool_env)
-        assert [t.id for t, _ in inv.missing_required(TargetId.SD_IMAGE)] == [ToolId.MKIMAGE]
+        missing = [t.id for t, _ in inv.missing_required(TargetId.SD_IMAGE)]
+        assert ToolId.PODMAN in missing
+        assert ToolId.CONTAINER_IMAGE in missing
+        assert (ToolId.QEMU_ARM_BINFMT in missing) == (
+            not (Path("/proc/sys/fs/binfmt_misc/qemu-arm").is_file())
+        )
         assert inv.missing_required(TargetId.SOC) == []
 
 
@@ -155,15 +166,15 @@ class TestTomlOverrides:
     def test_ingrid_toml_override(self, fake_repo: Path, tool_env, inventory_factory, fake_bin) -> None:
         (fake_repo / "ingrid.toml").write_text(f'[tools]\ndtc = "{fake_bin / "dtc"}"\n')
         ov = load_tool_overrides(fake_repo)
-        assert ov.tools[ToolId.DTC] == fake_bin / "dtc"
-        inv = inventory_factory(tool_env, file_ov=ov.tools)
+        assert ov[ToolId.DTC] == fake_bin / "dtc"
+        inv = inventory_factory(tool_env, file_ov=ov)
         assert inv.resolve(ToolId.DTC).origin is ToolOrigin.CONFIG
 
     def test_local_toml_wins(self, fake_repo: Path) -> None:
         (fake_repo / "ingrid.toml").write_text('[tools]\ndtc = "/a/dtc"\n')
         (fake_repo / "ingrid.local.toml").write_text('[tools]\ndtc = "/b/dtc"\n')
         ov = load_tool_overrides(fake_repo)
-        assert ov.tools[ToolId.DTC] == Path("/b/dtc")
+        assert ov[ToolId.DTC] == Path("/b/dtc")
 
     def test_unknown_tool_id_is_rejected(self, fake_repo: Path) -> None:
         (fake_repo / "ingrid.toml").write_text('[tools]\nflux-capacitor = "/x"\n')
@@ -172,4 +183,4 @@ class TestTomlOverrides:
 
     def test_no_override_files_is_empty(self, fake_repo: Path) -> None:
         ov = load_tool_overrides(fake_repo)
-        assert ov.tools == {}
+        assert ov == {}

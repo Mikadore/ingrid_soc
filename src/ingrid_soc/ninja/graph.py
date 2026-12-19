@@ -15,14 +15,15 @@ or one machine.
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path, PurePosixPath
 
 from ingrid_soc import __version__
 from ingrid_soc.config.decisions import DecisionId
 from ingrid_soc.config.filesets import INGRID_CORE, INGRID_MEMORY
 from ingrid_soc.config.project import ProjectConfig
-from ingrid_soc.config.sources import UBOOT
 from ingrid_soc.ninja.emitter import render, shjoin, shq, write_if_changed
 from ingrid_soc.ninja.model import (
     Blocker,
@@ -41,6 +42,7 @@ _P = PurePosixPath
 
 POOL_QUARTUS = "quartus"
 POOL_QUESTA = "questa"
+POOL_KBUILD = "kbuild"  # one O= tree per kernel/U-Boot: edges must not race
 
 ALIAS_SOC = "soc"
 ALIAS_FIRMWARE = "firmware"
@@ -598,8 +600,95 @@ def _tests(
 
 
 # ---------------------------------------------------------------------------
-# linux: U-Boot (+ kernel) source builds -- blocked on documented decisions
+# image toolchain container (shared prerequisite for the linux/sd-image flow)
 # ---------------------------------------------------------------------------
+
+
+def _container_root(project: ProjectConfig) -> str:
+    """Host path for podman mounts: strip the distrobox /run/host prefix."""
+    root = str(project.root)
+    marker = "/run/host"
+    if root.startswith(marker + "/"):
+        root = root[len(marker):]
+    return root
+
+
+def _container_run(project: ProjectConfig, inv, argv: list[str]) -> str:
+    """podman run --rm -v <root>:/work:z -w /work ingrid-image <argv>"""
+    podman = inv.resolve(ToolId.PODMAN)
+    assert podman.found
+    return shjoin([
+        *podman.argv(), "run", "--rm",
+        "-v", f"{_container_root(project)}:/work:z",
+        "-w", "/work",
+        project.image.container_name,
+        *argv,
+    ])
+
+
+def _image_container(
+    project: ProjectConfig, inv
+) -> tuple[list[NinjaEdge], list[NinjaAlias], list[TargetResult]]:
+    """Build the pinned ingrid-image toolchain container when stale."""
+    edges: list[NinjaEdge] = []
+    aliases: list[NinjaAlias] = []
+    results: list[TargetResult] = []
+    podman = inv.resolve(ToolId.PODMAN)
+    if not podman.found:
+        b = _missing_tool_blocker(inv, ToolId.PODMAN, "required to build/run the toolchain container")
+        assert b is not None
+        results.append(TargetResult(
+            name="image-container", group=None,
+            description="pinned ingrid-image toolchain container",
+            ready=False, blockers=(b,)))
+        return edges, aliases, results
+
+    stamp = _P("build/image/container.stamp")
+    cmd = shjoin([
+        *podman.argv(), "build", "-t", project.image.container_name,
+        "-f", str(project.image.containerfile),
+        str(_container_root(project)),
+    ]) + " && " + shjoin([
+        *podman.argv(), "image", "inspect", "--format", "{{.Id}}",
+        project.image.container_name,
+    ]) + f" > {shq('build/image/container-id.txt')} && touch {shq(str(stamp))}"
+    edges.append(NinjaEdge(
+        rule="CONTAINER_BUILD",
+        outputs=(stamp,),
+        inputs=(project.image.containerfile,),
+        command=cmd,
+        description="podman build ingrid-image (pinned toolchain container)",
+    ))
+    aliases.append(NinjaAlias("image-container", (str(stamp),)))
+    results.append(TargetResult(
+        name="image-container", group=None,
+        description="pinned ingrid-image toolchain container (digest-pinned Debian trixie)",
+        ready=True, outputs=(str(stamp),), ninja_target="image-container"))
+    return edges, aliases, results
+
+
+def _source_stamp_path(source: SourceCheckout) -> PurePosixPath:
+    return PurePosixPath("build/src") / f"{source.name}.srcstamp"
+
+
+# ---------------------------------------------------------------------------
+# linux: U-Boot + kernel source builds (container-native; Kbuild owns deps)
+# ---------------------------------------------------------------------------
+
+
+def _kernel_release(project: ProjectConfig) -> str:
+    """Derive the kernel release from the pinned source tree's Makefile."""
+    makefile = project.root / "build/src/linux/Makefile"
+    try:
+        text = makefile.read_text()
+    except OSError:
+        return ""
+    vals: dict[str, str] = {}
+    for name in ("VERSION", "PATCHLEVEL", "SUBLEVEL", "EXTRAVERSION"):
+        m = re.search(rf"^{name} = (.+)$", text, re.M)
+        vals[name] = m.group(1).strip() if m else ""
+    rel = f"{vals['VERSION']}.{vals['PATCHLEVEL']}.{vals['SUBLEVEL']}{vals['EXTRAVERSION']}"
+    return rel if rel != ".." else ""
 
 
 def _linux(
@@ -608,170 +697,335 @@ def _linux(
     edges: list[NinjaEdge] = []
     aliases: list[NinjaAlias] = []
     results: list[TargetResult] = []
-    uboot_dir = UBOOT.dest
-    uboot_fetched = (project.root / str(uboot_dir)).is_dir()
-    cross = project.linux.cross_prefix
+    container = inv.resolve(ToolId.CONTAINER_IMAGE)
+    uboot = project.source("uboot")
+    linux = project.source("linux")
+    k = project.linux
 
     blockers: list[Blocker] = []
-    blockers.append(
-        _decision_blocker(project, DecisionId.ARM_CROSS_TOOLCHAIN, "no CROSS_COMPILE prefix is pinned for the U-Boot build")
-    )
-    for tool_id in (ToolId.GIT, ToolId.GCC, ToolId.DTC):
-        b = _missing_tool_blocker(inv, tool_id, "required by the U-Boot/Linux Kbuild machinery")
-        if b is not None:
-            blockers.append(b)
-    if not uboot_fetched:
-        blockers.append(
-            Blocker(
-                kind=BlockerKind.SOURCE_NOT_FETCHED,
-                message=f"pinned U-Boot source ({UBOOT.ref}, {UBOOT.repo}) is not fetched to {uboot_dir}",
-                remedy="Run: ingrid sources fetch uboot   (fetching is always explicit)",
-            )
-        )
+    if not container.found:
+        b = _missing_tool_blocker(inv, ToolId.CONTAINER_IMAGE, "the U-Boot/kernel cross builds run in it")
+        assert b is not None
+        blockers.append(b)
+    if not (project.root / str(uboot.dest)).is_dir():
+        blockers.append(Blocker(
+            kind=BlockerKind.SOURCE_NOT_FETCHED,
+            message=f"pinned U-Boot source ({uboot.ref}, {uboot.repo}) is not fetched to {uboot.dest}",
+            remedy="Run: ingrid sources fetch uboot",
+        ))
+    if not (project.root / str(linux.dest)).is_dir():
+        blockers.append(Blocker(
+            kind=BlockerKind.SOURCE_NOT_FETCHED,
+            message=f"pinned Linux source ({linux.ref}, {linux.repo}) is not fetched to {linux.dest}",
+            remedy="Run: ingrid sources fetch linux",
+        ))
 
-    defconfig_target = "uboot-defconfig"
-    uboot_target = "uboot"
-    kernel_target = "kernel"
-
-    if cross and not blockers:
-        # Reachable once the cross-toolchain decision is settled in the
-        # configuration: one clear Ninja edge per Kbuild step; Kbuild itself
-        # owns its internal source dependencies.
-        edges.append(
-            NinjaEdge(
-                rule="UBOOT_CONFIG",
-                outputs=(uboot_dir / ".config",),
-                command=shjoin(
-                    [
-                        "make",
-                        "-C",
-                        str(uboot_dir),
-                        "ARCH=arm",
-                        f"CROSS_COMPILE={cross}",
-                        project.linux.uboot_defconfig,
-                    ]
-                ),
-                description=f"u-boot {project.linux.uboot_defconfig}",
-            )
-        )
-        edges.append(
-            NinjaEdge(
-                rule="UBOOT_BUILD",
-                outputs=(uboot_dir / "u-boot-with-spl.sfp",),
-                inputs=(uboot_dir / ".config",),
-                command=shjoin(["make", "-C", str(uboot_dir), "ARCH=arm", f"CROSS_COMPILE={cross}", "u-boot-with-spl.sfp"]),
-                description="u-boot-with-spl.sfp (SPL + U-Boot, HPS boot image)",
-            )
-        )
-        aliases.append(NinjaAlias(defconfig_target, (str(uboot_dir / ".config"),)))
-        aliases.append(NinjaAlias(uboot_target, (str(uboot_dir / "u-boot-with-spl.sfp"),)))
-        results.append(
-            TargetResult(
-                name=defconfig_target,
-                group=TargetId.LINUX,
-                description=f"U-Boot {project.linux.uboot_defconfig}",
-                ready=True,
-                outputs=(str(uboot_dir / ".config"),),
-                ninja_target=defconfig_target,
-            )
-        )
-        results.append(
-            TargetResult(
-                name=uboot_target,
-                group=TargetId.LINUX,
-                description="U-Boot + SPL image (u-boot-with-spl.sfp)",
-                ready=True,
-                outputs=(str(uboot_dir / "u-boot-with-spl.sfp"),),
-                ninja_target=uboot_target,
-            )
-        )
-    else:
-        planned = (
-            f"Planned edges (once unblocked): make -C {uboot_dir} ARCH=arm "
-            f"CROSS_COMPILE=<decided-prefix> {project.linux.uboot_defconfig} ; "
-            "make u-boot-with-spl.sfp  (Kbuild owns its internal dependencies)"
-        )
+    if blockers:
         for name, desc, outs in (
-            (defconfig_target, f"U-Boot {project.linux.uboot_defconfig}", (str(uboot_dir / ".config"),)),
-            (uboot_target, "U-Boot + SPL image (u-boot-with-spl.sfp)", (str(uboot_dir / "u-boot-with-spl.sfp"),)),
+            ("uboot-defconfig", f"U-Boot {k.uboot_defconfig} (out-of-tree)", (str(k.uboot_build_dir / ".config"),)),
+            ("uboot", "U-Boot + SPL image (u-boot-with-spl.sfp)", (str(k.uboot_build_dir / k.uboot_target),)),
+            ("kernel-config", "kernel socfpga_defconfig + fragment", (str(k.kernel_build_dir / ".config"),)),
+            ("kernel", "kernel zImage + board DTB", (str(k.kernel_build_dir / "arch/arm/boot/zImage"),)),
+            ("kernel-modules", f"modules install (staged for /lib/modules)", (str(k.modules_dir / "modules.ok"),)),
         ):
-            results.append(
-                TargetResult(
-                    name=name,
-                    group=TargetId.LINUX,
-                    description=desc,
-                    ready=False,
-                    outputs=outs,
-                    blockers=tuple(blockers),
-                )
-            )
+            results.append(TargetResult(name=name, group=TargetId.LINUX, description=desc,
+                                        ready=False, outputs=outs, blockers=tuple(blockers)))
+        return edges, aliases, results
 
-    kernel_blockers: list[Blocker] = [
-        _decision_blocker(project, DecisionId.LINUX_KERNEL_SOURCE, "the kernel source repo and reference are not pinned"),
-        _decision_blocker(project, DecisionId.ARM_CROSS_TOOLCHAIN, "the kernel build needs the same cross toolchain decision"),
-    ]
-    results.append(
-        TargetResult(
-            name=kernel_target,
-            group=TargetId.LINUX,
-            description="Linux kernel (socfpga_defconfig + FPGA-manager options, docs/05)",
-            ready=False,
-            outputs=(),
-            blockers=tuple(kernel_blockers),
-        )
-    )
+    jobs = f"-j{os.cpu_count() or 4}"
+
+    def make_cmd(src: PurePosixPath, out: PurePosixPath, *targets: str) -> str:
+        return _container_run(project, inv, [
+            "make", "-C", f"/work/{src}", f"O=/work/{out}",
+            "ARCH=arm", f"CROSS_COMPILE={k.cross_prefix}",
+            jobs, *targets,
+        ])
+
+    # --- U-Boot --------------------------------------------------------------
+    edges.append(NinjaEdge(
+        rule="UBOOT_CONFIG",
+        outputs=(k.uboot_build_dir / ".config",),
+        implicit=(_source_stamp_path(uboot),),
+        command=_container_run(project, inv, [
+            "make", "-C", f"/work/{uboot.dest}", f"O=/work/{k.uboot_build_dir}",
+            "ARCH=arm", f"CROSS_COMPILE={k.cross_prefix}", k.uboot_defconfig,
+        ]),
+        description=f"u-boot {k.uboot_defconfig} (O={k.uboot_build_dir})",
+        pool=POOL_KBUILD,
+    ))
+    edges.append(NinjaEdge(
+        rule="UBOOT_BUILD",
+        outputs=(k.uboot_build_dir / k.uboot_target,),
+        inputs=(k.uboot_build_dir / ".config",),
+        implicit=(_source_stamp_path(uboot),),
+        command=make_cmd(uboot.dest, k.uboot_build_dir, k.uboot_target),
+        description=f"u-boot {k.uboot_target} (SPL + U-Boot, SoC BootROM image)",
+        pool=POOL_KBUILD,
+    ))
+    aliases.append(NinjaAlias("uboot-defconfig", (str(k.uboot_build_dir / ".config"),)))
+    aliases.append(NinjaAlias("uboot", (str(k.uboot_build_dir / k.uboot_target),)))
+    results.append(TargetResult(
+        name="uboot-defconfig", group=TargetId.LINUX,
+        description=f"U-Boot {k.uboot_defconfig} (out-of-tree)",
+        ready=True, outputs=(str(k.uboot_build_dir / ".config"),), ninja_target="uboot-defconfig"))
+    results.append(TargetResult(
+        name="uboot", group=TargetId.LINUX,
+        description="U-Boot + SPL image (u-boot-with-spl.sfp, pinned commit)",
+        ready=True, outputs=(str(k.uboot_build_dir / k.uboot_target),), ninja_target="uboot"))
+
+    # --- kernel ---------------------------------------------------------------
+    krel = _kernel_release(project)
+    frag = k.kernel_config_fragment
+    def kern_make(*targets: str, extra: str = "") -> str:
+        # canonical out-of-tree form: run make FROM the O= dir against the
+        # source tree's Makefile (avoids -C/O= sub-make cwd quirks)
+        return _container_run(project, inv, [
+            "bash", "-c",
+            f"cd /work/{k.kernel_build_dir} && make -f /work/{linux.dest}/Makefile "
+            f"O=/work/{k.kernel_build_dir} ARCH=arm "
+            f"CROSS_COMPILE={k.cross_prefix} {jobs} {extra} {(' '.join(targets)).strip()}",
+        ])
+
+    merge_cmd = _container_run(project, inv, [
+        "bash", "-c",
+        f"cd /work/{k.kernel_build_dir} && "
+        f"make -f /work/{linux.dest}/Makefile O=/work/{k.kernel_build_dir} ARCH=arm "
+        f"CROSS_COMPILE={k.cross_prefix} {k.kernel_defconfig} && "
+        f"/work/{linux.dest}/scripts/kconfig/merge_config.sh -m .config /work/{frag} "
+        f"> /dev/null && "
+        f"make -f /work/{linux.dest}/Makefile O=/work/{k.kernel_build_dir} ARCH=arm "
+        f"CROSS_COMPILE={k.cross_prefix} olddefconfig",
+    ])
+    edges.append(NinjaEdge(
+        rule="KERNEL_CONFIG",
+        outputs=(k.kernel_build_dir / ".config",),
+        implicit=(_source_stamp_path(linux), frag),
+        command=merge_cmd,
+        description=f"kernel {k.kernel_defconfig} + fragment ({frag})",
+        pool=POOL_KBUILD,
+    ))
+    dtb_out = k.kernel_build_dir / "arch/arm/boot/dts/intel/socfpga" / k.kernel_dtb
+    edges.append(NinjaEdge(
+        rule="KERNEL_BUILD",
+        outputs=(k.kernel_build_dir / "arch/arm/boot/zImage", dtb_out),
+        inputs=(k.kernel_build_dir / ".config",),
+        implicit=(_source_stamp_path(linux),),
+        # `dtbs` (not per-file targets): subdir DTBs have no top-level rule
+        command=kern_make("zImage", "dtbs"),
+        description="kernel zImage + socfpga_cyclone5_de10nano.dtb",
+        pool=POOL_KBUILD,
+    ))
+    edges.append(NinjaEdge(
+        rule="KERNEL_MODULES",
+        outputs=(k.modules_dir / "modules.ok",),
+        inputs=(k.kernel_build_dir / ".config",),
+        implicit=(_source_stamp_path(linux),),
+        command=kern_make("modules") + " && " + _container_run(project, inv, [
+            "bash", "-c",
+            f"cd /work/{k.kernel_build_dir} && make -f /work/{linux.dest}/Makefile "
+            f"O=/work/{k.kernel_build_dir} ARCH=arm CROSS_COMPILE={k.cross_prefix} "
+            f"INSTALL_MOD_PATH=/work/{k.modules_dir} modules_install",
+        ]) + f" && touch {shq(str(k.modules_dir / 'modules.ok'))}",
+        description=f"kernel modules install (staged: {k.modules_dir})",
+        pool=POOL_KBUILD,
+    ))
+    aliases.append(NinjaAlias("kernel-config", (str(k.kernel_build_dir / ".config"),)))
+    aliases.append(NinjaAlias("kernel", (str(k.kernel_build_dir / "arch/arm/boot/zImage"), str(dtb_out))))
+    aliases.append(NinjaAlias("kernel-modules", (str(k.modules_dir / "modules.ok"),)))
+    results.append(TargetResult(
+        name="kernel-config", group=TargetId.LINUX,
+        description=f"kernel {k.kernel_defconfig} + fragment",
+        ready=True, outputs=(str(k.kernel_build_dir / ".config"),), ninja_target="kernel-config"))
+    results.append(TargetResult(
+        name="kernel", group=TargetId.LINUX,
+        description=f"Linux {krel or '(pinned commit)'} zImage + {k.kernel_dtb}",
+        ready=True, outputs=(str(k.kernel_build_dir / "arch/arm/boot/zImage"), str(dtb_out)),
+        ninja_target="kernel"))
+    results.append(TargetResult(
+        name="kernel-modules", group=TargetId.LINUX,
+        description="matching kernel modules (staged for /lib/modules)",
+        ready=True, outputs=(str(k.modules_dir / "modules.ok"),), ninja_target="kernel-modules"))
     return edges, aliases, results
 
 
 # ---------------------------------------------------------------------------
-# sd-image: source-built image assembly -- blocked on documented decisions
+# sd-image: Debian rootfs + image assembly (container-native, unprivileged)
 # ---------------------------------------------------------------------------
 
 
 def _sd_image(
     project: ProjectConfig, inv
 ) -> tuple[list[NinjaEdge], list[NinjaAlias], list[TargetResult]]:
-    cfg = project.sd_image
+    edges: list[NinjaEdge] = []
+    aliases: list[NinjaAlias] = []
+    results: list[TargetResult] = []
+    img = project.image
+    k = project.linux
+
     blockers: list[Blocker] = []
-    for decision_id in cfg.blocks_on:
-        blockers.append(_decision_blocker(project, decision_id, "the SD-card image cannot be assembled without it"))
-    for tool_id in (
-        ToolId.MKIMAGE,
-        ToolId.DTC,
-        ToolId.SGDISK,
-        ToolId.PARTED,
-        ToolId.MKFS_VFAT,
-        ToolId.MKFS_EXT4,
-        ToolId.DD,
-        ToolId.MTOOLS,
-    ):
-        b = _missing_tool_blocker(inv, tool_id, "required by the image assembly")
-        if b is not None:
-            blockers.append(b)
-    if cfg.image_size_mb is None or cfg.boot_part_size_mb is None:
-        blockers.append(
-            Blocker(
-                kind=BlockerKind.MISSING_INPUT,
-                message="image and boot-partition sizes are not set (docs settle the 2-partition layout, not sizes)",
-                remedy="Pin image sizes in the sd-image configuration once the rootfs is chosen.",
-            )
-        )
-    planned = (
-        "Planned pipeline (docs/05): create image (dd) -> partition (sgdisk/parted: "
-        f"p1 {cfg.boot_partition_fs} boot, p2 {cfg.root_partition_fs} rootfs) -> mkfs -> "
-        "mcopy boot files (u-boot-with-spl.sfp, zImage, socfpga.dtb, u-boot.scr, "
-        "soc_system.rbf) -> fill rootfs -> mkimage u-boot.scr"
-    )
-    blockers.append(Blocker(kind=BlockerKind.NOT_IMPLEMENTED, message=planned, remedy="Blocked until the image decisions are settled; see docs/06."))
-    result = TargetResult(
-        name="sd-image",
-        group=TargetId.SD_IMAGE,
-        description="source-built DE10-Nano SD-card image (never the factory image)",
-        ready=False,
-        outputs=(),
-        blockers=tuple(blockers),
-    )
-    return [], [], [result]
+    if not inv.resolve(ToolId.CONTAINER_IMAGE).found:
+        b = _missing_tool_blocker(inv, ToolId.CONTAINER_IMAGE, "the rootfs bootstrap and image assembly run in it")
+        assert b is not None
+        blockers.append(b)
+    if not inv.resolve(ToolId.QEMU_ARM_BINFMT).found:
+        b = _missing_tool_blocker(inv, ToolId.QEMU_ARM_BINFMT,
+                                  "required to execute Debian armhf maintainer scripts during the bootstrap")
+        assert b is not None
+        blockers.append(b)
+    creds = img.credentials
+    if creds.mode is None:
+        blockers.append(Blocker(
+            kind=BlockerKind.MISSING_INPUT,
+            message="no first-boot credentials configured (no shared default password is ever baked in)",
+            remedy=(
+                "Add to ingrid.local.toml (git-ignored):\n"
+                "  [image.credentials]\n"
+                '  root_password_hash = "<output of: openssl passwd -6>"\n'
+                "  and/or root_authorized_keys = \"path/to/id_ed25519.pub\""
+            ),
+        ))
+    if creds.root_authorized_keys is not None and not (project.root / str(creds.root_authorized_keys)).is_file():
+        blockers.append(Blocker(
+            kind=BlockerKind.MISSING_INPUT,
+            message=f"authorized keys file {creds.root_authorized_keys} (ingrid.local.toml) does not exist",
+            remedy="Point root_authorized_keys at an existing OpenSSH public key file.",
+        ))
+
+    tree = img.rootfs_tree
+    bootfiles = img.bootfiles_dir
+
+    if blockers:
+        for name, desc, outs in (
+            ("rootfs-bootstrap", f"Debian {img.debian.codename} armhf rootfs (pinned snapshot)", (str(tree),)),
+            ("rootfs-customize", "headless config: ssh, network, console, credentials, modules", (str(tree / ".customized"),)),
+            ("sd-image", "source-built SD-card image (never the factory image)", (str(img.image_file),)),
+        ):
+            results.append(TargetResult(name=name, group=TargetId.SD_IMAGE, description=desc,
+                                        ready=False, outputs=outs, blockers=tuple(blockers)))
+        return edges, aliases, results
+
+    include_list = ",".join(img.packages.packages)
+    mm_cmd = _container_run(project, inv, [
+        "mmdebstrap",
+        "--architectures=armhf",
+        "--mode=fakechroot",
+        f"--variant={'essential' if img.packages.essential else 'custom'}",
+        "--format=directory",
+        "--hook-dir=/usr/share/mmdebstrap/hooks/merged-usr",
+        *( ["--include=?essential"] if img.packages.essential else [] ),
+        f"--include={include_list}",
+        "--aptopt=Acquire::Check-Valid-Until false",
+        img.debian.codename,
+        f"/work/{tree}",
+        img.debian.snapshot_url,
+    ])
+    edges.append(NinjaEdge(
+        rule="ROOTFS_BOOTSTRAP",
+        outputs=(img.rootfs_dir_stamp,),
+        implicit=(_P("src/ingrid_soc/config/image.py"), _P("src/ingrid_soc/config/decisions.py")),
+        command=mm_cmd + f" && touch {shq(str(img.rootfs_dir_stamp))}",
+        description=f"mmdebstrap {img.debian.codename} armhf @ {img.debian.snapshot_timestamp}",
+    ))
+
+    creds_args: list[str] = []
+    if creds.root_password_hash:
+        creds_args += ["--password-hash", creds.root_password_hash]
+    if creds.root_authorized_keys:
+        creds_args += ["--authorized-keys", f"/work/{creds.root_authorized_keys}"]
+    rbf = [f"--fpga-rbf", "/work/quartus/build/ingrid_smoke.rbf"] if img.include_fpga_rbf else []
+
+    custom_cmd = _container_run(project, inv, [
+        "bash", "image/sd/customize-rootfs.sh",
+        "--tree", f"/work/{tree}",
+        "--modules", f"/work/{k.modules_dir}",
+        "--bootfiles", f"/work/{bootfiles}",
+        "--boot-cmd", f"/work/build/image/boot.cmd",
+        "--kernel-release", _kernel_release(project) or "unknown",
+        "--hostname", img.boot.hostname,
+        "--console", img.boot.console,
+        "--root-device", img.boot.root_device,
+        "--boot-partition", img.boot.boot_partition,
+        "--kernel-addr", img.boot.kernel_addr,
+        "--fdt-addr", img.boot.fdt_addr,
+        "--fdt-file", img.boot.fdt_file,
+        "--kernel-image", img.boot.kernel_image,
+        "--debian-snapshot", img.debian.snapshot_url,
+        "--runtime-suite", img.debian.runtime_suite,
+        "--runtime-mirror", img.debian.runtime_mirror,
+        *creds_args, *rbf,
+    ]) + f" && touch {shq(str(tree / '.customized'))} && touch {shq(str(img.rootfs_custom_stamp))}"
+    edges.append(NinjaEdge(
+        rule="ROOTFS_CUSTOMIZE",
+        outputs=(img.rootfs_custom_stamp,),
+        inputs=(k.modules_dir / "modules.ok", img.rootfs_dir_stamp),
+        implicit=(
+            _P("image/sd/customize-rootfs.sh"),
+            _P("image/kernel-fragment.config"),
+            _P("src/ingrid_soc/config/image.py"),
+        ),
+        command=custom_cmd,
+        description="rootfs finalize: modules, network/ssh/console/credentials, boot files",
+    ))
+
+    # boot.scr from the generated boot.cmd (U-Boot mkimage, in the container)
+    edges.append(NinjaEdge(
+        rule="MKIMAGE_SCRIPT",
+        outputs=(bootfiles / img.boot.boot_script,),
+        inputs=(img.rootfs_custom_stamp,),
+        command=_container_run(project, inv, [
+            "mkimage", "-A", "arm", "-T", "script", "-C", "none", "-a", "0", "-e", "0",
+            "-d", f"/work/build/image/boot.cmd", f"/work/{bootfiles / img.boot.boot_script}",
+        ]),
+        description="mkimage boot.scr (U-Boot boot script image)",
+    ))
+
+    layout = img.layout
+    a2, fat, root = (layout.partitions[0], layout.partitions[1], layout.partitions[2])
+    assemble_cmd = _container_run(project, inv, [
+        "bash", "image/sd/assemble-image.sh",
+        "--image", f"/work/{img.image_file}",
+        "--size-mib", str(layout.image_size_mib),
+        "--uboot-sfp", f"/work/{k.uboot_build_dir / k.uboot_target}",
+        "--bootfiles", f"/work/{bootfiles}",
+        "--rootfs-tree", f"/work/{tree}",
+        "--a2-start-sector", str(layout.sector_of(1)),
+        "--a2-size-mib", str(a2.size_mib),
+        "--fat-start-sector", str(layout.sector_of(2)),
+        "--fat-size-mib", str(fat.size_mib),
+        "--root-start-sector", str(layout.sector_of(3)),
+        "--uboot-env-offset", hex(layout.uboot_env_offset),
+    ])
+    edges.append(NinjaEdge(
+        rule="IMAGE_ASSEMBLE",
+        outputs=(img.image_file, img.info_file),
+        inputs=(
+            img.rootfs_custom_stamp,
+            bootfiles / img.boot.boot_script,
+            k.uboot_build_dir / k.uboot_target,
+        ),
+        implicit=(
+            _P("image/sd/assemble-image.sh"),
+            _P("src/ingrid_soc/config/image.py"),
+        ),
+        command=assemble_cmd,
+        description=f"assemble {img.image_file.name} (MBR: a2 + FAT + ext4)",
+    ))
+
+    aliases.append(NinjaAlias("rootfs-bootstrap", (str(img.rootfs_dir_stamp),)))
+    aliases.append(NinjaAlias("rootfs", (str(img.rootfs_custom_stamp), str(bootfiles / img.boot.boot_script))))
+    results.append(TargetResult(
+        name="rootfs-bootstrap", group=TargetId.SD_IMAGE,
+        description=f"Debian {img.debian.release_version} '{img.debian.codename}' armhf (snapshot {img.debian.snapshot_timestamp})",
+        ready=True, outputs=(str(img.rootfs_dir_stamp),), ninja_target="rootfs-bootstrap"))
+    results.append(TargetResult(
+        name="rootfs-customize", group=TargetId.SD_IMAGE,
+        description="headless config: ssh, networkd, serial console, credentials, modules, boot files",
+        ready=True, outputs=(str(img.rootfs_custom_stamp),), ninja_target="rootfs"))
+    results.append(TargetResult(
+        name="sd-image", group=TargetId.SD_IMAGE,
+        description=f"source-built SD image ({layout.image_size_mib} MiB; a2 + FAT + ext4)",
+        ready=True, outputs=(str(img.image_file), str(img.info_file)), ninja_target="sd-image"))
+    return edges, aliases, results
 
 
 # ---------------------------------------------------------------------------
@@ -803,6 +1057,57 @@ def _regenerate_edge(project: ProjectConfig, inv) -> NinjaEdge:
     )
 
 
+_CONTAINER_NATIVE_RULES = frozenset({
+    "UBOOT_CONFIG", "UBOOT_BUILD", "KERNEL_CONFIG", "KERNEL_BUILD",
+    "KERNEL_MODULES", "ROOTFS_BOOTSTRAP", "ROOTFS_CUSTOMIZE",
+    "MKIMAGE_SCRIPT", "IMAGE_ASSEMBLE",
+})
+
+
+def _write_image_info(project: ProjectConfig, inv) -> None:
+    """Typed provenance record for the produced image (disposable, git-ignored)."""
+    img = project.image
+    k = project.linux
+    uboot = project.source("uboot")
+    linux = project.source("linux")
+    container = inv.resolve(ToolId.CONTAINER_IMAGE)
+    lines = [
+        "ingrid source-built SD image -- provenance record",
+        f"generated: build/image/{img.image_file.name}",
+        "",
+        "[sources]",
+        f"uboot: {uboot.repo} @ {uboot.ref.value} (tag {uboot.tag})",
+        f"linux: {linux.repo} @ {linux.ref.value} (tag {linux.tag})",
+        f"kernel release: {_kernel_release(project)}",
+        f"kernel defconfig: {k.kernel_defconfig} + {k.kernel_config_fragment}",
+        f"uboot defconfig: {k.uboot_defconfig}",
+        "",
+        "[debian]",
+        f"codename: {img.debian.codename} ({img.debian.release_version} stable at pin time)",
+        f"snapshot: {img.debian.snapshot_url}",
+        f"packages: essential={'yes' if img.packages.essential else 'no'} + {', '.join(img.packages.packages)}",
+        "",
+        "[tools]",
+        f"cross toolchain: {k.cross_prefix} (ingrid-image container: "
+        f"{inv.version(ToolId.ARM_LINUX_GNUEABIHF_GCC).version or 'unknown'})",
+        f"toolchain container: {container.detail or 'unknown'}",
+        f"binfmt: {inv.version(ToolId.QEMU_ARM_BINFMT).version or 'kernel handler (no version)'}",
+        "",
+        "[image]",
+        "layout: MBR; p1 0xa2 (raw u-boot-with-spl.sfp) + p2 FAT32 boot + p3 ext4 rootfs",
+        f"size: {img.layout.image_size_mib} MiB",
+        f"boot: console={img.boot.console} root={img.boot.root_device} "
+        f"script={img.boot.boot_script}",
+        f"credentials: {img.credentials.mode.value if img.credentials.mode else 'none'}"
+        " (hash/keys from ingrid.local.toml; never stored here)",
+        "",
+        "NOT VALIDATED: this file records build inputs only. Booting the image on",
+        "the DE10-Nano is a separate, explicit hardware step that has not run.",
+    ]
+    info_path = project.root / str(img.info_file)
+    write_if_changed(info_path, "\n".join(lines) + "\n")
+
+
 _RULES: tuple[NinjaRule, ...] = (
     NinjaRule("REGENERATE", "regenerating build.ninja", generator=True, restat=True),
     NinjaRule("RV32_COMPILE", "RV32 compile $out"),
@@ -817,13 +1122,22 @@ _RULES: tuple[NinjaRule, ...] = (
     NinjaRule("QUARTUS_RBF", "quartus_cpf rbf $out"),
     NinjaRule("COCOTB_RUN", "cocotb run $out"),
     NinjaRule("QEMU_RUN", "qemu smoke run $out"),
+    NinjaRule("CONTAINER_BUILD", "podman build ingrid-image"),
     NinjaRule("UBOOT_CONFIG", "u-boot defconfig $out"),
     NinjaRule("UBOOT_BUILD", "u-boot build $out"),
+    NinjaRule("KERNEL_CONFIG", "kernel defconfig + fragment $out"),
+    NinjaRule("KERNEL_BUILD", "kernel build $out"),
+    NinjaRule("KERNEL_MODULES", "kernel modules install $out"),
+    NinjaRule("ROOTFS_BOOTSTRAP", "Debian armhf bootstrap $out"),
+    NinjaRule("ROOTFS_CUSTOMIZE", "rootfs finalize $out"),
+    NinjaRule("MKIMAGE_SCRIPT", "mkimage boot.scr $out"),
+    NinjaRule("IMAGE_ASSEMBLE", "assemble SD image $out"),
 )
 
 _POOLS: tuple[NinjaPool, ...] = (
     NinjaPool(POOL_QUARTUS, 1),
     NinjaPool(POOL_QUESTA, 1),
+    NinjaPool(POOL_KBUILD, 1),
 )
 
 
@@ -834,14 +1148,23 @@ def build_graph(
     aliases: list[NinjaAlias] = []
     targets: dict[str, TargetResult] = {}
 
+    container_stamp = project.image.container_stamp
+    container_stamp_str = str(container_stamp)
+
     def collect(parts) -> None:
         nonlocal edges, aliases
         for e, a, results in parts:
+            for i, edge in enumerate(e):
+                # every container-native edge must run after the toolchain
+                # container exists
+                if edge.rule in _CONTAINER_NATIVE_RULES:
+                    e[i] = replace(edge, implicit=tuple(edge.implicit) + (container_stamp,))
             edges.extend(e)
             aliases.extend(a)
             for r in results:
                 targets[r.name] = r
 
+    collect((_image_container(project, inv),))
     collect((_firmware(project, inv),))
     collect((_soc(project, inv),))
     collect((_tests(project, inv),))
@@ -850,16 +1173,22 @@ def build_graph(
 
     # Group aliases exist only when every member is ready -- a blocked group
     # is reported, never partially built.
-    for group, alias_name in ((TargetId.SOC, ALIAS_SOC), (TargetId.FIRMWARE, ALIAS_FIRMWARE)):
+    for group, alias_name in ((TargetId.SOC, ALIAS_SOC), (TargetId.FIRMWARE, ALIAS_FIRMWARE),
+                              (TargetId.LINUX, "linux"), (TargetId.SD_IMAGE, "sd-image")):
         members = [r for r in targets.values() if r.group is group and r.in_group_alias]
         if members and all(r.ready for r in members):
-            aliases.append(NinjaAlias(alias_name, tuple(r.name for r in members)))
+            deps = [r.ninja_target for r in members
+                    if r.ninja_target and r.ninja_target != alias_name]
+            if group in (TargetId.LINUX, TargetId.SD_IMAGE) and "image-container" in targets:
+                deps.insert(0, "image-container")
+            aliases.append(NinjaAlias(alias_name, tuple(deps)))
 
     edges.append(_regenerate_edge(project, inv))
 
     ready_groups = [
         alias_name
-        for group, alias_name in ((TargetId.SOC, ALIAS_SOC), (TargetId.FIRMWARE, ALIAS_FIRMWARE))
+        for group, alias_name in ((TargetId.SOC, ALIAS_SOC), (TargetId.FIRMWARE, ALIAS_FIRMWARE),
+                                  (TargetId.LINUX, "linux"), (TargetId.SD_IMAGE, "sd-image"))
         if any(a.name == alias_name for a in aliases)
     ]
 
@@ -901,6 +1230,11 @@ def generate(project: ProjectConfig, inv) -> GenerationResult:
     content = render(manifest)
     out_path = project.root / str(project.ninja_file)
     changed = write_if_changed(out_path, content)
+    # pinned-source state stamps: ninja inputs for the container-native edges
+    for src in project.sources:
+        write_if_changed(project.root / str(_source_stamp_path(src)), f"{src.ref.value}\n")
+    if not group_blockers(targets, TargetId.SD_IMAGE):
+        _write_image_info(project, inv)
     return GenerationResult(
         path=project.ninja_file,
         changed=changed,

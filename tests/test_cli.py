@@ -38,15 +38,15 @@ class TestDoctor:
         assert "required dependencies" in result.output
 
     def test_missing_required_tool_exits_one(
-        self, fake_repo: Path, full_env, fake_bin
+        self, fake_repo: Path, tool_env
     ) -> None:
-        # remove mkimage from the fake PATH: sd-image loses a required tool
-        (fake_bin / "mkimage").unlink()
-        env = dict(full_env)
+        # hermetic env: no podman anywhere -> the sd-image target has a
+        # missing required tool (doctor exits 1 for that target)
+        env = dict(tool_env)
         env["INGRID_ROOT"] = str(fake_repo)
         result = _invoke(env, "doctor", "--target", "sd-image")
         assert result.exit_code == 1
-        assert "mkimage" in result.output
+        assert "podman" in result.output
 
     def test_optional_missing_is_not_fatal(self, fake_repo: Path, full_env) -> None:
         env = dict(full_env)
@@ -59,9 +59,16 @@ class TestDoctor:
     def test_doctor_reports_open_decisions(self, fake_repo: Path, full_env) -> None:
         env = dict(full_env)
         env["INGRID_ROOT"] = str(fake_repo)
-        result = _invoke(env, "doctor", "--target", "linux")
+        result = _invoke(env, "doctor", "--target", "soc")
         assert "OPEN DECISION" in result.output
-        assert "kernel" in result.output.lower()
+        assert "QSys" in result.output or "HPS" in result.output
+
+    def test_doctor_reports_resolved_decisions(self, fake_repo: Path, full_env) -> None:
+        env = dict(full_env)
+        env["INGRID_ROOT"] = str(fake_repo)
+        result = _invoke(env, "doctor")
+        assert "RESOLVED" in result.output
+        assert "6.18.68" in result.output
 
     def test_tool_override_option(self, fake_repo: Path, full_env) -> None:
         env = dict(full_env)
@@ -113,25 +120,27 @@ class TestGraph:
 
 
 class TestBuild:
-    def test_build_blocked_target_reports_and_exits_one(self, fake_repo: Path, full_env) -> None:
-        env = dict(full_env)
+    def test_build_blocked_target_reports_and_exits_one(self, fake_repo: Path, tool_env) -> None:
+        env = dict(tool_env)
         env["INGRID_ROOT"] = str(fake_repo)
         result = _invoke(env, "build", "sd-image")
         assert result.exit_code == 1
-        assert "unresolved-decision" in result.output
-        assert "rootfs" in result.output.lower()
+        assert "missing-tool" in result.output
+        assert "podman" in result.output
+        assert "missing-input" in result.output
+        assert "credentials" in result.output
         assert "Nothing was built and nothing was downloaded" in result.output
 
-    def test_build_linux_blocked_by_kernel_and_cross_decisions(
-        self, fake_repo: Path, full_env
+    def test_build_linux_blocked_by_unfetched_sources(
+        self, fake_repo: Path, tool_env
     ) -> None:
-        env = dict(full_env)
+        env = dict(tool_env)
         env["INGRID_ROOT"] = str(fake_repo)
         result = _invoke(env, "build", "linux")
         assert result.exit_code == 1
-        assert "linux-kernel-source" in result.output
-        assert "arm-cross-toolchain" in result.output
+        assert "source-not-fetched" in result.output
         assert "ingrid sources fetch uboot" in result.output
+        assert "ingrid sources fetch linux" in result.output
 
     def test_build_firmware_dry_run(self, fake_repo: Path, full_env) -> None:
         """A dry run goes through ninja -n: exit 0 and nothing is built."""
@@ -185,7 +194,8 @@ class TestSources:
         env["INGRID_ROOT"] = str(fake_repo)
         result = _invoke(env, "sources", "list")
         assert result.exit_code == 0
-        assert "v2026.07" in result.output
+        assert "v2026.07" in result.output  # documented tag in the provenance column
+        assert "a3c82e3f4eda" in result.output  # linux pin shown as a commit
 
     def test_status_unfetched(self, fake_repo: Path, full_env) -> None:
         env = dict(full_env)
@@ -200,8 +210,9 @@ class TestSources:
         env["INGRID_ROOT"] = str(fake_repo)
         result = _invoke(env, "sources", "fetch", "--dry-run")
         assert result.exit_code == 0
-        assert "--branch v2026.07" in result.output
-        assert "--depth 1" in result.output
+        # both sources are pinned by commit -> full-clone plans (immutable)
+        assert "clone https://github.com/u-boot/u-boot.git" in result.output
+        assert "kernel.org" in result.output
         assert not (fake_repo / "build/src/u-boot").exists()
 
     def test_fetch_unknown_source(self, fake_repo: Path, full_env) -> None:
@@ -209,6 +220,82 @@ class TestSources:
         env["INGRID_ROOT"] = str(fake_repo)
         result = _invoke(env, "sources", "fetch", "--source", "not-a-source")
         assert result.exit_code == 1
+
+    def test_fetch_from_mirror_creates_worktree_at_pinned_commit(
+        self, tmp_path
+    ) -> None:
+        """Mirror flow: tag fetched into the mirror as ingrid-stable, then a
+        detached worktree at the pinned commit; the mirror's branch is kept."""
+        import subprocess
+
+        from ingrid_soc.config.sources import LINUX, PinnedRef, RefKind, SourceCheckout
+        from ingrid_soc.sources_ops import MIRROR_REMOTE, fetch_from_mirror
+
+        origin = tmp_path / "linux-origin"
+        origin.mkdir()
+        subprocess.run(["git", "init", "-q", "-b", "main", str(origin)], check=True)
+        (origin / "Makefile").write_text("VERSION = 6\nPATCHLEVEL = 18\n")
+        subprocess.run(["git", "-C", str(origin), "add", "."], check=True)
+        subprocess.run(
+            ["git", "-C", str(origin), "-c", "user.email=t@t", "-c", "user.name=t",
+             "commit", "-qm", "v6.18 base"],
+            check=True,
+        )
+        subprocess.run(["git", "-C", str(origin), "commit", "-q", "--allow-empty", "-m", "6.18.68"], check=True)
+        subprocess.run(["git", "-C", str(origin), "tag", "v6.18.68"], check=True)
+        commit = subprocess.run(
+            ["git", "-C", str(origin), "rev-parse", "HEAD"], capture_output=True, text=True
+        ).stdout.strip()
+
+        mirror = tmp_path / "linux-mirror"
+        subprocess.run(["git", "clone", "-q", str(origin), str(mirror)], check=True)
+        subprocess.run(["git", "-C", str(mirror), "checkout", "-q", "-b", "master"], check=True)
+
+        src = SourceCheckout(
+            name="linux",
+            repo=str(origin),
+            ref=PinnedRef(RefKind.COMMIT, commit),
+            tag="v6.18.68",
+            dest=tmp_path / "dest" / "linux",
+            description="test",
+            mirror_env="INGRID_LINUX_MIRROR",
+        )
+        dest = tmp_path / "dest" / "linux"
+        git = shutil.which("git")
+        assert git is not None
+
+        planned = fetch_from_mirror(git, src, mirror, dest, dry_run=True)
+        assert planned.ok and "planned" in planned.message
+        assert not dest.exists()
+
+        result = fetch_from_mirror(git, src, mirror, dest)
+        assert result.ok, result.message
+        assert (dest / "Makefile").is_file()
+        head = subprocess.run(["git", "-C", str(dest), "rev-parse", "HEAD"],
+                              capture_output=True, text=True).stdout.strip()
+        assert head == commit
+        remotes = subprocess.run(["git", "-C", str(mirror), "remote"],
+                                 capture_output=True, text=True).stdout.split()
+        assert MIRROR_REMOTE in remotes
+        branch = subprocess.run(
+            ["git", "-C", str(mirror), "branch", "--show-current"],
+            capture_output=True, text=True).stdout.strip()
+        assert branch == "master"  # mirror branch untouched
+
+        again = fetch_from_mirror(git, src, mirror, dest)
+        assert again.ok and "current" in again.message
+
+    def test_fetch_unresolved_source(self, tmp_path) -> None:
+        from ingrid_soc.config.sources import SourceCheckout
+        from ingrid_soc.sources_ops import fetch_checkout
+
+        bogus = SourceCheckout(
+            name="linux", repo=None, ref=None,
+            dest=tmp_path / "linux", description="test",
+        )
+        result = fetch_checkout("/usr/bin/git", bogus, tmp_path / "linux")
+        assert not result.ok
+        assert "unresolved" in result.message
 
     def test_fetch_local_repo_and_pinned_tag(self, tmp_path) -> None:
         """End-to-end fetch against a local origin: pinned tag, real clone."""
@@ -232,6 +319,7 @@ class TestSources:
             name="uboot",
             repo=f"file://{origin}",
             ref=PinnedRef(RefKind.TAG, "v2026.07"),
+            tag="v2026.07",
             dest=tmp_path / "dest" / "u-boot",
             description="test source",
         )
@@ -258,14 +346,6 @@ class TestSources:
         again = fetch_checkout(git, src, dest)
         assert again.ok and "already fetched" in again.message
 
-    def test_fetch_unresolved_source(self, tmp_path) -> None:
-        from ingrid_soc.config.sources import LINUX
-        from ingrid_soc.sources_ops import fetch_checkout
-
-        result = fetch_checkout("/usr/bin/git", LINUX, tmp_path / "linux")
-        assert not result.ok
-        assert "unresolved" in result.message
-
 
 class TestPlannedCommandsAreHonest:
     def test_deploy_not_implemented(self, fake_repo: Path, full_env) -> None:
@@ -275,6 +355,7 @@ class TestPlannedCommandsAreHonest:
         assert result.exit_code == 2
         assert "NOT IMPLEMENTED" in result.output
         assert "Nothing was written" in result.output
+        assert "ingrid build sd-image" in result.output
 
     def test_test_hardware_not_implemented(self, fake_repo: Path, full_env) -> None:
         env = dict(full_env)

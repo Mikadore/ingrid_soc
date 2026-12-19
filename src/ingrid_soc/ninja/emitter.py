@@ -44,6 +44,11 @@ def esc_value(text: str) -> str:
     return text.replace("$", "$$")
 
 
+def shjoin(argv: list[str]) -> str:
+    """Build an argument-safe command line from an argv list."""
+    return shlex.join([str(a) for a in argv])
+
+
 def shq(text: str | Path) -> str:
     """Shell-quote one argument."""
     return shlex.quote(str(text))

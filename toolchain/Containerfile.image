@@ -1,0 +1,66 @@
+# toolchain/Containerfile.image -- reproducible environment for the
+# source-built DE10-Nano SD-card image (ingrid build sd-image).
+#
+# Purpose: every tool needed to build U-Boot, Linux, the Debian armhf rootfs
+# and the final image lives in ONE explicit, version-pinned container, so the
+# build never depends on whatever happens to be installed on the host or
+# inside a distrobox (the host/distrobox only needs podman + git + the
+# ingrid python env).
+#
+# Build:
+#   podman build -t ingrid-image -f toolchain/Containerfile.image
+# (the ingrid CLI does this as part of the image flow; see docs/06)
+#
+# Base image is pinned by digest (docker.io/library/debian:trixie =
+# Debian 13) so the tool environment is reproducible even as the "trixie"
+# tag moves.
+#
+# Tool inventory provided here (and where each is used):
+#   arm-linux-gnueabihf-gcc   ARM hard-float cross GCC (U-Boot, Linux, modules)
+#   bc bison flex libssl-dev libelf-dev cpio rsync kmod
+#                             Linux/Kbuild host dependencies
+#   device-tree-compiler      dtc (DTB checks; the kernel builds its own dtc)
+#   u-boot-tools              mkimage -- boot.scr (preferred mkimage source;
+#                             never the SoC EDS tree, see docs/06)
+#   mmdebstrap proot qemu-user-static
+#                             Debian armhf bootstrap WITHOUT kernel binfmt_misc:
+#                             mmdebstrap --mode=proot runs armhf maintainer
+#                             scripts under qemu-user via proot (the host only
+#                             has aarch64 binfmt registered, not armv7)
+#   dosfstools mtools         FAT boot partition, populated unprivileged
+#   e2fsprogs fakeroot        ext4 rootfs populated unprivileged:
+#                             fakeroot keeps numeric uid/gid, modes, symlinks
+#                             and device nodes through tar -x into
+#                             mkfs.ext4 -d (no loop mounts, no host root)
+#   make gcc perl python3 openssl file xz-utils ca-certificates
+#                             host build tooling
+# Zig is NOT installed here: the repo-local pinned Zig 0.17.1
+# (toolchain/zig-0.17.1) is bind-mounted with the checkout and used for the
+# experimental `zig cc` cross path (see docs/06).
+
+FROM docker.io/library/debian@sha256:44d3090379a2b9c3035efbb6c4176fcd8f10c4ee8cb929b545126f6dc320b02f
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        gcc-arm-linux-gnueabihf \
+        bc bison flex \
+        libssl-dev libelf-dev \
+        cpio rsync kmod \
+        device-tree-compiler \
+        u-boot-tools \
+        dosfstools mtools \
+        e2fsprogs fakeroot \
+        util-linux-extra fdisk gdisk parted \
+        mmdebstrap fakechroot \
+        qemu-user-static \
+        make gcc perl python3 openssl file xz-utils ca-certificates \
+        libgnutls28-dev \
+        && dpkg --add-architecture armhf \
+        && apt-get update && apt-get install -y --no-install-recommends \
+        libfakechroot:armhf libfakeroot:armhf arch-test dpkg-dev \
+        && rm -rf /var/lib/apt/lists/*
+
+# /work is the bind-mounted repository checkout (build/ is git-ignored).
+WORKDIR /work
+CMD ["/bin/bash"]

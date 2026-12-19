@@ -25,6 +25,8 @@ class ToolId(enum.StrEnum):
     NINJA = "ninja"
     GIT = "git"
     GCC = "gcc"
+    PODMAN = "podman"
+    CONTAINER_IMAGE = "container-image"
     VERILATOR = "verilator"
     VSIM = "vsim"
     QUARTUS_SH = "quartus-sh"
@@ -38,14 +40,19 @@ class ToolId(enum.StrEnum):
     MKIMAGE = "mkimage"
     DTC = "dtc"
     SGDISK = "sgdisk"
+    SFDISK = "sfdisk"
     PARTED = "parted"
     MKFS_VFAT = "mkfs.vfat"
     MKFS_EXT4 = "mkfs.ext4"
     DD = "dd"
     MTOOLS = "mtools"
-    ARM_NONE_EABI_GCC = "arm-none-eabi-gcc"
+    FAKEROOT = "fakeroot"
+    MMDEBSTRAP = "mmdebstrap"
     ARM_LINUX_GNUEABIHF_GCC = "arm-linux-gnueabihf-gcc"
+    ARM_NONE_EABI_GCC = "arm-none-eabi-gcc"
     ARMCLANG = "armclang"
+    QEMU_ARM_BINFMT = "qemu-arm-binfmt"
+    PROOT = "proot"
     SOC_EDS = "soc-eds"
 
 
@@ -107,6 +114,11 @@ class ToolSpec:
     is_dir: bool = False
     forbid_substrings: tuple[str, ...] = ()
     missing_hint: str = ""
+    #: tool lives inside the ingrid-image container (see Containerfile.image);
+    #: resolution probes inside the container instead of the host filesystem
+    container_tool: bool = False
+    #: tool is resolved by a kernel binfmt_misc handler (host-wide prerequisite)
+    binfmt_handler: str | None = None
 
     @property
     def env_override(self) -> str:
@@ -165,6 +177,28 @@ SPECS: dict[ToolId, ToolSpec] = {
             version_args=("--version",),
             required_by=_reqs(((TargetId.LINUX, _R), (TargetId.SD_IMAGE, _R))),
             missing_hint="dnf install git.",
+        ),
+        ToolSpec(
+            id=ToolId.PODMAN,
+            exe="podman",
+            description="podman -- runs the pinned ingrid-image toolchain container",
+            version_args=("--version",),
+            required_by=_reqs(((TargetId.LINUX, _R), (TargetId.SD_IMAGE, _R))),
+            missing_hint=(
+                "Install podman (dnf install podman / brew install podman). "
+                "Inside a distrobox the CLI resolves it via distrobox-host-exec."
+            ),
+        ),
+        ToolSpec(
+            id=ToolId.CONTAINER_IMAGE,
+            exe="localhost/ingrid-image",
+            description="ingrid-image container -- pinned toolchain for U-Boot, Linux, rootfs, image",
+            version_args=None,
+            required_by=_reqs(((TargetId.LINUX, _R), (TargetId.SD_IMAGE, _R))),
+            missing_hint=(
+                "Build it: uv run ingrid build image-container  "
+                "(or podman build -t ingrid-image -f toolchain/Containerfile.image)"
+            ),
         ),
         ToolSpec(
             id=ToolId.GCC,
@@ -297,95 +331,131 @@ SPECS: dict[ToolId, ToolSpec] = {
         ToolSpec(
             id=ToolId.MKIMAGE,
             exe="mkimage",
-            description="U-Boot image tool -- u-boot.scr boot script",
+            description="U-Boot image tool -- boot.scr (u-boot-tools, in the ingrid-image container)",
             version_args=("-V",),
             required_by=_reqs(((TargetId.SD_IMAGE, _R), (TargetId.LINUX, _O))),
+            container_tool=True,
             repo_globs=("build/src/u-boot/tools/mkimage",),
             forbid_substrings=("intelFPGA", "host_tools"),
             missing_hint=(
-                "Install the distro U-Boot host tools (Fedora: dnf install "
-                "uboot-tools) or build U-Boot host tools: ingrid sources fetch "
-                "uboot. Policy: never take mkimage from the SoC EDS install tree."
+                "Provided by the ingrid-image container (u-boot-tools) once it "
+                "is built; a host mkimage (e.g. brew uboot-tools) is accepted "
+                "as a fallback. Policy: never take mkimage from the SoC EDS "
+                "install tree."
             ),
         ),
         ToolSpec(
             id=ToolId.DTC,
             exe="dtc",
-            description="device-tree compiler -- overlays and DTBs",
+            description="device-tree compiler -- DTB checks (in the container; host fallback)",
             version_args=("--version",),
             required_by=_reqs(((TargetId.LINUX, _R), (TargetId.SD_IMAGE, _R))),
-            missing_hint="brew install dtc / dnf install dtc.",
+            container_tool=True,
+            missing_hint="Provided by the ingrid-image container (device-tree-compiler).",
         ),
         ToolSpec(
             id=ToolId.SGDISK,
             exe="sgdisk",
-            description="GPT partitioning (SD-card image)",
+            description="GPT helper tools (gdisk, in the container; MBR layout via sfdisk)",
+            version_args=("--version",),
+            required_by=_reqs(((TargetId.SD_IMAGE, _O),)),
+            container_tool=True,
+            missing_hint="Provided by the ingrid-image container (gdisk package).",
+        ),
+        ToolSpec(
+            id=ToolId.SFDISK,
+            exe="sfdisk",
+            description="MBR partition layout for the SD image (util-linux, in the container)",
             version_args=("--version",),
             required_by=_reqs(((TargetId.SD_IMAGE, _R),)),
-            missing_hint="dnf install gdisk.",
+            container_tool=True,
+            missing_hint="Provided by the ingrid-image container (util-linux/fdisk).",
         ),
         ToolSpec(
             id=ToolId.PARTED,
             exe="parted",
-            description="partition table creation (SD-card image)",
+            description="partition tooling (in the container; MBR layout via sfdisk)",
             version_args=("--version",),
-            required_by=_reqs(((TargetId.SD_IMAGE, _R),)),
-            missing_hint="dnf install parted.",
+            required_by=_reqs(((TargetId.SD_IMAGE, _O),)),
+            container_tool=True,
+            missing_hint="Provided by the ingrid-image container (parted package).",
         ),
         ToolSpec(
             id=ToolId.MKFS_VFAT,
             exe="mkfs.vfat",
-            description="FAT filesystem for the boot partition",
+            description="FAT filesystem for the boot partition (dosfstools, in the container)",
             version_args=None,  # mkfs.vfat has no --version option
             required_by=_reqs(((TargetId.SD_IMAGE, _R),)),
-            missing_hint="dnf install dosfstools.",
+            container_tool=True,
+            missing_hint="Provided by the ingrid-image container (dosfstools).",
         ),
         ToolSpec(
             id=ToolId.MKFS_EXT4,
             exe="mkfs.ext4",
-            description="ext4 filesystem for the root partition",
+            description="ext4 rootfs populated via mkfs.ext4 -d (e2fsprogs, in the container)",
             version_args=("-V",),
             required_by=_reqs(((TargetId.SD_IMAGE, _R),)),
-            missing_hint="dnf install e2fsprogs.",
+            container_tool=True,
+            missing_hint="Provided by the ingrid-image container (e2fsprogs).",
         ),
         ToolSpec(
             id=ToolId.DD,
             exe="dd",
-            description="coreutils dd -- image file creation",
+            description="coreutils dd -- image file creation and partition writes",
             version_args=("--version",),
             required_by=_reqs(((TargetId.SD_IMAGE, _R),)),
-            missing_hint="coreutils (always present on Linux).",
+            container_tool=True,
+            missing_hint="coreutils (present in the container and on Linux hosts).",
         ),
         ToolSpec(
             id=ToolId.MTOOLS,
             exe="mcopy",
-            description="mtools -- populate the FAT partition without root/loop mounts",
+            description="mtools -- populate the FAT boot partition unprivileged",
             version_args=("--version",),
             required_by=_reqs(((TargetId.SD_IMAGE, _R),)),
-            missing_hint="dnf install mtools.",
+            container_tool=True,
+            missing_hint="Provided by the ingrid-image container (mtools).",
         ),
-        # --- optional ARM cross toolchains (decision pending; never required
-        #     by the current documented flow -- docs/05, docs/06) ------------
         ToolSpec(
-            id=ToolId.ARM_NONE_EABI_GCC,
-            exe="arm-none-eabi-gcc",
-            description="optional: bare-metal ARM cross GCC (U-Boot; decision pending)",
+            id=ToolId.FAKEROOT,
+            exe="fakeroot",
+            description="fakeroot -- preserves numeric metadata through unprivileged population",
             version_args=("--version",),
-            required_by=_reqs(((TargetId.LINUX, _O), (TargetId.SD_IMAGE, _O))),
-            missing_hint=(
-                "Optional candidate for the pending cross-toolchain decision "
-                "(docs/06). Arm DS and Linaro are NOT required by the documented flow."
-            ),
+            required_by=_reqs(((TargetId.SD_IMAGE, _O),)),
+            container_tool=True,
+            missing_hint="Provided by the ingrid-image container (fakeroot).",
+        ),
+        ToolSpec(
+            id=ToolId.MMDEBSTRAP,
+            exe="mmdebstrap",
+            description="Debian armhf bootstrap (fakechroot mode via qemu-user binfmt)",
+            version_args=("--version",),
+            required_by=_reqs(((TargetId.SD_IMAGE, _R),)),
+            container_tool=True,
+            missing_hint="Provided by the ingrid-image container (mmdebstrap).",
         ),
         ToolSpec(
             id=ToolId.ARM_LINUX_GNUEABIHF_GCC,
             exe="arm-linux-gnueabihf-gcc",
-            description="optional: ARM hard-float cross GCC (Linaro/distro; decision pending)",
+            description="ARM hard-float cross GCC 14.2 (U-Boot/Linux; in the container)",
+            version_args=("--version",),
+            required_by=_reqs(((TargetId.LINUX, _R), (TargetId.SD_IMAGE, _R))),
+            container_tool=True,
+            missing_hint=(
+                "Provided by the ingrid-image container (gcc-arm-linux-gnueabihf, "
+                "Debian 14.2.0). Arm DS and Linaro are NOT required."
+            ),
+        ),
+        # --- optional ARM cross toolchains (never required by this flow) ------
+        ToolSpec(
+            id=ToolId.ARM_NONE_EABI_GCC,
+            exe="arm-none-eabi-gcc",
+            description="optional: bare-metal ARM cross GCC (not required by this flow)",
             version_args=("--version",),
             required_by=_reqs(((TargetId.LINUX, _O), (TargetId.SD_IMAGE, _O))),
             missing_hint=(
-                "Optional candidate for the pending cross-toolchain decision "
-                "(docs/06). Arm DS and Linaro are NOT required by the documented flow."
+                "Optional; the documented flow uses the container's "
+                "arm-linux-gnueabihf GCC."
             ),
         ),
         ToolSpec(
@@ -395,6 +465,32 @@ SPECS: dict[ToolId, ToolSpec] = {
             version_args=("--version",),
             required_by=_reqs(((TargetId.LINUX, _O), (TargetId.SD_IMAGE, _O))),
             missing_hint="Arm Development Studio (optional; not needed by this flow).",
+        ),
+        ToolSpec(
+            id=ToolId.QEMU_ARM_BINFMT,
+            exe="qemu-arm (binfmt)",
+            description="kernel binfmt_misc handler for armhf -- runs Debian maintainer scripts",
+            version_args=None,
+            required_by=_reqs(((TargetId.SD_IMAGE, _R),)),
+            binfmt_handler="qemu-arm",
+            path_lookup=False,
+            missing_hint=(
+                "Run once on the host (needs sudo, reversible): "
+                "sudo toolchain/install-qemu-binfmt.sh   -- see docs/06."
+            ),
+        ),
+        ToolSpec(
+            id=ToolId.PROOT,
+            exe="proot",
+            description="proot 5.5.0 (pinned) -- no-sudo fallback for the armhf bootstrap",
+            version_args=("--version",),
+            required_by=_reqs(((TargetId.SD_IMAGE, _O),)),
+            repo_globs=("toolchain/dl/proot-*",),
+            missing_hint=(
+                "Fallback path only (no kernel binfmt). Pinned upstream static "
+                "build: toolchain/dl/proot-5.5.0-x86_64 (sha256 "
+                "db185300a9daabbce86aca7632d8c7fdc4249f6f153171954013b70c5f491ec0)."
+            ),
         ),
         # --- informational ----------------------------------------------------
         ToolSpec(

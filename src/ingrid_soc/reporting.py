@@ -45,12 +45,16 @@ def tool_table(inv: ToolInventory, target: TargetId) -> Table:
             version = v.version or (v.error or "unknown")
         role = "required" if kind is RequirementKind.REQUIRED else "optional"
         origin = resolved.origin.value.replace("-", " ") if resolved.origin else ""
-        path = str(resolved.path) if resolved.path else ""
         if resolved.found:
-            where = Text(f"{origin}: {path}" if origin else path, overflow="fold")
+            if resolved.container_exe is not None or resolved.path is None:
+                where = Text(f"{origin}: {resolved.detail}" if resolved.origin else resolved.detail,
+                             overflow="fold")
+            else:
+                where = Text(f"{origin}: {resolved.path}" if origin else str(resolved.path),
+                             overflow="fold")
         else:
             note = inv.policy_note(spec.id)
-            where = Text(note, style="dim yellow") if note else Text(path, overflow="fold")
+            where = Text(note, style="dim yellow") if note else Text("", overflow="fold")
         table.add_row(
             Text(spec.description),
             Text(role, style="bold" if role == "required" else "dim"),
@@ -108,7 +112,8 @@ def sources_table(project: ProjectConfig) -> Table:
     table.add_column("Dest")
     table.add_column("Status")
     for src in project.sources:
-        fetched = (project.root / str(src.dest)).is_dir()
+        fetched = (project.root / str(src.dest)).exists()
+        ref = f"commit {src.ref.value[:12]}" + (f" (tag {src.tag})" if src.tag else "")
         if not src.is_resolved:
             status = Text("unresolved (open decision)", style="yellow")
         elif fetched:
@@ -118,7 +123,7 @@ def sources_table(project: ProjectConfig) -> Table:
         table.add_row(
             Text(src.name),
             Text(src.repo or "—"),
-            Text(str(src.ref) if src.ref else "—"),
+            Text(ref if src.ref else "—"),
             Text(str(src.dest)),
             status,
         )

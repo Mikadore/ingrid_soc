@@ -1,11 +1,12 @@
-"""Explicitly unresolved decisions.
+"""Explicitly unresolved decisions -- and their resolutions.
 
 The build system must not silently invent memory maps, IRQ assignments,
 kernel branches, rootfs distributions or boot policy.  Every choice that
-repository docs leave open is recorded here with its documented
-candidates, a recommendation, and the targets it blocks.  ``ingrid
-doctor`` and ``ingrid graph`` surface these; the affected build targets
-fail early with these exact reasons instead of guessing.
+repository docs left open is recorded here with its documented candidates,
+a recommendation, and the targets it blocks.  Once a choice is actually
+made and implemented, it gets a ``resolution`` entry (what was chosen, the
+verified evidence) -- open decisions block their targets, resolved ones do
+not.
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ class DecisionId(enum.StrEnum):
     ARM_CROSS_TOOLCHAIN = "arm-cross-toolchain"
     ROOTFS_DISTRIBUTION = "rootfs-distribution"
     ROOTFS_FILL_METHOD = "rootfs-fill-method"
+    SD_IMAGE_DECISIONS = "sd-image-first-config"
 
 
 @dataclass(frozen=True)
@@ -33,6 +35,7 @@ class Decision:
     recommendation: str
     blocks: tuple[TargetId, ...]
     docs: str
+    resolution: str | None = None  # None = still open
 
 
 ALL_DECISIONS: tuple[Decision, ...] = (
@@ -63,95 +66,114 @@ ALL_DECISIONS: tuple[Decision, ...] = (
     ),
     Decision(
         id=DecisionId.LINUX_KERNEL_SOURCE,
-        title="Linux kernel source and reference are not pinned",
+        title="Linux kernel source and reference were not pinned",
         detail=(
-            "docs/05 documents that any modern kernel works (FPGA manager/"
-            "bridge drivers for Cyclone V have been mainline for years, 5.15+), "
-            "and lists both mainline and altera-opensource/linux-socfpga as "
-            "sources, but the project has not settled one.  Required kernel "
-            "config options for the FPGA-manager/configfs overlay flow are "
-            "already documented in docs/05."
+            "docs/05 documented that any modern kernel works (FPGA manager/"
+            "bridge drivers for Cyclone V have been mainline for years, 5.15+)."
         ),
         candidates=(
             "mainline Linux (socfpga_defconfig + the FPGA-manager/configfs "
             "options from docs/05)",
             "altera-opensource/linux-socfpga branch",
         ),
-        recommendation=(
-            "Pin a mainline stable release (LTS) -- it carries the Cyclone V "
-            "FPGA manager/bridge drivers the runtime reconfiguration flow in "
-            "docs/05 depends on, without coupling to a vendor fork."
+        recommendation="Pin a mainline stable release (LTS).",
+        blocks=(),
+        docs="docs/05-hps-linux-notes.md; docs/06",
+        resolution=(
+            "RESOLVED: Linux 6.18.68 (mainline stable LTS, commit "
+            "a3c82e3f4eda6662daba4bc5b67b4078cc76aa60, verified against "
+            "kernel.org stable tag v6.18.68; current LTS point release as of "
+            "2026-12-14).  Built from source with socfpga_defconfig + fragment "
+            "in docs/06; local mirror reuse via INGRID_LINUX_MIRROR/ingrid.local.toml."
         ),
-        blocks=(TargetId.LINUX, TargetId.SD_IMAGE),
-        docs="docs/05-hps-linux-notes.md",
     ),
     Decision(
         id=DecisionId.ARM_CROSS_TOOLCHAIN,
-        title="ARM cross toolchain for U-Boot/Linux is not chosen",
+        title="ARM cross toolchain for U-Boot/Linux was not chosen",
         detail=(
-            "The documented U-Boot build line uses CROSS_COMPILE=arm-none-eabi- "
-            "but the repo does not settle where that compiler comes from.  Arm "
-            "DS and Linaro GCC are optional by project decision and must not be "
-            "required.  `zig cc` cross-compilation of C has not been validated "
-            "yet either."
+            "Arm DS and Linaro GCC are optional by project decision and are not "
+            "required by this flow.  `zig cc` was evaluated (see docs/06 for "
+            "the result)."
         ),
         candidates=(
-            "distro cross package (e.g. Fedora gcc-arm-linux-gnu providing "
-            "arm-linux-gnueabihf-*)",
+            "distro cross package (Debian gcc-arm-linux-gnueabihf in the "
+            "pinned toolchain container)",
             "arm-none-eabi bare-metal toolchain",
-            "`zig cc` as the cross compiler (Zig 0.17.1 is already vendored; "
-            "unvalidated for this purpose)",
-            "SoC EDS / Arm DS / Linaro installs (present-host options, but "
-            "optional by decision)",
+            "`zig cc` (vendored Zig 0.17.1)",
         ),
-        recommendation=(
-            "Use a distro arm-linux-gnueabihf cross GCC as the low-risk default, "
-            "and validate `zig cc` on the side for a self-contained repo "
-            "toolchain before making it the default."
+        recommendation="distro cross GCC; keep zig cc validated for self-containment.",
+        blocks=(),
+        docs="docs/06-build-system.md",
+        resolution=(
+            "RESOLVED: Debian gcc-arm-linux-gnueabihf 14.2.0 from the pinned "
+            "toolchain container (ingrid-image, digest-pinned debian:trixie), "
+            "declared through the typed toolchain system.  zig cc evaluation "
+            "and results are documented in docs/06."
         ),
-        blocks=(TargetId.LINUX, TargetId.SD_IMAGE),
-        docs="docs/05-hps-linux-notes.md; docs/06-build-system.md",
     ),
     Decision(
         id=DecisionId.ROOTFS_DISTRIBUTION,
-        title="Root filesystem distribution/method is not chosen",
-        detail=(
-            "docs/05 documents the zangman guide images (Debian / Arch ARM) or "
-            "a minimal custom rootfs with the Zig tooling, but the project has "
-            "not picked one for the source-built image."
-        ),
+        title="Root filesystem distribution/method was not chosen",
+        detail="docs/05 listed the zangman guide images or a minimal custom rootfs.",
         candidates=(
-            "Debian armhf rootfs (zangman guide route)",
-            "Arch Linux ARM rootfs (zangman guide route)",
+            "Debian armhf rootfs (pinned snapshot)",
+            "Arch Linux ARM rootfs",
             "minimal custom rootfs (busybox/musl + the Zig tooling)",
         ),
-        recommendation=(
-            "Start from a Debian armhf rootfs per the zangman guide for the "
-            "first source-built image, then move to the minimal custom rootfs."
+        recommendation="Debian armhf per the guide for the first image.",
+        blocks=(),
+        docs="docs/05-hps-linux-notes.md; docs/06",
+        resolution=(
+            "RESOLVED: Debian 13 'trixie' (13.8 stable) armhf, bootstrapped from "
+            "the pinned snapshot.debian.org run 20261218T204649Z with an "
+            "explicit minimal headless package list (see config/image.py)."
         ),
-        blocks=(TargetId.SD_IMAGE,),
-        docs="docs/05-hps-linux-notes.md",
     ),
     Decision(
         id=DecisionId.ROOTFS_FILL_METHOD,
-        title="How the ext4 root partition gets populated is not chosen",
+        title="How the ext4 root partition gets populated was not chosen",
         detail=(
-            "The FAT boot partition can be populated without privileges using "
-            "mtools, but populating ext4 without a root loop-mount needs an "
-            "explicit choice of tooling."
+            "The FAT boot partition is populated unprivileged with mtools; the "
+            "ext4 population method needed an explicit choice."
         ),
         candidates=(
-            "privileged loop-mount + rsync/copy (documented as a manual step)",
-            "libguestfs / virt-make-fs",
-            "genext2fs-style offline builder",
+            "mkfs.ext4 -d from a container-root file tree (no loop mount)",
+            "privileged loop-mount + rsync",
+            "libguestfs / genext2fs",
         ),
-        recommendation=(
-            "Keep the first image assembly explicit: mtools for FAT, and a "
-            "documented privileged loop-mount step for ext4 until a no-root "
-            "method is validated."
-        ),
-        blocks=(TargetId.SD_IMAGE,),
+        recommendation="mkfs.ext4 -d from the container-native tree.",
+        blocks=(),
         docs="docs/06-build-system.md",
+        resolution=(
+            "RESOLVED: mkfs.ext4 -d populates the root partition from the "
+            "container-native rootfs tree (real uid 0 inside the ingrid-image "
+            "container), so numeric ownership, setuid modes, symlinks and "
+            "device nodes are preserved without any loop mount and without "
+            "host privileges.  The image is validated read-only with "
+            "e2fsck -fn and debugfs."
+        ),
+    ),
+    Decision(
+        id=DecisionId.SD_IMAGE_DECISIONS,
+        title="First image configuration was not chosen",
+        detail=(
+            "Which U-Boot/Linux/source layout and access policy the first "
+            "source-built image uses."
+        ),
+        candidates=(
+            "upstream U-Boot v2026.07 + mainline stable kernel + pinned Debian snapshot",
+            "vendor 20.1 EDS tree + factory-image reuse (rejected: mutable, legacy)",
+        ),
+        recommendation="Upstream sources, pinned commits, explicit access policy.",
+        blocks=(),
+        docs="docs/06-build-system.md",
+        resolution=(
+            "RESOLVED: upstream U-Boot v2026.07 (commit ece349ade2973e220f...), "
+            "Linux 6.18.68, Debian 13.8 armhf snapshot 20261218T204649Z; MBR "
+            "layout with one 0xa2 partition (4 MiB) + 128 MiB FAT + ext4 "
+            "remainder of a 4 GiB image; explicit credentials from the "
+            "machine-local override (no shared default password)."
+        ),
     ),
 )
 
@@ -161,3 +183,11 @@ def decision_for(decision_id: DecisionId) -> Decision:
         if d.id is decision_id:
             return d
     raise KeyError(decision_id)
+
+
+def open_decisions() -> tuple[Decision, ...]:
+    return tuple(d for d in ALL_DECISIONS if d.resolution is None)
+
+
+def resolved_decisions() -> tuple[Decision, ...]:
+    return tuple(d for d in ALL_DECISIONS if d.resolution is not None)

@@ -24,12 +24,13 @@ from typing import Annotated, Optional
 import typer
 from rich.console import Console
 from rich.panel import Panel
+from rich.table import Table
 from rich.text import Text
 
 from ingrid_soc import __version__, sources_ops
 from ingrid_soc.config.project import ProjectConfig, find_project_root, load_project
 from ingrid_soc.config.sources import RefKind
-from ingrid_soc.config.toml import load_tool_overrides
+from ingrid_soc.config.toml import load_build_overrides
 from ingrid_soc.errors import IngridError, ToolOverrideError
 from ingrid_soc.ninja import graph as graph_gen
 from ingrid_soc.ninja.model import GenerationResult
@@ -133,11 +134,12 @@ def _inventory(project: ProjectConfig, tool_overrides: Optional[list[str]]) -> T
     except IngridError as exc:
         error_panel(console, "bad --tool override", str(exc))
         raise typer.Exit(code=1) from None
-    file_overrides = load_tool_overrides(project.root)
+    file_overrides = load_build_overrides(project.root)
     return ToolInventory(
         root=project.root,
         cli_overrides=overrides,
         file_overrides=file_overrides.tools,
+        container_name="localhost/" + project.image.container_name,
     )
 
 
@@ -166,7 +168,7 @@ def _blockers_panel(blockers, header: str) -> Panel:
     return Panel(Text.assemble(*lines), title="BLOCKED", border_style="red")
 
 
-def _require_ninja(inv: ToolInventory) -> str:
+def _require_ninja(inv: ToolInventory) -> tuple[str, ...]:
     resolved = inv.resolve(ToolId.NINJA)
     if not resolved.found:
         error_panel(
@@ -176,7 +178,7 @@ def _require_ninja(inv: ToolInventory) -> str:
             + (resolved.spec.missing_hint or "Install ninja and re-run."),
         )
         raise typer.Exit(code=1)
-    return str(resolved.path)
+    return resolved.argv()
 
 
 # ---------------------------------------------------------------------------
@@ -239,6 +241,19 @@ def doctor(
 
     console.print()
     console.print(Panel(sources_table(project), title="pinned sources", border_style="cyan"))
+    resolved = [d for d in project.decisions if d.resolution is not None]
+    if resolved:
+        table = Table(box=None, show_header=False, pad_edge=False)
+        table.add_column("d", overflow="fold")
+        for d in resolved:
+            table.add_row(Text.assemble(
+                Text("RESOLVED ", style="bold green"),
+                Text(d.title + "\n"),
+                Text(d.resolution + "\n", style="dim"),
+                Text(f"({d.docs})", style="dim"),
+            ))
+        console.print()
+        console.print(Panel(table, title="decisions now resolved", border_style="green"))
     console.print()
     pkgs = "\n".join(f"{name} {version}" for name, version in package_versions())
     console.print(Panel(Text(pkgs), title="python environment (venv)", border_style="cyan"))
@@ -308,12 +323,12 @@ def build(
             "this is a bug in the graph generator.",
         )
         raise typer.Exit(code=1)
-    ninja_path = _require_ninja(inv)
+    ninja_argv = _require_ninja(inv)
     rc = run_ninja(
         project.root,
         str(project.ninja_file),
         [alias],
-        ninja_path,
+        ninja_argv,
         dry_run=dry_run,
         jobs=jobs,
         keep_going=keep_going,
@@ -359,8 +374,8 @@ def test(
         console.print(_blockers_panel(blockers, f"test targets not buildable: {', '.join(missing)}\n"))
         raise typer.Exit(code=1)
 
-    ninja_path = _require_ninja(inv)
-    rc = run_ninja(project.root, str(project.ninja_file), aliases, ninja_path)
+    ninja_argv = _require_ninja(inv)
+    rc = run_ninja(project.root, str(project.ninja_file), aliases, ninja_argv)
     raise typer.Exit(code=rc)
 
 
@@ -428,6 +443,7 @@ def sources_fetch(
 
     failures: list[str] = []
     unresolved: list[str] = []
+    mirror_map = load_build_overrides(project.root).source_mirrors
     for src in project.sources:
         if source is not None and src.name != source:
             continue
@@ -438,7 +454,12 @@ def sources_fetch(
             console.print(f"[yellow]{src.name}[/yellow]: unresolved — {src.unresolved_reason}")
             continue
         dest = project.root / str(src.dest)
-        result = sources_ops.fetch_checkout(str(git_tool.path), src, dest, dry_run=dry_run)
+        mirror = mirror_map.get(src.name)
+        if mirror is not None and src.mirror_env:
+            console.print(f"[dim]{src.name}: reusing local mirror {mirror} (objects; worktree at {src.dest})[/dim]")
+            result = sources_ops.fetch_from_mirror(str(git_tool.path), src, mirror, dest, dry_run=dry_run)
+        else:
+            result = sources_ops.fetch_checkout(str(git_tool.path), src, dest, dry_run=dry_run)
         if result.ok:
             console.print(f"[green]{result.message}[/green]")
         else:
@@ -472,17 +493,17 @@ def deploy(
     image: Annotated[Optional[Path], typer.Option(help="(planned) SD-card image to deploy.")] = None,
     device: Annotated[Optional[Path], typer.Option(help="(planned) Target block device, e.g. /dev/sdX.")] = None,
 ) -> None:
-    """Deploy artifacts to the board / write an SD image (planned, not in v1)."""
+    """Deploy artifacts to the board / write an SD image (planned, not in v2)."""
     body = (
-        "'ingrid deploy' is not implemented in version 1.\n\n"
+        "'ingrid deploy' is not implemented in version 2.\n\n"
         "Planned backend: copy build artifacts to the DE10-Nano over SSH, or "
-        "write a source-built SD image to an explicitly given device.\n\n"
+        "write the source-built image to an explicitly given device.\n\n"
         "Nothing was written, flashed, or copied. Deployment only ever happens "
         "through this explicit command.\n"
-        "Blockers today: the source-built SD image does not exist yet "
-        "(run 'ingrid build sd-image' to see the exact unresolved decisions)."
+        "The source-built image IS buildable now (uv run ingrid build sd-image); "
+        "flashing it to a physical card stays a separate, explicit manual step."
     )
-    error_panel(console, "deploy: NOT IMPLEMENTED (v1)", body)
+    error_panel(console, "deploy: NOT IMPLEMENTED (v2)", body)
     raise typer.Exit(code=2)
 
 

@@ -17,7 +17,6 @@ uv run ingrid test                     # lint + cocotb/verilator smoke tests + Q
 uv run ingrid test smoke --sim questa  # same smoke tests under Questa (license-gated)
 uv run ingrid build firmware           # RV32 bare-metal hello + Zig HPS userspace cross-build
 ```
-
 Requirements: `uv`, `ninja`, `verilator`, `qemu-system-riscv32` — already
 installed on this host; the xPack RISC-V GCC and Zig are vendored under
 `toolchain/`. Everything runs through one generated Ninja graph
@@ -38,16 +37,21 @@ uv run ingrid graph soc            # QSys/HPS platform target + its blockers
 Programming the fabric over JTAG stays an explicit manual step (docs/04);
 nothing in the CLI ever flashes or deploys implicitly.
 
-## Source-built SD image (in progress — blocked on decisions)
+## Source-built SD image (working — explicit prerequisites)
 
 ```bash
-uv run ingrid sources list         # pinned sources (U-Boot tag v2026.07)
-uv run ingrid sources fetch uboot   # explicit fetch of pinned sources
-uv run ingrid build sd-image       # reports the exact open decisions (see docs/06)
+uv run ingrid sources fetch linux            # pinned v6.18.68 (mirror-aware)
+uv run ingrid sources fetch uboot            # pinned v2026.07
+sudo toolchain/install-qemu-binfmt.sh        # one-time armhf binfmt (reversible)
+uv run ingrid build linux                    # U-Boot + kernel + modules
+uv run ingrid build sd-image                 # + Debian rootfs + image file
+uv run ingrid graph image                    # introspection + blockers
 ```
 
-The image workflow builds **from source**; it never falls back to the
-factory image and never downloads mutable branches.
+The image builds **from pinned sources** into `build/image/ingrid-de10-nano-sd.img`;
+first-boot credentials come from the git-ignored `ingrid.local.toml` (see
+docs/06 — no shared default password is ever baked in).  Flashing a physical
+card stays an explicit manual step (`ingrid deploy` is an honest stub).
 
 ## Layout
 
