@@ -34,8 +34,9 @@ The following checks are currently runnable through the existing workflow:
 
 - `uv run ingrid test lint` runs Bender-backed Verilator lint on the core and
   memory tops.
-- `uv run ingrid test smoke --sim verilator` runs the cocotb smoke tests and
-  directed RV64 ALU/decoder checks.
+- `uv run ingrid test smoke --sim verilator` runs the cocotb smoke tests,
+  directed RV64 ALU/decoder checks, and the core-slot contract tests
+  (docs/core-slot-v0.md).
 - `uv run ingrid test smoke --sim questa` uses the same cocotb tests when the
   Questa license environment is available.
 
@@ -85,4 +86,5 @@ performed.
 | `ingrid_dpram.sv` | Portable synchronous, byte-enabled dual-port RAM |
 | `ingrid_memory.sv` | XLEN load/store lanes and 32-bit instruction selection |
 | `ingrid_core.sv` | Single-cycle datapath shell; currently uses combinational memory |
+| `ingrid_core_slot.sv` | Flat valid/ready core-slot contract with a RAM-backed reference endpoint (docs/core-slot-v0.md) |
 | `reference/mdl.sv` | Historical RV32 model; reference only |
