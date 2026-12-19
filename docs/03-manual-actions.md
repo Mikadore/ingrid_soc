@@ -28,20 +28,41 @@ require a free license file** — renewable annually, FlexLM node-locked
 (`INCREMENT intelqsimstarter`, "Questa*- FPGA Starter Edition", SW-QUESTA).
 Quartus Lite itself needs none, and the open-source stack needs none.
 
-- A valid license is **already renewed** (issued 29-Nov-2026, expires
-  **29-Nov-2027**), node-locked to NIC `c0180385345a` (Bazzite Laptop) with
-  companion NIC `f02f74d1aedc` (this desktop's `enp4s0` — verified present).
-- Deploy it once Questa is installed:
-  ```bash
-  toolchain/setup-license.sh <path-to-downloaded-license.dat>
-  export MGLS_LICENSE_FILE=/var/data/ingrid-tools/licenses/questa-starter.dat
-  export LM_LICENSE_FILE=$MGLS_LICENSE_FILE
-  ```
-- The script normalizes CRLF, strips the `DAEMON` line (our license is
-  uncounted/node-locked — no `mgcld` daemon is run), and stores the file
-  outside the repo. License files must never be committed.
+### Questa 2025.2 licensing mechanics (verified empirically on 2026-12-19)
+
+- The installed bundle is **Questa Altera Starter 2025.2** (individual SFX
+  installers under `~/altera_lite/25.1std`, not the complete tar). It uses
+  the **Siemens SALT license client** and reads **`SALT_LICENSE_SERVER`** —
+  the classic `LM_LICENSE_FILE`/`MGLS_LICENSE_FILE` variables are **ignored**
+  (the startup error literally names `SALT_LICENSE_SERVER`).
+- **No license server is needed**: the shipped Siemens manual
+  (`questa_fse/docs/pdfdocs/sw_siemens_licensing_eda.pdf`) states that
+  node-locked uncounted licenses require no `lmgrd`/vendor daemon.
+  `SALT_LICENSE_SERVER` just points at the `.dat` file path.
+- **Host-ID binding is strict**: only the `HOSTID=` on the `INCREMENT` line
+  counts. The header's "Companion ID" entries are informational — a license
+  issued for NIC `c0180385345a` (Bazzite Laptop) will NOT check out on a
+  machine whose FlexNet host IDs are `f02f74d1aedc` (desktop wired) /
+  `96a756efa4c6` (desktop wifi). Use
+  `questa_fse/linux_x86_64/lmutil lmhostid` to list the IDs Questa sees.
+- SALT accepts the portal `.dat` as-is (BOM/CRLF included), but
+  `toolchain/setup-license.sh` normalizes it anyway (strips BOM, CRLF, and
+  the placeholder `DAEMON` line).
+
+### Current status / required action
+
+- `vsim -version` and license *discovery* work on this desktop; actual
+  **design-load license checkout fails with "Invalid host"** because the
+  renewed license (issued 29-Nov-2026, expires 29-Nov-2027) covers only the
+  laptop's NIC.
+- **Fix: reissue the license on the Altera licensing portal, adding this
+  desktop's NIC `f02f74d1aedc`** (primary or companion) → download the new
+  `.dat` → `toolchain/setup-license.sh <new-file>` → re-run
+  `make test-questa`. Alternatively, run Questa on the laptop.
+- The Questa runner path is **implemented** (`sim/run_tests.py --sim questa`,
+  wired to `make test-questa`) — it is only the host-ID that is pending.
 - **Renewal deadline: 29-Nov-2027.** Without a valid license, Questa Starter
-  refuses to run (no grace period). Add a reminder.
+  refuses to run (no grace period).
 
 After download, run (or ask me to run it):
 

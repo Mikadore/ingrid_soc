@@ -27,19 +27,19 @@ dest_dir="/var/data/ingrid-tools/licenses"
 dest="$dest_dir/questa-starter.dat"
 mkdir -p "$dest_dir"
 
-# FlexLM can be picky about trailing junk/CRLF from portal downloads.
-# Normalize CRLF -> LF and strip the DAEMON line (only needed for served
-# counted licenses; ours is uncounted + node-locked, so vsim validates the
-# file directly and the placeholder daemon path would only confuse lmgrd).
-sed -e 's/\r$//' -e '/^DAEMON[[:space:]]/d' "$src" > "$dest"
+# FlexLM/SALT can be picky about trailing junk/CRLF from portal downloads.
+# Normalize BOM + CRLF -> LF and strip the DAEMON line (only needed for served
+# counted licenses; ours is uncounted + node-locked, so the license validates
+# directly and the placeholder daemon path would only confuse lmgrd).
+sed -e 's/^\xEF\xBB\xBF//' -e 's/\r$//' -e '/^DAEMON[[:space:]]/d' "$src" > "$dest"
 chmod 644 "$dest"
 
 echo "deployed: $dest"
 echo
-echo "Add this to your environment (or rely on toolchain env files):"
-echo "  export MGLS_LICENSE_FILE=$dest"
-echo "  export LM_LICENSE_FILE=$dest"
+echo "Add this to your environment (or rely on toolchain/env-quartus.sh):"
+echo "  export SALT_LICENSE_SERVER=$dest   # REQUIRED by Questa 2025.x (SALT client)"
+echo "  export MGLS_LICENSE_FILE=$dest     # legacy FlexLM var, harmless to also set"
+echo "  export LM_LICENSE_FILE=$dest       # legacy FlexLM var, harmless to also set"
 echo
 echo "Verify with (after Questa is installed):"
-echo '  $QUARTUS_ROOTDIR/../../questa_fse/linux_amd64/vsim -version 2>/dev/null || true'
-echo '  lmutil lmhostid   # should list c0180385345a and/or f02f74d1aedc'
+echo "  LM_LICENSE_FILE= SALT_LICENSE_SERVER=$dest vsim -c -do 'quit -f'"
