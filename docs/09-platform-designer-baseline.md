@@ -24,9 +24,10 @@ regenerates them from the saved system. The current fitter wrote
 from 09:08.
 
 The project has now been opened in Platform Designer from the working copy.
-Only the initial, read-only System Contents view has been inspected; the HPS
-parameter pages and board-level pin assignments still need GUI review.
-File-derived values below remain the starting ledger for that review.
+The initial System Contents view and the HPS SDRAM PHY Settings page have
+been inspected without edits. The other HPS parameter pages and board-level
+pin assignments still need GUI review. File-derived values below remain the
+starting ledger for that review.
 
 The initial GUI view showed 0 errors, 1 warning, and 7 informational
 messages. The warning reads: “HPS model no longer supports simulation for
@@ -70,6 +71,13 @@ The HPS component parameters and generated EMIF handoff report:
 listed DDR timing paths and corners. This is static report evidence, not
 proof that the preloader initializes this DDR configuration or that the
 board trained and accessed RAM successfully.
+
+The GUI's SDRAM → PHY Settings page confirms DDR3, 400.0 MHz memory clock,
+400.0 MHz achieved clock, 25.0 MHz PLL reference, and 1.5 V DDR3. “Use
+specified frequency instead of calculated frequency” is unchecked, so the
+400 MHz value is calculated. The I/O standard is shown as SSTL-15. The
+Memory Parameters, Memory Timing, and Board Settings pages have not yet
+been inspected.
 
 ### Enabled peripheral muxes
 
