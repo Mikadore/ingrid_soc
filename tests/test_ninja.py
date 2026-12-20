@@ -408,6 +408,7 @@ class TestBuiltImage:
         pre, mount = self._podman_prefix_and_mount()
         cmd = "podman"
         _partition_type, _start, p3_sectors = self._p3_entry()
+        Path("build/image-test").mkdir(parents=True, exist_ok=True)
         sp.run([*pre, cmd, "run", "--rm", "-v", mount,
                 "-w", "/w", "localhost/ingrid-image", "bash", "-c",
                 f"dd if=/w/{self.IMG} bs=512 skip={self.ROOT_START_SECTOR} "
