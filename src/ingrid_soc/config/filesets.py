@@ -48,6 +48,14 @@ DE10_NANO_BLINKY = FileSet(
     (_P("rtl/smoke_blinky.sv"), _P("rtl/de10_nano_blinky.sv")),
 )
 
+#: Portable byte-enabled true dual-port RAM (focused cocotb DUT).
+INGRID_DPRAM = FileSet(
+    "ingrid_dpram",
+    "true dual-port byte-enabled RAM, portable inferred (docs/11-dpram.md)",
+    (_P("src/rtl/ingrid/ingrid_dpram.sv"),),
+    "ingrid_dpram",
+)
+
 #: Assembled RV32I core (rtl/ingrid/README.md): pkg must come first.
 _INGRID = tuple(
     _P(f"rtl/ingrid/{name}")
@@ -58,10 +66,11 @@ _INGRID = tuple(
         "ingrid_fetch.sv",
         "ingrid_branch.sv",
         "ingrid_decode.sv",
-        "ingrid_dpram.sv",
-        "ingrid_memory.sv",
-        "ingrid_core.sv",
     )
+) + (
+    _P("src/rtl/ingrid/ingrid_dpram.sv"),
+    _P("rtl/ingrid/ingrid_memory.sv"),
+    _P("rtl/ingrid/ingrid_core.sv"),
 )
 INGRID_CORE = FileSet(
     "ingrid_core",
@@ -72,13 +81,13 @@ INGRID_CORE = FileSet(
 INGRID_MEMORY = FileSet(
     "ingrid_memory",
     "XLEN-wide portable RAM subsystem (pkg + dpram + wrapper)",
-    (_P("rtl/ingrid/ingrid_pkg.sv"), _P("rtl/ingrid/ingrid_dpram.sv"), _P("rtl/ingrid/ingrid_memory.sv")),
+    (_P("rtl/ingrid/ingrid_pkg.sv"), _P("src/rtl/ingrid/ingrid_dpram.sv"), _P("rtl/ingrid/ingrid_memory.sv")),
     "rv64_memory",
 )
 INGRID_CORE_SLOT = FileSet(
     "ingrid_core_slot",
     "core-slot v0 RAM-backed reference endpoint (dpram before endpoint)",
-    (_P("rtl/ingrid/ingrid_dpram.sv"), _P("rtl/ingrid/ingrid_core_slot.sv")),
+    (_P("src/rtl/ingrid/ingrid_dpram.sv"), _P("rtl/ingrid/ingrid_core_slot.sv")),
     "ingrid_core_slot",
 )
 INGRID_ALU = FileSet(
@@ -100,6 +109,7 @@ ALL_FILESETS: tuple[FileSet, ...] = (
     SMOKE_AXI_MEM,
     AVALON_MM_FIXTURE,
     DE10_NANO_BLINKY,
+    INGRID_DPRAM,
     INGRID_CORE,
     INGRID_MEMORY,
     INGRID_CORE_SLOT,

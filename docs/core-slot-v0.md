@@ -10,6 +10,12 @@ touching the contract — that is the point of the slot.
 Functional tests: `sim/test_ingrid_core_slot.py` (cocotb; Verilator and Questa
 paths in the existing smoke flow).
 
+Implementation note: the reference endpoint drives only port A of the shared
+dual-port RAM (`src/rtl/ingrid/ingrid_dpram.sv`, docs/11-dpram.md); port B is
+disabled with tied-off write inputs and remains the future HPS load path.
+`a_en` follows the endpoint's accepted-request behavior, so reads are sampled
+on acceptance edges and hold otherwise.
+
 ## Port list
 
 All ports are plain packed logic; directions are given from the *core's* point

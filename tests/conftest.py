@@ -68,12 +68,13 @@ def fake_repo(tmp_path: Path) -> Path:
         "ingrid_fetch",
         "ingrid_branch",
         "ingrid_decode",
-        "ingrid_dpram",
         "ingrid_memory",
         "ingrid_core",
         "ingrid_core_slot",
     ):
         _touch(root / "rtl" / "ingrid" / f"{name}.sv")
+    # The dual-port RAM already lives in the consolidated src/ layout.
+    _touch(root / "src" / "rtl" / "ingrid" / "ingrid_dpram.sv")
     for name in (
         "test_smoke_blinky",
         "test_smoke_axil",
@@ -81,6 +82,8 @@ def fake_repo(tmp_path: Path) -> Path:
         "test_avalon_mm_fixture",
         "test_rv64_alu",
         "test_rv64_decode",
+        "test_ingrid_dpram",
+        "test_ingrid_dpram_collision",
         "test_ingrid_core_slot",
     ):
         _touch(root / "sim" / f"{name}.py", "# cocotb test module placeholder\n")

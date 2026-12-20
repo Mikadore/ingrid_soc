@@ -44,6 +44,12 @@ POOL_QUARTUS = "quartus"
 POOL_QUESTA = "questa"
 POOL_KBUILD = "kbuild"  # one O= tree per kernel/U-Boot: edges must not race
 
+# Simulation-only marker the ingrid_dpram boundary check prefixes to its
+# $error message when an unsupported cross-port same-word write collision
+# occurs (src/rtl/ingrid/ingrid_dpram.sv).  The expected-failure Ninja edges
+# grep the sim log for it; tests/test_config.py keeps the two sides in sync.
+DPRAM_COLLISION_MARKER = "INGRID_DPRAM_COLLISION"
+
 ALIAS_SOC = "soc"
 ALIAS_FIRMWARE = "firmware"
 ALIAS_LINT = "lint"
@@ -527,7 +533,10 @@ def _tests(
     flist_by_dut: dict[str, PurePosixPath] = {}
     if bender.found:
         emitted_targets: set[str] = set()
-        for _test_module, dut in project.sim.tests:
+        # Every cocotb DUT (normal + expected-failure) gets its Bender flist.
+        xfail_duts = {dut for _, dut in project.sim.expected_failures}
+        normal_duts = {dut for _, dut in project.sim.tests}
+        for dut in sorted(normal_duts | xfail_duts):
             fs = project.filesets[dut]
             target = fs.bender_target or fs.name
             flist = _P(f"build/hdl/{target}.f")
@@ -605,6 +614,74 @@ def _tests(
                     description=f"cocotb smoke tests under {sim_name}",
                     ready=True,
                     outputs=tuple(stamps),
+                    ninja_target=alias,
+                )
+            )
+
+            # Expected-failure cocotb cases (SimConfig.expected_failures):
+            # conditions an RTL boundary check must flag, run as their own
+            # simulation so the flagged run never hides inside a smoke pass.
+            # The edge only stamps when the run FAILED *and* the sim log
+            # names the boundary condition; an unexpectedly passing run
+            # fails the edge explicitly.
+            xfail_stamps: list[str] = []
+            for test_module, dut in project.sim.expected_failures:
+                fs = project.filesets[dut]
+                flist = flist_by_dut[dut]
+                xfail_stamp = _P(f"build/test/{dut}-{sim_name}-xfail.stamp")
+                xfail_log = _P(f"build/test/{dut}-{sim_name}-xfail.log")
+                tb = _P(f"{project.sim.test_package}/{test_module}.py")
+                implicit = [*fs.files, tb, *([runner_dep] if runner_dep else [])]
+                pool = POOL_QUESTA if sim_name == "questa" else None
+                run_cmd = shjoin(
+                    [
+                        py,
+                        "-m",
+                        "ingrid_soc.sim.runner",
+                        "--root",
+                        str(project.root),
+                        "--dut",
+                        dut,
+                        "--sources-file",
+                        str(flist),
+                        "--sim",
+                        sim_name,
+                        "--test-module",
+                        test_module,
+                    ]
+                )
+                edges.append(
+                    NinjaEdge(
+                        rule="COCOTB_EXPECTED_FAILURE",
+                        outputs=(xfail_stamp,),
+                        inputs=(flist,),
+                        implicit=tuple(implicit),
+                        pool=pool,
+                        command=(
+                            f"{run_cmd} > {shq(str(xfail_log))} 2>&1; "
+                            f"if grep -q {shq(DPRAM_COLLISION_MARKER)} {shq(str(xfail_log))}; "
+                            f"then touch {shq(str(xfail_stamp))}; "
+                            f'else echo "expected-failure run did not fail with {DPRAM_COLLISION_MARKER}" >&2; exit 1; fi'
+                        ),
+                        description=(
+                            f"cocotb {sim_name} expected-failure: {test_module} [{dut}]"
+                            f" (boundary check must flag; log {xfail_log})"
+                        ),
+                    )
+                )
+                xfail_stamps.append(str(xfail_stamp))
+            alias = f"test-xfail-{sim_name}"
+            aliases.append(NinjaAlias(alias, tuple(xfail_stamps)))
+            results.append(
+                TargetResult(
+                    name=alias,
+                    group=None,
+                    description=(
+                        f"cocotb expected-failure cases under {sim_name} "
+                        "(boundary checks must flag their condition)"
+                    ),
+                    ready=True,
+                    outputs=tuple(xfail_stamps),
                     ninja_target=alias,
                 )
             )
@@ -1242,6 +1319,7 @@ _RULES: tuple[NinjaRule, ...] = (
     NinjaRule("QUARTUS_COMPILE", "quartus_sh --flow compile [pool: quartus]"),
     NinjaRule("QUARTUS_RBF", "quartus_cpf rbf $out"),
     NinjaRule("COCOTB_RUN", "cocotb run $out"),
+    NinjaRule("COCOTB_EXPECTED_FAILURE", "cocotb expected-failure run $out"),
     NinjaRule("QEMU_RUN", "qemu smoke run $out"),
     NinjaRule("CONTAINER_BUILD", "podman build ingrid-image"),
     NinjaRule("UBOOT_CONFIG", "u-boot defconfig $out"),
