@@ -13,10 +13,10 @@ address width from `XLEN`.
   `SRLW`, `SRAW`, and their immediate forms). Every word operation sign-
   extends its 32-bit result to XLEN.
 - Parameterized register file, PC, ALU, branch comparison, memory wrapper,
-  and portable inferred dual-port RAM (`src/rtl/ingrid/ingrid_dpram.sv`;
+  and portable inferred dual-port RAM (`rtl/ingrid/ingrid_dpram.sv`;
   module name unchanged, docs/11-dpram.md is its contract).
 - A local AXI-Lite register map is declared in
-  `src/ingrid_soc/config/maps.py`; the Ninja graph generates a SystemVerilog
+  `build.py`; the Ninja graph generates a SystemVerilog
   package and C header under `build/generated/`. This is a local peripheral
   window. The HPS/global base address remains unresolved with QSys revision
   one.
@@ -25,8 +25,9 @@ address width from `XLEN`.
   file lists for Verilator and cocotb. Bender currently has no external HDL
   dependencies.
 
-The implementation was assembled from the older projects in `old-stuff/`,
-but it is no longer RV32I. The old `reference/mdl.sv` remains an RV32 model
+The implementation was assembled from the older projects (see the audit in
+docs/01; the local archive was removed in the 2026-12 layout refactor), but
+it is no longer RV32I. The old `reference/mdl.sv` remains an RV32 model
 and is not an RV64 architectural reference.
 
 ## Verification state
@@ -91,7 +92,7 @@ performed.
 | `ingrid_regfile.sv` | 32 x XLEN state with x0 hardwired to zero |
 | `ingrid_branch.sv` | XLEN signed and unsigned comparisons |
 | `ingrid_fetch.sv` | XLEN architectural PC and fixed-width instruction increment |
-| `ingrid_dpram.sv` | Portable synchronous, byte-enabled true dual-port RAM (in `src/rtl/ingrid/`; docs/11-dpram.md) |
+| `ingrid_dpram.sv` | Portable synchronous, byte-enabled true dual-port RAM (in `rtl/ingrid/`; docs/11-dpram.md) |
 | `ingrid_memory.sv` | XLEN load/store lanes and 32-bit instruction selection |
 | `ingrid_core.sv` | Single-cycle datapath shell; currently uses combinational memory |
 | `ingrid_core_slot.sv` | Flat valid/ready core-slot contract with a RAM-backed reference endpoint (docs/core-slot-v0.md) |

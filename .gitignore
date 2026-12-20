@@ -10,7 +10,11 @@ uv.lock
 ingrid.local.toml
 
 # Generated Ninja graph + all build outputs (disposable; ingrid graph
-# regenerates build/build.ninja from the typed Python configuration).
+# regenerates build/build.ninja from build.py + pybuild/).  The root build/
+# directory is shared with Swim: the root swim.toml makes Swim write
+# build/spade.sv (plus its compiler clone build/spade/ and
+# build/spade-language-server) there.  Note `swim clean` wipes the whole
+# build/ directory -- see docs/06 for the consequence.
 build/
 .surfer/
 
@@ -64,11 +68,9 @@ license-ca.dat
 *.wdb
 .codex-attachments/
 
-# Quartus smoke project build products
+# Quartus smoke project build products (covered by `build/` too; kept
+# explicit for clarity)
 quartus/build/
-
-# Old project archive (large; kept locally, not committed)
-old-stuff/
 
 # Built RISC-V artifacts
 sw/hello/build/

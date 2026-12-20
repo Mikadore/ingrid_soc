@@ -1,7 +1,7 @@
 # Dual-port RAM Quartus inference experiment (Cyclone V, M10K)
 
 Isolated experiment, no production build flow involvement. It answers one
-question: does the portable behavioral `ingrid_dpram` (`src/rtl/ingrid/`)
+question: does the portable behavioral `ingrid_dpram` (`rtl/ingrid/`)
 map to Cyclone V M10K blocks in Quartus Prime Lite 25.1std, and if not,
 which part of its contract blocks inference?
 

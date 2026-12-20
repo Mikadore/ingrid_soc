@@ -21,7 +21,7 @@ and a separate, explicit programming session.
   and a set of smoke targets. Its single-cycle memory assumption conflicts with
   synchronous RAM, and machine-mode CSRs, traps, and interrupts remain open.
 - The [Platform Designer Tcl](../platform/hps_minimal.tcl) is a skeleton and the
-  [HPS Zig program](../src/hps/main.zig) is a standalone CLI component.
+  [HPS Zig program](../hps/main.zig) is a standalone CLI component.
   `qsys-hps-revision-1` stays blocked until the board facts are confirmed.
 - The [Avalon-MM spike](https://github.com/Mikadore/ingrid_soc/pull/2) is merged.
   Its Questa tests against generated Altera IP and its separate backpressure and

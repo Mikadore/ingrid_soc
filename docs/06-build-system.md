@@ -8,9 +8,10 @@ in the CLI + generated Ninja targets, all validated on this host).
 ## Principles
 
 - **Python is the authoritative configuration and orchestration layer.**
-  All configuration is strongly typed (`dataclasses`, `enums`, `pathlib`,
-  explicit result types) in `src/ingrid_soc/config/`. No loose
-  `dict[str, Any]` anywhere.
+  The project description lives in the root `build.py` (the authoritative
+  entry point, analogous to a FuseSoC core file), expressed with the typed
+  schema from `pybuild/config/` (`dataclasses`, `enums`, `pathlib`,
+  explicit result types). No loose `dict[str, Any]` anywhere.
 - **Ninja is generated, never hand-edited.** `uv run ingrid graph`
   regenerates `build/build.ninja` from the typed configuration. The file is
   disposable and git-ignored. It is only rewritten when its content
@@ -67,11 +68,12 @@ uv run ingrid test-hardware   # planned; reports blockers, does nothing
   - `lint` — Verilator `-Wall -Wno-fatal --lint-only` of the RV64 core and
     memory tops using Bender-generated, package-first source lists.
   - `spade` — opt-in Cocotb test of the generated inactive Spade core shell.
-    `swim` compiles the project pinned by `src/spade/swim.toml` and
-    `src/spade/swim.lock` to `src/spade/build/spade.sv`; Bender then provides
-    the generated module to the standard Cocotb runner. This checks the
-    Spade-to-Verilog-to-Cocotb path and the named core-slot ports, not CPU
-    behavior. It stays separate from `smoke` until there is a real core.
+    The repository root is the Swim project (`swim.toml` + `swim.lock` at
+    the root, Spade sources under `src/`); `swim` compiles it to
+    `build/spade.sv`; Bender then provides the generated module to the
+    standard Cocotb runner. This checks the Spade-to-Verilog-to-Cocotb path
+    and the named core-slot ports, not CPU behavior. It stays separate from
+    `smoke` until there is a real core.
   - `hps` — native Zig HPS CLI fixture tests.
   - `all` (default) — lint + smoke + sw + hps.
 - `sources fetch` is the **only** place sources are downloaded, always as
@@ -81,7 +83,7 @@ uv run ingrid test-hardware   # planned; reports blockers, does nothing
 ## Tool discovery
 
 Resolution order (first hit wins), centralized in
-`src/ingrid_soc/tools/`:
+`pybuild/tools/`:
 
 1. `--tool NAME=PATH` CLI overrides (repeatable),
 2. `INGRID_TOOL_<NAME>` environment variables (e.g. `INGRID_TOOL_MKIMAGE`),
@@ -113,12 +115,24 @@ host-specific values enter through env vars or `ingrid.local.toml`.
   flist`, then passes those files to Verilator or the cocotb runner. Questa
   uses the same cocotb source sets.
 - `toolchain/install-swim.sh` installs Swim 0.21.0 from a pinned Codeberg commit.
-  Swim's compiler commit is separately pinned in `src/spade/swim.toml` and
-  `src/spade/swim.lock`; Ninja owns the `spade` target and writes generated
-  output to the documented, ignored `src/spade/build/` directory.
-- `src/ingrid_soc/config/maps.py` is the declarative source for the local
-  AXI-Lite smoke register window. The Ninja `register-map` alias generates
-  `build/generated/smoke_axil_regs_pkg.sv` and
+  The Swim project's compiler commit is separately pinned in the root
+  `swim.toml` and `swim.lock`; Ninja owns the `spade` target and runs Swim at
+  the repository root, so Swim writes its generated output into the root
+  `build/` directory (`build/spade.sv`, its compiler clone `build/spade/`,
+  and `build/spade-language-server`). **`swim clean` deletes the whole
+  shared `build/` directory** — the generated Ninja graph, installed tools
+  (`build/tools/`), fetched sources (`build/src/`), and every other build
+  output go with it. It is safe to run (ingrid regenerates `build/build.ninja`
+  from build.py + pybuild/ on the next command and Bender/Swim tools can be
+  reinstalled), but it is not a routine cleanup command. There are no
+  output-path collisions because Swim writes only its own files at the top
+  of `build/` (`spade.sv`, `spade.spmir`, `items.ron`, `libraries.json`,
+  `spadec`, `state.bincode`, `compiler_hash`, `swim.log`) and its own
+  directories (`spade/`, `spade-language-server/`), none of which ingrid
+  uses for anything else.
+- `build.py` is the declarative source for the local AXI-Lite smoke register
+  window (`ProjectConfig.maps`). The Ninja `register-map` alias runs
+  `pybuild.mapgen` and generates `build/generated/smoke_axil_regs_pkg.sv` and
   `build/generated/ingrid_smoke_axil_regs.h`; RTL and the Python cocotb test
   consume the same declaration. The values are local offsets only. No HPS
   physical base, bridge map, or IRQ is invented while QSys revision one is
@@ -147,11 +161,11 @@ optional for every target** — the documented flow does not require them.
   shell string is ever assembled from untrusted paths. Paths that cannot
   be represented safely in the Ninja manifest (spaces/`$`/`:`) are rejected
   with a clear error.
-- A `REGENERATE` edge rebuilds `build/build.ninja` when any package source
-  (`src/ingrid_soc/**/*.py`), `pyproject.toml`, `uv.lock`, or an
-  `ingrid.toml`/`ingrid.local.toml` override changes. The rule is
-  `generator = 1` + `restat = 1`, and the writer only touches the file on
-  content changes.
+- A `REGENERATE` edge rebuilds `build/build.ninja` when any implementation
+  source (`pybuild/**/*.py`), the project description (`build.py`),
+  `pyproject.toml`, `uv.lock`, or an `ingrid.toml`/`ingrid.local.toml`
+  override changes. The rule is `generator = 1` + `restat = 1`, and the
+  writer only touches the file on content changes.
 - Vendor commands that genuinely produce several files together use
   multiple outputs (the Quartus project edge emits `.qpf` + `.qsf` on one
   edge).
@@ -384,7 +398,7 @@ U-Boot/Linux.  Verdict (empirical, inside the pinned container):
 
 - sanity: `zig cc -target arm-linux-gnueabihf` compiles plain C to ARM
   objects (verified); `zig build-exe` also builds the Zig-native HPS CLI
-  (`src/hps`, validated in v1).
+  (`hps`, validated in v1).
 - U-Boot attempt with `CROSS_COMPILE` pointing at a `zig cc` wrapper:
   kbuild's arch/arm Makefile passes `-march=armv7-a`/`-msoft-float`/
   `-mgeneral-regs-only` style flags; zig cc (clang-based, Zig-native CPU
@@ -395,23 +409,28 @@ U-Boot/Linux.  Verdict (empirical, inside the pinned container):
   flag-translation layer and upstream porting work** -- both trees are
   GCC/Clang-first.
 - Conclusion: `zig cc` stays available for the HPS userspace tooling
-  (Zig-native, `src/hps`); the Linux/U-Boot cross builds use the
+  (Zig-native, `hps`); the Linux/U-Boot cross builds use the
   container's Debian arm GCC 14.2.0.
 
 ## Package layout
 
 ```
 pyproject.toml        single uv project (CLI + cocotb env, python >=3.12,<3.14)
-src/ingrid_soc/
-  cli.py              Typer CLI (Annotated params, Rich output)
+build.py              the project description (authoritative; loaded by pybuild)
+pybuild/              reusable build-system implementation (single package)
+  cli/                the ingrid CLI (Typer, Annotated params, Rich output)
   reporting.py        Rich panels/tables (all dynamic text escaped)
   errors.py           user-facing error types
-  config/             typed configuration (board, filesets, sources,
-                      decisions, project, TOML overrides)
+  config/             typed schema (board, filesets, maps, sources,
+                      decisions, project, TOML overrides); the values live
+                      in build.py
   tools/              tool specs, resolution order, version probing
   ninja/              manifest model, emitter, graph generator, runner
-  sim/runner.py       cocotb runner (port of the old sim/run_tests.py)
+  sim/runner.py       cocotb runner
+  mapgen.py           register-map view generator (reads ProjectConfig.maps)
   sources_ops.py      explicit pinned-source fetch
+sim/test/             cocotb benches (sim.test.* modules)
 tests/                pytest: config, tools, ninja graph, CLI
-build/                generated build.ninja + stamps/logs (git-ignored)
+build/                generated build.ninja + stamps/logs (git-ignored;
+                      also holds Swim's build/spade.sv -- see above)
 ```

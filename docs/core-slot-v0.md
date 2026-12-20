@@ -11,7 +11,7 @@ Functional tests: `sim/test_ingrid_core_slot.py` (cocotb; Verilator and Questa
 paths in the existing smoke flow).
 
 Implementation note: the reference endpoint drives only port A of the shared
-dual-port RAM (`src/rtl/ingrid/ingrid_dpram.sv`, docs/11-dpram.md); port B is
+dual-port RAM (`rtl/ingrid/ingrid_dpram.sv`, docs/11-dpram.md); port B is
 disabled with tied-off write inputs and remains the future HPS load path.
 `a_en` follows the endpoint's accepted-request behavior, so reads are sampled
 on acceptance edges and hold otherwise.
@@ -133,8 +133,8 @@ core against the RAM endpoint:
    core, i.e. the same file can be checked in as the eventual top).
 2. Add a Bender target in `Bender.yml` (dpram first, then the new core, then
    `ingrid_core_slot`-style top that wires core-to-endpoint), a `FileSet` in
-   `src/ingrid_soc/config/filesets.py`, and a `SimConfig.tests` entry in
-   `src/ingrid_soc/config/project.py` (see docs/06 for the mechanics).
+   `build.py`, and a `SimConfig.tests` entry in
+   `build.py` (see docs/06 for the mechanics).
 3. Reuse `sim/test_ingrid_core_slot.py` as the testbench skeleton: the `Slot`
    driver already implements the sender discipline (drop `valid` after
    acceptance, hold payloads while stalled, count handshakes at the edge).
