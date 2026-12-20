@@ -388,6 +388,68 @@ known, but pairing this candidate HPS handoff with its SPL has not been
 verified. The current image also does not include this candidate's `.sof`
 as an FPGA programming file by default.
 
+### Read-only comparison with the source-built image
+
+The saved Qsys file, the 09:08 HPS handoff, the candidate's older generated
+preloader BSP, and the source-built image's U-Boot QTS files were compared
+without generating or changing project files:
+
+- The saved Qsys parameters and current HPS handoff agree on the main PLL
+  multiplier (`main_pll_m=63`, 1.6 GHz VCO). The image's U-Boot QTS also
+  sets main PLL VCO numerator 63 and the 100-MHz user0 divider count 15.
+  The older candidate `software/spl_bsp/generated/pll_config.h`, timestamped
+  07:44 before the saved Qsys file, instead uses numerator 73 (1.85 GHz)
+  and user0 count 18. This is concrete evidence that the checked-in
+  candidate preloader output is stale relative to the saved Qsys and is
+  consistent with the assembler's request to update the preloader. It does
+  not prove which stale file triggered the assembler warning.
+- The candidate's generated SDRAM preloader header and the source-built
+  image's U-Boot QTS `sdram_config.h` agree on DDR3, 32-bit interface, x8
+  devices, 15/10/3 row/column/bank geometry, one chip-select, CL/WL 7, and
+  the controller timing values (including tRFC 120, tREFI 3120, tRCD/tRP
+  6, tRAS 14, and tFAW 15 in controller cycles). The current HPS handoff's
+  `emif.xml` reports matching 32-bit width, four DQS groups, geometry, and
+  CL/WL values. This is a useful static match for the DDR initialization
+  data; it does not identify the exact physical DDR part or prove training
+  on the board.
+- Comparing the 134 named pin-mux fields in the current HPS handoff with
+  the source-built image's U-Boot board QTS pinmux data, all pad-selection
+  values match. Four `*USEFPGA` flags differ: the current handoff has
+  `UART1USEFPGA`, `I2C2USEFPGA`, `I2C3USEFPGA`, and `SPIM0USEFPGA` at 0;
+  U-Boot QTS has them at 1. These are currently unused peripheral routes
+  in the candidate GUI. Their exact effect on unused interfaces/pads still
+  needs an SoC-specific review; record the mismatch rather than assuming it
+  is harmless.
+- PLL comparison is not a full match. The current handoff and image U-Boot
+  agree on the main and peripheral PLL multiplier settings and on the
+  exported user0 clock setup. The current handoff records
+  `sdram_pll_c5=4`, while
+  the image U-Boot QTS sets `S2FUSER2CLK_CNT=5`; the older candidate
+  preloader also had 4. The saved Qsys exposes only `h2f_user0_clock`, not
+  an H2F user2 clock interface, but the significance of this HPS clock
+  register difference has not been validated. Keep it as an open item.
+- The image's built DTB aliases `serial0` to HPS UART0 and sets
+  `stdout-path = "serial0:115200n8"`; the image boot script passes
+  `console=ttyS0,115200`. This agrees with the current candidate's UART0
+  HPS I/O Set 0 selection and intended J4 console ownership. The board's
+  actually running console configuration remains unknown without a live
+  Linux inspection.
+- The same image DTB has a generic FPGA region and FPGA manager node, but
+  the H2F, lightweight H2F, F2H, and F2SDRAM bridge nodes are all
+  `status = "disabled"`. It has no nodes for this candidate's
+  `sysid_qsys`, JTAG UART, LED PIO, switch/button PIO, or ILC. The image
+  does not load an overlay or this candidate's `.sof` in its boot script.
+  Therefore the existing DTB does not yet describe or expose these
+  candidate fabric peripherals to Linux. A future Linux-forwarded fabric
+  mailbox would need a deliberately enabled bridge and a matching device
+  description/software path; no register address or IRQ is allocated here.
+
+This comparison narrows the source-built image's likely compatibility with
+the candidate HPS setup, but does not close it. The stale preloader output,
+four unused-route flags, user2 clock difference, disabled bridge DT nodes,
+missing candidate-fabric nodes, absent final image/bitstream pairing, and
+unknown live Linux state remain blockers.
+
 ## Compatibility evidence still required
 
 Before claiming a bitstream/image pairing is compatible, gather all of the
