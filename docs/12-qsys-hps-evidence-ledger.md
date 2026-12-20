@@ -31,7 +31,7 @@ older doc only.
 | 14 | Decoded peripheral addresses | DTS absolute addresses: sysid `0xff201000` (8 B), jtag_uart `0xff202000` (8 B), led_pio `0xff203000` (16 B, width 7), dipsw_pio `0xff204000` (16 B), button_pio `0xff205000` (16 B), ILC `0xff230000` (0x100). Address Map local `mm_bridge_0.m0` ranges: sysid `0x0000_1000–0x0000_1007`; jtag_uart `0x0000_2000–0x0000_2007`; led_pio `0x0000_3000–0x0000_300f`; dipsw_pio `0x0000_4000–0x0000_400f`; button_pio `0x0000_5000–0x0000_500f`; ILC `0x0003_0000–0x0003_00ff` | `soc_system.dts` reg properties (stale); Platform Designer Address Map screenshot supplied by the user | DTS 2026-12-19 07:44 (stale); GUI 2026-12-20 | M | The DTS values are stale absolute addresses; the screenshot confirms the local Qsys ranges as displayed |
 | 15 | Interrupts fabric→HPS | `F2SINTERRUPT_Enable=true`; on `f2h_irq0`: `dipsw_pio` irqNumber **0**, `button_pio` **1**, `jtag_uart` **2** (GIC 40/41/42 in stale DTS); `ILC.irq` taps all three senders; `f2h_irq1` is unconnected | `soc_system.qsys` interrupt connections (`irqNumber` params); System Contents and Interrupts screenshots supplied by the user | 08:11; GUI 2026-12-20 | H | The selected `f2h_irq1` row is an unconnected Interrupt Receiver. No future sender has been added to test a specific connection |
 | 16 | Interrupts HPS→fabric | all `S2FINTERRUPT_*_Enable=false`, including `FPGAMANAGER`; every listed HPS-to-FPGA peripheral interrupt checkbox is unchecked in the supplied HPS Interrupts screenshot | `soc_system.qsys` hps_0 parameters; Platform Designer Interrupts screenshot supplied by the user | 08:11; GUI 2026-12-20 | H | — |
-| 17 | HPS clock configuration | `EOSC1=25.0 MHz`, `EOSC2=25.0 MHz`; both FPGA-to-HPS PLL reference clocks disabled; HPS-to-FPGA user0/user1/user2 clocks disabled (GUI frequency selections: 100/100/160 MHz); `S2FCLK_USER0CLK_Enable=false`, `S2FCLK_USER2CLK=4`, `S2FCLK_USER2CLK_Enable=false` | `soc_system.qsys` hps_0 parameters; Platform Designer HPS Clocks screenshots supplied by the user | 08:11; GUI 2026-12-20 | H | The output screenshot does not show whether “Use default MPU clock frequency” is checked. The `S2FCLK_USER2CLK=4` vs U-Boot `S2FUSER2CLK_CNT=5` mismatch noted in docs/10 remains unresolved |
+| 17 | HPS clock configuration | `EOSC1=25.0 MHz`, `EOSC2=25.0 MHz`; both FPGA-to-HPS PLL reference clocks disabled; HPS-to-FPGA user0/user1/user2 clocks disabled (GUI frequency selections: 100/100/160 MHz); “Use default MPU clock frequency” checked at 800 MHz; `S2FCLK_USER0CLK_Enable=false`, `S2FCLK_USER2CLK=4`, `S2FCLK_USER2CLK_Enable=false` | `soc_system.qsys` hps_0 parameters; Platform Designer HPS Clocks screenshots supplied by the user | 08:11; GUI 2026-12-20 | H | The `S2FCLK_USER2CLK=4` vs U-Boot `S2FUSER2CLK_CNT=5` mismatch noted in docs/10 remains unresolved |
 | 18 | Reset routing | `F2SCLK_COLDRST/WARMRST/DBGRST_Enable=true` (FPGA→HPS reset requests enabled); `S2FCLK_COLDRST_Enable=false` (no dedicated HPS→FPGA cold-reset output); top-level: `hps_fpga_reset_n` net driven by `hps_0_h2f_reset_reset_n`, feeds `soc_system` reset and the JTAG reset pulse logic | `soc_system.qsys` params; `DE10_NANO_SoC_GHRD.v` lines 92, 193 | 08:11 / 07:44 | H | Reset behavior never tested on a board (docs/10) |
 | 19 | Fabric clock | `clk_0` 50 MHz (`50000000` Hz) → `f2h_axi_clock`, `f2h_sdram0_clock`, `h2f_axi_clock`, `h2f_lw_axi_clock` and all fabric slaves; top-level `clk_clk = FPGA_CLK1_50` (PIN_V11, 3.3-V LVTTL) | `soc_system.qsys` connections; QSF lines 14/17; top-level line 113; Platform Designer `clk_0` Parameters screenshot supplied by the user | 2026-12-19 08:11 / 08:48; GUI 2026-12-20 | H | — |
 | 20 | HPS handoff | `hps_isw_handoff/soc_system_hps_0/` written by fitter | file timestamps (emif.xml, hps.xml, sequencer_*) | 2026-12-19 09:08:46 | M | Pairing with source-built U-Boot SPL/QTS not verified (docs/10 items 2) |
@@ -194,17 +194,14 @@ port. The saved Qsys connects DIP switch, button, and JTAG UART senders to
 `f2h_irq0` at slots 0, 1, and 2, and has no sender connected to `f2h_irq1`.
 No future sender was added, so a specific new connection has not been tested.
 
-### Step 7 — Clocks page cross-check (partial screenshots received)
+### Step 7 — Clocks page cross-check (completed)
 
 The supplied **Input Clocks** screenshot shows EOSC1 and EOSC2 at 25.0 MHz
 and both FPGA-to-HPS PLL reference checkboxes unchecked. The **Output
-Clocks** screenshot shows HPS-to-FPGA user0, user1, and user2 clock enables
+Clocks** screenshots show “Use default MPU clock frequency” checked, with a
+default of 800 MHz. HPS-to-FPGA user0, user1, and user2 clock enables are
 unchecked; their displayed frequency selections are 100, 100, and 160 MHz.
-It does not show whether “Use default MPU clock frequency” is checked.
-
-**Still to confirm:** scroll to the top of **Output Clocks** and report
-whether “Use default MPU clock frequency” is checked. No clock settings
-need to be changed or saved.
+No clock settings were changed or saved.
 
 ### Step 8 — Close without saving
 
@@ -250,22 +247,19 @@ HPS-reachable, in the working copy:
 1. Why the declared top-level entity `DE10_NANO_SoC_GHRD` resolved in the
    reported compile despite `DE10_NANO_SoC_GHRD.v` being absent from the
    Project Navigator Files view and the explicit QSF source assignments.
-2. Step-7 observation: whether “Use default MPU clock frequency” is checked
-   in the Output Clocks page; the submitted screenshot shows user0/user1/
-   user2 clock enables unchecked.
-3. The dirty-title (`soc_system.qsys*`) cause from docs/10.
-4. Physical DDR part on the DE10-Nano (board documentation; project says
+2. The dirty-title (`soc_system.qsys*`) cause from docs/10.
+3. Physical DDR part on the DE10-Nano (board documentation; project says
    `MISSING_MODEL`) and whether Altera-default board settings are acceptable
    or DE10-Nano trace values are required.
-5. Regenerated handoff vs the source-built image's U-Boot SPL/QTS values
+4. Regenerated handoff vs the source-built image's U-Boot SPL/QTS values
    (docs/10 items 1–2) — after any generation.
-6. Device-tree path: the image DTB has all bridge nodes disabled and no
+5. Device-tree path: the image DTB has all bridge nodes disabled and no
    nodes for the candidate fabric peripherals; the Linux description for
    the RAM window (UIO or driver) is not designed yet.
-7. dpram adapter decisions: data width (32 fits the lw bridge today), RAM
+6. dpram adapter decisions: data width (32 fits the lw bridge today), RAM
     size/window, and the M10K inference / read-during-write mode choice
     (docs/11: inference unverified on Quartus).
-8. A later, explicitly authorized board session (SSH, not serial-console
+7. A later, explicitly authorized board session (SSH, not serial-console
     work): kernel/DTB, `/proc/cmdline`, UART0 console, DDR operation —
     none attempted yet.
 
