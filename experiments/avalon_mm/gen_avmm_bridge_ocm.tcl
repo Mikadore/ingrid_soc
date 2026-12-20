@@ -3,10 +3,14 @@
 # Exports the bridge slave as `s0` (full Avalon-MM: read/write/waitrequest/
 # readdatavalid/byteenable/burstcount) — the interface cocotbext-avalon drives.
 #
-# Usage (from repo root, with Quartus on PATH):
+# This file is the checked-in declaration; every generated artifact (the .qsys
+# and the generated simulation HDL) lands under build/avalon_mm/gen/ and is
+# git-ignored. Run from the repo root with Quartus on PATH:
+#
+#   mkdir -p build/avalon_mm/gen
 #   qsys-script --script=experiments/avalon_mm/gen_avmm_bridge_ocm.tcl
-#   qsys-generate experiments/avalon_mm/gen/avmm_bridge_ocm.qsys \
-#     --simulation=VERILOG --output-directory=experiments/avalon_mm/gen/avmm_bridge_ocm
+#   qsys-generate build/avalon_mm/gen/avmm_bridge_ocm.qsys \
+#     --simulation=VERILOG --output-directory=build/avalon_mm/gen/avmm_bridge_ocm
 package require -exact qsys 25.1
 create_system {avmm_bridge_ocm}
 set_project_property DEVICE_FAMILY {Cyclone V}
@@ -69,4 +73,4 @@ set_interface_property reset EXPORT_OF {clk_0.clk_in_reset}
 add_interface s0 avalon slave
 set_interface_property s0 EXPORT_OF {bridge.s0}
 
-save_system {experiments/avalon_mm/gen/avmm_bridge_ocm.qsys}
+save_system {build/avalon_mm/gen/avmm_bridge_ocm.qsys}
