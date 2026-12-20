@@ -233,9 +233,13 @@ interface to a JTAG Avalon master. The saved Qsys connections show:
   `f2sdram_only_master` connects to HPS `f2h_sdram0_data` (256-bit setting).
   These are present as debug/test access paths, not as the Ingrid core's
   memory interface.
-- The Qsys `clk_0.clk` reset input is external. Its associated reset fans
-  out to the fabric bridge, PIO, JTAG UART, System ID, interrupt monitor,
-  and JTAG masters. On the HPS FPGA Interfaces page, the dedicated
+- The System Contents view confirms `clk_0.clk_in` is exported as system
+  clock `clk`, and `clk_0.clk_in_reset` is exported as system reset `reset`.
+  The clock source produces `clk` and `clk_reset`; Qsys fans `clk_reset` to
+  the fabric bridge, PIO, JTAG UART, System ID, interrupt monitor, and JTAG
+  masters. The top-level connects `clk` to `FPGA_CLK1_50` and `reset_reset_n`
+  to `hps_fpga_reset_n`; that same net is driven by the HPS `h2f_reset`
+  output. On the HPS FPGA Interfaces page, the dedicated
   HPS-to-FPGA cold-reset output and HPS warm-reset handshake are unchecked;
   FPGA-to-HPS cold-, warm-, and debug-reset requests are checked. Qsys
   exports the active-low `hps_0_h2f_reset_reset_n` output and all three
