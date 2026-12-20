@@ -128,6 +128,18 @@ def project(root: Path) -> ProjectConfig:
             (_P("rtl/ingrid/ingrid_dpram.sv"),),
             "ingrid_dpram",
         ),
+        # Avalon-MM slave adapter for one dpram port B: standalone protocol
+        # converter + dpram wiring top (docs/11-dpram.md). The dpram file
+        # must come first (the wiring top instantiates it).
+        "ingrid_dpram_avalon": FileSet(
+            "ingrid_dpram_avalon",
+            "Avalon-MM slave adapter for one dpram port B (docs/11-dpram.md)",
+            (
+                _P("rtl/ingrid/ingrid_dpram.sv"),
+                _P("rtl/ingrid/ingrid_dpram_avalon.sv"),
+            ),
+            "ingrid_dpram_avalon",
+        ),
         # Generated Spade core-shell HDL, built by Swim before Bender emits its flist.
         "ingrid_spade_core": FileSet(
             "ingrid_spade_core",
@@ -219,6 +231,7 @@ def project(root: Path) -> ProjectConfig:
             ("test_rv64_alu", "ingrid_alu"),
             ("test_rv64_decode", "ingrid_decode"),
             ("test_ingrid_dpram", "ingrid_dpram"),
+            ("test_ingrid_dpram_avalon", "ingrid_dpram_avalon"),
             ("test_ingrid_core_slot", "ingrid_core_slot"),
         ),
         # Expected-failure runs: conditions the RTL boundary check must flag
