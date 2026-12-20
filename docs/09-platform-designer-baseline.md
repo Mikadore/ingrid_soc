@@ -186,6 +186,33 @@ interface to a JTAG Avalon master. The saved Qsys connections show:
   Do not reuse or assign a new IRQ until the current HPS interrupt bus and
   connection are inspected in Platform Designer.
 
+### HPS peripheral interrupt exports
+
+The HPS-to-FPGA interrupt page inspected in the GUI shows the HPS peripheral
+interrupt export checkboxes unchecked, including “Enable FPGA manager
+interrupt.” The saved Qsys parameters agree: all `S2FINTERRUPT_*_Enable`
+values are false.
+
+These are **HPS-to-FPGA** event signals. In particular,
+`Enable FPGA manager interrupt` exposes the HPS FPGA manager's interrupt to
+logic in the FPGA fabric (`h2f_fpga_man_interrupt`). It is not the fabric-to-
+HPS/Linux interrupt route. The opposite direction is the existing
+`f2h_irq0`/`f2h_irq1` receiver interfaces.
+
+The current source-built Linux image enables the SoCFPGA FPGA manager driver.
+Its SoC device tree supplies the HPS manager's GIC interrupt (`<0 175 4>`),
+and the driver obtains that platform IRQ and requests it directly. Exporting
+the same event to FPGA logic is not needed for Linux to use the manager; it
+would matter only if a fabric block needs to react to manager events as an
+input. Keep it disabled in this baseline. Revisit only if that specific
+fabric-side behavior is designed.
+
+The Cyclone V HPS reference manual lists FPGA manager interrupt under the
+HPS-to-FPGA interrupt interface and distinguishes it from the FPGA-to-HPS
+`f2h_irq0`/`f2h_irq1` interfaces ([interrupt interface table](https://docs.altera.com/r/docs/683126/21.2/cyclone-v-hard-processor-system-technical-reference-manual/interrupts?tocId=n6vhD~_nbP4KYcBYHSzMWg)).
+The manager's monitor block separately generates interrupts to the MPU/GIC
+([FPGA Manager functional description](https://www.intel.com/programmable/technical-pdfs/683126.pdf#page=101)).
+
 | Component | Purpose in this candidate | H2F lightweight offset |
 | --- | --- | ---: |
 | `sysid_qsys` | Readable system ID/revision check | `0x1000` |
