@@ -211,6 +211,18 @@ The HPS handoff marks the full H2F AXI master, lightweight H2F AXI master,
 and F2H AXI slave as used. The Qsys system also routes the F2SDRAM0 data
 interface to a JTAG Avalon master. The saved Qsys connections show:
 
+- The HPS FPGA Interfaces page shows FPGA-to-HPS AXI width 64 bits,
+  HPS-to-FPGA AXI width 64 bits, and lightweight HPS-to-FPGA AXI width
+  32 bits. It lists one FPGA-to-HPS SDRAM port, `f2h_sdram0`, as bidirectional
+  Avalon-MM, 256 bits wide. Qsys records `F2SDRAM_Width=256`; the handoff
+  marks its command, read, and write paths used (`F2SDRAM_COMMAND_PORT_USED=0x1`,
+  `F2SDRAM_READ_PORT_USED=0xF`, `F2SDRAM_WRITE_PORT_USED=0xF`).
+- Of the General FPGA Interfaces shown, only System Trace Macrocell
+  hardware events are enabled (`STM_Enable=true`); MPU standby/event,
+  general-purpose, Debug APB, CTI, Trace Port, boot-from-FPGA, and HLGPI
+  interfaces are unchecked or unavailable.
+- The visible DMA peripheral request IDs 0–5 are set to `No`; request rows
+  outside the captured viewport remain uninspected.
 - HPS `h2f_lw_axi_master` → `mm_bridge_0.s0`, then the bridge's Avalon-MM
   master reaches the existing slaves below. This is the current HPS-to-
   fabric control path.
@@ -223,9 +235,15 @@ interface to a JTAG Avalon master. The saved Qsys connections show:
   memory interface.
 - The Qsys `clk_0.clk` reset input is external. Its associated reset fans
   out to the fabric bridge, PIO, JTAG UART, System ID, interrupt monitor,
-  and JTAG masters. HPS `h2f_reset` is exported; HPS cold-, warm-, and
-  debug-reset request inputs are also exported. Their polarity and board
-  reset sequencing still need GUI inspection.
+  and JTAG masters. On the HPS FPGA Interfaces page, the dedicated
+  HPS-to-FPGA cold-reset output and HPS warm-reset handshake are unchecked;
+  FPGA-to-HPS cold-, warm-, and debug-reset requests are checked. Qsys
+  exports the active-low `hps_0_h2f_reset_reset_n` output and all three
+  active-low `hps_0_f2h_*_reset_req_reset_n` inputs. The DE10 top-level
+  connects the HPS reset output to `hps_fpga_reset_n`. Its JTAG source/probe
+  reset controls generate cold, warm, and debug pulses on `fpga_clk_50`,
+  then drive the request inputs with the inverted pulses. This documents
+  the candidate wiring; reset behavior has not been tested on a board.
 - The HPS `f2h_irq0` connection is used by the existing peripherals.
   Qsys assigns dipswitch PIO IRQ slot 0, button PIO slot 1, and JTAG UART
   slot 2; the `ILC` component is the interrupt-latency monitor. The older
@@ -234,6 +252,12 @@ interface to a JTAG Avalon master. The saved Qsys connections show:
   connection are inspected in Platform Designer.
 
 ### HPS peripheral interrupt exports
+
+The global “Enable FPGA-to-HPS Interrupts” option is checked, and saved Qsys
+sets `F2SINTERRUPT_Enable=true`. This enables the FPGA interrupt receiver
+interfaces `f2h_irq0` and `f2h_irq1` toward the HPS MPU ([Cyclone V HPS TRM](https://docs.altera.com/r/docs/683126/21.2/cyclone-v-hard-processor-system-technical-reference-manual/interrupts?tocId=n6vhD~_nbP4KYcBYHSzMWg)).
+The existing peripheral IRQ connections are described above; this global
+enable does not make unconnected IRQ slots available for reassignment.
 
 The HPS-to-FPGA interrupt page inspected in the GUI shows the HPS peripheral
 interrupt export checkboxes unchecked, including “Enable FPGA manager
