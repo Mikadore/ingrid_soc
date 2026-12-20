@@ -74,7 +74,7 @@ uv run ingrid test-hardware   # planned; reports blockers, does nothing
     the root, Spade sources under `src/`); `swim` compiles it to
     `build/spade.sv`; Bender then provides the generated module to the
     standard Cocotb runner. This checks the Spade-to-Verilog-to-Cocotb path
-    and the named core-slot ports, not CPU behavior. It stays separate from
+    and the Avalon-MM host ports on the idle shell. It stays separate from
     `smoke` until there is a real core.
   - `hps` — native Zig HPS CLI fixture tests.
   - `all` (default) — lint + smoke + sw + hps.
@@ -222,7 +222,8 @@ The first image configuration is decided and implemented:
   RAM base at zero.
 - `boot.scr` (generated from the typed config, wrapped by `mkimage -T script`)
   loads `zImage` + the kernel DTB (`socfpga_cyclone5_de10nano.dtb`) and boots
-  with `console=ttyS0,115200 root=/dev/mmcblk0p3 rootwait rw`.
+  with `root=/dev/mmcblk0p3 rootwait rw`. The current image uses SSH
+  after network bring-up. U-Boot retains the early serial console.
 - The DE10-Nano defconfig leaves `CONFIG_USE_BOOTCOMMAND` unset, so the
   compiled default environment has no `bootcmd`; when the saved environment has
   a bad CRC U-Boot falls back to those defaults and stops at its prompt. The
@@ -275,6 +276,8 @@ The earlier ext4 orphan-checksum panic came from a different card image; the
 card's root UUID and MBR partition ID matched the hardware-tested image only
 after it was rewritten.
 
+Those serial-login observations apply to earlier image candidates.
+
 This follows the useful sequence in
 [Zangman's U-Boot guide](https://github.com/zangman/de10-nano/blob/master/docs/Building-the-Universal-Bootloader-U-Boot.md)
 and [SD-card image guide](https://github.com/zangman/de10-nano/blob/master/docs/Building-the-SD-Card-image.md): use the DE10-Nano defconfig, build the combined SPL/U-Boot
@@ -311,10 +314,8 @@ DNS and external APT access still need verification on the corrected image.
 4. First-boot credentials — `[image.credentials]` in `ingrid.local.toml`
    (git-ignored): `root_password_hash` (from `openssl passwd -6`) and/or
    `root_authorized_keys`.  The build **refuses** to produce an image
-   without them; there is no shared default password.  sshd policy follows
-   the mode (`prohibit-password` when keys are present), the serial console
-   (systemd getty on `console=ttyS0,115200`) uses Debian's `login` package and
-   the configured password hash.
+   without them. The image uses SSH for Linux access. Root SSH uses
+   `prohibit-password` when keys are present.
 
 ### What `ingrid build sd-image` produces
 
@@ -322,7 +323,7 @@ DNS and external APT access still need verification on the corrected image.
 (typed provenance: exact source commits, snapshot URL, package list, tool
 versions, layout).  Rootfs contents: minimal headless Debian (systemd, SSH,
 `apt`, `ca-certificates`, systemd-networkd DHCP with systemd-resolved DNS,
-serial getty, and the 6.18.68 kernel with its
+and the 6.18.68 kernel with its
 matching modules (`/lib/modules`, depmod'ed). The rootfs also includes
 i2c-tools/dtc/u-boot-tools/busybox for FPGA bring-up. Its APT source list
 points at deb.debian.org; package indexes are cleared during the build, so run

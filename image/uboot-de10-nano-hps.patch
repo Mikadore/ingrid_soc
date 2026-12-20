@@ -1,0 +1,30 @@
+From: Ingrid SoC project
+Subject: arm: socfpga: align DE10-Nano QTS with saved HPS handoff
+
+These QTS settings match the saved 2026-12-19 DE10-Nano GHRD HPS handoff
+(hps_isw_handoff/soc_system_hps_0). The candidate design does not export
+the SDR-PLL user2 or peripheral user1 clocks; the patch copies the handoff's
+recorded divider values so the SPL clock-manager writes match the generated
+design exactly. The four *USEFPGA flags match the handoff's unused routes.
+
+--- a/board/terasic/de10-nano/qts/pinmux_config.h
++++ b/board/terasic/de10-nano/qts/pinmux_config.h
+@@ -208 +208 @@
+-	1, /* UART1USEFPGA */
++	0, /* UART1USEFPGA */
+@@ -211,2 +211,2 @@
+-	1, /* I2C3USEFPGA */
+-	1, /* I2C2USEFPGA */
++	0, /* I2C3USEFPGA */
++	0, /* I2C2USEFPGA */
+@@ -216 +216 @@
+-	1 /* SPIM0USEFPGA */
++	0 /* SPIM0USEFPGA */
+--- a/board/terasic/de10-nano/qts/pll_config.h
++++ b/board/terasic/de10-nano/qts/pll_config.h
+@@ -37 +37 @@
+-#define CFG_HPS_PERPLLGRP_S2FUSER1CLK_CNT 19
++#define CFG_HPS_PERPLLGRP_S2FUSER1CLK_CNT 511
+@@ -56 +56 @@
+-#define CFG_HPS_SDRPLLGRP_S2FUSER2CLK_CNT 5
++#define CFG_HPS_SDRPLLGRP_S2FUSER2CLK_CNT 4

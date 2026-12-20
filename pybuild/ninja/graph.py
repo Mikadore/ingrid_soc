@@ -1103,6 +1103,7 @@ def _linux(
     # --- U-Boot --------------------------------------------------------------
     uboot_frag = k.uboot_config_fragment
     uboot_patch = k.uboot_source_patch
+    uboot_hps_patch = k.uboot_hps_patch
     uboot_config_cmd = _container_run(project, inv, [
         "bash", "-c",
         f"if patch --dry-run --reverse -p1 -d /work/{uboot.dest} "
@@ -1110,6 +1111,11 @@ def _linux(
         f"echo 'U-Boot SoCFPGA source fix already applied'; "
         f"else patch --batch --forward -p1 -d /work/{uboot.dest} "
         f"< /work/{uboot_patch}; fi && "
+        f"if patch --dry-run --reverse -p1 -d /work/{uboot.dest} "
+        f"< /work/{uboot_hps_patch} >/dev/null 2>&1; then "
+        f"echo 'DE10-Nano U-Boot HPS QTS patch already applied'; "
+        f"else patch --batch --forward -p1 -d /work/{uboot.dest} "
+        f"< /work/{uboot_hps_patch}; fi && "
         f"cd /work/{k.uboot_build_dir} && "
         f"make -f /work/{uboot.dest}/Makefile O=/work/{k.uboot_build_dir} ARCH=arm "
         f"CROSS_COMPILE={k.cross_prefix} {k.uboot_defconfig} && "
@@ -1121,7 +1127,7 @@ def _linux(
     edges.append(NinjaEdge(
         rule="UBOOT_CONFIG",
         outputs=(k.uboot_build_dir / ".config",),
-        implicit=(_source_stamp_path(uboot), uboot_frag, uboot_patch),
+        implicit=(_source_stamp_path(uboot), uboot_frag, uboot_patch, uboot_hps_patch),
         command=uboot_config_cmd,
         description=f"u-boot {k.uboot_defconfig} + fragment ({uboot_frag})",
         pool=POOL_KBUILD,
@@ -1130,7 +1136,7 @@ def _linux(
         rule="UBOOT_BUILD",
         outputs=(k.uboot_build_dir / k.uboot_target,),
         inputs=(k.uboot_build_dir / ".config",),
-        implicit=(_source_stamp_path(uboot), uboot_patch),
+        implicit=(_source_stamp_path(uboot), uboot_patch, uboot_hps_patch),
         command=make_cmd(uboot.dest, k.uboot_build_dir, k.uboot_target),
         description=f"u-boot {k.uboot_target} (SPL + U-Boot, SoC BootROM image)",
         pool=POOL_KBUILD,
@@ -1163,6 +1169,11 @@ def _linux(
 
     merge_cmd = _container_run(project, inv, [
         "bash", "-c",
+        f"if patch --dry-run --reverse -p1 -d /work/{linux.dest} "
+        f"< /work/{k.kernel_source_patch} >/dev/null 2>&1; then "
+        f"echo 'DE10-Nano Linux device-tree patch already applied'; "
+        f"else patch --batch --forward -p1 -d /work/{linux.dest} "
+        f"< /work/{k.kernel_source_patch}; fi && "
         f"cd /work/{k.kernel_build_dir} && "
         f"make -f /work/{linux.dest}/Makefile O=/work/{k.kernel_build_dir} ARCH=arm "
         f"CROSS_COMPILE={k.cross_prefix} {k.kernel_defconfig} && "
@@ -1174,7 +1185,7 @@ def _linux(
     edges.append(NinjaEdge(
         rule="KERNEL_CONFIG",
         outputs=(k.kernel_build_dir / ".config",),
-        implicit=(_source_stamp_path(linux), frag),
+        implicit=(_source_stamp_path(linux), frag, k.kernel_source_patch),
         command=merge_cmd,
         description=f"kernel {k.kernel_defconfig} + fragment ({frag})",
         pool=POOL_KBUILD,
@@ -1184,7 +1195,7 @@ def _linux(
         rule="KERNEL_BUILD",
         outputs=(k.kernel_build_dir / "arch/arm/boot/zImage", dtb_out),
         inputs=(k.kernel_build_dir / ".config",),
-        implicit=(_source_stamp_path(linux),),
+        implicit=(_source_stamp_path(linux), k.kernel_source_patch),
         # `dtbs` (not per-file targets): subdir DTBs have no top-level rule
         command=kern_make("zImage", "dtbs"),
         description="kernel zImage + socfpga_cyclone5_de10nano.dtb",
@@ -1196,7 +1207,7 @@ def _linux(
         rule="KERNEL_MODULES",
         outputs=(k.modules_dir / "modules.ok",),
         inputs=(k.kernel_build_dir / ".config",),
-        implicit=(_source_stamp_path(linux),),
+        implicit=(_source_stamp_path(linux), k.kernel_source_patch),
         command=kern_make("modules") + " && " + _container_run(project, inv, [
             "bash", "-c",
             f"cd /work/{k.kernel_build_dir} && make -f /work/{linux.dest}/Makefile "
@@ -1274,7 +1285,7 @@ def _sd_image(
     if blockers:
         for name, desc, outs in (
             ("rootfs-bootstrap", f"Debian {img.debian.codename} armhf rootfs (pinned snapshot)", (str(tree),)),
-            ("rootfs-customize", "headless config: ssh, network, console, credentials, modules", (str(tree / ".customized"),)),
+            ("rootfs-customize", "headless config: ssh, network, credentials, modules", (str(tree / ".customized"),)),
             ("sd-image", "source-built SD-card image (never the factory image)", (str(img.image_file),)),
         ):
             results.append(TargetResult(name=name, group=TargetId.SD_IMAGE, description=desc,
@@ -1318,6 +1329,7 @@ def _sd_image(
     if creds.root_authorized_keys:
         creds_args += ["--authorized-keys", f"/work/{creds.root_authorized_keys}"]
     rbf = [f"--fpga-rbf", "/work/quartus/build/ingrid_smoke.rbf"] if img.include_fpga_rbf else []
+    console_args = ["--console", img.boot.console] if img.boot.console else []
 
     custom_cmd = _container_run(project, inv, [
         "bash", "image/sd/customize-rootfs.sh",
@@ -1327,7 +1339,7 @@ def _sd_image(
         "--boot-cmd", f"/work/build/image/boot.cmd",
         "--kernel-release", _kernel_release(project) or "unknown",
         "--hostname", img.boot.hostname,
-        "--console", img.boot.console,
+        *console_args,
         "--root-device", img.boot.root_device,
         "--boot-partition", img.boot.boot_partition,
         "--kernel-addr", img.boot.kernel_addr,
@@ -1404,7 +1416,7 @@ def _sd_image(
         ready=True, outputs=(str(img.rootfs_dir_stamp),), ninja_target="rootfs-bootstrap"))
     results.append(TargetResult(
         name="rootfs-customize", group=TargetId.SD_IMAGE,
-        description="headless config: ssh, networkd, serial console, credentials, modules, boot files",
+        description="headless config: ssh, networkd, credentials, modules, boot files",
         ready=True, outputs=(str(img.rootfs_custom_stamp),), ninja_target="rootfs"))
     results.append(TargetResult(
         name="sd-image", group=TargetId.SD_IMAGE,
@@ -1471,6 +1483,8 @@ def _write_image_info(project: ProjectConfig, inv) -> None:
         f"kernel defconfig: {k.kernel_defconfig} + {k.kernel_config_fragment}",
         f"uboot defconfig: {k.uboot_defconfig} + {k.uboot_config_fragment}",
         f"uboot source fix: {k.uboot_source_patch} (SoCFPGA raw MMC offset hook)",
+        f"uboot HPS QTS patch: {k.uboot_hps_patch} (saved DE10-Nano handoff)",
+        f"kernel board DT patch: {k.kernel_source_patch} (DE10-Nano lightweight H2F bridge)",
         "",
         "[debian]",
         f"codename: {img.debian.codename} ({img.debian.release_version} stable at pin time)",
@@ -1486,7 +1500,7 @@ def _write_image_info(project: ProjectConfig, inv) -> None:
         "[image]",
         "layout: MBR; p1 0xa2 (raw u-boot-with-spl.sfp) + p2 FAT32 boot + p3 ext4 rootfs; first boot grows p3 and ext4 to the SD-card capacity",
         f"size: {img.layout.image_size_mib} MiB",
-        f"boot: console={img.boot.console} root={img.boot.root_device} "
+        f"boot: console={img.boot.console or 'disabled'} root={img.boot.root_device} "
         f"script={img.boot.boot_script} kernel-load={img.boot.kernel_addr} "
         f"fdt-load={img.boot.fdt_addr}",
         "autoboot: 2-second default delay, load mmc 0:2 0x02100000 boot.scr, source 0x02100000",
@@ -1497,12 +1511,14 @@ def _write_image_info(project: ProjectConfig, inv) -> None:
         "",
         "HARDWARE STATUS: predecessor image SHA-256 5ff7f97a25cad13bebad74d8c22d0ad3d5ae0b58dd5a0172a5533b4b7b535766",
         "reached Debian 13 multi-user.target and accepted SSH login. A later",
-        "candidate was flashed; serial root login worked and the first-boot service",
-        "expanded the card to a 59 GiB root filesystem. APT DNS failed because the",
+        "candidate was flashed and the first-boot service expanded the card to a",
+        "59 GiB root filesystem. APT DNS failed because the",
         "rootfs lacked systemd-resolved (split into its own Debian 13 package).",
         "The current source adds systemd-resolved and ca-certificates, and checks",
         "that the resolver unit, resolvectl, and CA bundle exist. DNS on the",
-        "rebuilt candidate still needs hardware retesting.",
+        "rebuilt candidate still needs hardware retesting. The current image has",
+        "no Linux serial console: access is SSH (U-Boot SPL/U-Boot still print on",
+        "HPS UART0 during early boot).",
     ]
     info_path = project.root / str(img.info_file)
     write_if_changed(info_path, "\n".join(lines) + "\n")

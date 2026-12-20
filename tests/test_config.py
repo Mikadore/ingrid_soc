@@ -171,8 +171,11 @@ class TestDecisions:
 
 
 class TestImagePackages:
-    def test_serial_getty_has_the_login_program_it_execs(self) -> None:
-        assert "login" in load_project(REPO_ROOT).image.packages.packages
+    def test_headless_access_uses_ssh(self) -> None:
+        image = load_project(REPO_ROOT).image
+        assert "openssh-server" in image.packages.packages
+        assert "login" not in image.packages.packages
+        assert image.boot.console is None
 
 
 class TestProject:
