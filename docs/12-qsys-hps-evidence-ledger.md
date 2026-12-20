@@ -25,10 +25,10 @@ older doc only.
 | 8 | Saved-system components (all v25.1) | `clk_0` (clock_source), `hps_0` (altera_hps), `mm_bridge_0` (altera_avalon_mm_bridge), `sysid_qsys`, `jtag_uart`, `led_pio`, `dipsw_pio`, `button_pio` (altera_avalon_pio), `ILC` (interrupt_latency_counter), `fpga_only_master`, `hps_only_master`, `f2sdram_only_master` (altera_jtag_avalon_master) | `soc_system.qsys` | 08:11 | H | — |
 | 9 | DDR geometry | `MEM_DQ_WIDTH=32`, `MEM_ROW_ADDR_WIDTH=15`, `MEM_COL_ADDR_WIDTH=10`, `MEM_BANKADDR_WIDTH=3`, `MEM_CS_WIDTH=1`, `MEM_CK_WIDTH=1` | `soc_system.qsys` hps_0 parameters | 08:11 | H | Physical part unknown: `MEM_DEVICE=MISSING_MODEL`, `MEM_VENDOR=Other` (docs/10, GUI-confirmed). Not to be inferred |
 | 10 | DDR I/O standard | `SSTL-15 CLASS I` on all `HPS_DDR3_*` pins | QSF `set_instance_assignment … -tag __hps_sdram_p0` | 08:48 | H | Board-specific trace delays/skew: Altera defaults in use (docs/10) — not DE10-Nano-measured |
-| 11 | Bridge enables/widths | `S2F_Width=2` (64-bit H2F AXI), `LWH2F_Enable=true` (32-bit lw), `F2S_Width=2` (64-bit F2H), `F2SDRAM_Width=256` (one F2SDRAM0 port) | `soc_system.qsys` hps_0 parameters | 08:11 | H | GUI re-check of widths planned (step 4 below) |
-| 12 | Current bridge connections | `hps_0.h2f_lw_axi_master → mm_bridge_0.s0`; `mm_bridge_0.m0 → sysid_qsys/jtag_uart/led_pio/dipsw_pio/button_pio/ILC`. **No connection from `hps_0.h2f_axi_master`.** `hps_only_master.master → hps_0.f2h_axi_slave`; `f2sdram_only_master.master → hps_0.f2h_sdram0_data` (JTAG debug paths) | `soc_system.qsys` connections | 08:11 | H | Full-H2F reach into fabric: currently **none** — any Ingrid fabric attach starts from `mm_bridge_0.m0` or a new connection from `h2f_axi_master` |
-| 13 | Fabric bridge window | lw H2F: HPS-side `0xff200000` span `0x200000` (DTS bridge node `axi_h2f_lw`); full H2F `0xc0000000` span `0x20000000` (`axi_h2f`); Qsys-side `mm_bridge_0` `SYSINFO_ADDR_WIDTH=18` = **256 KiB** fabric window, `DATA_WIDTH=32`, `MAX_BURST_SIZE=1`, `USE_RESPONSE=0`, `USE_AUTO_ADDRESS_WIDTH=1` | `soc_system.dts` lines 93–98 (stale export); `soc_system.qsys` mm_bridge_0 params | DTS 2026-12-19 **07:44 (stale, predates 08:11 qsys)**; qsys 08:11 | M | F2H AXI slave address span: not present in the DTS; needs GUI observation (step 5) |
-| 14 | Decoded peripheral addresses (stale DTS, consistent with qsys auto-address) | sysid `0xff201000` (8 B); jtag_uart `0xff202000` (8 B); led_pio `0xff203000` (16 B, width 7); dipsw_pio `0xff204000` (16 B); button_pio `0xff205000` (16 B); ILC `0xff230000` (0x100) | `soc_system.dts` reg properties | 07:44 (stale) | M | Re-derive from the live Address Map in Platform Designer (step 4), not from the stale DTS |
+| 11 | Bridge enables/widths | `S2F_Width=2` (64-bit H2F AXI), `LWH2F_Enable=true` (32-bit lw), `F2S_Width=2` (64-bit F2H), `F2SDRAM_Width=256` (one F2SDRAM0 port) | `soc_system.qsys` hps_0 parameters | 08:11 | H | GUI re-check of widths planned (step 6 below) |
+| 12 | Current bridge connections | `hps_0.h2f_lw_axi_master → mm_bridge_0.s0`; `mm_bridge_0.m0 → sysid_qsys/jtag_uart/led_pio/dipsw_pio/button_pio/ILC`. **No connection from `hps_0.h2f_axi_master`.** `hps_only_master.master → hps_0.f2h_axi_slave`; `f2sdram_only_master.master → hps_0.f2h_sdram0_data` (JTAG debug paths) | `soc_system.qsys` connections; Platform Designer Address Map screenshot supplied by the user | 08:11; GUI 2026-12-20 | H | Full-H2F reach into fabric: currently **none** — any Ingrid fabric attach starts from `mm_bridge_0.m0` or a new connection from `h2f_axi_master` |
+| 13 | Fabric bridge window | lw H2F: HPS-side `0xff200000` span `0x200000` (DTS bridge node `axi_h2f_lw`); full H2F `0xc0000000` span `0x20000000` (`axi_h2f`); Qsys-side `mm_bridge_0` `SYSINFO_ADDR_WIDTH=18` = **256 KiB**; the Address Map shows `mm_bridge_0.s0` at `0x0000_0000–0x0003_ffff` and `hps_0.f2h_axi_slave` at `0x0000_0000–0xffff_ffff` | `soc_system.dts` lines 93–98 (stale export); `soc_system.qsys` mm_bridge_0 params; Platform Designer Address Map screenshot supplied by the user | DTS 2026-12-19 **07:44 (stale, predates 08:11 qsys)**; qsys 08:11; GUI 2026-12-20 | M | The GUI confirms the local Qsys windows; HPS-side physical bridge bases/spans still rely on the stale DTS export |
+| 14 | Decoded peripheral addresses | DTS absolute addresses: sysid `0xff201000` (8 B), jtag_uart `0xff202000` (8 B), led_pio `0xff203000` (16 B, width 7), dipsw_pio `0xff204000` (16 B), button_pio `0xff205000` (16 B), ILC `0xff230000` (0x100). Address Map local `mm_bridge_0.m0` ranges: sysid `0x0000_1000–0x0000_1007`; jtag_uart `0x0000_2000–0x0000_2007`; led_pio `0x0000_3000–0x0000_300f`; dipsw_pio `0x0000_4000–0x0000_400f`; button_pio `0x0000_5000–0x0000_500f`; ILC `0x0003_0000–0x0003_00ff` | `soc_system.dts` reg properties (stale); Platform Designer Address Map screenshot supplied by the user | DTS 2026-12-19 07:44 (stale); GUI 2026-12-20 | M | The DTS values are stale absolute addresses; the screenshot confirms the local Qsys ranges as displayed |
 | 15 | Interrupts fabric→HPS | `F2SINTERRUPT_Enable=true`; on `f2h_irq0`: `dipsw_pio` irqNumber **0**, `button_pio` **1**, `jtag_uart` **2** (GIC 40/41/42 in stale DTS); `ILC.irq` taps all three senders; `f2h_irq1` has **no connections** | `soc_system.qsys` interrupt connections (`irqNumber` params) | 08:11 | H | `f2h_irq1` availability for a new peripheral: confirm in the HPS interrupt settings page (step 6) |
 | 16 | Interrupts HPS→fabric | all `S2FINTERRUPT_*_Enable=false`, incl. `FPGAMANAGER` | `soc_system.qsys` hps_0 parameters | 08:11 | H | none — keep disabled |
 | 17 | HPS output clock to fabric | `S2FCLK_USER0CLK_Enable=false` → **`h2f_user0_clock` is NOT enabled** (settles the docs/10 open item); `S2FCLK_USER2CLK=4`, `S2FCLK_USER2CLK_Enable=false` | `soc_system.qsys` hps_0 parameters | 08:11 | H | The `S2FCLK_USER2CLK=4` vs U-Boot `S2FUSER2CLK_CNT=5` mismatch noted in docs/10: parameter value matches the handoff side; significance still open |
@@ -147,25 +147,38 @@ detail pane.
 HPS Details pane shows “Arria V/Cyclone V Hard Processor System,” Name
 `altera_hps`, Version `25.1`. These confirm rows 7 and 19 from the GUI side.
 
-### Step 4 — Address map (the authoritative one)
+### Step 4 — Address map (completed)
 
 With System Contents open, use the **Address Map** table (View → Address
 Map, or the Address Map tab). It shows each Avalon master and the base/span
 of every connected slave.
 
-**Ask me for:** the full row set under the `mm_bridge_0.m0` master (slave
-name, base, end/span), plus the row for `hps_only_master` and
-`f2sdram_only_master`. This replaces the stale-DTS addresses in row 14 with
-the live values and gives us the F2H span for row 13.
+**Observed in the supplied screenshot:** the `mm_bridge_0.m0` rows show:
 
-### Step 5 — F2H AXI slave span
+| Slave | Base | End | Inclusive span |
+|---|---:|---:|---:|
+| `ILC.avalon_slave` | `0x0003_0000` | `0x0003_00ff` | `0x100` |
+| `button_pio.s1` | `0x0000_5000` | `0x0000_500f` | `0x10` |
+| `dipsw_pio.s1` | `0x0000_4000` | `0x0000_400f` | `0x10` |
+| `jtag_uart.avalon_jtag_slave` | `0x0000_2000` | `0x0000_2007` | `0x8` |
+| `led_pio.s1` | `0x0000_3000` | `0x0000_300f` | `0x10` |
+| `sysid_qsys.control_slave` | `0x0000_1000` | `0x0000_1007` | `0x8` |
+
+The same map shows `mm_bridge_0.s0` under `hps_0.h2f_lw_axi_master` at
+`0x0000_0000–0x0003_ffff` (inclusive span `0x40000`, 256 KiB),
+`hps_0.f2h_axi_slave` under `hps_only_master.master` at
+`0x0000_0000–0xffff_ffff` (4 GiB), and `hps_0.f2h_sdram0_data` under
+`f2sdram_only_master.master` at `0x0000_0000–0xffff_ffff` (4 GiB).
+`hps_0.h2f_axi_master` has no mapped target in the screenshot.
+
+### Step 5 — F2H AXI slave span (completed from Step 4 screenshot)
 
 Click the `hps_0.f2h_axi_slave` interface in System Contents and read its
 address width/span from the detail pane (and the Address Map row from step
 4 if present).
 
-**Ask me for:** the `f2h_axi_slave` span and its connected master. This
-closes the one address window we have no file evidence for.
+The Step 4 screenshot shows `hps_0.f2h_axi_slave` connected to
+`hps_only_master.master` across `0x0000_0000–0xffff_ffff` (4 GiB).
 
 ### Step 6 — HPS interrupt settings
 
@@ -235,24 +248,23 @@ HPS-reachable, in the working copy:
 1. Why the declared top-level entity `DE10_NANO_SoC_GHRD` resolved in the
    reported compile despite `DE10_NANO_SoC_GHRD.v` being absent from the
    Project Navigator Files view and the explicit QSF source assignments.
-2. Step-4/5 observations: live address map including the `f2h_axi_slave`
-   span (no file evidence exists).
-3. Step-6 observation: `f2h_irq1` availability for a future peripheral.
-4. Step-7 observation: GUI state of the user0 clock enable vs the saved
+2. Step-6 observations: GUI bridge-width values and `f2h_irq1` availability
+   for a future peripheral.
+3. Step-7 observation: GUI state of the user0 clock enable vs the saved
    `S2FCLK_USER0CLK_Enable=false`.
-5. The dirty-title (`soc_system.qsys*`) cause from docs/10.
-6. Physical DDR part on the DE10-Nano (board documentation; project says
+4. The dirty-title (`soc_system.qsys*`) cause from docs/10.
+5. Physical DDR part on the DE10-Nano (board documentation; project says
    `MISSING_MODEL`) and whether Altera-default board settings are acceptable
    or DE10-Nano trace values are required.
-7. Regenerated handoff vs the source-built image's U-Boot SPL/QTS values
+6. Regenerated handoff vs the source-built image's U-Boot SPL/QTS values
    (docs/10 items 1–2) — after any generation.
-8. Device-tree path: the image DTB has all bridge nodes disabled and no
+7. Device-tree path: the image DTB has all bridge nodes disabled and no
    nodes for the candidate fabric peripherals; the Linux description for
    the RAM window (UIO or driver) is not designed yet.
-9. dpram adapter decisions: data width (32 fits the lw bridge today), RAM
+8. dpram adapter decisions: data width (32 fits the lw bridge today), RAM
     size/window, and the M10K inference / read-during-write mode choice
     (docs/11: inference unverified on Quartus).
-10. A later, explicitly authorized board session (SSH, not serial-console
+9. A later, explicitly authorized board session (SSH, not serial-console
     work): kernel/DTB, `/proc/cmdline`, UART0 console, DDR operation —
     none attempted yet.
 
