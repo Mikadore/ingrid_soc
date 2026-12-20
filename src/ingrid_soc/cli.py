@@ -68,6 +68,7 @@ class DoctorScope(enum.StrEnum):
     SOC = "soc"
     SPADE = "spade"
     FIRMWARE = "firmware"
+    HPS = "hps"
     LINUX = "linux"
     SD_IMAGE = "sd-image"
 
@@ -77,6 +78,7 @@ class GraphGroup(enum.StrEnum):
     SOC = "soc"
     SPADE = "spade"
     FIRMWARE = "firmware"
+    HPS = "hps"
     IMAGE = "image"
 
 
@@ -84,6 +86,7 @@ class TestSuite(enum.StrEnum):
     ALL = "all"
     SMOKE = "smoke"
     SPADE = "spade"
+    HPS = "hps"
     SW = "sw"
     LINT = "lint"
 
@@ -225,7 +228,7 @@ def doctor(
     wanted: list[TargetId]
     scopes = targets or [DoctorScope.ALL]
     if DoctorScope.ALL in scopes:
-        wanted = [TargetId.SOC, TargetId.SPADE, TargetId.FIRMWARE, TargetId.LINUX, TargetId.SD_IMAGE]
+        wanted = [TargetId.SOC, TargetId.SPADE, TargetId.FIRMWARE, TargetId.HPS, TargetId.LINUX, TargetId.SD_IMAGE]
     else:
         wanted = [TargetId(s.value) for s in scopes]
 
@@ -357,10 +360,12 @@ def test(
         aliases = [f"test-spade-{sim.value}"]
     elif suite is TestSuite.SW:
         aliases = ["test-sw"]
+    elif suite is TestSuite.HPS:
+        aliases = ["test-hps-zig"]
     elif suite is TestSuite.LINT:
         aliases = ["lint"]
     else:
-        aliases = [f"test-smoke-{sim.value}", "test-sw", "lint"]
+        aliases = [f"test-smoke-{sim.value}", "test-sw", "test-hps-zig", "lint"]
 
     if sim is SimChoice.QUESTA and any(a.startswith(("test-smoke-questa", "test-spade-questa")) for a in aliases):
         problems = sim_runner.check_questa_prereqs(inv)

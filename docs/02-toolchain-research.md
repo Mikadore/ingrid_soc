@@ -53,7 +53,7 @@ Legend: ✅ tested working · 🟡 partially tested · 📄 documented, untested
 | xPack riscv-none-elf-gcc 15.2.0-1, `-march=rv32i_zicsr -mabi=ilp32` | ✅ | ELF + dis + bin + hex; ELF runs under QEMU |
 | QEMU riscv32 (10.2.2) `-M virt -bios none` | ✅ | bare-metal hello executes and prints |
 | Podman container `ingrid-oss` (fedora 44: dnf verilator 5.046 + gcc-c++ + ninja + uv + xpack gcc + qemu) | ✅ | full `uv run ingrid test` passes in-container; native↔container alternation now works (container venv lives at `/opt/venv` via `UV_PROJECT_ENVIRONMENT`, and the runner wipes stale build dirs) |
-| Zig 0.17.1 cross → `arm-linux-gnueabihf -mcpu cortex_a9` (static musl) | ✅ | built `sw/deploy/build/ingrid-deploy`; same source builds+runs natively |
+| Zig 0.17.1 cross → `arm-linux-gnueabihf -mcpu cortex_a9` (static musl) | ✅ | built `build/hps/ingrid-hps`; the same source builds and runs natively |
 | cocotb 2.0.1 on Python ≥3.14 | ❌ | hard version cap (`requires-python >=3.12,<3.14` now pinned in pyproject.toml) |
 | Reusing host-generated `sim_build/` inside a container | ❌ | baked absolute paths; wipe `sim_build/` when switching host↔container |
 | Quartus Prime Lite 25.1std Linux install on Bazzite (Fedora 44) | ✅ | installed via SFX .run installers at `~/altera_lite/25.1std`; `quartus_sh --version` = 25.1std.0 Build 1129 |

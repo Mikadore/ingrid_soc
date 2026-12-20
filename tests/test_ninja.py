@@ -173,9 +173,10 @@ class TestGeneration:
             assert artifact in soc_line, artifact
         assert "build firmware: phony" in c
         fw_line = next(ln for ln in c.splitlines() if ln.startswith("build firmware: phony"))
-        for artifact in ("sw/hello/build/hello.elf", "sw/deploy/build/ingrid-deploy"):
-            assert artifact in fw_line, artifact
-        assert c.rstrip().endswith("default soc firmware") or "default soc firmware" in c
+        assert "sw/hello/build/hello.elf" in fw_line
+        hps_line = next(ln for ln in c.splitlines() if ln.startswith("build hps: phony"))
+        assert "build/hps/ingrid-hps" in hps_line
+        assert c.rstrip().endswith("default soc firmware hps") or "default soc firmware hps" in c
 
 
 class TestEscaping:
@@ -317,7 +318,28 @@ class TestRealNinjaParsesIt:
         )
         assert proc.returncode == 0, proc.stderr
         assert "riscv-none-elf-gcc" in proc.stdout
-        assert "zig build-exe" in proc.stdout
+
+    def test_ninja_dry_run_of_hps_cli(self, fake_repo: Path, fake_bin: Path, fake_home: Path) -> None:
+        """The HPS tool is a standalone Ninja build target."""
+        import os
+        import shutil
+
+        if shutil.which("ninja") is None:
+            pytest.skip("ninja not available")
+        (fake_bin / "ninja").unlink()
+        env = {"PATH": str(fake_bin) + os.pathsep + os.environ.get("PATH", ""), "HOME": str(fake_home)}
+        project = load_project(fake_repo)
+        graph_gen.generate(project, ToolInventory(root=fake_repo, env=dict(env)))
+        proc = subprocess.run(
+            ["ninja", "-f", "build/build.ninja", "-n", "-v", "hps"],
+            cwd=str(fake_repo),
+            capture_output=True,
+            text=True,
+            env={**env},
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert "zig build-exe src/hps/main.zig" in proc.stdout
+        assert "build/hps/ingrid-hps" in proc.stdout
 
 
 class TestBuiltImage:

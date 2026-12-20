@@ -2,17 +2,11 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
-// UIO Discovery CLI for HPS-to-FPGA communication.
+// Ingrid HPS command-line binary.
 //
-// Commands:
-//   ingrid-deploy uio list              - List all UIO devices
-//   ingrid-deploy uio show <name>       - Show device details
-//   ingrid-deploy uio plan <name> <map> - Dry-run access plan for a memory map
-//
-// Devices are discovered through sysfs (/sys/class/uio) instead of assuming a
-// hardcoded /dev/uioN node, and are matched by the name reported in sysfs.
-//
-// The sysfs root can be overridden via INGRID_SYSFS_ROOT for testing.
+// UIO commands inspect Linux's discovered HPS-to-FPGA devices without
+// assuming a fixed /dev/uioN index. The sysfs root can be selected with
+// --sysfs-root or INGRID_SYSFS_ROOT for fixture-based tests.
 
 pub const SYSFS_DEFAULT = "/sys";
 pub const ENV_SYSFS_ROOT = "INGRID_SYSFS_ROOT";
@@ -26,79 +20,165 @@ const READ_LIMIT: Io.Limit = .limited(4096);
 /// defensive sanity cap.
 const MAX_MAPS: usize = 64;
 
+const CliAction = union(enum) {
+    help,
+    uio_list,
+    uio_show: []const u8,
+    uio_plan: struct { device: []const u8, map_index: usize },
+};
+
+const CliArgs = struct {
+    sysfs_root: ?[]const u8 = null,
+    action: CliAction,
+};
+
+const CliParseError = error{
+    DuplicateOption,
+    InvalidMapIndex,
+    MissingCommand,
+    MissingDevice,
+    MissingMapIndex,
+    MissingOptionValue,
+    MissingSubcommand,
+    TooManyPositionals,
+    UnexpectedOption,
+    UnknownCommand,
+    UnknownOption,
+};
+
+fn parseErrorMessage(err: CliParseError) []const u8 {
+    return switch (err) {
+        CliParseError.DuplicateOption => "an option was supplied more than once",
+        CliParseError.InvalidMapIndex => "--map must be a non-negative integer",
+        CliParseError.MissingCommand => "provide a command (for example: uio list)",
+        CliParseError.MissingDevice => "this command requires --device NAME",
+        CliParseError.MissingMapIndex => "this command requires --map INDEX",
+        CliParseError.MissingOptionValue => "an option is missing its value",
+        CliParseError.MissingSubcommand => "uio requires a subcommand (list, show, plan)",
+        CliParseError.TooManyPositionals => "too many positional arguments",
+        CliParseError.UnexpectedOption => "an option is not valid for this command",
+        CliParseError.UnknownCommand => "unknown command or subcommand",
+        CliParseError.UnknownOption => "unknown option; use --help for usage",
+    };
+}
+
+/// Parses argv including argv[0]. Command names are positional; command
+/// parameters use named flags so the one binary can grow new HPS commands
+/// without making their arguments ambiguous.
+fn parseArgs(args: []const []const u8) CliParseError!CliArgs {
+    var positionals: [2][]const u8 = undefined;
+    var positional_count: usize = 0;
+    var sysfs_root: ?[]const u8 = null;
+    var device: ?[]const u8 = null;
+    var map_index: ?usize = null;
+    var i: usize = 1;
+
+    while (i < args.len) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
+            return .{ .sysfs_root = sysfs_root, .action = .help };
+        } else if (std.mem.eql(u8, arg, "--sysfs-root")) {
+            if (sysfs_root != null) return CliParseError.DuplicateOption;
+            i += 1;
+            if (i >= args.len or args[i].len == 0) return CliParseError.MissingOptionValue;
+            sysfs_root = args[i];
+        } else if (std.mem.eql(u8, arg, "--device")) {
+            if (device != null) return CliParseError.DuplicateOption;
+            i += 1;
+            if (i >= args.len or args[i].len == 0 or std.mem.startsWith(u8, args[i], "--")) {
+                return CliParseError.MissingOptionValue;
+            }
+            device = args[i];
+        } else if (std.mem.eql(u8, arg, "--map")) {
+            if (map_index != null) return CliParseError.DuplicateOption;
+            i += 1;
+            if (i >= args.len or args[i].len == 0 or std.mem.startsWith(u8, args[i], "--")) {
+                return CliParseError.MissingOptionValue;
+            }
+            map_index = std.fmt.parseInt(usize, args[i], 10) catch return CliParseError.InvalidMapIndex;
+        } else if (std.mem.startsWith(u8, arg, "-")) {
+            return CliParseError.UnknownOption;
+        } else {
+            if (positional_count == positionals.len) return CliParseError.TooManyPositionals;
+            positionals[positional_count] = arg;
+            positional_count += 1;
+        }
+        i += 1;
+    }
+
+    if (positional_count == 0) return CliParseError.MissingCommand;
+    if (!std.mem.eql(u8, positionals[0], "uio")) return CliParseError.UnknownCommand;
+    if (positional_count < 2) return CliParseError.MissingSubcommand;
+
+    const subcommand = positionals[1];
+    if (std.mem.eql(u8, subcommand, "list")) {
+        if (device != null or map_index != null) return CliParseError.UnexpectedOption;
+        return .{ .sysfs_root = sysfs_root, .action = .uio_list };
+    }
+    if (std.mem.eql(u8, subcommand, "show")) {
+        if (device == null) return CliParseError.MissingDevice;
+        if (map_index != null) return CliParseError.UnexpectedOption;
+        return .{ .sysfs_root = sysfs_root, .action = .{ .uio_show = device.? } };
+    }
+    if (std.mem.eql(u8, subcommand, "plan")) {
+        if (device == null) return CliParseError.MissingDevice;
+        if (map_index == null) return CliParseError.MissingMapIndex;
+        return .{
+            .sysfs_root = sysfs_root,
+            .action = .{ .uio_plan = .{ .device = device.?, .map_index = map_index.? } },
+        };
+    }
+    return CliParseError.UnknownCommand;
+}
+
 pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
     const gpa = init.gpa;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
 
-    if (args.len < 2) {
+    const parsed = parseArgs(args) catch |err| {
+        std.debug.print("Error: {s}\n\n", .{parseErrorMessage(err)});
+        _ = printUsage(io);
+        return 2;
+    };
+    if (std.meta.activeTag(parsed.action) == .help) {
         if (!printUsage(io)) return 1;
         return 0;
     }
 
-    const sysfs_root = init.environ_map.get(ENV_SYSFS_ROOT) orelse SYSFS_DEFAULT;
-
+    const sysfs_root = parsed.sysfs_root orelse init.environ_map.get(ENV_SYSFS_ROOT) orelse SYSFS_DEFAULT;
     var sysfs = Io.Dir.openDirAbsolute(io, sysfs_root, .{}) catch |err| {
         std.debug.print("Error: cannot open sysfs root '{s}': {t}\n", .{ sysfs_root, err });
         return 1;
     };
     defer sysfs.close(io);
 
-    if (std.mem.eql(u8, args[1], "uio")) {
-        if (args.len < 3) {
-            std.debug.print("Error: uio requires a subcommand (list, show, plan)\n", .{});
-            return 1;
-        }
-
-        if (std.mem.eql(u8, args[2], "list")) {
-            return cmdUioList(gpa, io, sysfs);
-        } else if (std.mem.eql(u8, args[2], "show")) {
-            if (args.len < 4) {
-                std.debug.print("Error: show requires a device name\n", .{});
-                return 1;
-            }
-            return cmdUioShow(gpa, io, sysfs, args[3]);
-        } else if (std.mem.eql(u8, args[2], "plan")) {
-            if (args.len < 5) {
-                std.debug.print("Error: plan requires a device name and a map index\n", .{});
-                return 1;
-            }
-            const map_idx = std.fmt.parseInt(usize, args[4], 10) catch {
-                std.debug.print("Error: map index must be a non-negative number\n", .{});
-                return 1;
-            };
-            return cmdUioPlan(gpa, io, sysfs, args[3], map_idx);
-        } else {
-            std.debug.print("Error: unknown uio subcommand '{s}'\n", .{args[2]});
-            return 1;
-        }
-    } else if (std.mem.eql(u8, args[1], "--help") or std.mem.eql(u8, args[1], "-h")) {
-        if (!printUsage(io)) return 1;
-        return 0;
-    } else {
-        std.debug.print("Error: unknown command '{s}'\n", .{args[1]});
-        return 1;
-    }
+    return switch (parsed.action) {
+        .help => 0,
+        .uio_list => cmdUioList(gpa, io, sysfs),
+        .uio_show => |name| cmdUioShow(gpa, io, sysfs, name),
+        .uio_plan => |plan| cmdUioPlan(gpa, io, sysfs, plan.device, plan.map_index),
+    };
 }
 
 fn printUsage(io: Io) bool {
     var buffer: [4096]u8 = undefined;
     var out = Io.File.stdout().writerStreaming(io, &buffer);
     out.interface.print(
-        \\ingrid-deploy - HPS userspace tooling for FPGA communication
+        \\ingrid-hps - HPS userspace command-line tool
         \\
-        \\Usage:
-        \\  ingrid-deploy uio list
-        \\  ingrid-deploy uio show <name>
-        \\  ingrid-deploy uio plan <name> <map-index>
+        \\Usage: ingrid-hps [--sysfs-root PATH] <command> [options]
         \\
-        \\Commands:
-        \\  uio list              List all UIO devices
-        \\  uio show <name>       Show details for the device matching name
-        \\  uio plan <name> <map> Show a dry-run access plan for a memory map
+        \\  uio list
+        \\  uio show --device NAME
+        \\  uio plan --device NAME --map INDEX
         \\
-        \\Environment:
-        \\  INGRID_SYSFS_ROOT     Override sysfs root (default: /sys)
+        \\Options:
+        \\  --sysfs-root PATH     Override sysfs root (default: /sys)
+        \\  -h, --help            Show this help and exit
+        \\
+        \\The INGRID_SYSFS_ROOT environment variable provides the same
+        \\sysfs-root override for fixture-based testing.
         \\
     , .{}) catch return false;
     out.end() catch return false;
@@ -774,4 +854,55 @@ test "mmapFileOffsetForMap multiplies the map index by the host page size" {
     // Host page size must never be zero, and the multiply must not overflow.
     try testing.expectError(UioError.MalformedData, mmapFileOffsetForMap(1, 0));
     try testing.expectError(UioError.MalformedData, mmapFileOffsetForMap(std.math.maxInt(usize), 4096));
+}
+
+test "CLI parses the UIO list command with a global sysfs flag" {
+    const parsed = try parseArgs(&.{ "ingrid-hps", "--sysfs-root", "/tmp/sys", "uio", "list" });
+    try testing.expectEqualStrings("/tmp/sys", parsed.sysfs_root.?);
+    try testing.expect(std.meta.activeTag(parsed.action) == .uio_list);
+}
+
+test "CLI parses device and map flags for UIO plan" {
+    const parsed = try parseArgs(&.{
+        "ingrid-hps",
+        "uio",
+        "plan",
+        "--device",
+        "mailbox",
+        "--map",
+        "2",
+    });
+    switch (parsed.action) {
+        .uio_plan => |plan| {
+            try testing.expectEqualStrings("mailbox", plan.device);
+            try testing.expectEqual(@as(usize, 2), plan.map_index);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "CLI requires named values for UIO commands" {
+    try testing.expectError(
+        CliParseError.MissingDevice,
+        parseArgs(&.{ "ingrid-hps", "uio", "show" }),
+    );
+    try testing.expectError(
+        CliParseError.MissingMapIndex,
+        parseArgs(&.{ "ingrid-hps", "uio", "plan", "--device", "mailbox" }),
+    );
+    try testing.expectError(
+        CliParseError.InvalidMapIndex,
+        parseArgs(&.{ "ingrid-hps", "uio", "plan", "--device", "mailbox", "--map", "last" }),
+    );
+}
+
+test "CLI rejects unknown flags and duplicate options" {
+    try testing.expectError(
+        CliParseError.UnknownOption,
+        parseArgs(&.{ "ingrid-hps", "uio", "list", "--mystery" }),
+    );
+    try testing.expectError(
+        CliParseError.DuplicateOption,
+        parseArgs(&.{ "ingrid-hps", "uio", "list", "--sysfs-root", "/sys", "--sysfs-root", "/tmp/sys" }),
+    );
 }

@@ -29,8 +29,9 @@
 - Keep Spade sources in `src/spade`; Ninja invokes the pinned Swim project and
   Bender consumes its generated SystemVerilog from the documented ignored
   `src/spade/build/` output. Keep Cocotb on the existing runner.
-- Keep HPS userspace tooling in Zig (`sw/deploy`). Do not replace its cross
-  build with the RISC-V GCC or the Linux image cross compiler.
+- Keep HPS userspace tooling in Zig under `src/hps`, built through the
+  existing Python/Ninja graph. Do not replace its cross-build with the RISC-V
+  GCC or the Linux image cross compiler.
 - Keep generated files under `build/` or other documented output directories.
   Edit their declarations or generators, not generated copies.
 
@@ -59,7 +60,7 @@
 - Keep cocotb tests runnable under Verilator and Questa. Questa remains
   license-gated; report that blocker instead of silently substituting another
   simulator.
-- Keep the existing Zig HPS userspace build and its host/native smoke path.
+- Keep the Zig HPS CLI cross-build and native fixture-test path.
 - Keep RTL source ordering explicit through Bender targets; package files
   must precede modules that import them.
 - A lint result is not functional verification. A built SD image and static

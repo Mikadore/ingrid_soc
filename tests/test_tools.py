@@ -137,6 +137,7 @@ class TestRequirements:
         assert vsim.found
         assert inv.requirement(ToolId.VSIM, TargetId.SOC).value == "optional"
         assert inv.requirement(ToolId.VERILATOR, TargetId.SOC).value == "required"
+        assert inv.requirement(ToolId.ZIG, TargetId.HPS).value == "required"
         # Arm DS / bare-metal cross compilers stay optional everywhere;
         # the arm-linux-gnueabihf GCC is the REQUIRED container toolchain.
         for tool in (ToolId.ARMCLANG, ToolId.ARM_NONE_EABI_GCC):

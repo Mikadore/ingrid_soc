@@ -31,10 +31,10 @@ in the CLI + generated Ninja targets, all validated on this host).
 
 ```
 uv run ingrid --help
-uv run ingrid doctor [--target soc|spade|firmware|linux|sd-image|all]
-uv run ingrid graph [soc|spade|firmware|image|all] [--list] [--no-generate]
-uv run ingrid build [soc|spade|firmware|linux|sd-image] [--dry-run] [-j N]
-uv run ingrid test [smoke|spade|sw|lint|all] [--sim verilator|questa]
+uv run ingrid doctor [--target soc|spade|firmware|hps|linux|sd-image|all]
+uv run ingrid graph [soc|spade|firmware|hps|image|all] [--list] [--no-generate]
+uv run ingrid build [soc|spade|firmware|hps|linux|sd-image] [--dry-run] [-j N]
+uv run ingrid test [smoke|spade|hps|sw|lint|all] [--sim verilator|questa]
 uv run ingrid sources list | status | fetch [--source NAME] [--dry-run]
 uv run ingrid deploy          # planned; reports blockers, does nothing
 uv run ingrid test-hardware   # planned; reports blockers, does nothing
@@ -72,7 +72,8 @@ uv run ingrid test-hardware   # planned; reports blockers, does nothing
     the generated module to the standard Cocotb runner. This checks the
     Spade-to-Verilog-to-Cocotb path and the named core-slot ports, not CPU
     behavior. It stays separate from `smoke` until there is a real core.
-  - `all` (default) — lint + smoke + sw.
+  - `hps` — native Zig HPS CLI fixture tests.
+  - `all` (default) — lint + smoke + sw + hps.
 - `sources fetch` is the **only** place sources are downloaded, always as
   pinned immutable refs (tags/commits; branch refs are refused by the
   configuration types). Dry-run supported.
@@ -159,9 +160,9 @@ optional for every target** — the documented flow does not require them.
   work can never run concurrently with itself.
 - Blocked targets are excluded from the manifest and surfaced through
   `ingrid graph` / the build commands.
-- Default Ninja targets: the ready group aliases (`soc`, `firmware`).
+- Default Ninja targets: the ready group aliases (`soc`, `firmware`, `hps`).
 
-Aliases: `soc`, `firmware`, `hello`, `deploy-tool`, `lint`,
+Aliases: `soc`, `firmware`, `hps`, `hello`, `test-hps-zig`, `lint`,
 `quartus-project`, `bitstream`, `rbf`, `test-smoke-verilator`,
 `test-smoke-questa`, `test-sw`, `register-map`.
 
@@ -382,8 +383,8 @@ Zig 0.17.1 (repo-local) was evaluated as the C cross toolchain for
 U-Boot/Linux.  Verdict (empirical, inside the pinned container):
 
 - sanity: `zig cc -target arm-linux-gnueabihf` compiles plain C to ARM
-  objects (verified); `zig build-exe` also builds the Zig-native HPS
-  userspace (sw/deploy, validated in v1).
+  objects (verified); `zig build-exe` also builds the Zig-native HPS CLI
+  (`src/hps`, validated in v1).
 - U-Boot attempt with `CROSS_COMPILE` pointing at a `zig cc` wrapper:
   kbuild's arch/arm Makefile passes `-march=armv7-a`/`-msoft-float`/
   `-mgeneral-regs-only` style flags; zig cc (clang-based, Zig-native CPU
@@ -394,7 +395,7 @@ U-Boot/Linux.  Verdict (empirical, inside the pinned container):
   flag-translation layer and upstream porting work** -- both trees are
   GCC/Clang-first.
 - Conclusion: `zig cc` stays available for the HPS userspace tooling
-  (Zig-native, sw/deploy); the Linux/U-Boot cross builds use the
+  (Zig-native, `src/hps`); the Linux/U-Boot cross builds use the
   container's Debian arm GCC 14.2.0.
 
 ## Package layout

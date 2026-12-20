@@ -165,14 +165,15 @@ class HelloConfig:
 
 
 @dataclass(frozen=True)
-class DeployToolConfig:
-    """HPS userspace cross-build (sw/deploy) -- preserved from build.sh."""
+class HpsToolConfig:
+    """Standalone HPS userspace CLI and its cross-build outputs."""
 
-    source: PurePosixPath = _P("sw/deploy/src/main.zig")
+    source: PurePosixPath = _P("src/hps/main.zig")
     target: str = "arm-linux-gnueabihf"
     mcpu: str = "cortex_a9"
     optimize: str = "ReleaseSmall"
-    out: PurePosixPath = _P("sw/deploy/build/ingrid-deploy")
+    out: PurePosixPath = _P("build/hps/ingrid-hps")
+    test_stamp: PurePosixPath = _P("build/test/hps-zig.stamp")
 
 
 @dataclass(frozen=True)
@@ -248,7 +249,7 @@ class ProjectConfig:
     platform: PlatformDesignerConfig = field(default_factory=PlatformDesignerConfig)
     sim: SimConfig = field(default_factory=SimConfig)
     hello: HelloConfig = field(default_factory=HelloConfig)
-    deploy: DeployToolConfig = field(default_factory=DeployToolConfig)
+    hps: HpsToolConfig = field(default_factory=HpsToolConfig)
     spade: SpadeConfig = field(default_factory=SpadeConfig)
     linux: LinuxFlowConfig = field(default_factory=LinuxFlowConfig)
     image: ImageConfig = field(default_factory=ImageConfig)
