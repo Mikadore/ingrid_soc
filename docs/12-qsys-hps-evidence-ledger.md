@@ -119,7 +119,7 @@ nested QIP contents, not additional top-level QSF source assignments.
 that it is absent from the Files view; it does not explain how a past compile
 resolved the declared top-level entity.
 
-### Step 2 — Open the system; capture migration state (screenshot received)
+### Step 2 — Open the system; capture migration state (completed)
 
 Double-click `soc_system.qsys` to open Platform Designer. Watch for any
 dialog (IP upgrade, migration, version mismatch) before the System Contents
@@ -133,8 +133,8 @@ migration or version dialog visible at capture time. The title bar has no
 
 The message pane shows 0 errors, 1 warning, and 7 informational messages.
 The warning reads “HPS model no longer supports simulation for HPS FPGA
-Bridges.” The screenshot does not establish whether a migration/version
-dialog appeared earlier while opening the system.
+Bridges.” The user confirmed that no upgrade, migration, or version dialog
+appeared before this view loaded.
 
 ### Step 3 — System Contents: clock and HPS row
 
@@ -233,28 +233,26 @@ HPS-reachable, in the working copy:
 1. Why the declared top-level entity `DE10_NANO_SoC_GHRD` resolved in the
    reported compile despite `DE10_NANO_SoC_GHRD.v` being absent from the
    Project Navigator Files view and the explicit QSF source assignments.
-2. Whether an upgrade/migration/version dialog appeared before the supplied
-   Step-2 screenshot; none is visible in the screenshot itself.
-3. Step-4/5 observations: live address map including the `f2h_axi_slave`
+2. Step-4/5 observations: live address map including the `f2h_axi_slave`
    span (no file evidence exists).
-4. Step-6 observation: `f2h_irq1` availability for a future peripheral.
-5. Step-7 observation: GUI state of the user0 clock enable vs the saved
+3. Step-6 observation: `f2h_irq1` availability for a future peripheral.
+4. Step-7 observation: GUI state of the user0 clock enable vs the saved
    `S2FCLK_USER0CLK_Enable=false`.
-6. The dirty-title (`soc_system.qsys*`) cause from docs/10.
-7. Physical DDR part on the DE10-Nano (board documentation; project says
+5. The dirty-title (`soc_system.qsys*`) cause from docs/10.
+6. Physical DDR part on the DE10-Nano (board documentation; project says
    `MISSING_MODEL`) and whether Altera-default board settings are acceptable
    or DE10-Nano trace values are required.
-8. Regenerated handoff vs the source-built image's U-Boot SPL/QTS values
+7. Regenerated handoff vs the source-built image's U-Boot SPL/QTS values
    (docs/10 items 1–2) — after any generation.
-9. Device-tree path: the image DTB has all bridge nodes disabled and no
+8. Device-tree path: the image DTB has all bridge nodes disabled and no
    nodes for the candidate fabric peripherals; the Linux description for
    the RAM window (UIO or driver) is not designed yet.
-10. dpram adapter decisions: data width (32 fits the lw bridge today), RAM
+9. dpram adapter decisions: data width (32 fits the lw bridge today), RAM
     size/window, and the M10K inference / read-during-write mode choice
     (docs/11: inference unverified on Quartus).
-11. A later, explicitly authorized board session (SSH, not serial-console
+10. A later, explicitly authorized board session (SSH, not serial-console
     work): kernel/DTB, `/proc/cmdline`, UART0 console, DDR operation —
     none attempted yet.
 
-`qsys-hps-revision-1` stays blocked until items 1–7 above are observed and
-the section-3 proposal is reviewed.
+`qsys-hps-revision-1` stays blocked until the outstanding Qsys/HPS evidence
+above is resolved and the section-3 proposal is reviewed.
