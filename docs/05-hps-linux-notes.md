@@ -91,6 +91,73 @@ with statically-linked musl output, no external sysroot
 (`bash sw/deploy/build.sh`). Zig 0.17 std API is Io-based; UIO code must be
 written against that API when hardware work starts.
 
+## UIO discovery CLI (implemented, host-tested)
+
+`sw/deploy/src/main.zig` implements `ingrid-deploy uio`, the first step of
+sprint item D.2 (see [08-next-stage-sprint.md](08-next-stage-sprint.md)):
+discovering UIO devices through sysfs instead of assuming `/dev/uio0`, so the
+tool stays usable while the Platform Designer address map and IRQ routes are
+unsettled.
+
+Commands:
+
+```console
+$ ingrid-deploy uio list
+UIO devices:
+  [0] test-device (1 map)
+
+$ ingrid-deploy uio show test-device
+Device: test-device
+  Index:    0
+  DevNode:  253:0
+  DevPath:  /dev/uio0
+  Maps:     1
+
+  Map 0:
+    Name:   ctrl
+    Addr:   0xff200000 (4280287232)
+    Size:   0x10000 (65536 bytes)
+    Offset: 0x0 (0 bytes)
+
+$ ingrid-deploy uio plan test-device 0
+=== Access Plan (DRY RUN) ===
+Device:      test-device
+Device file: /dev/uio0
+...
+```
+
+Behavior:
+
+- `list` enumerates `class/uio/uioN` and reports each device's sysfs name and
+  map count. `show` prints the full identity: index, major:minor, and every
+  map's addr/size/offset/name. `plan` prints the mmap recipe for one map
+  (device file, file offset, region size) without touching any device.
+- Devices are matched by sysfs name. A name that matches no device exits 1;
+  a name matching several devices is rejected as ambiguous instead of
+  guessing. Missing sysfs, unreadable metadata, and malformed (non-hex) map
+  values are explicit errors, not silent skips.
+- `INGRID_SYSFS_ROOT` overrides the sysfs root (default `/sys`). The tool
+  never assumes a physical address, IRQ number, or board-specific device
+  name; everything shown is read from sysfs.
+
+Build and tests (`toolchain/install-zig.sh` vendors Zig first):
+
+```console
+$ (cd sw/deploy && ./build.sh test)    # 19 native tests, fixture tmp dirs
+$ (cd sw/deploy && ./build.sh native)  # host binary
+$ (cd sw/deploy && ./build.sh)         # arm-linux-gnueabihf cross build
+```
+
+The tests build sysfs-shaped fixture trees (including missing `name` files,
+malformed hex, ambiguous duplicate names, and non-`uioN` noise entries) in
+temporary directories and run discovery and every command against them. The
+same source builds both natively and for the ARM HPS target.
+
+Remaining work (sprint item D.2): interrupt wait/source-clear/rearm
+(`read()`/epoll on the UIO fd), actual register access behind the dry-run
+plan, and the board inventory facts in item D.1 before any hardware run.
+
+
 ## Board inventory: current SD-card image (identified 2026-12-19)
 
 The card currently flashed is the **Terasic factory image** (the stock SD
