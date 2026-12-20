@@ -1,0 +1,26 @@
+From: Ingrid SoC project
+Subject: arm: dts: enable the DE10-Nano lightweight HPS-to-FPGA bridge
+
+The bridge and region relationship matches the H2F lightweight bridge
+present in the saved DE10-Nano GHRD. No FPGA peripheral register or IRQ
+addresses are assigned here.
+
+--- a/arch/arm/boot/dts/intel/socfpga/socfpga_cyclone5_de10nano.dts
++++ b/arch/arm/boot/dts/intel/socfpga/socfpga_cyclone5_de10nano.dts
+@@ -16,3 +16,0 @@
+-	chosen {
+-		stdout-path = "serial0:115200n8";
+-	};
+@@ -95 +95,11 @@
+-};
++	status = "disabled";
++};
++
++&fpga_bridge0 {
++	/* DE10-Nano GHRD connects HPS h2f_lw_axi_master through this bridge. */
++	status = "okay";
++};
++
++&{/soc/base_fpga_region} {
++	fpga-bridges = <&fpga_bridge0>;
++};

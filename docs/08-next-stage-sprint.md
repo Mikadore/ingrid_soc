@@ -150,11 +150,9 @@ Each row should record the source and observed value or an explicit unknown.
    window. Decide if another bridge is needed from width, reach, and ownership
    requirements. Verify both mailbox routes independently. Only enable the
    interfaces the baseline actually uses.
-3. Confirm the HPS UART0 routing and current Linux console ownership in the
-   GHRD and the running device tree. If agreed, Linux can forward mailbox data
-   to its existing UART0 console as a first demo. Label it as forwarded output.
-   A direct fabric access route requires evidence that it exists and that the
-   UART can have a single owner or a defined ownership handoff.
+3. Confirm the SSH network path and Linux access against the running image.
+   Do not route demo output through Linux UART0. The DE10-Nano HPS UART0 may
+   remain the U-Boot console, while the Linux device tree keeps it disabled.
 4. Choose reviewable Platform Designer inputs. Use checked-in Tcl or a
    reviewed `.qsys` source with a reproducible GUI-to-source procedure. Generate
    HDL, reports, and handoff artifacts under `build/` through Ninja. Validate
@@ -197,7 +195,7 @@ reads and writes finish correctly with synchronous RAM and response stalls.
 prototype with discovery, register access, and a dry-run deployment plan.
 
 1. Inventory the board's kernel, device tree, FPGA manager, bridges, firmware
-   loading and overlay support, serial console, and UIO devices. Prove which
+   loading and overlay support, SSH access, and UIO devices. Prove which
    runtime loading interface is present. `CONFIG_CONFIGFS_FS` in the image
    fragment alone does not establish a device-tree overlay loader.
 2. Build UIO discovery from stable device and map identity, bounded MMIO, and
@@ -257,7 +255,7 @@ actually exercised.
 | --- | --- | --- |
 | 1. Establish inputs | A inventories paths. B gathers GHRD and board facts. C drafts the slot. D inventories runtime capabilities and builds host fixtures. E reuses the merged Avalon spike flows. | Review the v0 slot and test transaction with Mikadore, record the path migration, and list confirmed platform facts and remaining unknowns. |
 | 2. Verify the shell | A lands the layout and the code branches rebase. C and E build against a simulated host. D builds against a mock device. B generates the vendor platform once its facts are settled. | Cocotb exercises the slot, mailbox, and RAM. The build flows still pass. The generated system's wiring, address map, and handoff agree with the shell contract. |
-| 3. Integrate and demonstrate | B supplies a compatible image and hardware description. D and E use the same test transaction after an explicit board load. | Linux reads the design ID, exchanges mailbox data, tests the confirmed interrupt paths, and produces recognizable UART0 output. Repeat after reloading the fabric, record the recovery outcome, and report any hardware route still blocked. |
+| 3. Integrate and demonstrate | B supplies a compatible image and hardware description. D and E use the same test transaction after an explicit board load. | Linux reads the design ID, exchanges mailbox data, and tests confirmed interrupt paths. Observe results over SSH; UART0 output is not an acceptance requirement. Repeat after reloading the fabric, record the recovery outcome, and report any hardware route still blocked. |
 
 Plan for at least three agents when delegation begins. A three-agent split
 could give one agent B, one C plus the interface tests in E, and one D plus the
@@ -268,7 +266,7 @@ one reviewable scope, use `codex/` branches for new work, and rebase onto the
 latest base per [project guidance](../AGENTS.md).
 
 The integration report should include the source commit, artifact identity,
-board/kernel/DT identity, tested addresses and IRQ routes, serial output, and
+board/kernel/DT identity, tested addresses and IRQ routes, SSH availability, and
 the result of load, communication, and reload. A report should distinguish
 the user's existing boot observation, simulation, Quartus synthesis, and new
 board observations. A blocked board gate leaves a tested shell and an explicit
@@ -281,7 +279,7 @@ list of missing evidence.
 | Layout names and project-definition entry point | A with Mikadore | Source move and typed config extraction |
 | Slot widths, transactions, reset and RAM ownership | C with Mikadore, B and E | Publishing v0 and implementing the adapter |
 | GHRD revision, HPS parameters, pinout, bridge setup, map and IRQ routes | B with D | Resolving `qsys-hps-revision-1` and advertising board capabilities |
-| UART0 ownership and first observable output path | B with D and Mikadore | UART smoke runbook |
+| SSH access and the first observable test result | B with D and Mikadore | SSH smoke runbook |
 | Runtime loading backend and recovery artifact | D with B | First live reconfiguration |
 | Spade project shape and CSR-generation experiment | Mikadore with A and E | Spade example and any CSR generator implementation |
 

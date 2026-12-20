@@ -115,10 +115,7 @@ class PackageList:
     packages: tuple[str, ...] = (
         # PID 1 + boot chain (the board boots straight into the rootfs)
         "systemd-sysv",
-        # Debian 13 no longer includes login in its Essential package closure.
-        # systemd's agetty starts the prompt, then execs /usr/bin/login.
-        "login",
-        # headless access: SSH + serial console
+        # primary headless access is SSH
         "openssh-server",
         # package management on the running board; the image build itself is
         # pinned separately to the Debian snapshot below.
@@ -188,7 +185,7 @@ class BootConfig:
     """Boot flow (kernel command line + U-Boot boot script values)."""
 
     hostname: str = "ingrid-de10"
-    console: str = "ttyS0,115200"  # DE10-Nano HPS UART0 (micro-USB)
+    console: str | None = None  # Linux has no serial console; use SSH
     root_device: str = "/dev/mmcblk0p3"
     boot_partition: str = "0:2"  # mmc 0, MBR partition 2 (FAT)
     kernel_addr: str = "0x01000000"  # zImage must load in RAM's first 128 MiB for AUTO_ZRELADDR

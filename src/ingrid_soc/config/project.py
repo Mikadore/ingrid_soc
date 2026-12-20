@@ -176,9 +176,11 @@ class LinuxFlowConfig:
     uboot_target: str = "u-boot-with-spl.sfp"
     uboot_config_fragment: PurePosixPath = _P("image/uboot-fragment.config")
     uboot_source_patch: PurePosixPath = _P("image/uboot-fix-dead-socfpga-guard.patch")
+    uboot_hps_patch: PurePosixPath = _P("image/uboot-de10-nano-hps.patch")
     cross_prefix: str = "arm-linux-gnueabihf-"  # provided by the container
     kernel_defconfig: str = "socfpga_defconfig"
     kernel_config_fragment: PurePosixPath = _P("image/kernel-fragment.config")
+    kernel_source_patch: PurePosixPath = _P("image/kernel-de10-nano-platform.patch")
     kernel_dtb: str = "socfpga_cyclone5_de10nano.dtb"  # kernel-built name
     uboot_build_dir: PurePosixPath = _P("build/uboot")
     kernel_build_dir: PurePosixPath = _P("build/linux")

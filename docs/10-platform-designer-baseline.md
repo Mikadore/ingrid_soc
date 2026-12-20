@@ -1,9 +1,10 @@
 # DE10-Nano HPS and Platform Designer baseline
 
-Status: **reference inspection only; `qsys-hps-revision-1` remains blocked.**
-This note records the supplied candidate and the current source-built image.
-It does not approve their pairing or describe a hardware boot with this
-candidate bitstream. No Platform Designer component has been edited.
+Status: **HPS reference pairing is not approved; `qsys-hps-revision-1` remains
+blocked.** This note records the supplied candidate and the current
+source-built image. The image-side U-Boot and Linux board-DT source changes
+in this branch use saved handoff evidence but have not been built or tested
+on hardware. No Platform Designer component has been edited.
 
 ## Evidence set and limits
 
@@ -184,20 +185,19 @@ selections also exist; their complete board-level use still needs to be
 checked in the GUI and the top-level pin assignments. No package-ball
 locations are inferred here.
 
-### UART0 and Linux console
+### UART0 ownership and Linux console policy
 
 The candidate HPS handoff enables UART0 RX/TX with no flow control, muxed to
 GENERALIO1/2. The generated top-level wrapper exposes these as
 `HPS_UART_RX` and `HPS_UART_TX`; the candidate QSF gives them 3.3-V LVTTL
 I/O standards. These are HPS I/O signals, not an Avalon fabric UART.
 
-The source-built image has a separate, board-level Linux device tree:
-`build/src/linux/arch/arm/boot/dts/intel/socfpga/socfpga_cyclone5_de10nano.dts`
-selects `stdout-path = "serial0:115200n8"`, and the image boot arguments
-select `console=ttyS0,115200`. Its included SoC device tree aliases
-`serial0` to UART0. The DE10-Nano DTS describes UART0 at the Mini-USB J4
-FT232R console connector. This establishes intended console ownership in
-the image build; it does not report what is currently running on the board.
+The upstream board DT aliases `serial0` to UART0 and describes the Mini-USB
+J4 FT232R connection. Before this branch, the image also set
+`stdout-path = "serial0:115200n8"` and passed `console=ttyS0,115200`. The
+Linux board-DT patch in this branch removes that console selection and marks
+UART0 disabled in Linux. U-Boot's early serial output remains available; the
+running Linux system uses SSH.
 
 The candidate also has a *fabric* `jtag_uart`, separate from HPS UART0.
 The current source-built kernel has `CONFIG_SERIAL_ALTERA_JTAGUART` unset,
@@ -414,41 +414,46 @@ without generating or changing project files:
   on the board.
 - Comparing the 134 named pin-mux fields in the current HPS handoff with
   the source-built image's U-Boot board QTS pinmux data, all pad-selection
-  values match. Four `*USEFPGA` flags differ: the current handoff has
+  values match. Four `*USEFPGA` flags differed: the current handoff has
   `UART1USEFPGA`, `I2C2USEFPGA`, `I2C3USEFPGA`, and `SPIM0USEFPGA` at 0;
-  U-Boot QTS has them at 1. These are currently unused peripheral routes
-  in the candidate GUI. Their exact effect on unused interfaces/pads still
-  needs an SoC-specific review; record the mismatch rather than assuming it
-  is harmless.
-- PLL comparison is not a full match. The current handoff and image U-Boot
-  agree on the main and peripheral PLL multiplier settings and on the
-  exported user0 clock setup. The current handoff records
-  `sdram_pll_c5=4`, while
-  the image U-Boot QTS sets `S2FUSER2CLK_CNT=5`; the older candidate
-  preloader also had 4. The saved Qsys exposes only `h2f_user0_clock`, not
-  an H2F user2 clock interface, but the significance of this HPS clock
-  register difference has not been validated. Keep it as an open item.
-- The image's built DTB aliases `serial0` to HPS UART0 and sets
-  `stdout-path = "serial0:115200n8"`; the image boot script passes
-  `console=ttyS0,115200`. This agrees with the current candidate's UART0
-  HPS I/O Set 0 selection and intended J4 console ownership. The board's
-  actually running console configuration remains unknown without a live
-  Linux inspection.
+  U-Boot QTS had them at 1. The source patch in this branch now sets those
+  four QTS values to 0. The resulting SPL has not yet been rebuilt, so this
+  is source alignment, not an artifact-level or hardware verification.
+- The handoff and its generated preloader header both record the user2
+  divider value as 4; source-built U-Boot QTS had 5. The source patch in
+  this branch aligns U-Boot QTS to 4. The saved Qsys exports only
+  `h2f_user0_clock`, so the user2 output is not consumed by this design;
+  the updated SPL still needs to be rebuilt and inspected.
+- The pre-change image DTB aliases `serial0` to HPS UART0 and sets
+  `stdout-path = "serial0:115200n8"`; its boot script passed
+  `console=ttyS0,115200`. This matches the candidate's UART0 HPS I/O Set 0
+  selection, but Linux does not need that route. This branch's Linux board-DT
+  patch removes `stdout-path` and disables `uart0`, while the image boot script
+  stops passing a Linux `console=` argument. U-Boot's own serial console is
+  unchanged. The updated Linux DTB has not been built or inspected.
 - The same image DTB has a generic FPGA region and FPGA manager node, but
-  the H2F, lightweight H2F, F2H, and F2SDRAM bridge nodes are all
-  `status = "disabled"`. It has no nodes for this candidate's
-  `sysid_qsys`, JTAG UART, LED PIO, switch/button PIO, or ILC. The image
-  does not load an overlay or this candidate's `.sof` in its boot script.
-  Therefore the existing DTB does not yet describe or expose these
-  candidate fabric peripherals to Linux. A future Linux-forwarded fabric
-  mailbox would need a deliberately enabled bridge and a matching device
-  description/software path; no register address or IRQ is allocated here.
+  the H2F, lightweight H2F, F2H, and F2SDRAM bridge nodes were all
+  `status = "disabled"`. A kernel source patch in this branch enables the
+  lightweight H2F bridge driver confirmed in the saved GHRD and associates
+  it with the base FPGA region, allowing the FPGA-region flow to manage the
+  bridge during a later fabric load. The patch leaves initial bridge state
+  to the platform/FPGA-region flow. The rebuilt DTB has not been inspected.
+  There are still no nodes for this candidate's `sysid_qsys`, JTAG UART,
+  LED PIO, switch/button PIO, or ILC. The image does not load an overlay or
+  this candidate's `.sof` in its boot script. Linux therefore still has no
+  per-device description for those candidate fabric peripherals. A future
+  Linux-forwarded fabric mailbox needs a matching device description and
+  software path; no Ingrid register address or IRQ is allocated here. The
+  candidate `.dts` remains stale because it predates the saved Qsys; this
+  branch uses only bridge facts confirmed by the saved `.sopcinfo` and HPS
+  handoff.
 
 This comparison narrows the source-built image's likely compatibility with
-the candidate HPS setup, but does not close it. The stale preloader output,
-four unused-route flags, user2 clock difference, disabled bridge DT nodes,
-missing candidate-fabric nodes, absent final image/bitstream pairing, and
-unknown live Linux state remain blockers.
+the candidate HPS setup. This branch aligns the source-built SPL's four
+unused-route flags and user2 divider, and adds the confirmed lightweight
+bridge to the Linux board DT source. These source changes have not been
+rebuilt or exercised. Missing per-device DT nodes, absent final
+image/bitstream pairing, and unknown live Linux state remain blockers.
 
 ## Compatibility evidence still required
 
@@ -462,36 +467,32 @@ following from the exact final revision:
 2. Compare that handoff to the actual U-Boot SPL/QTS initialization used in
    `u-boot-with-spl.sfp`. If it differs, update the source-built SPL/HPS
    setup through the project's chosen workflow and rebuild the image.
-3. Ensure the kernel DTB or overlay describes the same UART0 ownership,
-   HPS peripherals, fabric `reg` window, clocks, bridge, and any IRQs. The
-   currently supplied candidate `.dts`/`.dtb` predates the saved Qsys.
+3. Rebuild and inspect the kernel DTB to confirm the lightweight H2F bridge
+   is enabled and tied to the FPGA region. Add per-device nodes only from
+   the final Qsys address/IRQ data. The currently supplied candidate
+   `.dts`/`.dtb` predates the saved Qsys.
 4. Review Quartus pin, I/O standard, drive/slew, DDR, timing, and fitter
    reports; resolve or explicitly justify the current unplaced pins and
    HPS_DDR3_RZQ warning. Recompile the final source set with the intended
    partition policy.
 5. On a later explicitly authorized board session, verify the running
-   kernel/DTB, `/proc/cmdline`, UART0 console and DDR operation, then verify
-   the FPGA manager/bridge state and the mapped peripheral nodes. No such
-   runtime check has been made for this candidate.
+   kernel/DTB, `/proc/cmdline`, DDR operation, and SSH access, then verify
+   the FPGA manager/bridge state and mapped peripheral nodes. Linux serial
+   output is not part of the demonstration. No runtime check has been made
+   for this candidate.
 
-### Visible output route under consideration
+### Linux access and fabric visibility
 
-The HPS owns UART0 and Linux currently targets it as `ttyS0`. Fabric logic
-should not be assumed to drive those UART0 pins. Two evidence-backed paths
-remain available to evaluate:
+SSH is the Linux management and observation path. The Linux DT disables HPS
+UART0 and the image passes no serial console argument; U-Boot's boot console
+remains separate. The fabric debug JTAG UART is also separate and is not
+required for the Linux path.
 
-- Use a fabric debug endpoint such as the candidate's JTAG UART for output
-  visible through a JTAG terminal. It remains separate from the Linux
-  console, and the current image has no Linux Altera JTAG UART driver.
-- Add a mailbox/FIFO-style Avalon-MM slave behind the existing lightweight
-  H2F bridge. A Linux driver or UIO client could read fabric-produced data,
-  optionally wake on a confirmed F2H IRQ, and forward text to the existing
-  Linux console. The current kernel has UIO generic IRQ support, but the
-  mailbox register contract, compatible string, address, IRQ, and software
-  path are not designed yet.
-
-This establishes a plausible route for later design work; it does not select
-the mailbox protocol or allocate any address/IRQ.
+The saved GHRD confirms the lightweight H2F path used by the Linux board-DT
+patch in this branch. A future mailbox/FIFO-style Avalon-MM slave can sit
+behind that bridge, but its compatible string, address, IRQ, and software
+path must come from the final Qsys/RTL contract. This change allocates no
+Ingrid address or IRQ.
 
 ## First GUI inspection session
 
