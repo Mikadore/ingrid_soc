@@ -20,7 +20,7 @@ older doc only.
 | 3 | Project identity | `PROJECT_REVISION = "DE10_NANO_SoC_GHRD"`, QPF `DATE = "17:14:54 March 04, 2015"`, `QUARTUS_VERSION = "14.1"` | `DE10_NANO_SoC_GHRD.qpf` | 2015-03-04 (QPF never regenerated) | H | QPF date is the original GHRD project file; QSF/Qsys are newer |
 | 4 | Board variant / device | FAMILY "Cyclone V", `5CSEBA6U23I7` | QSF lines 5–6 | QSF mtime 2026-12-19 08:48 | H | — |
 | 5 | Quartus release | `Version 25.1std.0 Build 1129 10/21/2025 SC Lite Edition` | `quartus_sh --version` on the installed tree **and** fitter log header | installed at `/var/home/mikadore/altera_lite/25.1std/quartus` | H | docs/10 called it "Standard"; the product string self-identifies as `25.1std.0 … Lite Edition`. Record the verbatim string; treat the edition word as an open labeling question |
-| 6 | Top-level entity | `TOP_LEVEL_ENTITY = "DE10_NANO_SoC_GHRD"` | QSF line 7 | — | H | **Source-list discrepancy stands**: QSF `VERILOG_FILE` lists only `ip/intr_capturer/intr_capturer.v`, `ip/edge_detect/altera_edge_detector.v`, `ip/debounce/debounce.v`; QIPs are `ip/altsource_probe/hps_reset.qip`, `soc_system/synthesis/soc_system.qip`. `DE10_NANO_SoC_GHRD.v` is not referenced. Why the original compile resolved it is unknown |
+| 6 | Top-level entity | `TOP_LEVEL_ENTITY = "DE10_NANO_SoC_GHRD"` | QSF line 7; Quartus Project Navigator Files-view screenshots supplied by the user on 2026-12-20 | — | H | **Source-list discrepancy stands**: the Files view shows the three QSF `VERILOG_FILE` entries (`ip/intr_capturer/intr_capturer.v`, `ip/edge_detect/altera_edge_detector.v`, `ip/debounce/debounce.v`) and the two QIPs (`ip/altsource_probe/hps_reset.qip`, `soc_system/synthesis/soc_system.qip`). The expanded HPS QIP shows `ip/altsource_probe/hps_reset.v`; the expanded SoC QIP shows generated `soc_system` HDL. `DE10_NANO_SoC_GHRD.v` does not appear in either screenshot. Why the original compile resolved the top-level entity is still unknown |
 | 7 | HPS IP component identity | instance `hps_0`, kind **`altera_hps`**, version **25.1** | `soc_system.qsys` module header; confirmed in `soc_system.sopcinfo` (`<module name="hps_0" kind="altera_hps" version="25.1" path="hps_0">`) | `.qsys` 2026-12-19 08:11, 50,865 B, SHA-256 `fa6c6397…640c`, byte-identical in original and working copy; `.sopcinfo` 08:12 | H | — |
 | 8 | Saved-system components (all v25.1) | `clk_0` (clock_source), `hps_0` (altera_hps), `mm_bridge_0` (altera_avalon_mm_bridge), `sysid_qsys`, `jtag_uart`, `led_pio`, `dipsw_pio`, `button_pio` (altera_avalon_pio), `ILC` (interrupt_latency_counter), `fpga_only_master`, `hps_only_master`, `f2sdram_only_master` (altera_jtag_avalon_master) | `soc_system.qsys` | 08:11 | H | — |
 | 9 | DDR geometry | `MEM_DQ_WIDTH=32`, `MEM_ROW_ADDR_WIDTH=15`, `MEM_COL_ADDR_WIDTH=10`, `MEM_BANKADDR_WIDTH=3`, `MEM_CS_WIDTH=1`, `MEM_CK_WIDTH=1` | `soc_system.qsys` hps_0 parameters | 08:11 | H | Physical part unknown: `MEM_DEVICE=MISSING_MODEL`, `MEM_VENDOR=Other` (docs/10, GUI-confirmed). Not to be inferred |
@@ -97,14 +97,27 @@ until we have compared the observation against this ledger. After each step,
 tell me the one observation requested; I will update the ledger row and give
 you the next step.
 
-### Step 1 — Project source list
+### Step 1 — Project source list (completed)
 
 Open `DE10_NANO_SoC_GHRD.qpf` from the working copy in Quartus. In Project
 Navigator, switch to the **Files** view.
 
-**Ask me for:** the exact list of source files shown (names only, in order),
-and specifically whether `DE10_NANO_SoC_GHRD.v` appears. This settles ledger
-row 6 (source-list discrepancy) before any recompile of the working copy.
+**Observed in the supplied screenshots:** with QIP children collapsed, the
+visible top-level entries are, in order:
+
+1. `DE10_NANO_SOC_GHRD.sdc`
+2. `ip/intr_capturer/intr_capturer.v`
+3. `ip/edge_detect/altera_edge_detector.v`
+4. `ip/debounce/debounce.v`
+5. `ip/altsource_probe/hps_reset.qip`
+6. `soc_system/synthesis/soc_system.qip`
+
+In the expanded view, `ip/altsource_probe/hps_reset.v` appears under the HPS
+QIP, and generated `soc_system` HDL appears under the SoC QIP. Those are
+nested QIP contents, not additional top-level QSF source assignments.
+`DE10_NANO_SoC_GHRD.v` does not appear in either screenshot. This confirms
+that it is absent from the Files view; it does not explain how a past compile
+resolved the declared top-level entity.
 
 ### Step 2 — Open the system; capture migration state
 
@@ -211,9 +224,9 @@ HPS-reachable, in the working copy:
 
 ## 4. Facts still needed before build/test
 
-1. Step-1 observation: why `DE10_NANO_SoC_GHRD.v` compiles without a QSF
-   source assignment (Project Navigator Files list; likely implicit
-   same-name discovery — must be understood, not assumed).
+1. Why the declared top-level entity `DE10_NANO_SoC_GHRD` resolved in the
+   reported compile despite `DE10_NANO_SoC_GHRD.v` being absent from the
+   Project Navigator Files view and the explicit QSF source assignments.
 2. Step-2 observation: whether 25.1 shows any IP upgrade/migration prompt.
 3. Step-4/5 observations: live address map including the `f2h_axi_slave`
    span (no file evidence exists).
