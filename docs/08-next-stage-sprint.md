@@ -23,10 +23,11 @@ and a separate, explicit programming session.
 - The [Platform Designer Tcl](../platform/hps_minimal.tcl) is a skeleton and the
   [Zig program](../sw/deploy/src/main.zig) is a cross-build smoke target.
   `qsys-hps-revision-1` stays blocked until the board facts are confirmed.
-- The [Avalon-MM spike](https://github.com/Mikadore/ingrid_soc/pull/2) is open. It
-  reports successful Questa tests against generated Altera IP and separate
-  backpressure and variable latency tests against a handwritten model. The
-  PR reports that the simulator tests were not rerun after its rebase.
+- The [Avalon-MM spike](https://github.com/Mikadore/ingrid_soc/pull/2) is merged.
+  Its Questa tests against generated Altera IP and its separate backpressure and
+  variable latency tests against a handwritten model were independently re-run
+  during integration (10/10 pass), and its generated vendor artifacts now
+  regenerate from the checked-in Tcl into `build/avalon_mm/gen/`.
 
 ## System boundaries
 
@@ -222,9 +223,9 @@ or program the FPGA. Machine-local credentials stay outside source control.
 the existing test graph, with portable and generated-vendor-IP results reported
 separately.
 
-1. Review and rebase [PR #2](https://github.com/Mikadore/ingrid_soc/pull/2)
-   when taking up the spike. Reuse its tests and generation sources where
-   applicable. Keep regenerated vendor HDL under `build/` for the maintained
+1. [PR #2](https://github.com/Mikadore/ingrid_soc/pull/2) is merged; reuse its
+   tests and generation sources where applicable. Keep regenerated vendor HDL
+   under `build/` for the maintained
    flow. Start with `cocotbext-avalon` for single-beat traffic. Add explicit
    monitors for any response or reset behavior its tested BFM does not cover.
 2. Run portable shell tests on Verilator and, where available, Questa. Check
@@ -254,7 +255,7 @@ actually exercised.
 
 | Gate | Can start in parallel | Evidence to advance |
 | --- | --- | --- |
-| 1. Establish inputs | A inventories paths. B gathers GHRD and board facts. C drafts the slot. D inventories runtime capabilities and builds host fixtures. E reproduces the Avalon spike. | Review the v0 slot and test transaction with Mikadore, record the path migration, and list confirmed platform facts and remaining unknowns. |
+| 1. Establish inputs | A inventories paths. B gathers GHRD and board facts. C drafts the slot. D inventories runtime capabilities and builds host fixtures. E reuses the merged Avalon spike flows. | Review the v0 slot and test transaction with Mikadore, record the path migration, and list confirmed platform facts and remaining unknowns. |
 | 2. Verify the shell | A lands the layout and the code branches rebase. C and E build against a simulated host. D builds against a mock device. B generates the vendor platform once its facts are settled. | Cocotb exercises the slot, mailbox, and RAM. The build flows still pass. The generated system's wiring, address map, and handoff agree with the shell contract. |
 | 3. Integrate and demonstrate | B supplies a compatible image and hardware description. D and E use the same test transaction after an explicit board load. | Linux reads the design ID, exchanges mailbox data, tests the confirmed interrupt paths, and produces recognizable UART0 output. Repeat after reloading the fabric, record the recovery outcome, and report any hardware route still blocked. |
 
