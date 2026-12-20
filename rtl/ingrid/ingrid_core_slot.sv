@@ -165,7 +165,11 @@ module ingrid_core_slot #(
     assign ram_wdata = dmem_req_wdata;
     assign ram_wbyte = dmem_ram_c ? dmem_req_wstrb : 8'd0;
 
-    // Port B is unused: address tied to a known value.  The RAM is
+    // Port A is enabled only on an accepted, non-faulted request: outside
+    // those cycles ram_a_rdata holds the previous read, and no request is
+    // accepted while rst is high, so a read can never be sampled under
+    // reset.  Port B is fully disabled with tied-off write inputs (named
+    // connections; the future HPS load path attaches here).  The RAM is
     // deliberately reset-free so a committed store survives reset while the
     // endpoint's protocol state does not.
     logic [63:0] ram_a_rdata;
@@ -175,12 +179,17 @@ module ingrid_core_slot #(
         .DATA_WIDTH (64)
     ) u_dpram (
         .clk       (clk),
+        .a_en      (dmem_ram_c || imem_ram_c),
         .a_addr    (ram_addr),
         .a_wdata   (ram_wdata),
         .a_byte_en (ram_wbyte),
         .a_wen     (ram_wen),
         .a_rdata   (ram_a_rdata),
+        .b_en      (1'b0),
         .b_addr    (8'd0),
+        .b_wdata   (64'd0),
+        .b_byte_en (8'd0),
+        .b_wen     (1'b0),
         .b_rdata   (ram_b_rdata_unused)
     );
 

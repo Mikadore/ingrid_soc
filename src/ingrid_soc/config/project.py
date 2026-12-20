@@ -20,6 +20,7 @@ from ingrid_soc.config.filesets import (
     INGRID_ALU,
     INGRID_CORE,
     INGRID_CORE_SLOT,
+    INGRID_DPRAM,
     INGRID_DECODE,
     INGRID_MEMORY,
     SMOKE_AXI_MEM,
@@ -91,7 +92,17 @@ class SimConfig:
         ("test_avalon_mm_fixture", AVALON_MM_FIXTURE.name),
         ("test_rv64_alu", "ingrid_alu"),
         ("test_rv64_decode", "ingrid_decode"),
+        ("test_ingrid_dpram", "ingrid_dpram"),
         ("test_ingrid_core_slot", "ingrid_core_slot"),
+    )
+    #: expected-failure cocotb cases: test module name -> DUT (top) name.
+    #: These runs exercise conditions the RTL boundary check must flag (the
+    #: RAM's unsupported same-word cross-port write collision), so the
+    #: simulation is expected to fail with a message naming the condition;
+    #: the Ninja graph runs them as separate explicit expected-failure edges
+    #: instead of smoke passes.  They are never part of `test smoke`.
+    expected_failures: tuple[tuple[str, str], ...] = (
+        ("test_ingrid_dpram_collision", "ingrid_dpram"),
     )
 
     def dut_for(self, test_module: str) -> str:
@@ -210,6 +221,7 @@ class ProjectConfig:
             SMOKE_AXI_MEM,
             AVALON_MM_FIXTURE,
             DE10_NANO_BLINKY,
+            INGRID_DPRAM,
             INGRID_CORE,
             INGRID_MEMORY,
             INGRID_CORE_SLOT,

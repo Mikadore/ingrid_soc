@@ -33,6 +33,18 @@ class TestFilesetsAgainstRealRepo:
             for f in fs.files:
                 assert (REPO_ROOT / str(f)).is_file(), f
 
+    def test_dpram_collision_marker_is_kept_in_sync(self) -> None:
+        """The RAM's boundary-check message must keep the prefix the
+        expected-failure Ninja edges grep for (docs/11-dpram.md)."""
+        from ingrid_soc.ninja.graph import DPRAM_COLLISION_MARKER
+
+        ram = REPO_ROOT / "src/rtl/ingrid/ingrid_dpram.sv"
+        assert DPRAM_COLLISION_MARKER in ram.read_text(), (
+            "INGRID_DPRAM_COLLISION marker must stay in ingrid_dpram.sv; "
+            "the expected-failure edges grep the sim log for it"
+        )
+        assert fileset("ingrid_dpram").bender_target == "ingrid_dpram"
+
     def test_ingrid_fileset_is_ordered_package_first(self) -> None:
         assert INGRID_CORE.files[0].name == "ingrid_pkg.sv"
         assert INGRID_CORE.files[-1].name == "ingrid_core.sv"

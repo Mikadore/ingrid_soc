@@ -81,6 +81,7 @@ def run_dut(
     dut: str,
     sim: str,
     sources_file: Path | None = None,
+    test_module_override: str | None = None,
 ) -> int:
     """Build + run one cocotb test; returns the runner's exit code."""
     from cocotb_tools.runner import get_runner  # imported lazily: sim-only dep
@@ -88,11 +89,12 @@ def run_dut(
     if sim == "questa":
         _ensure_questa_path(inv)
 
-    test_module = None
-    for name, d in project.sim.tests:
-        if d == dut:
-            test_module = name
-            break
+    test_module = test_module_override
+    if test_module is None:
+        for name, d in project.sim.tests:
+            if d == dut:
+                test_module = name
+                break
     if test_module is None:
         print(f"no test module mapped for DUT {dut!r}", file=sys.stderr)
         return 2
@@ -138,6 +140,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--dut", default=None, help="single DUT (default: all mapped DUTs)")
     ap.add_argument("--sources-file", default=None, help="Bender-generated flist (default: typed fallback fileset)")
     ap.add_argument("--sim", default="verilator", choices=["verilator", "questa"])
+    ap.add_argument(
+        "--test-module",
+        default=None,
+        help=(
+            "override the DUT's default cocotb test module (used by the "
+            "expected-failure edges for the RAM collision boundary check)"
+        ),
+    )
     ap.add_argument("--stamp", default=None, help="write this stamp file after all runs pass")
     ap.add_argument("filter", nargs="?", default=None, help="substring filter on DUT names")
     args = ap.parse_args(argv)
@@ -167,7 +177,9 @@ def main(argv: list[str] | None = None) -> int:
     if sources_file is not None and not sources_file.is_absolute():
         sources_file = root / sources_file
     for dut in duts:
-        rc = run_dut(project, inv, dut, args.sim, sources_file)
+        rc = run_dut(
+            project, inv, dut, args.sim, sources_file, args.test_module
+        )
         if rc != 0:
             return rc
 

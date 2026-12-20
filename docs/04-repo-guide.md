@@ -5,6 +5,8 @@
 ```
 pyproject.toml           single uv project: ingrid CLI + cocotb env (python 3.12/3.13)
 src/ingrid_soc/          the typed build system package (see docs/06)
+src/rtl/ingrid/          project RTL being consolidated under src/
+                         (starts with the dual-port RAM, see docs/11-dpram.md)
   config/                  board/filesets/sources/decisions/project (dataclasses)
     maps.py                declarative local register map; no HPS base assumed
   mapgen.py                generated SystemVerilog/C views of the local map
@@ -21,6 +23,8 @@ rtl/                     smoke-test RTL
   de10_nano_blinky.sv      board-facing top matching the ported pin constraints
 Bender.yml                 ordered HDL source sets; Bender.lock pins HDL dependencies
   ingrid/                  native RV64 core components (see rtl/ingrid/README.md)
+                           (the dual-port RAM now lives in src/rtl/ingrid/;
+                           module names unchanged, all source sets updated)
                            incl. ingrid_core_slot.sv — the valid/ready core-slot
                            contract with its RAM-backed reference endpoint
                            (docs/core-slot-v0.md)

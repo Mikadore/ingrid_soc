@@ -52,10 +52,15 @@ uv run ingrid test-hardware   # planned; reports blockers, does nothing
   `firmware`, ...). If the group is blocked it prints the exact blockers
   and exits 1 **without running Ninja and without downloading anything**.
 - `test` runs suites through the same graph:
-  - `smoke` — cocotb smoke tests, the portable Avalon-MM fixture, RV64 ALU/decoder tests, and the core-slot tests (7 DUTs), simulator selectable with
+  - `smoke` — cocotb smoke tests, the portable Avalon-MM fixture, RV64 ALU/decoder tests, the dual-port RAM tests, and the core-slot tests (8 DUTs), simulator selectable with
     `--sim verilator|questa`; Questa runs are serialized through the
     single-slot `questa` pool and pre-flight the `SALT_LICENSE_SERVER`
     license env (same BLOCKED messages as the old `make test-questa`).
+    Expected-failure boundary-check runs (the RAM's same-word cross-port
+    write collision) live outside this suite under the
+    `test-xfail-verilator` / `test-xfail-questa` Ninja aliases: each edge
+    stamps only when the run failed with the boundary message in the sim
+    log (docs/11-dpram.md).
   - `sw` — builds `sw/hello` and runs it in `qemu-system-riscv32 -M virt`
     (the program exits through the sifive-test finisher, so the edge
     succeeds cleanly).

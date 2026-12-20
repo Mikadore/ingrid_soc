@@ -8,6 +8,14 @@ package:
 # This package currently has no external HDL dependencies. Add them here and
 # commit the resolved Bender.lock when an external IP package is introduced.
 sources:
+  # Memory: the shared dual-port RAM lives under src/rtl/ingrid/ (the
+  # project RTL is being consolidated under src/); module names are
+  # unchanged. Package/core sources stay in rtl/ingrid/ until the
+  # coordinated migration (docs/04, docs/11).
+  - target: ingrid_dpram
+    files:
+      - src/rtl/ingrid/ingrid_dpram.sv
+
   - target: rv64_core
     files:
       - rtl/ingrid/ingrid_pkg.sv
@@ -16,19 +24,19 @@ sources:
       - rtl/ingrid/ingrid_fetch.sv
       - rtl/ingrid/ingrid_branch.sv
       - rtl/ingrid/ingrid_decode.sv
-      - rtl/ingrid/ingrid_dpram.sv
+      - src/rtl/ingrid/ingrid_dpram.sv
       - rtl/ingrid/ingrid_memory.sv
       - rtl/ingrid/ingrid_core.sv
 
   - target: rv64_memory
     files:
       - rtl/ingrid/ingrid_pkg.sv
-      - rtl/ingrid/ingrid_dpram.sv
+      - src/rtl/ingrid/ingrid_dpram.sv
       - rtl/ingrid/ingrid_memory.sv
 
   - target: ingrid_core_slot
     files:
-      - rtl/ingrid/ingrid_dpram.sv
+      - src/rtl/ingrid/ingrid_dpram.sv
       - rtl/ingrid/ingrid_core_slot.sv
 
   - target: rv64_alu

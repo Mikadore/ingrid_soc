@@ -28,7 +28,6 @@ module ingrid_memory #(
     logic [LANES-1:0] byte_en;
     logic [XLEN-1:0] wdata_aligned;
     logic [XLEN-1:0] ram_rdata;
-    logic [XLEN-1:0] ram_instr_data;
     logic is_store;
     mem_op_t mem_op_q;
     logic [BYTE_OFFSET_WIDTH-1:0] mem_offset_q;
@@ -95,19 +94,32 @@ module ingrid_memory #(
     assign wdata_aligned = store_data_align(mem_wdata, mem_addr[BYTE_OFFSET_WIDTH-1:0]);
     assign is_store = mem_op_is_store(mem_op);
 
+    // Port A is the data port: enabled whenever the core presents a data
+    // operation (MEM_NOP is the idle case), so reads are only re-sampled on
+    // real accesses and hold otherwise; a store commit follows the existing
+    // single-cycle store convention.  Port B is the instruction port,
+    // enabled every cycle for the continuous fetch stream; its write
+    // inputs are tied off with named connections (instruction memory is
+    // read-only through this wrapper).
+    logic [XLEN-1:0] ram_instr_data;
     ingrid_dpram #(
         .WORDS(WORDS),
         .DATA_WIDTH(XLEN),
         .BYTE_LANES(LANES)
     ) u_ram (
-        .clk(clk),
-        .a_addr(a_addr),
-        .a_wdata(wdata_aligned),
+        .clk      (clk),
+        .a_en     (mem_op != MEM_NOP),
+        .a_addr   (a_addr),
+        .a_wdata  (wdata_aligned),
         .a_byte_en(byte_en),
-        .a_wen(is_store),
-        .a_rdata(ram_rdata),
-        .b_addr(b_addr),
-        .b_rdata(ram_instr_data)
+        .a_wen    (is_store),
+        .a_rdata  (ram_rdata),
+        .b_en     (1'b1),
+        .b_addr   (b_addr),
+        .b_wdata  ('0),
+        .b_byte_en('0),
+        .b_wen    (1'b0),
+        .b_rdata  (ram_instr_data)
     );
 
     always_ff @(posedge clk) begin

@@ -13,7 +13,8 @@ address width from `XLEN`.
   `SRLW`, `SRAW`, and their immediate forms). Every word operation sign-
   extends its 32-bit result to XLEN.
 - Parameterized register file, PC, ALU, branch comparison, memory wrapper,
-  and portable inferred dual-port RAM.
+  and portable inferred dual-port RAM (`src/rtl/ingrid/ingrid_dpram.sv`;
+  module name unchanged, docs/11-dpram.md is its contract).
 - A local AXI-Lite register map is declared in
   `src/ingrid_soc/config/maps.py`; the Ninja graph generates a SystemVerilog
   package and C header under `build/generated/`. This is a local peripheral
@@ -35,8 +36,10 @@ The following checks are currently runnable through the existing workflow:
 - `uv run ingrid test lint` runs Bender-backed Verilator lint on the core and
   memory tops.
 - `uv run ingrid test smoke --sim verilator` runs the cocotb smoke tests,
-  directed RV64 ALU/decoder checks, and the core-slot contract tests
-  (docs/core-slot-v0.md).
+  directed RV64 ALU/decoder checks, the dual-port RAM tests
+  (docs/11-dpram.md), and the core-slot contract tests
+  (docs/core-slot-v0.md). The RAM's expected-failure collision boundary
+  check runs separately under the `test-xfail-*` Ninja aliases.
 - `uv run ingrid test smoke --sim questa` uses the same cocotb tests when the
   Questa license environment is available.
 
@@ -60,9 +63,14 @@ performed.
    address-decode faults with the trap path. The current local RAM wrapper
    addresses its configured word array; high address bits are not a finished
    system memory map.
-4. **Synthesis remains unverified.** Run Quartus synthesis to confirm the
-   portable RAM maps to M10K and that the register-file reset style is
-   acceptable. Verify read-during-write behavior against the inferred block.
+4. **Synthesis remains unverified.** The Quartus inference experiment
+   (`experiments/dpram-synth/`) established that the contracted
+   read-first, byte-enabled true dual-port RAM does **not** infer M10K on
+   Quartus Prime Lite 25.1std / Cyclone V (it maps to registers; see
+   docs/11-dpram.md and the experiment README for the exact matrix). A
+   production RAM path to the fabric needs an explicit RDW-mode and
+   byte-enable decision, then Quartus synthesis re-verification. The
+   register-file reset style is also unverified for synthesis.
 5. **Platform Designer is still blocked.** Confirm the Cyclone V HPS
    component/parameters, bridges, pins, IRQ, and address map before generating
    a platform or connecting RTL. `uv run ingrid graph soc` reports the
@@ -83,7 +91,7 @@ performed.
 | `ingrid_regfile.sv` | 32 x XLEN state with x0 hardwired to zero |
 | `ingrid_branch.sv` | XLEN signed and unsigned comparisons |
 | `ingrid_fetch.sv` | XLEN architectural PC and fixed-width instruction increment |
-| `ingrid_dpram.sv` | Portable synchronous, byte-enabled dual-port RAM |
+| `ingrid_dpram.sv` | Portable synchronous, byte-enabled true dual-port RAM (in `src/rtl/ingrid/`; docs/11-dpram.md) |
 | `ingrid_memory.sv` | XLEN load/store lanes and 32-bit instruction selection |
 | `ingrid_core.sv` | Single-cycle datapath shell; currently uses combinational memory |
 | `ingrid_core_slot.sv` | Flat valid/ready core-slot contract with a RAM-backed reference endpoint (docs/core-slot-v0.md) |
