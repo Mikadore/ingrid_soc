@@ -21,7 +21,7 @@ older doc only.
 | 4 | Board variant / device | FAMILY "Cyclone V", `5CSEBA6U23I7` | QSF lines 5–6 | QSF mtime 2026-12-19 08:48 | H | — |
 | 5 | Quartus release | `Version 25.1std.0 Build 1129 10/21/2025 SC Lite Edition` | `quartus_sh --version` on the installed tree **and** fitter log header | installed at `/var/home/mikadore/altera_lite/25.1std/quartus` | H | docs/10 called it "Standard"; the product string self-identifies as `25.1std.0 … Lite Edition`. Record the verbatim string; treat the edition word as an open labeling question |
 | 6 | Top-level entity | `TOP_LEVEL_ENTITY = "DE10_NANO_SoC_GHRD"` | QSF line 7; Quartus Project Navigator Files-view screenshots supplied by the user on 2026-12-20 | — | H | **Source-list discrepancy stands**: the Files view shows the three QSF `VERILOG_FILE` entries (`ip/intr_capturer/intr_capturer.v`, `ip/edge_detect/altera_edge_detector.v`, `ip/debounce/debounce.v`) and the two QIPs (`ip/altsource_probe/hps_reset.qip`, `soc_system/synthesis/soc_system.qip`). The expanded HPS QIP shows `ip/altsource_probe/hps_reset.v`; the expanded SoC QIP shows generated `soc_system` HDL. `DE10_NANO_SoC_GHRD.v` does not appear in either screenshot. Why the original compile resolved the top-level entity is still unknown |
-| 7 | HPS IP component identity | instance `hps_0`, kind **`altera_hps`**, version **25.1** | `soc_system.qsys` module header; confirmed in `soc_system.sopcinfo` (`<module name="hps_0" kind="altera_hps" version="25.1" path="hps_0">`) | `.qsys` 2026-12-19 08:11, 50,865 B, SHA-256 `fa6c6397…640c`, byte-identical in original and working copy; `.sopcinfo` 08:12 | H | — |
+| 7 | HPS IP component identity | instance `hps_0`, kind **`altera_hps`**, version **25.1** | `soc_system.qsys` module header; confirmed in `soc_system.sopcinfo` (`<module name="hps_0" kind="altera_hps" version="25.1" path="hps_0">`) and the Platform Designer Details pane screenshot supplied by the user | `.qsys` 2026-12-19 08:11, 50,865 B, SHA-256 `fa6c6397…640c`, byte-identical in original and working copy; `.sopcinfo` 08:12; GUI 2026-12-20 | H | — |
 | 8 | Saved-system components (all v25.1) | `clk_0` (clock_source), `hps_0` (altera_hps), `mm_bridge_0` (altera_avalon_mm_bridge), `sysid_qsys`, `jtag_uart`, `led_pio`, `dipsw_pio`, `button_pio` (altera_avalon_pio), `ILC` (interrupt_latency_counter), `fpga_only_master`, `hps_only_master`, `f2sdram_only_master` (altera_jtag_avalon_master) | `soc_system.qsys` | 08:11 | H | — |
 | 9 | DDR geometry | `MEM_DQ_WIDTH=32`, `MEM_ROW_ADDR_WIDTH=15`, `MEM_COL_ADDR_WIDTH=10`, `MEM_BANKADDR_WIDTH=3`, `MEM_CS_WIDTH=1`, `MEM_CK_WIDTH=1` | `soc_system.qsys` hps_0 parameters | 08:11 | H | Physical part unknown: `MEM_DEVICE=MISSING_MODEL`, `MEM_VENDOR=Other` (docs/10, GUI-confirmed). Not to be inferred |
 | 10 | DDR I/O standard | `SSTL-15 CLASS I` on all `HPS_DDR3_*` pins | QSF `set_instance_assignment … -tag __hps_sdram_p0` | 08:48 | H | Board-specific trace delays/skew: Altera defaults in use (docs/10) — not DE10-Nano-measured |
@@ -33,7 +33,7 @@ older doc only.
 | 16 | Interrupts HPS→fabric | all `S2FINTERRUPT_*_Enable=false`, incl. `FPGAMANAGER` | `soc_system.qsys` hps_0 parameters | 08:11 | H | none — keep disabled |
 | 17 | HPS output clock to fabric | `S2FCLK_USER0CLK_Enable=false` → **`h2f_user0_clock` is NOT enabled** (settles the docs/10 open item); `S2FCLK_USER2CLK=4`, `S2FCLK_USER2CLK_Enable=false` | `soc_system.qsys` hps_0 parameters | 08:11 | H | The `S2FCLK_USER2CLK=4` vs U-Boot `S2FUSER2CLK_CNT=5` mismatch noted in docs/10: parameter value matches the handoff side; significance still open |
 | 18 | Reset routing | `F2SCLK_COLDRST/WARMRST/DBGRST_Enable=true` (FPGA→HPS reset requests enabled); `S2FCLK_COLDRST_Enable=false` (no dedicated HPS→FPGA cold-reset output); top-level: `hps_fpga_reset_n` net driven by `hps_0_h2f_reset_reset_n`, feeds `soc_system` reset and the JTAG reset pulse logic | `soc_system.qsys` params; `DE10_NANO_SoC_GHRD.v` lines 92, 193 | 08:11 / 07:44 | H | Reset behavior never tested on a board (docs/10) |
-| 19 | Fabric clock | `clk_0` 50 MHz → `f2h_axi_clock`, `f2h_sdram0_clock`, `h2f_axi_clock`, `h2f_lw_axi_clock` and all fabric slaves; top-level `clk_clk = FPGA_CLK1_50` (PIN_V11, 3.3-V LVTTL) | `soc_system.qsys` connections; QSF lines 14/17; top-level line 113 | 08:11 / 08:48 | M | 50 MHz board oscillator is settled repo knowledge (docs/06); GUI re-check of clk_0 frequency planned (step 3) |
+| 19 | Fabric clock | `clk_0` 50 MHz (`50000000` Hz) → `f2h_axi_clock`, `f2h_sdram0_clock`, `h2f_axi_clock`, `h2f_lw_axi_clock` and all fabric slaves; top-level `clk_clk = FPGA_CLK1_50` (PIN_V11, 3.3-V LVTTL) | `soc_system.qsys` connections; QSF lines 14/17; top-level line 113; Platform Designer `clk_0` Parameters screenshot supplied by the user | 2026-12-19 08:11 / 08:48; GUI 2026-12-20 | H | — |
 | 20 | HPS handoff | `hps_isw_handoff/soc_system_hps_0/` written by fitter | file timestamps (emif.xml, hps.xml, sequencer_*) | 2026-12-19 09:08:46 | M | Pairing with source-built U-Boot SPL/QTS not verified (docs/10 items 2) |
 | 21 | Compile evidence | Fitter **Successful** for 5CSEBA6U23I7, 2,791 ALMs (7%); critical warnings 169085 (72/172 pins no exact location) and 174073 (`HPS_DDR3_RZQ`); assembler 0 errors, warning 11713 (preloader update request) | `quartus-fit.log`, `quartus-asm.log` | 2026-12-19 09:08 | H | Report provenance points at the *original* path; working-copy compilability unproven (row 6) |
 | 22 | Repo build path | `platform-generate` target exists and is **blocked** on decision `qsys-hps-revision-1`; planned command `qsys-script --script=hps_minimal.tcl --qsys-dir=build && qsys-generate build/hps_minimal --synthesis=verilog`; headless tools confirmed present at `…/25.1std/quartus/sopc_builder/bin/` (`qsys-script`, `qsys-generate`, `qsys-edit`) | `uv run ingrid graph soc`; installed tree listing | 2026-12-20 | H | `platform/hps_minimal.tcl` is a skeleton with a known-wrong placeholder component name (`altera_arria10_hps`); the real name from the GHRD is `altera_hps` (row 7) |
@@ -136,14 +136,16 @@ The warning reads “HPS model no longer supports simulation for HPS FPGA
 Bridges.” The user confirmed that no upgrade, migration, or version dialog
 appeared before this view loaded.
 
-### Step 3 — System Contents: clock and HPS row
+### Step 3 — System Contents: clock and HPS row (completed)
 
 In System Contents: (a) click `clk_0` and read its clock frequency;
 (b) click the `hps_0` row and read the component name/version shown in the
 detail pane.
 
-**Ask me for:** the `clk_0` frequency value and the exact HPS component
-label/version. This confirms rows 7 and 19 from the GUI side.
+**Observed in the supplied screenshots:** `clk_0` is a Clock Source with
+`Clock frequency = 50000000` Hz and `Clock frequency is known` checked. The
+HPS Details pane shows “Arria V/Cyclone V Hard Processor System,” Name
+`altera_hps`, Version `25.1`. These confirm rows 7 and 19 from the GUI side.
 
 ### Step 4 — Address map (the authoritative one)
 
