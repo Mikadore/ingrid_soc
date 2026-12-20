@@ -3,11 +3,13 @@
 Reborn workspace for the `ingrid` custom RISC-V processor targeting the
 Terasic DE10-Nano (Cyclone V SoC, 5CSEBA6U23I7).
 
-- Docs index: `docs/01`–`08` (audit of old work, toolchain research +
+- Docs index: `docs/01`–`07` (audit of old work, toolchain research +
   compat matrix, manual actions required, repo guide + porting plan,
   HPS Linux notes, build system, and RV64 architecture roadmap).
 - [Next-stage sprint plan](docs/08-next-stage-sprint.md) covers the platform,
   core interface, verification, live deployment, and repository layout.
+- [Portable Avalon-MM fixture verification](docs/09-portable-avalon-verification.md)
+  documents the handwritten Avalon-MM cocotb target.
 - The previous iterations live untouched in `old-stuff/`.
 
 ## Quick start (open-source flow — all working today)
@@ -71,6 +73,3 @@ See `docs/04-repo-guide.md` for the full tree and `docs/06-build-system.md`
 for the Python/Ninja architecture, tool discovery order, and the list of
 open configuration decisions (kernel pin, cross toolchain, rootfs, QSys/HPS
 revision one).
-
-Portable handwritten Avalon-MM fixture verification is documented in
-[`docs/08-portable-avalon-verification.md`](docs/08-portable-avalon-verification.md).
