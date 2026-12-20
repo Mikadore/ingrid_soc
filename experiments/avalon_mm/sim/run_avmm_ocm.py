@@ -19,7 +19,7 @@ from cocotb_tools.runner import get_runner
 
 
 ROOT = Path(__file__).resolve().parents[3]
-GEN = ROOT / "experiments" / "avalon_mm" / "gen" / "avmm_bridge_ocm"
+GEN = ROOT / "build" / "avalon_mm" / "gen" / "avmm_bridge_ocm"
 SIM = GEN / "simulation"
 SUB = SIM / "submodules"
 
@@ -73,8 +73,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if not SIM.is_dir():
         raise SystemExit(
-            f"Generated system missing at {SIM}. Run the qsys-script/qsys-generate "
-            "steps documented in experiments/avalon_mm/README.md first."
+            f"Generated system missing at {SIM}. Generate it from the checked-in "
+            "declaration with the qsys-script/qsys-generate steps documented in "
+            "experiments/avalon_mm/README.md first."
         )
     for src in SOURCES:
         if not src.is_file():

@@ -10,7 +10,7 @@ scriptable, reproducible flow.
   `s1`, no waitrequest / no readdatavalid / no read signal; read is
   combinational-present on `readdata`, write qualified by `chipselect&write`).
   Generated from Quartus/Platform Designer 25.1std (`Cyclone V 5CSEBA6U23I7`).
-- Real bridge/wrappers (also Altera-generated, in the same system): 
+- Real bridge/wrappers (also Altera-generated, in the same system):
   **`altera_avalon_mm_bridge`** (pipeline bridge; exposes `waitrequest`,
   `readdatavalid`, `read`, `burstcount`, `response`) + generated
   `mm_interconnect` / `altera_merlin_*_translator` / reset controller.
@@ -19,36 +19,42 @@ scriptable, reproducible flow.
   cocotb 2.0.1, Python 3.12.
 
 The top-level DUT is the generated `avmm_bridge_ocm` system
-(`experiments/avalon_mm/gen/avmm_bridge_ocm/`), so the test drives a real
+(`build/avalon_mm/gen/avmm_bridge_ocm/`), so the test drives a real
 Avalon-MM slave interface (`s0`) through real Altera bridge+interconnect into a
 real Altera on-chip RAM (altsyncram).
 
 ## Reproduce
 
-Prereqs (already present on the `ubuntu-dev`/host toolchain): Quartus 25.1std +
-Questa Starter, node-locked license, uv.
+Prereqs (already present on the host toolchain): Quartus 25.1std + Questa
+Starter, node-locked license, uv (`source toolchain/env-quartus.sh`, plus
+`$QUARTUS_ROOTDIR/sopc_builder/bin` on PATH for qsys-script).
 
 ```bash
-# in ubuntu-dev (or any shell with the tools on PATH)
-export QUARTUS_ROOTDIR=$HOME/altera_lite/25.1std/quartus
-export QUESTA_HOME=$HOME/altera_lite/25.1std/questa_fse
-export PATH="$QUESTA_HOME/bin:$QUARTUS_ROOTDIR/bin:$QUARTUS_ROOTDIR/sopc_builder/bin:$PATH"
-export SALT_LICENSE_SERVER=$HOME/.license/LR-221231_License.dat   # 2025.x needs SALT_*
+# in a shell with the vendor tools on PATH
+source toolchain/env-quartus.sh
+export PATH="$QUARTUS_ROOTDIR/sopc_builder/bin:$PATH"
 
 # 1) (re)generate the Altera IP + simulation files (no GUI)
-#    - qsys-script builds the .qsys (see gen_avmm_bridge_ocm.tcl)
+#    - gen_avmm_bridge_ocm.tcl is the checked-in declaration; qsys-script
+#      builds the .qsys from it
 #    - qsys-generate emits simulation HDL + msim_setup.tcl + .spd
+#    - everything generated lands under build/avalon_mm/gen/ (git-ignored)
+mkdir -p build/avalon_mm/gen
 qsys-script --script=experiments/avalon_mm/gen_avmm_bridge_ocm.tcl
-qsys-generate experiments/avalon_mm/gen/avmm_bridge_ocm.qsys \
-  --simulation=VERILOG --output-directory=experiments/avalon_mm/gen/avmm_bridge_ocm
+qsys-generate build/avalon_mm/gen/avmm_bridge_ocm.qsys \
+  --simulation=VERILOG --output-directory=build/avalon_mm/gen/avmm_bridge_ocm
 
 # 2) run the cocotb+Questa test (compiles generated RTL + runs tests)
 uv run --with cocotbext-avalon python experiments/avalon_mm/sim/run_avmm_ocm.py
 ```
 
-Artifacts: build output under `build/avalon_mm/avmm_bridge_ocm/` (git-ignored),
-`results.xml` + Questa logs there. The generated IP sources are kept under
-`experiments/avalon_mm/gen/` for inspection/repro.
+Artifacts: the generated IP tree lives under `build/avalon_mm/gen/` and the
+cocotb/Questa build products under `build/avalon_mm/avmm_bridge_ocm/`
+(`results.xml` + Questa logs there); both are git-ignored, keeping generated
+outputs under `build/` per repository guidance. The declaration
+(`gen_avmm_bridge_ocm.tcl`) is the only checked-in source of the generated
+system; the cocotb runner refuses to run and points here when the generated
+tree is missing.
 
 ### Complementary hand-written mock (waitrequest/latency)
 
