@@ -237,9 +237,10 @@ interface to a JTAG Avalon master. The saved Qsys connections show:
   clock `clk`, and `clk_0.clk_in_reset` is exported as system reset `reset`.
   The clock source produces `clk` and `clk_reset`; Qsys fans `clk_reset` to
   the fabric bridge, PIO, JTAG UART, System ID, interrupt monitor, and JTAG
-  masters. The top-level connects `clk` to `FPGA_CLK1_50` and `reset_reset_n`
-  to `hps_fpga_reset_n`; that same net is driven by the HPS `h2f_reset`
-  output. On the HPS FPGA Interfaces page, the dedicated
+  masters, as confirmed in the System Contents screenshots. The top-level
+  connects `clk` to `FPGA_CLK1_50` and `reset_reset_n` to `hps_fpga_reset_n`;
+  that same net is driven by the HPS `h2f_reset` output. On the HPS FPGA
+  Interfaces page, the dedicated
   HPS-to-FPGA cold-reset output and HPS warm-reset handshake are unchecked;
   FPGA-to-HPS cold-, warm-, and debug-reset requests are checked. Qsys
   exports the active-low `hps_0_h2f_reset_reset_n` output and all three
