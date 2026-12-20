@@ -25,10 +25,10 @@ from 09:08.
 
 The project has now been opened in Platform Designer from the working copy.
 The initial System Contents view and the HPS SDRAM PHY Settings, Memory
-Parameters, Memory Timing, and Board Settings pages have been inspected
-without edits. Other HPS parameter pages and board-level pin assignments
-still need GUI review. File-derived values below remain the starting ledger
-for that review.
+Parameters, Memory Timing, Board Settings, and Peripheral Pins pages have
+been inspected without intentional edits. Other HPS parameter pages and
+board-level pin assignments still need GUI review. File-derived values
+below remain the starting ledger for that review.
 
 The initial GUI view showed 0 errors, 1 warning, and 7 informational
 messages. The warning reads: “HPS model no longer supports simulation for
@@ -130,6 +130,14 @@ The HPS component selects these functions on HPS I/O Set 0:
 | UART0 | No flow control | GENERALIO1=RX, GENERALIO2=TX |
 | I2C0 | I2C | GENERALIO7=SDA, GENERALIO8=SCL |
 | I2C1 | I2C | GENERALIO3=SDA, GENERALIO4=SCL |
+
+The GUI's Peripheral Pins page confirms these Set 0 selections and shows
+EMAC0, NAND, QSPI, USB0, SPI master 0, SPI slaves 0/1, UART1, I2C2/3, and
+CAN0/1 unused. In the Peripherals Mux Table, UART0 RX/TX appear on
+TRACE_D0/TRACE_D1, corresponding to HPS GPIO49/GPIO50; the source-built
+board DTS uses the same UART0 pad labels. The other colored cells in that
+matrix are alternate mux choices, not simultaneously active functions. The
+view does not establish package-ball locations.
 
 The candidate marks EMAC0, UART1, CAN0/1, I2C2/3, QSPI, SPI master 0,
 SPI slaves 0/1, and USB0 unused (`N/A`/`Unused`). Handoff GPIO/LoanIO
@@ -349,3 +357,11 @@ Open the **working copy** in Quartus Prime Standard 25.1:
    and the board/software contracts are checked.
 
 No board programming or SD-card writes have been performed.
+
+During the GUI inspection the Platform Designer title displayed
+`soc_system.qsys*`. A read-only comparison confirmed the original and
+working-copy `soc_system.qsys` files are still byte-identical (both 50,865
+bytes, timestamped 2026-12-19 08:11, SHA-256
+`fa6c63977af499238e3bb44c27f04dcf8477882b6c2db0eef49c56ae436c640c`). No
+Qsys changes have been saved; the cause of the in-memory dirty marker is
+unknown.
