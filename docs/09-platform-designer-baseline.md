@@ -25,10 +25,10 @@ from 09:08.
 
 The project has now been opened in Platform Designer from the working copy.
 The initial System Contents view and the HPS SDRAM PHY Settings, Memory
-Parameters, Memory Timing, Board Settings, and Peripheral Pins pages have
-been inspected without intentional edits. Other HPS parameter pages and
-board-level pin assignments still need GUI review. File-derived values
-below remain the starting ledger for that review.
+Parameters, Memory Timing, Board Settings, Peripheral Pins, and HPS Clocks
+pages have been inspected without intentional edits. Other HPS parameter
+pages and board-level pin assignments still need GUI review. File-derived
+values below remain the starting ledger for that review.
 
 The initial GUI view showed 0 errors, 1 warning, and 7 informational
 messages. The warning reads: “HPS model no longer supports simulation for
@@ -67,6 +67,34 @@ The HPS component parameters and generated EMIF handoff report:
   clocks and fabric peripherals. The HPS handoff lists OSC1 and OSC2 at
   25 MHz, the configured MPU target at 800 MHz, and 50 MHz for the H2F,
   lightweight H2F, F2H, and F2SDRAM0 bridge clocks.
+
+The GUI's HPS Clocks → Input Clocks page shows EOSC1 and EOSC2 each at
+25.0 MHz, matching the saved Qsys and generated HPS handoff. These are
+configured external HPS clock inputs; their actual board frequencies have
+not been measured. The FPGA-to-HPS PLL Reference Clocks section was
+collapsed, so no reference clock values from that section have been
+recorded. The displayed 100.0 MHz values under Peripheral FPGA Clocks match
+the Qsys `FPGA_PERIPHERAL_INPUT_CLOCK_FREQ_*` settings. Intel describes
+these as frequency entries for HPS peripherals routed to FPGA pins
+([Cyclone V HPS TRM](https://docs.altera.com/r/docs/683126/21.2/cyclone-v-hard-processor-system-technical-reference-manual/peripheral-fpga-clocks?tocId=cUjFm5tnZ4O~2hB1IsvL_Q)).
+They do not prove that corresponding FPGA clock sources are present or
+active. In this candidate, the visible HPS peripheral selections use HPS
+I/O Set 0 or are unused.
+
+On HPS Clocks → Output Clocks, the GUI selects EOSC1 as the Peripheral PLL
+reference, the Peripheral NAND SDMMC clock for SDMMC and NAND, Main QSPI
+clock for QSPI, and Peripheral base clock for both L4 MP and L4 SP. “Use
+default MPU clock frequency” is checked: MPU is 800 MHz, L3 MP 200 MHz,
+L3 SP 100 MHz, Debug AT 25 MHz, Debug 12.5 MHz, Debug trace 25 MHz, L4 MP
+and L4 SP 100 MHz, and the Configuration/HPS-to-FPGA user 0 clock field
+shows 100 MHz. The main and peripheral PLLs derive clock groups for the HPS
+processor, buses, peripherals, and FPGA-facing clocks ([main clock group](https://docs.altera.com/r/docs/683126/21.2/cyclone-v-hard-processor-system-technical-reference-manual/main-clock-group),
+[peripheral clock group](https://docs.altera.com/r/docs/683126/21.2/cyclone-v-hard-processor-system-technical-reference-manual/peripheral-clock-group)).
+These are configured HPS clock targets and sources, not measurements of
+clocks currently running on the board. Whether the user 0 clock is enabled
+and consumed in this design still needs confirmation. The FPGA-to-HPS PLL
+reference details and any additional output-clock rows below the captured
+viewport remain uninspected.
 
 `hps_sdram_p0_summary.csv` reports positive setup and hold margins for its
 listed DDR timing paths and corners. The GUI's Board Settings page shows
