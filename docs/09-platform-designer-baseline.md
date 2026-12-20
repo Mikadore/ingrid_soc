@@ -24,10 +24,10 @@ regenerates them from the saved system. The current fitter wrote
 from 09:08.
 
 The project has now been opened in Platform Designer from the working copy.
-The initial System Contents view and the HPS SDRAM PHY Settings page have
-been inspected without edits. The other HPS parameter pages and board-level
-pin assignments still need GUI review. File-derived values below remain the
-starting ledger for that review.
+The initial System Contents view and the HPS SDRAM PHY Settings, Memory
+Parameters, and Memory Timing pages have been inspected without edits. The
+Board Settings page and other HPS parameter pages still need GUI review.
+File-derived values below remain the starting ledger for that review.
 
 The initial GUI view showed 0 errors, 1 warning, and 7 informational
 messages. The warning reads: “HPS model no longer supports simulation for
@@ -75,9 +75,26 @@ board trained and accessed RAM successfully.
 The GUI's SDRAM → PHY Settings page confirms DDR3, 400.0 MHz memory clock,
 400.0 MHz achieved clock, 25.0 MHz PLL reference, and 1.5 V DDR3. “Use
 specified frequency instead of calculated frequency” is unchecked, so the
-400 MHz value is calculated. The I/O standard is shown as SSTL-15. The
-Memory Parameters, Memory Timing, and Board Settings pages have not yet
-been inspected.
+400 MHz value is calculated. The I/O standard is shown as SSTL-15.
+
+The GUI's Memory Parameters page confirms `Other` vendor, `Discrete Device`
+format, 800 MHz device speed-grade selection, 32-bit total interface width,
+four DQS groups, one chip-select/depth-expansion setting, one clock, row/column/bank
+widths of 15/10/3, and DM and DQS# enabled. The 800 MHz value is the selected
+device speed grade; it is not the configured 400 MHz memory clock. The exact
+device remains unknown because no manufacturer/device model is selected.
+
+The same page shows mirror addressing 0, burst length 4 or 8 on the fly,
+sequential read bursts, DLL-off power-down, CAS and write-CAS latencies 7,
+RZQ/6 output drive and nominal ODT, manual auto-self-refresh method, normal
+self-refresh temperature, and dynamic ODT off.
+
+The GUI's Memory Timing page agrees with the Qsys parameters: tIS 175 ps,
+tIH 250 ps, tDS 50 ps, tDH 125 ps, tDQSQ 120 ps, tQH 0.38 cycles,
+tDQSCK 400 ps, tQSS 0.25 cycles, tQSH 0.38 cycles, tDSH/tDSS 0.2 cycles,
+tINIT 500 us, tMRD 4 cycles, tRAS 35 ns, tRCD/tRP 13.75 ns, tREFI 7.8 us,
+tRFC 300 ns, tWR 15 ns, tWTR 4 cycles, tFAW 37.5 ns, tRRD 7.5 ns, and
+tRTP 7.5 ns. Board Settings has not yet been inspected.
 
 ### Enabled peripheral muxes
 
