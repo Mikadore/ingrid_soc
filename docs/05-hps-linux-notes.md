@@ -14,7 +14,7 @@ de10-nano guide (checked live today — it is maintained, now referencing
 | FPGA fabric image | `.sof` → `.rbf` via `quartus_cpf` | **Yes** — always from the matching Quartus compile |
 | Platform Designer system | `qsys-script`/`qsys-generate` from Tcl in `platform/` | **Yes** — and its interface naming is what RTL must match |
 | IP simulation libs | `quartus/eda/sim_lib` compiled by Questa | **Yes** — recompile per Quartus version |
-| Userspace tooling (Zig) | `sw/deploy`, cross via Zig musl | **No** |
+| Userspace tooling (Zig) | `src/hps`, cross via Zig musl | **No** |
 
 Conclusion: the *only* things pinned to a Quartus release are the generated
 Platform Designer RTL/handoff, the fabric bitstream, and vendor sim libs.
@@ -67,8 +67,10 @@ the script survives kernel/U-Boot upgrades).
 - Expose the FPGA fabric's AXI4-Lite register block via a device tree overlay
   node (`compatible = "ingrid,ctrl-reg"`, reg = <bridge base, size>,
   interrupts for FPGA→HPS lines), driver = `uio_pdrv_genirq`.
-- Userspace (Zig, `sw/deploy`): `open("/dev/uio0")` → `mmap` → volatile
-  register access; IRQ handling via `read()`/`epoll` on the UIO fd.
+- Userspace (Zig, `src/hps`): the standalone `ingrid-hps` binary discovers
+  UIO devices and can print a dry-run map plan. Actual MMIO reads/writes and
+  IRQ handling require the confirmed Platform Designer and device-tree
+  contracts.
 - The 0xFF200000 lw-bridge window from the classic GHRD map is the expected
   home of the first control registers; final address comes from the Platform
   Designer system we generate.
@@ -88,25 +90,26 @@ ext4 rootfs.  U-Boot env sits at card offset 0x4400 (defconfig
 
 `toolchain/zig-0.17.1` cross-compiles to `arm-linux-gnueabihf -mcpu cortex_a9`
 with statically-linked musl output, no external sysroot
-(`bash sw/deploy/build.sh`). Zig 0.17 std API is Io-based; UIO code must be
-written against that API when hardware work starts.
+(`uv run ingrid build hps`). Zig 0.17 std API is Io-based; HPS userspace
+code is written against that API.
 
-## UIO discovery CLI (implemented, host-tested)
+## HPS command-line tool (implemented, host-tested)
 
-`sw/deploy/src/main.zig` implements `ingrid-deploy uio`, the first step of
-sprint item D.2 (see [08-next-stage-sprint.md](08-next-stage-sprint.md)):
-discovering UIO devices through sysfs instead of assuming `/dev/uio0`, so the
-tool stays usable while the Platform Designer address map and IRQ routes are
-unsettled.
+`src/hps/main.zig` builds one `ingrid-hps` executable through the typed
+Python/Ninja build system. Its structured command parser currently provides
+UIO discovery and a dry-run map plan. It does not access registers or program
+an FPGA. It discovers UIO devices through sysfs instead of assuming
+`/dev/uio0`, so the tool stays usable while the Platform Designer address map
+and IRQ routes are unsettled.
 
 Commands:
 
 ```console
-$ ingrid-deploy uio list
+$ ingrid-hps uio list
 UIO devices:
   [0] test-device (1 map)
 
-$ ingrid-deploy uio show test-device
+$ ingrid-hps uio show --device test-device
 Device: test-device
   Index:    0
   DevNode:  253:0
@@ -119,7 +122,7 @@ Device: test-device
     Size:   0x10000 (65536 bytes)
     Offset: 0x0 (0 bytes)
 
-$ ingrid-deploy uio plan test-device 0
+$ ingrid-hps uio plan --device test-device --map 0
 === Access Plan (DRY RUN) ===
 Device:      test-device
 Device file: /dev/uio0
@@ -156,16 +159,16 @@ Behavior:
   a name matching several devices is rejected as ambiguous instead of
   guessing. Missing sysfs, unreadable metadata, and malformed (non-hex) map
   values are explicit errors, not silent skips.
-- `INGRID_SYSFS_ROOT` overrides the sysfs root (default `/sys`). The tool
-  never assumes a physical address, IRQ number, or board-specific device
-  name; everything shown is read from sysfs.
+- `--sysfs-root PATH` or `INGRID_SYSFS_ROOT` overrides the sysfs root
+  (default `/sys`). The tool never assumes a physical address, IRQ number, or
+  board-specific device name; everything shown is read from sysfs.
 
 Build and tests (`toolchain/install-zig.sh` vendors Zig first):
 
 ```console
-$ (cd sw/deploy && ./build.sh test)    # 19 native tests, fixture tmp dirs
-$ (cd sw/deploy && ./build.sh native)  # host binary
-$ (cd sw/deploy && ./build.sh)         # arm-linux-gnueabihf cross build
+$ uv run ingrid test hps               # native fixture tests
+$ uv run ingrid build hps              # arm-linux-gnueabihf cross build
+$ build/hps/ingrid-hps --help
 ```
 
 The tests build sysfs-shaped fixture trees (including missing `name` files,

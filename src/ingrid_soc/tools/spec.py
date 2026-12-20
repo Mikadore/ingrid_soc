@@ -64,6 +64,7 @@ class TargetId(enum.StrEnum):
     SOC = "soc"
     SPADE = "spade"
     FIRMWARE = "firmware"
+    HPS = "hps"
     LINUX = "linux"
     SD_IMAGE = "sd-image"
 
@@ -137,7 +138,7 @@ def _reqs(pairs: tuple[tuple[TargetId, RequirementKind], ...]) -> Mapping[Target
 
 # Requirement abbreviations for readability below.
 _R, _O = RequirementKind.REQUIRED, RequirementKind.OPTIONAL
-_ALL_TARGETS = (TargetId.SOC, TargetId.SPADE, TargetId.FIRMWARE, TargetId.LINUX, TargetId.SD_IMAGE)
+_ALL_TARGETS = (TargetId.SOC, TargetId.SPADE, TargetId.FIRMWARE, TargetId.HPS, TargetId.LINUX, TargetId.SD_IMAGE)
 
 
 ALL_TARGETS: tuple[TargetId, ...] = _ALL_TARGETS
@@ -344,7 +345,7 @@ SPECS: dict[ToolId, ToolSpec] = {
             exe="zig",
             description="Zig -- HPS (Cortex-A9) userspace cross toolchain",
             version_args=("version",),
-            required_by=_reqs(((TargetId.FIRMWARE, _R),)),
+            required_by=_reqs(((TargetId.HPS, _R),)),
             repo_globs=("toolchain/zig-*/zig",),
             missing_hint="Run toolchain/install-zig.sh (pinned Zig 0.17.1).",
         ),

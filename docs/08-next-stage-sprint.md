@@ -21,7 +21,7 @@ and a separate, explicit programming session.
   and a set of smoke targets. Its single-cycle memory assumption conflicts with
   synchronous RAM, and machine-mode CSRs, traps, and interrupts remain open.
 - The [Platform Designer Tcl](../platform/hps_minimal.tcl) is a skeleton and the
-  [Zig program](../sw/deploy/src/main.zig) is a cross-build smoke target.
+  [HPS Zig program](../src/hps/main.zig) is a standalone CLI component.
   `qsys-hps-revision-1` stays blocked until the board facts are confirmed.
 - The [Avalon-MM spike](https://github.com/Mikadore/ingrid_soc/pull/2) is merged.
   Its Questa tests against generated Altera IP and its separate backpressure and
@@ -108,7 +108,7 @@ src/
   rtl/              # SystemVerilog shell, reference core, portable RTL
   spade/            # workspace for the user's core and experiments
   sim/              # project-specific cocotb tests and fixtures
-  deploy/           # HPS Zig sources and build helper, with shallow nesting
+  hps/              # standalone HPS Zig CLI component
   firmware/         # bare-metal sources and their build helpers
 platform/           # Platform Designer inputs
 quartus/            # board pins, timing and Quartus inputs

@@ -91,7 +91,7 @@ def fake_repo(tmp_path: Path) -> Path:
     for name in ("start.S", "main.c", "link.ld"):
         _touch(root / "sw" / "hello" / name)
     _touch(root / "sw" / "tools" / "bin2hex.py", "#!/usr/bin/env python3\n")
-    _touch(root / "sw" / "deploy" / "src" / "main.zig")
+    _touch(root / "src" / "hps" / "main.zig")
     _touch(root / "quartus" / "scripts" / "create_project.tcl")
     _touch(root / "quartus" / "de10_nano_pins.tcl")
     _touch(root / "quartus" / "de10_nano.sdc")

@@ -20,12 +20,15 @@ Terasic DE10-Nano (Cyclone V SoC, 5CSEBA6U23I7).
 uv sync                                # python env (uv): cocotb 2.0.1, typer, rich
 toolchain/install-bender.sh           # pinned HDL dependency/source-set manager (cargo)
 toolchain/install-swim.sh             # pinned Spade project/build tool (cargo)
+toolchain/install-zig.sh              # pinned Zig HPS toolchain
 uv run ingrid doctor                   # tool/dependency report (required vs optional)
-uv run ingrid test                     # Bender/Verilator lint + cocotb tests + QEMU sw run
+uv run ingrid test                     # lint + cocotb + QEMU + HPS CLI tests
 uv run ingrid build spade              # Swim -> generated SystemVerilog under src/spade/build/
 uv run ingrid test spade --sim verilator  # Cocotb against the generated inactive slot shell
 uv run ingrid test smoke --sim questa  # cocotb tests under Questa (license-gated)
-uv run ingrid build firmware           # RV32 bare-metal hello + Zig HPS userspace cross-build
+uv run ingrid test hps                 # Zig CLI's native fixture tests
+uv run ingrid build firmware           # RV32 bare-metal hello
+uv run ingrid build hps                # standalone Zig HPS CLI for ARM Cortex-A9
 ```
 Requirements: `uv`, `ninja`, `verilator`, `qemu-system-riscv32`, and Rust
 `cargo` for the one-time Bender/Swim installs; the xPack RISC-V GCC and Zig

@@ -5,10 +5,6 @@
 ```
 pyproject.toml           single uv project: ingrid CLI + cocotb env (python 3.12/3.13)
 src/ingrid_soc/          the typed build system package (see docs/06)
-src/rtl/ingrid/          project RTL being consolidated under src/
-                         (starts with the dual-port RAM, see docs/11-dpram.md)
-src/spade/               Swim project and the user's Spade core workspace
-                         (generated HDL is ignored in src/spade/build/)
   config/                  board/filesets/sources/decisions/project (dataclasses)
     maps.py                declarative local register map; no HPS base assumed
   mapgen.py                generated SystemVerilog/C views of the local map
@@ -16,6 +12,11 @@ src/spade/               Swim project and the user's Spade core workspace
   ninja/                   manifest model, emitter, graph generator
   sim/runner.py            cocotb runner (port of the old sim/run_tests.py)
   cli.py                   Typer CLI (doctor/graph/build/test/sources/...)
+src/hps/                 standalone Zig HPS userspace CLI component
+src/rtl/ingrid/          project RTL being consolidated under src/
+                         (starts with the dual-port RAM, see docs/11-dpram.md)
+src/spade/               Swim project and the user's Spade core workspace
+                         (generated HDL is ignored in src/spade/build/)
 tests/                   pytest: config, tools, ninja graph, CLI behavior
 build/                   generated build.ninja + stamps/logs (disposable, git-ignored)
 rtl/                     smoke-test RTL
@@ -49,11 +50,14 @@ Ninja graph:
 uv sync                          # python env (uv): cocotb 2.0.1, typer, rich
 toolchain/install-bender.sh      # pinned Bender in ignored build/tools/
 toolchain/install-swim.sh        # pinned Swim in ignored build/tools/
+toolchain/install-zig.sh         # pinned Zig HPS toolchain
 uv run ingrid doctor             # per-target dependency report (versions, paths, blockers)
-uv run ingrid test               # Bender/Verilator lint + cocotb tests + QEMU sw run
+uv run ingrid test               # lint + cocotb + QEMU + HPS CLI tests
 uv run ingrid test spade         # Cocotb smoke of the generated Spade shell
 uv run ingrid test smoke --sim questa   # cocotb tests under licensed Questa-Altera Starter
-uv run ingrid build firmware     # RV32 hello (elf/dis/bin/hex) + Zig HPS cross-build
+uv run ingrid build firmware     # RV32 hello (elf/dis/bin/hex)
+uv run ingrid build hps          # standalone Zig CLI cross-build for the HPS
+uv run ingrid test hps           # native Zig fixture tests
 uv run ingrid build soc          # headless Quartus compile -> SOF -> RBF
 ```
 
@@ -145,13 +149,13 @@ Key points relevant to our architecture:
   - Independent: U-Boot (upstream `v2026.07` works), Linux kernel
     (5.15+ has the FPGA manager/bridge drivers for Cyclone V; newer is fine),
     device tree overlays, userspace tooling (UIO for MMIO, `uio_pdrv_genirq`
-    + interrupt handling for f2h IRQs), Zig userspace (cross with
-    `zig build -Dtarget=arm-linux-gnueabihf`; musl bundled).
-- **MMIO/interrupts from userspace**: UIO (`uio_pdrv_genirq`) bound to the
-  FPGA-region device-tree node exposing our AXI4-Lite control registers;
-  FPGA→HPS interrupt lines appear as UIO IRQs. Zig tooling will mmap UIO
-  device + read/write registers, `epoll`/`read()` on the UIO fd for IRQs.
-  (Detailed in docs/05 when the HPS image is built.)
+    + interrupt handling for f2h IRQs), Zig userspace (cross-build with
+    `uv run ingrid build hps`; musl bundled).
+- **MMIO/interrupts from userspace**: UIO (`uio_pdrv_genirq`) can bind to a
+  confirmed FPGA-region device-tree node; confirmed FPGA→HPS lines can then
+  appear as UIO IRQs. The current Zig CLI only discovers devices and prints a
+  dry-run map plan. Register access and IRQ handling await the HPS address,
+  interrupt, and device-tree contracts.
 
 ## JTAG / USB-Blaster II bring-up (verified on hardware 2026-12-19)
 

@@ -73,7 +73,5 @@ old-stuff/
 # Built RISC-V artifacts
 sw/hello/build/
 
-# vendored zig + built binaries
+# vendored zig
 toolchain/zig-*/
-sw/deploy/build/
-sw/deploy/ingrid-deploy*

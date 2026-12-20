@@ -56,7 +56,8 @@ ALIAS_LINT = "lint"
 ALIAS_BITSTREAM = "bitstream"
 ALIAS_RBF = "rbf"
 ALIAS_HELLO = "hello"
-ALIAS_DEPLOY_TOOL = "deploy-tool"
+ALIAS_HPS = "hps"
+ALIAS_TEST_HPS = "test-hps-zig"
 ALIAS_TEST_SMOKE_VERILATOR = "test-smoke-verilator"
 ALIAS_TEST_SMOKE_QUESTA = "test-smoke-questa"
 ALIAS_TEST_SW = "test-sw"
@@ -98,7 +99,7 @@ def _toolchain_sibling(inv, tool_id: ToolId, exe: str) -> Path | None:
 
 
 # ---------------------------------------------------------------------------
-# firmware: RV32 bare-metal hello + HPS Zig userspace cross-build
+# firmware: RV32 bare-metal hello
 # ---------------------------------------------------------------------------
 
 
@@ -109,7 +110,6 @@ def _firmware(
     aliases: list[NinjaAlias] = []
     results: list[TargetResult] = []
     gcc = inv.resolve(ToolId.RISCV_NONE_ELF_GCC)
-    zig = inv.resolve(ToolId.ZIG)
     python = inv.resolve(ToolId.PYTHON)
     assert python.path is not None  # we are running in it
     py = str(python.path)
@@ -215,52 +215,67 @@ def _firmware(
             )
         )
 
+    return edges, aliases, results
+
+
+# ---------------------------------------------------------------------------
+# HPS userspace: standalone Zig CLI cross-build
+# ---------------------------------------------------------------------------
+
+
+def _hps(
+    project: ProjectConfig, inv
+) -> tuple[list[NinjaEdge], list[NinjaAlias], list[TargetResult]]:
+    edges: list[NinjaEdge] = []
+    aliases: list[NinjaAlias] = []
+    results: list[TargetResult] = []
+    zig = inv.resolve(ToolId.ZIG)
+    cfg = project.hps
+
     if zig.found:
-        d = project.deploy
         edges.append(
             NinjaEdge(
                 rule="ZIG_BUILD_EXE",
-                outputs=(d.out,),
-                inputs=(d.source,),
+                outputs=(cfg.out,),
+                inputs=(cfg.source,),
                 command=shjoin(
                     [
                         str(zig.path),
                         "build-exe",
-                        str(d.source),
+                        str(cfg.source),
                         "-target",
-                        d.target,
+                        cfg.target,
                         "-mcpu",
-                        d.mcpu,
+                        cfg.mcpu,
                         "-O",
-                        d.optimize,
-                        f"-femit-bin={d.out}",
+                        cfg.optimize,
+                        f"-femit-bin={cfg.out}",
                     ]
                 ),
-                description=f"zig cross-build {d.out} ({d.target}, {d.mcpu})",
+                description=f"zig cross-build {cfg.out} ({cfg.target}, {cfg.mcpu})",
             )
         )
-        aliases.append(NinjaAlias(ALIAS_DEPLOY_TOOL, (str(d.out),)))
         results.append(
             TargetResult(
-                name=ALIAS_DEPLOY_TOOL,
-                group=TargetId.FIRMWARE,
-                description=f"HPS userspace cross-build ({d.target} static, Zig)",
+                name=ALIAS_HPS,
+                group=TargetId.HPS,
+                description=f"HPS userspace CLI cross-build ({cfg.target}, {cfg.mcpu})",
                 ready=True,
-                outputs=(str(d.out),),
-                ninja_target=ALIAS_DEPLOY_TOOL,
+                outputs=(str(cfg.out),),
+                ninja_target=ALIAS_HPS,
             )
         )
     else:
-        b = _missing_tool_blocker(inv, ToolId.ZIG, "required to cross-build sw/deploy for the HPS")
-        assert b is not None
+        blocker = _missing_tool_blocker(inv, ToolId.ZIG, "required to cross-build the HPS userspace CLI")
+        assert blocker is not None
         results.append(
             TargetResult(
-                name=ALIAS_DEPLOY_TOOL,
-                group=TargetId.FIRMWARE,
-                description=f"HPS userspace cross-build ({project.deploy.target} static, Zig)",
+                name=ALIAS_HPS,
+                group=TargetId.HPS,
+                description=f"HPS userspace CLI cross-build ({cfg.target}, {cfg.mcpu})",
                 ready=False,
-                outputs=(str(project.deploy.out),),
-                blockers=(b,),
+                outputs=(str(cfg.out),),
+                blockers=(blocker,),
             )
         )
     return edges, aliases, results
@@ -549,6 +564,7 @@ def _tests(
     edges: list[NinjaEdge] = []
     aliases: list[NinjaAlias] = []
     results: list[TargetResult] = []
+    zig = inv.resolve(ToolId.ZIG)
     python = inv.resolve(ToolId.PYTHON)
     bender = inv.resolve(ToolId.BENDER)
     swim = inv.resolve(ToolId.SWIM)
@@ -583,6 +599,45 @@ def _tests(
             ninja_target="register-map",
         )
     )
+
+    # Keep Zig's native fixture tests inside the same generated Ninja graph.
+    hps = project.hps
+    if zig.found:
+        edges.append(
+            NinjaEdge(
+                rule="ZIG_TEST",
+                outputs=(hps.test_stamp,),
+                inputs=(hps.source,),
+                command=f"mkdir -p build/test && "
+                + shjoin([str(zig.path), "test", str(hps.source)])
+                + f" && touch {shq(str(hps.test_stamp))}",
+                description="zig native HPS CLI tests",
+            )
+        )
+        aliases.append(NinjaAlias(ALIAS_TEST_HPS, (str(hps.test_stamp),)))
+        results.append(
+            TargetResult(
+                name=ALIAS_TEST_HPS,
+                group=None,
+                description="native Zig tests for the HPS CLI",
+                ready=True,
+                outputs=(str(hps.test_stamp),),
+                ninja_target=ALIAS_TEST_HPS,
+            )
+        )
+    else:
+        blocker = _missing_tool_blocker(inv, ToolId.ZIG, "required to run native HPS CLI tests")
+        if blocker is not None:
+            results.append(
+                TargetResult(
+                    name=ALIAS_TEST_HPS,
+                    group=None,
+                    description="native Zig tests for the HPS CLI",
+                    ready=False,
+                    outputs=(str(hps.test_stamp),),
+                    blockers=(blocker,),
+                )
+            )
 
     flist_by_dut: dict[str, PurePosixPath] = {}
     if bender.found:
@@ -1463,6 +1518,7 @@ _RULES: tuple[NinjaRule, ...] = (
     NinjaRule("RV32_OBJCOPY", "RV32 raw image $out"),
     NinjaRule("BIN2HEX", "$$readmemh image $out"),
     NinjaRule("ZIG_BUILD_EXE", "zig cross-build $out"),
+    NinjaRule("ZIG_TEST", "zig native HPS tests $out"),
     NinjaRule("VERILATOR_LINT", "verilator lint $out"),
     NinjaRule("QUARTUS_PROJECT", "quartus_sh project $out"),
     NinjaRule("QUARTUS_COMPILE", "quartus_sh --flow compile [pool: quartus]"),
@@ -1515,6 +1571,7 @@ def build_graph(
 
     collect((_image_container(project, inv),))
     collect((_firmware(project, inv),))
+    collect((_hps(project, inv),))
     collect((_soc(project, inv),))
     collect((_spade(project, inv),))
     collect((_tests(project, inv),))
@@ -1526,6 +1583,7 @@ def build_graph(
     # artifact paths (not nested alias names), so requesting the group always
     # reaches every producing edge.
     for group, alias_name in ((TargetId.SOC, ALIAS_SOC), (TargetId.SPADE, "spade"), (TargetId.FIRMWARE, ALIAS_FIRMWARE),
+                              (TargetId.HPS, ALIAS_HPS),
                               (TargetId.LINUX, "linux"), (TargetId.SD_IMAGE, "sd-image")):
         members = [r for r in targets.values() if r.group is group and r.in_group_alias]
         if members and all(r.ready for r in members):
@@ -1539,6 +1597,7 @@ def build_graph(
     ready_groups = [
         alias_name
         for group, alias_name in ((TargetId.SOC, ALIAS_SOC), (TargetId.SPADE, "spade"), (TargetId.FIRMWARE, ALIAS_FIRMWARE),
+                                  (TargetId.HPS, ALIAS_HPS),
                                   (TargetId.LINUX, "linux"), (TargetId.SD_IMAGE, "sd-image"))
         # Spade is an explicit learning target until there is a real core;
         # it must not silently join the default build.
