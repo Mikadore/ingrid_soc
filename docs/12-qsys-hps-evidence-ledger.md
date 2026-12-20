@@ -203,15 +203,16 @@ default of 800 MHz. HPS-to-FPGA user0, user1, and user2 clock enables are
 unchecked; their displayed frequency selections are 100, 100, and 160 MHz.
 No clock settings were changed or saved.
 
-### Step 8 — Close without saving
+### Step 8 — Close without saving (no prompt reported)
 
 Close the HPS editor, then close Platform Designer. If it prompts to save
 changes, choose **No** (the title bar in docs/10 showed a dirty `*` with no
 intentional edits; we want to know if that recurs).
 
-**Ask me for:** whether the save prompt appeared, and whether the title bar
-showed `*` again before closing. If it did, we investigate the dirty-marker
-cause (docs/10's open item) before any future save.
+**Observed:** the user closed the HPS editor and Platform Designer without a
+save prompt. The title-bar `*` state immediately before closing was not
+reported; the earlier dirty-marker question in docs/10 therefore remains
+open.
 
 Steps 9+ (after review): the smallest Qsys revision (section 3) — a new
 component, one connection, one address allocation, one generation run. Only
