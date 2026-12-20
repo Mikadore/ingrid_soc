@@ -88,6 +88,8 @@ module ingrid_dpram #(
     initial begin
         if (WORDS < 2 || (WORDS & (WORDS - 1)) != 0)
             $fatal(1, "ingrid_dpram requires WORDS >= 2 and a power of two");
+        if (ADDR_W != $clog2(WORDS))
+            $fatal(1, "ingrid_dpram requires ADDR_W == $clog2(WORDS)");
         if (DATA_WIDTH < 8 || DATA_WIDTH % 8 != 0)
             $fatal(1, "ingrid_dpram requires DATA_WIDTH >= 8 and a multiple of 8");
         if (8 * BYTE_LANES != DATA_WIDTH)
