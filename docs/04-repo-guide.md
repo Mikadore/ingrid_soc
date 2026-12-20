@@ -7,6 +7,8 @@ pyproject.toml           single uv project: ingrid CLI + cocotb env (python 3.12
 src/ingrid_soc/          the typed build system package (see docs/06)
 src/rtl/ingrid/          project RTL being consolidated under src/
                          (starts with the dual-port RAM, see docs/11-dpram.md)
+src/spade/               Swim project and the user's Spade core workspace
+                         (generated HDL is ignored in src/spade/build/)
   config/                  board/filesets/sources/decisions/project (dataclasses)
     maps.py                declarative local register map; no HPS base assumed
   mapgen.py                generated SystemVerilog/C views of the local map
@@ -46,8 +48,10 @@ Ninja graph:
 ```bash
 uv sync                          # python env (uv): cocotb 2.0.1, typer, rich
 toolchain/install-bender.sh      # pinned Bender in ignored build/tools/
+toolchain/install-swim.sh        # pinned Swim in ignored build/tools/
 uv run ingrid doctor             # per-target dependency report (versions, paths, blockers)
 uv run ingrid test               # Bender/Verilator lint + cocotb tests + QEMU sw run
+uv run ingrid test spade         # Cocotb smoke of the generated Spade shell
 uv run ingrid test smoke --sim questa   # cocotb tests under licensed Questa-Altera Starter
 uv run ingrid build firmware     # RV32 hello (elf/dis/bin/hex) + Zig HPS cross-build
 uv run ingrid build soc          # headless Quartus compile -> SOF -> RBF

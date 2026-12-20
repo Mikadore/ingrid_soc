@@ -158,7 +158,14 @@ def main(argv: list[str] | None = None) -> int:
 
     duts = [dut for _, dut in project.sim.tests]
     if args.dut:
-        duts = [d for d in duts if d == args.dut]
+        # Dedicated suites can use a module that is intentionally excluded
+        # from the default `test smoke` set (for example the Spade shell).
+        # The explicit --dut/--test-module pair is the complete selection.
+        duts = (
+            [args.dut]
+            if args.test_module
+            else [d for d in duts if d == args.dut]
+        )
     if args.filter:
         duts = [d for d in duts if args.filter in d]
     if not duts:

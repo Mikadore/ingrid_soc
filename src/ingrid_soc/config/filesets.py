@@ -56,6 +56,14 @@ INGRID_DPRAM = FileSet(
     "ingrid_dpram",
 )
 
+#: Generated Spade core-shell HDL, built by Swim before Bender emits its flist.
+INGRID_SPADE_CORE = FileSet(
+    "ingrid_spade_core",
+    "generated inactive Spade core shell for the v0 slot contract",
+    (_P("src/spade/build/spade.sv"),),
+    "ingrid_spade_core",
+)
+
 #: Assembled RV32I core (rtl/ingrid/README.md): pkg must come first.
 _INGRID = tuple(
     _P(f"rtl/ingrid/{name}")
@@ -110,6 +118,7 @@ ALL_FILESETS: tuple[FileSet, ...] = (
     AVALON_MM_FIXTURE,
     DE10_NANO_BLINKY,
     INGRID_DPRAM,
+    INGRID_SPADE_CORE,
     INGRID_CORE,
     INGRID_MEMORY,
     INGRID_CORE_SLOT,

@@ -23,6 +23,7 @@ FAKE_TOOLS: dict[str, str] = {
     "git": "git version 2.56.0",
     "gcc": "gcc (GCC) 16.2.1",
     "bender": "Bender 0.31.0",
+    "swim": "swim v0.21.0",
     "verilator": "Verilator 5.054 2026-11-01",
     "qemu-system-riscv32": "QEMU emulator version 10.2.2",
     "dtc": "Version: DTC 1.7.3-dirty",
@@ -97,6 +98,9 @@ def fake_repo(tmp_path: Path) -> Path:
     _touch(root / "platform" / "hps_minimal.tcl")
     _touch(root / "Bender.yml", "package:\n  name: fake-ingrid\n")
     _touch(root / "Bender.lock", "packages: {}\n")
+    _touch(root / "src" / "spade" / "swim.toml", 'name = "ingrid_spade"\n')
+    _touch(root / "src" / "spade" / "swim.lock", '[spade]\ncommit = "fixture"\n')
+    _touch(root / "src" / "spade" / "src" / "main.spade", "// fixture\n")
     _touch(root / "pyproject.toml", '[project]\nname = "ingrid-soc"\n')
 
     # repo-local toolchains (xPack + Zig, matching the real layout)

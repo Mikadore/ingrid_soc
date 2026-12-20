@@ -12,6 +12,7 @@ ingrid.local.toml
 # Generated Ninja graph + all build outputs (disposable; ingrid graph
 # regenerates build/build.ninja from the typed Python configuration).
 build/
+.surfer/
 
 # Verilator / cocotb build products
 obj_dir/

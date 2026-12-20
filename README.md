@@ -10,6 +10,8 @@ Terasic DE10-Nano (Cyclone V SoC, 5CSEBA6U23I7).
   core interface, verification, live deployment, and repository layout.
 - [Portable Avalon-MM fixture verification](docs/09-portable-avalon-verification.md)
   documents the handwritten Avalon-MM cocotb target.
+- [Spade workspace](docs/12-spade-workspace.md) documents the generated-HDL
+  build edge, inactive slot shell, and dedicated Cocotb smoke target.
 - The previous iterations live untouched in `old-stuff/`.
 
 ## Quick start (open-source flow — all working today)
@@ -17,17 +19,21 @@ Terasic DE10-Nano (Cyclone V SoC, 5CSEBA6U23I7).
 ```bash
 uv sync                                # python env (uv): cocotb 2.0.1, typer, rich
 toolchain/install-bender.sh           # pinned HDL dependency/source-set manager (cargo)
+toolchain/install-swim.sh             # pinned Spade project/build tool (cargo)
 uv run ingrid doctor                   # tool/dependency report (required vs optional)
 uv run ingrid test                     # Bender/Verilator lint + cocotb tests + QEMU sw run
+uv run ingrid build spade              # Swim -> generated SystemVerilog under src/spade/build/
+uv run ingrid test spade --sim verilator  # Cocotb against the generated inactive slot shell
 uv run ingrid test smoke --sim questa  # cocotb tests under Questa (license-gated)
 uv run ingrid build firmware           # RV32 bare-metal hello + Zig HPS userspace cross-build
 ```
-Requirements: `uv`, `ninja`, `verilator`, `qemu-system-riscv32` — already
-installed on this host; the xPack RISC-V GCC and Zig are vendored under
-`toolchain/`. Bender 0.31.0 is installed into ignored `build/tools/` by the
-script above. Python remains the typed build configuration and Ninja executes
-the graph; Bender supplies the ordered HDL source sets. See `docs/06` and
-`docs/07`.
+Requirements: `uv`, `ninja`, `verilator`, `qemu-system-riscv32`, and Rust
+`cargo` for the one-time Bender/Swim installs; the xPack RISC-V GCC and Zig
+are vendored under `toolchain/`. Bender 0.31.0 and Swim 0.21.0 install into
+ignored `build/tools/`. Python remains the typed build configuration and
+Ninja executes the graph; Bender supplies the ordered HDL source sets. The
+Spade shell is inactive and proves tool integration only. See `docs/06`,
+`docs/07`, and `docs/12`.
 
 The RTL core is native RV64: `XLEN=64`, 32-bit instruction encoding, and
 `ADDR_WIDTH=32` are separate. The RV32 firmware smoke program and Zig HPS

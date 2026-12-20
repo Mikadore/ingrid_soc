@@ -21,6 +21,7 @@ from ingrid_soc.config.filesets import (
     INGRID_CORE,
     INGRID_CORE_SLOT,
     INGRID_DPRAM,
+    INGRID_SPADE_CORE,
     INGRID_DECODE,
     INGRID_MEMORY,
     SMOKE_AXI_MEM,
@@ -104,6 +105,7 @@ class SimConfig:
     expected_failures: tuple[tuple[str, str], ...] = (
         ("test_ingrid_dpram_collision", "ingrid_dpram"),
     )
+    spade_test_module: str = "test_ingrid_spade_core"
 
     def dut_for(self, test_module: str) -> str:
         for name, dut in self.tests:
@@ -174,6 +176,18 @@ class DeployToolConfig:
 
 
 @dataclass(frozen=True)
+class SpadeConfig:
+    """Spade shell project and compiler-generated SystemVerilog output."""
+
+    project_dir: PurePosixPath = _P("src/spade")
+    swim_config: PurePosixPath = _P("src/spade/swim.toml")
+    compiler_lock: PurePosixPath = _P("src/spade/swim.lock")
+    sources: tuple[PurePosixPath, ...] = (_P("src/spade/src/main.spade"),)
+    generated_verilog: PurePosixPath = _P("src/spade/build/spade.sv")
+    top: str = "ingrid_spade_core"
+
+
+@dataclass(frozen=True)
 class LinuxFlowConfig:
     """U-Boot/Linux source-build configuration (all pins resolved).
 
@@ -222,6 +236,7 @@ class ProjectConfig:
             AVALON_MM_FIXTURE,
             DE10_NANO_BLINKY,
             INGRID_DPRAM,
+            INGRID_SPADE_CORE,
             INGRID_CORE,
             INGRID_MEMORY,
             INGRID_CORE_SLOT,
@@ -234,6 +249,7 @@ class ProjectConfig:
     sim: SimConfig = field(default_factory=SimConfig)
     hello: HelloConfig = field(default_factory=HelloConfig)
     deploy: DeployToolConfig = field(default_factory=DeployToolConfig)
+    spade: SpadeConfig = field(default_factory=SpadeConfig)
     linux: LinuxFlowConfig = field(default_factory=LinuxFlowConfig)
     image: ImageConfig = field(default_factory=ImageConfig)
     sources: tuple[SourceCheckout, ...] = ALL_SOURCES

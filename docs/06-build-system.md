@@ -31,10 +31,10 @@ in the CLI + generated Ninja targets, all validated on this host).
 
 ```
 uv run ingrid --help
-uv run ingrid doctor [--target soc|firmware|linux|sd-image|all]
-uv run ingrid graph [soc|firmware|image|all] [--list] [--no-generate]
-uv run ingrid build [soc|firmware|linux|sd-image] [--dry-run] [-j N]
-uv run ingrid test [smoke|sw|lint|all] [--sim verilator|questa]
+uv run ingrid doctor [--target soc|spade|firmware|linux|sd-image|all]
+uv run ingrid graph [soc|spade|firmware|image|all] [--list] [--no-generate]
+uv run ingrid build [soc|spade|firmware|linux|sd-image] [--dry-run] [-j N]
+uv run ingrid test [smoke|spade|sw|lint|all] [--sim verilator|questa]
 uv run ingrid sources list | status | fetch [--source NAME] [--dry-run]
 uv run ingrid deploy          # planned; reports blockers, does nothing
 uv run ingrid test-hardware   # planned; reports blockers, does nothing
@@ -66,6 +66,12 @@ uv run ingrid test-hardware   # planned; reports blockers, does nothing
     succeeds cleanly).
   - `lint` — Verilator `-Wall -Wno-fatal --lint-only` of the RV64 core and
     memory tops using Bender-generated, package-first source lists.
+  - `spade` — opt-in Cocotb test of the generated inactive Spade core shell.
+    `swim` compiles the project pinned by `src/spade/swim.toml` and
+    `src/spade/swim.lock` to `src/spade/build/spade.sv`; Bender then provides
+    the generated module to the standard Cocotb runner. This checks the
+    Spade-to-Verilog-to-Cocotb path and the named core-slot ports, not CPU
+    behavior. It stays separate from `smoke` until there is a real core.
   - `all` (default) — lint + smoke + sw.
 - `sources fetch` is the **only** place sources are downloaded, always as
   pinned immutable refs (tags/commits; branch refs are refused by the
@@ -84,7 +90,8 @@ Resolution order (first hit wins), centralized in
    (`<tool-id> = "/path"`; unknown ids are rejected loudly),
 5. repository-local toolchains (`toolchain/riscv-none-elf-gcc-*/`,
    `toolchain/zig-*/`) and build outputs (Bender at
-   `build/tools/bender/bin/bender`; U-Boot host tools at
+   `build/tools/bender/bin/bender`, Swim at `build/tools/swim/bin/swim`;
+   U-Boot host tools at
    `build/src/u-boot/tools/mkimage`),
 6. the vendors' default Linux install locations under `$HOME`
    (`~/altera_lite/<ver>/quartus|questa_fse`, `~/intelFPGA/<ver>/...`),
@@ -104,6 +111,10 @@ host-specific values enter through env vars or `ingrid.local.toml`.
   `build/tools/`. Ninja generates `build/hdl/*.f` through `bender script
   flist`, then passes those files to Verilator or the cocotb runner. Questa
   uses the same cocotb source sets.
+- `toolchain/install-swim.sh` installs Swim 0.21.0 from a pinned Codeberg commit.
+  Swim's compiler commit is separately pinned in `src/spade/swim.toml` and
+  `src/spade/swim.lock`; Ninja owns the `spade` target and writes generated
+  output to the documented, ignored `src/spade/build/` directory.
 - `src/ingrid_soc/config/maps.py` is the declarative source for the local
   AXI-Lite smoke register window. The Ninja `register-map` alias generates
   `build/generated/smoke_axil_regs_pkg.sv` and
