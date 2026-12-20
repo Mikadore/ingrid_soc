@@ -328,6 +328,22 @@ pub fn findDeviceByName(devices: []const UioDevice, name: []const u8) UioError!u
     return found orelse UioError.DeviceNotFound;
 }
 
+/// The mmap() file offset for a UIO map.
+///
+/// The kernel's uio_mmap() uses the mmap offset (in pages) as the *map
+/// index*; see uio_find_mem_index() in drivers/uio/uio.c ("userspace uses
+/// offset = N*PAGE_SIZE to use mem[N]"). The sysfs `offset` attribute is a
+/// different value: it is the offset of the device memory within its page
+/// (struct uio_mem.offs in include/linux/uio_driver.h), usually 0, and must
+/// NOT be passed as the mmap file offset — for map >= 1 that would silently
+/// target map 0. mmap() takes its offset in bytes and it must be a whole
+/// number of host pages, so the offset is map_index * page_size.
+pub fn mmapFileOffsetForMap(map_index: usize, page_size: u64) UioError!u64 {
+    if (page_size == 0) return UioError.MalformedData;
+    const idx = std.math.cast(u64, map_index) orelse return UioError.MalformedData;
+    return std.math.mul(u64, idx, page_size) catch UioError.MalformedData;
+}
+
 // ============================================================================
 // Commands
 // ============================================================================
@@ -442,6 +458,11 @@ fn cmdUioPlan(allocator: Allocator, io: Io, sysfs: Io.Dir, name: []const u8, map
     }
 
     const map = device.maps[map_idx];
+    const page_size: u64 = @intCast(std.heap.pageSize());
+    const file_offset = mmapFileOffsetForMap(map.index, page_size) catch {
+        std.debug.print("Error: cannot compute the mmap file offset for map {d}\n", .{map.index});
+        return 1;
+    };
     var buffer: [8192]u8 = undefined;
     var out = Io.File.stdout().writerStreaming(io, &buffer);
     const w = &out.interface;
@@ -455,11 +476,16 @@ fn cmdUioPlan(allocator: Allocator, io: Io, sysfs: Io.Dir, name: []const u8, map
     w.print("\n", .{}) catch return 1;
     w.print("Physical address: 0x{x}\n", .{map.addr}) catch return 1;
     w.print("Size:             {d} bytes ({d} KiB)\n", .{ map.size, map.size / 1024 }) catch return 1;
-    w.print("File offset:      0x{x}\n", .{map.offset}) catch return 1;
+    w.print("Page size:        {d} bytes\n", .{page_size}) catch return 1;
+    w.print("mmap file offset: 0x{x} (map index {d} x page size {d})\n", .{ file_offset, map.index, page_size }) catch return 1;
+    w.print("Sysfs map offset: 0x{x} (device-memory offset within its page; not the mmap file offset)\n", .{map.offset}) catch return 1;
     w.print("\n", .{}) catch return 1;
     w.print("Planned operations:\n", .{}) catch return 1;
     w.print("  1. Open /dev/uio{d} (requires root or the uio group)\n", .{device.index}) catch return 1;
-    w.print("  2. mmap PROT_READ|PROT_WRITE with offset 0x{x} (page offset from /dev/uio{d})\n", .{ map.offset, device.index }) catch return 1;
+    w.print("  2. mmap PROT_READ|PROT_WRITE, length {d} bytes (mmap rounds up to whole pages),\n", .{map.size}) catch return 1;
+    w.print("     with offset 0x{x} from /dev/uio{d}. The kernel's uio mmap uses the file\n", .{ file_offset, device.index }) catch return 1;
+    w.print("     offset as the map index, so map {d} is selected by offset {d} * page size.\n", .{ map.index, map.index }) catch return 1;
+    w.print("     Do not pass the sysfs map `offset` value here.\n", .{}) catch return 1;
     w.print("  3. Access {d} bytes of MMIO region mapped at physical 0x{x}\n", .{ map.size, map.addr }) catch return 1;
     w.print("  4. munmap and close on exit\n", .{}) catch return 1;
     w.print("\n", .{}) catch return 1;
@@ -735,4 +761,17 @@ test "cmdUioPlan fails for device without maps" {
     try tmp.dir.createDirPath(io, "class/uio/uio0");
     try tmp.dir.writeFile(io, .{ .sub_path = "class/uio/uio0/name", .data = "mapless\n" });
     try testing.expectEqual(@as(u8, 1), cmdUioPlan(testing.allocator, io, tmp.dir, "mapless", 0));
+}
+
+test "mmapFileOffsetForMap multiplies the map index by the host page size" {
+    // uio_mmap() treats the mmap offset (in pages) as the map index, so the
+    // file offset for map N is N * page_size — never the sysfs `offset`
+    // attribute (the device-memory offset within its page).
+    try testing.expectEqual(@as(u64, 0), try mmapFileOffsetForMap(0, 4096));
+    try testing.expectEqual(@as(u64, 4096), try mmapFileOffsetForMap(1, 4096));
+    try testing.expectEqual(@as(u64, 2 * 4096), try mmapFileOffsetForMap(2, 4096));
+    try testing.expectEqual(@as(u64, 8 * 8192), try mmapFileOffsetForMap(8, 8192));
+    // Host page size must never be zero, and the multiply must not overflow.
+    try testing.expectError(UioError.MalformedData, mmapFileOffsetForMap(1, 0));
+    try testing.expectError(UioError.MalformedData, mmapFileOffsetForMap(std.math.maxInt(usize), 4096));
 }

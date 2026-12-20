@@ -123,15 +123,35 @@ $ ingrid-deploy uio plan test-device 0
 === Access Plan (DRY RUN) ===
 Device:      test-device
 Device file: /dev/uio0
+Map index:   0
+Map name:    ctrl
+
+Physical address: 0xff200000
+Size:             65536 bytes (64 KiB)
+Page size:        4096 bytes
+mmap file offset: 0x0 (map index 0 x page size 4096)
+Sysfs map offset: 0x0 (device-memory offset within its page; not the mmap file offset)
 ...
 ```
+
+The `plan` mmap recipe is derived from the kernel's UIO implementation:
+`uio_mmap()` selects the map by the mmap file offset (in pages), so the
+offset for map N is `N * host page size` (`uio_find_mem_index()` in
+`drivers/uio/uio.c`; "userspace uses offset = N*PAGE_SIZE to use mem[N]").
+The sysfs `offset` attribute is a different value — the offset of the
+device memory *within its page* (`struct uio_mem.offs`), usually 0 — and
+must not be passed as the mmap file offset; for map 1 and up that would
+silently target map 0. `mmap()` rounds the mapping length up to whole
+pages; accesses must stay inside the region's `size`.
 
 Behavior:
 
 - `list` enumerates `class/uio/uioN` and reports each device's sysfs name and
   map count. `show` prints the full identity: index, major:minor, and every
-  map's addr/size/offset/name. `plan` prints the mmap recipe for one map
-  (device file, file offset, region size) without touching any device.
+  map's addr/size/offset/name. `plan` prints the dry-run mmap recipe for one
+  map (device file, mmap file offset = map index x host page size, region
+  size) without touching any device; it also reports the sysfs map `offset`
+  separately, clearly labeled as the device-memory offset within its page.
 - Devices are matched by sysfs name. A name that matches no device exits 1;
   a name matching several devices is rejected as ambiguous instead of
   guessing. Missing sysfs, unreadable metadata, and malformed (non-hex) map
