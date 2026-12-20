@@ -119,16 +119,22 @@ nested QIP contents, not additional top-level QSF source assignments.
 that it is absent from the Files view; it does not explain how a past compile
 resolved the declared top-level entity.
 
-### Step 2 — Open the system; capture migration state
+### Step 2 — Open the system; capture migration state (screenshot received)
 
 Double-click `soc_system.qsys` to open Platform Designer. Watch for any
 dialog (IP upgrade, migration, version mismatch) before the System Contents
 view appears, and note the window title (does it show `*` = unsaved?).
 
-**Ask me for:** any dialog text verbatim, the title-bar state, and the
-error/warning/info counts in the message pane. Components are already
-version 25.1, so I expect no upgrade prompt — if one appears, that is a new
-fact and we stop there.
+**Observed in the supplied screenshot:** System Contents is loaded, with no
+migration or version dialog visible at capture time. The title bar has no
+`*` and reads:
+
+`Platform Designer - soc_system.qsys (/var/home/mikadore/Documents/ingrid/ghrd-ignore-partitions-test-2026-12-19-ingrid-working-copy/soc_system.qsys)`
+
+The message pane shows 0 errors, 1 warning, and 7 informational messages.
+The warning reads “HPS model no longer supports simulation for HPS FPGA
+Bridges.” The screenshot does not establish whether a migration/version
+dialog appeared earlier while opening the system.
 
 ### Step 3 — System Contents: clock and HPS row
 
@@ -227,7 +233,8 @@ HPS-reachable, in the working copy:
 1. Why the declared top-level entity `DE10_NANO_SoC_GHRD` resolved in the
    reported compile despite `DE10_NANO_SoC_GHRD.v` being absent from the
    Project Navigator Files view and the explicit QSF source assignments.
-2. Step-2 observation: whether 25.1 shows any IP upgrade/migration prompt.
+2. Whether an upgrade/migration/version dialog appeared before the supplied
+   Step-2 screenshot; none is visible in the screenshot itself.
 3. Step-4/5 observations: live address map including the `f2h_axi_slave`
    span (no file evidence exists).
 4. Step-6 observation: `f2h_irq1` availability for a future peripheral.
