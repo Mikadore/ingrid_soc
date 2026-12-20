@@ -25,12 +25,12 @@ older doc only.
 | 8 | Saved-system components (all v25.1) | `clk_0` (clock_source), `hps_0` (altera_hps), `mm_bridge_0` (altera_avalon_mm_bridge), `sysid_qsys`, `jtag_uart`, `led_pio`, `dipsw_pio`, `button_pio` (altera_avalon_pio), `ILC` (interrupt_latency_counter), `fpga_only_master`, `hps_only_master`, `f2sdram_only_master` (altera_jtag_avalon_master) | `soc_system.qsys` | 08:11 | H | — |
 | 9 | DDR geometry | `MEM_DQ_WIDTH=32`, `MEM_ROW_ADDR_WIDTH=15`, `MEM_COL_ADDR_WIDTH=10`, `MEM_BANKADDR_WIDTH=3`, `MEM_CS_WIDTH=1`, `MEM_CK_WIDTH=1` | `soc_system.qsys` hps_0 parameters | 08:11 | H | Physical part unknown: `MEM_DEVICE=MISSING_MODEL`, `MEM_VENDOR=Other` (docs/10, GUI-confirmed). Not to be inferred |
 | 10 | DDR I/O standard | `SSTL-15 CLASS I` on all `HPS_DDR3_*` pins | QSF `set_instance_assignment … -tag __hps_sdram_p0` | 08:48 | H | Board-specific trace delays/skew: Altera defaults in use (docs/10) — not DE10-Nano-measured |
-| 11 | Bridge enables/widths | `S2F_Width=2` (64-bit H2F AXI), `LWH2F_Enable=true` (32-bit lw), `F2S_Width=2` (64-bit F2H), `F2SDRAM_Width=256` (one F2SDRAM0 port) | `soc_system.qsys` hps_0 parameters | 08:11 | H | GUI re-check of widths planned (step 6 below) |
+| 11 | Bridge enables/widths | `S2F_Width=2` (64-bit HPS-to-FPGA AXI), `LWH2F_Enable=true` (32-bit lightweight HPS-to-FPGA), `F2S_Width=2` (64-bit FPGA-to-HPS AXI), `F2SDRAM_Width=256` (one F2SDRAM0 port) | `soc_system.qsys` hps_0 parameters; Platform Designer FPGA Interfaces screenshot supplied by the user | 08:11; GUI 2026-12-20 | H | — |
 | 12 | Current bridge connections | `hps_0.h2f_lw_axi_master → mm_bridge_0.s0`; `mm_bridge_0.m0 → sysid_qsys/jtag_uart/led_pio/dipsw_pio/button_pio/ILC`. **No connection from `hps_0.h2f_axi_master`.** `hps_only_master.master → hps_0.f2h_axi_slave`; `f2sdram_only_master.master → hps_0.f2h_sdram0_data` (JTAG debug paths) | `soc_system.qsys` connections; Platform Designer Address Map screenshot supplied by the user | 08:11; GUI 2026-12-20 | H | Full-H2F reach into fabric: currently **none** — any Ingrid fabric attach starts from `mm_bridge_0.m0` or a new connection from `h2f_axi_master` |
 | 13 | Fabric bridge window | lw H2F: HPS-side `0xff200000` span `0x200000` (DTS bridge node `axi_h2f_lw`); full H2F `0xc0000000` span `0x20000000` (`axi_h2f`); Qsys-side `mm_bridge_0` `SYSINFO_ADDR_WIDTH=18` = **256 KiB**; the Address Map shows `mm_bridge_0.s0` at `0x0000_0000–0x0003_ffff` and `hps_0.f2h_axi_slave` at `0x0000_0000–0xffff_ffff` | `soc_system.dts` lines 93–98 (stale export); `soc_system.qsys` mm_bridge_0 params; Platform Designer Address Map screenshot supplied by the user | DTS 2026-12-19 **07:44 (stale, predates 08:11 qsys)**; qsys 08:11; GUI 2026-12-20 | M | The GUI confirms the local Qsys windows; HPS-side physical bridge bases/spans still rely on the stale DTS export |
 | 14 | Decoded peripheral addresses | DTS absolute addresses: sysid `0xff201000` (8 B), jtag_uart `0xff202000` (8 B), led_pio `0xff203000` (16 B, width 7), dipsw_pio `0xff204000` (16 B), button_pio `0xff205000` (16 B), ILC `0xff230000` (0x100). Address Map local `mm_bridge_0.m0` ranges: sysid `0x0000_1000–0x0000_1007`; jtag_uart `0x0000_2000–0x0000_2007`; led_pio `0x0000_3000–0x0000_300f`; dipsw_pio `0x0000_4000–0x0000_400f`; button_pio `0x0000_5000–0x0000_500f`; ILC `0x0003_0000–0x0003_00ff` | `soc_system.dts` reg properties (stale); Platform Designer Address Map screenshot supplied by the user | DTS 2026-12-19 07:44 (stale); GUI 2026-12-20 | M | The DTS values are stale absolute addresses; the screenshot confirms the local Qsys ranges as displayed |
-| 15 | Interrupts fabric→HPS | `F2SINTERRUPT_Enable=true`; on `f2h_irq0`: `dipsw_pio` irqNumber **0**, `button_pio` **1**, `jtag_uart` **2** (GIC 40/41/42 in stale DTS); `ILC.irq` taps all three senders; `f2h_irq1` has **no connections** | `soc_system.qsys` interrupt connections (`irqNumber` params) | 08:11 | H | `f2h_irq1` availability for a new peripheral: confirm in the HPS interrupt settings page (step 6) |
-| 16 | Interrupts HPS→fabric | all `S2FINTERRUPT_*_Enable=false`, incl. `FPGAMANAGER` | `soc_system.qsys` hps_0 parameters | 08:11 | H | none — keep disabled |
+| 15 | Interrupts fabric→HPS | `F2SINTERRUPT_Enable=true`; on `f2h_irq0`: `dipsw_pio` irqNumber **0**, `button_pio` **1**, `jtag_uart` **2** (GIC 40/41/42 in stale DTS); `ILC.irq` taps all three senders; `f2h_irq1` has **no connections** | `soc_system.qsys` interrupt connections (`irqNumber` params); System Contents and Interrupts screenshots supplied by the user | 08:11; GUI 2026-12-20 | H | The GUI lists both receiver ports and enables FPGA-to-HPS interrupts; whether the GUI permits a new sender on `f2h_irq1` is not shown |
+| 16 | Interrupts HPS→fabric | all `S2FINTERRUPT_*_Enable=false`, including `FPGAMANAGER`; every listed HPS-to-FPGA peripheral interrupt checkbox is unchecked in the supplied HPS Interrupts screenshot | `soc_system.qsys` hps_0 parameters; Platform Designer Interrupts screenshot supplied by the user | 08:11; GUI 2026-12-20 | H | — |
 | 17 | HPS output clock to fabric | `S2FCLK_USER0CLK_Enable=false` → **`h2f_user0_clock` is NOT enabled** (settles the docs/10 open item); `S2FCLK_USER2CLK=4`, `S2FCLK_USER2CLK_Enable=false` | `soc_system.qsys` hps_0 parameters | 08:11 | H | The `S2FCLK_USER2CLK=4` vs U-Boot `S2FUSER2CLK_CNT=5` mismatch noted in docs/10: parameter value matches the handoff side; significance still open |
 | 18 | Reset routing | `F2SCLK_COLDRST/WARMRST/DBGRST_Enable=true` (FPGA→HPS reset requests enabled); `S2FCLK_COLDRST_Enable=false` (no dedicated HPS→FPGA cold-reset output); top-level: `hps_fpga_reset_n` net driven by `hps_0_h2f_reset_reset_n`, feeds `soc_system` reset and the JTAG reset pulse logic | `soc_system.qsys` params; `DE10_NANO_SoC_GHRD.v` lines 92, 193 | 08:11 / 07:44 | H | Reset behavior never tested on a board (docs/10) |
 | 19 | Fabric clock | `clk_0` 50 MHz (`50000000` Hz) → `f2h_axi_clock`, `f2h_sdram0_clock`, `h2f_axi_clock`, `h2f_lw_axi_clock` and all fabric slaves; top-level `clk_clk = FPGA_CLK1_50` (PIN_V11, 3.3-V LVTTL) | `soc_system.qsys` connections; QSF lines 14/17; top-level line 113; Platform Designer `clk_0` Parameters screenshot supplied by the user | 2026-12-19 08:11 / 08:48; GUI 2026-12-20 | H | — |
@@ -180,18 +180,21 @@ address width/span from the detail pane (and the Address Map row from step
 The Step 4 screenshot shows `hps_0.f2h_axi_slave` connected to
 `hps_only_master.master` across `0x0000_0000–0xffff_ffff` (4 GiB).
 
-### Step 6 — HPS interrupt settings
+### Step 6 — HPS interrupt settings (widths and source enables observed)
 
-Double-click `hps_0` to open its parameter editor → **FPGA Interfaces**
-tab: record the bridge width fields (FPGA-to-HPS AXI, HPS-to-FPGA AXI,
-lightweight, F2SDRAM port width). Then the **Interrupts** section: check
-whether `f2h_irq0` and `f2h_irq1` are both listed as available receivers,
-and whether the editor shows the existing IRQ connections (dipsw 0, button
-1, juart 2).
+The FPGA Interfaces screenshot shows FPGA-to-HPS AXI **64-bit**,
+HPS-to-FPGA AXI **64-bit**, lightweight HPS-to-FPGA **32-bit**, and
+`f2h_sdram0` **256-bit**. In the Interrupts screenshot, **Enable FPGA-to-HPS
+Interrupts** is checked; all listed HPS-to-FPGA peripheral interrupt source
+checkboxes are unchecked. The System Contents screenshot lists both
+`f2h_irq0` and `f2h_irq1` as Interrupt Receiver interfaces. The saved Qsys
+connects DIP switch, button, and JTAG UART senders to `f2h_irq0` at slots 0,
+1, and 2, and has no sender connected to `f2h_irq1`.
 
-**Ask me for:** the four width values, and for `f2h_irq1`: is it present,
-unconnected, and does the GUI allow connecting a new sender to it? This
-settles rows 11 and 15.
+**Still to confirm:** without changing or saving the system, does the GUI
+show `f2h_irq1` as available for a new sender? If the editor does not show
+that explicitly, report “not shown”; do not create a connection just to test
+it.
 
 ### Step 7 — Clocks page cross-check
 
@@ -248,8 +251,8 @@ HPS-reachable, in the working copy:
 1. Why the declared top-level entity `DE10_NANO_SoC_GHRD` resolved in the
    reported compile despite `DE10_NANO_SoC_GHRD.v` being absent from the
    Project Navigator Files view and the explicit QSF source assignments.
-2. Step-6 observations: GUI bridge-width values and `f2h_irq1` availability
-   for a future peripheral.
+2. Step-6 observation: whether the GUI explicitly shows `f2h_irq1` available
+   for a new sender; no connection should be created as a test.
 3. Step-7 observation: GUI state of the user0 clock enable vs the saved
    `S2FCLK_USER0CLK_Enable=false`.
 4. The dirty-title (`soc_system.qsys*`) cause from docs/10.
