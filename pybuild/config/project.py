@@ -194,9 +194,11 @@ class LinuxFlowConfig:
     uboot_target: str
     uboot_config_fragment: PurePosixPath
     uboot_source_patch: PurePosixPath
+    uboot_hps_patch: PurePosixPath
     cross_prefix: str  # provided by the container
     kernel_defconfig: str
     kernel_config_fragment: PurePosixPath
+    kernel_source_patch: PurePosixPath
     kernel_dtb: str  # kernel-built name
     uboot_build_dir: PurePosixPath
     kernel_build_dir: PurePosixPath

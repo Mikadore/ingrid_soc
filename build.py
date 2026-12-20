@@ -334,9 +334,11 @@ def project(root: Path) -> ProjectConfig:
         uboot_target="u-boot-with-spl.sfp",
         uboot_config_fragment=_P("image/uboot-fragment.config"),
         uboot_source_patch=_P("image/uboot-fix-dead-socfpga-guard.patch"),
+        uboot_hps_patch=_P("image/uboot-de10-nano-hps.patch"),
         cross_prefix="arm-linux-gnueabihf-",  # provided by the container
         kernel_defconfig="socfpga_defconfig",
         kernel_config_fragment=_P("image/kernel-fragment.config"),
+        kernel_source_patch=_P("image/kernel-de10-nano-platform.patch"),
         kernel_dtb="socfpga_cyclone5_de10nano.dtb",  # kernel-built name
         uboot_build_dir=_P("build/uboot"),
         kernel_build_dir=_P("build/linux"),
@@ -385,11 +387,7 @@ def project(root: Path) -> ProjectConfig:
             packages=(
                 # PID 1 + boot chain (the board boots straight into the rootfs)
                 "systemd-sysv",
-                # Debian 13 no longer includes login in its Essential package
-                # closure. systemd's agetty starts the prompt, then execs
-                # /usr/bin/login.
-                "login",
-                # headless access: SSH + serial console
+                # Linux access is through SSH. U-Boot keeps its UART0 console.
                 "openssh-server",
                 # package management on the running board; the image build
                 # itself is pinned separately to the Debian snapshot above.
@@ -422,7 +420,7 @@ def project(root: Path) -> ProjectConfig:
         ),
         boot=BootConfig(
             hostname="ingrid-de10",
-            console="ttyS0,115200",  # DE10-Nano HPS UART0 (micro-USB)
+            console=None,  # Linux is accessed through SSH
             root_device="/dev/mmcblk0p3",
             boot_partition="0:2",  # mmc 0, MBR partition 2 (FAT)
             # zImage must load in RAM's first 128 MiB for AUTO_ZRELADDR

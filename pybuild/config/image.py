@@ -143,7 +143,7 @@ class BootConfig:
     """Boot flow schema (kernel command line + U-Boot boot script values)."""
 
     hostname: str
-    console: str
+    console: str | None
     root_device: str
     boot_partition: str
     kernel_addr: str
