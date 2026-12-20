@@ -25,9 +25,10 @@ from 09:08.
 
 The project has now been opened in Platform Designer from the working copy.
 The initial System Contents view and the HPS SDRAM PHY Settings, Memory
-Parameters, and Memory Timing pages have been inspected without edits. The
-Board Settings page and other HPS parameter pages still need GUI review.
-File-derived values below remain the starting ledger for that review.
+Parameters, Memory Timing, and Board Settings pages have been inspected
+without edits. Other HPS parameter pages and board-level pin assignments
+still need GUI review. File-derived values below remain the starting ledger
+for that review.
 
 The initial GUI view showed 0 errors, 1 warning, and 7 informational
 messages. The warning reads: “HPS model no longer supports simulation for
@@ -68,9 +69,15 @@ The HPS component parameters and generated EMIF handoff report:
   lightweight H2F, F2H, and F2SDRAM0 bridge clocks.
 
 `hps_sdram_p0_summary.csv` reports positive setup and hold margins for its
-listed DDR timing paths and corners. This is static report evidence, not
-proof that the preloader initializes this DDR configuration or that the
-board trained and accessed RAM successfully.
+listed DDR timing paths and corners. The GUI's Board Settings page shows
+“Use Altera's default settings” selected for both setup/hold derating and
+channel uncertainty. The page explains that these defaults represent
+specific Altera boards and must be adjusted for the target board. Therefore
+the reported margins are conditional on this default model and are not yet
+DE10-Nano-specific board timing evidence. The exact DE10-Nano trace delays
+and skew values remain unknown. This is also not proof that the preloader
+initializes this DDR configuration or that the board trained and accessed
+RAM successfully.
 
 The GUI's SDRAM → PHY Settings page confirms DDR3, 400.0 MHz memory clock,
 400.0 MHz achieved clock, 25.0 MHz PLL reference, and 1.5 V DDR3. “Use
@@ -94,7 +101,21 @@ tIH 250 ps, tDS 50 ps, tDH 125 ps, tDQSQ 120 ps, tQH 0.38 cycles,
 tDQSCK 400 ps, tQSS 0.25 cycles, tQSH 0.38 cycles, tDSH/tDSS 0.2 cycles,
 tINIT 500 us, tMRD 4 cycles, tRAS 35 ns, tRCD/tRP 13.75 ns, tREFI 7.8 us,
 tRFC 300 ns, tWR 15 ns, tWTR 4 cycles, tFAW 37.5 ns, tRRD 7.5 ns, and
-tRTP 7.5 ns. Board Settings has not yet been inspected.
+tRTP 7.5 ns.
+
+The GUI's Board Settings page has the Altera-default derating method
+selected. It displays CK/CK# differential slew 2.0 V/ns, address/command
+slew 1.0 V/ns, DQS/DQS# differential slew 2.0 V/ns, DQ slew 1.0 V/ns, and
+derated tIS/tIH/tDS/tDH values of 0.325/0.350/0.200/0.225 ns. Channel
+uncertainty is also set to Altera defaults; the displayed address/command
+eye reductions, write/read DQ eye reductions, and delta-DQS arrival values
+are all 0.0 ns. The displayed board-skew values are: maximum CK and DQS
+delay to device 0.6 ns each; CK-to-DQS minimum/maximum delay difference
+-0.01/0.01 ns; maximum skew within/between DQS groups 0.02/0.02 ns; average
+DQ-to-DQS delay difference 0.0 ns; maximum address/command bus skew 0.02 ns;
+and average address/command-to-CK delay difference 0.0 ns. These are the
+current project settings, not verified DE10-Nano trace measurements. Do not
+replace them until board-specific evidence is found.
 
 ### Enabled peripheral muxes
 
