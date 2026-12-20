@@ -1,0 +1,4 @@
+{
+  "spade-lsp.serverCommand": "python3",
+  "spade-lsp.serverArgs": [".vscode/spade_lsp_proxy.py"]
+}
