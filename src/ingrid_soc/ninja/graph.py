@@ -267,6 +267,59 @@ def _firmware(
 
 
 # ---------------------------------------------------------------------------
+# Spade: compile the shell to generated Verilog
+# ---------------------------------------------------------------------------
+
+
+def _spade(
+    project: ProjectConfig, inv
+) -> tuple[list[NinjaEdge], list[NinjaAlias], list[TargetResult]]:
+    """Compile the Spade shell to ignored SystemVerilog under its project build."""
+    edges: list[NinjaEdge] = []
+    aliases: list[NinjaAlias] = []
+    results: list[TargetResult] = []
+    swim = inv.resolve(ToolId.SWIM)
+    cfg = project.spade
+    output = cfg.generated_verilog
+
+    if swim.found:
+        edges.append(
+            NinjaEdge(
+                rule="SPADE_BUILD",
+                outputs=(output,),
+                inputs=(cfg.swim_config, cfg.compiler_lock, *cfg.sources),
+                workdir=cfg.project_dir,
+                command=shjoin([str(swim.path), "build"]),
+                description=f"swim build {cfg.top} -> {output}",
+            )
+        )
+        results.append(
+            TargetResult(
+                name="spade",
+                group=TargetId.SPADE,
+                description=f"Spade compiler output ({cfg.top})",
+                ready=True,
+                outputs=(str(output),),
+                ninja_target="spade",
+            )
+        )
+    else:
+        blocker = _missing_tool_blocker(inv, ToolId.SWIM, "required to compile the Spade workspace")
+        assert blocker is not None
+        results.append(
+            TargetResult(
+                name="spade",
+                group=TargetId.SPADE,
+                description=f"Spade compiler output ({cfg.top})",
+                ready=False,
+                outputs=(str(output),),
+                blockers=(blocker,),
+            )
+        )
+    return edges, aliases, results
+
+
+# ---------------------------------------------------------------------------
 # soc: RTL lint + Quartus project/compile/rbf + (blocked) QSys platform
 # ---------------------------------------------------------------------------
 
@@ -498,6 +551,7 @@ def _tests(
     results: list[TargetResult] = []
     python = inv.resolve(ToolId.PYTHON)
     bender = inv.resolve(ToolId.BENDER)
+    swim = inv.resolve(ToolId.SWIM)
     assert python.path is not None
     py = str(python.path)
     runner_src = project.root / "src" / "ingrid_soc" / "sim" / "runner.py"
@@ -701,6 +755,101 @@ def _tests(
                     group=None,
                     description=f"cocotb smoke tests under {sim_name}",
                     ready=False,
+                    blockers=tuple(blockers),
+                )
+            )
+
+    # The generated Spade shell is an opt-in cocotb suite, separate from the
+    # existing smoke group. Its Verilog is built by _spade and then fed through
+    # a dedicated Bender source set before the same runner is invoked.
+    spade_fs = project.filesets[project.spade.top]
+    spade_test = project.sim.spade_test_module
+    spade_flists: set[str] = set()
+    for sim_name, tool_id in sim_tools:
+        tool = inv.resolve(tool_id)
+        alias = f"test-spade-{sim_name}"
+        stamp = _P(f"build/test/{project.spade.top}-{sim_name}.stamp")
+        blockers: list[Blocker] = []
+        if not swim.found:
+            blocker = _missing_tool_blocker(inv, ToolId.SWIM, "required to build the Spade cocotb DUT")
+            if blocker is not None:
+                blockers.append(blocker)
+        if not bender.found:
+            blocker = _missing_tool_blocker(inv, ToolId.BENDER, "required to resolve the generated Spade source set")
+            if blocker is not None:
+                blockers.append(blocker)
+        if not tool.found:
+            kind = "required" if sim_name == "verilator" else "optional (license-gated)"
+            blocker = _missing_tool_blocker(inv, tool_id, f"{kind} simulator for the Spade cocotb test")
+            if blocker is not None:
+                blockers.append(blocker)
+
+        if not blockers:
+            target = spade_fs.bender_target or spade_fs.name
+            flist = _P(f"build/hdl/{target}.f")
+            if target not in spade_flists:
+                flist_cmd = shjoin([str(bender.path), "script", "flist", "-t", target])
+                edges.append(
+                    NinjaEdge(
+                        rule="BENDER_FLIST",
+                        outputs=(flist,),
+                        inputs=(_P("Bender.yml"), _P("Bender.lock"), project.spade.generated_verilog),
+                        command=f"mkdir -p build/hdl && {flist_cmd} > {shq(str(flist))}",
+                        description=f"bender sources {target}",
+                    )
+                )
+                spade_flists.add(target)
+            tb = _P(f"{project.sim.test_package}/{spade_test}.py")
+            implicit = [*spade_fs.files, tb, *([runner_dep] if runner_dep else [])]
+            run_cmd = shjoin(
+                [
+                    py,
+                    "-m",
+                    "ingrid_soc.sim.runner",
+                    "--root",
+                    str(project.root),
+                    "--dut",
+                    project.spade.top,
+                    "--sources-file",
+                    str(flist),
+                    "--sim",
+                    sim_name,
+                    "--test-module",
+                    spade_test,
+                    "--stamp",
+                    str(stamp),
+                ]
+            )
+            edges.append(
+                NinjaEdge(
+                    rule="COCOTB_RUN",
+                    outputs=(stamp,),
+                    inputs=(flist,),
+                    implicit=tuple(implicit),
+                    pool=POOL_QUESTA if sim_name == "questa" else None,
+                    command=run_cmd,
+                    description=f"cocotb {sim_name}: {spade_test} [{project.spade.top}]",
+                )
+            )
+            aliases.append(NinjaAlias(alias, (str(stamp),)))
+            results.append(
+                TargetResult(
+                    name=alias,
+                    group=None,
+                    description=f"Cocotb test of the generated Spade shell under {sim_name}",
+                    ready=True,
+                    outputs=(str(stamp),),
+                    ninja_target=alias,
+                )
+            )
+        else:
+            results.append(
+                TargetResult(
+                    name=alias,
+                    group=None,
+                    description=f"Cocotb test of the generated Spade shell under {sim_name}",
+                    ready=False,
+                    outputs=(str(stamp),),
                     blockers=tuple(blockers),
                 )
             )
@@ -1320,6 +1469,7 @@ _RULES: tuple[NinjaRule, ...] = (
     NinjaRule("QUARTUS_RBF", "quartus_cpf rbf $out"),
     NinjaRule("COCOTB_RUN", "cocotb run $out"),
     NinjaRule("COCOTB_EXPECTED_FAILURE", "cocotb expected-failure run $out"),
+    NinjaRule("SPADE_BUILD", "swim build Spade HDL $out"),
     NinjaRule("QEMU_RUN", "qemu smoke run $out"),
     NinjaRule("CONTAINER_BUILD", "podman build ingrid-image"),
     NinjaRule("UBOOT_CONFIG", "u-boot defconfig $out"),
@@ -1366,6 +1516,7 @@ def build_graph(
     collect((_image_container(project, inv),))
     collect((_firmware(project, inv),))
     collect((_soc(project, inv),))
+    collect((_spade(project, inv),))
     collect((_tests(project, inv),))
     collect((_linux(project, inv),))
     collect((_sd_image(project, inv),))
@@ -1374,7 +1525,7 @@ def build_graph(
     # is reported, never partially built.  They depend on the members' REAL
     # artifact paths (not nested alias names), so requesting the group always
     # reaches every producing edge.
-    for group, alias_name in ((TargetId.SOC, ALIAS_SOC), (TargetId.FIRMWARE, ALIAS_FIRMWARE),
+    for group, alias_name in ((TargetId.SOC, ALIAS_SOC), (TargetId.SPADE, "spade"), (TargetId.FIRMWARE, ALIAS_FIRMWARE),
                               (TargetId.LINUX, "linux"), (TargetId.SD_IMAGE, "sd-image")):
         members = [r for r in targets.values() if r.group is group and r.in_group_alias]
         if members and all(r.ready for r in members):
@@ -1387,9 +1538,11 @@ def build_graph(
 
     ready_groups = [
         alias_name
-        for group, alias_name in ((TargetId.SOC, ALIAS_SOC), (TargetId.FIRMWARE, ALIAS_FIRMWARE),
+        for group, alias_name in ((TargetId.SOC, ALIAS_SOC), (TargetId.SPADE, "spade"), (TargetId.FIRMWARE, ALIAS_FIRMWARE),
                                   (TargetId.LINUX, "linux"), (TargetId.SD_IMAGE, "sd-image"))
-        if any(a.name == alias_name for a in aliases)
+        # Spade is an explicit learning target until there is a real core;
+        # it must not silently join the default build.
+        if group is not TargetId.SPADE and any(a.name == alias_name for a in aliases)
     ]
 
     manifest = NinjaManifest(

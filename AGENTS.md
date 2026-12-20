@@ -26,6 +26,9 @@
   this flow with a second top-level build system.
 - Use Bender for HDL dependencies and ordered, target-specific HDL source
   sets. Bender feeds the existing Ninja graph.
+- Keep Spade sources in `src/spade`; Ninja invokes the pinned Swim project and
+  Bender consumes its generated SystemVerilog from the documented ignored
+  `src/spade/build/` output. Keep Cocotb on the existing runner.
 - Keep HPS userspace tooling in Zig (`sw/deploy`). Do not replace its cross
   build with the RISC-V GCC or the Linux image cross compiler.
 - Keep generated files under `build/` or other documented output directories.

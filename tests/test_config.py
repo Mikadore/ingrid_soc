@@ -11,6 +11,7 @@ from ingrid_soc.config.filesets import (
     AVALON_MM_FIXTURE,
     INGRID_CORE,
     INGRID_MEMORY,
+    INGRID_SPADE_CORE,
     fileset,
 )
 from ingrid_soc.config.image import PackageList
@@ -29,8 +30,12 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 class TestFilesetsAgainstRealRepo:
     def test_every_declared_file_exists_in_the_repo(self) -> None:
-        for fs in (INGRID_CORE, INGRID_MEMORY):
+        for fs in (INGRID_CORE, INGRID_MEMORY, INGRID_SPADE_CORE):
             for f in fs.files:
+                # The Swim build produces this file under the documented
+                # ignored output directory; a fresh checkout need not contain it.
+                if str(f) == "src/spade/build/spade.sv":
+                    continue
                 assert (REPO_ROOT / str(f)).is_file(), f
 
     def test_dpram_collision_marker_is_kept_in_sync(self) -> None:
@@ -44,6 +49,11 @@ class TestFilesetsAgainstRealRepo:
             "the expected-failure edges grep the sim log for it"
         )
         assert fileset("ingrid_dpram").bender_target == "ingrid_dpram"
+
+    def test_spade_fileset_uses_swim_generated_top(self) -> None:
+        spade = fileset("ingrid_spade_core")
+        assert spade.bender_target == "ingrid_spade_core"
+        assert str(spade.files[0]) == "src/spade/build/spade.sv"
 
     def test_ingrid_fileset_is_ordered_package_first(self) -> None:
         assert INGRID_CORE.files[0].name == "ingrid_pkg.sv"

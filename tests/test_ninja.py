@@ -63,6 +63,21 @@ class TestGeneration:
             "build/hdl/avalon_mm_fixture.f"
         ) in content
 
+    def test_spade_target_compiles_before_its_cocotb_flist(self, fake_repo: Path, tool_env) -> None:
+        project = load_project(fake_repo)
+        content = graph_gen.generate(project, _inv(fake_repo, tool_env)).content
+        assert (
+            "build src/spade/build/spade.sv: SPADE_BUILD src/spade/swim.toml "
+            "src/spade/swim.lock src/spade/src/main.spade"
+        ) in content
+        assert "swim build" in content
+        assert (
+            "build build/hdl/ingrid_spade_core.f: BENDER_FLIST "
+            "Bender.yml Bender.lock src/spade/build/spade.sv"
+        ) in content
+        assert "build test-spade-verilator: phony" in content
+        assert "--test-module test_ingrid_spade_core" in content
+
     def test_quartus_project_edge_has_multiple_outputs(self, fake_repo: Path, tool_env) -> None:
         project = load_project(fake_repo)
         result = graph_gen.generate(project, _inv(fake_repo, tool_env))

@@ -66,6 +66,7 @@ console = Console()
 class DoctorScope(enum.StrEnum):
     ALL = "all"
     SOC = "soc"
+    SPADE = "spade"
     FIRMWARE = "firmware"
     LINUX = "linux"
     SD_IMAGE = "sd-image"
@@ -74,6 +75,7 @@ class DoctorScope(enum.StrEnum):
 class GraphGroup(enum.StrEnum):
     ALL = "all"
     SOC = "soc"
+    SPADE = "spade"
     FIRMWARE = "firmware"
     IMAGE = "image"
 
@@ -81,6 +83,7 @@ class GraphGroup(enum.StrEnum):
 class TestSuite(enum.StrEnum):
     ALL = "all"
     SMOKE = "smoke"
+    SPADE = "spade"
     SW = "sw"
     LINT = "lint"
 
@@ -222,7 +225,7 @@ def doctor(
     wanted: list[TargetId]
     scopes = targets or [DoctorScope.ALL]
     if DoctorScope.ALL in scopes:
-        wanted = [TargetId.SOC, TargetId.FIRMWARE, TargetId.LINUX, TargetId.SD_IMAGE]
+        wanted = [TargetId.SOC, TargetId.SPADE, TargetId.FIRMWARE, TargetId.LINUX, TargetId.SD_IMAGE]
     else:
         wanted = [TargetId(s.value) for s in scopes]
 
@@ -350,6 +353,8 @@ def test(
     aliases: list[str]
     if suite is TestSuite.SMOKE:
         aliases = [f"test-smoke-{sim.value}"]
+    elif suite is TestSuite.SPADE:
+        aliases = [f"test-spade-{sim.value}"]
     elif suite is TestSuite.SW:
         aliases = ["test-sw"]
     elif suite is TestSuite.LINT:
@@ -357,7 +362,7 @@ def test(
     else:
         aliases = [f"test-smoke-{sim.value}", "test-sw", "lint"]
 
-    if sim is SimChoice.QUESTA and any(a.startswith("test-smoke-questa") for a in aliases):
+    if sim is SimChoice.QUESTA and any(a.startswith(("test-smoke-questa", "test-spade-questa")) for a in aliases):
         problems = sim_runner.check_questa_prereqs(inv)
         if problems:
             body = "\n".join(problems)

@@ -29,6 +29,7 @@ class ToolId(enum.StrEnum):
     CONTAINER_IMAGE = "container-image"
     VERILATOR = "verilator"
     BENDER = "bender"
+    SWIM = "swim"
     VSIM = "vsim"
     QUARTUS_SH = "quartus-sh"
     QUARTUS_CPF = "quartus-cpf"
@@ -58,9 +59,10 @@ class ToolId(enum.StrEnum):
 
 
 class TargetId(enum.StrEnum):
-    """The four build targets of the CLI (``ingrid build <target>``)."""
+    """Build targets of the CLI (``ingrid build <target>``)."""
 
     SOC = "soc"
+    SPADE = "spade"
     FIRMWARE = "firmware"
     LINUX = "linux"
     SD_IMAGE = "sd-image"
@@ -135,7 +137,7 @@ def _reqs(pairs: tuple[tuple[TargetId, RequirementKind], ...]) -> Mapping[Target
 
 # Requirement abbreviations for readability below.
 _R, _O = RequirementKind.REQUIRED, RequirementKind.OPTIONAL
-_ALL_TARGETS = (TargetId.SOC, TargetId.FIRMWARE, TargetId.LINUX, TargetId.SD_IMAGE)
+_ALL_TARGETS = (TargetId.SOC, TargetId.SPADE, TargetId.FIRMWARE, TargetId.LINUX, TargetId.SD_IMAGE)
 
 
 ALL_TARGETS: tuple[TargetId, ...] = _ALL_TARGETS
@@ -217,6 +219,15 @@ SPECS: dict[ToolId, ToolSpec] = {
             required_by=_reqs(((TargetId.SOC, _R),)),
             repo_globs=("build/tools/bender/bin/bender",),
             missing_hint="Run toolchain/install-bender.sh (pinned Bender 0.31.0).",
+        ),
+        ToolSpec(
+            id=ToolId.SWIM,
+            exe="swim",
+            description="Swim -- pinned Spade project compiler and build runner",
+            version_args=("--version",),
+            required_by=_reqs(((TargetId.SPADE, _R),)),
+            repo_globs=("build/tools/swim/bin/swim",),
+            missing_hint="Run toolchain/install-swim.sh (pinned Swim 0.21.0).",
         ),
         ToolSpec(
             id=ToolId.VERILATOR,
