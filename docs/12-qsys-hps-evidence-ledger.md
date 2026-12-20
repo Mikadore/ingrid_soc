@@ -203,16 +203,16 @@ default of 800 MHz. HPS-to-FPGA user0, user1, and user2 clock enables are
 unchecked; their displayed frequency selections are 100, 100, and 160 MHz.
 No clock settings were changed or saved.
 
-### Step 8 — Close without saving (no prompt reported)
+### Step 8 — Close without saving (no prompt or asterisk)
 
 Close the HPS editor, then close Platform Designer. If it prompts to save
 changes, choose **No** (the title bar in docs/10 showed a dirty `*` with no
 intentional edits; we want to know if that recurs).
 
 **Observed:** the user closed the HPS editor and Platform Designer without a
-save prompt. The title-bar `*` state immediately before closing was not
-reported; the earlier dirty-marker question in docs/10 therefore remains
-open.
+save prompt and confirms the title bar had no `*` immediately before closing.
+The earlier dirty marker noted in docs/10 did not recur in this session; its
+original cause remains unknown.
 
 Steps 9+ (after review): the smallest Qsys revision (section 3) — a new
 component, one connection, one address allocation, one generation run. Only
@@ -248,7 +248,8 @@ HPS-reachable, in the working copy:
 1. Why the declared top-level entity `DE10_NANO_SoC_GHRD` resolved in the
    reported compile despite `DE10_NANO_SoC_GHRD.v` being absent from the
    Project Navigator Files view and the explicit QSF source assignments.
-2. The dirty-title (`soc_system.qsys*`) cause from docs/10.
+2. The cause of the earlier dirty-title (`soc_system.qsys*`) from docs/10;
+   it did not recur during this GUI session.
 3. Physical DDR part on the DE10-Nano (board documentation; project says
    `MISSING_MODEL`) and whether Altera-default board settings are acceptable
    or DE10-Nano trace values are required.
