@@ -30,8 +30,8 @@ class TestHelpAndVersion:
 
 
 class TestDoctor:
-    def test_all_required_present_exits_zero(self, fake_repo: Path, full_env) -> None:
-        env = dict(full_env)
+    def test_all_required_present_exits_zero(self, fake_repo: Path, podman_full_env) -> None:
+        env = dict(podman_full_env)
         env["INGRID_ROOT"] = str(fake_repo)
         result = _invoke(env, "doctor")
         assert result.exit_code == 0, result.output
@@ -56,15 +56,15 @@ class TestDoctor:
         assert result.exit_code == 0
         assert "missing" in result.output  # reported as optional-missing rows
 
-    def test_doctor_reports_open_decisions(self, fake_repo: Path, full_env) -> None:
-        env = dict(full_env)
+    def test_doctor_reports_open_decisions(self, fake_repo: Path, podman_full_env) -> None:
+        env = dict(podman_full_env)
         env["INGRID_ROOT"] = str(fake_repo)
         result = _invoke(env, "doctor", "--target", "soc")
         assert "OPEN DECISION" in result.output
         assert "QSys" in result.output or "HPS" in result.output
 
-    def test_doctor_reports_resolved_decisions(self, fake_repo: Path, full_env) -> None:
-        env = dict(full_env)
+    def test_doctor_reports_resolved_decisions(self, fake_repo: Path, podman_full_env) -> None:
+        env = dict(podman_full_env)
         env["INGRID_ROOT"] = str(fake_repo)
         result = _invoke(env, "doctor")
         assert "RESOLVED" in result.output

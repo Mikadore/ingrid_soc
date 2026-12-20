@@ -203,6 +203,23 @@ def full_env(fake_bin: Path, fake_home: Path) -> dict[str, str]:
 
 
 @pytest.fixture
+def podman_full_env(fake_bin: Path, fake_home: Path) -> dict[str, str]:
+    """full_env plus a hermetic fake podman.
+
+    The doctor's all-targets check requires podman, the ingrid-image container,
+    and the container-provided tool probe to succeed. Leaving those to the real
+    host leaks host state into the test: on hosts whose podman is reachable
+    through distrobox-host-exec and happen to have the container, the check
+    passes, elsewhere it fails. The fake supplies all three instead.
+    """
+    _write_fake_podman(fake_bin)
+    return {
+        "PATH": str(fake_bin) + os.pathsep + os.environ.get("PATH", ""),
+        "HOME": str(fake_home),
+    }
+
+
+@pytest.fixture
 def inventory_factory(fake_repo: Path):
     from ingrid_soc.tools.resolve import ToolInventory
 
