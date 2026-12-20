@@ -330,6 +330,27 @@ this baseline.
   The original preloader and its matching configuration were not supplied,
   so the exact mismatch is **unknown**.
 
+### Working-copy top-level source discrepancy
+
+The working-copy directory contains `DE10_NANO_SoC_GHRD.v`, but it is not
+shown in the Quartus Project Navigator Files view. The QSF sets
+`TOP_LEVEL_ENTITY` to `DE10_NANO_SoC_GHRD`, but its source assignments list
+only three other Verilog files and two QIP files; neither the QSF nor those
+QIPs reference the board-level `.v` file. The visible
+`soc_system/synthesis/soc_system.v` is a generated module named
+`soc_system`, not the board-level top.
+
+The copied fitter report says the flow succeeded, but its source diagnostics
+refer to the original project directory
+(`/var/home/mikadore/Documents/ingrid/ghrd-ignore-partitions-test-2026-12-19/DE10_NANO_SoC_GHRD.v`).
+It therefore documents a successful original-path compile; it does not
+confirm that the current working-copy project file list includes the
+top-level source. Why that original compile resolved the top-level despite
+the QSF text lacking a `VERILOG_FILE` assignment remains unknown. Resolve
+the source-list and report-provenance discrepancy before treating the
+working copy as independently compilable. Do not add a source assignment
+or generate HDL until the discrepancy is reviewed.
+
 `IGNORE_PARTITIONS` is documented in the [Quartus Standard design
 compilation guide](https://docs.altera.com/r/docs/683283/18.1/design-compilation-user-guide-quartus-prime-standard-edition/enabling-or-disabling-design-partition-assignments-during-compilation).
 Altera describes the handoff folder as the source for HPS peripheral,
