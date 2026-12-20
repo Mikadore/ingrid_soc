@@ -1,12 +1,10 @@
-# ingrid_dpram — true dual-port RAM contract and the future HPS wrapper
+# ingrid_dpram — true dual-port RAM and the shared Avalon-MM wrapper
 
 `ingrid_dpram` (`rtl/ingrid/ingrid_dpram.sv`) is the shared memory
 building block: two symmetric read/write ports (A and B), one shared
 rising-edge clock, byte write enables, registered synchronous reads, no
-reset. In the initial system design **port A faces Ingrid and port B faces
-the future HPS-to-FPGA bridge adapter**. The module is deliberately
-portable inferred SystemVerilog — no vendor primitives, no technology
-packages, not an Avalon agent.
+reset. In the shared RAM wrapper **port A faces Ingrid and port B faces the HPS**.
+The RAM remains portable inferred SystemVerilog with a flat port interface.
 
 Functional tests: `sim/test_ingrid_dpram.py` (cocotb, Verilator and Questa).
 The unsupported collision condition is exercised separately by
@@ -50,8 +48,8 @@ edges. Synthesis-inference experiment: `experiments/dpram-synth/`.
   core reset, and nothing resets its contents (a committed store survives
   reset, as the core-slot endpoint already relies on). At the integration
   boundary: write enables during reset are the wrapper's responsibility —
-  the future wrapper must suppress disallowed core-side writes while the
-  core is held in reset and keep the memory quiescent during loads.
+  the shared wrapper suppresses core-side commands during core reset and
+  prevents cross-port collisions.
 
 ## Keep-both-users-working notes
 
@@ -116,193 +114,64 @@ or IP) and re-verify; it must not silently differ from the simulation
 contract above. As always, a synthesis result is not functional
 verification.
 
-## Future HPS wrapper contract (planned, not implemented)
+## Shared Avalon-MM RAM
 
-The second physical RAM port is a memory-side interface for a future
-HPS-facing Avalon adapter. The RAM is not an Avalon agent; Platform
-Designer can arbitrate multiple Avalon hosts against one Avalon agent, but
-it does not resolve collisions between independently exposed RAM ports —
-the system wrapper owns that policy, and a same-word write collision
-between the core side and the HPS side must be prevented by that wrapper,
-not defined away here.
+`rtl/ingrid/ingrid_shared_ram.sv` connects two Avalon-MM agents to a
+single `ingrid_dpram`. The core agent has a 64-bit data bus and the HPS
+agent has a 32-bit data bus. Both use local byte offsets in the same RAM.
+A Platform Designer system can connect the Spade host to the core agent
+and adapt the HPS-to-FPGA AXI host to the HPS agent. Assign the system base
+addresses in Platform Designer. The local window is `WORDS * 8` bytes
+(default 2 KiB).
 
-The user has chosen an initial **load while the core is held in reset**
-integration policy. The eventual wrapper must enforce, in hardware:
+The wrapper handles conflicts before forwarding commands to the RAM:
 
-1. **Core reset suppresses memory writes**: new and in-flight core-side
-   writes must be suppressed while the core is held in reset (the RAM
-   itself cannot do this — it has no reset).
-2. **HPS loads only while quiescent**: load requests through the HPS-side
-   port may only be accepted while the core is held quiescent.
-3. **Release waits for completion**: core release must wait until every
-   accepted load transaction has completed.
-4. **Observable acknowledgment**: the wrapper provides an observable
-   hold/idle indication. A control bit by itself is not proof of
-   quiescence.
+| Simultaneous commands | Acceptance |
+|---|---|
+| Different 64-bit RAM words | Both commands proceed |
+| Two reads of the same word | Both reads proceed |
+| HPS write and core read or write of the same word | HPS proceeds, core waits |
+| Core write and HPS read of the same word | Core proceeds, HPS waits |
 
-The B-then-A byte-load demonstration in
-`sim/test_ingrid_dpram.py::test_b_load_bytes_then_a_readback` (plus its
-converse and a suppressed-write check) is the testbench-level stand-in for
-that policy until the wrapper exists. This PR does not implement the
-wrapper, an HPS memory path, or an Avalon peripheral; `qsys-hps-revision-1`
-remains blocked pending confirmed platform facts. Any future asynchronous
-HPS clock requires an explicit, tested clock-domain crossing outside this
-RAM contract — both ports stay in one clock domain here.
+A host that sees `waitrequest=1` holds its command and payload. The wrapper
+only enables a RAM port when its command is accepted. A stalled store can
+commit later when accepted, and a stalled read sees the contents at its
+own acceptance edge. Subword writes to the same 64-bit word are subject to
+the same rules, even across different byte lanes or 32-bit halves.
 
-## Avalon-MM adapter (standalone, verified in simulation)
+Both agents share the RAM clock. Active-high `rst` resets both interfaces,
+and active-high `core_rst` resets just the core interface. Hold Ingrid in
+reset for the initial image load and release it after writes have reached
+the RAM. The HPS interface remains accessible during core reset. An HPS and
+a core that exchange data at runtime need their own buffer ownership or
+handoff protocol. Platform Designer generation and board wiring remain
+under `qsys-hps-revision-1`.
 
-`rtl/ingrid/ingrid_dpram_avalon.sv` implements the HPS-facing Avalon-MM
-slave adapter for one RAM port-B flat interface.  It contains two
-synthesizable modules:
+## Avalon-MM adapter
 
-- `ingrid_dpram_avalon_adapter` — the standalone protocol converter: a
-  32-bit Avalon-MM slave on one side, exactly the `ingrid_dpram` port-B
-  flat interface (`b_en/b_addr/b_wen/b_wdata/b_byte_en/b_rdata`) on the
-  other.  The RAM is **not** inside this module; the system wrapper owns
-  the RAM and the port policy.
-- `ingrid_dpram_avalon` — a thin wiring top that instantiates one
-  `ingrid_dpram` plus one adapter and passes RAM port A straight through
-  for the core side.  It is the cocotb DUT (the runner requires a top
-  module named like the Bender/fileset name) and the natural RAM-side
-  building block for the future wrapper.  It enforces no port policy.
+`rtl/ingrid/ingrid_dpram_avalon.sv` contains the reusable
+`ingrid_dpram_avalon_adapter`. The same adapter is instantiated for both
+widths in the shared wrapper, and the standalone 32-bit test top
+`ingrid_dpram_avalon` exposes the other RAM port directly for testing.
 
-### Verified bridge facts (Platform Designer output, read-only)
+- Single beat with `waitrequestAllowance=0`. At each rising edge a command
+  transfers when `read` or `write` is high and `waitrequest` is low.
+  Reset or an arbitration stall blocks command acceptance.
+- A write commits at acceptance and has no separate response. A read
+  returns `readdata` with `readdatavalid` at the next rising edge.
+  Back-to-back accepted reads return in order, even while a later
+  command stalls. Reset clears a pending response.
+- Addresses align to the bus width in bytes. Both agents use
+  `address[ADDR_W+2:3]` as the RAM word index. On the 32-bit agent,
+  `address[2]` selects the low or high half and shifts the byte enables
+  accordingly. The 64-bit agent uses all eight byte lanes directly.
+  Byte enables affect writes. Reads return the full addressed bus word.
+- The standalone adapter exposes `load_active` while a read response is
+  pending. The simulation assertion rejects simultaneous `read` and
+  `write` on the same host interface.
 
-Read from the owner's generated system:
-`/home/mikadore/Documents/ingrid/ghrd-ignore-partitions-test-2026-12-19-ingrid-working-copy/soc_system.sopcinfo`
-(module `mm_bridge_0`; the same values appear in `soc_system.qsys`), on
-2026-12-20:
-
-| Parameter (module `mm_bridge_0`) | Value | Consequence for the adapter |
-|---|---|---|
-| `DATA_WIDTH` / `SYMBOL_WIDTH` | 32 / 8 | 32-bit `readdata`/`writedata`, `byteenable[3:0]` |
-| `ADDRESS_UNITS` (`s0` and `m0`) | `SYMBOLS`, `bitsPerSymbol=8` | addresses count bytes; consecutive 32-bit words are 4 bytes apart |
-| `MAX_BURST_SIZE` / `BURSTCOUNT_WIDTH` | 1 / 1 | single-beat transfers only, no burstcount signal |
-| `SYSINFO_ADDR_WIDTH` = `HDL_ADDR_WIDTH`, `s0.addressSpan` | 18 / 18 / 262144 | the bridge window is 256 KiB, byte-addressed; this adapter only sees its own window (`clog2(WORDS)+3` bits, 11 = 2 KiB for the default) |
-| `MAX_PENDING_RESPONSES` (`s0`) | 4 | pipelined reads with `readdatavalid`; fixed 1-cycle latency needs no response storage |
-| `USE_RESPONSE` | 0 | no response signals |
-| `PIPELINE_COMMAND` / `PIPELINE_RESPONSE` | 1 / 1 | bridge pipelines commands and responses |
-| reset connection | `clk_0.clk_reset → mm_bridge_0.reset`, `synchronousEdges=DEASSERT` | single clock domain; the adapter takes synchronous active-high `rst` (core-slot style), polarity adaptation is the wrapper's job |
-
-Protocol semantics were checked against the *Avalon Interface
-Specifications* (Altera/Intel, chapter 3 "Avalon Memory-Mapped
-Interfaces"; verified against the May 2011 revision of
-`mnl_avalon_spec.pdf`): a slave "should assert waitrequest when in
-reset"; with `readdatavalid`, "there must be at least one cycle of
-latency between acceptance of the read and assertion of readdatavalid"
-and one beat per accepted read; "new pipelined read transfers can be
-started before readdata for the previous transfers is returned"; and
-slaves "are free to ignore byteenables during reads".
-
-### Adapter contract (as implemented)
-
-- **Address mapping** (Avalon side is a byte address inside the slave's
-  window): `address[ADDR_W+2:3]` = RAM word index, `address[2]` selects
-  the 32-bit half (0 = RAM byte lanes `[3:0]`, 1 = `[7:4]`),
-  `address[1:0]` are ignored — the master contract requires 4-byte
-  alignment.  `byteenable[n]` maps to RAM byte lane `n + 4*address[2]`;
-  writes commit only the enabled lanes.  Reads return the selected
-  32-bit half as `readdata` (byteenable ignored on reads, per spec).
-- **Timing**: writes complete at the acceptance edge (the port-B signals
-  are forwarded combinationally; no `readdatavalid` for writes).  Reads
-  are sampled into the RAM at the acceptance edge E and
-  `readdatavalid`/`readdata` are presented at edge E+1 — fixed 1-cycle
-  latency, back-to-back accepts produce consecutive in-order beats.  The
-  half-select bit is registered at acceptance (the master may change the
-  address on the next cycle).
-- **Reset**: synchronous, active-high, core-slot style.  Port-B enables
-  are gated with `!rst` (no write commits, no read sampled during
-  reset); `waitrequest` is asserted exactly while `rst` is high and
-  never otherwise (every single-beat transfer is accepted out of reset).
-  A reset while a read response is pending discards that response — the
-  wrapper policy must not reset between an accepted load and its
-  delivery.
-- **Quiescence**: `load_active` is high from a read's acceptance edge
-  until its `readdatavalid` beat is delivered.  The adapter alone does
-  **not** enforce the docs/11 load-while-quiescent policy and does **not**
-  prevent the cross-port same-word write collision — both remain the
-  system wrapper's job.  `read && write` asserted together is an
-  unsupported input condition flagged by a simulation-only boundary
-  check (`INGRID_DPRAM_AVALON_RW`, same checked-contract idiom as the
-  RAM collision check).
-- **Deviations from the planned contract**: none in behavior.  One
-  structural note: the deliverable is the converter module; the
-  dpram+adapter wiring top lives in the same file because the cocotb
-  runner needs a top module named like the fileset.
-
-### Verification (simulation only)
-
-`sim/test/test_ingrid_dpram_avalon.py` (10 tests, cocotb; driver idiom
-as `test_ingrid_dpram.py`: inputs settled 1 ns before the rising edge,
-sampled after, checked locations initialized through the interface
-first — 2-state and 4-state safe):
-
-1. word/byte address mapping across the whole window, first and last
-   word included, both halves,
-2. byte-enable mapping: single-byte writes at all 8 byte positions of a
-   word through both halves, lane preservation, disjoint two-lane write,
-3. `address[2]` half selection on reads (same RAM word, both halves),
-4. read latency exactly 1 (readdatavalid on the expected cycle only;
-   readdata checked only on readdatavalid cycles),
-5. back-to-back pipelined reads (8 in consecutive cycles) in order,
-6. writes complete at acceptance, visible to the next-cycle read, no
-   readdatavalid for writes,
-7. waitrequest low in every non-reset cycle (asserted by the driver on
-   every sampled cycle),
-8. reset: waitrequest high in reset, no write commits, no read sampled,
-   quiescent after reset, `load_active` across a read,
-9. held-request (master backpressure) patterns: held reads produce one
-   beat per presented cycle, held writes commit per presented cycle, no
-   state corruption,
-10. port A passthrough read-back of Avalon-loaded words (the HPS-load /
-    core-read integration shape).
-
-Results (cocotb summaries, 2026-12-20): **Verilator 5.032: 10/10 PASS;
-Questa-Altera Starter 2025.2 (`SALT_LICENSE_SERVER` set): 10/10 PASS.**
-Regressions: `test_ingrid_dpram` 7/7 on both simulators;
-`test_ingrid_core_slot` 5/5 under Verilator; the full
-`test-smoke-verilator` alias rebuilds all nine Verilator DUT stamps.
-**Not verified**: Quartus synthesis/M10K inference of the adapter path,
-any DE10-Nano hardware, the bridge itself, and any integrated wrapper —
-this is a standalone simulation result only.  (Two pre-existing issues
-unrelated to this adapter were observed while running the suite and are
-reported to the coordinator: `pybuild/sim/runner.py` returns 0 even when
-cocotb tests fail outside pytest — so Ninja test stamps do not detect
-failures — and `sim/test/test_smoke_axil.py` crashes at import
-(`load_project()` missing its required `root` argument) at the base
-commit.)
-
-### Core-slot RAM ownership (finding) and integration proposal
-
-`ingrid_core_slot` instantiates `ingrid_dpram` **internally**
-(`u_dpram`), ties port B off (`b_en=1'b0`, write inputs low), and its
-v0 contract (`docs/core-slot-v0.md`) exposes **no external RAM
-interface**.  The core slot therefore owns its RAM; an adapter cannot
-attach to it today, and the slot was not modified in this change.
-
-Smallest interface-change options for the owner:
-
-- **(a) Parameter-gated port-B passthrough on `ingrid_core_slot`** (recommended):
-  add a parameter (default off) that, when enabled, forwards the
-  internal RAM's port B to new slot ports instead of tying it off.  The
-  existing contract stays bit-identical at the default, the standalone
-  converter attaches to the exposed port B, and the wrapper keeps full
-  responsibility for quiescence and collision prevention.  Smallest
-  diff, no new RAM instance, no duplication of the slot's
-  accepted-request gating.
-- **(b) New system wrapper with its own RAM**: instantiate
-  `ingrid_dpram` + `ingrid_dpram_avalon_adapter` in the wrapper and
-  connect the core side to a slot-like memory handshake.  This keeps the
-  slot untouched but requires either a new core-side contract variant or
-  duplicating the slot's request-acceptance and reset gating outside it,
-  and it puts the same-word collision rule one wrapper layer further
-  from the core.
-
-Either way the docs/11 load-while-in-reset policy (suppress core-side
-writes in reset, load only while quiescent, release waits for accepted
-loads, observable acknowledgment) stays in the wrapper; the adapter
-contributes `load_active` as the load-side quiescence observation only.
-No wrapper is implemented in this change.
+See the [Avalon transfer specification](https://docs.altera.com/r/docs/683091/22.3/avalon-interface-specifications/typical-read-and-write-transfers)
+and [pipelined reads](https://docs.altera.com/r/docs/683091/22.3/avalon-interface-specifications/pipelined-read-transfer-with-variable-latency).
 
 ## Verification state
 
@@ -320,6 +189,10 @@ No wrapper is implemented in this change.
 - Core-slot regression (`sim/test_ingrid_core_slot.py`, 5 tests) and both
   Bender source sets that depend on the RAM (`rv64_core`, `rv64_memory`)
   pass on both simulators after the port change.
-- Not verified: Quartus M10K inference (blocked, see above), any DE10-Nano
-  hardware boot, the Avalon/HPS path, and the legacy single-cycle core's
-  synchronous-RAM latency gap.
+- `sim/test/test_ingrid_dpram_avalon.py` covers the 32-bit adapter's byte
+  mapping, read timing, and reset. `sim/test/test_ingrid_shared_ram.py`
+  covers collision priority, concurrent access, read timing after stalls,
+  and HPS loading during core reset.
+- Simulation covers the RTL interfaces. The Platform Designer system, the
+  DE10-Nano hardware, and M10K inference of this RAM path need separate
+  verification.

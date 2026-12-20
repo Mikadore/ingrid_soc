@@ -1,49 +1,28 @@
-// Inactive Spade core shell for the v0 core-slot signal contract.
-//
-// This only proves the Spade -> Verilog -> Bender -> Cocotb path. It is not a
-// processor or a behavioral slot test. Keep the port names and widths aligned
-// with docs/core-slot-v0.md while the implementation is developed in Spade.
+// Inactive RV64 core shell with one Avalon-MM host for fetches and data.
+// See docs/12-spade-workspace.md for the host profile.
 
 #[no_mangle(all)]
 entity ingrid_spade_core(
     clk: clock,
     rst: bool,
 
-    imem_req_ready: bool,
-    imem_rsp_valid: bool,
-    imem_rsp_rdata: uint<32>,
-    imem_rsp_fault: bool,
-
-    dmem_req_ready: bool,
-    dmem_rsp_valid: bool,
-    dmem_rsp_rdata: uint<64>,
-    dmem_rsp_fault: bool,
+    avm_waitrequest: bool,
+    avm_readdata: uint<64>,
+    avm_readdatavalid: bool,
 
     irq_software: bool,
     irq_timer: bool,
     irq_external: bool,
 
-    imem_req_valid: inv bool,
-    imem_req_addr: inv uint<32>,
-    imem_rsp_ready: inv bool,
-
-    dmem_req_valid: inv bool,
-    dmem_req_addr: inv uint<32>,
-    dmem_req_write: inv bool,
-    dmem_req_size: inv uint<2>,
-    dmem_req_wdata: inv uint<64>,
-    dmem_req_wstrb: inv uint<8>,
-    dmem_rsp_ready: inv bool,
+    avm_address: inv uint<32>,
+    avm_read: inv bool,
+    avm_write: inv bool,
+    avm_writedata: inv uint<64>,
+    avm_byteenable: inv uint<8>,
 ) {
-    set imem_req_valid = false;
-    set imem_req_addr = 0;
-    set imem_rsp_ready = !rst;
-
-    set dmem_req_valid = false;
-    set dmem_req_addr = 0;
-    set dmem_req_write = false;
-    set dmem_req_size = 0;
-    set dmem_req_wdata = 0;
-    set dmem_req_wstrb = 0;
-    set dmem_rsp_ready = !rst;
+    set avm_address = 0;
+    set avm_read = false;
+    set avm_write = false;
+    set avm_writedata = 0;
+    set avm_byteenable = 0;
 }

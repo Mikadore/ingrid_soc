@@ -140,10 +140,20 @@ def project(root: Path) -> ProjectConfig:
             ),
             "ingrid_dpram_avalon",
         ),
+        "ingrid_shared_ram": FileSet(
+            "ingrid_shared_ram",
+            "dual Avalon-MM interfaces to the shared RAM with HPS write priority",
+            (
+                _P("rtl/ingrid/ingrid_dpram.sv"),
+                _P("rtl/ingrid/ingrid_dpram_avalon.sv"),
+                _P("rtl/ingrid/ingrid_shared_ram.sv"),
+            ),
+            "ingrid_shared_ram",
+        ),
         # Generated Spade core-shell HDL, built by Swim before Bender emits its flist.
         "ingrid_spade_core": FileSet(
             "ingrid_spade_core",
-            "generated inactive Spade core shell for the v0 slot contract",
+            "generated inactive Spade shell with an Avalon-MM host",
             (_P("build/spade.sv"),),
             "ingrid_spade_core",
         ),
@@ -232,6 +242,7 @@ def project(root: Path) -> ProjectConfig:
             ("test_rv64_decode", "ingrid_decode"),
             ("test_ingrid_dpram", "ingrid_dpram"),
             ("test_ingrid_dpram_avalon", "ingrid_dpram_avalon"),
+            ("test_ingrid_shared_ram", "ingrid_shared_ram"),
             ("test_ingrid_core_slot", "ingrid_core_slot"),
         ),
         # Expected-failure runs: conditions the RTL boundary check must flag
