@@ -29,7 +29,7 @@ older doc only.
 | 12 | Current bridge connections | `hps_0.h2f_lw_axi_master → mm_bridge_0.s0`; `mm_bridge_0.m0 → sysid_qsys/jtag_uart/led_pio/dipsw_pio/button_pio/ILC`. **No connection from `hps_0.h2f_axi_master`.** `hps_only_master.master → hps_0.f2h_axi_slave`; `f2sdram_only_master.master → hps_0.f2h_sdram0_data` (JTAG debug paths) | `soc_system.qsys` connections; Platform Designer Address Map screenshot supplied by the user | 08:11; GUI 2026-12-20 | H | Full-H2F reach into fabric: currently **none** — any Ingrid fabric attach starts from `mm_bridge_0.m0` or a new connection from `h2f_axi_master` |
 | 13 | Fabric bridge window | lw H2F: HPS-side `0xff200000` span `0x200000` (DTS bridge node `axi_h2f_lw`); full H2F `0xc0000000` span `0x20000000` (`axi_h2f`); Qsys-side `mm_bridge_0` `SYSINFO_ADDR_WIDTH=18` = **256 KiB**; the Address Map shows `mm_bridge_0.s0` at `0x0000_0000–0x0003_ffff` and `hps_0.f2h_axi_slave` at `0x0000_0000–0xffff_ffff` | `soc_system.dts` lines 93–98 (stale export); `soc_system.qsys` mm_bridge_0 params; Platform Designer Address Map screenshot supplied by the user | DTS 2026-12-19 **07:44 (stale, predates 08:11 qsys)**; qsys 08:11; GUI 2026-12-20 | M | The GUI confirms the local Qsys windows; HPS-side physical bridge bases/spans still rely on the stale DTS export |
 | 14 | Decoded peripheral addresses | DTS absolute addresses: sysid `0xff201000` (8 B), jtag_uart `0xff202000` (8 B), led_pio `0xff203000` (16 B, width 7), dipsw_pio `0xff204000` (16 B), button_pio `0xff205000` (16 B), ILC `0xff230000` (0x100). Address Map local `mm_bridge_0.m0` ranges: sysid `0x0000_1000–0x0000_1007`; jtag_uart `0x0000_2000–0x0000_2007`; led_pio `0x0000_3000–0x0000_300f`; dipsw_pio `0x0000_4000–0x0000_400f`; button_pio `0x0000_5000–0x0000_500f`; ILC `0x0003_0000–0x0003_00ff` | `soc_system.dts` reg properties (stale); Platform Designer Address Map screenshot supplied by the user | DTS 2026-12-19 07:44 (stale); GUI 2026-12-20 | M | The DTS values are stale absolute addresses; the screenshot confirms the local Qsys ranges as displayed |
-| 15 | Interrupts fabric→HPS | `F2SINTERRUPT_Enable=true`; on `f2h_irq0`: `dipsw_pio` irqNumber **0**, `button_pio` **1**, `jtag_uart` **2** (GIC 40/41/42 in stale DTS); `ILC.irq` taps all three senders; `f2h_irq1` has **no connections** | `soc_system.qsys` interrupt connections (`irqNumber` params); System Contents and Interrupts screenshots supplied by the user | 08:11; GUI 2026-12-20 | H | The GUI lists both receiver ports and enables FPGA-to-HPS interrupts; whether the GUI permits a new sender on `f2h_irq1` is not shown |
+| 15 | Interrupts fabric→HPS | `F2SINTERRUPT_Enable=true`; on `f2h_irq0`: `dipsw_pio` irqNumber **0**, `button_pio` **1**, `jtag_uart` **2** (GIC 40/41/42 in stale DTS); `ILC.irq` taps all three senders; `f2h_irq1` is unconnected | `soc_system.qsys` interrupt connections (`irqNumber` params); System Contents and Interrupts screenshots supplied by the user | 08:11; GUI 2026-12-20 | H | The selected `f2h_irq1` row is an unconnected Interrupt Receiver. No future sender has been added to test a specific connection |
 | 16 | Interrupts HPS→fabric | all `S2FINTERRUPT_*_Enable=false`, including `FPGAMANAGER`; every listed HPS-to-FPGA peripheral interrupt checkbox is unchecked in the supplied HPS Interrupts screenshot | `soc_system.qsys` hps_0 parameters; Platform Designer Interrupts screenshot supplied by the user | 08:11; GUI 2026-12-20 | H | — |
 | 17 | HPS output clock to fabric | `S2FCLK_USER0CLK_Enable=false` → **`h2f_user0_clock` is NOT enabled** (settles the docs/10 open item); `S2FCLK_USER2CLK=4`, `S2FCLK_USER2CLK_Enable=false` | `soc_system.qsys` hps_0 parameters | 08:11 | H | The `S2FCLK_USER2CLK=4` vs U-Boot `S2FUSER2CLK_CNT=5` mismatch noted in docs/10: parameter value matches the handoff side; significance still open |
 | 18 | Reset routing | `F2SCLK_COLDRST/WARMRST/DBGRST_Enable=true` (FPGA→HPS reset requests enabled); `S2FCLK_COLDRST_Enable=false` (no dedicated HPS→FPGA cold-reset output); top-level: `hps_fpga_reset_n` net driven by `hps_0_h2f_reset_reset_n`, feeds `soc_system` reset and the JTAG reset pulse logic | `soc_system.qsys` params; `DE10_NANO_SoC_GHRD.v` lines 92, 193 | 08:11 / 07:44 | H | Reset behavior never tested on a board (docs/10) |
@@ -187,14 +187,12 @@ HPS-to-FPGA AXI **64-bit**, lightweight HPS-to-FPGA **32-bit**, and
 `f2h_sdram0` **256-bit**. In the Interrupts screenshot, **Enable FPGA-to-HPS
 Interrupts** is checked; all listed HPS-to-FPGA peripheral interrupt source
 checkboxes are unchecked. The System Contents screenshot lists both
-`f2h_irq0` and `f2h_irq1` as Interrupt Receiver interfaces. The saved Qsys
-connects DIP switch, button, and JTAG UART senders to `f2h_irq0` at slots 0,
-1, and 2, and has no sender connected to `f2h_irq1`.
-
-**Still to confirm:** without changing or saving the system, does the GUI
-show `f2h_irq1` as available for a new sender? If the editor does not show
-that explicitly, report “not shown”; do not create a connection just to test
-it.
+`f2h_irq0` and `f2h_irq1` as Interrupt Receiver interfaces. The latest
+screenshot selects `f2h_irq1`; its row is typed **Interrupt Receiver** and
+has no connection shown. This confirms it is an exposed, vacant receiver
+port. The saved Qsys connects DIP switch, button, and JTAG UART senders to
+`f2h_irq0` at slots 0, 1, and 2, and has no sender connected to `f2h_irq1`.
+No future sender was added, so a specific new connection has not been tested.
 
 ### Step 7 — Clocks page cross-check
 
@@ -251,23 +249,21 @@ HPS-reachable, in the working copy:
 1. Why the declared top-level entity `DE10_NANO_SoC_GHRD` resolved in the
    reported compile despite `DE10_NANO_SoC_GHRD.v` being absent from the
    Project Navigator Files view and the explicit QSF source assignments.
-2. Step-6 observation: whether the GUI explicitly shows `f2h_irq1` available
-   for a new sender; no connection should be created as a test.
-3. Step-7 observation: GUI state of the user0 clock enable vs the saved
+2. Step-7 observation: GUI state of the user0 clock enable vs the saved
    `S2FCLK_USER0CLK_Enable=false`.
-4. The dirty-title (`soc_system.qsys*`) cause from docs/10.
-5. Physical DDR part on the DE10-Nano (board documentation; project says
+3. The dirty-title (`soc_system.qsys*`) cause from docs/10.
+4. Physical DDR part on the DE10-Nano (board documentation; project says
    `MISSING_MODEL`) and whether Altera-default board settings are acceptable
    or DE10-Nano trace values are required.
-6. Regenerated handoff vs the source-built image's U-Boot SPL/QTS values
+5. Regenerated handoff vs the source-built image's U-Boot SPL/QTS values
    (docs/10 items 1–2) — after any generation.
-7. Device-tree path: the image DTB has all bridge nodes disabled and no
+6. Device-tree path: the image DTB has all bridge nodes disabled and no
    nodes for the candidate fabric peripherals; the Linux description for
    the RAM window (UIO or driver) is not designed yet.
-8. dpram adapter decisions: data width (32 fits the lw bridge today), RAM
+7. dpram adapter decisions: data width (32 fits the lw bridge today), RAM
     size/window, and the M10K inference / read-during-write mode choice
     (docs/11: inference unverified on Quartus).
-9. A later, explicitly authorized board session (SSH, not serial-console
+8. A later, explicitly authorized board session (SSH, not serial-console
     work): kernel/DTB, `/proc/cmdline`, UART0 console, DDR operation —
     none attempted yet.
 
