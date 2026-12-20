@@ -1,20 +1,30 @@
 # Spade workspace and simulation path
 
 The repository root is the Swim project, and the Spade sources live under
-`src/` (today `src/main.spade`). This is the project-owned workspace for the
-Spade implementation of the core that will eventually occupy the core-slot
-interface documented in [`core-slot-v0.md`](core-slot-v0.md). It is
-deliberately at the beginning of the learning path: the current
-`ingrid_spade_core` entity is an inactive shell with the agreed slot-facing
-ports, not a processor or a functional memory client.
+`src/` (today `src/main.spade`). The `ingrid_spade_core` entity is an
+inactive shell with a single Avalon-MM host for instruction fetches and
+data accesses. Its three interrupt inputs are level signals.
 
-The shell keeps the interface visible in generated SystemVerilog and gives
-the project a repeatable compiler and simulation path before core behavior is
-added. It deasserts both request channels and accepts responses whenever reset
-is low. The initial address profile is 32 bits; instruction responses are 32
-bits, data responses and data requests are 64 bits, and interrupt inputs are
-three level signals. Keep the port names and widths aligned with
-`docs/core-slot-v0.md` as the implementation grows.
+## Avalon-MM host
+
+The port prefix is `avm_`. The host has a 32-bit byte address, 64-bit
+read and write data, and eight byte enables. Use one command at a time
+and `waitrequestAllowance=0`. A command transfers on the rising edge
+where `read` or `write` is asserted and `waitrequest` is low. Hold the
+command and payload together while stalled. Sample each read result when
+`readdatavalid` is high. The profile uses single beats and has no separate
+write response.
+
+The 64-bit host drives an 8-byte-aligned bus address. Byte enables select
+the desired lanes on stores and subword reads. For a 32-bit instruction
+fetch, use the PC's bit 2 to select the low or high half of the 64-bit
+read result. When implementing the core, retain whether each outstanding
+read is a fetch or a load so the result reaches the right consumer.
+
+The host can connect through Platform Designer to the core-facing agent
+of [the shared RAM wrapper](11-dpram.md#shared-avalon-mm-ram). Its other
+agent gives the HPS access to the same bytes. With the current shell,
+`avm_read` and `avm_write` are always low.
 
 ## Project layout
 
@@ -96,13 +106,7 @@ cleanup: the next ingrid command regenerates `build/build.ninja` from
 ## Verification scope
 
 `sim/test/test_ingrid_spade_core.py` checks that the generated module has the
-expected ports, keeps requests and payloads idle, and changes response-ready
-only with reset. A passing test confirms the Spade-to-SystemVerilog,
-Bender-to-Cocotb integration and the shell's port contract. It does not
-verify instruction execution, CSRs, traps, memory timing, interrupts inside
-the core, synthesis, timing closure, or FPGA behavior.
-
-When replacing the shell, keep this target as a contract smoke and add
-behavioral Cocotb tests for each implemented feature. The first core feature
-can be a counter or a deliberately small transaction experiment; it does not
-need to implement an ISA before it can use this build path.
+expected Avalon-MM ports and keeps commands and payloads idle. A passing
+test confirms the Spade-to-SystemVerilog, Bender-to-Cocotb integration
+and the shell's port contract. The RAM wrapper's Cocotb suite exercises
+actual memory transactions independently of the idle shell.
