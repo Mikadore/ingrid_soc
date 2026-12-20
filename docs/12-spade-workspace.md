@@ -31,13 +31,14 @@ list for the generated SystemVerilog, then the existing Cocotb runner builds
 and runs the requested simulator. The Spade suite is opt-in and does not add
 the shell to the default smoke suite.
 
-## Editor integration
+## Editor workspace
 
-The repository's `.vscode/settings.json` starts the Spade LSP through
-`.vscode/spade_lsp_proxy.py`. The proxy runs Swim from `src/spade` and adjusts
-the LSP initialize root URI to that project directory. This lets the language
-server find the nested `swim.toml` when the repository root is opened normally
-in VS Code Insiders.
+For project-aware Spade LSP support, open
+[`ingrid_spade.code-workspace`](../ingrid_spade.code-workspace). It lists
+`src/spade` first so the language server uses the Swim project directory as
+its root, while keeping the repository available as a second workspace folder.
+Opening the repository folder alone gives the language server the repository
+root, which does not match the nested Swim project.
 
 ## Commands
 
