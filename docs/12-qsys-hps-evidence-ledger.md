@@ -1,0 +1,240 @@
+# Qsys/HPS revision one: evidence ledger and GUI work plan
+
+Status: **read-only inspection complete; `qsys-hps-revision-1` remains blocked.**
+This note supersedes the *file-derived* rows of
+[docs/10](10-platform-designer-baseline.md) with values re-verified directly
+from the external GHRD copies on 2026-12-20. Nothing has been edited,
+saved, or generated in either external copy. No board programming or SD
+write has been performed.
+
+## 1. Evidence table
+
+Legend: confidence H = read directly from file/tool output this session;
+M = file evidence, not yet cross-checked in the GUI; L = claimed by an
+older doc only.
+
+| # | Item | Value | Source (exact) | Timestamp / revision | Conf. | Unresolved |
+|---|------|-------|----------------|---------------------|-------|------------|
+| 1 | GHRD original (preserved) | `/home/mikadore/Documents/ingrid/ghrd-ignore-partitions-test-2026-12-19/` | directory listing | dir mtime 2026-12-19 09:08 | H | — |
+| 2 | GHRD working copy | `/home/mikadore/Documents/ingrid/ghrd-ignore-partitions-test-2026-12-19-ingrid-working-copy/` | directory listing; contains `.qsys_edit/` (GUI was opened 2026-12-20 01:00–01:46) | — | H | GUI session state unknown (dirty title seen in docs/10; `.qsys` still byte-identical) |
+| 3 | Project identity | `PROJECT_REVISION = "DE10_NANO_SoC_GHRD"`, QPF `DATE = "17:14:54 March 04, 2015"`, `QUARTUS_VERSION = "14.1"` | `DE10_NANO_SoC_GHRD.qpf` | 2015-03-04 (QPF never regenerated) | H | QPF date is the original GHRD project file; QSF/Qsys are newer |
+| 4 | Board variant / device | FAMILY "Cyclone V", `5CSEBA6U23I7` | QSF lines 5–6 | QSF mtime 2026-12-19 08:48 | H | — |
+| 5 | Quartus release | `Version 25.1std.0 Build 1129 10/21/2025 SC Lite Edition` | `quartus_sh --version` on the installed tree **and** fitter log header | installed at `/var/home/mikadore/altera_lite/25.1std/quartus` | H | docs/10 called it "Standard"; the product string self-identifies as `25.1std.0 … Lite Edition`. Record the verbatim string; treat the edition word as an open labeling question |
+| 6 | Top-level entity | `TOP_LEVEL_ENTITY = "DE10_NANO_SoC_GHRD"` | QSF line 7 | — | H | **Source-list discrepancy stands**: QSF `VERILOG_FILE` lists only `ip/intr_capturer/intr_capturer.v`, `ip/edge_detect/altera_edge_detector.v`, `ip/debounce/debounce.v`; QIPs are `ip/altsource_probe/hps_reset.qip`, `soc_system/synthesis/soc_system.qip`. `DE10_NANO_SoC_GHRD.v` is not referenced. Why the original compile resolved it is unknown |
+| 7 | HPS IP component identity | instance `hps_0`, kind **`altera_hps`**, version **25.1** | `soc_system.qsys` module header; confirmed in `soc_system.sopcinfo` (`<module name="hps_0" kind="altera_hps" version="25.1" path="hps_0">`) | `.qsys` 2026-12-19 08:11, 50,865 B, SHA-256 `fa6c6397…640c`, byte-identical in original and working copy; `.sopcinfo` 08:12 | H | — |
+| 8 | Saved-system components (all v25.1) | `clk_0` (clock_source), `hps_0` (altera_hps), `mm_bridge_0` (altera_avalon_mm_bridge), `sysid_qsys`, `jtag_uart`, `led_pio`, `dipsw_pio`, `button_pio` (altera_avalon_pio), `ILC` (interrupt_latency_counter), `fpga_only_master`, `hps_only_master`, `f2sdram_only_master` (altera_jtag_avalon_master) | `soc_system.qsys` | 08:11 | H | — |
+| 9 | DDR geometry | `MEM_DQ_WIDTH=32`, `MEM_ROW_ADDR_WIDTH=15`, `MEM_COL_ADDR_WIDTH=10`, `MEM_BANKADDR_WIDTH=3`, `MEM_CS_WIDTH=1`, `MEM_CK_WIDTH=1` | `soc_system.qsys` hps_0 parameters | 08:11 | H | Physical part unknown: `MEM_DEVICE=MISSING_MODEL`, `MEM_VENDOR=Other` (docs/10, GUI-confirmed). Not to be inferred |
+| 10 | DDR I/O standard | `SSTL-15 CLASS I` on all `HPS_DDR3_*` pins | QSF `set_instance_assignment … -tag __hps_sdram_p0` | 08:48 | H | Board-specific trace delays/skew: Altera defaults in use (docs/10) — not DE10-Nano-measured |
+| 11 | Bridge enables/widths | `S2F_Width=2` (64-bit H2F AXI), `LWH2F_Enable=true` (32-bit lw), `F2S_Width=2` (64-bit F2H), `F2SDRAM_Width=256` (one F2SDRAM0 port) | `soc_system.qsys` hps_0 parameters | 08:11 | H | GUI re-check of widths planned (step 4 below) |
+| 12 | Current bridge connections | `hps_0.h2f_lw_axi_master → mm_bridge_0.s0`; `mm_bridge_0.m0 → sysid_qsys/jtag_uart/led_pio/dipsw_pio/button_pio/ILC`. **No connection from `hps_0.h2f_axi_master`.** `hps_only_master.master → hps_0.f2h_axi_slave`; `f2sdram_only_master.master → hps_0.f2h_sdram0_data` (JTAG debug paths) | `soc_system.qsys` connections | 08:11 | H | Full-H2F reach into fabric: currently **none** — any Ingrid fabric attach starts from `mm_bridge_0.m0` or a new connection from `h2f_axi_master` |
+| 13 | Fabric bridge window | lw H2F: HPS-side `0xff200000` span `0x200000` (DTS bridge node `axi_h2f_lw`); full H2F `0xc0000000` span `0x20000000` (`axi_h2f`); Qsys-side `mm_bridge_0` `SYSINFO_ADDR_WIDTH=18` = **256 KiB** fabric window, `DATA_WIDTH=32`, `MAX_BURST_SIZE=1`, `USE_RESPONSE=0`, `USE_AUTO_ADDRESS_WIDTH=1` | `soc_system.dts` lines 93–98 (stale export); `soc_system.qsys` mm_bridge_0 params | DTS 2026-12-19 **07:44 (stale, predates 08:11 qsys)**; qsys 08:11 | M | F2H AXI slave address span: not present in the DTS; needs GUI observation (step 5) |
+| 14 | Decoded peripheral addresses (stale DTS, consistent with qsys auto-address) | sysid `0xff201000` (8 B); jtag_uart `0xff202000` (8 B); led_pio `0xff203000` (16 B, width 7); dipsw_pio `0xff204000` (16 B); button_pio `0xff205000` (16 B); ILC `0xff230000` (0x100) | `soc_system.dts` reg properties | 07:44 (stale) | M | Re-derive from the live Address Map in Platform Designer (step 4), not from the stale DTS |
+| 15 | Interrupts fabric→HPS | `F2SINTERRUPT_Enable=true`; on `f2h_irq0`: `dipsw_pio` irqNumber **0**, `button_pio` **1**, `jtag_uart` **2** (GIC 40/41/42 in stale DTS); `ILC.irq` taps all three senders; `f2h_irq1` has **no connections** | `soc_system.qsys` interrupt connections (`irqNumber` params) | 08:11 | H | `f2h_irq1` availability for a new peripheral: confirm in the HPS interrupt settings page (step 6) |
+| 16 | Interrupts HPS→fabric | all `S2FINTERRUPT_*_Enable=false`, incl. `FPGAMANAGER` | `soc_system.qsys` hps_0 parameters | 08:11 | H | none — keep disabled |
+| 17 | HPS output clock to fabric | `S2FCLK_USER0CLK_Enable=false` → **`h2f_user0_clock` is NOT enabled** (settles the docs/10 open item); `S2FCLK_USER2CLK=4`, `S2FCLK_USER2CLK_Enable=false` | `soc_system.qsys` hps_0 parameters | 08:11 | H | The `S2FCLK_USER2CLK=4` vs U-Boot `S2FUSER2CLK_CNT=5` mismatch noted in docs/10: parameter value matches the handoff side; significance still open |
+| 18 | Reset routing | `F2SCLK_COLDRST/WARMRST/DBGRST_Enable=true` (FPGA→HPS reset requests enabled); `S2FCLK_COLDRST_Enable=false` (no dedicated HPS→FPGA cold-reset output); top-level: `hps_fpga_reset_n` net driven by `hps_0_h2f_reset_reset_n`, feeds `soc_system` reset and the JTAG reset pulse logic | `soc_system.qsys` params; `DE10_NANO_SoC_GHRD.v` lines 92, 193 | 08:11 / 07:44 | H | Reset behavior never tested on a board (docs/10) |
+| 19 | Fabric clock | `clk_0` 50 MHz → `f2h_axi_clock`, `f2h_sdram0_clock`, `h2f_axi_clock`, `h2f_lw_axi_clock` and all fabric slaves; top-level `clk_clk = FPGA_CLK1_50` (PIN_V11, 3.3-V LVTTL) | `soc_system.qsys` connections; QSF lines 14/17; top-level line 113 | 08:11 / 08:48 | M | 50 MHz board oscillator is settled repo knowledge (docs/06); GUI re-check of clk_0 frequency planned (step 3) |
+| 20 | HPS handoff | `hps_isw_handoff/soc_system_hps_0/` written by fitter | file timestamps (emif.xml, hps.xml, sequencer_*) | 2026-12-19 09:08:46 | M | Pairing with source-built U-Boot SPL/QTS not verified (docs/10 items 2) |
+| 21 | Compile evidence | Fitter **Successful** for 5CSEBA6U23I7, 2,791 ALMs (7%); critical warnings 169085 (72/172 pins no exact location) and 174073 (`HPS_DDR3_RZQ`); assembler 0 errors, warning 11713 (preloader update request) | `quartus-fit.log`, `quartus-asm.log` | 2026-12-19 09:08 | H | Report provenance points at the *original* path; working-copy compilability unproven (row 6) |
+| 22 | Repo build path | `platform-generate` target exists and is **blocked** on decision `qsys-hps-revision-1`; planned command `qsys-script --script=hps_minimal.tcl --qsys-dir=build && qsys-generate build/hps_minimal --synthesis=verilog`; headless tools confirmed present at `…/25.1std/quartus/sopc_builder/bin/` (`qsys-script`, `qsys-generate`, `qsys-edit`) | `uv run ingrid graph soc`; installed tree listing | 2026-12-20 | H | `platform/hps_minimal.tcl` is a skeleton with a known-wrong placeholder component name (`altera_arria10_hps`); the real name from the GHRD is `altera_hps` (row 7) |
+
+### Memory path analysis (ingrid_dpram → HPS)
+
+Facts observed:
+
+- `ingrid_dpram` (`src/rtl/ingrid/ingrid_dpram.sv`) is a raw dual-port RAM:
+  `a_*`/`b_*` ports with `en/addr/wen/byte_en/wdata/rdata`, 1-cycle
+  registered reads, byte lanes, no reset, no Avalon anything
+  (docs/11 port contract).
+- The only HPS→fabric path in the saved system is
+  `hps_0.h2f_lw_axi_master → mm_bridge_0.s0`, a 32-bit Avalon-MM master
+  (`mm_bridge_0.m0`, single-beat `MAX_BURST_SIZE=1`, no response signaling)
+  in the `clk_0` 50 MHz domain.
+
+What the RAM needs to be an Avalon slave:
+
+- A **new SystemVerilog adapter** (planned, not implemented — docs/11
+  "Future HPS wrapper contract"): Avalon-MM slave on one side, `b_*` port
+  interface on the other. Single-beat transfers fit `MAX_BURST_SIZE=1`;
+  the 1-cycle read latency maps naturally onto Avalon pipelined reads with
+  `readdatavalid` (or waitrequest). Byte enables map directly to
+  `byte_en`. It must be registered as a Platform Designer component so
+  `mm_bridge_0.m0` can reach it and an address window is allocated inside
+  the existing 256 KiB lw window (a 256-word × 8 B RAM is 2 KiB — trivially
+  fits; the size is a design decision, not yet made).
+- Both RAM ports must stay in one clock domain (docs/11). The lw bridge is
+  clocked by `clk_0`, so an adapter in the `clk_0` domain needs **no CDC**
+  provided the core-side port A also runs on `clk_0`.
+
+Can conflicts occur between the core and HPS RAM ports? **Yes, by
+construction**: port A (core) and port B (HPS adapter) are independent
+interfaces. Platform Designer arbitrates multiple *Avalon masters* against
+one *Avalon slave* — it can arbitrate, e.g., `mm_bridge_0.m0` and
+`fpga_only_master` against the adapter's Avalon slave — but **it never sees
+port A** and therefore cannot arbitrate the A/B same-word write collision,
+which the dpram contract defines as undefined behavior.
+
+Where conflict handling belongs, based on the observed interfaces:
+
+- **In the fabric-side system wrapper that owns both RAM ports** (the
+  wrapper that instantiates `ingrid_dpram`, drives port A from the core
+  slot and port B from the Avalon adapter). This is exactly the docs/11
+  integration policy: core reset suppresses core-side writes; HPS loads
+  accepted only while the core is quiescent; core release waits for load
+  completion; observable hold/idle indication.
+- Not in Platform Designer, and not in the dpram itself (it has no reset
+  and defines no arbitration).
+- Consequence for the Qsys revision: the Platform Designer component must
+  expose the wrapper's *Avalon + quiescence-control* face, not the raw
+  RAM port B.
+
+## 2. GUI guide (the work you own)
+
+Ground rules for every session: work only in the **working copy**
+(`…-ingrid-working-copy/`); the original directory stays untouched. Inspect
+first; **do not save** (`File → Save` / Ctrl+S) or accept any upgrade prompt
+until we have compared the observation against this ledger. After each step,
+tell me the one observation requested; I will update the ledger row and give
+you the next step.
+
+### Step 1 — Project source list
+
+Open `DE10_NANO_SoC_GHRD.qpf` from the working copy in Quartus. In Project
+Navigator, switch to the **Files** view.
+
+**Ask me for:** the exact list of source files shown (names only, in order),
+and specifically whether `DE10_NANO_SoC_GHRD.v` appears. This settles ledger
+row 6 (source-list discrepancy) before any recompile of the working copy.
+
+### Step 2 — Open the system; capture migration state
+
+Double-click `soc_system.qsys` to open Platform Designer. Watch for any
+dialog (IP upgrade, migration, version mismatch) before the System Contents
+view appears, and note the window title (does it show `*` = unsaved?).
+
+**Ask me for:** any dialog text verbatim, the title-bar state, and the
+error/warning/info counts in the message pane. Components are already
+version 25.1, so I expect no upgrade prompt — if one appears, that is a new
+fact and we stop there.
+
+### Step 3 — System Contents: clock and HPS row
+
+In System Contents: (a) click `clk_0` and read its clock frequency;
+(b) click the `hps_0` row and read the component name/version shown in the
+detail pane.
+
+**Ask me for:** the `clk_0` frequency value and the exact HPS component
+label/version. This confirms rows 7 and 19 from the GUI side.
+
+### Step 4 — Address map (the authoritative one)
+
+With System Contents open, use the **Address Map** table (View → Address
+Map, or the Address Map tab). It shows each Avalon master and the base/span
+of every connected slave.
+
+**Ask me for:** the full row set under the `mm_bridge_0.m0` master (slave
+name, base, end/span), plus the row for `hps_only_master` and
+`f2sdram_only_master`. This replaces the stale-DTS addresses in row 14 with
+the live values and gives us the F2H span for row 13.
+
+### Step 5 — F2H AXI slave span
+
+Click the `hps_0.f2h_axi_slave` interface in System Contents and read its
+address width/span from the detail pane (and the Address Map row from step
+4 if present).
+
+**Ask me for:** the `f2h_axi_slave` span and its connected master. This
+closes the one address window we have no file evidence for.
+
+### Step 6 — HPS interrupt settings
+
+Double-click `hps_0` to open its parameter editor → **FPGA Interfaces**
+tab: record the bridge width fields (FPGA-to-HPS AXI, HPS-to-FPGA AXI,
+lightweight, F2SDRAM port width). Then the **Interrupts** section: check
+whether `f2h_irq0` and `f2h_irq1` are both listed as available receivers,
+and whether the editor shows the existing IRQ connections (dipsw 0, button
+1, juart 2).
+
+**Ask me for:** the four width values, and for `f2h_irq1`: is it present,
+unconnected, and does the GUI allow connecting a new sender to it? This
+settles rows 11 and 15.
+
+### Step 7 — Clocks page cross-check
+
+Still in the HPS editor: **HPS Clocks → Input Clocks** (EOSC1/EOSC2 = 25 MHz,
+both FPGA-to-HPS PLL reference checkboxes unchecked) and **Output Clocks**
+("Use default MPU clock frequency" checked; note whether any *user0/user2*
+clock enable is visible and checked).
+
+**Ask me for:** the user0-clock enable state as shown in the GUI. The saved
+Qsys says `S2FCLK_USER0CLK_Enable=false`; if the GUI shows it enabled, that
+is a discrepancy and we stop and compare before anything is saved.
+
+### Step 8 — Close without saving
+
+Close the HPS editor, then close Platform Designer. If it prompts to save
+changes, choose **No** (the title bar in docs/10 showed a dirty `*` with no
+intentional edits; we want to know if that recurs).
+
+**Ask me for:** whether the save prompt appeared, and whether the title bar
+showed `*` again before closing. If it did, we investigate the dirty-marker
+cause (docs/10's open item) before any future save.
+
+Steps 9+ (after review): the smallest Qsys revision (section 3) — a new
+component, one connection, one address allocation, one generation run. Only
+after you have reviewed the diff of the saved `.qsys`.
+
+## 3. Smallest reproducible revision (proposal — do not execute yet)
+
+Once steps 1–8 are reviewed, the smallest change that makes the dpram
+HPS-reachable, in the working copy:
+
+1. **Fabric wrapper first, outside Platform Designer**: an
+   `ingrid_dpram_hps_wrapper` in `src/rtl/ingrid/` that owns both ports of
+   one `ingrid_dpram` — port A to the core slot, port B to a new
+   Avalon-MM slave adapter, plus the quiescence/reset-suppression control
+   of docs/11 (wrapper owns conflict policy; verified by cocotb before any
+   Qsys work).
+2. **One Qsys addition**: register the wrapper as a Platform Designer
+   component; connect `mm_bridge_0.m0 → <wrapper>.avalon_slave`; let the
+   address map allocate its window inside the 256 KiB lw span (or pin an
+   offset we agree on). No IRQ, no new exports, no bridge changes in
+   revision one.
+3. **Reproducibility**: save the reviewed `soc_system.qsys` into the repo
+   (`platform/`) as the source of truth, and let the existing
+   `platform-generate` Ninja target run `qsys-script`/`qsys-generate` into
+   `build/` (headless tools confirmed installed, ledger row 22). The
+   skeleton `platform/hps_minimal.tcl` is replaced or retired only then.
+4. **Verification without a board**: `uv run pytest`, `uv run ingrid test`,
+   cocotb Avalon tests against the wrapper, and a Quartus compile of the
+   working copy (synthesis + fitter report review). Still not a board boot.
+
+## 4. Facts still needed before build/test
+
+1. Step-1 observation: why `DE10_NANO_SoC_GHRD.v` compiles without a QSF
+   source assignment (Project Navigator Files list; likely implicit
+   same-name discovery — must be understood, not assumed).
+2. Step-2 observation: whether 25.1 shows any IP upgrade/migration prompt.
+3. Step-4/5 observations: live address map including the `f2h_axi_slave`
+   span (no file evidence exists).
+4. Step-6 observation: `f2h_irq1` availability for a future peripheral.
+5. Step-7 observation: GUI state of the user0 clock enable vs the saved
+   `S2FCLK_USER0CLK_Enable=false`.
+6. The dirty-title (`soc_system.qsys*`) cause from docs/10.
+7. Physical DDR part on the DE10-Nano (board documentation; project says
+   `MISSING_MODEL`) and whether Altera-default board settings are acceptable
+   or DE10-Nano trace values are required.
+8. Regenerated handoff vs the source-built image's U-Boot SPL/QTS values
+   (docs/10 items 1–2) — after any generation.
+9. Device-tree path: the image DTB has all bridge nodes disabled and no
+   nodes for the candidate fabric peripherals; the Linux description for
+   the RAM window (UIO or driver) is not designed yet.
+10. dpram adapter decisions: data width (32 fits the lw bridge today), RAM
+    size/window, and the M10K inference / read-during-write mode choice
+    (docs/11: inference unverified on Quartus).
+11. A later, explicitly authorized board session (SSH, not serial-console
+    work): kernel/DTB, `/proc/cmdline`, UART0 console, DDR operation —
+    none attempted yet.
+
+`qsys-hps-revision-1` stays blocked until items 1–7 above are observed and
+the section-3 proposal is reviewed.
