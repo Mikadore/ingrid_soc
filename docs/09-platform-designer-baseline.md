@@ -23,9 +23,31 @@ regenerates them from the saved system. The current fitter wrote
 `hps_isw_handoff/soc_system_hps_0/` at 09:08. The fitter/assembler logs are
 from 09:08.
 
-The project has not been opened and confirmed in the GUI yet. File-derived
-values below are the starting ledger to compare against the HPS component
-editor and Platform Designer System Contents view.
+The project has now been opened in Platform Designer from the working copy.
+Only the initial, read-only System Contents view has been inspected; the HPS
+parameter pages and board-level pin assignments still need GUI review.
+File-derived values below remain the starting ledger for that review.
+
+The initial GUI view showed 0 errors, 1 warning, and 7 informational
+messages. The warning reads: “HPS model no longer supports simulation for
+HPS FPGA Bridges.” The HPS row still exposes the bridge interfaces in the
+design. This is a simulation-model limitation, not a message that the
+bridges are disabled or that synthesis/fit failed; the prior Quartus fit
+and assembly logs are separate compile evidence. It does mean we should not
+expect the built-in HPS model to simulate transactions through those
+bridges. Altera describes the Cyclone V HPS bridges as the hardware paths
+between HPS and FPGA masters/slaves in its [bridge guide](https://docs.altera.com/r/docs/683360/18.0/an-796-cyclone-v-and-arria-v-soc-device-design-guidelines/hps-fpga-bridges?contentId=3Vep1SW6J~fb9uGulcW8WQ).
+
+The GUI also shows both `f2h_irq0` and `f2h_irq1` as interrupt receiver
+interfaces with IRQ indices 0–31. The saved Qsys connection data uses
+`f2h_irq0` for the current PIO/JTAG UART interrupt connections and has no
+connection from `f2h_irq1`; its availability for a future peripheral still
+needs confirmation in the HPS interrupt settings. The remaining messages
+are informational: the PIO inputs are not driven by a simulation testbench,
+HPS PLL counter values are displayed, the JTAG UART clock should be at least
+twice board JTAG TCK, and the System ID is not auto-assigned while its
+timestamp updates at generation. No HDL generation was requested during
+this inspection.
 
 ## HPS configuration observed in the candidate
 
