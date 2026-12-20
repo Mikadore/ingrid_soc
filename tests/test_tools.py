@@ -6,10 +6,10 @@ from pathlib import Path
 
 import pytest
 
-from ingrid_soc.config.toml import load_tool_overrides
-from ingrid_soc.errors import ToolConfigError
-from ingrid_soc.tools.resolve import ToolInventory, ToolOrigin
-from ingrid_soc.tools.spec import TargetId, ToolId
+from pybuild.config.toml import load_tool_overrides
+from pybuild.errors import ToolConfigError
+from pybuild.tools.resolve import ToolInventory, ToolOrigin
+from pybuild.tools.spec import TargetId, ToolId
 
 
 class TestResolutionOrder:

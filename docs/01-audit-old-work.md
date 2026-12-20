@@ -1,7 +1,11 @@
-# 01 — Audit of previous work (`old-stuff/`)
+# 01 — Audit of previous work (archive removed)
 
 Audit date: 2026-12-18. Full detail was produced during the audit; this file is
-the durable summary. Nothing in `old-stuff/` was modified.
+the durable summary. At the audit time the previous iterations were kept
+locally in an `old-stuff/` archive (never committed); that archive has since
+been deleted from the working tree as part of the repository-layout refactor,
+so this document is now the record of what it contained. The audit itself was
+performed before removal and nothing in it depended on keeping the files.
 
 ## Projects inspected
 

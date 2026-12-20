@@ -14,7 +14,7 @@ de10-nano guide (checked live today — it is maintained, now referencing
 | FPGA fabric image | `.sof` → `.rbf` via `quartus_cpf` | **Yes** — always from the matching Quartus compile |
 | Platform Designer system | `qsys-script`/`qsys-generate` from Tcl in `platform/` | **Yes** — and its interface naming is what RTL must match |
 | IP simulation libs | `quartus/eda/sim_lib` compiled by Questa | **Yes** — recompile per Quartus version |
-| Userspace tooling (Zig) | `src/hps`, cross via Zig musl | **No** |
+| Userspace tooling (Zig) | `hps`, cross via Zig musl | **No** |
 
 Conclusion: the *only* things pinned to a Quartus release are the generated
 Platform Designer RTL/handoff, the fabric bitstream, and vendor sim libs.
@@ -67,7 +67,7 @@ the script survives kernel/U-Boot upgrades).
 - Expose the FPGA fabric's AXI4-Lite register block via a device tree overlay
   node (`compatible = "ingrid,ctrl-reg"`, reg = <bridge base, size>,
   interrupts for FPGA→HPS lines), driver = `uio_pdrv_genirq`.
-- Userspace (Zig, `src/hps`): the standalone `ingrid-hps` binary discovers
+- Userspace (Zig, `hps`): the standalone `ingrid-hps` binary discovers
   UIO devices and can print a dry-run map plan. Actual MMIO reads/writes and
   IRQ handling require the confirmed Platform Designer and device-tree
   contracts.
@@ -83,7 +83,7 @@ guide): MBR with one partition of type 0xa2 carrying `u-boot-with-spl.sfp`
 raw at its start, a FAT32 partition with `zImage`/DTB/`boot.scr`, and an
 ext4 rootfs.  U-Boot env sits at card offset 0x4400 (defconfig
 `CONFIG_ENV_OFFSET`), in the MBR gap.  Layout constants live in
-`src/ingrid_soc/config/image.py`; the build is
+`build.py`; the build is
 `uv run ingrid build sd-image` (docs/06).
 
 ## Zig cross-compilation (validated)
@@ -95,7 +95,7 @@ code is written against that API.
 
 ## HPS command-line tool (implemented, host-tested)
 
-`src/hps/main.zig` builds one `ingrid-hps` executable through the typed
+`hps/main.zig` builds one `ingrid-hps` executable through the typed
 Python/Ninja build system. Its structured command parser currently provides
 UIO discovery and a dry-run map plan. It does not access registers or program
 an FPGA. It discovers UIO devices through sysfs instead of assuming

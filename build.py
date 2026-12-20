@@ -1,0 +1,461 @@
+"""The ingrid SoC project description -- the authoritative build entry point.
+
+This file plays the same role as a FuseSoC core file (or an EDAM-producing
+script): it declares *what this project is made of*.  The reusable build
+machinery lives in ``pybuild`` (the ``ingrid`` CLI, typed schema, tool
+discovery, the generated-Ninja model/emitter, the cocotb runner); the
+relationship is one-directional and explicit:
+
+    build.py  --imports schema from-->  pybuild
+    pybuild.config.project.load_project(root)  --executes-->  build.py
+
+``load_project`` imports this file and calls ``project(root)``; every build
+command, generated Ninja edge, and simulation consumes that single
+instance.  Nothing in pybuild duplicates the values below, so this file is
+the single source of truth for the project description:
+
+- board facts, RTL filesets (Bender targets + ordered sources),
+- the local register map (generated to SystemVerilog + C by ``pybuild.mapgen``),
+- the cocotb DUT/test mapping (including the expected-failure boundary case),
+- the root Swim/Spade project, RV32 firmware, Zig HPS tool,
+- Quartus/Platform Designer flows, Linux/U-Boot pins, the SD-image layout,
+- the pinned source checkouts (U-Boot, Linux) and open build decisions.
+
+Everything declared here is backed by repository files or verified pins
+(docs/01..12); unresolved items are explicit decisions in
+``pybuild.config.decisions``, never invented defaults.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path, PurePosixPath
+
+from pybuild.config.board import BoardConfig, HpsConfig
+from pybuild.config.decisions import ALL_DECISIONS
+from pybuild.config.filesets import FileSet
+from pybuild.config.image import (
+    BootConfig,
+    DebianPin,
+    ImageConfig,
+    ImageLayout,
+    PackageList,
+    PartitionSpec,
+)
+from pybuild.config.image import PartitionType
+from pybuild.config.maps import MapsConfig, MemoryRegionSpec, RegisterSpec
+from pybuild.config.project import (
+    HelloConfig,
+    HpsToolConfig,
+    LinuxFlowConfig,
+    PlatformDesignerConfig,
+    ProjectConfig,
+    QuartusFlowConfig,
+    SimConfig,
+    SpadeConfig,
+    SdImageConfig,
+)
+from pybuild.config.sources import SourceCheckout, commit_ref
+
+_P = PurePosixPath
+
+
+def project(root: Path) -> ProjectConfig:
+    """Return the project description bound to the checkout at ``root``.
+
+    The only callable pybuild consumes from this file (see
+    :func:`pybuild.config.project.load_build_description`).
+    """
+
+    # --------------------------------------------------------------------
+    # Board (Terasic DE10-Nano, Cyclone V SoC)
+    # --------------------------------------------------------------------
+    board = BoardConfig(
+        name="DE10-Nano",
+        fpga_family="Cyclone V",
+        fpga_device="5CSEBA6U23I7",
+        input_clock_mhz=50.0,  # quartus/de10_nano.sdc + platform/hps_minimal.tcl
+        hps=HpsConfig(
+            cpu="dual-core ARM Cortex-A9",
+            ddr="on-package HPS DDR (Cyclone V SoC)",
+            # Planned FPGA-facing interfaces listed in platform/hps_minimal.tcl.
+            planned_interfaces=(
+                "h2f_lw_axi_master",
+                "h2f_axi_master",
+                "f2h_axi_slave",
+                "f2sdram",
+                "h2f_user0_clk",
+                "h2f_rst_n",
+                "f2h_irq0",
+            ),
+        ),
+    )
+
+    # --------------------------------------------------------------------
+    # RTL filesets (repo-relative, order matters: packages first).
+    # --------------------------------------------------------------------
+    filesets = {
+        # cocotb smoke-test DUTs -- minimal per-test filesets.
+        "smoke_blinky": FileSet(
+            "smoke_blinky",
+            "counter/LED smoke DUT (Verilator+cocotb)",
+            (_P("rtl/smoke_blinky.sv"),),
+        ),
+        "smoke_axil_periph": FileSet(
+            "smoke_axil_periph",
+            "AXI4-Lite register block DUT (ID/SCRATCH/COUNT/CTRL)",
+            (_P("build/generated/smoke_axil_regs_pkg.sv"), _P("rtl/smoke_axil_periph.sv")),
+        ),
+        "smoke_axi_mem": FileSet(
+            "smoke_axi_mem",
+            "AXI4 slave RAM DUT (W-backpressure, variable R latency)",
+            (_P("rtl/smoke_axi_mem.sv"),),
+        ),
+        "avalon_mm_fixture": FileSet(
+            "avalon_mm_fixture",
+            "handwritten portable Avalon-MM test fixture (not generated vendor IP)",
+            (_P("rtl/avalon_mm_fixture.sv"),),
+        ),
+        # Quartus smoke design (quartus/scripts/create_project.tcl).
+        "de10_nano_blinky": FileSet(
+            "de10_nano_blinky",
+            "board-facing top + counter for the DE10-Nano fabric (Quartus smoke design)",
+            (_P("rtl/smoke_blinky.sv"), _P("rtl/de10_nano_blinky.sv")),
+        ),
+        # Portable byte-enabled true dual-port RAM (focused cocotb DUT).
+        "ingrid_dpram": FileSet(
+            "ingrid_dpram",
+            "true dual-port byte-enabled RAM, portable inferred (docs/11-dpram.md)",
+            (_P("rtl/ingrid/ingrid_dpram.sv"),),
+            "ingrid_dpram",
+        ),
+        # Generated Spade core-shell HDL, built by Swim before Bender emits its flist.
+        "ingrid_spade_core": FileSet(
+            "ingrid_spade_core",
+            "generated inactive Spade core shell for the v0 slot contract",
+            (_P("build/spade.sv"),),
+            "ingrid_spade_core",
+        ),
+        # Assembled RV64 core (rtl/ingrid/README.md): pkg must come first.
+        "ingrid_core": FileSet(
+            "ingrid_core",
+            "RV64I core -- lint order: package before use",
+            tuple(
+                _P(f"rtl/ingrid/{name}")
+                for name in (
+                    "ingrid_pkg.sv",
+                    "ingrid_alu.sv",
+                    "ingrid_regfile.sv",
+                    "ingrid_fetch.sv",
+                    "ingrid_branch.sv",
+                    "ingrid_decode.sv",
+                )
+            )
+            + (
+                _P("rtl/ingrid/ingrid_dpram.sv"),
+                _P("rtl/ingrid/ingrid_memory.sv"),
+                _P("rtl/ingrid/ingrid_core.sv"),
+            ),
+            "rv64_core",
+        ),
+        "ingrid_memory": FileSet(
+            "ingrid_memory",
+            "XLEN-wide portable RAM subsystem (pkg + dpram + wrapper)",
+            (
+                _P("rtl/ingrid/ingrid_pkg.sv"),
+                _P("rtl/ingrid/ingrid_dpram.sv"),
+                _P("rtl/ingrid/ingrid_memory.sv"),
+            ),
+            "rv64_memory",
+        ),
+        "ingrid_core_slot": FileSet(
+            "ingrid_core_slot",
+            "core-slot v0 RAM-backed reference endpoint (dpram before endpoint)",
+            (_P("rtl/ingrid/ingrid_dpram.sv"), _P("rtl/ingrid/ingrid_core_slot.sv")),
+            "ingrid_core_slot",
+        ),
+        "ingrid_alu": FileSet(
+            "ingrid_alu",
+            "RV64I ALU unit verification",
+            (_P("rtl/ingrid/ingrid_pkg.sv"), _P("rtl/ingrid/ingrid_alu.sv")),
+            "rv64_alu",
+        ),
+        "ingrid_decode": FileSet(
+            "ingrid_decode",
+            "RV64I decoder unit verification",
+            (_P("rtl/ingrid/ingrid_pkg.sv"), _P("rtl/ingrid/ingrid_decode.sv")),
+            "rv64_decode",
+        ),
+    }
+
+    # --------------------------------------------------------------------
+    # Local register map (generated views; local offsets only -- no HPS
+    # physical base, bridge map, or IRQ is invented while QSys revision
+    # one is unresolved).
+    # --------------------------------------------------------------------
+    maps = MapsConfig(
+        region=MemoryRegionSpec(
+            name="SMOKE_AXIL",
+            base=0x0,  # local peripheral offset; not an HPS/global address
+            size_bytes=0x10,
+            address_width=4,
+        ),
+        registers=(
+            RegisterSpec("ID", 0x00, "ro", 0x4E675244),
+            RegisterSpec("SCRATCH", 0x04, "rw"),
+            RegisterSpec("COUNT", 0x08, "ro"),
+            RegisterSpec("CTRL", 0x0C, "rw"),
+        ),
+    )
+
+    # --------------------------------------------------------------------
+    # cocotb benches (sim/test/<module>.py, DUTs match fileset names).
+    # --------------------------------------------------------------------
+    sim = SimConfig(
+        tests=(
+            ("test_smoke_blinky", "smoke_blinky"),
+            ("test_smoke_axil", "smoke_axil_periph"),
+            ("test_smoke_axi_mem", "smoke_axi_mem"),
+            ("test_avalon_mm_fixture", "avalon_mm_fixture"),
+            ("test_rv64_alu", "ingrid_alu"),
+            ("test_rv64_decode", "ingrid_decode"),
+            ("test_ingrid_dpram", "ingrid_dpram"),
+            ("test_ingrid_core_slot", "ingrid_core_slot"),
+        ),
+        # Expected-failure runs: conditions the RTL boundary check must flag
+        # (the RAM's same-word cross-port write collision). See docs/11.
+        expected_failures=(
+            ("test_ingrid_dpram_collision", "ingrid_dpram"),
+        ),
+        spade_test_module="test_ingrid_spade_core",
+        test_package="sim.test",
+        test_dir=_P("sim/test"),
+    )
+
+    # --------------------------------------------------------------------
+    # Root Swim/Spade project (spade sources under src/, output build/spade.sv).
+    # --------------------------------------------------------------------
+    spade = SpadeConfig(
+        project_dir=_P("."),
+        swim_config=_P("swim.toml"),
+        compiler_lock=_P("swim.lock"),
+        sources=(_P("src/main.spade"),),
+        generated_verilog=_P("build/spade.sv"),
+        top="ingrid_spade_core",
+    )
+
+    # --------------------------------------------------------------------
+    # RV32 bare-metal firmware (sw/hello; flags preserved from build.sh).
+    # --------------------------------------------------------------------
+    hello = HelloConfig(
+        src_dir=_P("sw/hello"),
+        sources=(_P("sw/hello/start.S"), _P("sw/hello/main.c")),
+        linker_script=_P("sw/hello/link.ld"),
+        build_dir=_P("sw/hello/build"),
+        march="rv32i_zicsr",
+        mabi="ilp32",
+        cflags=(
+            "-O2",
+            "-ffreestanding",
+            "-fno-builtin",
+            "-nostdlib",
+            "-Wall",
+            "-Wextra",
+            "-g",
+            "-mcmodel=medany",
+            "-ffunction-sections",
+            "-fdata-sections",
+        ),
+        ldflags=("-Wl,--gc-sections,--no-warn-rwx-segments",),
+        hex_base="0x80000000",  # sw/tools/bin2hex.py --base
+        bin2hex=_P("sw/tools/bin2hex.py"),
+    )
+
+    # --------------------------------------------------------------------
+    # Zig HPS userspace tool (hps/, cross-built for the Cortex-A9).
+    # --------------------------------------------------------------------
+    hps = HpsToolConfig(
+        source=_P("hps/main.zig"),
+        target="arm-linux-gnueabihf",
+        mcpu="cortex_a9",
+        optimize="ReleaseSmall",
+        out=_P("build/hps/ingrid-hps"),
+        test_stamp=_P("build/test/hps-zig.stamp"),
+    )
+
+    # --------------------------------------------------------------------
+    # Quartus smoke flow + (blocked) Platform Designer generation.
+    # --------------------------------------------------------------------
+    quartus = QuartusFlowConfig(
+        project_name="ingrid_smoke",
+        top_level="de10_nano_blinky",
+        project_script=_P("quartus/scripts/create_project.tcl"),
+        pins_script=_P("quartus/de10_nano_pins.tcl"),
+        sdc=_P("quartus/de10_nano.sdc"),
+        build_dir=_P("quartus/build"),
+        fileset="de10_nano_blinky",
+        command_dir=_P("quartus"),  # Tcl paths are relative to quartus/
+    )
+    platform = PlatformDesignerConfig(
+        script=_P("platform/hps_minimal.tcl"),
+        system_name="hps_minimal",
+        command_dir=_P("platform"),
+        build_dir=_P("platform/build"),
+    )
+
+    # --------------------------------------------------------------------
+    # U-Boot/Linux source builds (all pins resolved; sources below).
+    # --------------------------------------------------------------------
+    linux = LinuxFlowConfig(
+        uboot_defconfig="socfpga_de10_nano_defconfig",
+        uboot_target="u-boot-with-spl.sfp",
+        uboot_config_fragment=_P("image/uboot-fragment.config"),
+        uboot_source_patch=_P("image/uboot-fix-dead-socfpga-guard.patch"),
+        cross_prefix="arm-linux-gnueabihf-",  # provided by the container
+        kernel_defconfig="socfpga_defconfig",
+        kernel_config_fragment=_P("image/kernel-fragment.config"),
+        kernel_dtb="socfpga_cyclone5_de10nano.dtb",  # kernel-built name
+        uboot_build_dir=_P("build/uboot"),
+        kernel_build_dir=_P("build/linux"),
+        modules_dir=_P("build/rootfs/modules"),  # staging
+    )
+
+    # --------------------------------------------------------------------
+    # Source-built SD image (pinned Debian snapshot; verified pins).
+    # --------------------------------------------------------------------
+    image = ImageConfig(
+        layout=ImageLayout(
+            label="dos",  # the BootROM parses an MBR, not GPT
+            image_size_mib=4096,
+            partitions=(
+                PartitionSpec(
+                    1, PartitionType.A2, 4, "raw",
+                    "raw SPL+U-Boot boot image for the SoC BootROM (u-boot-with-spl.sfp)",
+                ),
+                PartitionSpec(
+                    2, PartitionType.FAT32_LBA, 128, "vfat",
+                    "boot files: zImage, DTB, boot.scr (U-Boot distro scan order: after p1)",
+                ),
+                PartitionSpec(
+                    3, PartitionType.LINUX, 0, "ext4",  # 0 = remainder of the image
+                    "Debian rootfs",
+                ),
+            ),
+            # U-Boot v2026.07 CONFIG_ENV_OFFSET: inside the MBR gap, so p1
+            # must not start before sector 2048.
+            uboot_env_offset=0x4400,
+        ),
+        # Verified: snapshot.debian.org run with dists/trixie/Release ->
+        # Debian 13.8, armhf in Architectures.
+        debian=DebianPin(
+            codename="trixie",
+            release_version="13.8",
+            snapshot_timestamp="20261218T204649Z",
+            components=("main", "contrib", "non-free-firmware"),
+            runtime_suite="trixie",
+            runtime_mirror="https://deb.debian.org/debian",
+        ),
+        # Explicit, minimal headless Debian selection (auditable from this
+        # description alone).
+        packages=PackageList(
+            essential=True,
+            packages=(
+                # PID 1 + boot chain (the board boots straight into the rootfs)
+                "systemd-sysv",
+                # Debian 13 no longer includes login in its Essential package
+                # closure. systemd's agetty starts the prompt, then execs
+                # /usr/bin/login.
+                "login",
+                # headless access: SSH + serial console
+                "openssh-server",
+                # package management on the running board; the image build
+                # itself is pinned separately to the Debian snapshot above.
+                "apt",
+                # Debian 13 splits this resolver out of the systemd Essential
+                # closure. networkd supplies DHCP DNS to resolved, which
+                # serves /etc/resolv.conf.
+                "systemd-resolved",
+                # Runtime APT sources use HTTPS; install Debian's trust store
+                # explicitly.
+                "ca-certificates",
+                # networking
+                "iproute2",
+                "iputils-ping",
+                # boot maintenance
+                "kmod",  # modprobe/depmod on the target
+                "e2fsprogs",  # fsck for the ext4 rootfs
+                # grow p3 to the actual SD-card size on first boot; resize2fs
+                # then makes the newly available ext4 capacity usable.
+                "cloud-guest-utils",
+                # FPGA bring-up tools (devmem/hexdump via busybox, I2C, DT
+                # overlays)
+                "busybox",
+                "i2c-tools",
+                "device-tree-compiler",
+                "u-boot-tools",  # mkimage on the target for overlay/script work
+                # usability
+                "less",
+            ),
+        ),
+        boot=BootConfig(
+            hostname="ingrid-de10",
+            console="ttyS0,115200",  # DE10-Nano HPS UART0 (micro-USB)
+            root_device="/dev/mmcblk0p3",
+            boot_partition="0:2",  # mmc 0, MBR partition 2 (FAT)
+            # zImage must load in RAM's first 128 MiB for AUTO_ZRELADDR
+            kernel_addr="0x01000000",
+            fdt_addr="0x18000000",
+            kernel_image="zImage",
+            fdt_file="socfpga_cyclone5_de10nano.dtb",  # kernel-built DTB name
+            boot_script="boot.scr",
+        ),
+        container_name="ingrid-image",
+        containerfile=_P("toolchain/Containerfile.image"),
+        include_fpga_rbf=False,
+    )
+
+    # --------------------------------------------------------------------
+    # Pinned source checkouts (fetched only by `ingrid sources fetch`).
+    # --------------------------------------------------------------------
+    uboot = SourceCheckout(
+        name="uboot",
+        repo="https://github.com/u-boot/u-boot.git",
+        # Upstream v2026.07 tag, verified against the tag object. DE10-Nano
+        # support verified in-tree: configs/socfpga_de10_nano_defconfig,
+        # board/terasic/de10-nano/qts/*, arch/arm/dts/socfpga_cyclone5_de10_nano.dts.
+        ref=commit_ref("ece349ade2973e220f524ce59e59711cc919263f"),
+        tag="v2026.07",
+        dest=_P("build/src/u-boot"),
+        description="U-Boot + SPL for the DE10-Nano HPS (socfpga_de10_nano_defconfig)",
+    )
+    linux_source = SourceCheckout(
+        name="linux",
+        repo="https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git",
+        # Mainline stable v6.18.68 -- the current LTS point release on
+        # kernel.org at the time of pinning; verified via the stable
+        # repository (tag v6.18.68). The commit is the pin.
+        ref=commit_ref("a3c82e3f4eda6662daba4bc5b67b4078cc76aa60"),
+        tag="v6.18.68",
+        dest=_P("build/src/linux"),
+        description="Linux 6.18 LTS with mainline Cyclone V SoC support (socfpga_defconfig)",
+        mirror_env="INGRID_LINUX_MIRROR",
+        shallow=False,  # worktree from the local mirror carries full history
+    )
+
+    return ProjectConfig(
+        root=root,
+        name="ingrid_soc_reborn",
+        board=board,
+        filesets=filesets,
+        maps=maps,
+        lint_filesets=("ingrid_core", "ingrid_memory"),
+        quartus=quartus,
+        platform=platform,
+        sim=sim,
+        hello=hello,
+        hps=hps,
+        spade=spade,
+        linux=linux,
+        image=image,
+        sources=(uboot, linux_source),
+        decisions=ALL_DECISIONS,
+    )

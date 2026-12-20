@@ -69,13 +69,12 @@ def fake_repo(tmp_path: Path) -> Path:
         "ingrid_fetch",
         "ingrid_branch",
         "ingrid_decode",
+        "ingrid_dpram",
         "ingrid_memory",
         "ingrid_core",
         "ingrid_core_slot",
     ):
         _touch(root / "rtl" / "ingrid" / f"{name}.sv")
-    # The dual-port RAM already lives in the consolidated src/ layout.
-    _touch(root / "src" / "rtl" / "ingrid" / "ingrid_dpram.sv")
     for name in (
         "test_smoke_blinky",
         "test_smoke_axil",
@@ -87,21 +86,37 @@ def fake_repo(tmp_path: Path) -> Path:
         "test_ingrid_dpram_collision",
         "test_ingrid_core_slot",
     ):
-        _touch(root / "sim" / f"{name}.py", "# cocotb test module placeholder\n")
+        _touch(root / "sim" / "test" / f"{name}.py", "# cocotb test module placeholder\n")
     for name in ("start.S", "main.c", "link.ld"):
         _touch(root / "sw" / "hello" / name)
     _touch(root / "sw" / "tools" / "bin2hex.py", "#!/usr/bin/env python3\n")
-    _touch(root / "src" / "hps" / "main.zig")
+    _touch(root / "hps" / "main.zig")
     _touch(root / "quartus" / "scripts" / "create_project.tcl")
     _touch(root / "quartus" / "de10_nano_pins.tcl")
     _touch(root / "quartus" / "de10_nano.sdc")
     _touch(root / "platform" / "hps_minimal.tcl")
     _touch(root / "Bender.yml", "package:\n  name: fake-ingrid\n")
     _touch(root / "Bender.lock", "packages: {}\n")
-    _touch(root / "src" / "spade" / "swim.toml", 'name = "ingrid_spade"\n')
-    _touch(root / "src" / "spade" / "swim.lock", '[spade]\ncommit = "fixture"\n')
-    _touch(root / "src" / "spade" / "src" / "main.spade", "// fixture\n")
+    _touch(root / "swim.toml", 'name = "ingrid_spade"\n')
+    _touch(root / "swim.lock", '[spade]\ncommit = "fixture"\n')
+    _touch(root / "src" / "main.spade", "// fixture\n")
     _touch(root / "pyproject.toml", '[project]\nname = "ingrid-soc"\n')
+    # The fixture repo mirrors the real repository layout; reuse the real
+    # project description (single source of truth) rather than duplicating it.
+    _touch(
+        root / "build.py",
+        textwrap.dedent(f"""\
+            import importlib.util
+            from pathlib import Path
+
+            _real = Path({str(REPO_ROOT)!r}) / "build.py"
+            _spec = importlib.util.spec_from_file_location("ingrid_real_build", _real)
+            _mod = importlib.util.module_from_spec(_spec)
+            _spec.loader.exec_module(_mod)
+
+            project = _mod.project
+            """),
+    )
 
     # repo-local toolchains (xPack + Zig, matching the real layout)
     tc = root / "toolchain" / "riscv-none-elf-gcc-15.2.0-1" / "bin"
@@ -230,7 +245,7 @@ def podman_full_env(fake_bin: Path, fake_home: Path) -> dict[str, str]:
 
 @pytest.fixture
 def inventory_factory(fake_repo: Path):
-    from ingrid_soc.tools.resolve import ToolInventory
+    from pybuild.tools.resolve import ToolInventory
 
     def make(env: dict[str, str], cli: dict | None = None, file_ov: dict | None = None) -> ToolInventory:
         return ToolInventory(

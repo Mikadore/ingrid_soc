@@ -1,0 +1,1657 @@
+"""Generation of ``build/build.ninja`` from the typed configuration.
+
+The generator assembles typed :class:`NinjaEdge` records from the project
+configuration and the resolved tool inventory, renders them through
+:mod:`pybuild.ninja.emitter` and writes the manifest only when its
+content changed.  Blocked targets (missing tools, unresolved decisions,
+unfetched sources) are *reported*, never faked: they are excluded from the
+manifest until they become ready, and the CLI shows the exact blockers.
+
+Pools: licensed Questa runs and heavyweight Quartus synthesis each get a
+single-slot pool so concurrent invocations cannot fight over one license
+or one machine.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from collections.abc import Mapping
+from dataclasses import replace
+from pathlib import Path, PurePosixPath
+
+from pybuild import __version__
+from pybuild.config.decisions import DecisionId
+from pybuild.config.project import ProjectConfig
+from pybuild.ninja.emitter import render, shjoin, shq, write_if_changed
+from pybuild.ninja.model import (
+    Blocker,
+    BlockerKind,
+    GenerationResult,
+    NinjaAlias,
+    NinjaEdge,
+    NinjaManifest,
+    NinjaPool,
+    NinjaRule,
+    TargetResult,
+)
+from pybuild.tools.spec import TargetId, ToolId
+
+_P = PurePosixPath
+
+POOL_QUARTUS = "quartus"
+POOL_QUESTA = "questa"
+POOL_KBUILD = "kbuild"  # one O= tree per kernel/U-Boot: edges must not race
+
+# Simulation-only marker the ingrid_dpram boundary check prefixes to its
+# $error message when an unsupported cross-port same-word write collision
+# occurs (rtl/ingrid/ingrid_dpram.sv).  The expected-failure Ninja edges
+# grep the sim log for it; tests/test_config.py keeps the two sides in sync.
+DPRAM_COLLISION_MARKER = "INGRID_DPRAM_COLLISION"
+
+ALIAS_SOC = "soc"
+ALIAS_FIRMWARE = "firmware"
+ALIAS_LINT = "lint"
+ALIAS_BITSTREAM = "bitstream"
+ALIAS_RBF = "rbf"
+ALIAS_HELLO = "hello"
+ALIAS_HPS = "hps"
+ALIAS_TEST_HPS = "test-hps-zig"
+ALIAS_TEST_SMOKE_VERILATOR = "test-smoke-verilator"
+ALIAS_TEST_SMOKE_QUESTA = "test-smoke-questa"
+ALIAS_TEST_SW = "test-sw"
+
+
+def _missing_tool_blocker(inv, tool_id: ToolId, context: str) -> Blocker | None:
+    resolved = inv.resolve(tool_id)
+    if resolved.found:
+        return None
+    spec = resolved.spec
+    return Blocker(
+        kind=BlockerKind.MISSING_TOOL,
+        message=f"{spec.description} -- {context}",
+        remedy=spec.missing_hint,
+    )
+
+
+def _decision_blocker(project: ProjectConfig, decision_id: DecisionId, context: str) -> Blocker:
+    d = project.decision(decision_id)
+    return Blocker(
+        kind=BlockerKind.UNRESOLVED_DECISION,
+        message=f"{d.title} -- {context}",
+        remedy=(
+            f"Decide and pin it in the configuration (decision '{d.id.value}'). "
+            f"Recommendation: {d.recommendation} (see {d.docs})"
+        ),
+    )
+
+
+def _toolchain_sibling(inv, tool_id: ToolId, exe: str) -> Path | None:
+    """Resolve a sibling executable inside the same resolved toolchain."""
+    base = inv.resolve(tool_id).path
+    if base is None:
+        return None
+    cand = base.parent / exe
+    if cand.is_file() and os.access(cand, os.X_OK):
+        return cand
+    return None
+
+
+# ---------------------------------------------------------------------------
+# firmware: RV32 bare-metal hello
+# ---------------------------------------------------------------------------
+
+
+def _firmware(
+    project: ProjectConfig, inv
+) -> tuple[list[NinjaEdge], list[NinjaAlias], list[TargetResult]]:
+    edges: list[NinjaEdge] = []
+    aliases: list[NinjaAlias] = []
+    results: list[TargetResult] = []
+    gcc = inv.resolve(ToolId.RISCV_NONE_ELF_GCC)
+    python = inv.resolve(ToolId.PYTHON)
+    assert python.path is not None  # we are running in it
+    py = str(python.path)
+
+    cfg = project.hello
+    objcopy = _toolchain_sibling(inv, ToolId.RISCV_NONE_ELF_GCC, "riscv-none-elf-objcopy")
+    objdump = _toolchain_sibling(inv, ToolId.RISCV_NONE_ELF_GCC, "riscv-none-elf-objdump")
+
+    hello_blockers: list[Blocker] = []
+    if not gcc.found:
+        b = _missing_tool_blocker(inv, ToolId.RISCV_NONE_ELF_GCC, "required to build the RV32 bare-metal firmware")
+        assert b is not None
+        hello_blockers.append(b)
+    for sibling, name in ((objcopy, "riscv-none-elf-objcopy"), (objdump, "riscv-none-elf-objdump")):
+        if gcc.found and sibling is None:
+            hello_blockers.append(
+                Blocker(
+                    kind=BlockerKind.MISSING_TOOL,
+                    message=f"{name} not found next to {gcc.path} (incomplete toolchain)",
+                    remedy="Re-extract the pinned xPack toolchain into toolchain/ (docs/03).",
+                )
+            )
+
+    if gcc.found and objcopy is not None and objdump is not None and not hello_blockers:
+        cc = [str(gcc.path), *cfg.cc_args()]
+        start_o = cfg.build_dir / "start.o"
+        main_o = cfg.build_dir / "main.o"
+        edges.append(
+            NinjaEdge(
+                rule="RV32_COMPILE",
+                outputs=(start_o,),
+                inputs=(cfg.sources[0],),
+                command=shjoin([*cc, "-c", str(cfg.sources[0]), "-o", str(start_o)]),
+                description=f"RV32 compile {cfg.sources[0]}",
+            )
+        )
+        edges.append(
+            NinjaEdge(
+                rule="RV32_COMPILE",
+                outputs=(main_o,),
+                inputs=(cfg.sources[1],),
+                command=shjoin([*cc, "-c", str(cfg.sources[1]), "-o", str(main_o)]),
+                description=f"RV32 compile {cfg.sources[1]}",
+            )
+        )
+        edges.append(
+            NinjaEdge(
+                rule="RV32_LINK",
+                outputs=(cfg.elf,),
+                inputs=(start_o, main_o, cfg.linker_script),
+                command=shjoin([*cc, "-T", str(cfg.linker_script), *cfg.ldflags, str(start_o), str(main_o), "-o", str(cfg.elf)]),
+                description=f"RV32 link {cfg.elf}",
+            )
+        )
+        edges.append(
+            NinjaEdge(
+                rule="RV32_OBJDUMP",
+                outputs=(cfg.dis,),
+                inputs=(cfg.elf,),
+                command=f"{shjoin([str(objdump), '-d', str(cfg.elf)])} > {shq(str(cfg.dis))}",
+                description=f"RV32 disassemble {cfg.dis}",
+            )
+        )
+        edges.append(
+            NinjaEdge(
+                rule="RV32_OBJCOPY",
+                outputs=(cfg.bin,),
+                inputs=(cfg.elf,),
+                command=shjoin([str(objcopy), "-O", "binary", str(cfg.elf), str(cfg.bin)]),
+                description=f"RV32 raw image {cfg.bin}",
+            )
+        )
+        edges.append(
+            NinjaEdge(
+                rule="BIN2HEX",
+                outputs=(cfg.hex,),
+                inputs=(cfg.bin,),
+                implicit=(cfg.bin2hex,),
+                command=shjoin([py, str(cfg.bin2hex), str(cfg.bin), str(cfg.hex), "--base", cfg.hex_base]),
+                description=f"$readmemh image {cfg.hex}",
+            )
+        )
+        aliases.append(NinjaAlias(ALIAS_HELLO, (str(cfg.elf), str(cfg.dis), str(cfg.bin), str(cfg.hex))))
+        results.append(
+            TargetResult(
+                name=ALIAS_HELLO,
+                group=TargetId.FIRMWARE,
+                description="RV32I bare-metal hello (elf/dis/bin/hex)",
+                ready=True,
+                outputs=(str(cfg.elf), str(cfg.dis), str(cfg.bin), str(cfg.hex)),
+                ninja_target=ALIAS_HELLO,
+            )
+        )
+    else:
+        results.append(
+            TargetResult(
+                name=ALIAS_HELLO,
+                group=TargetId.FIRMWARE,
+                description="RV32I bare-metal hello (elf/dis/bin/hex)",
+                ready=False,
+                outputs=tuple(str(p) for p in (cfg.elf, cfg.dis, cfg.bin, cfg.hex)),
+                blockers=tuple(hello_blockers),
+            )
+        )
+
+    return edges, aliases, results
+
+
+# ---------------------------------------------------------------------------
+# HPS userspace: standalone Zig CLI cross-build
+# ---------------------------------------------------------------------------
+
+
+def _hps(
+    project: ProjectConfig, inv
+) -> tuple[list[NinjaEdge], list[NinjaAlias], list[TargetResult]]:
+    edges: list[NinjaEdge] = []
+    aliases: list[NinjaAlias] = []
+    results: list[TargetResult] = []
+    zig = inv.resolve(ToolId.ZIG)
+    cfg = project.hps
+
+    if zig.found:
+        edges.append(
+            NinjaEdge(
+                rule="ZIG_BUILD_EXE",
+                outputs=(cfg.out,),
+                inputs=(cfg.source,),
+                command=shjoin(
+                    [
+                        str(zig.path),
+                        "build-exe",
+                        str(cfg.source),
+                        "-target",
+                        cfg.target,
+                        "-mcpu",
+                        cfg.mcpu,
+                        "-O",
+                        cfg.optimize,
+                        f"-femit-bin={cfg.out}",
+                    ]
+                ),
+                description=f"zig cross-build {cfg.out} ({cfg.target}, {cfg.mcpu})",
+            )
+        )
+        results.append(
+            TargetResult(
+                name=ALIAS_HPS,
+                group=TargetId.HPS,
+                description=f"HPS userspace CLI cross-build ({cfg.target}, {cfg.mcpu})",
+                ready=True,
+                outputs=(str(cfg.out),),
+                ninja_target=ALIAS_HPS,
+            )
+        )
+    else:
+        blocker = _missing_tool_blocker(inv, ToolId.ZIG, "required to cross-build the HPS userspace CLI")
+        assert blocker is not None
+        results.append(
+            TargetResult(
+                name=ALIAS_HPS,
+                group=TargetId.HPS,
+                description=f"HPS userspace CLI cross-build ({cfg.target}, {cfg.mcpu})",
+                ready=False,
+                outputs=(str(cfg.out),),
+                blockers=(blocker,),
+            )
+        )
+    return edges, aliases, results
+
+
+# ---------------------------------------------------------------------------
+# Spade: compile the shell to generated Verilog
+# ---------------------------------------------------------------------------
+
+
+def _spade(
+    project: ProjectConfig, inv
+) -> tuple[list[NinjaEdge], list[NinjaAlias], list[TargetResult]]:
+    """Compile the root Swim project to ignored SystemVerilog under build/."""
+    edges: list[NinjaEdge] = []
+    aliases: list[NinjaAlias] = []
+    results: list[TargetResult] = []
+    swim = inv.resolve(ToolId.SWIM)
+    cfg = project.spade
+    output = cfg.generated_verilog
+
+    if swim.found:
+        edges.append(
+            NinjaEdge(
+                rule="SPADE_BUILD",
+                outputs=(output,),
+                inputs=(cfg.swim_config, cfg.compiler_lock, *cfg.sources),
+                # The repository root IS the Swim project: run swim there so
+                # it builds into the root build/ directory (build/spade.sv).
+                command=shjoin([str(swim.path), "build"]),
+                description=f"swim build {cfg.top} -> {output}",
+            )
+        )
+        results.append(
+            TargetResult(
+                name="spade",
+                group=TargetId.SPADE,
+                description=f"Spade compiler output ({cfg.top})",
+                ready=True,
+                outputs=(str(output),),
+                ninja_target="spade",
+            )
+        )
+    else:
+        blocker = _missing_tool_blocker(inv, ToolId.SWIM, "required to compile the Spade workspace")
+        assert blocker is not None
+        results.append(
+            TargetResult(
+                name="spade",
+                group=TargetId.SPADE,
+                description=f"Spade compiler output ({cfg.top})",
+                ready=False,
+                outputs=(str(output),),
+                blockers=(blocker,),
+            )
+        )
+    return edges, aliases, results
+
+
+# ---------------------------------------------------------------------------
+# soc: RTL lint + Quartus project/compile/rbf + (blocked) QSys platform
+# ---------------------------------------------------------------------------
+
+
+def _soc(
+    project: ProjectConfig, inv
+) -> tuple[list[NinjaEdge], list[NinjaAlias], list[TargetResult]]:
+    edges: list[NinjaEdge] = []
+    aliases: list[NinjaAlias] = []
+    results: list[TargetResult] = []
+    verilator = inv.resolve(ToolId.VERILATOR)
+    bender = inv.resolve(ToolId.BENDER)
+    quartus_sh = inv.resolve(ToolId.QUARTUS_SH)
+    quartus_cpf = inv.resolve(ToolId.QUARTUS_CPF)
+    qsys_script = inv.resolve(ToolId.QSYS_SCRIPT)
+    qsys_generate = inv.resolve(ToolId.QSYS_GENERATE)
+
+    # --- lint (Verilator) ------------------------------------------------
+    lint_stamps = {name: _P(f"build/lint/{name}.ok") for name in project.lint_filesets}
+    if verilator.found and bender.found:
+        for name, stamp in lint_stamps.items():
+            fs = project.filesets[name]
+            top = name
+            target = fs.bender_target or fs.name
+            flist = _P(f"build/hdl/{target}.f")
+            flist_cmd = shjoin([str(bender.path), "script", "flist", "-t", target])
+            edges.append(
+                NinjaEdge(
+                    rule="BENDER_FLIST",
+                    outputs=(flist,),
+                    inputs=(_P("Bender.yml"), _P("Bender.lock")),
+                    command=f"mkdir -p build/hdl && {flist_cmd} > {shq(str(flist))}",
+                    description=f"bender sources {target}",
+                )
+            )
+            # -Wno-fatal matches the documented lint result (rtl/ingrid/README.md):
+            # warnings -- incl. the retained IMPORTSTAR idiom -- are reported
+            # but do not fail the edge.
+            cmd = shjoin(
+                [
+                    str(verilator.path),
+                    "--lint-only",
+                    "-Wall",
+                    "-Wno-fatal",
+                    "--top-module",
+                    top,
+                    "-f",
+                    str(flist),
+                ]
+            )
+            edges.append(
+                NinjaEdge(
+                    rule="VERILATOR_LINT",
+                    outputs=(stamp,),
+                    inputs=(flist,),
+                    implicit=fs.files,
+                    command=f"{cmd} && touch {shq(str(stamp))}",
+                    description=f"verilator lint {top} (-Wall)",
+                )
+            )
+        aliases.append(NinjaAlias(ALIAS_LINT, tuple(str(s) for s in lint_stamps.values())))
+        results.append(
+            TargetResult(
+                name=ALIAS_LINT,
+                group=TargetId.SOC,
+                description="Verilator -Wall lint of the RV64 RTL using Bender source sets",
+                ready=True,
+                outputs=tuple(str(s) for s in lint_stamps.values()),
+                ninja_target=ALIAS_LINT,
+            )
+        )
+    else:
+        blockers = []
+        for tool_id, context in (
+            (ToolId.VERILATOR, "required for RTL lint (and the default cocotb simulator)"),
+            (ToolId.BENDER, "required to resolve ordered RTL source sets"),
+        ):
+            b = _missing_tool_blocker(inv, tool_id, context)
+            if b is not None:
+                blockers.append(b)
+        results.append(
+            TargetResult(
+                name=ALIAS_LINT,
+                group=TargetId.SOC,
+                description="Verilator -Wall lint of the RV64 core using Bender source sets",
+                ready=False,
+                blockers=tuple(blockers),
+            )
+        )
+
+    # --- Quartus project + compile + rbf -----------------------------------
+    q = project.quartus
+    inner_build = str(q.build_dir.relative_to(q.command_dir))  # "build" under quartus/
+    inner_sof = str(q.sof.relative_to(q.command_dir))
+    inner_rbf = str(q.rbf.relative_to(q.command_dir))
+
+    if quartus_sh.found:
+        edges.append(
+            NinjaEdge(
+                rule="QUARTUS_PROJECT",
+                outputs=(q.qpf, q.qsf),
+                inputs=(q.project_script, q.pins_script),
+                workdir=q.command_dir,
+                command=shjoin(
+                    [str(quartus_sh.path), "-t", str(q.project_script.relative_to(q.command_dir)), "-device", project.board.fpga_device]
+                ),
+                description=f"quartus_sh create project {q.project_name} ({project.board.fpga_device})",
+            )
+        )
+        aliases.append(NinjaAlias("quartus-project", (str(q.qpf), str(q.qsf))))
+        results.append(
+            TargetResult(
+                name="quartus-project",
+                group=TargetId.SOC,
+                description=f"headless Quartus project ({q.qpf.name} + .qsf)",
+                ready=True,
+                outputs=(str(q.qpf), str(q.qsf)),
+                ninja_target="quartus-project",
+            )
+        )
+        edges.append(
+            NinjaEdge(
+                rule="QUARTUS_COMPILE",
+                outputs=(q.sof,),
+                inputs=(q.qpf,),
+                implicit=(q.qsf, *project.filesets[q.fileset].files, q.sdc),
+                workdir=q.command_dir,
+                pool=POOL_QUARTUS,
+                command=shjoin([str(quartus_sh.path), "--flow", "compile", f"{inner_build}/{q.project_name}"]),
+                description=f"quartus_sh --flow compile {q.project_name} [pool: {POOL_QUARTUS}]",
+            )
+        )
+        aliases.append(NinjaAlias(ALIAS_BITSTREAM, (str(q.sof),)))
+        results.append(
+            TargetResult(
+                name=ALIAS_BITSTREAM,
+                group=TargetId.SOC,
+                description=f"Quartus compile -> {q.sof.name}",
+                ready=True,
+                outputs=(str(q.sof),),
+                ninja_target=ALIAS_BITSTREAM,
+            )
+        )
+    else:
+        b = _missing_tool_blocker(inv, ToolId.QUARTUS_SH, "required for the headless Quartus compile flow")
+        assert b is not None
+        for name, desc, outs in (
+            ("quartus-project", f"headless Quartus project ({q.qpf.name} + .qsf)", (str(q.qpf), str(q.qsf))),
+            (ALIAS_BITSTREAM, f"Quartus compile -> {q.sof.name}", (str(q.sof),)),
+        ):
+            results.append(
+                TargetResult(name=name, group=TargetId.SOC, description=desc, ready=False, outputs=outs, blockers=(b,))
+            )
+
+    if quartus_cpf.found:
+        edges.append(
+            NinjaEdge(
+                rule="QUARTUS_RBF",
+                outputs=(q.rbf,),
+                inputs=(q.sof,),
+                workdir=q.command_dir,
+                command=shjoin([str(quartus_cpf.path), "-c", inner_sof, inner_rbf]),
+                description=f"quartus_cpf {inner_rbf} (FPGA manager image)",
+            )
+        )
+        aliases.append(NinjaAlias(ALIAS_RBF, (str(q.rbf),)))
+        results.append(
+            TargetResult(
+                name=ALIAS_RBF,
+                group=TargetId.SOC,
+                description="SOF -> RBF conversion for HPS runtime FPGA loading",
+                ready=True,
+                outputs=(str(q.rbf),),
+                ninja_target=ALIAS_RBF,
+            )
+        )
+    else:
+        b = _missing_tool_blocker(inv, ToolId.QUARTUS_CPF, "required to convert the .sof into a .rbf")
+        assert b is not None
+        results.append(
+            TargetResult(
+                name=ALIAS_RBF,
+                group=TargetId.SOC,
+                description="SOF -> RBF conversion for HPS runtime FPGA loading",
+                ready=False,
+                outputs=(str(q.rbf),),
+                blockers=(b,),
+            )
+        )
+
+    # --- Platform Designer generation: blocked until QSys/HPS revision 1 ----
+    pd = project.platform
+    pd_blockers = [_decision_blocker(project, DecisionId.QSYS_HPS_REVISION, "needed before any QSys generation runs")]
+    if not qsys_script.found or not qsys_generate.found:
+        b = _missing_tool_blocker(inv, ToolId.QSYS_SCRIPT, "needed by the future platform-generate target")
+        if b is not None:
+            pd_blockers.append(b)
+    planned = (
+        f"Planned command (once revision 1 is settled): "
+        f"qsys-script --script={pd.script.name} --qsys-dir=build && "
+        f"qsys-generate build/{pd.system_name} --synthesis=verilog (in {pd.command_dir}/)"
+    )
+    results.append(
+        TargetResult(
+            name="platform-generate",
+            group=TargetId.SOC,
+            description="Platform Designer (QSys) HPS generation from platform/hps_minimal.tcl",
+            ready=False,
+            in_group_alias=False,  # deliberately NOT part of the soc alias yet
+            outputs=(str(pd.build_dir / f"{pd.system_name}.qsys"),),
+            blockers=tuple(pd_blockers + [Blocker(kind=BlockerKind.NOT_IMPLEMENTED, message=planned, remedy="Blocked until the first QSys/HPS revision is settled; see docs/06.")]),
+        )
+    )
+    return edges, aliases, results
+
+
+# ---------------------------------------------------------------------------
+# test edges: cocotb smoke runs (Verilator/Questa) + QEMU hello run
+# ---------------------------------------------------------------------------
+
+
+def _tests(
+    project: ProjectConfig, inv
+) -> tuple[list[NinjaEdge], list[NinjaAlias], list[TargetResult]]:
+    edges: list[NinjaEdge] = []
+    aliases: list[NinjaAlias] = []
+    results: list[TargetResult] = []
+    zig = inv.resolve(ToolId.ZIG)
+    python = inv.resolve(ToolId.PYTHON)
+    bender = inv.resolve(ToolId.BENDER)
+    swim = inv.resolve(ToolId.SWIM)
+    assert python.path is not None
+    py = str(python.path)
+    runner_src = project.root / "pybuild" / "sim" / "runner.py"
+    runner_dep = _P("pybuild/sim/runner.py") if runner_src.is_file() else None
+
+    map_sv = _P("build/generated/smoke_axil_regs_pkg.sv")
+    map_header = _P("build/generated/ingrid_smoke_axil_regs.h")
+    map_inputs = (
+        _P("build.py"),
+        _P("pybuild/mapgen.py"),
+    )
+    edges.append(
+        NinjaEdge(
+            rule="MAP_GENERATE",
+            outputs=(map_sv, map_header),
+            inputs=map_inputs,
+            command=shjoin([py, "-m", "pybuild.mapgen", "--root", str(project.root)]),
+            description="generate declarative register-map views",
+        )
+    )
+    aliases.append(NinjaAlias("register-map", (str(map_sv), str(map_header))))
+    results.append(
+        TargetResult(
+            name="register-map",
+            group=None,
+            description="generated SystemVerilog/C views of the local smoke AXI-Lite map",
+            ready=True,
+            outputs=(str(map_sv), str(map_header)),
+            ninja_target="register-map",
+        )
+    )
+
+    # Keep Zig's native fixture tests inside the same generated Ninja graph.
+    hps = project.hps
+    if zig.found:
+        edges.append(
+            NinjaEdge(
+                rule="ZIG_TEST",
+                outputs=(hps.test_stamp,),
+                inputs=(hps.source,),
+                command=f"mkdir -p build/test && "
+                + shjoin([str(zig.path), "test", str(hps.source)])
+                + f" && touch {shq(str(hps.test_stamp))}",
+                description="zig native HPS CLI tests",
+            )
+        )
+        aliases.append(NinjaAlias(ALIAS_TEST_HPS, (str(hps.test_stamp),)))
+        results.append(
+            TargetResult(
+                name=ALIAS_TEST_HPS,
+                group=None,
+                description="native Zig tests for the HPS CLI",
+                ready=True,
+                outputs=(str(hps.test_stamp),),
+                ninja_target=ALIAS_TEST_HPS,
+            )
+        )
+    else:
+        blocker = _missing_tool_blocker(inv, ToolId.ZIG, "required to run native HPS CLI tests")
+        if blocker is not None:
+            results.append(
+                TargetResult(
+                    name=ALIAS_TEST_HPS,
+                    group=None,
+                    description="native Zig tests for the HPS CLI",
+                    ready=False,
+                    outputs=(str(hps.test_stamp),),
+                    blockers=(blocker,),
+                )
+            )
+
+    flist_by_dut: dict[str, PurePosixPath] = {}
+    if bender.found:
+        emitted_targets: set[str] = set()
+        # Every cocotb DUT (normal + expected-failure) gets its Bender flist.
+        xfail_duts = {dut for _, dut in project.sim.expected_failures}
+        normal_duts = {dut for _, dut in project.sim.tests}
+        for dut in sorted(normal_duts | xfail_duts):
+            fs = project.filesets[dut]
+            target = fs.bender_target or fs.name
+            flist = _P(f"build/hdl/{target}.f")
+            flist_by_dut[dut] = flist
+            if target in emitted_targets:
+                continue
+            emitted_targets.add(target)
+            flist_cmd = shjoin([str(bender.path), "script", "flist", "-t", target])
+            flist_inputs = [_P("Bender.yml"), _P("Bender.lock")]
+            if dut == "smoke_axil_periph":
+                flist_inputs.append(map_sv)
+            edges.append(
+                NinjaEdge(
+                    rule="BENDER_FLIST",
+                    outputs=(flist,),
+                    inputs=tuple(flist_inputs),
+                    command=f"mkdir -p build/hdl && {flist_cmd} > {shq(str(flist))}",
+                    description=f"bender sources {target}",
+                )
+            )
+
+    sim_tools = (("verilator", ToolId.VERILATOR), ("questa", ToolId.VSIM))
+    for sim_name, tool_id in sim_tools:
+        tool = inv.resolve(tool_id)
+        stamps: list[str] = []
+        blockers: list[Blocker] = []
+        if tool.found and bender.found:
+            for test_module, dut in project.sim.tests:
+                fs = project.filesets[dut]
+                flist = flist_by_dut[dut]
+                stamp = _P(f"build/test/{dut}-{sim_name}.stamp")
+                results_xml = project.sim.build_dir / dut / project.sim.results_name
+                tb = project.sim.test_path(test_module)
+                implicit = [*fs.files, tb, *([runner_dep] if runner_dep else [])]
+                pool = POOL_QUESTA if sim_name == "questa" else None
+                edges.append(
+                    NinjaEdge(
+                        rule="COCOTB_RUN",
+                        # The stamp is the tracked output: it is unique per
+                        # (DUT, simulator). results.xml lives in the shared
+                        # sim_build/<dut>/ dir, which the runner wipes on
+                        # every invocation (per-test build dir, see docs/04),
+                        # so it is a byproduct, not a tracked output.
+                        outputs=(stamp,),
+                        inputs=(flist,),
+                        implicit=tuple(implicit),
+                        pool=pool,
+                        command=shjoin(
+                            [
+                                py,
+                                "-m",
+                                "pybuild.sim.runner",
+                                "--root",
+                                str(project.root),
+                                "--dut",
+                                dut,
+                                "--sources-file",
+                                str(flist),
+                                "--sim",
+                                sim_name,
+                                "--stamp",
+                                str(stamp),
+                            ]
+                        ),
+                        description=f"cocotb {sim_name}: {test_module} [{dut}] -> {results_xml}",
+                    )
+                )
+                stamps.append(str(stamp))
+            alias = f"test-smoke-{sim_name}"
+            aliases.append(NinjaAlias(alias, tuple(stamps)))
+            results.append(
+                TargetResult(
+                    name=alias,
+                    group=None,
+                    description=f"cocotb smoke tests under {sim_name}",
+                    ready=True,
+                    outputs=tuple(stamps),
+                    ninja_target=alias,
+                )
+            )
+
+            # Expected-failure cocotb cases (SimConfig.expected_failures):
+            # conditions an RTL boundary check must flag, run as their own
+            # simulation so the flagged run never hides inside a smoke pass.
+            # The edge only stamps when the run FAILED *and* the sim log
+            # names the boundary condition; an unexpectedly passing run
+            # fails the edge explicitly.
+            xfail_stamps: list[str] = []
+            for test_module, dut in project.sim.expected_failures:
+                fs = project.filesets[dut]
+                flist = flist_by_dut[dut]
+                xfail_stamp = _P(f"build/test/{dut}-{sim_name}-xfail.stamp")
+                xfail_log = _P(f"build/test/{dut}-{sim_name}-xfail.log")
+                tb = project.sim.test_path(test_module)
+                implicit = [*fs.files, tb, *([runner_dep] if runner_dep else [])]
+                pool = POOL_QUESTA if sim_name == "questa" else None
+                run_cmd = shjoin(
+                    [
+                        py,
+                        "-m",
+                        "pybuild.sim.runner",
+                        "--root",
+                        str(project.root),
+                        "--dut",
+                        dut,
+                        "--sources-file",
+                        str(flist),
+                        "--sim",
+                        sim_name,
+                        "--test-module",
+                        test_module,
+                    ]
+                )
+                edges.append(
+                    NinjaEdge(
+                        rule="COCOTB_EXPECTED_FAILURE",
+                        outputs=(xfail_stamp,),
+                        inputs=(flist,),
+                        implicit=tuple(implicit),
+                        pool=pool,
+                        command=(
+                            f"{run_cmd} > {shq(str(xfail_log))} 2>&1; "
+                            f"if grep -q {shq(DPRAM_COLLISION_MARKER)} {shq(str(xfail_log))}; "
+                            f"then touch {shq(str(xfail_stamp))}; "
+                            f'else echo "expected-failure run did not fail with {DPRAM_COLLISION_MARKER}" >&2; exit 1; fi'
+                        ),
+                        description=(
+                            f"cocotb {sim_name} expected-failure: {test_module} [{dut}]"
+                            f" (boundary check must flag; log {xfail_log})"
+                        ),
+                    )
+                )
+                xfail_stamps.append(str(xfail_stamp))
+            alias = f"test-xfail-{sim_name}"
+            aliases.append(NinjaAlias(alias, tuple(xfail_stamps)))
+            results.append(
+                TargetResult(
+                    name=alias,
+                    group=None,
+                    description=(
+                        f"cocotb expected-failure cases under {sim_name} "
+                        "(boundary checks must flag their condition)"
+                    ),
+                    ready=True,
+                    outputs=tuple(xfail_stamps),
+                    ninja_target=alias,
+                )
+            )
+        else:
+            if not tool.found:
+                kind = "required" if sim_name == "verilator" else "optional (license-gated)"
+                b = _missing_tool_blocker(inv, tool_id, f"{kind} simulator for the cocotb smoke tests")
+                if b is not None:
+                    blockers.append(b)
+            if not bender.found:
+                b = _missing_tool_blocker(inv, ToolId.BENDER, "required to resolve cocotb HDL source sets")
+                if b is not None:
+                    blockers.append(b)
+            results.append(
+                TargetResult(
+                    name=f"test-smoke-{sim_name}",
+                    group=None,
+                    description=f"cocotb smoke tests under {sim_name}",
+                    ready=False,
+                    blockers=tuple(blockers),
+                )
+            )
+
+    # The generated Spade shell is an opt-in cocotb suite, separate from the
+    # existing smoke group. Its Verilog is built by _spade and then fed through
+    # a dedicated Bender source set before the same runner is invoked.
+    spade_fs = project.filesets[project.spade.top]
+    spade_test = project.sim.spade_test_module
+    spade_flists: set[str] = set()
+    for sim_name, tool_id in sim_tools:
+        tool = inv.resolve(tool_id)
+        alias = f"test-spade-{sim_name}"
+        stamp = _P(f"build/test/{project.spade.top}-{sim_name}.stamp")
+        blockers: list[Blocker] = []
+        if not swim.found:
+            blocker = _missing_tool_blocker(inv, ToolId.SWIM, "required to build the Spade cocotb DUT")
+            if blocker is not None:
+                blockers.append(blocker)
+        if not bender.found:
+            blocker = _missing_tool_blocker(inv, ToolId.BENDER, "required to resolve the generated Spade source set")
+            if blocker is not None:
+                blockers.append(blocker)
+        if not tool.found:
+            kind = "required" if sim_name == "verilator" else "optional (license-gated)"
+            blocker = _missing_tool_blocker(inv, tool_id, f"{kind} simulator for the Spade cocotb test")
+            if blocker is not None:
+                blockers.append(blocker)
+
+        if not blockers:
+            target = spade_fs.bender_target or spade_fs.name
+            flist = _P(f"build/hdl/{target}.f")
+            if target not in spade_flists:
+                flist_cmd = shjoin([str(bender.path), "script", "flist", "-t", target])
+                edges.append(
+                    NinjaEdge(
+                        rule="BENDER_FLIST",
+                        outputs=(flist,),
+                        inputs=(_P("Bender.yml"), _P("Bender.lock"), project.spade.generated_verilog),
+                        command=f"mkdir -p build/hdl && {flist_cmd} > {shq(str(flist))}",
+                        description=f"bender sources {target}",
+                    )
+                )
+                spade_flists.add(target)
+            tb = project.sim.test_path(spade_test)
+            implicit = [*spade_fs.files, tb, *([runner_dep] if runner_dep else [])]
+            run_cmd = shjoin(
+                [
+                    py,
+                    "-m",
+                    "pybuild.sim.runner",
+                    "--root",
+                    str(project.root),
+                    "--dut",
+                    project.spade.top,
+                    "--sources-file",
+                    str(flist),
+                    "--sim",
+                    sim_name,
+                    "--test-module",
+                    spade_test,
+                    "--stamp",
+                    str(stamp),
+                ]
+            )
+            edges.append(
+                NinjaEdge(
+                    rule="COCOTB_RUN",
+                    outputs=(stamp,),
+                    inputs=(flist,),
+                    implicit=tuple(implicit),
+                    pool=POOL_QUESTA if sim_name == "questa" else None,
+                    command=run_cmd,
+                    description=f"cocotb {sim_name}: {spade_test} [{project.spade.top}]",
+                )
+            )
+            aliases.append(NinjaAlias(alias, (str(stamp),)))
+            results.append(
+                TargetResult(
+                    name=alias,
+                    group=None,
+                    description=f"Cocotb test of the generated Spade shell under {sim_name}",
+                    ready=True,
+                    outputs=(str(stamp),),
+                    ninja_target=alias,
+                )
+            )
+        else:
+            results.append(
+                TargetResult(
+                    name=alias,
+                    group=None,
+                    description=f"Cocotb test of the generated Spade shell under {sim_name}",
+                    ready=False,
+                    outputs=(str(stamp),),
+                    blockers=tuple(blockers),
+                )
+            )
+
+    # QEMU smoke run of the built hello (exits 0 via the sifive-test finisher)
+    hello = project.hello
+    gcc = inv.resolve(ToolId.RISCV_NONE_ELF_GCC)
+    qemu = inv.resolve(ToolId.QEMU_SYSTEM_RISCV32)
+    sw_stamp = _P("build/test/sw-hello.stamp")
+    sw_log = _P("build/test/sw-hello.log")
+    sw_blockers: list[Blocker] = []
+    if not gcc.found:
+        b = _missing_tool_blocker(inv, ToolId.RISCV_NONE_ELF_GCC, "required to build hello.elf for the QEMU run")
+        assert b is not None
+        sw_blockers.append(b)
+    if not qemu.found:
+        b = _missing_tool_blocker(inv, ToolId.QEMU_SYSTEM_RISCV32, "required to run the RV32 smoke program")
+        assert b is not None
+        sw_blockers.append(b)
+    if not sw_blockers:
+        run = shjoin(["timeout", "10", *qemu.argv(), "-nographic", "-M", "virt", "-bios", "none", "-kernel", str(hello.elf)])
+        edges.append(
+            NinjaEdge(
+                rule="QEMU_RUN",
+                outputs=(sw_log, sw_stamp),
+                implicit=(hello.elf,),
+                command=f"{run} > {shq(str(sw_log))} 2>&1 && touch {shq(str(sw_stamp))}",
+                description="qemu-system-riscv32 smoke run (hello.elf)",
+            )
+        )
+        aliases.append(NinjaAlias(ALIAS_TEST_SW, (str(sw_stamp),)))
+        results.append(
+            TargetResult(
+                name=ALIAS_TEST_SW,
+                group=None,
+                description="QEMU riscv32 run of the bare-metal hello",
+                ready=True,
+                outputs=(str(sw_stamp),),
+                ninja_target=ALIAS_TEST_SW,
+            )
+        )
+    else:
+        results.append(
+            TargetResult(
+                name=ALIAS_TEST_SW,
+                group=None,
+                description="QEMU riscv32 run of the bare-metal hello",
+                ready=False,
+                outputs=(str(sw_stamp),),
+                blockers=tuple(sw_blockers),
+            )
+        )
+    return edges, aliases, results
+
+
+# ---------------------------------------------------------------------------
+# image toolchain container (shared prerequisite for the linux/sd-image flow)
+# ---------------------------------------------------------------------------
+
+
+def _container_root(project: ProjectConfig) -> str:
+    """Host path for podman mounts: strip the distrobox /run/host prefix."""
+    root = str(project.root)
+    marker = "/run/host"
+    if root.startswith(marker + "/"):
+        root = root[len(marker):]
+    return root
+
+
+def _container_run(project: ProjectConfig, inv, argv: list[str]) -> str:
+    """podman run --rm -v <root>:/work:z -w /work ingrid-image <argv>"""
+    podman = inv.resolve(ToolId.PODMAN)
+    assert podman.found
+    return shjoin([
+        *podman.argv(), "run", "--rm",
+        "-v", f"{_container_root(project)}:/work:z",
+        "-w", "/work",
+        project.image.container_name,
+        *argv,
+    ])
+
+
+def _image_container(
+    project: ProjectConfig, inv
+) -> tuple[list[NinjaEdge], list[NinjaAlias], list[TargetResult]]:
+    """Build the pinned ingrid-image toolchain container when stale."""
+    edges: list[NinjaEdge] = []
+    aliases: list[NinjaAlias] = []
+    results: list[TargetResult] = []
+    podman = inv.resolve(ToolId.PODMAN)
+    if not podman.found:
+        b = _missing_tool_blocker(inv, ToolId.PODMAN, "required to build/run the toolchain container")
+        assert b is not None
+        results.append(TargetResult(
+            name="image-container", group=None,
+            description="pinned ingrid-image toolchain container",
+            ready=False, blockers=(b,)))
+        return edges, aliases, results
+
+    stamp = _P("build/image/container.stamp")
+    cmd = shjoin([
+        *podman.argv(), "build", "-t", project.image.container_name,
+        "-f", str(project.image.containerfile),
+        str(_container_root(project)),
+    ]) + " && " + shjoin([
+        *podman.argv(), "image", "inspect", "--format", "{{.Id}}",
+        project.image.container_name,
+    ]) + f" > {shq('build/image/container-id.txt')} && touch {shq(str(stamp))}"
+    edges.append(NinjaEdge(
+        rule="CONTAINER_BUILD",
+        outputs=(stamp,),
+        inputs=(project.image.containerfile,),
+        command=cmd,
+        description="podman build ingrid-image (pinned toolchain container)",
+    ))
+    aliases.append(NinjaAlias("image-container", (str(stamp),)))
+    results.append(TargetResult(
+        name="image-container", group=None,
+        description="pinned ingrid-image toolchain container (digest-pinned Debian trixie)",
+        ready=True, outputs=(str(stamp),), ninja_target="image-container"))
+    return edges, aliases, results
+
+
+def _source_stamp_path(source: SourceCheckout) -> PurePosixPath:
+    return PurePosixPath("build/src") / f"{source.name}.srcstamp"
+
+
+# ---------------------------------------------------------------------------
+# linux: U-Boot + kernel source builds (container-native; Kbuild owns deps)
+# ---------------------------------------------------------------------------
+
+
+def _kernel_release(project: ProjectConfig) -> str:
+    """Derive the kernel release from the pinned source tree's Makefile."""
+    makefile = project.root / "build/src/linux/Makefile"
+    try:
+        text = makefile.read_text()
+    except OSError:
+        return ""
+    vals: dict[str, str] = {}
+    for name in ("VERSION", "PATCHLEVEL", "SUBLEVEL", "EXTRAVERSION"):
+        m = re.search(rf"^{name} = (.+)$", text, re.M)
+        vals[name] = m.group(1).strip() if m else ""
+    rel = f"{vals['VERSION']}.{vals['PATCHLEVEL']}.{vals['SUBLEVEL']}{vals['EXTRAVERSION']}"
+    return rel if rel != ".." else ""
+
+
+def _linux(
+    project: ProjectConfig, inv
+) -> tuple[list[NinjaEdge], list[NinjaAlias], list[TargetResult]]:
+    edges: list[NinjaEdge] = []
+    aliases: list[NinjaAlias] = []
+    results: list[TargetResult] = []
+    container = inv.resolve(ToolId.CONTAINER_IMAGE)
+    uboot = project.source("uboot")
+    linux = project.source("linux")
+    k = project.linux
+
+    blockers: list[Blocker] = []
+    if not container.found:
+        b = _missing_tool_blocker(inv, ToolId.CONTAINER_IMAGE, "the U-Boot/kernel cross builds run in it")
+        assert b is not None
+        blockers.append(b)
+    if not (project.root / str(uboot.dest)).is_dir():
+        blockers.append(Blocker(
+            kind=BlockerKind.SOURCE_NOT_FETCHED,
+            message=f"pinned U-Boot source ({uboot.ref}, {uboot.repo}) is not fetched to {uboot.dest}",
+            remedy="Run: ingrid sources fetch uboot",
+        ))
+    if not (project.root / str(linux.dest)).is_dir():
+        blockers.append(Blocker(
+            kind=BlockerKind.SOURCE_NOT_FETCHED,
+            message=f"pinned Linux source ({linux.ref}, {linux.repo}) is not fetched to {linux.dest}",
+            remedy="Run: ingrid sources fetch linux",
+        ))
+
+    if blockers:
+        for name, desc, outs in (
+            ("uboot-defconfig", f"U-Boot {k.uboot_defconfig} (out-of-tree)", (str(k.uboot_build_dir / ".config"),)),
+            ("uboot", "U-Boot + SPL image (u-boot-with-spl.sfp)", (str(k.uboot_build_dir / k.uboot_target),)),
+            ("kernel-config", "kernel socfpga_defconfig + fragment", (str(k.kernel_build_dir / ".config"),)),
+            ("kernel", "kernel zImage + board DTB", (str(k.kernel_build_dir / "arch/arm/boot/zImage"),)),
+            ("kernel-modules", f"modules install (staged for /lib/modules)", (str(k.modules_dir / "modules.ok"),)),
+        ):
+            results.append(TargetResult(name=name, group=TargetId.LINUX, description=desc,
+                                        ready=False, outputs=outs, blockers=tuple(blockers)))
+        return edges, aliases, results
+
+    jobs = f"-j{os.cpu_count() or 4}"
+
+    def make_cmd(src: PurePosixPath, out: PurePosixPath, *targets: str) -> str:
+        return _container_run(project, inv, [
+            "make", "-C", f"/work/{src}", f"O=/work/{out}",
+            "ARCH=arm", f"CROSS_COMPILE={k.cross_prefix}",
+            jobs, *targets,
+        ])
+
+    # --- U-Boot --------------------------------------------------------------
+    uboot_frag = k.uboot_config_fragment
+    uboot_patch = k.uboot_source_patch
+    uboot_config_cmd = _container_run(project, inv, [
+        "bash", "-c",
+        f"if patch --dry-run --reverse -p1 -d /work/{uboot.dest} "
+        f"< /work/{uboot_patch} >/dev/null 2>&1; then "
+        f"echo 'U-Boot SoCFPGA source fix already applied'; "
+        f"else patch --batch --forward -p1 -d /work/{uboot.dest} "
+        f"< /work/{uboot_patch}; fi && "
+        f"cd /work/{k.uboot_build_dir} && "
+        f"make -f /work/{uboot.dest}/Makefile O=/work/{k.uboot_build_dir} ARCH=arm "
+        f"CROSS_COMPILE={k.cross_prefix} {k.uboot_defconfig} && "
+        f"/work/{uboot.dest}/scripts/kconfig/merge_config.sh -m .config /work/{uboot_frag} "
+        f"> /dev/null && "
+        f"make -f /work/{uboot.dest}/Makefile O=/work/{k.uboot_build_dir} ARCH=arm "
+        f"CROSS_COMPILE={k.cross_prefix} olddefconfig",
+    ])
+    edges.append(NinjaEdge(
+        rule="UBOOT_CONFIG",
+        outputs=(k.uboot_build_dir / ".config",),
+        implicit=(_source_stamp_path(uboot), uboot_frag, uboot_patch),
+        command=uboot_config_cmd,
+        description=f"u-boot {k.uboot_defconfig} + fragment ({uboot_frag})",
+        pool=POOL_KBUILD,
+    ))
+    edges.append(NinjaEdge(
+        rule="UBOOT_BUILD",
+        outputs=(k.uboot_build_dir / k.uboot_target,),
+        inputs=(k.uboot_build_dir / ".config",),
+        implicit=(_source_stamp_path(uboot), uboot_patch),
+        command=make_cmd(uboot.dest, k.uboot_build_dir, k.uboot_target),
+        description=f"u-boot {k.uboot_target} (SPL + U-Boot, SoC BootROM image)",
+        pool=POOL_KBUILD,
+        restat=True,
+    )
+    )
+    aliases.append(NinjaAlias("uboot-defconfig", (str(k.uboot_build_dir / ".config"),)))
+    aliases.append(NinjaAlias("uboot", (str(k.uboot_build_dir / k.uboot_target),)))
+    results.append(TargetResult(
+        name="uboot-defconfig", group=TargetId.LINUX,
+        description=f"U-Boot {k.uboot_defconfig} (out-of-tree)",
+        ready=True, outputs=(str(k.uboot_build_dir / ".config"),), ninja_target="uboot-defconfig"))
+    results.append(TargetResult(
+        name="uboot", group=TargetId.LINUX,
+        description="U-Boot + SPL image (u-boot-with-spl.sfp, pinned commit)",
+        ready=True, outputs=(str(k.uboot_build_dir / k.uboot_target),), ninja_target="uboot"))
+
+    # --- kernel ---------------------------------------------------------------
+    krel = _kernel_release(project)
+    frag = k.kernel_config_fragment
+    def kern_make(*targets: str, extra: str = "") -> str:
+        # canonical out-of-tree form: run make FROM the O= dir against the
+        # source tree's Makefile (avoids -C/O= sub-make cwd quirks)
+        return _container_run(project, inv, [
+            "bash", "-c",
+            f"cd /work/{k.kernel_build_dir} && make -f /work/{linux.dest}/Makefile "
+            f"O=/work/{k.kernel_build_dir} ARCH=arm "
+            f"CROSS_COMPILE={k.cross_prefix} {jobs} {extra} {(' '.join(targets)).strip()}",
+        ])
+
+    merge_cmd = _container_run(project, inv, [
+        "bash", "-c",
+        f"cd /work/{k.kernel_build_dir} && "
+        f"make -f /work/{linux.dest}/Makefile O=/work/{k.kernel_build_dir} ARCH=arm "
+        f"CROSS_COMPILE={k.cross_prefix} {k.kernel_defconfig} && "
+        f"/work/{linux.dest}/scripts/kconfig/merge_config.sh -m .config /work/{frag} "
+        f"> /dev/null && "
+        f"make -f /work/{linux.dest}/Makefile O=/work/{k.kernel_build_dir} ARCH=arm "
+        f"CROSS_COMPILE={k.cross_prefix} olddefconfig",
+    ])
+    edges.append(NinjaEdge(
+        rule="KERNEL_CONFIG",
+        outputs=(k.kernel_build_dir / ".config",),
+        implicit=(_source_stamp_path(linux), frag),
+        command=merge_cmd,
+        description=f"kernel {k.kernel_defconfig} + fragment ({frag})",
+        pool=POOL_KBUILD,
+    ))
+    dtb_out = k.kernel_build_dir / "arch/arm/boot/dts/intel/socfpga" / k.kernel_dtb
+    edges.append(NinjaEdge(
+        rule="KERNEL_BUILD",
+        outputs=(k.kernel_build_dir / "arch/arm/boot/zImage", dtb_out),
+        inputs=(k.kernel_build_dir / ".config",),
+        implicit=(_source_stamp_path(linux),),
+        # `dtbs` (not per-file targets): subdir DTBs have no top-level rule
+        command=kern_make("zImage", "dtbs"),
+        description="kernel zImage + socfpga_cyclone5_de10nano.dtb",
+        pool=POOL_KBUILD,
+        restat=True,
+    )
+    )
+    edges.append(NinjaEdge(
+        rule="KERNEL_MODULES",
+        outputs=(k.modules_dir / "modules.ok",),
+        inputs=(k.kernel_build_dir / ".config",),
+        implicit=(_source_stamp_path(linux),),
+        command=kern_make("modules") + " && " + _container_run(project, inv, [
+            "bash", "-c",
+            f"cd /work/{k.kernel_build_dir} && make -f /work/{linux.dest}/Makefile "
+            f"O=/work/{k.kernel_build_dir} ARCH=arm CROSS_COMPILE={k.cross_prefix} "
+            f"INSTALL_MOD_PATH=/work/{k.modules_dir} modules_install",
+        ]) + f" && touch {shq(str(k.modules_dir / 'modules.ok'))}",
+        description=f"kernel modules install (staged: {k.modules_dir})",
+        pool=POOL_KBUILD,
+    ))
+    aliases.append(NinjaAlias("kernel-config", (str(k.kernel_build_dir / ".config"),)))
+    aliases.append(NinjaAlias("kernel", (str(k.kernel_build_dir / "arch/arm/boot/zImage"), str(dtb_out))))
+    aliases.append(NinjaAlias("kernel-modules", (str(k.modules_dir / "modules.ok"),)))
+    results.append(TargetResult(
+        name="kernel-config", group=TargetId.LINUX,
+        description=f"kernel {k.kernel_defconfig} + fragment",
+        ready=True, outputs=(str(k.kernel_build_dir / ".config"),), ninja_target="kernel-config"))
+    results.append(TargetResult(
+        name="kernel", group=TargetId.LINUX,
+        description=f"Linux {krel or '(pinned commit)'} zImage + {k.kernel_dtb}",
+        ready=True, outputs=(str(k.kernel_build_dir / "arch/arm/boot/zImage"), str(dtb_out)),
+        ninja_target="kernel"))
+    results.append(TargetResult(
+        name="kernel-modules", group=TargetId.LINUX,
+        description="matching kernel modules (staged for /lib/modules)",
+        ready=True, outputs=(str(k.modules_dir / "modules.ok"),), ninja_target="kernel-modules"))
+    return edges, aliases, results
+
+
+# ---------------------------------------------------------------------------
+# sd-image: Debian rootfs + image assembly (container-native, unprivileged)
+# ---------------------------------------------------------------------------
+
+
+def _sd_image(
+    project: ProjectConfig, inv
+) -> tuple[list[NinjaEdge], list[NinjaAlias], list[TargetResult]]:
+    edges: list[NinjaEdge] = []
+    aliases: list[NinjaAlias] = []
+    results: list[TargetResult] = []
+    img = project.image
+    k = project.linux
+
+    blockers: list[Blocker] = []
+    if not inv.resolve(ToolId.CONTAINER_IMAGE).found:
+        b = _missing_tool_blocker(inv, ToolId.CONTAINER_IMAGE, "the rootfs bootstrap and image assembly run in it")
+        assert b is not None
+        blockers.append(b)
+    if not inv.resolve(ToolId.QEMU_ARM_BINFMT).found:
+        b = _missing_tool_blocker(inv, ToolId.QEMU_ARM_BINFMT,
+                                  "required to execute Debian armhf maintainer scripts during the bootstrap")
+        assert b is not None
+        blockers.append(b)
+    creds = img.credentials
+    if creds.mode is None:
+        blockers.append(Blocker(
+            kind=BlockerKind.MISSING_INPUT,
+            message="no first-boot credentials configured (no shared default password is ever baked in)",
+            remedy=(
+                "Add to ingrid.local.toml (git-ignored):\n"
+                "  [image.credentials]\n"
+                '  root_password_hash = "<output of: openssl passwd -6>"\n'
+                "  and/or root_authorized_keys = \"path/to/id_ed25519.pub\""
+            ),
+        ))
+    if creds.root_authorized_keys is not None and not (project.root / str(creds.root_authorized_keys)).is_file():
+        blockers.append(Blocker(
+            kind=BlockerKind.MISSING_INPUT,
+            message=f"authorized keys file {creds.root_authorized_keys} (ingrid.local.toml) does not exist",
+            remedy="Point root_authorized_keys at an existing OpenSSH public key file.",
+        ))
+
+    tree = img.rootfs_tree
+    bootfiles = img.bootfiles_dir
+
+    if blockers:
+        for name, desc, outs in (
+            ("rootfs-bootstrap", f"Debian {img.debian.codename} armhf rootfs (pinned snapshot)", (str(tree),)),
+            ("rootfs-customize", "headless config: ssh, network, console, credentials, modules", (str(tree / ".customized"),)),
+            ("sd-image", "source-built SD-card image (never the factory image)", (str(img.image_file),)),
+        ):
+            results.append(TargetResult(name=name, group=TargetId.SD_IMAGE, description=desc,
+                                        ready=False, outputs=outs, blockers=tuple(blockers)))
+        return edges, aliases, results
+
+    include_list = ",".join(img.packages.packages)
+    mm_cmd = _container_run(project, inv, [
+        "mmdebstrap",
+        "--architectures=armhf",
+        "--mode=fakechroot",
+        f"--variant={'essential' if img.packages.essential else 'custom'}",
+        "--format=directory",
+        "--hook-dir=/usr/share/mmdebstrap/hooks/merged-usr",
+        *( ["--include=?essential"] if img.packages.essential else [] ),
+        f"--include={include_list}",
+        "--aptopt=Acquire::Check-Valid-Until false",
+        img.debian.codename,
+        f"/work/{tree}",
+        img.debian.snapshot_url,
+    ])
+    edges.append(NinjaEdge(
+        rule="ROOTFS_BOOTSTRAP",
+        outputs=(img.rootfs_dir_stamp,),
+        # All Debian inputs are already reflected in the generated command.
+        # Depending on the whole image config module makes unrelated boot
+        # settings rerun mmdebstrap against an existing, non-empty rootfs.
+        # mmdebstrap requires an empty destination directory, so recreate its
+        # generated tree whenever the package list or snapshot changes.
+        command=(
+            f"rm -rf {shq(str(tree))} {shq(str(img.rootfs_dir_stamp))} && "
+            + mm_cmd
+            + f" && touch {shq(str(img.rootfs_dir_stamp))}"
+        ),
+        description=f"mmdebstrap {img.debian.codename} armhf @ {img.debian.snapshot_timestamp}",
+    ))
+
+    creds_args: list[str] = []
+    if creds.root_password_hash:
+        creds_args += ["--password-hash", creds.root_password_hash]
+    if creds.root_authorized_keys:
+        creds_args += ["--authorized-keys", f"/work/{creds.root_authorized_keys}"]
+    rbf = [f"--fpga-rbf", "/work/quartus/build/ingrid_smoke.rbf"] if img.include_fpga_rbf else []
+
+    custom_cmd = _container_run(project, inv, [
+        "bash", "image/sd/customize-rootfs.sh",
+        "--tree", f"/work/{tree}",
+        "--modules", f"/work/{k.modules_dir}",
+        "--bootfiles", f"/work/{bootfiles}",
+        "--boot-cmd", f"/work/build/image/boot.cmd",
+        "--kernel-release", _kernel_release(project) or "unknown",
+        "--hostname", img.boot.hostname,
+        "--console", img.boot.console,
+        "--root-device", img.boot.root_device,
+        "--boot-partition", img.boot.boot_partition,
+        "--kernel-addr", img.boot.kernel_addr,
+        "--fdt-addr", img.boot.fdt_addr,
+        "--fdt-file", img.boot.fdt_file,
+        "--kernel-image", img.boot.kernel_image,
+        "--debian-snapshot", img.debian.snapshot_url,
+        "--runtime-suite", img.debian.runtime_suite,
+        "--runtime-mirror", img.debian.runtime_mirror,
+        *creds_args, *rbf,
+    ]) + f" && touch {shq(str(tree / '.customized'))} && touch {shq(str(img.rootfs_custom_stamp))}"
+    edges.append(NinjaEdge(
+        rule="ROOTFS_CUSTOMIZE",
+        outputs=(img.rootfs_custom_stamp,),
+        inputs=(k.modules_dir / "modules.ok", img.rootfs_dir_stamp),
+        implicit=(
+            _P("image/sd/customize-rootfs.sh"),
+            _P("image/kernel-fragment.config"),
+            _P("build.py"),
+        ),
+        command=custom_cmd,
+        description="rootfs finalize: modules, network/ssh/console/credentials, boot files",
+    ))
+
+    # boot.scr from the generated boot.cmd (U-Boot mkimage, in the container)
+    edges.append(NinjaEdge(
+        rule="MKIMAGE_SCRIPT",
+        outputs=(bootfiles / img.boot.boot_script,),
+        inputs=(img.rootfs_custom_stamp,),
+        command=_container_run(project, inv, [
+            "mkimage", "-A", "arm", "-T", "script", "-C", "none", "-a", "0", "-e", "0",
+            "-d", f"/work/build/image/boot.cmd", f"/work/{bootfiles / img.boot.boot_script}",
+        ]),
+        description="mkimage boot.scr (U-Boot boot script image)",
+    ))
+
+    layout = img.layout
+    a2, fat, root = (layout.partitions[0], layout.partitions[1], layout.partitions[2])
+    assemble_cmd = _container_run(project, inv, [
+        "bash", "image/sd/assemble-image.sh",
+        "--image", f"/work/{img.image_file}",
+        "--size-mib", str(layout.image_size_mib),
+        "--uboot-sfp", f"/work/{k.uboot_build_dir / k.uboot_target}",
+        "--bootfiles", f"/work/{bootfiles}",
+        "--rootfs-tree", f"/work/{tree}",
+        "--a2-start-sector", str(layout.sector_of(1)),
+        "--a2-size-mib", str(a2.size_mib),
+        "--fat-start-sector", str(layout.sector_of(2)),
+        "--fat-size-mib", str(fat.size_mib),
+        "--root-start-sector", str(layout.sector_of(3)),
+        "--uboot-env-offset", hex(layout.uboot_env_offset),
+    ])
+    edges.append(NinjaEdge(
+        rule="IMAGE_ASSEMBLE",
+        outputs=(img.image_file, img.info_file),
+        inputs=(
+            img.rootfs_custom_stamp,
+            bootfiles / img.boot.boot_script,
+            k.uboot_build_dir / k.uboot_target,
+        ),
+        implicit=(
+            _P("image/sd/assemble-image.sh"),
+            _P("build.py"),
+        ),
+        command=assemble_cmd,
+        description=f"assemble {img.image_file.name} (MBR: a2 + FAT + ext4)",
+    ))
+
+    aliases.append(NinjaAlias("rootfs-bootstrap", (str(img.rootfs_dir_stamp),)))
+    aliases.append(NinjaAlias("rootfs", (str(img.rootfs_custom_stamp), str(bootfiles / img.boot.boot_script))))
+    results.append(TargetResult(
+        name="rootfs-bootstrap", group=TargetId.SD_IMAGE,
+        description=f"Debian {img.debian.release_version} '{img.debian.codename}' armhf (snapshot {img.debian.snapshot_timestamp})",
+        ready=True, outputs=(str(img.rootfs_dir_stamp),), ninja_target="rootfs-bootstrap"))
+    results.append(TargetResult(
+        name="rootfs-customize", group=TargetId.SD_IMAGE,
+        description="headless config: ssh, networkd, serial console, credentials, modules, boot files",
+        ready=True, outputs=(str(img.rootfs_custom_stamp),), ninja_target="rootfs"))
+    results.append(TargetResult(
+        name="sd-image", group=TargetId.SD_IMAGE,
+        description=f"source-built SD image ({layout.image_size_mib} MiB; a2 + FAT + ext4)",
+        ready=True, outputs=(str(img.image_file), str(img.info_file)), ninja_target="sd-image"))
+    return edges, aliases, results
+
+
+# ---------------------------------------------------------------------------
+# manifest assembly
+# ---------------------------------------------------------------------------
+
+
+def _regenerate_edge(project: ProjectConfig, inv) -> NinjaEdge:
+    python = inv.resolve(ToolId.PYTHON)
+    assert python.path is not None
+    deps: list[PurePosixPath] = []
+    # The typed build-system implementation (pybuild) and the project
+    # description (build.py) both drive manifest generation.
+    pkg_dir = project.root / "pybuild"
+    if pkg_dir.is_dir():
+        deps.extend(
+            _P(str(p.relative_to(project.root)))
+            for p in sorted(pkg_dir.rglob("*.py"))
+            if "__pycache__" not in p.parts
+        )
+    if (project.root / "build.py").is_file():
+        deps.append(_P("build.py"))
+    for name in ("pyproject.toml", "ingrid.toml", "ingrid.local.toml", "uv.lock"):
+        if (project.root / name).is_file():
+            deps.append(_P(name))
+    return NinjaEdge(
+        rule="REGENERATE",
+        outputs=(project.ninja_file,),
+        implicit=tuple(deps),
+        command=shjoin([str(python.path), "-m", "pybuild", "_regenerate"]),
+        description="regenerating build/build.ninja (ingrid)",
+        restat=True,
+    )
+
+
+_CONTAINER_NATIVE_RULES = frozenset({
+    "UBOOT_CONFIG", "UBOOT_BUILD", "KERNEL_CONFIG", "KERNEL_BUILD",
+    "KERNEL_MODULES", "ROOTFS_BOOTSTRAP", "ROOTFS_CUSTOMIZE",
+    "MKIMAGE_SCRIPT", "IMAGE_ASSEMBLE",
+})
+
+
+def _write_image_info(project: ProjectConfig, inv) -> None:
+    """Typed provenance record for the produced image (disposable, git-ignored)."""
+    img = project.image
+    k = project.linux
+    uboot = project.source("uboot")
+    linux = project.source("linux")
+    container = inv.resolve(ToolId.CONTAINER_IMAGE)
+    lines = [
+        "ingrid source-built SD image -- provenance record",
+        f"generated: build/image/{img.image_file.name}",
+        "",
+        "[sources]",
+        f"uboot: {uboot.repo} @ {uboot.ref.value} (tag {uboot.tag})",
+        f"linux: {linux.repo} @ {linux.ref.value} (tag {linux.tag})",
+        f"kernel release: {_kernel_release(project)}",
+        f"kernel defconfig: {k.kernel_defconfig} + {k.kernel_config_fragment}",
+        f"uboot defconfig: {k.uboot_defconfig} + {k.uboot_config_fragment}",
+        f"uboot source fix: {k.uboot_source_patch} (SoCFPGA raw MMC offset hook)",
+        "",
+        "[debian]",
+        f"codename: {img.debian.codename} ({img.debian.release_version} stable at pin time)",
+        f"snapshot: {img.debian.snapshot_url}",
+        f"packages: essential={'yes' if img.packages.essential else 'no'} + {', '.join(img.packages.packages)}",
+        "",
+        "[tools]",
+        f"cross toolchain: {k.cross_prefix} (ingrid-image container: "
+        f"{inv.version(ToolId.ARM_LINUX_GNUEABIHF_GCC).version or 'unknown'})",
+        f"toolchain container: {container.detail or 'unknown'}",
+        f"binfmt: {inv.version(ToolId.QEMU_ARM_BINFMT).version or 'kernel handler (no version)'}",
+        "",
+        "[image]",
+        "layout: MBR; p1 0xa2 (raw u-boot-with-spl.sfp) + p2 FAT32 boot + p3 ext4 rootfs; first boot grows p3 and ext4 to the SD-card capacity",
+        f"size: {img.layout.image_size_mib} MiB",
+        f"boot: console={img.boot.console} root={img.boot.root_device} "
+        f"script={img.boot.boot_script} kernel-load={img.boot.kernel_addr} "
+        f"fdt-load={img.boot.fdt_addr}",
+        "autoboot: 2-second default delay, load mmc 0:2 0x02100000 boot.scr, source 0x02100000",
+        f"credentials: {img.credentials.mode.value if img.credentials.mode else 'none'}"
+        " (hash/keys from ingrid.local.toml; never stored here)",
+        "runtime package management: apt and ca-certificates installed; APT indexes are omitted, run apt update before installing",
+        "runtime DNS: systemd-networkd DHCP feeds systemd-resolved; /etc/resolv.conf uses its stub resolver",
+        "",
+        "HARDWARE STATUS: predecessor image SHA-256 5ff7f97a25cad13bebad74d8c22d0ad3d5ae0b58dd5a0172a5533b4b7b535766",
+        "reached Debian 13 multi-user.target and accepted SSH login. A later",
+        "candidate was flashed; serial root login worked and the first-boot service",
+        "expanded the card to a 59 GiB root filesystem. APT DNS failed because the",
+        "rootfs lacked systemd-resolved (split into its own Debian 13 package).",
+        "The current source adds systemd-resolved and ca-certificates, and checks",
+        "that the resolver unit, resolvectl, and CA bundle exist. DNS on the",
+        "rebuilt candidate still needs hardware retesting.",
+    ]
+    info_path = project.root / str(img.info_file)
+    write_if_changed(info_path, "\n".join(lines) + "\n")
+
+
+_RULES: tuple[NinjaRule, ...] = (
+    NinjaRule("REGENERATE", "regenerating build.ninja", generator=True, restat=True),
+    NinjaRule("BENDER_FLIST", "bender source list $out"),
+    NinjaRule("MAP_GENERATE", "generate declarative register map"),
+    NinjaRule("RV32_COMPILE", "RV32 compile $out"),
+    NinjaRule("RV32_LINK", "RV32 link $out"),
+    NinjaRule("RV32_OBJDUMP", "RV32 disassemble $out"),
+    NinjaRule("RV32_OBJCOPY", "RV32 raw image $out"),
+    NinjaRule("BIN2HEX", "$$readmemh image $out"),
+    NinjaRule("ZIG_BUILD_EXE", "zig cross-build $out"),
+    NinjaRule("ZIG_TEST", "zig native HPS tests $out"),
+    NinjaRule("VERILATOR_LINT", "verilator lint $out"),
+    NinjaRule("QUARTUS_PROJECT", "quartus_sh project $out"),
+    NinjaRule("QUARTUS_COMPILE", "quartus_sh --flow compile [pool: quartus]"),
+    NinjaRule("QUARTUS_RBF", "quartus_cpf rbf $out"),
+    NinjaRule("COCOTB_RUN", "cocotb run $out"),
+    NinjaRule("COCOTB_EXPECTED_FAILURE", "cocotb expected-failure run $out"),
+    NinjaRule("SPADE_BUILD", "swim build Spade HDL $out"),
+    NinjaRule("QEMU_RUN", "qemu smoke run $out"),
+    NinjaRule("CONTAINER_BUILD", "podman build ingrid-image"),
+    NinjaRule("UBOOT_CONFIG", "u-boot defconfig $out"),
+    NinjaRule("UBOOT_BUILD", "u-boot build $out"),
+    NinjaRule("KERNEL_CONFIG", "kernel defconfig + fragment $out"),
+    NinjaRule("KERNEL_BUILD", "kernel build $out"),
+    NinjaRule("KERNEL_MODULES", "kernel modules install $out"),
+    NinjaRule("ROOTFS_BOOTSTRAP", "Debian armhf bootstrap $out"),
+    NinjaRule("ROOTFS_CUSTOMIZE", "rootfs finalize $out"),
+    NinjaRule("MKIMAGE_SCRIPT", "mkimage boot.scr $out"),
+    NinjaRule("IMAGE_ASSEMBLE", "assemble SD image $out"),
+)
+
+_POOLS: tuple[NinjaPool, ...] = (
+    NinjaPool(POOL_QUARTUS, 1),
+    NinjaPool(POOL_QUESTA, 1),
+    NinjaPool(POOL_KBUILD, 1),
+)
+
+
+def build_graph(
+    project: ProjectConfig, inv
+) -> tuple[NinjaManifest, dict[str, TargetResult]]:
+    edges: list[NinjaEdge] = []
+    aliases: list[NinjaAlias] = []
+    targets: dict[str, TargetResult] = {}
+
+    container_stamp = project.image.container_stamp
+    container_stamp_str = str(container_stamp)
+
+    def collect(parts) -> None:
+        nonlocal edges, aliases
+        for e, a, results in parts:
+            for i, edge in enumerate(e):
+                # every container-native edge must run after the toolchain
+                # container exists
+                if edge.rule in _CONTAINER_NATIVE_RULES:
+                    e[i] = replace(edge, implicit=tuple(edge.implicit) + (container_stamp,))
+            edges.extend(e)
+            aliases.extend(a)
+            for r in results:
+                targets[r.name] = r
+
+    collect((_image_container(project, inv),))
+    collect((_firmware(project, inv),))
+    collect((_hps(project, inv),))
+    collect((_soc(project, inv),))
+    collect((_spade(project, inv),))
+    collect((_tests(project, inv),))
+    collect((_linux(project, inv),))
+    collect((_sd_image(project, inv),))
+
+    # Group aliases exist only when every member is ready -- a blocked group
+    # is reported, never partially built.  They depend on the members' REAL
+    # artifact paths (not nested alias names), so requesting the group always
+    # reaches every producing edge.
+    for group, alias_name in ((TargetId.SOC, ALIAS_SOC), (TargetId.SPADE, "spade"), (TargetId.FIRMWARE, ALIAS_FIRMWARE),
+                              (TargetId.HPS, ALIAS_HPS),
+                              (TargetId.LINUX, "linux"), (TargetId.SD_IMAGE, "sd-image")):
+        members = [r for r in targets.values() if r.group is group and r.in_group_alias]
+        if members and all(r.ready for r in members):
+            deps = [str(o) for m in members for o in m.outputs]
+            if group in (TargetId.LINUX, TargetId.SD_IMAGE) and "image-container" in targets:
+                deps.insert(0, "build/image/container.stamp")
+            aliases.append(NinjaAlias(alias_name, tuple(deps)))
+
+    edges.append(_regenerate_edge(project, inv))
+
+    ready_groups = [
+        alias_name
+        for group, alias_name in ((TargetId.SOC, ALIAS_SOC), (TargetId.SPADE, "spade"), (TargetId.FIRMWARE, ALIAS_FIRMWARE),
+                                  (TargetId.HPS, ALIAS_HPS),
+                                  (TargetId.LINUX, "linux"), (TargetId.SD_IMAGE, "sd-image"))
+        # Spade is an explicit learning target until there is a real core;
+        # it must not silently join the default build.
+        if group is not TargetId.SPADE and any(a.name == alias_name for a in aliases)
+    ]
+
+    manifest = NinjaManifest(
+        header=(
+            "Generated by pybuild " + __version__ + " -- DO NOT EDIT.",
+            "Regenerate with: uv run ingrid graph   (or: python -m pybuild _regenerate)",
+            "All build outputs are disposable; this file is git-ignored.",
+            "Pools: 'quartus' (synthesis) and 'questa' (licensed sim) are single-slot.",
+            "Blocked targets are excluded on purpose and reported by 'ingrid graph'.",
+        ),
+        build_dir=_P("build"),
+        pools=_POOLS,
+        rules=_RULES,
+        edges=tuple(edges),
+        aliases=tuple(aliases),
+        defaults=tuple(ready_groups),
+    )
+    return manifest, targets
+
+
+def group_ready(targets: Mapping[str, TargetResult], group: TargetId) -> bool:
+    members = [r for r in targets.values() if r.group is group and r.in_group_alias]
+    return bool(members) and all(r.ready for r in members)
+
+
+def group_blockers(targets: Mapping[str, TargetResult], group: TargetId) -> list[Blocker]:
+    out: list[Blocker] = []
+    for r in targets.values():
+        if r.group is group:
+            for b in r.blockers:
+                if b not in out:
+                    out.append(b)
+    return out
+
+
+def generate(project: ProjectConfig, inv) -> GenerationResult:
+    manifest, targets = build_graph(project, inv)
+    content = render(manifest)
+    out_path = project.root / str(project.ninja_file)
+    changed = write_if_changed(out_path, content)
+    # pinned-source state stamps: ninja inputs for the container-native edges
+    for src in project.sources:
+        write_if_changed(project.root / str(_source_stamp_path(src)), f"{src.ref.value}\n")
+    if not group_blockers(targets, TargetId.SD_IMAGE):
+        _write_image_info(project, inv)
+    return GenerationResult(
+        path=project.ninja_file,
+        changed=changed,
+        content=content,
+        targets=targets,
+        aliases=tuple(a.name for a in manifest.aliases),
+        edge_count=len(manifest.edges),
+    )

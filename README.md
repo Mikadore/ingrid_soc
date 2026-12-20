@@ -12,7 +12,9 @@ Terasic DE10-Nano (Cyclone V SoC, 5CSEBA6U23I7).
   documents the handwritten Avalon-MM cocotb target.
 - [Spade workspace](docs/12-spade-workspace.md) documents the generated-HDL
   build edge, inactive slot shell, and dedicated Cocotb smoke target.
-- The previous iterations live untouched in `old-stuff/`.
+- The previous iterations were audited in `docs/01`; the local archive
+  (`old-stuff/`) was removed in the 2026-12 repository-layout refactor and
+  the audit stands as the record.
 
 ## Quick start (open-source flow — all working today)
 
@@ -23,7 +25,7 @@ toolchain/install-swim.sh             # pinned Spade project/build tool (cargo)
 toolchain/install-zig.sh              # pinned Zig HPS toolchain
 uv run ingrid doctor                   # tool/dependency report (required vs optional)
 uv run ingrid test                     # lint + cocotb + QEMU + HPS CLI tests
-uv run ingrid build spade              # Swim -> generated SystemVerilog under src/spade/build/
+uv run ingrid build spade              # Swim -> generated SystemVerilog under build/spade.sv
 uv run ingrid test spade --sim verilator  # Cocotb against the generated inactive slot shell
 uv run ingrid test smoke --sim questa  # cocotb tests under Questa (license-gated)
 uv run ingrid test hps                 # Zig CLI's native fixture tests
@@ -33,10 +35,13 @@ uv run ingrid build hps                # standalone Zig HPS CLI for ARM Cortex-A
 Requirements: `uv`, `ninja`, `verilator`, `qemu-system-riscv32`, and Rust
 `cargo` for the one-time Bender/Swim installs; the xPack RISC-V GCC and Zig
 are vendored under `toolchain/`. Bender 0.31.0 and Swim 0.21.0 install into
-ignored `build/tools/`. Python remains the typed build configuration and
-Ninja executes the graph; Bender supplies the ordered HDL source sets. The
-Spade shell is inactive and proves tool integration only. See `docs/06`,
-`docs/07`, and `docs/12`.
+ignored `build/tools/`. Python remains the typed build configuration — the
+root `build.py` is the authoritative project description, `pybuild/` holds
+the reusable build system, and Ninja executes the generated graph; Bender
+supplies the ordered HDL source sets. The repository root is itself a Swim
+project (`swim.toml` + `swim.lock`), so the Spade LSP works from a plain
+editor window on the repo folder. The Spade shell is inactive and proves
+tool integration only. See `docs/06`, `docs/07`, and `docs/12`.
 
 The RTL core is native RV64: `XLEN=64`, 32-bit instruction encoding, and
 `ADDR_WIDTH=32` are separate. The RV32 firmware smoke program and Zig HPS

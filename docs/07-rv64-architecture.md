@@ -29,7 +29,7 @@ Python remains the typed build configuration and Ninja remains the runner.
 and dependencies. Ninja produces `build/hdl/*.f` by invoking Bender, then uses
 those lists for Verilator and cocotb/Questa.
 
-`src/ingrid_soc/config/maps.py` declares the local AXI-Lite smoke register
+`build.py` declares the local AXI-Lite smoke register
 window. Ninja generates an SV package and a C header under `build/generated/`;
 the RTL and cocotb test consume the declared offsets. This map has a local
 base of zero relative to that peripheral. The HPS physical map is still

@@ -7,7 +7,7 @@ from pathlib import Path
 
 from typer.testing import CliRunner
 
-from ingrid_soc.cli import app
+from pybuild.cli import app
 
 runner = CliRunner()
 
@@ -228,8 +228,8 @@ class TestSources:
         detached worktree at the pinned commit; the mirror's branch is kept."""
         import subprocess
 
-        from ingrid_soc.config.sources import LINUX, PinnedRef, RefKind, SourceCheckout
-        from ingrid_soc.sources_ops import MIRROR_REMOTE, fetch_from_mirror
+        from pybuild.config.sources import PinnedRef, RefKind, SourceCheckout
+        from pybuild.sources_ops import MIRROR_REMOTE, fetch_from_mirror
 
         origin = tmp_path / "linux-origin"
         origin.mkdir()
@@ -286,8 +286,8 @@ class TestSources:
         assert again.ok and "current" in again.message
 
     def test_fetch_unresolved_source(self, tmp_path) -> None:
-        from ingrid_soc.config.sources import SourceCheckout
-        from ingrid_soc.sources_ops import fetch_checkout
+        from pybuild.config.sources import SourceCheckout
+        from pybuild.sources_ops import fetch_checkout
 
         bogus = SourceCheckout(
             name="linux", repo=None, ref=None,
@@ -301,8 +301,8 @@ class TestSources:
         """End-to-end fetch against a local origin: pinned tag, real clone."""
         import subprocess
 
-        from ingrid_soc.config.sources import PinnedRef, RefKind, SourceCheckout
-        from ingrid_soc.sources_ops import fetch_checkout
+        from pybuild.config.sources import PinnedRef, RefKind, SourceCheckout
+        from pybuild.sources_ops import fetch_checkout
 
         origin = tmp_path / "uboot-origin"
         origin.mkdir()

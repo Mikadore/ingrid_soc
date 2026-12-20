@@ -6,87 +6,81 @@ from pathlib import Path
 
 import pytest
 
-from ingrid_soc.config.decisions import DecisionId, decision_for
-from ingrid_soc.config.filesets import (
-    AVALON_MM_FIXTURE,
-    INGRID_CORE,
-    INGRID_MEMORY,
-    INGRID_SPADE_CORE,
-    fileset,
-)
-from ingrid_soc.config.image import PackageList
-from ingrid_soc.config.project import (
-    HelloConfig,
-    ProjectConfig,
+from pybuild.config.decisions import DecisionId, decision_for
+from pybuild.config.project import (
     find_project_root,
     is_project_root,
     load_project,
 )
-from ingrid_soc.config.sources import ALL_SOURCES, PinnedRef, RefKind, UBOOT
-from ingrid_soc.tools.spec import TargetId
+from pybuild.config.sources import PinnedRef, RefKind
+from pybuild.tools.spec import TargetId
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 class TestFilesetsAgainstRealRepo:
     def test_every_declared_file_exists_in_the_repo(self) -> None:
-        for fs in (INGRID_CORE, INGRID_MEMORY, INGRID_SPADE_CORE):
+        for fs in load_project(REPO_ROOT).filesets.values():
             for f in fs.files:
-                # The Swim build produces this file under the documented
-                # ignored output directory; a fresh checkout need not contain it.
-                if str(f) == "src/spade/build/spade.sv":
+                # The Swim build produces this file under the root build/
+                # output directory; a fresh checkout need not contain it.
+                if str(f) == "build/spade.sv":
                     continue
                 assert (REPO_ROOT / str(f)).is_file(), f
 
     def test_dpram_collision_marker_is_kept_in_sync(self) -> None:
         """The RAM's boundary-check message must keep the prefix the
         expected-failure Ninja edges grep for (docs/11-dpram.md)."""
-        from ingrid_soc.ninja.graph import DPRAM_COLLISION_MARKER
+        from pybuild.ninja.graph import DPRAM_COLLISION_MARKER
 
-        ram = REPO_ROOT / "src/rtl/ingrid/ingrid_dpram.sv"
+        ram = REPO_ROOT / "rtl/ingrid/ingrid_dpram.sv"
         assert DPRAM_COLLISION_MARKER in ram.read_text(), (
             "INGRID_DPRAM_COLLISION marker must stay in ingrid_dpram.sv; "
             "the expected-failure edges grep the sim log for it"
         )
-        assert fileset("ingrid_dpram").bender_target == "ingrid_dpram"
+        project = load_project(REPO_ROOT)
+        assert project.filesets["ingrid_dpram"].bender_target == "ingrid_dpram"
 
     def test_spade_fileset_uses_swim_generated_top(self) -> None:
-        spade = fileset("ingrid_spade_core")
+        project = load_project(REPO_ROOT)
+        spade = project.filesets["ingrid_spade_core"]
         assert spade.bender_target == "ingrid_spade_core"
-        assert str(spade.files[0]) == "src/spade/build/spade.sv"
+        assert str(spade.files[0]) == "build/spade.sv"
 
     def test_ingrid_fileset_is_ordered_package_first(self) -> None:
-        assert INGRID_CORE.files[0].name == "ingrid_pkg.sv"
-        assert INGRID_CORE.files[-1].name == "ingrid_core.sv"
+        project = load_project(REPO_ROOT)
+        core = project.filesets["ingrid_core"]
+        assert core.files[0].name == "ingrid_pkg.sv"
+        assert core.files[-1].name == "ingrid_core.sv"
 
     def test_avalon_fixture_is_a_single_handwritten_source(self) -> None:
-        assert AVALON_MM_FIXTURE.bender_target is None
-        assert AVALON_MM_FIXTURE.as_paths() == ("rtl/avalon_mm_fixture.sv",)
-        assert (REPO_ROOT / str(AVALON_MM_FIXTURE.files[0])).is_file()
-        assert (
-            load_project(REPO_ROOT).sim.dut_for("test_avalon_mm_fixture")
-            == AVALON_MM_FIXTURE.name
-        )
+        project = load_project(REPO_ROOT)
+        fixture = project.filesets["avalon_mm_fixture"]
+        assert fixture.bender_target is None
+        assert fixture.as_paths() == ("rtl/avalon_mm_fixture.sv",)
+        assert (REPO_ROOT / str(fixture.files[0])).is_file()
+        assert project.sim.dut_for("test_avalon_mm_fixture") == fixture.name
 
     def test_unknown_fileset_raises(self) -> None:
         with pytest.raises(KeyError):
-            fileset("does-not-exist")
+            load_project(REPO_ROOT).filesets["does-not-exist"]
 
 
 class TestSources:
     def test_uboot_is_pinned_to_the_documented_tag_commit(self) -> None:
-        assert UBOOT.repo == "https://github.com/u-boot/u-boot.git"
-        assert UBOOT.ref is not None
-        assert UBOOT.ref.kind is RefKind.COMMIT
-        assert UBOOT.ref.value == "ece349ade2973e220f524ce59e59711cc919263f"
-        assert UBOOT.tag == "v2026.07"
+        uboot = load_project(REPO_ROOT).source("uboot")
+        assert uboot.repo == "https://github.com/u-boot/u-boot.git"
+        assert uboot.ref is not None
+        assert uboot.ref.kind is RefKind.COMMIT
+        assert uboot.ref.value == "ece349ade2973e220f524ce59e59711cc919263f"
+        assert uboot.tag == "v2026.07"
 
     def test_mutable_branch_refs_are_refused(self) -> None:
         with pytest.raises(ValueError):
             RefKind("branch")
 
     def test_linux_is_pinned_to_the_verified_6_18_68_commit(self) -> None:
-        linux = {s.name: s for s in ALL_SOURCES}["linux"]
+        linux = load_project(REPO_ROOT).source("linux")
         assert linux.is_resolved
         assert linux.ref is not None
         assert linux.ref.value == "a3c82e3f4eda6662daba4bc5b67b4078cc76aa60"
@@ -97,9 +91,65 @@ class TestSources:
         assert str(PinnedRef(RefKind.TAG, "v1")) == "tag v1"
 
 
+class TestBuildDescription:
+    """build.py is the authoritative description consumed by the flow."""
+
+    def test_load_project_executes_build_py(self) -> None:
+        project = load_project(REPO_ROOT)
+        assert project.root == REPO_ROOT
+        assert project.name == "ingrid_soc_reborn"
+        assert project.board.fpga_device == "5CSEBA6U23I7"
+        assert set(project.filesets) >= {"ingrid_core", "ingrid_spade_core", "ingrid_dpram"}
+        assert project.lint_filesets == ("ingrid_core", "ingrid_memory")
+
+    def test_project_without_build_py_is_not_a_project_root(self, tmp_path, monkeypatch) -> None:
+        from pybuild.errors import ProjectRootError
+
+        (tmp_path / "rtl").mkdir()
+        (tmp_path / "sw" / "hello").mkdir(parents=True)
+        monkeypatch.setenv("INGRID_ROOT", str(tmp_path))
+        assert not is_project_root(tmp_path)
+        with pytest.raises(ProjectRootError):
+            find_project_root()
+
+    def test_broken_build_py_is_a_clear_error(self, tmp_path, monkeypatch) -> None:
+        from pybuild.errors import ProjectRootError
+
+        (tmp_path / "build.py").write_text("raise RuntimeError('boom')\n")
+        (tmp_path / "rtl").mkdir()
+        (tmp_path / "sw" / "hello").mkdir(parents=True)
+        with pytest.raises(ProjectRootError) as excinfo:
+            load_project(tmp_path)
+        assert "boom" in str(excinfo.value)
+
+    def test_machine_local_credentials_overlay_the_description(self, fake_repo: Path) -> None:
+        # A checkout without the machine-local override gets exactly the
+        # description build.py supplied (no invented credentials).
+        assert load_project(fake_repo).image.credentials.mode is None
+        # build.py itself never bakes credentials into the repo.
+        assert "root_password_hash" not in (REPO_ROOT / "build.py").read_text()
+
+
+class TestSimulationLayout:
+    def test_every_mapped_test_module_exists_in_sim_test(self) -> None:
+        project = load_project(REPO_ROOT)
+        mapped = [*project.sim.test_modules, *(m for m, _ in project.sim.expected_failures)]
+        for module in mapped:
+            path = REPO_ROOT / str(project.sim.test_path(module))
+            assert path.is_file(), path
+            assert f"sim.test.{module}" == f"{project.sim.test_package}.{module}"
+
+    def test_benches_never_reference_the_old_flat_layout(self) -> None:
+        old = [
+            p
+            for p in (REPO_ROOT / "sim").glob("test_*.py")
+        ]
+        assert old == [], "cocotb benches live in sim/test/ now"
+
+
 class TestDecisions:
     def test_image_decisions_are_recorded_with_resolutions(self) -> None:
-        for decision in ProjectConfig(root=REPO_ROOT).decisions:
+        for decision in load_project(REPO_ROOT).decisions:
             assert decision.recommendation
             assert decision.docs
             if decision.id.value != "qsys-hps-revision-1":
@@ -114,7 +164,7 @@ class TestDecisions:
         assert TargetId.SOC in d.blocks
 
     def test_open_vs_resolved_split(self) -> None:
-        from ingrid_soc.config.decisions import open_decisions, resolved_decisions
+        from pybuild.config.decisions import open_decisions, resolved_decisions
 
         assert [d.id.value for d in open_decisions()] == ["qsys-hps-revision-1"]
         assert resolved_decisions()
@@ -122,12 +172,12 @@ class TestDecisions:
 
 class TestImagePackages:
     def test_serial_getty_has_the_login_program_it_execs(self) -> None:
-        assert "login" in PackageList().packages
+        assert "login" in load_project(REPO_ROOT).image.packages.packages
 
 
 class TestProject:
     def test_hello_flags_preserved_from_build_sh(self) -> None:
-        cfg = HelloConfig()
+        cfg = load_project(REPO_ROOT).hello
         assert cfg.march == "rv32i_zicsr"
         assert cfg.mabi == "ilp32"
         assert cfg.cflags == (
@@ -157,7 +207,7 @@ class TestProject:
         assert is_project_root(fake_repo)
 
     def test_find_project_root_rejects_non_repo(self, tmp_path: Path, monkeypatch) -> None:
-        from ingrid_soc.errors import ProjectRootError
+        from pybuild.errors import ProjectRootError
 
         empty = tmp_path / "not-a-repo"
         empty.mkdir()

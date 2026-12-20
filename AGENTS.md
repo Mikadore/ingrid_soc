@@ -26,12 +26,20 @@
   this flow with a second top-level build system.
 - Use Bender for HDL dependencies and ordered, target-specific HDL source
   sets. Bender feeds the existing Ninja graph.
-- Keep Spade sources in `src/spade`; Ninja invokes the pinned Swim project and
-  Bender consumes its generated SystemVerilog from the documented ignored
-  `src/spade/build/` output. Keep Cocotb on the existing runner.
-- Keep HPS userspace tooling in Zig under `src/hps`, built through the
-  existing Python/Ninja graph. Do not replace its cross-build with the RISC-V
-  GCC or the Linux image cross compiler.
+- The repository root is the Swim project: `swim.toml`/`swim.lock` at the
+  root, Spade sources under `src/` (`src/main.spade` today), generated
+  SystemVerilog at `build/spade.sv` (Ninja invokes the pinned Swim project;
+  Bender consumes the generated output). `swim clean` wipes the whole shared
+  `build/` directory — document that consequence before relying on it. Do
+  not add non-Spade directories under `src/`: Swim treats each directory
+  there as a Spade module. Keep Cocotb on the existing runner.
+- Keep HPS userspace tooling in Zig under `hps`, built through the existing
+  Python/Ninja graph. Do not replace its cross-build with the RISC-V GCC or
+  the Linux image cross compiler.
+- Keep the reusable build-system implementation in `pybuild` (CLI under
+  `pybuild/cli/`) and the project-specific description in the root
+  `build.py`; pybuild loads the description from `build.py`, so values
+  appear in exactly one place.
 - Keep generated files under `build/` or other documented output directories.
   Edit their declarations or generators, not generated copies.
 

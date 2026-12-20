@@ -4,40 +4,46 @@
 
 ```
 pyproject.toml           single uv project: ingrid CLI + cocotb env (python 3.12/3.13)
-src/ingrid_soc/          the typed build system package (see docs/06)
-  config/                  board/filesets/sources/decisions/project (dataclasses)
-    maps.py                declarative local register map; no HPS base assumed
+build.py                 the authoritative project description (loaded by pybuild)
+pybuild/                 the reusable build-system implementation (see docs/06)
+  cli/                     the ingrid CLI (Typer + Rich)
+  config/                  typed schema: board/filesets/maps/sources/decisions/
+                           project (dataclasses; values come from build.py)
   mapgen.py                generated SystemVerilog/C views of the local map
   tools/                   tool specs + resolution order + version probing
   ninja/                   manifest model, emitter, graph generator
-  sim/runner.py            cocotb runner (port of the old sim/run_tests.py)
-  cli.py                   Typer CLI (doctor/graph/build/test/sources/...)
-src/hps/                 standalone Zig HPS userspace CLI component
-src/rtl/ingrid/          project RTL being consolidated under src/
-                         (starts with the dual-port RAM, see docs/11-dpram.md)
-src/spade/               Swim project and the user's Spade core workspace
-                         (generated HDL is ignored in src/spade/build/)
-tests/                   pytest: config, tools, ninja graph, CLI behavior
-build/                   generated build.ninja + stamps/logs (disposable, git-ignored)
-rtl/                     smoke-test RTL
+  sim/runner.py            cocotb runner
+swim.toml / swim.lock    the root Swim project: pinned Spade compiler revision
+src/                     Spade sources (Swim expects src/main.spade; every
+                         subdirectory there would be a Spade module)
+src/main.spade           inactive core-slot shell (docs/12)
+hps/                     standalone Zig HPS userspace CLI component
+rtl/                     project SystemVerilog
+  ingrid/                  native RV64 core components (see rtl/ingrid/README.md)
+                           incl. the dual-port RAM and ingrid_core_slot.sv --
+                           the valid/ready core-slot contract with its
+                           RAM-backed reference endpoint (docs/core-slot-v0.md)
+  reference/               nonsynthesizable RV32 reference model (docs/01)
   smoke_blinky.sv          counter/LED (Verilator+cocotb sanity)
   smoke_axil_periph.sv     AXI4-Lite register block (ID/SCRATCH/COUNT/CTRL)
   smoke_axi_mem.sv         AXI4 slave RAM with W-backpressure + variable R latency
   de10_nano_blinky.sv      board-facing top matching the ported pin constraints
-Bender.yml                 ordered HDL source sets; Bender.lock pins HDL dependencies
-  ingrid/                  native RV64 core components (see rtl/ingrid/README.md)
-                           (the dual-port RAM now lives in src/rtl/ingrid/;
-                           module names unchanged, all source sets updated)
-                           incl. ingrid_core_slot.sv — the valid/ready core-slot
-                           contract with its RAM-backed reference endpoint
-                           (docs/core-slot-v0.md)
-sim/                     cocotb testbenches + run_tests.py (thin wrapper)
+sim/                     cocotb benches + runners
+  test/                    unit and single-DUT cocotb benches (sim.test.*)
+  ip/                      verification IP + nonsynthesizable helpers
+  run_tests.py             thin wrapper (preserved CLI)
+  run_soc.py               reserved whole-chip/stack entry point (not implemented)
+tests/                   pytest: config, tools, ninja graph, CLI behavior
+build/                   generated build.ninja + stamps/logs + build/spade.sv
+                         (disposable, git-ignored; shared with Swim -- swim
+                         clean wipes it all, see docs/06)
+Bender.yml               ordered HDL source sets; Bender.lock pins HDL dependencies
 quartus/                 headless Quartus project scripts + ported SDC/pins
 platform/                Platform Designer (Qsys) HPS Tcl skeleton
 sw/                      bare-metal RISC-V software (hello) + bin2hex tool
 toolchain/               vendored xPack RISC-V gcc; downloads dir; container recipes
-docs/                    this documentation set
-old-stuff/               original ingrid/ingsoc/ingrid-new — untouched
+docs/                    this documentation set (docs/01 records the removed
+                         old-project archive as an audit)
 ```
 
 ## Proven commands (all passing)

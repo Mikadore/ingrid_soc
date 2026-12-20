@@ -25,7 +25,7 @@ load_package flow
 
 set_global_assignment -name TOP_LEVEL_ENTITY dpram_synth_top
 set_global_assignment -name SYSTEMVERILOG_FILE $root/experiments/dpram-synth/rtl/dpram_synth_top.sv
-set_global_assignment -name SYSTEMVERILOG_FILE $root/src/rtl/ingrid/ingrid_dpram.sv
+set_global_assignment -name SYSTEMVERILOG_FILE $root/rtl/ingrid/ingrid_dpram.sv
 
 # Keep the experiment quiet; inference info messages are what we want.
 set_global_assignment -name NUM_PARALLEL_PROCESSORS 2

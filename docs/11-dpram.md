@@ -1,6 +1,6 @@
 # ingrid_dpram — true dual-port RAM contract and the future HPS wrapper
 
-`ingrid_dpram` (`src/rtl/ingrid/ingrid_dpram.sv`) is the shared memory
+`ingrid_dpram` (`rtl/ingrid/ingrid_dpram.sv`) is the shared memory
 building block: two symmetric read/write ports (A and B), one shared
 rising-edge clock, byte write enables, registered synchronous reads, no
 reset. In the initial system design **port A faces Ingrid and port B faces

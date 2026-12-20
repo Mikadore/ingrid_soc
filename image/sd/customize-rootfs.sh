@@ -4,7 +4,7 @@
 # container's root, so numeric ownership/setuid bits/device nodes are real).
 #
 # Consumed by the generated Ninja graph; every value comes from the typed
-# ingrid configuration (see src/ingrid_soc/config/image.py) via arguments.
+# ingrid configuration (see build.py) via arguments.
 set -euo pipefail
 
 usage() { echo "usage: $0 --tree DIR --modules DIR --bootfiles DIR --boot-cmd FILE

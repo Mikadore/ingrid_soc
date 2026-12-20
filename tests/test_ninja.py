@@ -9,13 +9,13 @@ from pathlib import Path
 
 import pytest
 
-from ingrid_soc.config.project import load_project
-from ingrid_soc.ninja import graph as graph_gen
-from ingrid_soc.ninja.emitter import esc_path, shq, write_if_changed
-from ingrid_soc.ninja.model import BlockerKind
-from ingrid_soc.errors import NinjaPathError
+from pybuild.config.project import load_project
+from pybuild.ninja import graph as graph_gen
+from pybuild.ninja.emitter import esc_path, shq, write_if_changed
+from pybuild.ninja.model import BlockerKind
+from pybuild.errors import NinjaPathError
 from conftest import _write_fake_podman
-from ingrid_soc.tools.resolve import ToolInventory
+from pybuild.tools.resolve import ToolInventory
 
 
 def _inv(root: Path, env: dict[str, str]) -> ToolInventory:
@@ -43,8 +43,8 @@ class TestGeneration:
         assert "generator = 1" in c
         assert "restat = 1" in c
         assert "REGENERATE" in c
-        # regeneration deps include the package sources + manifest inputs
-        assert "src/ingrid_soc/ninja/graph.py" not in c or True  # fixture has no src/
+        # regeneration deps include the implementation sources + description
+        assert "build.py" in c
         assert "pyproject.toml" in c
 
     def test_avalon_fixture_has_bender_flist_and_verilator_edge(
@@ -67,13 +67,13 @@ class TestGeneration:
         project = load_project(fake_repo)
         content = graph_gen.generate(project, _inv(fake_repo, tool_env)).content
         assert (
-            "build src/spade/build/spade.sv: SPADE_BUILD src/spade/swim.toml "
-            "src/spade/swim.lock src/spade/src/main.spade"
+            "build build/spade.sv: SPADE_BUILD swim.toml "
+            "swim.lock src/main.spade"
         ) in content
         assert "swim build" in content
         assert (
             "build build/hdl/ingrid_spade_core.f: BENDER_FLIST "
-            "Bender.yml Bender.lock src/spade/build/spade.sv"
+            "Bender.yml Bender.lock build/spade.sv"
         ) in content
         assert "build test-spade-verilator: phony" in content
         assert "--test-module test_ingrid_spade_core" in content
@@ -124,9 +124,9 @@ class TestGeneration:
         project = load_project(fake_repo)
         result = graph_gen.generate(project, _inv(fake_repo, env))
         assert not graph_gen.group_ready(result.targets, __import__(
-            "ingrid_soc.tools.spec", fromlist=["TargetId"]).TargetId.SOC)
+            "pybuild.tools.spec", fromlist=["TargetId"]).TargetId.SOC)
         assert graph_gen.group_ready(result.targets, __import__(
-            "ingrid_soc.tools.spec", fromlist=["TargetId"]).TargetId.FIRMWARE)
+            "pybuild.tools.spec", fromlist=["TargetId"]).TargetId.FIRMWARE)
         assert "firmware" in result.aliases
         assert "soc" not in result.aliases
         bitstream = result.targets["bitstream"]
@@ -141,9 +141,24 @@ class TestGeneration:
         assert not pd.in_group_alias  # soc alias must stay buildable
         assert any(b.kind is BlockerKind.UNRESOLVED_DECISION for b in pd.blockers)
         # and the soc group is ready despite the platform blocker
-        from ingrid_soc.tools.spec import TargetId
+        from pybuild.tools.spec import TargetId
 
         assert graph_gen.group_ready(result.targets, TargetId.SOC)
+
+    def test_regenerate_tracks_the_description_and_implementation(self, fake_repo: Path, tool_env) -> None:
+        """The REGENERATE edge must fire when build.py or pybuild changes."""
+        (fake_repo / "pybuild").mkdir()
+        (fake_repo / "pybuild" / "graph.py").write_text("# fixture\n")
+        project = load_project(fake_repo)
+        content = graph_gen.generate(project, _inv(fake_repo, tool_env)).content
+        regen = next(
+            ln for ln in content.splitlines()
+            if ln.startswith("build build/build.ninja: REGENERATE")
+        )
+        deps = regen.removeprefix("build build/build.ninja: REGENERATE ").split()
+        assert "build.py" in deps
+        assert "pybuild/graph.py" in deps
+        assert "pyproject.toml" in deps
 
     def test_commands_are_shell_quoted(self, fake_repo: Path, tool_env) -> None:
         project = load_project(fake_repo)
@@ -338,7 +353,7 @@ class TestRealNinjaParsesIt:
             env={**env},
         )
         assert proc.returncode == 0, proc.stderr
-        assert "zig build-exe src/hps/main.zig" in proc.stdout
+        assert "zig build-exe hps/main.zig" in proc.stdout
         assert "build/hps/ingrid-hps" in proc.stdout
 
 
