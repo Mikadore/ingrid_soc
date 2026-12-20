@@ -85,6 +85,7 @@ def run_dut(
 ) -> int:
     """Build + run one cocotb test; returns the runner's exit code."""
     from cocotb_tools.runner import get_runner  # imported lazily: sim-only dep
+    from cocotb_tools.check_results import get_results  # sim-only dep
 
     if sim == "questa":
         _ensure_questa_path(inv)
@@ -133,6 +134,23 @@ def run_dut(
         test_args=test_args,
         extra_env=extra_env,
     )
+    # runner.test() returns normally even when tests fail or the module
+    # crashes: the outcome is only in the results XML.  The Ninja edge (and
+    # its stamp) must reflect the real result, so parse it and fail loudly.
+    results_xml = build_dir / project.sim.results_name
+    try:
+        num_tests, num_failed = get_results(results_xml)
+    except RuntimeError as exc:
+        print(f"cocotb produced no usable results for DUT {dut!r}: {exc}",
+              file=sys.stderr)
+        return 2
+    if num_failed or num_tests == 0:
+        print(
+            f"{num_failed}/{num_tests} cocotb test(s) failed for DUT "
+            f"{dut!r} (results: {results_xml})",
+            file=sys.stderr,
+        )
+        return 1
     return 0
 
 

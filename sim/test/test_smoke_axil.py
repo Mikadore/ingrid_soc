@@ -4,6 +4,9 @@ Exercises write/read of all four registers, read-only behavior, and the
 side-effect register (COUNT increments on CTRL writes).
 """
 
+import os
+from pathlib import Path
+
 import cocotb
 from cocotb.clock import Clock
 from cocotb.triggers import RisingEdge
@@ -11,7 +14,11 @@ from cocotb.triggers import RisingEdge
 from cocotbext.axi import AxiLiteBus, AxiLiteMaster
 from pybuild.config.project import load_project
 
-REGISTERS = {r.name: r for r in load_project().maps.registers}
+# The runner sets INGRID_ROOT so test modules can find the checkout
+# regardless of the simulator's cwd; fall back to this file's repo root
+# (sim/test/<file>.py -> parents[2]) for any other driver.
+_ROOT = Path(os.environ.get("INGRID_ROOT", Path(__file__).resolve().parents[2]))
+REGISTERS = {r.name: r for r in load_project(_ROOT).maps.registers}
 ID_VALUE = REGISTERS["ID"].reset_value
 
 
