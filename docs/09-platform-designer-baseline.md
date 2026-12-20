@@ -72,8 +72,20 @@ The GUI's HPS Clocks → Input Clocks page shows EOSC1 and EOSC2 each at
 25.0 MHz, matching the saved Qsys and generated HPS handoff. These are
 configured external HPS clock inputs; their actual board frequencies have
 not been measured. The FPGA-to-HPS PLL Reference Clocks section was
-collapsed, so no reference clock values from that section have been
-recorded. The displayed 100.0 MHz values under Peripheral FPGA Clocks match
+expanded and shows both “Enable FPGA-to-HPS SDRAM PLL reference clock” and
+“Enable FPGA-to-HPS peripheral PLL reference clock” unchecked; both
+frequency fields read 0.0 MHz. This matches the saved Qsys enable/frequency
+parameters and the zero reference-frequency values in the generated HPS
+handoff. These are optional FPGA-fabric-supplied reference inputs to HPS
+PLLs, distinct from the FPGA-to-HPS SDRAM port clock interfaces such as
+`f2h_sdram0_clock`. This does not disable the HPS DDR controller or mean
+that the DDR clock is 0 MHz. The peripheral and SDRAM PLLs can use
+FPGA-provided reference clocks; the fabric must provide a selected
+reference before the HPS uses it
+([peripheral PLL](https://docs.altera.com/r/docs/683126/21.2/cyclone-v-hard-processor-system-technical-reference-manual/peripheral-clock-group),
+[SDRAM PLL](https://docs.altera.com/r/docs/683126/21.2/cyclone-v-hard-processor-system-technical-reference-manual/sdram-clock-group)).
+Those sources are disabled in this baseline. The displayed 100.0 MHz values
+under Peripheral FPGA Clocks match
 the Qsys `FPGA_PERIPHERAL_INPUT_CLOCK_FREQ_*` settings. Intel describes
 these as frequency entries for HPS peripherals routed to FPGA pins
 ([Cyclone V HPS TRM](https://docs.altera.com/r/docs/683126/21.2/cyclone-v-hard-processor-system-technical-reference-manual/peripheral-fpga-clocks?tocId=cUjFm5tnZ4O~2hB1IsvL_Q)).
@@ -92,9 +104,8 @@ processor, buses, peripherals, and FPGA-facing clocks ([main clock group](https:
 [peripheral clock group](https://docs.altera.com/r/docs/683126/21.2/cyclone-v-hard-processor-system-technical-reference-manual/peripheral-clock-group)).
 These are configured HPS clock targets and sources, not measurements of
 clocks currently running on the board. Whether the user 0 clock is enabled
-and consumed in this design still needs confirmation. The FPGA-to-HPS PLL
-reference details and any additional output-clock rows below the captured
-viewport remain uninspected.
+and consumed in this design still needs confirmation. Any additional
+output-clock rows below the captured viewport remain uninspected.
 
 `hps_sdram_p0_summary.csv` reports positive setup and hold margins for its
 listed DDR timing paths and corners. The GUI's Board Settings page shows
