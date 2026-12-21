@@ -334,38 +334,26 @@ programs, and user data. The expansion has been hardware-verified on the
 nominal 64 GB card; the resolver fix still needs hardware verification.
 Nothing is flashed to any physical card by the build.
 
-## QSys/HPS revision one: facts still needed
+## Platform Designer baseline and Ingrid revision
 
-`platform/hps_minimal.tcl` remains the starting point; it is a documented
-skeleton and `platform-generate` stays **blocked** (visible in
-`ingrid graph soc`). Before any generation can run, revision one must
-settle (decision `qsys-hps-revision-1`):
+The opt-in `platform-generate` and `ghrd-bitstream` Ninja targets build the
+reviewed GHRD baseline from `platform/ghrd/`. See
+[the baseline guide](14-ghrd-build.md) for commands, provenance, report
+interpretation, and hardware limitations. The existing `soc` group remains
+the independent blinky smoke flow.
 
-- the exact Cyclone V HPS IP **component and parameter names** in Quartus
-  25.1 Lite (the file's `altera_arria10_hps` is a known-wrong placeholder —
-  confirm from the HPS IP wizard or `qsys-script`),
-- which FPGA-facing interfaces revision one actually exports
-  (lw bridge / full AXI / f2sdram / user clock / reset / f2h IRQ0 are listed
-  as *planned* in the Tcl, commented out),
-- HPS pin assignments, address map, IRQ assignment and bridge
-  parameterization (none are decided anywhere in the repo — they must not
-  be invented),
-- the first RTL that matches the generated interface names.
-
-The shared facts that *are* settled stay in one place: DE10-Nano device
-`5CSEBA6U23I7` (Cyclone V), 50 MHz input clock, Quartus project
-`ingrid_smoke` with top `de10_nano_blinky`, the smoke RTL filesets, and
-the boot flow preferences from docs/05 (u-boot.scr boot script, FAT+ext4
-two-partition layout). When revision one lands, the qsys edges
-(`qsys-script`/`qsys-generate`, pool `quartus`) activate from the same
-typed configuration — no second handwritten graph.
+`ingrid-platform-generate` remains blocked on `qsys-hps-revision-1`: the
+baseline establishes the saved reference system, not the address, IRQ,
+reset, and memory contract of the future Ingrid platform. The old
+`platform/hps_minimal.tcl` is a nonfunctional historical skeleton and must
+not be used to generate a system.
 
 ## Remaining manual steps
 
 - Quartus download/install + `QUARTUS_ROOTDIR` (docs/03) — the GUI flow and
   native Quartus project files remain usable directly; ingrid only wraps the
-  headless compile.  The `platform-generate` target stays blocked until
-  QSys/HPS revision 1 is settled (below).
+  headless compile. The baseline uses the checked-in reviewed Qsys inputs;
+  the later Ingrid-specific platform revision remains blocked.
 - Questa Starter license: `SALT_LICENSE_SERVER` must point at the
   node-locked `.dat` (docs/03 §1b; renewal 2027-11-29).
 - The **one-time reversible binfmt step** for the armhf rootfs bootstrap
@@ -374,7 +362,7 @@ typed configuration — no second handwritten graph.
   `ingrid deploy` stays an honest not-implemented stub; nothing writes to a
   device implicitly.
 - First-boot credentials for each built image (`ingrid.local.toml`).
-- Everything for the first QSys/HPS revision (below).
+- The remaining Ingrid-specific platform decisions and explicit board test.
 
 ## Tool boundary: host, distrobox, container
 

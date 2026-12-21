@@ -1,0 +1,76 @@
+# Reviewed DE10-Nano GHRD baseline
+
+This opt-in build stages the saved GHRD Platform Designer system and Quartus
+project into `build/ghrd/`. It does not program the FPGA or write an SD card.
+It is a reference baseline, not the finished Ingrid shell.
+
+## Source and changes
+
+The inputs in `platform/ghrd/` come from the reviewed working copy
+`ghrd-ignore-partitions-test-2026-12-19-ingrid-working-copy`. The saved
+`soc_system.qsys` is unchanged (SHA-256
+`fa6c63977af499238e3bb44c27f04dcf8477882b6c2db0eef49c56ae436c640c`).
+It contains the existing HPS, clocks, reset, bridge, peripheral and interrupt
+configuration. The QSF and top-level are derived from the Terasic DE10-Nano
+GHRD; the debounce source retains its Altera license notice. Generated vendor
+files and the external GHRD's compilation databases are not checked in.
+The supplied GHRD copy did not include a general redistribution license; the
+applicable terms for the imported Terasic and Altera sources have not been
+independently established.
+
+The QSF now explicitly registers the top-level HDL and removes the dangling
+`intr_capturer.v` entry, which did not exist in the reviewed copy. The
+previous generated `hps_reset` wrapper is replaced by a small explicit
+`altsource_probe` instance with the same parameter values. Other pin and
+system settings remain as observed. The original source stays untouched.
+
+## Build
+
+With Quartus Prime Lite 25.1std installed:
+
+```bash
+source toolchain/env-quartus.sh
+uv run ingrid graph soc
+ninja -f build/build.ninja platform-generate  # Qsys and sopcinfo
+ninja -f build/build.ninja ghrd-bitstream      # full compile, SOF and handoff
+ninja -f build/build.ninja ghrd-rbf            # optional SOF to RBF conversion
+```
+
+Python declares the input files in `build.py` and Ninja stages only those
+files, generates the system and compiles the Quartus project. The toolchain
+must be installed locally; the baseline does not require the external GHRD
+directory. `soc` continues to mean the existing blinky smoke design. The
+future `ingrid-platform-generate` remains blocked pending Ingrid's own map,
+IRQs and wiring; this reference build does not resolve them.
+
+The result includes `build/ghrd/soc_system.sopcinfo`, the Quartus reports
+under `build/ghrd/output_files/`, and HPS handoff under
+`build/ghrd/hps_isw_handoff/`. The SYSID timestamp is generated at build
+time, so bit-for-bit reproducibility is not expected.
+
+## Verification boundaries
+
+On Quartus Prime Lite 25.1std Build 1129, the staged prototype and the
+Ninja-driven baseline completed full compilation. The Ninja build also
+produced an RBF, and a repeat invocation reported no work. The generated
+`hps.xml` and `emif.xml` were byte-identical to the saved working-copy handoff (SHA-256
+`12ccd88ba4cb633726f89fc826b33b32cc528ea58884ac3c93b0a81b896ef5c8`
+and `0b13a1a4b9bc35f040e2a162cd2e784732b6067bd571dc42bdaa61c0fc374ad0`,
+respectively). Generated `.sopcinfo` comparison found all 1,824 HPS
+parameters, bridge/clock parameters, and the endpoints and recorded base
+addresses and IRQ numbers of Avalon and interrupt connections equal to the
+saved reference. The system ID timestamp changed on generation.
+
+The fitter reported critical warnings 169085 (72 of 172 pins lack exact
+location assignments) and 174073 (`HPS_DDR3_RZQ` lacks an exact location
+assignment); the saved reference fitter reported the same warnings. Platform
+Designer also warned about clock/reset on the IRQ mappers. These observations
+are not a review or a waiver of the warnings.
+
+The original saved design has been reported working on the board. A new
+compile does not by itself establish that its generated handoff matches the
+running preloader, that Linux can access the peripherals, or that its
+bitstream has been loaded and tested. Confirm those together during a
+separate explicit board session. Existing Quartus pin, DDR calibration and
+timing warnings must be examined in the new reports; the build does not
+silence them.
