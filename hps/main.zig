@@ -11,6 +11,20 @@ const Allocator = std.mem.Allocator;
 pub const SYSFS_DEFAULT = "/sys";
 pub const ENV_SYSFS_ROOT = "INGRID_SYSFS_ROOT";
 
+/// Addresses recorded by the generated DE10-Nano reference GHRD .sopcinfo
+/// and the Linux SoCFPGA reset/bridge drivers. These are GHRD-only bring-up
+/// constants, not the future Ingrid platform map.
+pub const GHRD_SYSID_ADDR: u64 = 0xff201000;
+pub const GHRD_LED_PIO_ADDR: u64 = 0xff203000;
+pub const GHRD_LW_BRIDGE_RESET_ADDR: u64 = 0xffd0501c;
+pub const GHRD_LW_BRIDGE_RESET_MASK: u32 = 1 << 1;
+/// Reset bits for the other two Cyclone V HPS/FPGA bridges in the GHRD.
+pub const GHRD_OTHER_BRIDGES_RESET_MASK: u32 = (1 << 0) | (1 << 2);
+pub const GHRD_L3_REMAP_ADDR: u64 = 0xff800000;
+pub const GHRD_L3_REMAP_ENABLED: u32 = 0x11;
+pub const GHRD_SYSID: u32 = 0x494e4752;
+pub const GHRD_LED_MASK: u32 = 0x7f;
+
 /// Upper bound for a single sysfs attribute read.
 const READ_LIMIT: Io.Limit = .limited(4096);
 
@@ -25,6 +39,11 @@ const CliAction = union(enum) {
     uio_list,
     uio_show: []const u8,
     uio_plan: struct { device: []const u8, map_index: usize },
+    ghrd_status,
+    ghrd_bridge_enable,
+    ghrd_sysid,
+    ghrd_led_get,
+    ghrd_led_set: u8,
 };
 
 const CliArgs = struct {
@@ -38,10 +57,13 @@ const CliParseError = error{
     MissingCommand,
     MissingDevice,
     MissingMapIndex,
+    MissingGhrdSubcommand,
+    MissingLedValue,
     MissingOptionValue,
     MissingSubcommand,
     TooManyPositionals,
     UnexpectedOption,
+    InvalidLedValue,
     UnknownCommand,
     UnknownOption,
 };
@@ -53,10 +75,13 @@ fn parseErrorMessage(err: CliParseError) []const u8 {
         CliParseError.MissingCommand => "provide a command (for example: uio list)",
         CliParseError.MissingDevice => "this command requires --device NAME",
         CliParseError.MissingMapIndex => "this command requires --map INDEX",
+        CliParseError.MissingGhrdSubcommand => "ghrd requires a subcommand (status, bridge, sysid, led)",
+        CliParseError.MissingLedValue => "ghrd led set requires --value 0..127",
         CliParseError.MissingOptionValue => "an option is missing its value",
         CliParseError.MissingSubcommand => "uio requires a subcommand (list, show, plan)",
         CliParseError.TooManyPositionals => "too many positional arguments",
         CliParseError.UnexpectedOption => "an option is not valid for this command",
+        CliParseError.InvalidLedValue => "LED value must be an integer from 0 through 127",
         CliParseError.UnknownCommand => "unknown command or subcommand",
         CliParseError.UnknownOption => "unknown option; use --help for usage",
     };
@@ -66,11 +91,12 @@ fn parseErrorMessage(err: CliParseError) []const u8 {
 /// parameters use named flags so the one binary can grow new HPS commands
 /// without making their arguments ambiguous.
 fn parseArgs(args: []const []const u8) CliParseError!CliArgs {
-    var positionals: [2][]const u8 = undefined;
+    var positionals: [4][]const u8 = undefined;
     var positional_count: usize = 0;
     var sysfs_root: ?[]const u8 = null;
     var device: ?[]const u8 = null;
     var map_index: ?usize = null;
+    var led_value: ?u8 = null;
     var i: usize = 1;
 
     while (i < args.len) {
@@ -96,6 +122,15 @@ fn parseArgs(args: []const []const u8) CliParseError!CliArgs {
                 return CliParseError.MissingOptionValue;
             }
             map_index = std.fmt.parseInt(usize, args[i], 10) catch return CliParseError.InvalidMapIndex;
+        } else if (std.mem.eql(u8, arg, "--value")) {
+            if (led_value != null) return CliParseError.DuplicateOption;
+            i += 1;
+            if (i >= args.len or args[i].len == 0 or std.mem.startsWith(u8, args[i], "--")) {
+                return CliParseError.MissingOptionValue;
+            }
+            const parsed_value = std.fmt.parseInt(u16, args[i], 0) catch return CliParseError.InvalidLedValue;
+            if (parsed_value > 127) return CliParseError.InvalidLedValue;
+            led_value = @intCast(parsed_value);
         } else if (std.mem.startsWith(u8, arg, "-")) {
             return CliParseError.UnknownOption;
         } else {
@@ -107,26 +142,62 @@ fn parseArgs(args: []const []const u8) CliParseError!CliArgs {
     }
 
     if (positional_count == 0) return CliParseError.MissingCommand;
-    if (!std.mem.eql(u8, positionals[0], "uio")) return CliParseError.UnknownCommand;
-    if (positional_count < 2) return CliParseError.MissingSubcommand;
+    if (std.mem.eql(u8, positionals[0], "uio")) {
+        if (positional_count != 2) return CliParseError.TooManyPositionals;
+        if (led_value != null) return CliParseError.UnexpectedOption;
 
-    const subcommand = positionals[1];
-    if (std.mem.eql(u8, subcommand, "list")) {
-        if (device != null or map_index != null) return CliParseError.UnexpectedOption;
-        return .{ .sysfs_root = sysfs_root, .action = .uio_list };
+        const subcommand = positionals[1];
+        if (std.mem.eql(u8, subcommand, "list")) {
+            if (device != null or map_index != null) return CliParseError.UnexpectedOption;
+            return .{ .sysfs_root = sysfs_root, .action = .uio_list };
+        }
+        if (std.mem.eql(u8, subcommand, "show")) {
+            if (device == null) return CliParseError.MissingDevice;
+            if (map_index != null) return CliParseError.UnexpectedOption;
+            return .{ .sysfs_root = sysfs_root, .action = .{ .uio_show = device.? } };
+        }
+        if (std.mem.eql(u8, subcommand, "plan")) {
+            if (device == null) return CliParseError.MissingDevice;
+            if (map_index == null) return CliParseError.MissingMapIndex;
+            return .{
+                .sysfs_root = sysfs_root,
+                .action = .{ .uio_plan = .{ .device = device.?, .map_index = map_index.? } },
+            };
+        }
+        return CliParseError.UnknownCommand;
     }
-    if (std.mem.eql(u8, subcommand, "show")) {
-        if (device == null) return CliParseError.MissingDevice;
-        if (map_index != null) return CliParseError.UnexpectedOption;
-        return .{ .sysfs_root = sysfs_root, .action = .{ .uio_show = device.? } };
-    }
-    if (std.mem.eql(u8, subcommand, "plan")) {
-        if (device == null) return CliParseError.MissingDevice;
-        if (map_index == null) return CliParseError.MissingMapIndex;
-        return .{
-            .sysfs_root = sysfs_root,
-            .action = .{ .uio_plan = .{ .device = device.?, .map_index = map_index.? } },
-        };
+    if (std.mem.eql(u8, positionals[0], "ghrd")) {
+        if (sysfs_root != null or device != null or map_index != null) return CliParseError.UnexpectedOption;
+        if (positional_count < 2) return CliParseError.MissingGhrdSubcommand;
+
+        const subcommand = positionals[1];
+        if (std.mem.eql(u8, subcommand, "status")) {
+            if (positional_count != 2 or led_value != null) return CliParseError.UnexpectedOption;
+            return .{ .sysfs_root = null, .action = .ghrd_status };
+        }
+        if (std.mem.eql(u8, subcommand, "sysid")) {
+            if (positional_count != 2 or led_value != null) return CliParseError.UnexpectedOption;
+            return .{ .sysfs_root = null, .action = .ghrd_sysid };
+        }
+        if (std.mem.eql(u8, subcommand, "bridge")) {
+            if (positional_count != 3 or led_value != null) return CliParseError.UnexpectedOption;
+            if (std.mem.eql(u8, positionals[2], "enable")) {
+                return .{ .sysfs_root = null, .action = .ghrd_bridge_enable };
+            }
+            return CliParseError.UnknownCommand;
+        }
+        if (std.mem.eql(u8, subcommand, "led")) {
+            if (positional_count != 3) return CliParseError.TooManyPositionals;
+            if (std.mem.eql(u8, positionals[2], "get")) {
+                if (led_value != null) return CliParseError.UnexpectedOption;
+                return .{ .sysfs_root = null, .action = .ghrd_led_get };
+            }
+            if (std.mem.eql(u8, positionals[2], "set")) {
+                return .{ .sysfs_root = null, .action = .{ .ghrd_led_set = led_value orelse return CliParseError.MissingLedValue } };
+            }
+            return CliParseError.UnknownCommand;
+        }
+        return CliParseError.UnknownCommand;
     }
     return CliParseError.UnknownCommand;
 }
@@ -158,6 +229,11 @@ pub fn main(init: std.process.Init) !u8 {
         .uio_list => cmdUioList(gpa, io, sysfs),
         .uio_show => |name| cmdUioShow(gpa, io, sysfs, name),
         .uio_plan => |plan| cmdUioPlan(gpa, io, sysfs, plan.device, plan.map_index),
+        .ghrd_status => cmdGhrdStatus(),
+        .ghrd_bridge_enable => cmdGhrdBridgeEnable(),
+        .ghrd_sysid => cmdGhrdSysid(),
+        .ghrd_led_get => cmdGhrdLedGet(),
+        .ghrd_led_set => |value| cmdGhrdLedSet(value),
     };
 }
 
@@ -172,6 +248,11 @@ fn printUsage(io: Io) bool {
         \\  uio list
         \\  uio show --device NAME
         \\  uio plan --device NAME --map INDEX
+        \\  ghrd status
+        \\  ghrd bridge enable
+        \\  ghrd sysid
+        \\  ghrd led get
+        \\  ghrd led set --value 0..127
         \\
         \\Options:
         \\  --sysfs-root PATH     Override sysfs root (default: /sys)
@@ -369,7 +450,7 @@ fn parseUioMap(allocator: Allocator, io: Io, maps_dir: Io.Dir, dir_name: []const
     return .{ .index = index, .name = name, .addr = addr, .size = size, .offset = offset };
 }
 
-const SysfsReadError = error{FileNotFound, FileAccessError} || Allocator.Error;
+const SysfsReadError = error{ FileNotFound, FileAccessError } || Allocator.Error;
 
 fn readSysfsFile(allocator: Allocator, io: Io, dir: Io.Dir, sub_path: []const u8) SysfsReadError![]u8 {
     return dir.readFileAlloc(io, sub_path, allocator, READ_LIMIT) catch |err| switch (err) {
@@ -571,6 +652,209 @@ fn cmdUioPlan(allocator: Allocator, io: Io, sysfs: Io.Dir, name: []const u8, map
     w.print("\n", .{}) catch return 1;
     w.print("NOTE: dry run only; no device access is performed.\n", .{}) catch return 1;
     out.end() catch return 1;
+    return 0;
+}
+
+pub fn ghrdLwBridgeEnabled(reset_register: u32) bool {
+    return reset_register & GHRD_LW_BRIDGE_RESET_MASK == 0;
+}
+
+pub fn ghrdLwBridgeDeassertValue(reset_register: u32) u32 {
+    return reset_register & ~GHRD_LW_BRIDGE_RESET_MASK;
+}
+
+pub fn ghrdOtherBridgesAreReset(reset_register: u32) bool {
+    return reset_register & GHRD_OTHER_BRIDGES_RESET_MASK == GHRD_OTHER_BRIDGES_RESET_MASK;
+}
+
+const GhrdSysidInfo = struct {
+    id: u32,
+    timestamp: u32,
+};
+
+/// Reads one aligned 32-bit physical register through /dev/mem. The GHRD
+/// bridge and peripheral addresses are page-aligned or word-aligned, and the
+/// mapped page is always unmapped before returning.
+fn readPhysical32(address: u64) anyerror!u32 {
+    const page_size = std.heap.pageSize();
+    const page_mask: u64 = @as(u64, @intCast(page_size)) - 1;
+    const page_base = address & ~page_mask;
+    const page_offset: usize = @intCast(address - page_base);
+    const fd = try std.posix.openat(
+        std.posix.AT.FDCWD,
+        "/dev/mem",
+        .{ .ACCMODE = .RDONLY, .SYNC = true },
+        0,
+    );
+    defer _ = std.posix.system.close(fd);
+    const mapped = try std.posix.mmap(
+        null,
+        page_size,
+        .{ .READ = true },
+        .{ .TYPE = .SHARED },
+        fd,
+        page_base,
+    );
+    defer std.posix.munmap(mapped);
+
+    const word: *const volatile u32 = @ptrCast(@alignCast(mapped.ptr + page_offset));
+    return word.*;
+}
+
+fn writePhysical32(address: u64, value: u32) anyerror!void {
+    const page_size = std.heap.pageSize();
+    const page_mask: u64 = @as(u64, @intCast(page_size)) - 1;
+    const page_base = address & ~page_mask;
+    const page_offset: usize = @intCast(address - page_base);
+    const fd = try std.posix.openat(
+        std.posix.AT.FDCWD,
+        "/dev/mem",
+        .{ .ACCMODE = .RDWR, .SYNC = true },
+        0,
+    );
+    defer _ = std.posix.system.close(fd);
+    const mapped = try std.posix.mmap(
+        null,
+        page_size,
+        .{ .READ = true, .WRITE = true },
+        .{ .TYPE = .SHARED },
+        fd,
+        page_base,
+    );
+    defer std.posix.munmap(mapped);
+
+    const word: *volatile u32 = @ptrCast(@alignCast(mapped.ptr + page_offset));
+    word.* = value;
+}
+
+fn readGhrdSysid() anyerror!GhrdSysidInfo {
+    const reset_register = try readPhysical32(GHRD_LW_BRIDGE_RESET_ADDR);
+    if (!ghrdLwBridgeEnabled(reset_register)) return error.GhrdBridgeDisabled;
+    return .{
+        .id = try readPhysical32(GHRD_SYSID_ADDR),
+        .timestamp = try readPhysical32(GHRD_SYSID_ADDR + 4),
+    };
+}
+
+fn cmdGhrdStatus() u8 {
+    const reset_register = readPhysical32(GHRD_LW_BRIDGE_RESET_ADDR) catch |err| {
+        std.debug.print("Error: cannot read the SoCFPGA bridge reset register: {t}\n", .{err});
+        return 1;
+    };
+    const enabled = ghrdLwBridgeEnabled(reset_register);
+    std.debug.print("GHRD lightweight bridge: {s}\n", .{if (enabled) "enabled" else "disabled"});
+    if (!enabled) {
+        std.debug.print("System ID: not read; run 'ghrd bridge enable' after loading the GHRD\n", .{});
+        return 0;
+    }
+
+    const info = readGhrdSysid() catch |err| {
+        std.debug.print("Error: cannot read the GHRD system ID: {t}\n", .{err});
+        return 1;
+    };
+    std.debug.print("System ID: 0x{x:0>8} (expected 0x{x:0>8})\n", .{ info.id, GHRD_SYSID });
+    std.debug.print("Timestamp: 0x{x:0>8}\n", .{info.timestamp});
+    return if (info.id == GHRD_SYSID) 0 else 1;
+}
+
+fn cmdGhrdBridgeEnable() u8 {
+    const before = readPhysical32(GHRD_LW_BRIDGE_RESET_ADDR) catch |err| {
+        std.debug.print("Error: cannot read the SoCFPGA bridge reset register: {t}\n", .{err});
+        return 1;
+    };
+    if (!ghrdOtherBridgesAreReset(before)) {
+        std.debug.print(
+            "Error: another HPS/FPGA bridge is already out of reset (0x{x:0>8}); refusing to replace the write-only L3 remap value\n",
+            .{before},
+        );
+        return 1;
+    }
+    const after = ghrdLwBridgeDeassertValue(before);
+    writePhysical32(GHRD_LW_BRIDGE_RESET_ADDR, after) catch |err| {
+        std.debug.print("Error: cannot deassert the GHRD lightweight bridge: {t}\n", .{err});
+        return 1;
+    };
+    // This is the value written by the in-tree SoCFPGA bridge driver's
+    // enable path when only LWHPS2FPGA is active.
+    writePhysical32(GHRD_L3_REMAP_ADDR, GHRD_L3_REMAP_ENABLED) catch |err| {
+        std.debug.print("Error: cannot update the SoCFPGA L3 remap register: {t}\n", .{err});
+        return 1;
+    };
+    const reset_readback = readPhysical32(GHRD_LW_BRIDGE_RESET_ADDR) catch |err| {
+        std.debug.print("Error: cannot verify the SoCFPGA bridge reset register: {t}\n", .{err});
+        return 1;
+    };
+    // The Cyclone V L3 remap register is write-only, so only verify the
+    // readable reset-controller state here. The following GHRD SYSID check
+    // verifies that the bridge is usable.
+    if (!ghrdLwBridgeEnabled(reset_readback)) {
+        std.debug.print(
+            "Error: bridge reset readback still asserts reset (0x{x:0>8})\n",
+            .{reset_readback},
+        );
+        return 1;
+    }
+    const info = readGhrdSysid() catch |err| {
+        std.debug.print("Error: bridge is out of reset, but GHRD SYSID access failed: {t}\n", .{err});
+        return 1;
+    };
+    if (info.id != GHRD_SYSID) {
+        std.debug.print("Error: bridge is out of reset, but SYSID is 0x{x:0>8}, expected 0x{x:0>8}\n", .{ info.id, GHRD_SYSID });
+        return 1;
+    }
+    std.debug.print("GHRD lightweight bridge enabled (reset 0x{x:0>8} -> 0x{x:0>8}, SYSID 0x{x:0>8})\n", .{ before, reset_readback, info.id });
+    return 0;
+}
+
+fn cmdGhrdSysid() u8 {
+    const info = readGhrdSysid() catch |err| {
+        std.debug.print("Error: cannot read GHRD system ID: {t}\n", .{err});
+        return 1;
+    };
+    std.debug.print("System ID: 0x{x:0>8} (expected 0x{x:0>8})\n", .{ info.id, GHRD_SYSID });
+    std.debug.print("Timestamp: 0x{x:0>8}\n", .{info.timestamp});
+    return if (info.id == GHRD_SYSID) 0 else 1;
+}
+
+fn cmdGhrdLedGet() u8 {
+    const info = readGhrdSysid() catch |err| {
+        std.debug.print("Error: cannot confirm the loaded GHRD system ID: {t}\n", .{err});
+        return 1;
+    };
+    if (info.id != GHRD_SYSID) {
+        std.debug.print("Error: loaded design ID 0x{x:0>8} does not match the GHRD\n", .{info.id});
+        return 1;
+    }
+    const value = readPhysical32(GHRD_LED_PIO_ADDR) catch |err| {
+        std.debug.print("Error: cannot read the GHRD LED PIO: {t}\n", .{err});
+        return 1;
+    };
+    std.debug.print("LED PIO: 0x{x:0>2}\n", .{value & GHRD_LED_MASK});
+    return 0;
+}
+
+fn cmdGhrdLedSet(value: u8) u8 {
+    const info = readGhrdSysid() catch |err| {
+        std.debug.print("Error: cannot confirm the loaded GHRD system ID: {t}\n", .{err});
+        return 1;
+    };
+    if (info.id != GHRD_SYSID) {
+        std.debug.print("Error: loaded design ID 0x{x:0>8} does not match the GHRD\n", .{info.id});
+        return 1;
+    }
+    writePhysical32(GHRD_LED_PIO_ADDR, value) catch |err| {
+        std.debug.print("Error: cannot write the GHRD LED PIO: {t}\n", .{err});
+        return 1;
+    };
+    const readback = readPhysical32(GHRD_LED_PIO_ADDR) catch |err| {
+        std.debug.print("Error: cannot read back the GHRD LED PIO: {t}\n", .{err});
+        return 1;
+    };
+    if (readback & GHRD_LED_MASK != value) {
+        std.debug.print("Error: LED PIO readback 0x{x:0>2} did not match requested value 0x{x:0>2}\n", .{ readback & GHRD_LED_MASK, value });
+        return 1;
+    }
+    std.debug.print("LED PIO: 0x{x:0>2}\n", .{readback & GHRD_LED_MASK});
     return 0;
 }
 
@@ -904,5 +1188,53 @@ test "CLI rejects unknown flags and duplicate options" {
     try testing.expectError(
         CliParseError.DuplicateOption,
         parseArgs(&.{ "ingrid-hps", "uio", "list", "--sysfs-root", "/sys", "--sysfs-root", "/tmp/sys" }),
+    );
+}
+
+test "GHRD bridge helpers change only the lightweight bridge reset bit" {
+    try testing.expect(!ghrdLwBridgeEnabled(0x7));
+    try testing.expect(ghrdLwBridgeEnabled(0x5));
+    try testing.expectEqual(@as(u32, 0x5), ghrdLwBridgeDeassertValue(0x7));
+    try testing.expectEqual(@as(u32, 0x5), ghrdLwBridgeDeassertValue(0x5));
+    try testing.expectEqual(@as(u32, 0x80000005), ghrdLwBridgeDeassertValue(0x80000007));
+    try testing.expect(ghrdOtherBridgesAreReset(0x7));
+    try testing.expect(ghrdOtherBridgesAreReset(0x5));
+    try testing.expect(!ghrdOtherBridgesAreReset(0x4));
+}
+
+test "CLI parses GHRD status and bridge commands" {
+    const status = try parseArgs(&.{ "ingrid-hps", "ghrd", "status" });
+    try testing.expect(std.meta.activeTag(status.action) == .ghrd_status);
+
+    const enable = try parseArgs(&.{ "ingrid-hps", "ghrd", "bridge", "enable" });
+    try testing.expect(std.meta.activeTag(enable.action) == .ghrd_bridge_enable);
+
+    const sysid = try parseArgs(&.{ "ingrid-hps", "ghrd", "sysid" });
+    try testing.expect(std.meta.activeTag(sysid.action) == .ghrd_sysid);
+}
+
+test "CLI parses bounded GHRD LED reads and writes" {
+    const get = try parseArgs(&.{ "ingrid-hps", "ghrd", "led", "get" });
+    try testing.expect(std.meta.activeTag(get.action) == .ghrd_led_get);
+
+    const set_decimal = try parseArgs(&.{ "ingrid-hps", "ghrd", "led", "set", "--value", "127" });
+    switch (set_decimal.action) {
+        .ghrd_led_set => |value| try testing.expectEqual(@as(u8, 127), value),
+        else => return error.TestUnexpectedResult,
+    }
+
+    const set_hex = try parseArgs(&.{ "ingrid-hps", "ghrd", "led", "set", "--value", "0x01" });
+    switch (set_hex.action) {
+        .ghrd_led_set => |value| try testing.expectEqual(@as(u8, 1), value),
+        else => return error.TestUnexpectedResult,
+    }
+
+    try testing.expectError(
+        CliParseError.InvalidLedValue,
+        parseArgs(&.{ "ingrid-hps", "ghrd", "led", "set", "--value", "128" }),
+    );
+    try testing.expectError(
+        CliParseError.MissingLedValue,
+        parseArgs(&.{ "ingrid-hps", "ghrd", "led", "set" }),
     );
 }
