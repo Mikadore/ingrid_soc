@@ -1245,6 +1245,11 @@ def _linux(
         f"echo 'DE10-Nano Linux device-tree patch already applied'; "
         f"else patch --batch --forward -p1 -d /work/{linux.dest} "
         f"< /work/{k.kernel_source_patch}; fi && "
+        f"if patch --dry-run --reverse -p1 -d /work/{linux.dest} "
+        f"< /work/{k.kernel_serial_patch} >/dev/null 2>&1; then "
+        f"echo 'DE10-Nano serial console settings already present'; "
+        f"else patch --batch --forward -p1 -d /work/{linux.dest} "
+        f"< /work/{k.kernel_serial_patch}; fi && "
         f"cd /work/{k.kernel_build_dir} && "
         f"make -f /work/{linux.dest}/Makefile O=/work/{k.kernel_build_dir} ARCH=arm "
         f"CROSS_COMPILE={k.cross_prefix} {k.kernel_defconfig} && "
@@ -1256,7 +1261,7 @@ def _linux(
     edges.append(NinjaEdge(
         rule="KERNEL_CONFIG",
         outputs=(k.kernel_build_dir / ".config",),
-        implicit=(_source_stamp_path(linux), frag, k.kernel_source_patch),
+        implicit=(_source_stamp_path(linux), frag, k.kernel_source_patch, k.kernel_serial_patch),
         command=merge_cmd,
         description=f"kernel {k.kernel_defconfig} + fragment ({frag})",
         pool=POOL_KBUILD,
@@ -1266,7 +1271,7 @@ def _linux(
         rule="KERNEL_BUILD",
         outputs=(k.kernel_build_dir / "arch/arm/boot/zImage", dtb_out),
         inputs=(k.kernel_build_dir / ".config",),
-        implicit=(_source_stamp_path(linux), k.kernel_source_patch),
+        implicit=(_source_stamp_path(linux), k.kernel_source_patch, k.kernel_serial_patch),
         # `dtbs` (not per-file targets): subdir DTBs have no top-level rule
         command=kern_make("zImage", "dtbs"),
         description="kernel zImage + socfpga_cyclone5_de10nano.dtb",
@@ -1278,7 +1283,7 @@ def _linux(
         rule="KERNEL_MODULES",
         outputs=(k.modules_dir / "modules.ok",),
         inputs=(k.kernel_build_dir / ".config",),
-        implicit=(_source_stamp_path(linux), k.kernel_source_patch),
+        implicit=(_source_stamp_path(linux), k.kernel_source_patch, k.kernel_serial_patch),
         command=kern_make("modules") + " && " + _container_run(project, inv, [
             "bash", "-c",
             f"cd /work/{k.kernel_build_dir} && make -f /work/{linux.dest}/Makefile "
@@ -1401,6 +1406,7 @@ def _sd_image(
         creds_args += ["--authorized-keys", f"/work/{creds.root_authorized_keys}"]
     rbf = [f"--fpga-rbf", "/work/quartus/build/ingrid_smoke.rbf"] if img.include_fpga_rbf else []
     console_args = ["--console", img.boot.console] if img.boot.console else []
+    extra_boot_args = ["--extra-bootargs", img.boot.extra_bootargs] if img.boot.extra_bootargs else []
 
     custom_cmd = _container_run(project, inv, [
         "bash", "image/sd/customize-rootfs.sh",
@@ -1410,7 +1416,7 @@ def _sd_image(
         "--boot-cmd", f"/work/build/image/boot.cmd",
         "--kernel-release", _kernel_release(project) or "unknown",
         "--hostname", img.boot.hostname,
-        *console_args,
+        *console_args, *extra_boot_args,
         "--root-device", img.boot.root_device,
         "--boot-partition", img.boot.boot_partition,
         "--kernel-addr", img.boot.kernel_addr,
@@ -1425,7 +1431,14 @@ def _sd_image(
     edges.append(NinjaEdge(
         rule="ROOTFS_CUSTOMIZE",
         outputs=(img.rootfs_custom_stamp,),
-        inputs=(k.modules_dir / "modules.ok", img.rootfs_dir_stamp),
+        # customize-rootfs copies both boot artifacts; without explicit
+        # dependencies Ninja can package stale kernels or device trees.
+        inputs=(
+            k.modules_dir / "modules.ok",
+            img.rootfs_dir_stamp,
+            k.kernel_build_dir / "arch/arm/boot/zImage",
+            k.kernel_build_dir / "arch/arm/boot/dts/intel/socfpga" / k.kernel_dtb,
+        ),
         implicit=(
             _P("image/sd/customize-rootfs.sh"),
             _P("image/kernel-fragment.config"),
@@ -1556,6 +1569,7 @@ def _write_image_info(project: ProjectConfig, inv) -> None:
         f"uboot source fix: {k.uboot_source_patch} (SoCFPGA raw MMC offset hook)",
         f"uboot HPS QTS patch: {k.uboot_hps_patch} (saved DE10-Nano handoff)",
         f"kernel board DT patch: {k.kernel_source_patch} (DE10-Nano lightweight H2F bridge)",
+        f"kernel serial recovery patch: {k.kernel_serial_patch}",
         "",
         "[debian]",
         f"codename: {img.debian.codename} ({img.debian.release_version} stable at pin time)",
@@ -1587,9 +1601,8 @@ def _write_image_info(project: ProjectConfig, inv) -> None:
         "rootfs lacked systemd-resolved (split into its own Debian 13 package).",
         "The current source adds systemd-resolved and ca-certificates, and checks",
         "that the resolver unit, resolvectl, and CA bundle exist. DNS on the",
-        "rebuilt candidate still needs hardware retesting. The current image has",
-        "no Linux serial console: access is SSH (U-Boot SPL/U-Boot still print on",
-        "HPS UART0 during early boot).",
+        "rebuilt candidate still needs hardware retesting.",
+        f"Linux serial console: {img.boot.console or 'disabled'}; SSH is also available.",
     ]
     info_path = project.root / str(img.info_file)
     write_if_changed(info_path, "\n".join(lines) + "\n")

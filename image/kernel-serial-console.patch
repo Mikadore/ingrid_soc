@@ -1,0 +1,20 @@
+--- a/arch/arm/boot/dts/intel/socfpga/socfpga_cyclone5_de10nano.dts
++++ b/arch/arm/boot/dts/intel/socfpga/socfpga_cyclone5_de10nano.dts
+@@ -14,6 +14,9 @@
+ 	model = "Terasic DE10-Nano";
+ 	compatible = "terasic,de10-nano", "altr,socfpga-cyclone5", "altr,socfpga";
+ 
++	chosen {
++		stdout-path = "serial0:115200n8";
++	};
+ 
+ 	memory@0 {
+ 		/* 1 GiB */
+@@ -89,7 +92,6 @@
+ 	 * no handshaking lines
+ 	 */
+ 	clock-frequency = <100000000>;
+-	status = "disabled";
+ };
+ 
+ &fpga_bridge0 {
