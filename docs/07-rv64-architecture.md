@@ -1,11 +1,15 @@
 # 07 — RV64 architecture and migration roadmap
 
-## Current direction
+## Reference RTL and new-core direction
 
-The structural core is native RV64 SystemVerilog. The width contract is
-explicit:
+There is no current core implementation. `rtl/ingrid/` contains RV64
+SystemVerilog reference modules and smoke targets; `src/main.spade` is an
+inactive interface shell. The new core will be developed primarily under
+`src/`, either in Spade or in SystemVerilog with a Spade wrapper. It will use
+Avalon-MM at its memory/peripheral boundary. The width notes below describe
+the intended RV64 contract, not an existing core.
 
-| Parameter | Meaning | Current default |
+| Parameter | Meaning | Reference value |
 |---|---|---:|
 | `XLEN` | Architectural register, PC, immediate, and datapath width | 64 |
 | `INSTR_WIDTH` | Encoded instruction width | 32 bits |
@@ -16,7 +20,7 @@ XLEN. Normal RV64 shifts use six-bit shift amounts; word shifts use five bits.
 The RV32 bare-metal QEMU hello remains a build-system smoke program, while the
 HPS deploy utility remains Zig. Neither defines the core's ISA.
 
-The current decoder covers the base RV64 integer arithmetic, control flow,
+The reference decoder covers the base RV64 integer arithmetic, control flow,
 loads/stores, and word instructions. FENCE is currently a no-op, SYSTEM
 instructions only raise status flags, and unsupported extensions have no
 architectural behavior. Traps, CSRs, interrupts, misaligned-access
@@ -59,13 +63,13 @@ not establish that the core boots or that the HPS board image boots.
 
 ## Blockers and migration order
 
-| Blocker | Current state | Next step |
+| Area | Current state | Next step |
 |---|---|---|
-| Core/RAM timing | Core expects same-cycle instruction/load data; portable RAM is synchronous | Add a small fetch/execute control stage or another explicit latency protocol; verify with a program-level cocotb test |
-| RTL behavior | Directed ALU/decoder checks exist; full instruction execution is not verified | Add regfile/fetch/memory checks and a retirement-level RV64 test after the timing contract is closed |
-| RAM synthesis | Generic byte-enabled true-dual-port wrapper is lintable; Quartus inference is unverified | Run Quartus synthesis, confirm M10K mapping and read-during-write behavior |
-| HPS/FPGA system | `qsys-hps-revision-1` remains unresolved; the current Tcl is a skeleton with a wrong HPS component placeholder | Confirm HPS IP names, bridges, clocks/resets, pins, IRQ, and HPS physical address map before generation |
-| Physical board | No FPGA programming or SD-card boot has been performed | Keep programming explicit; validate on the DE10-Nano before claiming hardware behavior |
+| New core interface | No core implementation; the Spade shell is inactive. The intended boundary is one Avalon-MM master for instruction and data traffic. | Define arbitration, request holding, response tagging, address/data widths, and accepted latency. One master serializes simultaneous requests; it does not issue two independent commands at once. |
+| RAM implementation | Open. The reference inferred RAM has a documented Quartus inference mismatch; Quartus On-Chip Memory IP is now an allowed candidate behind Avalon-MM. | Compare the IP configuration and any portable model against the selected clocks, width, byte enables, latency, and read-during-write/collision behavior. |
+| RTL behavior | Reference ALU/decoder checks exist; no new core execution is verified. | Build the new core in `src/`, then add directed and program-level tests against the agreed Avalon-MM target. |
+| HPS/FPGA system | The reviewed DE10-Nano GHRD build and HPS-to-fabric SYSID/LED smoke test are complete. No Ingrid core is connected. | Reuse that HPS baseline and declare new Ingrid windows from the generated Platform Designer map. |
+| Physical board | The reference GHRD was JTAG-loaded and HPS reads/writes were verified. New core hardware has not been tested. | Keep programming explicit; validate each new core and memory configuration on the DE10-Nano before claiming hardware behavior. |
 
 Proceed in that order. Add architectural trap behavior and privilege support
 after the execution and memory interfaces are stable. Caches and RISC-V Linux

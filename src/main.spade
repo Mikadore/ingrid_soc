@@ -1,5 +1,5 @@
-// Inactive RV64 core shell with one Avalon-MM host for fetches and data.
-// See docs/12-spade-workspace.md for the host profile.
+// Inactive Avalon-MM interface shell; this is not a core implementation.
+// See docs/12-spade-workspace.md for the candidate host profile.
 
 #[no_mangle(all)]
 entity ingrid_spade_core(
