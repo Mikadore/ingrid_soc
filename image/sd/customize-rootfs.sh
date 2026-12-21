@@ -11,12 +11,13 @@ usage() { echo "usage: $0 --tree DIR --modules DIR --bootfiles DIR --boot-cmd FI
  --kernel-release VER --hostname H [--console DEV] --root-device DEV
  --boot-partition MMC --kernel-addr A --fdt-addr A --fdt-file F
  --debian-snapshot URL --runtime-suite S --runtime-mirror M
- [--extra-bootargs ARGS] [--password-hash HASH] [--authorized-keys FILE] [--fpga-rbf FILE]
+ [--extra-bootargs ARGS] [--password-hash HASH] [--authorized-keys FILE]
+ [--mac-address MAC] [--fpga-rbf FILE]
  [--kernel-image NAME]"; }
 
 TREE="" MODS="" BOOTFILES="" BOOTCMD="" KREL="" HOSTNAME_="" CONSOLE="" EXTRA_BOOTARGS=""
 ROOTDEV="" BOOTPART="" KADDR="" FADDR="" FDTFILE="" SNAP="" SUITE="" MIRROR=""
-PHASH="" AUTHKEYS="" RBFFILE="" KIMG="zImage"
+PHASH="" AUTHKEYS="" MACADDR="" RBFFILE="" KIMG="zImage"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -39,6 +40,7 @@ while [ $# -gt 0 ]; do
     --runtime-mirror) MIRROR="$2"; shift 2;;
     --password-hash) PHASH="$2"; shift 2;;
     --authorized-keys) AUTHKEYS="$2"; shift 2;;
+    --mac-address) MACADDR="$2"; shift 2;;
     --fpga-rbf) RBFFILE="$2"; shift 2;;
     *) echo "unknown arg: $1" >&2; usage; exit 2;;
   esac
@@ -174,6 +176,15 @@ DHCP=yes
 [DHCP]
 RouteMetric=100
 EOF
+if [ -n "$MACADDR" ]; then
+  cat > "$TREE/etc/systemd/network/10-ingrid-eth0.link" <<EOF
+[Match]
+Path=platform-ff702000.ethernet
+
+[Link]
+MACAddress=$MACADDR
+EOF
+fi
 ln -sf /usr/lib/systemd/system/systemd-networkd.service \
   "$TREE/etc/systemd/system/multi-user.target.wants/systemd-networkd.service"
 ln -sf /usr/lib/systemd/system/systemd-networkd.socket \

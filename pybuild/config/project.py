@@ -345,10 +345,15 @@ def load_project(root: Path) -> ProjectConfig:
     project = load_build_description(root)
     # Machine-local configuration (git-ignored ingrid.local.toml) is flow
     # machinery, not part of the committed description: it overlays
-    # credentials on top of whatever build.py supplied.
+    # credentials and board-local network settings on build.py.
     overrides = load_build_overrides(root)
+    image_changes = {}
     if overrides.credentials.mode is not None:
-        image = replace(project.image, credentials=overrides.credentials)
+        image_changes["credentials"] = overrides.credentials
+    if overrides.mac_address is not None:
+        image_changes["mac_address"] = overrides.mac_address
+    if image_changes:
+        image = replace(project.image, **image_changes)
         project = replace(project, image=image)
     return project
 

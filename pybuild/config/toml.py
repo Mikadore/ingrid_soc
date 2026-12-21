@@ -13,6 +13,10 @@ ignored -- the error lists the valid keys):
     git-ignored so nothing shared is baked into the repository.  A build
     without either value refuses to produce an image.
 
+``[image.network]``
+    ``mac_address`` (optional unicast MAC address) is a machine-local
+    override for a persistent systemd .link rule in the built image.
+
 ``[sources.<name>]``
     ``mirror = "/path"`` -- an existing local git clone used purely for
     object reuse when fetching (e.g. a full torvalds checkout providing
@@ -40,6 +44,7 @@ _OVERRIDE_FILES = ("ingrid.toml", "ingrid.local.toml")
 class BuildOverrides:
     tools: dict[ToolId, Path] = field(default_factory=dict)
     credentials: ImageCredentials = field(default_factory=ImageCredentials)
+    mac_address: str | None = None
     source_mirrors: dict[str, Path] = field(default_factory=dict)
     sources: tuple[str, ...] = ()  # files the values came from
 
@@ -84,6 +89,39 @@ def _parse_credentials(data: dict, path: Path, out: BuildOverrides) -> None:
     out.credentials = creds
 
 
+def _parse_image_network(data: dict, path: Path, out: BuildOverrides) -> None:
+    image = data.get("image") or {}
+    if not isinstance(image, dict):
+        raise ToolConfigError(f"{path}: [image] must be a table")
+    section = image.get("network")
+    if section is None:
+        return
+    if not isinstance(section, dict):
+        raise ToolConfigError(f"{path}: [image.network] must be a table")
+    known = {"mac_address"}
+    for key, value in section.items():
+        if key not in known:
+            raise ToolConfigError(
+                f"{path}: unknown image.network key '{key}' (valid: {', '.join(sorted(known))})"
+            )
+        if not isinstance(value, str) or not value.strip():
+            raise ToolConfigError(f"{path}: image.network.{key} must be a non-empty string")
+    mac = section.get("mac_address")
+    if mac is None:
+        return
+    octets = mac.split(":")
+    if (
+        len(octets) != 6
+        or any(len(part) != 2 or any(c not in "0123456789abcdefABCDEF" for c in part) for part in octets)
+    ):
+        raise ToolConfigError(
+            f"{path}: image.network.mac_address must be six colon-separated hexadecimal octets"
+        )
+    if int(octets[0], 16) & 1:
+        raise ToolConfigError(f"{path}: image.network.mac_address must be a unicast address")
+    out.mac_address = ":".join(part.lower() for part in octets)
+
+
 def _parse_sources(data: dict, path: Path, out: BuildOverrides) -> None:
     section = data.get("sources")
     if section is None:
@@ -112,6 +150,7 @@ def load_build_overrides(root: Path) -> BuildOverrides:
             raise ToolConfigError(f"{path}: invalid TOML: {exc}") from None
         _parse_tools(data, path, out)
         _parse_credentials(data, path, out)
+        _parse_image_network(data, path, out)
         _parse_sources(data, path, out)
         out.sources += (str(path),)
     return out

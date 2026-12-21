@@ -168,6 +168,8 @@ class ImageConfig:
     #: is NOT wired into U-Boot v2026.07's defconfig (no CONFIG_FPGA), so the
     #: file would be shipped for Linux-side bring-up only)
     include_fpga_rbf: bool
+    #: optional, machine-local Ethernet MAC override applied by a systemd .link file
+    mac_address: str | None = None
     #: credentials resolved from the machine-local override at build time
     credentials: ImageCredentials = ImageCredentials()
 

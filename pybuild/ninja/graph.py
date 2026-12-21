@@ -1404,6 +1404,7 @@ def _sd_image(
         creds_args += ["--password-hash", creds.root_password_hash]
     if creds.root_authorized_keys:
         creds_args += ["--authorized-keys", f"/work/{creds.root_authorized_keys}"]
+    mac_args = ["--mac-address", img.mac_address] if img.mac_address else []
     rbf = [f"--fpga-rbf", "/work/quartus/build/ingrid_smoke.rbf"] if img.include_fpga_rbf else []
     console_args = ["--console", img.boot.console] if img.boot.console else []
     extra_boot_args = ["--extra-bootargs", img.boot.extra_bootargs] if img.boot.extra_bootargs else []
@@ -1426,7 +1427,7 @@ def _sd_image(
         "--debian-snapshot", img.debian.snapshot_url,
         "--runtime-suite", img.debian.runtime_suite,
         "--runtime-mirror", img.debian.runtime_mirror,
-        *creds_args, *rbf,
+        *creds_args, *mac_args, *rbf,
     ]) + f" && touch {shq(str(tree / '.customized'))} && touch {shq(str(img.rootfs_custom_stamp))}"
     edges.append(NinjaEdge(
         rule="ROOTFS_CUSTOMIZE",
@@ -1443,6 +1444,12 @@ def _sd_image(
             _P("image/sd/customize-rootfs.sh"),
             _P("image/kernel-fragment.config"),
             _P("build.py"),
+            *(
+                (_P("ingrid.local.toml"),)
+                if (project.root / "ingrid.local.toml").is_file()
+                else ()
+            ),
+            *((creds.root_authorized_keys,) if creds.root_authorized_keys else ()),
         ),
         command=custom_cmd,
         description="rootfs finalize: modules, network/ssh/console/credentials, boot files",
@@ -1591,6 +1598,7 @@ def _write_image_info(project: ProjectConfig, inv) -> None:
         "autoboot: 2-second default delay, load mmc 0:2 0x02100000 boot.scr, source 0x02100000",
         f"credentials: {img.credentials.mode.value if img.credentials.mode else 'none'}"
         " (hash/keys from ingrid.local.toml; never stored here)",
+        f"ethernet MAC: {img.mac_address or 'systemd persistent policy'}",
         "runtime package management: apt and ca-certificates installed; APT indexes are omitted, run apt update before installing",
         "runtime DNS: systemd-networkd DHCP feeds systemd-resolved; /etc/resolv.conf uses its stub resolver",
         "",
