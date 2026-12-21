@@ -16,13 +16,11 @@ pybuild/                 the reusable build-system implementation (see docs/06)
 swim.toml / swim.lock    the root Swim project: pinned Spade compiler revision
 src/                     Spade sources (Swim expects src/main.spade; every
                          subdirectory there would be a Spade module)
-src/main.spade           inactive core-slot shell (docs/12)
+src/main.spade           inactive Avalon-MM interface shell (docs/12)
 hps/                     standalone Zig HPS userspace CLI component
 rtl/                     project SystemVerilog
-  ingrid/                  native RV64 core components (see rtl/ingrid/README.md)
-                           incl. the dual-port RAM and ingrid_core_slot.sv --
-                           the valid/ready core-slot contract with its
-                           RAM-backed reference endpoint (docs/core-slot-v0.md)
+  ingrid/                  historical RV64 reference components and tests
+                           (see rtl/ingrid/README.md); not the new core
   reference/               nonsynthesizable RV32 reference model (docs/01)
   smoke_blinky.sv          counter/LED (Verilator+cocotb sanity)
   smoke_axil_periph.sv     AXI4-Lite register block (ID/SCRATCH/COUNT/CTRL)

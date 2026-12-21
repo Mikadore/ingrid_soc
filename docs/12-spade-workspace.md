@@ -1,19 +1,28 @@
 # Spade workspace and simulation path
 
 The repository root is the Swim project, and the Spade sources live under
-`src/` (today `src/main.spade`). The `ingrid_spade_core` entity is an
-inactive shell with a single Avalon-MM host for instruction fetches and
-data accesses. Its three interrupt inputs are level signals.
+`src/` (today `src/main.spade`). There is no current core implementation;
+`ingrid_spade_core` is only an inactive interface shell. It sketches one
+Avalon-MM master host for the future core's instruction fetches and data
+accesses. Its three interrupt inputs are level signals.
 
 ## Avalon-MM host
 
-The port prefix is `avm_`. The host has a 32-bit byte address, 64-bit
-read and write data, and eight byte enables. Use one command at a time
-and `waitrequestAllowance=0`. A command transfers on the rising edge
-where `read` or `write` is asserted and `waitrequest` is low. Hold the
+The port prefix is `avm_`. The shell's candidate host has a 32-bit byte
+address, 64-bit read and write data, and eight byte enables. Use one command
+at a time and `waitrequestAllowance=0`. A command transfers on the rising
+edge where `read` or `write` is asserted and `waitrequest` is low. Hold the
 command and payload together while stalled. Sample each read result when
 `readdatavalid` is high. The profile uses single beats and has no separate
 write response.
+
+One Avalon-MM master can serve both instruction fetches and data accesses.
+The core must arbitrate them before driving `avm_`: it issues one command,
+keeps the other request pending or stalled, and remembers whether an accepted
+read response belongs to a fetch or a load. This serializes simultaneous
+fetch/data requests; it does not provide two independent same-cycle memory
+transactions. The inactive shell emits no requests, so this arbitration has
+not been implemented or verified yet.
 
 The 64-bit host drives an 8-byte-aligned bus address. Byte enables select
 the desired lanes on stores and subword reads. For a 32-bit instruction
@@ -21,17 +30,19 @@ fetch, use the PC's bit 2 to select the low or high half of the 64-bit
 read result. When implementing the core, retain whether each outstanding
 read is a fetch or a load so the result reaches the right consumer.
 
-The host can connect through Platform Designer to the core-facing agent
-of [the shared RAM wrapper](11-dpram.md#shared-avalon-mm-ram). Its other
-agent gives the HPS access to the same bytes. With the current shell,
-`avm_read` and `avm_write` are always low.
+The host can connect through Platform Designer to an Avalon-MM memory slave.
+Candidates include the reference shared RAM wrapper in
+[docs/11-dpram.md](11-dpram.md) and Quartus On-Chip Memory IP. The selected
+implementation must match the host's clock, width, byte-enable, latency, and
+collision contract; no RAM implementation is mandated by this interface.
+With the current shell, `avm_read` and `avm_write` are always low.
 
 ## Project layout
 
 ```text
 swim.toml          Swim project file + pinned Spade compiler revision
 swim.lock          resolved Spade compiler revision
-src/main.spade     inactive core-slot shell; replace with the first experiment
+src/main.spade     inactive Avalon-MM interface shell; not a core implementation
                    (src/ is Swim's Spade-module area: one main.spade per
                    directory, so nothing else lives there)
 build/spade.sv     generated SystemVerilog (ignored, disposable; see below)

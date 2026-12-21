@@ -1,10 +1,16 @@
 # ingrid_dpram — true dual-port RAM and the shared Avalon-MM wrapper
 
+This document records the `rtl/ingrid/` reference RAM and its experiments. It
+does not prescribe the new core's platform memory implementation. The new
+core keeps an Avalon-MM boundary; either inferred RAM or Quartus On-Chip
+Memory IP may sit behind it after the required behavior is defined and tested.
+
 `ingrid_dpram` (`rtl/ingrid/ingrid_dpram.sv`) is the shared memory
 building block: two symmetric read/write ports (A and B), one shared
 rising-edge clock, byte write enables, registered synchronous reads, no
 reset. In the shared RAM wrapper **port A faces Ingrid and port B faces the HPS**.
-The RAM remains portable inferred SystemVerilog with a flat port interface.
+This implementation is portable inferred SystemVerilog with a flat port
+interface; it is retained as a reference.
 
 Functional tests: `sim/test_ingrid_dpram.py` (cocotb, Verilator and Questa).
 The unsupported collision condition is exercised separately by
@@ -51,7 +57,7 @@ edges. Synthesis-inference experiment: `experiments/dpram-synth/`.
   the shared wrapper suppresses core-side commands during core reset and
   prevents cross-port collisions.
 
-## Keep-both-users-working notes
+## Reference RTL consumers
 
 - `ingrid_core_slot` (`rtl/ingrid/`) instantiates the RAM behind port A:
   `a_en` is the accepted-non-faulted-request flag, so reads are sampled
@@ -89,10 +95,10 @@ The PULP candidates were inspected against this contract:
   3. Its read-during-write behavior is **output-stable on writes**, not the
      read-first return this contract defines.
 
-Decision: **no dependency**; the RAM stays a small, self-contained inferred
-implementation behind the existing replaceable interface. If a vendor or
-third-party cell later satisfies the contract on Cyclone V, it can replace
-`ingrid_dpram` behind the same ports.
+The earlier decision was **no dependency**: this reference RAM stayed a small,
+self-contained inferred implementation. That decision applies to this
+reference component; it does not prohibit a vendor memory IP in the new
+Platform Designer system.
 
 ## Quartus inference result (not verified for FPGA)
 
@@ -107,14 +113,14 @@ and byte-enable inference did not occur in any tested shape (TDP/SDP,
 *does* infer `BIDIR_DUAL_PORT`, but that is a different read-during-write
 contract. Full matrix and reproduction: `experiments/dpram-synth/README.md`.
 
-Consequences: FPGA RAM implementation is **not verified** here, and no
-M10K mapping is claimed. A production path to the fabric must make an
-explicit RDW-mode/byte-enable decision (vendor wrapper, template changes,
-or IP) and re-verify; it must not silently differ from the simulation
-contract above. As always, a synthesis result is not functional
-verification.
+This experiment shows that this exact inferred shape does not map to M10K
+under the tested Quartus version and configuration. It does not rule out
+Quartus On-Chip Memory IP. For a new platform implementation, compare the IP
+settings with the selected Avalon-MM and shared-access contract, then verify
+the generated synthesis and functional behavior. A synthesis result alone is
+not functional verification.
 
-## Shared Avalon-MM RAM
+## Reference shared Avalon-MM RAM
 
 `rtl/ingrid/ingrid_shared_ram.sv` connects two Avalon-MM agents to a
 single `ingrid_dpram`. The core agent has a 64-bit data bus and the HPS
@@ -193,6 +199,7 @@ and [pipelined reads](https://docs.altera.com/r/docs/683091/22.3/avalon-interfac
   mapping, read timing, and reset. `sim/test/test_ingrid_shared_ram.py`
   covers collision priority, concurrent access, read timing after stalls,
   and HPS loading during core reset.
-- Simulation covers the RTL interfaces. The Platform Designer system, the
-  DE10-Nano hardware, and M10K inference of this RAM path need separate
-  verification.
+- These tests cover the reference RTL interfaces. The DE10-Nano GHRD HPS
+  smoke is recorded in [docs/14-ghrd-build.md](14-ghrd-build.md); it does not
+  verify a new core or either candidate RAM implementation in a new core
+  platform.

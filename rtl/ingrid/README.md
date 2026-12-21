@@ -1,12 +1,14 @@
-# Ingrid RV64 RTL
+# Historical RV64 RTL reference
 
-The structural RTL is now native RV64 SystemVerilog. The default architectural
-width is `XLEN=64`; instruction encodings stay 32 bits (`INSTR_WIDTH=32`), and
-the external byte-address buses have an independent `ADDR_WIDTH` (32 by
-default for the current SoC boundary). Do not derive instruction or physical
-address width from `XLEN`.
+This directory records earlier RV64 SystemVerilog experiments and their
+regression targets. There is no current core implementation here. Treat these
+modules as reference material; the new core is developed primarily under
+`src/`, with Avalon-MM at its memory/peripheral boundary. The old implementation
+uses architectural width `XLEN=64`, instruction width 32, and independent
+physical address width; these are reference values, not a finished core
+interface.
 
-## Current implementation
+## Reference implementation
 
 - RV64I integer decode and execution, including 64-bit shifts, `LD`/`SD`,
   `LWU`, and the RV64 word operations (`ADDIW`, `ADDW`, `SUBW`, `SLLW`,
@@ -15,20 +17,18 @@ address width from `XLEN`.
 - Parameterized register file, PC, ALU, branch comparison, memory wrapper,
   and portable inferred dual-port RAM (`rtl/ingrid/ingrid_dpram.sv`;
   module name unchanged, docs/11-dpram.md is its contract).
-- A local AXI-Lite register map is declared in
-  `build.py`; the Ninja graph generates a SystemVerilog
-  package and C header under `build/generated/`. This is a local peripheral
-  window. The HPS/global base address remains unresolved with QSys revision
-  one.
+- A local AXI-Lite register map is declared in `build.py`; the Ninja graph
+  generates a SystemVerilog package and C header under `build/generated/`.
+  This describes a reference local peripheral window, not the new HPS map.
 - Bender owns ordered HDL source sets in `Bender.yml` and the dependency lock
   in `Bender.lock`. The existing Python/Ninja graph runs Bender-generated
   file lists for Verilator and cocotb. Bender currently has no external HDL
   dependencies.
 
-The implementation was assembled from the older projects (see the audit in
-docs/01; the local archive was removed in the 2026-12 layout refactor), but
-it is no longer RV32I. The old `reference/mdl.sv` remains an RV32 model
-and is not an RV64 architectural reference.
+The reference implementation was assembled from older projects (see the audit
+in docs/01; the local archive was removed in the 2026-12 layout refactor). The
+old `reference/mdl.sv` remains an RV32 model and is not an RV64 architectural
+reference.
 
 ## Verification state
 
@@ -44,11 +44,12 @@ The following checks are currently runnable through the existing workflow:
 - `uv run ingrid test smoke --sim questa` uses the same cocotb tests when the
   Questa license environment is available.
 
-Lint and unit tests do not establish core-to-memory integration, Quartus RAM
-inference, FPGA programming, or a hardware boot. No DE10-Nano boot has been
-performed.
+Lint and unit tests do not establish integration of a new core, Quartus RAM
+mapping, or hardware behavior. The DE10-Nano Linux boot and GHRD
+HPS-to-fabric SYSID/LED smoke are recorded in docs/14-ghrd-build.md; no new
+core implementation has been programmed onto the board.
 
-## Known blockers and migration steps
+## Known limits of this reference
 
 1. **Synchronous RAM latency is not handled by the single-cycle core.**
    `ingrid_core` expects the current instruction and load data in the same
@@ -72,10 +73,10 @@ performed.
    production RAM path to the fabric needs an explicit RDW-mode and
    byte-enable decision, then Quartus synthesis re-verification. The
    register-file reset style is also unverified for synthesis.
-5. **Platform Designer is still blocked.** Confirm the Cyclone V HPS
-   component/parameters, bridges, pins, IRQ, and address map before generating
-   a platform or connecting RTL. `uv run ingrid graph soc` reports the
-   unresolved `qsys-hps-revision-1` decision.
+5. **No Ingrid core is integrated with Platform Designer.** The reviewed
+   DE10-Nano GHRD now builds and has passed an HPS-to-fabric SYSID/LED smoke
+   test; see docs/14-ghrd-build.md. The new core's own windows and IRQs still
+   need to be declared from its generated Platform Designer map.
 6. **Later roadmap only:** after the core/memory contract and architectural
    tests are stable, decide whether to add caches and a privileged execution
    path. RISC-V Linux support requires that architecture, MMU/page-table

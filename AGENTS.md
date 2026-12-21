@@ -33,6 +33,11 @@
   `build/` directory — document that consequence before relying on it. Do
   not add non-Spade directories under `src/`: Swim treats each directory
   there as a Spade module. Keep Cocotb on the existing runner.
+- There is no current core implementation. Treat `rtl/ingrid` as reference
+  material and `rtl/` as a reusable component library. The new core belongs
+  primarily in the `src/` core workspace and may be written in Spade or in
+  SystemVerilog with a Spade wrapper. Preserve Swim's module layout and route
+  source ordering through Bender and the existing Ninja graph.
 - Keep HPS userspace tooling in Zig under `hps`, built through the existing
   Python/Ninja graph. Do not replace its cross-build with the RISC-V GCC or
   the Linux image cross compiler.
@@ -45,20 +50,27 @@
 
 ## RTL architecture
 
-- The core is native RV64 SystemVerilog. Architectural registers, the PC,
-  immediates, ALU operands/results, and register-file values use `XLEN`.
+- The new core targets RV64. Architectural registers, the PC, immediates, ALU
+  operands/results, and register-file values use `XLEN`.
 - RV32 instruction encoding width is a separate fixed parameter
   (`INSTR_WIDTH=32`). Physical fetch/data address width is separately
   configurable as `ADDR_WIDTH`; do not infer either width from `XLEN`.
 - Implement the RV64I base integer behavior and RV64 word operations with
   their required 32-bit result sign extension. Keep unsupported extensions
   and privileged behavior explicit in decode/documentation.
-- Keep RAM wrappers portable and inferred from synthesizable RTL. Do not
-  bind the core to Quartus-generated memory IP. Keep memory/register maps
-  declarative and generate their RTL/software constants through Ninja.
-- The current synchronous RAM and single-cycle core have a read-latency
-  integration gap. Do not claim a working system until that contract is
-  closed and functionally verified.
+- Use Avalon-MM as the core-facing memory/peripheral interface. A single
+  Avalon-MM master can arbitrate instruction and data requests, but can issue
+  only one command at a time; define how the unselected request is held or
+  stalled, how read responses are tagged, and what latency the core accepts.
+- RAM may use portable inferred RTL or Quartus On-Chip Memory IP behind the
+  Avalon-MM boundary. Keep vendor-specific IP outside the core interface.
+  Document and verify the selected width, ports, clocks, byte enables, read
+  latency, and read-during-write/collision behavior against the core contract.
+  Keep memory/register maps declarative and generate their RTL/software
+  constants through Ninja.
+- Do not assume the reference modules in `rtl/ingrid` are the new core or its
+  RAM implementation. Claim a working system only after the new core and the
+  selected memory contract pass functional, program-level verification.
 
 ## Build and verification
 

@@ -1,11 +1,13 @@
 # Core slot v0 — flat valid/ready contract
 
-`ingrid_core_slot` (`rtl/ingrid/ingrid_core_slot.sv`) is the stable boundary a
-CPU core plugs into. The v0 instance ships as a RAM-backed reference endpoint:
-the slot interface is the contract, the 2 KiB RAM behind it is only a stand-in
-memory until the fabric memory exists. Any module that drives/sinks these
-signals can replace the reference endpoint (or the future core) without
-touching the contract — that is the point of the slot.
+This document records the historical `rtl/ingrid/ingrid_core_slot` reference
+contract. It is not the active core interface. The new core has no existing
+implementation to plug into this slot; its intended boundary is one Avalon-MM
+master as described in [docs/12-spade-workspace.md](12-spade-workspace.md).
+
+`ingrid_core_slot` (`rtl/ingrid/ingrid_core_slot.sv`) is a historical
+valid/ready boundary around a reference endpoint. Its v0 instance uses a 2 KiB
+RAM as a stand-in; it does not define the new Avalon-MM core interface.
 
 Functional tests: `sim/test_ingrid_core_slot.py` (cocotb; Verilator and Questa
 paths in the existing smoke flow).
