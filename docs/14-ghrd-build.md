@@ -74,3 +74,33 @@ bitstream has been loaded and tested. Confirm those together during a
 separate explicit board session. Existing Quartus pin, DDR calibration and
 timing warnings must be examined in the new reports; the build does not
 silence them.
+
+## First DE10-Nano HPS-to-fabric smoke result
+
+On 2026-12-21, the serial-enabled SD image booted to Debian 13 with SSH. The
+new systemd link rule kept the board MAC fixed. Quartus Programmer loaded the
+generated GHRD SOF through JTAG, explicitly bypassing the HPS TAP and
+programming the Cyclone V fabric TAP.
+
+Linux initially reported the lightweight HPS-to-FPGA bridge disabled. The
+kernel's FPGA bridge `state` attribute is read-only, and this image does not
+enable device-tree configfs overlays. For this one-shot check, the bridge was
+enabled using the same reset-controller and L3-remap sequence as the Linux
+SoCFPGA bridge driver's enable operation. The bridge state then reported
+`enabled`.
+
+Using the generated `.sopcinfo` map through that bridge:
+
+- Read system ID `0x494e4752` at `0xff201000`; this matches the configured
+  `sysid_qsys` value.
+- Wrote `0x00000001` to the output LED PIO at `0xff203000`, read it back, and
+  restored its previous `0x0000007f` value.
+
+This verifies live HPS lightweight-bridge reads and writes against the
+compiled GHRD. The bitstream was loaded through JTAG rather than the Linux
+FPGA manager, so `/sys/class/fpga_manager/fpga0/state` still reports
+`power off`. This JTAG-loaded image is not stored for automatic reload, and
+the bridge enable is volatile. After a reset or power cycle, reload and
+re-enable may be necessary. A repeatable boot-time bitstream and
+bridge-enable flow remains work to do; this smoke result does not verify the
+Ingrid CPU, shared RAM, or an Ingrid-owned Platform Designer system.
