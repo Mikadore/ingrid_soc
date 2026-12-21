@@ -58,10 +58,13 @@ See `docs/03-manual-actions.md` for the exact product/version/URL, then:
 source toolchain/env-quartus.sh    # QUARTUS_ROOTDIR/QUESTA_HOME + SALT license env
 uv run ingrid build soc            # headless Quartus compile -> SOF -> RBF (via ninja)
 uv run ingrid graph soc            # QSys/HPS platform target + its blockers
+ninja -f build/build.ninja ghrd-bitstream  # opt-in reviewed GHRD baseline
 ```
 
 Programming the fabric over JTAG stays an explicit manual step (docs/04);
 nothing in the CLI ever flashes or deploys implicitly.
+The [GHRD baseline guide](docs/14-ghrd-build.md) records its provenance and
+the distinction between the reference bitstream and a tested Ingrid system.
 
 ## Source-built SD image (builds; hardware boot remains unverified)
 
@@ -78,8 +81,9 @@ The image builds **from pinned sources** into `build/image/ingrid-de10-nano-sd.i
 first-boot credentials come from the git-ignored `ingrid.local.toml` (see
 docs/06 — no shared default password is ever baked in).  Flashing a physical
 card stays an explicit manual step (`ingrid deploy` is an honest stub). Static
-image validation does not establish a DE10-Nano boot; no hardware boot has
-been performed.
+image validation does not establish a DE10-Nano boot. An earlier image was
+reported to boot on the board; the later handoff-aligned image has not been
+reported hardware-tested.
 
 ## Layout
 

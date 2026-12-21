@@ -41,28 +41,24 @@ class Decision:
 ALL_DECISIONS: tuple[Decision, ...] = (
     Decision(
         id=DecisionId.QSYS_HPS_REVISION,
-        title="First QSys/HPS platform revision is not settled",
+        title="Ingrid-specific QSys/HPS platform revision is not settled",
         detail=(
-            "platform/hps_minimal.tcl is a documented-but-untested skeleton: the "
-            "HPS IP component name for Quartus 25.1 Lite is a placeholder "
-            "(the file's 'altera_arria10_hps' must be replaced with the name "
-            "25.1 uses, confirmed from the HPS IP wizard), and its "
-            "connections/exports are commented out.  No HPS pin assignments, "
-            "address map, IRQ assignment or bridge parameterization has been "
-            "decided yet."
+            "The reviewed GHRD baseline can be generated and compiled separately. "
+            "Its observed HPS configuration, bridges, pin assignments and "
+            "reference peripheral map do not establish the address, IRQ, "
+            "reset or memory contract for Ingrid's own platform. "
+            "platform/hps_minimal.tcl remains a nonfunctional skeleton."
         ),
         candidates=(
-            "settle a minimal revision 1: clock source + Cyclone V HPS with the "
-            "FPGA-facing bridges exported, no extra peripherals",
-            "confirm the exact HPS IP component/parameter names against the "
-            "25.1 Lite wizard or qsys-script",
+            "build on the reviewed GHRD baseline and add the Ingrid shell",
+            "select and verify the Ingrid-facing memory map and interrupt wiring",
         ),
         recommendation=(
-            "Keep revision 1 minimal (clocks, HPS, lw/f2h bridges) and validate "
-            "the Tcl against the 25.1 HPS IP wizard before generating anything."
+            "Preserve the reviewed HPS configuration and validate the generated "
+            "map and handoff when the Ingrid-facing shell is added."
         ),
         blocks=(TargetId.SOC,),
-        docs="platform/hps_minimal.tcl; docs/04; docs/06",
+        docs="docs/14-ghrd-build.md; docs/06-build-system.md",
     ),
     Decision(
         id=DecisionId.LINUX_KERNEL_SOURCE,

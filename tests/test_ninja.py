@@ -136,7 +136,7 @@ class TestGeneration:
     def test_platform_generate_is_always_blocked_in_v1(self, fake_repo: Path, tool_env) -> None:
         project = load_project(fake_repo)
         result = graph_gen.generate(project, _inv(fake_repo, tool_env))
-        pd = result.targets["platform-generate"]
+        pd = result.targets["ingrid-platform-generate"]
         assert not pd.ready
         assert not pd.in_group_alias  # soc alias must stay buildable
         assert any(b.kind is BlockerKind.UNRESOLVED_DECISION for b in pd.blockers)
@@ -144,6 +144,17 @@ class TestGeneration:
         from pybuild.tools.spec import TargetId
 
         assert graph_gen.group_ready(result.targets, TargetId.SOC)
+
+    def test_ghrd_baseline_is_opt_in_and_tracks_inputs(self, fake_repo: Path, tool_env) -> None:
+        project = load_project(fake_repo)
+        result = graph_gen.generate(project, _inv(fake_repo, tool_env))
+        generated = result.targets["platform-generate"]
+        compiled = result.targets["ghrd-bitstream"]
+        assert generated.ready and compiled.ready
+        assert not generated.in_group_alias and not compiled.in_group_alias
+        assert "platform/ghrd/soc_system.qsys" in result.content
+        assert "platform/ghrd/DE10_NANO_SoC_GHRD.qsf" in result.content
+        assert "build build/ghrd/output_files/DE10_NANO_SoC_GHRD.sof: QUARTUS_COMPILE build/ghrd/soc_system/synthesis/soc_system.qip build/ghrd/soc_system.sopcinfo" in result.content
 
     def test_regenerate_tracks_the_description_and_implementation(self, fake_repo: Path, tool_env) -> None:
         """The REGENERATE edge must fire when build.py or pybuild changes."""

@@ -527,9 +527,80 @@ def _soc(
 
     # --- Platform Designer generation: blocked until QSys/HPS revision 1 ----
     pd = project.platform
+    # The reviewed GHRD is a separate, opt-in baseline. It does not resolve
+    # Ingrid's own future platform map or make the blinky flow depend on HPS.
+    bd = pd.baseline_build_dir
+    qip = bd / pd.baseline_system / "synthesis" / f"{pd.baseline_system}.qip"
+    sopc = bd / f"{pd.baseline_system}.sopcinfo"
+    sof = bd / "output_files" / f"{pd.baseline_project}.sof"
+    staged_sources = tuple(bd / source.relative_to(pd.baseline_source_dir)
+                           for source in pd.baseline_sources)
+    if qsys_generate.found:
+        # Stage only declared sources, not arbitrary local files or stale vendor outputs.
+        stage_parts = []
+        for source in pd.baseline_sources:
+            dest = bd / source.relative_to(pd.baseline_source_dir)
+            stage_parts.append(shjoin(["mkdir", "-p", str(dest.parent)]))
+            stage_parts.append(shjoin(["cp", str(source), str(dest)]))
+        stage = " && ".join(stage_parts)
+        generate = shjoin([str(qsys_generate.path), str(bd / f"{pd.baseline_system}.qsys"), "--synthesis=VERILOG"])
+        remove_outputs = f"rm -f {shq(str(qip))} {shq(str(sopc))}"
+        edges.append(NinjaEdge(
+            rule="QSYS_BASELINE", outputs=(qip, sopc, *staged_sources), inputs=pd.baseline_sources,
+            command=(f"{stage} && {remove_outputs} && "
+                     f"{{ {generate} && test -s {shq(str(qip))} && test -s {shq(str(sopc))}; }} "
+                     f"|| {{ {remove_outputs}; exit 1; }}"),
+            pool=POOL_QUARTUS,
+        ))
+        aliases.append(NinjaAlias("ghrd-generate", (str(qip), str(sopc))))
+        aliases.append(NinjaAlias("platform-generate", (str(qip), str(sopc))))
+        results.append(TargetResult(name="platform-generate", group=TargetId.SOC,
+            description="Generate the reviewed DE10-Nano GHRD baseline", ready=True,
+            in_group_alias=False, outputs=(str(qip), str(sopc)), ninja_target="platform-generate"))
+    else:
+        blocker = _missing_tool_blocker(inv, ToolId.QSYS_GENERATE, "needed to generate the GHRD baseline")
+        assert blocker is not None
+        results.append(TargetResult(name="platform-generate", group=TargetId.SOC,
+            description="Generate the reviewed DE10-Nano GHRD baseline", ready=False,
+            in_group_alias=False, blockers=(blocker,)))
+    if qsys_generate.found and quartus_sh.found:
+        compile_cmd = shjoin([str(quartus_sh.path), "--flow", "compile", pd.baseline_project])
+        edges.append(NinjaEdge(rule="QUARTUS_COMPILE", outputs=(sof,), inputs=(qip, sopc, *staged_sources),
+            workdir=bd, pool=POOL_QUARTUS,
+            command=f"rm -f {shq(str(sof.relative_to(bd)))} && {compile_cmd}"))
+        aliases.append(NinjaAlias("ghrd-bitstream", (str(sof),)))
+        results.append(TargetResult(name="ghrd-bitstream", group=TargetId.SOC,
+            description="Compile the reviewed DE10-Nano GHRD baseline", ready=True,
+            in_group_alias=False, outputs=(str(sof),), ninja_target="ghrd-bitstream"))
+    else:
+        blockers = tuple(b for b in (
+            _missing_tool_blocker(inv, ToolId.QSYS_GENERATE, "needed to generate the GHRD baseline"),
+            _missing_tool_blocker(inv, ToolId.QUARTUS_SH, "needed to compile the GHRD baseline"),
+        ) if b is not None)
+        results.append(TargetResult(name="ghrd-bitstream", group=TargetId.SOC,
+            description="Compile the reviewed DE10-Nano GHRD baseline", ready=False,
+            in_group_alias=False, blockers=blockers))
+    rbf = bd / f"{pd.baseline_project}.rbf"
+    if qsys_generate.found and quartus_sh.found and quartus_cpf.found:
+        cpf_cmd = shjoin([str(quartus_cpf.path), "-c", str(sof.relative_to(bd)), str(rbf.relative_to(bd))])
+        edges.append(NinjaEdge(rule="QUARTUS_RBF", outputs=(rbf,), inputs=(sof,),
+            workdir=bd, command=cpf_cmd))
+        aliases.append(NinjaAlias("ghrd-rbf", (str(rbf),)))
+        results.append(TargetResult(name="ghrd-rbf", group=TargetId.SOC,
+            description="Convert the GHRD baseline to RBF", ready=True,
+            in_group_alias=False, outputs=(str(rbf),), ninja_target="ghrd-rbf"))
+    else:
+        blockers = tuple(b for b in (
+            _missing_tool_blocker(inv, ToolId.QSYS_GENERATE, "needed to generate the GHRD baseline"),
+            _missing_tool_blocker(inv, ToolId.QUARTUS_SH, "needed to compile the GHRD baseline"),
+            _missing_tool_blocker(inv, ToolId.QUARTUS_CPF, "needed to convert the GHRD bitstream"),
+        ) if b is not None)
+        results.append(TargetResult(name="ghrd-rbf", group=TargetId.SOC,
+            description="Convert the GHRD baseline to RBF", ready=False,
+            in_group_alias=False, blockers=blockers))
     pd_blockers = [_decision_blocker(project, DecisionId.QSYS_HPS_REVISION, "needed before any QSys generation runs")]
-    if not qsys_script.found or not qsys_generate.found:
-        b = _missing_tool_blocker(inv, ToolId.QSYS_SCRIPT, "needed by the future platform-generate target")
+    for tool_id in (ToolId.QSYS_SCRIPT, ToolId.QSYS_GENERATE):
+        b = _missing_tool_blocker(inv, tool_id, "needed by the future Ingrid platform target")
         if b is not None:
             pd_blockers.append(b)
     planned = (
@@ -539,7 +610,7 @@ def _soc(
     )
     results.append(
         TargetResult(
-            name="platform-generate",
+            name="ingrid-platform-generate",
             group=TargetId.SOC,
             description="Platform Designer (QSys) HPS generation from platform/hps_minimal.tcl",
             ready=False,
@@ -1539,6 +1610,7 @@ _RULES: tuple[NinjaRule, ...] = (
     NinjaRule("QUARTUS_PROJECT", "quartus_sh project $out"),
     NinjaRule("QUARTUS_COMPILE", "quartus_sh --flow compile [pool: quartus]"),
     NinjaRule("QUARTUS_RBF", "quartus_cpf rbf $out"),
+    NinjaRule("QSYS_BASELINE", "generate reviewed GHRD Platform Designer system"),
     NinjaRule("COCOTB_RUN", "cocotb run $out"),
     NinjaRule("COCOTB_EXPECTED_FAILURE", "cocotb expected-failure run $out"),
     NinjaRule("SPADE_BUILD", "swim build Spade HDL $out"),

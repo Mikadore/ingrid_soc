@@ -71,6 +71,11 @@ class PlatformDesignerConfig:
     system_name: str
     command_dir: PurePosixPath
     build_dir: PurePosixPath
+    baseline_source_dir: PurePosixPath
+    baseline_build_dir: PurePosixPath
+    baseline_project: str
+    baseline_system: str
+    baseline_sources: tuple[PurePosixPath, ...]
     blocks_on: DecisionId = DecisionId.QSYS_HPS_REVISION
 
 

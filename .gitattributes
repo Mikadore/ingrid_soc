@@ -1,0 +1,3 @@
+# Preserve the reviewed Platform Designer file byte-for-byte, including the
+# vendor editor's whitespace inside its bonusData CDATA field.
+platform/ghrd/soc_system.qsys -text whitespace=-blank-at-eol

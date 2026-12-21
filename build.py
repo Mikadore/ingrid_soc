@@ -324,6 +324,16 @@ def project(root: Path) -> ProjectConfig:
         system_name="hps_minimal",
         command_dir=_P("platform"),
         build_dir=_P("platform/build"),
+        baseline_source_dir=_P("platform/ghrd"),
+        baseline_build_dir=_P("build/ghrd"),
+        baseline_project="DE10_NANO_SoC_GHRD",
+        baseline_system="soc_system",
+        baseline_sources=tuple(_P("platform/ghrd") / p for p in (
+            "soc_system.qsys", "DE10_NANO_SoC_GHRD.qpf",
+            "DE10_NANO_SoC_GHRD.qsf", "DE10_NANO_SoC_GHRD.v",
+            "DE10_NANO_SOC_GHRD.sdc", "ip/edge_detect/altera_edge_detector.v",
+            "ip/debounce/debounce.v", "ip/altsource_probe/hps_reset.v",
+        )),
     )
 
     # --------------------------------------------------------------------

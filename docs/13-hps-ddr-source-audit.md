@@ -1,5 +1,9 @@
 # 13 — HPS/DDR source and evidence audit (Workstream B)
 
+This is a historical audit. PR #18 subsequently captured the source-checkout
+edits as tracked patches, and PR #22 added the shared Avalon RAM adapter. The
+reviewed GHRD baseline build is described in [docs/14](14-ghrd-build.md).
+
 Status: **read-only audit.** No file outside this repository was modified; the
 external GHRD copies under `/home/mikadore/Documents/ingrid/` were only read
 (`ls`, `grep`, `diff`, `stat`, `sed`). No Quartus command that writes output

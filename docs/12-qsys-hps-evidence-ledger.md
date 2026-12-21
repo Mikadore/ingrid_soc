@@ -1,5 +1,11 @@
 # Qsys/HPS revision one: evidence ledger and GUI work plan
 
+This is the historical inspection ledger. The reviewed GHRD baseline is now
+available through `platform-generate`; see [the baseline build guide](14-ghrd-build.md).
+References below to the old blocked `platform-generate` target and missing
+RAM adapter describe the state at the time of this inspection. The later
+Ingrid-specific platform revision remains blocked.
+
 Status: **read-only inspection complete; `qsys-hps-revision-1` remains blocked.**
 This note supersedes the *file-derived* rows of
 [docs/10](10-platform-designer-baseline.md) with values re-verified directly
