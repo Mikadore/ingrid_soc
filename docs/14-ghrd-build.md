@@ -96,11 +96,26 @@ Using the generated `.sopcinfo` map through that bridge:
 - Wrote `0x00000001` to the output LED PIO at `0xff203000`, read it back, and
   restored its previous `0x0000007f` value.
 
+The new ARM HPS CLI was then cross-built and copied over SSH to
+`/tmp/ingrid-hps-ghrd-smoke` on the board. Running as root, it reported the
+bridge enabled and read the expected system ID `0x494e4752` and timestamp. Its
+`ghrd bridge enable` command repeated the enable sequence, verified that the
+bridge reset was deasserted, and read the expected system ID. The L3 remap
+register is write-only on Cyclone V, so it has no readable register
+readback. `ghrd led get` read `0x7f`. `ghrd led set --value 1` wrote and
+verified `0x01`; a final write restored and verified `0x7f`. Native HPS tests
+passed (27 tests), and the ARM Cortex-A9 executable
+cross-build passed. The executable is currently a build artifact copied for
+this smoke test; it is not installed into the SD image.
+
 This verifies live HPS lightweight-bridge reads and writes against the
 compiled GHRD. The bitstream was loaded through JTAG rather than the Linux
 FPGA manager, so `/sys/class/fpga_manager/fpga0/state` still reports
 `power off`. This JTAG-loaded image is not stored for automatic reload, and
 the bridge enable is volatile. After a reset or power cycle, reload and
-re-enable may be necessary. A repeatable boot-time bitstream and
-bridge-enable flow remains work to do; this smoke result does not verify the
-Ingrid CPU, shared RAM, or an Ingrid-owned Platform Designer system.
+re-enable may be necessary. The current CLI uses fixed addresses for the
+reviewed GHRD and accesses `/dev/mem`; it is a one-shot bring-up path, not the
+runtime lifecycle manager. The planned HPS-side Zig daemon will own FPGA and
+bridge lifecycle, with systemd available to supervise it. This smoke result
+does not verify the Ingrid CPU, shared RAM, or an Ingrid-owned Platform
+Designer system.
