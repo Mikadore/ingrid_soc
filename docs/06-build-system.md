@@ -323,6 +323,10 @@ DNS and external APT access still need verification on the corrected image.
    `root_authorized_keys`.  The build **refuses** to produce an image
    without them. The image uses SSH for Linux access. Root SSH uses
    `prohibit-password` when keys are present.
+5. Board MAC — optional `[image.network] mac_address` in the same ignored
+   file pins a unicast address with a systemd `.link` rule matching the
+   DE10-Nano HPS Ethernet path. This keeps the address stable across image
+   reflashes even when Debian generates a fresh machine ID.
 
 ### What `ingrid build sd-image` produces
 
