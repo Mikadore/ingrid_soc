@@ -220,10 +220,17 @@ The first image configuration is decided and implemented:
   while copying the CPU1 trampoline to `phys_to_virt(0)` (`0xb0000000`).
   Keeping the zImage in the first 128 MiB lets the decompressor infer the real
   RAM base at zero.
+- The kernel source patches preserve the lightweight-bridge description and
+  restore UART0 and `stdout-path` even when the existing fetched source tree
+  contains the older SSH-only patch. The kernel configuration enables the
+  8250 console and early console; Debian's `login` package supplies the serial
+  getty login program. This diagnostic configuration still requires a board
+  boot to confirm its behavior.
 - `boot.scr` (generated from the typed config, wrapped by `mkimage -T script`)
   loads `zImage` + the kernel DTB (`socfpga_cyclone5_de10nano.dtb`) and boots
-  with `root=/dev/mmcblk0p3 rootwait rw`. The current image uses SSH
-  after network bring-up. U-Boot retains the early serial console.
+  with `console=ttyS0,115200 root=/dev/mmcblk0p3 rootwait rw earlycon`.
+  The HPS UART0 provides kernel diagnostics and serial login, and SSH is
+  available after network bring-up.
 - The DE10-Nano defconfig leaves `CONFIG_USE_BOOTCOMMAND` unset, so the
   compiled default environment has no `bootcmd`; when the saved environment has
   a bad CRC U-Boot falls back to those defaults and stops at its prompt. The

@@ -151,8 +151,8 @@ Each row should record the source and observed value or an explicit unknown.
    requirements. Verify both mailbox routes independently. Only enable the
    interfaces the baseline actually uses.
 3. Confirm the SSH network path and Linux access against the running image.
-   Do not route demo output through Linux UART0. The DE10-Nano HPS UART0 may
-   remain the U-Boot console, while the Linux device tree keeps it disabled.
+   Keep HPS UART0 available as a Linux diagnostic and recovery console; do
+   not rely on it as the fabric demo's output path.
 4. Choose reviewable Platform Designer inputs. Use checked-in Tcl or a
    reviewed `.qsys` source with a reproducible GUI-to-source procedure. Generate
    HDL, reports, and handoff artifacts under `build/` through Ninja. Validate

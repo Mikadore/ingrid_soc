@@ -9,13 +9,8 @@ the scope of this patch.
 
 --- a/arch/arm/boot/dts/intel/socfpga/socfpga_cyclone5_de10nano.dts
 +++ b/arch/arm/boot/dts/intel/socfpga/socfpga_cyclone5_de10nano.dts
-@@ -16,3 +16,0 @@
--	chosen {
--		stdout-path = "serial0:115200n8";
--	};
-@@ -95 +95,11 @@
+@@ -95 +95,10 @@
 -};
-+	status = "disabled";
 +};
 +
 +&fpga_bridge0 {

@@ -260,6 +260,13 @@ class TestImageGraph:
         assert "/work/build/src/u-boot" in content
         assert "/work/image/uboot-fragment.config" in content
         assert "--kernel-addr 0x01000000" in content
+        assert "--console ttyS0,115200 --extra-bootargs earlycon" in content
+        assert "/work/image/kernel-serial-console.patch" in content
+        assert (
+            "build/rootfs/modules/modules.ok build/rootfs/bootstrap.ok "
+            "build/linux/arch/arm/boot/zImage "
+            "build/linux/arch/arm/boot/dts/intel/socfpga/socfpga_cyclone5_de10nano.dtb"
+        ) in content
         assert (
             "build build/rootfs/bootstrap.ok: ROOTFS_BOOTSTRAP | build/image/container.stamp"
             in content
@@ -427,7 +434,7 @@ class TestBuiltImage:
                check=True)
         return "build/image-test/p3.check.ext4"
 
-    def test_ssh_service_wants_symlink_is_root_relative(self, tmp_path: Path) -> None:
+    def test_ssh_and_serial_login_are_present_in_the_built_rootfs(self, tmp_path: Path) -> None:
         """The fakechroot bootstrap bakes the build prefix into postinst-created
         symlinks; the customize step must normalize them, or sshd would never
         start on the board (broken multi-user.target.wants entry)."""
@@ -448,3 +455,16 @@ class TestBuiltImage:
         assert "Type: symlink" in proc.stdout
         assert "Size: 35" in proc.stdout, proc.stdout
         assert 'Fast link dest: "/usr/lib/systemd/system/ssh.service"' in proc.stdout
+        for path in (
+            "/usr/bin/login",
+            "/etc/pam.d/login",
+            "/usr/lib/systemd/system/serial-getty@.service",
+            "/usr/lib/systemd/system-generators/systemd-getty-generator",
+        ):
+            proc = sp.run(
+                [*pre, cmd, "run", "--rm", "-v", mount, "-w", "/w",
+                 "localhost/ingrid-image", "debugfs", "-R", f"stat {path}", f"/w/{fs}"],
+                capture_output=True, text=True,
+            )
+            assert proc.returncode == 0, proc.stderr
+            assert "Type: regular" in proc.stdout, f"{path} missing from built image"

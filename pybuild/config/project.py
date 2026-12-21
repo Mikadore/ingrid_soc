@@ -204,6 +204,7 @@ class LinuxFlowConfig:
     kernel_defconfig: str
     kernel_config_fragment: PurePosixPath
     kernel_source_patch: PurePosixPath
+    kernel_serial_patch: PurePosixPath
     kernel_dtb: str  # kernel-built name
     uboot_build_dir: PurePosixPath
     kernel_build_dir: PurePosixPath

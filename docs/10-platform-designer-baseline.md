@@ -1,5 +1,9 @@
 # DE10-Nano HPS and Platform Designer baseline
 
+**Serial-console update:** the later bring-up diagnostic image restores the
+HPS UART0 Linux console and serial login. Historical SSH-only statements
+below describe the prior image, not the current diagnostic configuration.
+
 Status: **HPS reference pairing is not approved; `qsys-hps-revision-1` remains
 blocked.** This note records the supplied candidate and the current
 source-built image. The image-side U-Boot and Linux board-DT source changes

@@ -171,11 +171,12 @@ class TestDecisions:
 
 
 class TestImagePackages:
-    def test_headless_access_uses_ssh(self) -> None:
+    def test_board_access_has_ssh_and_serial_recovery(self) -> None:
         image = load_project(REPO_ROOT).image
         assert "openssh-server" in image.packages.packages
-        assert "login" not in image.packages.packages
-        assert image.boot.console is None
+        assert "login" in image.packages.packages
+        assert image.boot.console == "ttyS0,115200"
+        assert image.boot.extra_bootargs == "earlycon"
 
 
 class TestProject:
