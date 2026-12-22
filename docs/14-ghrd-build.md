@@ -46,6 +46,13 @@ implicit nets (`hps_sdram_pll.sv`) fails Analysis & Synthesis with Error
 resets `default_nettype wire` at its end; it sits directly after `spade.sv`
 in the component filesets, so the rest of the compile order is unaffected.
 
+Spade's generated escaped module identifiers include `::` namespace
+separators. Quartus 25.1 parses those as scope operators and rejects the
+otherwise valid identifiers, so the Ninja graph also produces
+`build/spade.quartus.sv` with deterministic flat module names for Platform
+Designer. The original `build/spade.sv` remains the Bender and simulation
+input; neither generated file should be edited by hand.
+
 The QSF now explicitly registers the top-level HDL and removes the dangling
 `intr_capturer.v` entry, which did not exist in the reviewed copy. The
 previous generated `hps_reset` wrapper is replaced by a small explicit
@@ -199,19 +206,43 @@ bridge lifecycle, with systemd available to supervise it. This smoke result
 does not verify the Ingrid CPU, shared RAM, or an Ingrid-owned Platform
 Designer system.
 
-## First-pass UIO BRAM binding (prepared, not board-tested)
+## UIO BRAM binding and latest board smoke (2026-12-22)
 
 The confirmed `onchip_memory2_0.s1` window `0x00020000–0x0003ffff` behind
 `mm_bridge_0.m0` translates to HPS physical `0xff220000–0xff23ffff`
-(128 KiB). `hps/uio.zig` now provides sysfs discovery, map-offset-aware
-mapping, bounds/alignment-checked explicit 32-bit MMIO (with 64-bit helpers
-as two ordered 32-bit accesses), and cleanup; `ingrid-hps bram
-info/read/write/fill` is the playground. `image/kernel-de10-nano-uio-bram.patch`
-adds the base-DTB `bram@20000` node (`compatible = "uio_pdrv_genirq"`,
+(128 KiB). `hps/uio.zig` provides sysfs discovery, map-offset-aware mapping,
+bounds/alignment-checked explicit 32-bit MMIO (with 64-bit helpers as two
+ordered 32-bit accesses), and cleanup. `ingrid-hps bram info/read/write/fill`
+provides explicit BRAM commands. `image/kernel-de10-nano-uio-bram.patch` adds
+the base-DTB `bram@20000` node (`compatible = "uio_pdrv_genirq"`,
 `linux,uio-name = "ghrd-bram"`, no interrupts) and the bootargs set
 `uio_pdrv_genirq.of_id=uio_pdrv_genirq` for the built-in driver. Mainline
 6.18 has no configfs overlay endpoint, so no runtime overlay is assumed.
-Native Zig tests and the ARM cross-build pass; a board session is still
-required to rebuild/update the DTB and bootscript, confirm the UIO binding,
-and verify BRAM reads/writes. The active core can access RAM; concurrent
-HPS/core RAM access needs an explicit ownership policy.
+
+For this board run, the generated `boot.scr`, DTB, and kernel were staged and
+copied into `/boot` on the existing board installation, with the previous
+files backed up on the board. The board then rebooted into Debian 13 kernel
+`6.18.68 #14` with the UIO driver boot argument. Linux bound `uio0` as
+`ghrd-bram`, reporting physical address `0xff220000`, size `0x20000`, and
+offset zero. This confirms the live device-tree binding and address window.
+The root filesystem was not replaced: the full SD image was built and
+statically checked, but was not written to the card.
+
+The latest generated GHRD SOF was loaded into the FPGA with Quartus Programmer
+over JTAG. On the rebooted board, `ghrd bridge enable` and `ghrd status`
+reported the expected system ID `0x494e4752`; the UIO CLI listed the same BRAM
+window, and `ghrd bram info` confirmed the 128 KiB range. The LED PIO changed
+from `0x7f` to `0x01` and was restored to `0x7f`. No BRAM contents were read or
+written. RAM has no loaded test program, so these checks do not demonstrate
+core instruction execution or the HPS/core RAM ownership behavior. The JTAG
+image and bridge enable are volatile and may need to be reapplied after reset
+or power loss.
+
+Quartus completed Analysis & Synthesis, fitting, timing analysis, and RBF
+conversion with zero compile errors. The result is not timing-closed at the
+configured 50 MHz: the Slow 1100 mV 100 C `FPGA_CLK1_50` setup slack is
+`-2.251 ns`, with reported Fmax `44.94 MHz`. The fitter also reports 72 of 172
+pins without exact location assignments (warning 169085) and no exact
+location assignment for `HPS_DDR3_RZQ` (warning 174073). Treat the board result
+as an HPS bridge, LED, and UIO binding smoke test only; it is not evidence that
+the RV64 core meets timing or executes a program on hardware.

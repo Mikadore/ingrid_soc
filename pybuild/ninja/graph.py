@@ -294,6 +294,7 @@ def _spade(
     aliases: list[NinjaAlias] = []
     results: list[TargetResult] = []
     swim = inv.resolve(ToolId.SWIM)
+    python = inv.resolve(ToolId.PYTHON)
     cfg = project.spade
     output = cfg.generated_verilog
 
@@ -349,6 +350,31 @@ def _spade(
                     ninja_target=str(committed),
                 )
             )
+        if python.found:
+            scoped_input = cfg.committed_verilog or cfg.generated_verilog
+            edges.append(
+                NinjaEdge(
+                    rule="SPADE_QUARTUS",
+                    outputs=(cfg.quartus_verilog,),
+                    inputs=(scoped_input, _P("pybuild/spade_verilog.py")),
+                    command=shjoin(
+                        [
+                            str(python.path),
+                            "-m",
+                            "pybuild.spade_verilog",
+                            "--source",
+                            str(scoped_input),
+                            "--output",
+                            str(cfg.quartus_verilog),
+                        ]
+                    ),
+                    description=(
+                        "flatten Spade scoped module names for Quartus -> "
+                        f"{cfg.quartus_verilog}"
+                    ),
+                    restat=True,
+                )
+            )
     else:
         blocker = _missing_tool_blocker(inv, ToolId.SWIM, "required to compile the Spade workspace")
         assert blocker is not None
@@ -383,6 +409,7 @@ def _soc(
     qsys_script = inv.resolve(ToolId.QSYS_SCRIPT)
     qsys_generate = inv.resolve(ToolId.QSYS_GENERATE)
     swim = inv.resolve(ToolId.SWIM)
+    python = inv.resolve(ToolId.PYTHON)
 
     # --- lint (Verilator) ------------------------------------------------
     lint_stamps = {name: _P(f"build/lint/{name}.ok") for name in project.lint_filesets}
@@ -567,10 +594,10 @@ def _soc(
     sof = bd / "output_files" / f"{pd.baseline_project}.sof"
     staged_sources = tuple(bd / source.relative_to(pd.baseline_source_dir)
                            for source in pd.baseline_sources)
-    # The Platform Designer component consumes the Spade shell HDL; use the
-    # content-committed snapshot when configured, so Swim's per-invocation
-    # output re-stamping does not force a full GHRD rebuild every time.
-    spade_verilog = project.spade.committed_verilog or project.spade.generated_verilog
+    # The Platform Designer component consumes a Quartus-compatible generated
+    # copy. Its producer uses the content-committed Spade snapshot when
+    # configured, so Swim's output restamping does not force a full GHRD build.
+    spade_verilog = project.spade.quartus_verilog
     # Simulation-only wrappers (SimConfig.ip_tests) may bind generated vendor
     # HDL under the Platform Designer build directory (for example the
     # on-chip RAM synthesis module that qsys-generate writes next to the
@@ -581,7 +608,7 @@ def _soc(
         source for cfg in project.sim.ip_tests for source in cfg.sources
         if str(source).startswith(str(bd) + "/")
     }))
-    if qsys_generate.found and swim.found:
+    if qsys_generate.found and swim.found and python.found:
         # Stage only declared sources, not arbitrary local files or stale vendor outputs.
         stage_parts = []
         for source in pd.baseline_sources:
@@ -616,11 +643,12 @@ def _soc(
         blockers = tuple(b for b in (
             _missing_tool_blocker(inv, ToolId.QSYS_GENERATE, "needed to generate the GHRD baseline"),
             _missing_tool_blocker(inv, ToolId.SWIM, "needed to generate the Spade shell component"),
+            _missing_tool_blocker(inv, ToolId.PYTHON, "needed to flatten Spade names for Quartus"),
         ) if b is not None)
         results.append(TargetResult(name="platform-generate", group=TargetId.SOC,
             description="Generate the reviewed DE10-Nano GHRD baseline", ready=False,
             in_group_alias=False, blockers=blockers))
-    if qsys_generate.found and quartus_sh.found and swim.found:
+    if qsys_generate.found and quartus_sh.found and swim.found and python.found:
         compile_cmd = shjoin([str(quartus_sh.path), "--flow", "compile", pd.baseline_project])
         edges.append(NinjaEdge(rule="QUARTUS_COMPILE", outputs=(sof,), inputs=(qip, sopc, *staged_sources, *pd_generated_outputs),
             workdir=bd, pool=POOL_QUARTUS,
@@ -634,12 +662,13 @@ def _soc(
             _missing_tool_blocker(inv, ToolId.QSYS_GENERATE, "needed to generate the GHRD baseline"),
             _missing_tool_blocker(inv, ToolId.QUARTUS_SH, "needed to compile the GHRD baseline"),
             _missing_tool_blocker(inv, ToolId.SWIM, "needed to generate the Spade shell component"),
+            _missing_tool_blocker(inv, ToolId.PYTHON, "needed to flatten Spade names for Quartus"),
         ) if b is not None)
         results.append(TargetResult(name="ghrd-bitstream", group=TargetId.SOC,
             description="Compile the reviewed DE10-Nano GHRD baseline", ready=False,
             in_group_alias=False, blockers=blockers))
     rbf = bd / f"{pd.baseline_project}.rbf"
-    if qsys_generate.found and quartus_sh.found and quartus_cpf.found and swim.found:
+    if qsys_generate.found and quartus_sh.found and quartus_cpf.found and swim.found and python.found:
         cpf_cmd = shjoin([str(quartus_cpf.path), "-c", str(sof.relative_to(bd)), str(rbf.relative_to(bd))])
         edges.append(NinjaEdge(rule="QUARTUS_RBF", outputs=(rbf,), inputs=(sof,),
             workdir=bd, command=cpf_cmd))
@@ -653,6 +682,7 @@ def _soc(
             _missing_tool_blocker(inv, ToolId.QUARTUS_SH, "needed to compile the GHRD baseline"),
             _missing_tool_blocker(inv, ToolId.QUARTUS_CPF, "needed to convert the GHRD bitstream"),
             _missing_tool_blocker(inv, ToolId.SWIM, "needed to generate the Spade shell component"),
+            _missing_tool_blocker(inv, ToolId.PYTHON, "needed to flatten Spade names for Quartus"),
         ) if b is not None)
         results.append(TargetResult(name="ghrd-rbf", group=TargetId.SOC,
             description="Convert the GHRD baseline to RBF", ready=False,
@@ -1827,6 +1857,7 @@ _RULES: tuple[NinjaRule, ...] = (
     NinjaRule("SIM_SOURCES", "simulation source list $out"),
     NinjaRule("SPADE_BUILD", "swim build Spade HDL $out", restat=True),
     NinjaRule("SPADE_COMMIT", "commit Spade HDL snapshot $out", restat=True),
+    NinjaRule("SPADE_QUARTUS", "flatten Spade scoped module names for Quartus $out", restat=True),
     NinjaRule("QEMU_RUN", "qemu smoke run $out"),
     NinjaRule("CONTAINER_BUILD", "podman build ingrid-image"),
     NinjaRule("UBOOT_CONFIG", "u-boot defconfig $out"),

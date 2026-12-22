@@ -364,6 +364,7 @@ def project(root: Path) -> ProjectConfig:
             _P("src/regfile.spade"),
         ),
         generated_verilog=_P("build/spade.sv"),
+        quartus_verilog=_P("build/spade.quartus.sv"),
         # Content-committed snapshot of build/spade.sv for the Platform
         # Designer dependency: Swim rewrites its output and swim.lock on
         # every invocation even when it reports "up to date", so a direct
