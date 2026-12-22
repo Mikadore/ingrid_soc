@@ -184,6 +184,35 @@ class HelloConfig:
 
 
 @dataclass(frozen=True)
+class Rv64BringupProgramConfig:
+    """Bare-metal RV64I bring-up program schema (linked at address 0)."""
+
+    source: PurePosixPath
+    linker_script: PurePosixPath
+    build_dir: PurePosixPath
+    march: str
+    mabi: str
+    cflags: tuple[str, ...]
+    ldflags: tuple[str, ...]
+
+    @property
+    def elf(self) -> PurePosixPath:
+        return self.build_dir / "program.elf"
+
+    @property
+    def dis(self) -> PurePosixPath:
+        return self.build_dir / "program.dis"
+
+    @property
+    def bin(self) -> PurePosixPath:
+        return self.build_dir / "program.bin"
+
+    @property
+    def map(self) -> PurePosixPath:
+        return self.build_dir / "program.map"
+
+
+@dataclass(frozen=True)
 class HpsToolConfig:
     """Standalone HPS userspace CLI and its cross-build outputs."""
 
@@ -292,6 +321,7 @@ class ProjectConfig:
     platform: PlatformDesignerConfig
     sim: SimConfig
     hello: HelloConfig
+    rv64_bringup: Rv64BringupProgramConfig
     hps: HpsToolConfig
     spade: SpadeConfig
     linux: LinuxFlowConfig

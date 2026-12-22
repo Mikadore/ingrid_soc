@@ -89,6 +89,8 @@ def fake_repo(tmp_path: Path) -> Path:
         _touch(root / "sim" / "test" / f"{name}.py", "# cocotb test module placeholder\n")
     for name in ("start.S", "main.c", "link.ld"):
         _touch(root / "sw" / "hello" / name)
+    for name in ("program.S", "link.ld"):
+        _touch(root / "sw" / "rv64-bringup" / name)
     _touch(root / "sw" / "tools" / "bin2hex.py", "#!/usr/bin/env python3\n")
     _touch(root / "hps" / "main.zig")
     _touch(root / "hps" / "uio.zig")

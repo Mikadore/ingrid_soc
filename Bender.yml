@@ -33,6 +33,19 @@ sources:
     files:
       - build/spade.sv
 
+  # Minimal HPS core bring-up register block and its two-clock simulation
+  # top with the Spade core wrapper.
+  - target: ingrid_bringup
+    files:
+      - platform/ghrd/ip/ingrid_bringup/ingrid_bringup.sv
+
+  - target: ingrid_bringup_core_sim
+    files:
+      - build/spade.sv
+      - platform/ghrd/ip/ingrid_spade_core/ingrid_spade_core_wrapper.sv
+      - platform/ghrd/ip/ingrid_bringup/ingrid_bringup.sv
+      - sim/bringup/ingrid_bringup_core_sim.sv
+
   - target: rv64_core
     files:
       - rtl/ingrid/ingrid_pkg.sv

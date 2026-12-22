@@ -51,6 +51,7 @@ from pybuild.config.project import (
     PlatformDesignerConfig,
     ProjectConfig,
     QuartusFlowConfig,
+    Rv64BringupProgramConfig,
     SimConfig,
     SpadeConfig,
     SdImageConfig,
@@ -157,6 +158,23 @@ def project(root: Path) -> ProjectConfig:
             "generated sequential Spade core with an Avalon-MM host",
             (_P("build/spade.sv"),),
             "ingrid_spade_core",
+        ),
+        "ingrid_bringup": FileSet(
+            "ingrid_bringup",
+            "HPS core bring-up register block with status CDC",
+            (_P("platform/ghrd/ip/ingrid_bringup/ingrid_bringup.sv"),),
+            "ingrid_bringup",
+        ),
+        "ingrid_bringup_core_sim": FileSet(
+            "ingrid_bringup_core_sim",
+            "two-clock simulation top for bring-up controls + Spade core wrapper",
+            (
+                _P("build/spade.sv"),
+                _P("platform/ghrd/ip/ingrid_spade_core/ingrid_spade_core_wrapper.sv"),
+                _P("platform/ghrd/ip/ingrid_bringup/ingrid_bringup.sv"),
+                _P("sim/bringup/ingrid_bringup_core_sim.sv"),
+            ),
+            "ingrid_bringup_core_sim",
         ),
         # These are stable, flattened test tops emitted into the same
         # generated Spade file as the shell. They share its Bender source set.
@@ -285,6 +303,8 @@ def project(root: Path) -> ProjectConfig:
             "ip/debounce/debounce.v", "ip/altsource_probe/hps_reset.v",
             "ip/ingrid_spade_core/ingrid_spade_core_hw.tcl",
             "ip/ingrid_spade_core/ingrid_spade_core_wrapper.sv",
+            "ip/ingrid_bringup/ingrid_bringup_hw.tcl",
+            "ip/ingrid_bringup/ingrid_bringup.sv",
         )),
     )
 
@@ -303,6 +323,7 @@ def project(root: Path) -> ProjectConfig:
             ("test_ingrid_dpram_avalon", "ingrid_dpram_avalon"),
             ("test_ingrid_shared_ram", "ingrid_shared_ram"),
             ("test_ingrid_core_slot", "ingrid_core_slot"),
+            ("test_ingrid_bringup", "ingrid_bringup"),
         ),
         # Expected-failure runs: conditions the RTL boundary check must flag
         # (the RAM's same-word cross-port write collision). See docs/11.
@@ -316,6 +337,7 @@ def project(root: Path) -> ProjectConfig:
             ("test_spade_regfile", "ingrid_spade_regfile_dut"),
             ("test_spade_decode", "ingrid_spade_decode_dut"),
             ("test_spade_memory", "ingrid_spade_memory_dut"),
+            ("test_ingrid_bringup_core", "ingrid_bringup_core_sim"),
         ),
         test_package="sim.test",
         test_dir=_P("sim/test"),
@@ -344,6 +366,22 @@ def project(root: Path) -> ProjectConfig:
                     _P("sim/ip/ghrd_onchip_ram_sim.sv"),
                 ),
                 vsim_libs=("altera_mf_ver",),
+            ),
+            IpTestConfig(
+                test_module="test_ghrd_clock_crosser_reset",
+                dut="ghrd_clock_crosser_sim",
+                # Generated handshake clock crosser + its synchronizer module.
+                sources=(
+                    _P(f"{platform.baseline_build_dir}/{platform.baseline_system}"
+                       "/synthesis/submodules/altera_avalon_st_handshake_clock_crosser.v"),
+                    _P(f"{platform.baseline_build_dir}/{platform.baseline_system}"
+                       "/synthesis/submodules/altera_avalon_st_clock_crosser.v"),
+                    _P(f"{platform.baseline_build_dir}/{platform.baseline_system}"
+                       "/synthesis/submodules/altera_avalon_st_pipeline_base.v"),
+                    _P(f"{platform.baseline_build_dir}/{platform.baseline_system}"
+                       "/synthesis/submodules/altera_std_synchronizer_nocut.v"),
+                    _P("sim/ip/ghrd_clock_crosser_sim.sv"),
+                ),
             ),
         ),
     )
@@ -399,6 +437,19 @@ def project(root: Path) -> ProjectConfig:
         ldflags=("-Wl,--gc-sections,--no-warn-rwx-segments",),
         hex_base="0x80000000",  # sw/tools/bin2hex.py --base
         bin2hex=_P("sw/tools/bin2hex.py"),
+    )
+
+    # --------------------------------------------------------------------
+    # RV64I bare-metal bring-up program linked at byte address 0.
+    # --------------------------------------------------------------------
+    rv64_bringup = Rv64BringupProgramConfig(
+        source=_P("sw/rv64-bringup/program.S"),
+        linker_script=_P("sw/rv64-bringup/link.ld"),
+        build_dir=_P("build/sw/rv64-bringup"),
+        march="rv64i",
+        mabi="lp64",
+        cflags=("-nostdlib", "-nostartfiles", "-ffreestanding", "-Wall", "-Wextra"),
+        ldflags=("-Wl,--no-relax", "-Wl,--no-warn-rwx-segments"),
     )
 
     # --------------------------------------------------------------------
@@ -566,6 +617,7 @@ def project(root: Path) -> ProjectConfig:
         platform=platform,
         sim=sim,
         hello=hello,
+        rv64_bringup=rv64_bringup,
         hps=hps,
         spade=spade,
         linux=linux,

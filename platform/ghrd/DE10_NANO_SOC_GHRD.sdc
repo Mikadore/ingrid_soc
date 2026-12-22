@@ -87,3 +87,15 @@ derive_clock_uncertainty
 #**************************************************************
 # Set Load
 #**************************************************************
+
+#**************************************************************
+# Ingrid bring-up chip CDC constraints
+#**************************************************************
+# The 50 MHz bring-up register block releases the core through a
+# two-flop synchronizer in the 40 MHz wrapper, and the wrapper's
+# coherent halt/reason/PC snapshot crosses from the 40 MHz core
+# domain to synchronizers/capture registers in the 50 MHz block.
+set ingrid_clk50 [get_clocks {FPGA_CLK1_50}]
+set ingrid_clk40 [get_clocks {*core_pll*PLL_OUTPUT_COUNTER*divclk}]
+set_false_path -from $ingrid_clk40 -to [get_registers {*ingrid_bringup*}]
+set_false_path -from $ingrid_clk50 -to [get_registers {*ingrid_spade_core_wrapper*release_meta*}]
