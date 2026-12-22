@@ -21,9 +21,9 @@ proc spade_synth {entity_name} {
     set d [get_module_property MODULE_DIRECTORY]
     set spade ""
     foreach cand [list \
-        [file join $d spade.sv] \
-        [file join $d ../../../spade.sv] \
-        [file join $d ../../../../build/spade.sv]] {
+        [file join $d spade.quartus.sv] \
+        [file join $d ../../../spade.quartus.sv] \
+        [file join $d ../../../../build/spade.quartus.sv]] {
         if {[file exists $cand]} {
             set spade $cand
             break

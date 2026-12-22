@@ -220,6 +220,10 @@ class SpadeConfig:
     compiler_lock: PurePosixPath
     sources: tuple[PurePosixPath, ...]
     generated_verilog: PurePosixPath
+    #: Quartus-compatible copy of ``generated_verilog``. Spade names escaped
+    #: with ``::`` are valid SystemVerilog, but Quartus 25.1 parses them as
+    #: package scope operators, so this output uses deterministic flat names.
+    quartus_verilog: PurePosixPath
     top: str
     #: Content-committed snapshot of :attr:`generated_verilog` for edges
     #: that must not re-run merely because Swim rewrites its outputs (and

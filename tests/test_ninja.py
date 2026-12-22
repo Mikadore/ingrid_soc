@@ -82,6 +82,25 @@ class TestGeneration:
         assert "sim/ref/qemu_reference.py" in content
         assert "sim/ref/rv64_programs.py" in content
 
+    def test_quartus_uses_a_generated_flattened_spade_copy(
+        self, fake_repo: Path, tool_env
+    ) -> None:
+        project = load_project(fake_repo)
+        manifest, _ = graph_gen.build_graph(project, _inv(fake_repo, tool_env))
+
+        transform = next(
+            edge for edge in manifest.edges
+            if edge.rule == "SPADE_QUARTUS"
+        )
+        qsys = next(edge for edge in manifest.edges if edge.rule == "QSYS_BASELINE")
+
+        assert transform.outputs == (project.spade.quartus_verilog,)
+        assert transform.inputs == (
+            project.spade.committed_verilog,
+            Path("pybuild/spade_verilog.py"),
+        )
+        assert project.spade.quartus_verilog in qsys.inputs
+
     def test_quartus_project_edge_has_multiple_outputs(self, fake_repo: Path, tool_env) -> None:
         project = load_project(fake_repo)
         result = graph_gen.generate(project, _inv(fake_repo, tool_env))
