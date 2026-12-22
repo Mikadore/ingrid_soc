@@ -131,6 +131,21 @@ class TestBuildDescription:
 
 
 class TestSimulationLayout:
+    def test_simulator_build_paths_are_isolated_by_module_and_simulator(self) -> None:
+        sim = load_project(REPO_ROOT).sim
+        verilator = sim.build_path("ingrid_spade_core", "test_core", "verilator")
+        questa = sim.build_path("ingrid_spade_core", "test_core", "questa")
+        other_module = sim.build_path("ingrid_spade_core", "test_ref", "verilator")
+
+        assert verilator == Path("sim_build/ingrid_spade_core__test_core__verilator")
+        assert len({verilator, questa, other_module}) == 3
+
+    def test_spade_bench_helpers_are_declared_and_present(self) -> None:
+        project = load_project(REPO_ROOT)
+        assert project.sim.spade_test_support_files
+        for path in project.sim.spade_test_support_files:
+            assert (REPO_ROOT / str(path)).is_file(), path
+
     def test_every_mapped_test_module_exists_in_sim_test(self) -> None:
         project = load_project(REPO_ROOT)
         mapped = [

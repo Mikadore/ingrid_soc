@@ -805,7 +805,10 @@ def _tests(
                 fs = project.filesets[dut]
                 flist = flist_by_dut[dut]
                 stamp = _P(f"build/test/{dut}-{sim_name}.stamp")
-                results_xml = project.sim.build_dir / dut / project.sim.results_name
+                results_xml = (
+                    project.sim.build_path(dut, test_module, sim_name)
+                    / project.sim.results_name
+                )
                 tb = project.sim.test_path(test_module)
                 implicit = [*fs.files, tb, *([runner_dep] if runner_dep else [])]
                 pool = POOL_QUESTA if sim_name == "questa" else None
@@ -813,10 +816,9 @@ def _tests(
                     NinjaEdge(
                         rule="COCOTB_RUN",
                         # The stamp is the tracked output: it is unique per
-                        # (DUT, simulator). results.xml lives in the shared
-                        # sim_build/<dut>/ dir, which the runner wipes on
-                        # every invocation (per-test build dir, see docs/04),
-                        # so it is a byproduct, not a tracked output.
+                        # (DUT, test module, simulator). results.xml lives in
+                        # the runner's matching per-edge build directory, so
+                        # it is a byproduct, not a tracked output.
                         outputs=(stamp,),
                         inputs=(flist,),
                         implicit=tuple(implicit),
@@ -986,7 +988,12 @@ def _tests(
                 # suite), so the stamp is per test module.
                 stamp = _P(f"build/test/{dut}-{sim_name}-{test_module}.stamp")
                 tb = project.sim.test_path(test_module)
-                implicit = [*spade_fs.files, tb, *([runner_dep] if runner_dep else [])]
+                implicit = [
+                    *spade_fs.files,
+                    tb,
+                    *project.sim.spade_test_support_files,
+                    *([runner_dep] if runner_dep else []),
+                ]
                 run_cmd = shjoin(
                     [
                         py,
@@ -1081,7 +1088,10 @@ def _tests(
             for cfg in project.sim.ip_tests:
                 flist = _P(f"build/hdl/{cfg.dut}.f")
                 stamp = _P(f"build/test/{cfg.dut}-{sim_name}.stamp")
-                results_xml = project.sim.build_dir / cfg.dut / project.sim.results_name
+                results_xml = (
+                    project.sim.build_path(cfg.dut, cfg.test_module, sim_name)
+                    / project.sim.results_name
+                )
                 tb = project.sim.test_path(cfg.test_module)
                 listing = " ".join(shq(str(project.root / str(p)))
                                    for p in cfg.sources)
