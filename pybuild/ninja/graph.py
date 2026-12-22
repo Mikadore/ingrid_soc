@@ -18,6 +18,7 @@ import os
 import re
 from collections.abc import Mapping
 from dataclasses import replace
+from itertools import chain
 from pathlib import Path, PurePosixPath
 
 from pybuild import __version__
@@ -318,6 +319,36 @@ def _spade(
                 ninja_target="spade",
             )
         )
+        committed = cfg.committed_verilog
+        if committed is not None:
+            # `swim build` rewrites build/spade.sv and swim.lock on every
+            # invocation (even when it reports "up to date", the Verilog is
+            # re-stamped just before the lock), so a direct dependency on
+            # build/spade.sv would re-run the whole downstream chain every
+            # time.  Downstream edges that must survive that churn take
+            # this content-committed snapshot instead: cmp+cp only rewrites
+            # it when the Spade output really changed, and restat keeps it
+            # clean when the copy was skipped.
+            edges.append(
+                NinjaEdge(
+                    rule="SPADE_COMMIT",
+                    outputs=(committed,),
+                    inputs=(output,),
+                    command=(f"cmp -s {shq(str(output))} {shq(str(committed))} "
+                             f"|| cp {shq(str(output))} {shq(str(committed))}"),
+                    description=f"commit {output} snapshot -> {committed}",
+                )
+            )
+            results.append(
+                TargetResult(
+                    name="spade-committed",
+                    group=TargetId.SPADE,
+                    description=f"Content-committed Spade snapshot ({committed})",
+                    ready=True,
+                    outputs=(str(committed),),
+                    ninja_target=str(committed),
+                )
+            )
     else:
         blocker = _missing_tool_blocker(inv, ToolId.SWIM, "required to compile the Spade workspace")
         assert blocker is not None
@@ -536,7 +567,10 @@ def _soc(
     sof = bd / "output_files" / f"{pd.baseline_project}.sof"
     staged_sources = tuple(bd / source.relative_to(pd.baseline_source_dir)
                            for source in pd.baseline_sources)
-    spade_verilog = project.spade.generated_verilog
+    # The Platform Designer component consumes the Spade shell HDL; use the
+    # content-committed snapshot when configured, so Swim's per-invocation
+    # output re-stamping does not force a full GHRD rebuild every time.
+    spade_verilog = project.spade.committed_verilog or project.spade.generated_verilog
     if qsys_generate.found and swim.found:
         # Stage only declared sources, not arbitrary local files or stale vendor outputs.
         stage_parts = []
@@ -982,6 +1016,125 @@ def _tests(
                     ready=False,
                     outputs=(str(stamp),),
                     blockers=tuple(blockers),
+                )
+            )
+
+    # Opt-in vendor-IP cocotb suites (SimConfig.ip_tests, IpTestConfig):
+    # each DUT combines a simulation-only wrapper (sim/ip/) with generated
+    # vendor HDL from another edge (for the GHRD on-chip RAM: a
+    # platform-generate byproduct).  The ordered source list is written by
+    # its own Ninja edge; when a source is generated under the Platform
+    # Designer build directory, the edge also depends on the generator's
+    # declared output (the system .qip) so a clean checkout regenerates the
+    # HDL before the suite can run.  The vendor model has no in-tree
+    # Verilator equivalent (altera_mf altsyncram), so these suites are
+    # Questa-only and never join the smoke aliases: like the Spade suite
+    # they stay explicit and license-gated.
+    if project.sim.ip_tests:
+        pd_sim = project.platform
+        sim_qip = pd_sim.baseline_build_dir / pd_sim.baseline_system / \
+            "synthesis" / f"{pd_sim.baseline_system}.qip"
+        generator_ready = (inv.resolve(ToolId.QSYS_GENERATE).found
+                           and inv.resolve(ToolId.SWIM).found)
+        # Questa only: vendor sim models resolve from precompiled vendor
+        # libraries, not from the repository source sets.
+        tool = inv.resolve(ToolId.VSIM)
+        sim_name = "questa"
+        ip_stamps: list[str] = []
+        ip_blockers: list[Blocker] = []
+        if not tool.found:
+            b = _missing_tool_blocker(inv, ToolId.VSIM,
+                                      "optional (license-gated) simulator for the vendor-IP cocotb suites")
+            if b is not None:
+                ip_blockers.append(b)
+        if not generator_ready:
+            for tool_id, context in (
+                (ToolId.QSYS_GENERATE, "needed to generate the vendor-IP simulation HDL"),
+                (ToolId.SWIM, "needed by the Platform Designer generation edge"),
+            ):
+                b = _missing_tool_blocker(inv, tool_id, context)
+                if b is not None:
+                    ip_blockers.append(b)
+
+        if not ip_blockers:
+            for cfg in project.sim.ip_tests:
+                flist = _P(f"build/hdl/{cfg.dut}.f")
+                stamp = _P(f"build/test/{cfg.dut}-{sim_name}.stamp")
+                results_xml = project.sim.build_dir / cfg.dut / project.sim.results_name
+                tb = project.sim.test_path(cfg.test_module)
+                # Generated vendor HDL is produced under the Platform
+                # Designer build directory; order after its generator edge.
+                generated = tuple(
+                    p for p in cfg.sources
+                    if str(p).startswith(str(pd_sim.baseline_build_dir) + "/")
+                )
+                flist_implicit = (*cfg.sources, sim_qip) if generated else cfg.sources
+                listing = " ".join(shq(str(project.root / str(p)))
+                                   for p in cfg.sources)
+                edges.append(
+                    NinjaEdge(
+                        rule="SIM_SOURCES",
+                        outputs=(flist,),
+                        implicit=flist_implicit,
+                        command=f"mkdir -p build/hdl && printf '%s\\n' {listing} > {shq(str(flist))}",
+                        description=f"simulation sources {cfg.dut}",
+                    )
+                )
+                implicit = [*cfg.sources, tb, *([runner_dep] if runner_dep else [])]
+                run_cmd = shjoin(
+                    [
+                        py,
+                        "-m",
+                        "pybuild.sim.runner",
+                        "--root",
+                        str(project.root),
+                        "--dut",
+                        cfg.dut,
+                        "--sources-file",
+                        str(flist),
+                        "--sim",
+                        sim_name,
+                        "--test-module",
+                        cfg.test_module,
+                        *chain.from_iterable(
+                            ("--vsim-lib", lib) for lib in cfg.vsim_libs
+                        ),
+                        "--stamp",
+                        str(stamp),
+                    ]
+                )
+                edges.append(
+                    NinjaEdge(
+                        rule="COCOTB_RUN",
+                        outputs=(stamp,),
+                        inputs=(flist,),
+                        implicit=tuple(implicit),
+                        pool=POOL_QUESTA,
+                        command=run_cmd,
+                        description=f"cocotb {sim_name}: {cfg.test_module} [{cfg.dut}] -> {results_xml}",
+                    )
+                )
+                ip_stamps.append(str(stamp))
+            alias = f"test-ip-{sim_name}"
+            aliases.append(NinjaAlias(alias, tuple(ip_stamps)))
+            results.append(
+                TargetResult(
+                    name=alias,
+                    group=None,
+                    description=f"cocotb vendor-IP suites under {sim_name}",
+                    ready=True,
+                    outputs=tuple(ip_stamps),
+                    ninja_target=alias,
+                )
+            )
+        else:
+            results.append(
+                TargetResult(
+                    name=f"test-ip-{sim_name}",
+                    group=None,
+                    description=f"cocotb vendor-IP suites under {sim_name}",
+                    ready=False,
+                    blockers=tuple(ip_blockers),
                 )
             )
 
@@ -1641,7 +1794,9 @@ _RULES: tuple[NinjaRule, ...] = (
     NinjaRule("QSYS_BASELINE", "generate reviewed GHRD Platform Designer system"),
     NinjaRule("COCOTB_RUN", "cocotb run $out"),
     NinjaRule("COCOTB_EXPECTED_FAILURE", "cocotb expected-failure run $out"),
-    NinjaRule("SPADE_BUILD", "swim build Spade HDL $out"),
+    NinjaRule("SIM_SOURCES", "simulation source list $out"),
+    NinjaRule("SPADE_BUILD", "swim build Spade HDL $out", restat=True),
+    NinjaRule("SPADE_COMMIT", "commit Spade HDL snapshot $out", restat=True),
     NinjaRule("QEMU_RUN", "qemu smoke run $out"),
     NinjaRule("CONTAINER_BUILD", "podman build ingrid-image"),
     NinjaRule("UBOOT_CONFIG", "u-boot defconfig $out"),

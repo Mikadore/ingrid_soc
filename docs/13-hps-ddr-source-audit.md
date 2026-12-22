@@ -189,12 +189,12 @@ All ledger values re-verified directly from the working copy's
 **No contradiction with the ledger.** One precision worth keeping in the
 ledger: the bridge's `USE_AUTO_ADDRESS_WIDTH=1` with derived
 `AUTO_ADDRESS_WIDTH=18` means the 256 KiB span is auto-computed from the
-connected slaves, not a manually pinned window; allocating a new slave inside
-it will keep the 256 KiB size as long as no new slave extends past it (the
-current top slave, ILC, ends at 0x0003_00ff, so the window is auto-sized by
-the ILC at 0x30000–0x3ffff — a new slave could grow the window only if
-allocated above 0x40000, which the current span forbids; anything allocated
-inside 0x0–0x3ffff leaves the window unchanged).
+connected slaves, not a manually pinned window. The current top slave is
+the shared on-chip RAM at `0x20000`–`0x3ffff` (docs/14), which pins the
+window at exactly 256 KiB; ILC now sits at `0x6000`–`0x60ff` (the old
+`0x30000` allocation is gone). A new slave could grow the window only if
+allocated above `0x40000`, which the current span forbids; anything
+allocated inside `0x0`–`0x3ffff` leaves the window unchanged.
 
 ## 5. Device-tree audit and DPRAM proposal
 
@@ -381,12 +381,13 @@ measured). URLs:
 
 - **DPRAM size / address allocation prerequisites**: the 256 KiB lw window is
   auto-sized (`USE_AUTO_ADDRESS_WIDTH=1`) and currently ends at 0x3ffff
-  because the ILC sits at 0x30000; any DPRAM window must fit **inside**
-  0x0000_0000–0x0003_ffff of the local bridge map (global
-  0xff200000–0xff23ffff) or a new span must be consciously accepted; the
-  concrete base/size placeholders in §5 await this decision (docs/12 §4 item
-  6: width fits the 32-bit lw bridge today; 2 KiB for a 256-word × 8 B RAM is
-  trivial).
+  because the shared on-chip RAM sits at 0x20000–0x3ffff (docs/14; the old
+  ILC-at-0x30000 constraint is gone — ILC is at 0x6000 now). Any further
+  DPRAM window must fit **inside** 0x0000_0000–0x0003_ffff of the local
+  bridge map (global 0xff200000–0xff23ffff) or a new span must be
+  consciously accepted; the concrete base/size placeholders in §5 await
+  this decision (docs/12 §4 item 6: width fits the 32-bit lw bridge today;
+  2 KiB for a 256-word × 8 B RAM is trivial).
 - **DT software path choice**: UIO (`uio_pdrv_genirq`, recommended first) vs
   a dedicated driver; overlay vs board-DTS node; IRQ included (needs an
   f2h_irq0 slot decision in Qsys) or IRQ-less revision one. The kernel and

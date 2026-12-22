@@ -70,8 +70,10 @@ the default smoke suite.
 The Spade language server works when the repository root is opened as a
 normal VS Code folder: `swim.toml` sits at the root, so the LSP finds the
 Swim project without any workspace file or proxy workaround. (The earlier
-`ingrid_spade.code-workspace` and the root `swim.toml` symlink that routed
-the LSP at a nested project are gone; the nested project no longer exists.)
+root `swim.toml` symlink that routed the LSP at a nested project is gone;
+the nested project no longer exists. The tracked
+`ingrid_spade.code-workspace` still references that removed layout -- see
+"Editor workspace" below.)
 For the language server binary, install the pinned Swim release from
 Codeberg once (`toolchain/install-swim.sh`); Swim places
 `spade-language-server` in the (ignored) `build/` directory when it first
@@ -80,12 +82,13 @@ compiles the project, and the VS Code Spade extension just needs it on
 
 ## Editor workspace
 
-For project-aware Spade LSP support, open
-[`ingrid_spade.code-workspace`](../ingrid_spade.code-workspace). It lists
-`src/spade` first so the language server uses the Swim project directory as
-its root, while keeping the repository available as a second workspace folder.
-Opening the repository folder alone gives the language server the repository
-root, which does not match the nested Swim project.
+The repository root IS the Swim project (`swim.toml` at the root, Spade
+sources under `src/`), so opening the repository folder gives the language
+server the right root by itself. The tracked
+[`ingrid_spade.code-workspace`](../ingrid_spade.code-workspace) predates that
+layout: its first folder still points at the removed `src/spade` project, so
+it only works as an extra editor window on the repository (the second
+folder). Use it only if you want the two-folder view; it is not required.
 
 ## Commands
 
