@@ -12,6 +12,8 @@ Terasic DE10-Nano (Cyclone V SoC, 5CSEBA6U23I7).
   documents the handwritten Avalon-MM cocotb target.
 - [Spade workspace](docs/12-spade-workspace.md) documents the generated-HDL
   build edge, inactive slot shell, and dedicated Cocotb smoke target.
+- [HPS userspace component](hps/README.md) documents the Zig UIO library/CLI,
+  GHRD shared BRAM binding, and manual board-test steps.
 - The previous iterations were audited in `docs/01`; the local archive
   (`old-stuff/`) was removed in the 2026-12 repository-layout refactor and
   the audit stands as the record.

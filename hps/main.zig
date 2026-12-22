@@ -1,15 +1,19 @@
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const uio = @import("uio.zig");
 
 // Ingrid HPS command-line binary.
 //
-// UIO commands inspect Linux's discovered HPS-to-FPGA devices without
-// assuming a fixed /dev/uioN index. The sysfs root can be selected with
-// --sysfs-root or INGRID_SYSFS_ROOT for fixture-based tests.
+// UIO commands discover Linux's HPS-to-FPGA devices through sysfs without
+// assuming a fixed /dev/uioN index. The sysfs and device roots can be
+// selected with --sysfs-root/--dev-root (or INGRID_SYSFS_ROOT /
+// INGRID_DEV_ROOT) for fixture-based tests.
 
-pub const SYSFS_DEFAULT = "/sys";
-pub const ENV_SYSFS_ROOT = "INGRID_SYSFS_ROOT";
+pub const SYSFS_DEFAULT = uio.SYSFS_DEFAULT;
+pub const ENV_SYSFS_ROOT = uio.ENV_SYSFS_ROOT;
+pub const DEV_DEFAULT = uio.DEV_DEFAULT;
+pub const ENV_DEV_ROOT = uio.ENV_DEV_ROOT;
 
 /// Addresses recorded by the generated DE10-Nano reference GHRD .sopcinfo
 /// and the Linux SoCFPGA reset/bridge drivers. These are GHRD-only bring-up
@@ -25,20 +29,60 @@ pub const GHRD_L3_REMAP_ENABLED: u32 = 0x11;
 pub const GHRD_SYSID: u32 = 0x494e4752;
 pub const GHRD_LED_MASK: u32 = 0x7f;
 
-/// Upper bound for a single sysfs attribute read.
-const READ_LIMIT: Io.Limit = .limited(4096);
+/// Reviewed GHRD onchip_memory2_0.s1 map: mm_bridge_0.m0 base 0x20000 within
+/// the 0xff200000 LWHPS2FPGA window, 128 KiB span.
+pub const GHRD_BRAM_UIO_NAME = "ghrd-bram";
+pub const GHRD_BRAM_ADDR: u64 = 0xff220000;
+pub const GHRD_BRAM_SIZE: u64 = 0x20000;
+pub const GHRD_BRAM_END: u64 = GHRD_BRAM_ADDR + GHRD_BRAM_SIZE - 1;
 
-/// Maximum number of memory maps probed per UIO device. Real sysfs UIO
-/// devices only expose map0..mapN contiguously, but we scan the maps
-/// directory instead of probing sequentially, so this bound is only a
-/// defensive sanity cap.
-const MAX_MAPS: usize = 64;
+const AccessWidth = enum(u8) {
+    w8 = 8,
+    w16 = 16,
+    w32 = 32,
+    w64 = 64,
+
+    fn bytes(self: AccessWidth) usize {
+        return @as(usize, @backingInt(self)) / 8;
+    }
+};
+
+const BramLocation = struct {
+    device: []const u8,
+    map_index: usize,
+};
+
+const BramReadRequest = struct {
+    location: BramLocation,
+    offset: u64,
+    width: AccessWidth,
+    count: usize,
+};
+
+const BramWriteRequest = struct {
+    location: BramLocation,
+    offset: u64,
+    width: AccessWidth,
+    value: u64,
+};
+
+const BramFillRequest = struct {
+    location: BramLocation,
+    offset: u64,
+    width: AccessWidth,
+    count: usize,
+    value: u64,
+};
 
 const CliAction = union(enum) {
     help,
     uio_list,
     uio_show: []const u8,
     uio_plan: struct { device: []const u8, map_index: usize },
+    bram_info: BramLocation,
+    bram_read: BramReadRequest,
+    bram_write: BramWriteRequest,
+    bram_fill: BramFillRequest,
     ghrd_status,
     ghrd_bridge_enable,
     ghrd_sysid,
@@ -48,22 +92,31 @@ const CliAction = union(enum) {
 
 const CliArgs = struct {
     sysfs_root: ?[]const u8 = null,
+    dev_root: ?[]const u8 = null,
     action: CliAction,
 };
 
 const CliParseError = error{
     DuplicateOption,
+    InvalidBramValue,
+    InvalidCount,
+    InvalidLedValue,
     InvalidMapIndex,
+    InvalidOffset,
+    InvalidWidth,
+    MissingBramValue,
     MissingCommand,
+    MissingCount,
     MissingDevice,
     MissingMapIndex,
     MissingGhrdSubcommand,
     MissingLedValue,
+    MissingOffset,
     MissingOptionValue,
+    MissingBramSubcommand,
     MissingSubcommand,
     TooManyPositionals,
     UnexpectedOption,
-    InvalidLedValue,
     UnknownCommand,
     UnknownOption,
 };
@@ -71,20 +124,51 @@ const CliParseError = error{
 fn parseErrorMessage(err: CliParseError) []const u8 {
     return switch (err) {
         CliParseError.DuplicateOption => "an option was supplied more than once",
+        CliParseError.InvalidBramValue => "BRAM --value must fit the selected --width (8/16/32/64 bits)",
+        CliParseError.InvalidCount => "BRAM --count must be a positive integer",
+        CliParseError.InvalidLedValue => "LED value must be an integer from 0 through 127",
         CliParseError.InvalidMapIndex => "--map must be a non-negative integer",
-        CliParseError.MissingCommand => "provide a command (for example: uio list)",
+        CliParseError.InvalidOffset => "--offset must be a non-negative integer (decimal or 0x hex)",
+        CliParseError.InvalidWidth => "--width must be one of 8, 16, 32, 64",
+        CliParseError.MissingBramValue => "bram write/fill requires --value",
+        CliParseError.MissingCommand => "provide a command (for example: uio list or bram info)",
+        CliParseError.MissingCount => "bram fill requires --count",
         CliParseError.MissingDevice => "this command requires --device NAME",
         CliParseError.MissingMapIndex => "this command requires --map INDEX",
         CliParseError.MissingGhrdSubcommand => "ghrd requires a subcommand (status, bridge, sysid, led)",
         CliParseError.MissingLedValue => "ghrd led set requires --value 0..127",
+        CliParseError.MissingOffset => "bram read/write/fill requires --offset",
         CliParseError.MissingOptionValue => "an option is missing its value",
+        CliParseError.MissingBramSubcommand => "bram requires a subcommand (info, read, write, fill)",
         CliParseError.MissingSubcommand => "uio requires a subcommand (list, show, plan)",
         CliParseError.TooManyPositionals => "too many positional arguments",
         CliParseError.UnexpectedOption => "an option is not valid for this command",
-        CliParseError.InvalidLedValue => "LED value must be an integer from 0 through 127",
         CliParseError.UnknownCommand => "unknown command or subcommand",
         CliParseError.UnknownOption => "unknown option; use --help for usage",
     };
+}
+
+fn parseWidth(raw: []const u8) CliParseError!AccessWidth {
+    const parsed = std.fmt.parseInt(u8, raw, 10) catch return CliParseError.InvalidWidth;
+    return switch (parsed) {
+        8 => .w8,
+        16 => .w16,
+        32 => .w32,
+        64 => .w64,
+        else => CliParseError.InvalidWidth,
+    };
+}
+
+fn parseBramValue(raw: []const u8, width: AccessWidth) CliParseError!u64 {
+    const value = std.fmt.parseInt(u64, raw, 0) catch return CliParseError.InvalidBramValue;
+    const max_value: u64 = switch (width) {
+        .w8 => 0xff,
+        .w16 => 0xffff,
+        .w32 => 0xffff_ffff,
+        .w64 => std.math.maxInt(u64),
+    };
+    if (value > max_value) return CliParseError.InvalidBramValue;
+    return value;
 }
 
 /// Parses argv including argv[0]. Command names are positional; command
@@ -94,20 +178,29 @@ fn parseArgs(args: []const []const u8) CliParseError!CliArgs {
     var positionals: [4][]const u8 = undefined;
     var positional_count: usize = 0;
     var sysfs_root: ?[]const u8 = null;
+    var dev_root: ?[]const u8 = null;
     var device: ?[]const u8 = null;
     var map_index: ?usize = null;
-    var led_value: ?u8 = null;
+    var offset: ?u64 = null;
+    var width: ?AccessWidth = null;
+    var count: ?usize = null;
+    var value_raw: ?[]const u8 = null;
     var i: usize = 1;
 
     while (i < args.len) {
         const arg = args[i];
         if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
-            return .{ .sysfs_root = sysfs_root, .action = .help };
+            return .{ .sysfs_root = sysfs_root, .dev_root = dev_root, .action = .help };
         } else if (std.mem.eql(u8, arg, "--sysfs-root")) {
             if (sysfs_root != null) return CliParseError.DuplicateOption;
             i += 1;
             if (i >= args.len or args[i].len == 0) return CliParseError.MissingOptionValue;
             sysfs_root = args[i];
+        } else if (std.mem.eql(u8, arg, "--dev-root")) {
+            if (dev_root != null) return CliParseError.DuplicateOption;
+            i += 1;
+            if (i >= args.len or args[i].len == 0) return CliParseError.MissingOptionValue;
+            dev_root = args[i];
         } else if (std.mem.eql(u8, arg, "--device")) {
             if (device != null) return CliParseError.DuplicateOption;
             i += 1;
@@ -122,15 +215,36 @@ fn parseArgs(args: []const []const u8) CliParseError!CliArgs {
                 return CliParseError.MissingOptionValue;
             }
             map_index = std.fmt.parseInt(usize, args[i], 10) catch return CliParseError.InvalidMapIndex;
-        } else if (std.mem.eql(u8, arg, "--value")) {
-            if (led_value != null) return CliParseError.DuplicateOption;
+        } else if (std.mem.eql(u8, arg, "--offset")) {
+            if (offset != null) return CliParseError.DuplicateOption;
             i += 1;
             if (i >= args.len or args[i].len == 0 or std.mem.startsWith(u8, args[i], "--")) {
                 return CliParseError.MissingOptionValue;
             }
-            const parsed_value = std.fmt.parseInt(u16, args[i], 0) catch return CliParseError.InvalidLedValue;
-            if (parsed_value > 127) return CliParseError.InvalidLedValue;
-            led_value = @intCast(parsed_value);
+            offset = std.fmt.parseInt(u64, args[i], 0) catch return CliParseError.InvalidOffset;
+        } else if (std.mem.eql(u8, arg, "--width")) {
+            if (width != null) return CliParseError.DuplicateOption;
+            i += 1;
+            if (i >= args.len or args[i].len == 0 or std.mem.startsWith(u8, args[i], "--")) {
+                return CliParseError.MissingOptionValue;
+            }
+            width = try parseWidth(args[i]);
+        } else if (std.mem.eql(u8, arg, "--count")) {
+            if (count != null) return CliParseError.DuplicateOption;
+            i += 1;
+            if (i >= args.len or args[i].len == 0 or std.mem.startsWith(u8, args[i], "--")) {
+                return CliParseError.MissingOptionValue;
+            }
+            const parsed = std.fmt.parseInt(usize, args[i], 0) catch return CliParseError.InvalidCount;
+            if (parsed == 0) return CliParseError.InvalidCount;
+            count = parsed;
+        } else if (std.mem.eql(u8, arg, "--value")) {
+            if (value_raw != null) return CliParseError.DuplicateOption;
+            i += 1;
+            if (i >= args.len or args[i].len == 0 or std.mem.startsWith(u8, args[i], "--")) {
+                return CliParseError.MissingOptionValue;
+            }
+            value_raw = args[i];
         } else if (std.mem.startsWith(u8, arg, "-")) {
             return CliParseError.UnknownOption;
         } else {
@@ -144,7 +258,9 @@ fn parseArgs(args: []const []const u8) CliParseError!CliArgs {
     if (positional_count == 0) return CliParseError.MissingCommand;
     if (std.mem.eql(u8, positionals[0], "uio")) {
         if (positional_count != 2) return CliParseError.TooManyPositionals;
-        if (led_value != null) return CliParseError.UnexpectedOption;
+        if (dev_root != null or offset != null or width != null or count != null or value_raw != null) {
+            return CliParseError.UnexpectedOption;
+        }
 
         const subcommand = positionals[1];
         if (std.mem.eql(u8, subcommand, "list")) {
@@ -166,21 +282,89 @@ fn parseArgs(args: []const []const u8) CliParseError!CliArgs {
         }
         return CliParseError.UnknownCommand;
     }
+    if (std.mem.eql(u8, positionals[0], "bram")) {
+        if (positional_count < 2) return CliParseError.MissingBramSubcommand;
+        if (positional_count != 2) return CliParseError.TooManyPositionals;
+
+        const location = BramLocation{
+            .device = device orelse GHRD_BRAM_UIO_NAME,
+            .map_index = map_index orelse 0,
+        };
+        const subcommand = positionals[1];
+        if (std.mem.eql(u8, subcommand, "info")) {
+            if (offset != null or width != null or count != null or value_raw != null) {
+                return CliParseError.UnexpectedOption;
+            }
+            return .{
+                .sysfs_root = sysfs_root,
+                .dev_root = dev_root,
+                .action = .{ .bram_info = location },
+            };
+        }
+        if (std.mem.eql(u8, subcommand, "read")) {
+            if (value_raw != null) return CliParseError.UnexpectedOption;
+            return .{
+                .sysfs_root = sysfs_root,
+                .dev_root = dev_root,
+                .action = .{ .bram_read = .{
+                    .location = location,
+                    .offset = offset orelse return CliParseError.MissingOffset,
+                    .width = width orelse .w32,
+                    .count = count orelse 1,
+                } },
+            };
+        }
+        if (std.mem.eql(u8, subcommand, "write")) {
+            if (count != null) return CliParseError.UnexpectedOption;
+            const selected_width = width orelse .w32;
+            const raw_value = value_raw orelse return CliParseError.MissingBramValue;
+            return .{
+                .sysfs_root = sysfs_root,
+                .dev_root = dev_root,
+                .action = .{ .bram_write = .{
+                    .location = location,
+                    .offset = offset orelse return CliParseError.MissingOffset,
+                    .width = selected_width,
+                    .value = try parseBramValue(raw_value, selected_width),
+                } },
+            };
+        }
+        if (std.mem.eql(u8, subcommand, "fill")) {
+            const selected_width = width orelse .w32;
+            const raw_value = value_raw orelse return CliParseError.MissingBramValue;
+            return .{
+                .sysfs_root = sysfs_root,
+                .dev_root = dev_root,
+                .action = .{ .bram_fill = .{
+                    .location = location,
+                    .offset = offset orelse return CliParseError.MissingOffset,
+                    .width = selected_width,
+                    .count = count orelse return CliParseError.MissingCount,
+                    .value = try parseBramValue(raw_value, selected_width),
+                } },
+            };
+        }
+        return CliParseError.UnknownCommand;
+    }
     if (std.mem.eql(u8, positionals[0], "ghrd")) {
-        if (sysfs_root != null or device != null or map_index != null) return CliParseError.UnexpectedOption;
+        if (sysfs_root != null or dev_root != null or device != null or map_index != null or
+            offset != null or width != null or count != null)
+        {
+            return CliParseError.UnexpectedOption;
+        }
         if (positional_count < 2) return CliParseError.MissingGhrdSubcommand;
 
         const subcommand = positionals[1];
         if (std.mem.eql(u8, subcommand, "status")) {
-            if (positional_count != 2 or led_value != null) return CliParseError.UnexpectedOption;
+            if (positional_count != 2 or value_raw != null) return CliParseError.UnexpectedOption;
             return .{ .sysfs_root = null, .action = .ghrd_status };
         }
         if (std.mem.eql(u8, subcommand, "sysid")) {
-            if (positional_count != 2 or led_value != null) return CliParseError.UnexpectedOption;
+            if (positional_count != 2 or value_raw != null) return CliParseError.UnexpectedOption;
             return .{ .sysfs_root = null, .action = .ghrd_sysid };
         }
         if (std.mem.eql(u8, subcommand, "bridge")) {
-            if (positional_count != 3 or led_value != null) return CliParseError.UnexpectedOption;
+            if (positional_count != 3 or value_raw != null) return CliParseError.UnexpectedOption;
             if (std.mem.eql(u8, positionals[2], "enable")) {
                 return .{ .sysfs_root = null, .action = .ghrd_bridge_enable };
             }
@@ -189,11 +373,14 @@ fn parseArgs(args: []const []const u8) CliParseError!CliArgs {
         if (std.mem.eql(u8, subcommand, "led")) {
             if (positional_count != 3) return CliParseError.TooManyPositionals;
             if (std.mem.eql(u8, positionals[2], "get")) {
-                if (led_value != null) return CliParseError.UnexpectedOption;
+                if (value_raw != null) return CliParseError.UnexpectedOption;
                 return .{ .sysfs_root = null, .action = .ghrd_led_get };
             }
             if (std.mem.eql(u8, positionals[2], "set")) {
-                return .{ .sysfs_root = null, .action = .{ .ghrd_led_set = led_value orelse return CliParseError.MissingLedValue } };
+                const raw = value_raw orelse return CliParseError.MissingLedValue;
+                const parsed_value = std.fmt.parseInt(u16, raw, 0) catch return CliParseError.InvalidLedValue;
+                if (parsed_value > 127) return CliParseError.InvalidLedValue;
+                return .{ .sysfs_root = null, .action = .{ .ghrd_led_set = @intCast(parsed_value) } };
             }
             return CliParseError.UnknownCommand;
         }
@@ -218,6 +405,7 @@ pub fn main(init: std.process.Init) !u8 {
     }
 
     const sysfs_root = parsed.sysfs_root orelse init.environ_map.get(ENV_SYSFS_ROOT) orelse SYSFS_DEFAULT;
+    const dev_root = parsed.dev_root orelse init.environ_map.get(ENV_DEV_ROOT) orelse DEV_DEFAULT;
     var sysfs = Io.Dir.openDirAbsolute(io, sysfs_root, .{}) catch |err| {
         std.debug.print("Error: cannot open sysfs root '{s}': {t}\n", .{ sysfs_root, err });
         return 1;
@@ -229,6 +417,10 @@ pub fn main(init: std.process.Init) !u8 {
         .uio_list => cmdUioList(gpa, io, sysfs),
         .uio_show => |name| cmdUioShow(gpa, io, sysfs, name),
         .uio_plan => |plan| cmdUioPlan(gpa, io, sysfs, plan.device, plan.map_index),
+        .bram_info => |location| cmdBramInfo(gpa, io, sysfs, dev_root, location),
+        .bram_read => |req| cmdBramRead(gpa, io, sysfs, dev_root, req),
+        .bram_write => |req| cmdBramWrite(gpa, io, sysfs, dev_root, req),
+        .bram_fill => |req| cmdBramFill(gpa, io, sysfs, dev_root, req),
         .ghrd_status => cmdGhrdStatus(),
         .ghrd_bridge_enable => cmdGhrdBridgeEnable(),
         .ghrd_sysid => cmdGhrdSysid(),
@@ -243,11 +435,15 @@ fn printUsage(io: Io) bool {
     out.interface.print(
         \\ingrid-hps - HPS userspace command-line tool
         \\
-        \\Usage: ingrid-hps [--sysfs-root PATH] <command> [options]
+        \\Usage: ingrid-hps [--sysfs-root PATH] [--dev-root PATH] <command> [options]
         \\
         \\  uio list
         \\  uio show --device NAME
         \\  uio plan --device NAME --map INDEX
+        \\  bram info [--device NAME] [--map INDEX]
+        \\  bram read --offset OFFSET [--width 8|16|32|64] [--count N]
+        \\  bram write --offset OFFSET --value VALUE [--width 8|16|32|64]
+        \\  bram fill --offset OFFSET --count N --value VALUE [--width 8|16|32|64]
         \\  ghrd status
         \\  ghrd bridge enable
         \\  ghrd sysid
@@ -256,10 +452,17 @@ fn printUsage(io: Io) bool {
         \\
         \\Options:
         \\  --sysfs-root PATH     Override sysfs root (default: /sys)
+        \\  --dev-root PATH       Override device root (default: /dev)
+        \\  --device NAME         UIO device name (bram default: ghrd-bram)
+        \\  --map INDEX           UIO map index (bram default: 0)
+        \\  --offset OFFSET       Byte offset from the map's device base
+        \\  --width BITS          MMIO access width: 8, 16, 32 (default), or 64
+        \\  --count N             Number of values to read/fill
+        \\  --value VALUE         Value to write (decimal or 0x hex)
         \\  -h, --help            Show this help and exit
         \\
-        \\The INGRID_SYSFS_ROOT environment variable provides the same
-        \\sysfs-root override for fixture-based testing.
+        \\The INGRID_SYSFS_ROOT and INGRID_DEV_ROOT environment variables
+        \\provide the same overrides for fixture-based testing.
         \\
     , .{}) catch return false;
     out.end() catch return false;
@@ -267,250 +470,11 @@ fn printUsage(io: Io) bool {
 }
 
 // ============================================================================
-// Data structures
-// ============================================================================
-
-pub const UioDevice = struct {
-    /// Name as reported by sysfs (trimmed). Empty names are preserved.
-    name: []const u8,
-    /// Numeric index parsed from the uioN directory name.
-    index: usize,
-    /// Major:minor string from sysfs, or "" when unavailable.
-    dev_node: []const u8,
-    maps: []UioMap,
-
-    pub fn deinit(self: *UioDevice, allocator: Allocator) void {
-        allocator.free(self.name);
-        allocator.free(self.dev_node);
-        for (self.maps) |map| allocator.free(map.name);
-        allocator.free(self.maps);
-    }
-};
-
-pub const UioMap = struct {
-    index: usize,
-    /// Map name from sysfs, or "" when unnamed.
-    name: []const u8,
-    addr: u64,
-    size: u64,
-    offset: u64,
-};
-
-pub const UioError = error{
-    NoDevicesFound,
-    DeviceNotFound,
-    AmbiguousName,
-    NoMaps,
-    MapNotFound,
-    FileAccessError,
-    MalformedData,
-};
-
-/// Discovery can also fail with OutOfMemory.
-pub const DiscoveryError = UioError || Allocator.Error;
-
-// ============================================================================
-// UIO discovery
-// ============================================================================
-
-/// Scans <sysfs>/class/uio for uioN device directories and parses their
-/// metadata. Returns at least one device or an error; an empty class/uio
-/// directory (or a missing one) is reported as NoDevicesFound.
-pub fn discoverUioDevices(allocator: Allocator, io: Io, sysfs: Io.Dir) DiscoveryError![]UioDevice {
-    var class_dir = sysfs.openDir(io, "class/uio", .{ .iterate = true }) catch |err| switch (err) {
-        error.FileNotFound => return UioError.NoDevicesFound,
-        else => return UioError.FileAccessError,
-    };
-    defer class_dir.close(io);
-
-    var devices = std.array_list.AlignedManaged(UioDevice, null).init(allocator);
-    errdefer {
-        for (devices.items) |*d| d.deinit(allocator);
-        devices.deinit();
-    }
-
-    var iter = class_dir.iterate();
-    while (iter.next(io) catch return UioError.FileAccessError) |entry| {
-        if (!std.mem.startsWith(u8, entry.name, "uio")) continue;
-        const index = std.fmt.parseInt(usize, entry.name[3..], 10) catch continue;
-        const device = try parseUioDevice(allocator, io, class_dir, entry.name, index);
-        devices.append(device) catch {
-            var d = device;
-            d.deinit(allocator);
-            return error.OutOfMemory;
-        };
-    }
-
-    if (devices.items.len == 0) return UioError.NoDevicesFound;
-    return devices.toOwnedSlice();
-}
-
-fn parseUioDevice(allocator: Allocator, io: Io, class_dir: Io.Dir, uio_name: []const u8, index: usize) DiscoveryError!UioDevice {
-    var dev_dir = class_dir.openDir(io, uio_name, .{}) catch return UioError.FileAccessError;
-    defer dev_dir.close(io);
-
-    // Name is mandatory for a usable UIO device.
-    const name_raw = readSysfsFile(allocator, io, dev_dir, "name") catch |err| switch (err) {
-        error.FileNotFound, error.FileAccessError => return UioError.FileAccessError,
-        error.OutOfMemory => return error.OutOfMemory,
-    };
-    defer allocator.free(name_raw);
-    const name = try allocator.dupe(u8, trimSysfs(name_raw));
-    errdefer allocator.free(name);
-
-    // Major:minor is optional metadata; report it when present.
-    const dev_node: []const u8 = blk: {
-        const raw = readSysfsFile(allocator, io, dev_dir, "dev") catch |err| switch (err) {
-            error.FileNotFound => break :blk try allocator.dupe(u8, ""),
-            error.FileAccessError => return UioError.FileAccessError,
-            error.OutOfMemory => return error.OutOfMemory,
-        };
-        defer allocator.free(raw);
-        break :blk try allocator.dupe(u8, trimSysfs(raw));
-    };
-    errdefer allocator.free(dev_node);
-
-    // Maps are optional; a missing maps directory means zero maps.
-    var maps = std.array_list.AlignedManaged(UioMap, null).init(allocator);
-    errdefer {
-        for (maps.items) |m| allocator.free(m.name);
-        maps.deinit();
-    }
-    if (dev_dir.openDir(io, "maps", .{ .iterate = true })) |maps_dir| {
-        defer maps_dir.close(io);
-        var map_iter = maps_dir.iterate();
-        while (map_iter.next(io) catch return UioError.FileAccessError) |entry| {
-            if (!std.mem.startsWith(u8, entry.name, "map")) continue;
-            const map_index = std.fmt.parseInt(usize, entry.name[3..], 10) catch continue;
-            if (map_index >= MAX_MAPS) continue;
-            const map = try parseUioMap(allocator, io, maps_dir, entry.name, map_index);
-            errdefer allocator.free(map.name);
-            try maps.append(map);
-        }
-    } else |err| switch (err) {
-        error.FileNotFound => {}, // zero maps
-        else => return UioError.FileAccessError,
-    }
-
-    std.mem.sort(UioMap, maps.items, {}, mapIndexLessThan);
-
-    return .{
-        .name = name,
-        .index = index,
-        .dev_node = dev_node,
-        .maps = try maps.toOwnedSlice(),
-    };
-}
-
-fn mapIndexLessThan(_: void, a: UioMap, b: UioMap) bool {
-    return a.index < b.index;
-}
-
-fn parseUioMap(allocator: Allocator, io: Io, maps_dir: Io.Dir, dir_name: []const u8, index: usize) DiscoveryError!UioMap {
-    var map_dir = maps_dir.openDir(io, dir_name, .{}) catch return UioError.FileAccessError;
-    defer map_dir.close(io);
-
-    const addr = blk: {
-        const raw = readSysfsFile(allocator, io, map_dir, "addr") catch |err| switch (err) {
-            error.FileNotFound, error.FileAccessError => return UioError.FileAccessError,
-            error.OutOfMemory => return error.OutOfMemory,
-        };
-        defer allocator.free(raw);
-        break :blk parseHexU64(raw) catch return UioError.MalformedData;
-    };
-    const size = blk: {
-        const raw = readSysfsFile(allocator, io, map_dir, "size") catch |err| switch (err) {
-            error.FileNotFound, error.FileAccessError => return UioError.FileAccessError,
-            error.OutOfMemory => return error.OutOfMemory,
-        };
-        defer allocator.free(raw);
-        break :blk parseHexU64(raw) catch return UioError.MalformedData;
-    };
-    const offset = blk: {
-        const raw = readSysfsFile(allocator, io, map_dir, "offset") catch |err| switch (err) {
-            error.FileNotFound, error.FileAccessError => return UioError.FileAccessError,
-            error.OutOfMemory => return error.OutOfMemory,
-        };
-        defer allocator.free(raw);
-        break :blk parseHexU64(raw) catch return UioError.MalformedData;
-    };
-
-    // Map name is optional metadata.
-    const name: []const u8 = blk: {
-        const raw = readSysfsFile(allocator, io, map_dir, "name") catch |err| switch (err) {
-            error.FileNotFound => break :blk try allocator.dupe(u8, ""),
-            error.FileAccessError => return UioError.FileAccessError,
-            error.OutOfMemory => return error.OutOfMemory,
-        };
-        defer allocator.free(raw);
-        break :blk try allocator.dupe(u8, trimSysfs(raw));
-    };
-    errdefer allocator.free(name);
-
-    return .{ .index = index, .name = name, .addr = addr, .size = size, .offset = offset };
-}
-
-const SysfsReadError = error{ FileNotFound, FileAccessError } || Allocator.Error;
-
-fn readSysfsFile(allocator: Allocator, io: Io, dir: Io.Dir, sub_path: []const u8) SysfsReadError![]u8 {
-    return dir.readFileAlloc(io, sub_path, allocator, READ_LIMIT) catch |err| switch (err) {
-        error.FileNotFound => error.FileNotFound,
-        error.OutOfMemory => error.OutOfMemory,
-        else => error.FileAccessError,
-    };
-}
-
-/// Trims the whitespace sysfs attributes are typically terminated with.
-fn trimSysfs(s: []const u8) []const u8 {
-    return std.mem.trim(u8, s, " \t\r\n");
-}
-
-/// Parses a sysfs numeric attribute: decimal or hex with an optional 0x
-/// prefix. Malformed values are surfaced as MalformedData, not silently
-/// dropped.
-fn parseHexU64(s_in: []const u8) UioError!u64 {
-    var s = trimSysfs(s_in);
-    if (s.len >= 2 and s[0] == '0' and (s[1] == 'x' or s[1] == 'X')) s = s[2..];
-    if (s.len == 0) return UioError.MalformedData;
-    return std.fmt.parseInt(u64, s, 16) catch UioError.MalformedData;
-}
-
-/// Returns the index of the single device whose sysfs name matches, or
-/// DeviceNotFound / AmbiguousName when the name does not identify exactly
-/// one device.
-pub fn findDeviceByName(devices: []const UioDevice, name: []const u8) UioError!usize {
-    var found: ?usize = null;
-    for (devices, 0..) |device, idx| {
-        if (std.mem.eql(u8, device.name, name)) {
-            if (found != null) return UioError.AmbiguousName;
-            found = idx;
-        }
-    }
-    return found orelse UioError.DeviceNotFound;
-}
-
-/// The mmap() file offset for a UIO map.
-///
-/// The kernel's uio_mmap() uses the mmap offset (in pages) as the *map
-/// index*; see uio_find_mem_index() in drivers/uio/uio.c ("userspace uses
-/// offset = N*PAGE_SIZE to use mem[N]"). The sysfs `offset` attribute is a
-/// different value: it is the offset of the device memory within its page
-/// (struct uio_mem.offs in include/linux/uio_driver.h), usually 0, and must
-/// NOT be passed as the mmap file offset — for map >= 1 that would silently
-/// target map 0. mmap() takes its offset in bytes and it must be a whole
-/// number of host pages, so the offset is map_index * page_size.
-pub fn mmapFileOffsetForMap(map_index: usize, page_size: u64) UioError!u64 {
-    if (page_size == 0) return UioError.MalformedData;
-    const idx = std.math.cast(u64, map_index) orelse return UioError.MalformedData;
-    return std.math.mul(u64, idx, page_size) catch UioError.MalformedData;
-}
-
-// ============================================================================
 // Commands
 // ============================================================================
 
 fn cmdUioList(allocator: Allocator, io: Io, sysfs: Io.Dir) u8 {
-    const devices = discoverUioDevices(allocator, io, sysfs) catch |err| {
+    const devices = uio.discoverUioDevices(allocator, io, sysfs) catch |err| {
         reportDiscoveryError(err);
         return 1;
     };
@@ -536,7 +500,7 @@ fn cmdUioList(allocator: Allocator, io: Io, sysfs: Io.Dir) u8 {
 }
 
 fn cmdUioShow(allocator: Allocator, io: Io, sysfs: Io.Dir, name: []const u8) u8 {
-    const devices = discoverUioDevices(allocator, io, sysfs) catch |err| {
+    const devices = uio.discoverUioDevices(allocator, io, sysfs) catch |err| {
         reportDiscoveryError(err);
         return 1;
     };
@@ -545,12 +509,12 @@ fn cmdUioShow(allocator: Allocator, io: Io, sysfs: Io.Dir, name: []const u8) u8 
         allocator.free(devices);
     }
 
-    const idx = findDeviceByName(devices, name) catch |err| switch (err) {
-        UioError.DeviceNotFound => {
+    const idx = uio.findDeviceByName(devices, name) catch |err| switch (err) {
+        uio.UioError.DeviceNotFound => {
             std.debug.print("Error: device '{s}' not found\n", .{name});
             return 1;
         },
-        UioError.AmbiguousName => {
+        uio.UioError.AmbiguousName => {
             std.debug.print("Error: multiple devices match '{s}'; use a unique name\n", .{name});
             return 1;
         },
@@ -583,7 +547,7 @@ fn cmdUioShow(allocator: Allocator, io: Io, sysfs: Io.Dir, name: []const u8) u8 
 }
 
 fn cmdUioPlan(allocator: Allocator, io: Io, sysfs: Io.Dir, name: []const u8, map_idx: usize) u8 {
-    const devices = discoverUioDevices(allocator, io, sysfs) catch |err| {
+    const devices = uio.discoverUioDevices(allocator, io, sysfs) catch |err| {
         reportDiscoveryError(err);
         return 1;
     };
@@ -592,12 +556,12 @@ fn cmdUioPlan(allocator: Allocator, io: Io, sysfs: Io.Dir, name: []const u8, map
         allocator.free(devices);
     }
 
-    const dev_idx = findDeviceByName(devices, name) catch |err| switch (err) {
-        UioError.DeviceNotFound => {
+    const dev_idx = uio.findDeviceByName(devices, name) catch |err| switch (err) {
+        uio.UioError.DeviceNotFound => {
             std.debug.print("Error: device '{s}' not found\n", .{name});
             return 1;
         },
-        UioError.AmbiguousName => {
+        uio.UioError.AmbiguousName => {
             std.debug.print("Error: multiple devices match '{s}'; use a unique name\n", .{name});
             return 1;
         },
@@ -608,20 +572,33 @@ fn cmdUioPlan(allocator: Allocator, io: Io, sysfs: Io.Dir, name: []const u8, map
     };
 
     const device = devices[dev_idx];
+    const map = uio.findMapByIndex(device, map_idx) catch |err| switch (err) {
+        uio.UioError.NoMaps => {
+            std.debug.print("Error: device '{s}' has no memory maps\n", .{device.name});
+            return 1;
+        },
+        uio.UioError.MapNotFound => {
+            if (device.maps.len > 0) {
+                std.debug.print("Error: map index {d} not found (device has {d} map(s): {d}-{d})\n", .{
+                    map_idx,
+                    device.maps.len,
+                    device.maps[0].index,
+                    device.maps[device.maps.len - 1].index,
+                });
+            } else {
+                std.debug.print("Error: map index {d} not found\n", .{map_idx});
+            }
+            return 1;
+        },
+        else => {
+            reportDiscoveryError(err);
+            return 1;
+        },
+    };
 
-    if (device.maps.len == 0) {
-        std.debug.print("Error: device '{s}' has no memory maps\n", .{device.name});
-        return 1;
-    }
-    if (map_idx >= device.maps.len) {
-        std.debug.print("Error: map index {d} out of range (device has maps 0-{d})\n", .{ map_idx, device.maps.len - 1 });
-        return 1;
-    }
-
-    const map = device.maps[map_idx];
     const page_size: u64 = @intCast(std.heap.pageSize());
-    const file_offset = mmapFileOffsetForMap(map.index, page_size) catch {
-        std.debug.print("Error: cannot compute the mmap file offset for map {d}\n", .{map.index});
+    const plan = uio.planMap(map, page_size) catch |err| {
+        std.debug.print("Error: invalid UIO map {d}: {t}\n", .{ map.index, err });
         return 1;
     };
     var buffer: [8192]u8 = undefined;
@@ -635,22 +612,306 @@ fn cmdUioPlan(allocator: Allocator, io: Io, sysfs: Io.Dir, name: []const u8, map
         w.print("Map name:    {s}\n", .{map.name}) catch return 1;
     }
     w.print("\n", .{}) catch return 1;
-    w.print("Physical address: 0x{x}\n", .{map.addr}) catch return 1;
-    w.print("Size:             {d} bytes ({d} KiB)\n", .{ map.size, map.size / 1024 }) catch return 1;
-    w.print("Page size:        {d} bytes\n", .{page_size}) catch return 1;
-    w.print("mmap file offset: 0x{x} (map index {d} x page size {d})\n", .{ file_offset, map.index, page_size }) catch return 1;
-    w.print("Sysfs map offset: 0x{x} (device-memory offset within its page; not the mmap file offset)\n", .{map.offset}) catch return 1;
+    w.print("Physical map base: 0x{x}\n", .{plan.page_base}) catch return 1;
+    w.print("Device physical:   0x{x}..0x{x}\n", .{ plan.physical_start, plan.physicalEnd() }) catch return 1;
+    w.print("Size:              {d} bytes ({d} KiB)\n", .{ plan.usable_length, plan.usable_length / 1024 }) catch return 1;
+    w.print("Page size:         {d} bytes\n", .{page_size}) catch return 1;
+    w.print("mmap file offset:  0x{x} (map index {d} x page size {d})\n", .{ plan.mmap_file_offset, map.index, page_size }) catch return 1;
+    w.print("Sysfs map offset:  0x{x} (device-memory offset within its page; not the mmap file offset)\n", .{plan.sysfs_offset}) catch return 1;
+    w.print("Mapped length:     {d} bytes (usable from device base: {d} bytes)\n", .{ plan.mapped_length, plan.usable_length }) catch return 1;
     w.print("\n", .{}) catch return 1;
     w.print("Planned operations:\n", .{}) catch return 1;
     w.print("  1. Open /dev/uio{d} (requires root or the uio group)\n", .{device.index}) catch return 1;
-    w.print("  2. mmap PROT_READ|PROT_WRITE, length {d} bytes (mmap rounds up to whole pages),\n", .{map.size}) catch return 1;
-    w.print("     with offset 0x{x} from /dev/uio{d}. The kernel's uio mmap uses the file\n", .{ file_offset, device.index }) catch return 1;
+    w.print("  2. mmap PROT_READ|PROT_WRITE, length {d} bytes (mmap rounds up to whole pages),\n", .{plan.mapped_length}) catch return 1;
+    w.print("     with offset 0x{x} from /dev/uio{d}. The kernel's uio mmap uses the file\n", .{ plan.mmap_file_offset, device.index }) catch return 1;
     w.print("     offset as the map index, so map {d} is selected by offset {d} * page size.\n", .{ map.index, map.index }) catch return 1;
     w.print("     Do not pass the sysfs map `offset` value here.\n", .{}) catch return 1;
-    w.print("  3. Access {d} bytes of MMIO region mapped at physical 0x{x}\n", .{ map.size, map.addr }) catch return 1;
+    w.print("  3. Start device access at mapped + 0x{x} (sysfs map offset), for {d} bytes\n", .{ plan.sysfs_offset, plan.usable_length }) catch return 1;
+    w.print("     at physical 0x{x}..0x{x}\n", .{ plan.physical_start, plan.physicalEnd() }) catch return 1;
     w.print("  4. munmap and close on exit\n", .{}) catch return 1;
     w.print("\n", .{}) catch return 1;
     w.print("NOTE: dry run only; no device access is performed.\n", .{}) catch return 1;
+    out.end() catch return 1;
+    return 0;
+}
+
+// ============================================================================
+// BRAM UIO playground
+// ============================================================================
+
+const BramError = uio.OpenMapError || Allocator.Error || error{GhrdBramRangeMismatch};
+
+const OpenedBram = struct {
+    devices: []uio.UioDevice,
+    device_index: usize,
+    map: uio.UioMap,
+    mapped: uio.MappedMap,
+
+    fn deinit(self: *OpenedBram, allocator: Allocator) void {
+        self.mapped.deinit();
+        for (self.devices) |*d| d.deinit(allocator);
+        allocator.free(self.devices);
+    }
+};
+
+/// Checks that the mapped region is exactly the reviewed GHRD BRAM window:
+/// onchip_memory2_0.s1 (128 KiB) behind mm_bridge_0.m0 at HPS physical
+/// 0xff220000..0xff23ffff.
+pub fn matchesGhrdBramPlan(plan: uio.MapPlan) bool {
+    return plan.physical_start == GHRD_BRAM_ADDR and plan.usable_length == GHRD_BRAM_SIZE;
+}
+
+fn openBramMap(
+    allocator: Allocator,
+    io: Io,
+    sysfs: Io.Dir,
+    dev_root: []const u8,
+    location: BramLocation,
+) BramError!OpenedBram {
+    const devices = try uio.discoverUioDevices(allocator, io, sysfs);
+    errdefer {
+        for (devices) |*d| d.deinit(allocator);
+        allocator.free(devices);
+    }
+
+    const dev_idx = try uio.findDeviceByName(devices, location.device);
+    const device = devices[dev_idx];
+    const map = try uio.findMapByIndex(device, location.map_index);
+    const page_size: u64 = @intCast(std.heap.pageSize());
+    const plan = try uio.planMap(map, page_size);
+    if (!matchesGhrdBramPlan(plan)) return error.GhrdBramRangeMismatch;
+
+    var mapped = try uio.openMapIn(dev_root, device, location.map_index, page_size);
+    errdefer mapped.deinit();
+
+    return .{
+        .devices = devices,
+        .device_index = dev_idx,
+        .map = map,
+        .mapped = mapped,
+    };
+}
+
+fn reportBramOpenError(err: anyerror, location: BramLocation) void {
+    switch (err) {
+        uio.UioError.NoDevicesFound => std.debug.print("Error: no UIO devices found under class/uio\n", .{}),
+        uio.UioError.DeviceNotFound => std.debug.print("Error: UIO device '{s}' not found\n", .{location.device}),
+        uio.UioError.AmbiguousName => std.debug.print("Error: multiple UIO devices match '{s}'; use a unique name\n", .{location.device}),
+        uio.UioError.NoMaps => std.debug.print("Error: device '{s}' has no memory maps\n", .{location.device}),
+        uio.UioError.MapNotFound => std.debug.print("Error: device '{s}' has no map index {d}\n", .{ location.device, location.map_index }),
+        error.GhrdBramRangeMismatch => std.debug.print(
+            "Error: map {d} does not match the reviewed GHRD BRAM window 0x{x}..0x{x} ({d} bytes)\n",
+            .{ location.map_index, GHRD_BRAM_ADDR, GHRD_BRAM_END, GHRD_BRAM_SIZE },
+        ),
+        error.FileNotFound => std.debug.print("Error: UIO device file not found (check the UIO binding)\n", .{}),
+        error.PermissionDenied, error.AccessDenied => std.debug.print(
+            "Error: permission denied opening the UIO device file (run as root or grant UIO access)\n",
+            .{},
+        ),
+        else => std.debug.print("Error: cannot open or map the GHRD BRAM UIO device: {t}\n", .{err}),
+    }
+}
+
+fn reportAccessError(err: anyerror) void {
+    switch (err) {
+        uio.UioError.AccessOutOfBounds => std.debug.print("Error: access is outside the mapped BRAM region\n", .{}),
+        uio.UioError.AccessMisaligned => std.debug.print("Error: access offset is not aligned for the requested width\n", .{}),
+        else => std.debug.print("Error: BRAM access failed: {t}\n", .{err}),
+    }
+}
+
+fn readWidth(mmio: uio.Mmio, width: AccessWidth, offset: usize) uio.UioError!u64 {
+    return switch (width) {
+        .w8 => @as(u64, try mmio.read8(offset)),
+        .w16 => @as(u64, try mmio.read16(offset)),
+        .w32 => @as(u64, try mmio.read32(offset)),
+        .w64 => try mmio.read64(offset),
+    };
+}
+
+fn writeWidth(mmio: uio.Mmio, width: AccessWidth, offset: usize, value: u64) uio.UioError!void {
+    switch (width) {
+        .w8 => try mmio.write8(offset, @truncate(value)),
+        .w16 => try mmio.write16(offset, @truncate(value)),
+        .w32 => try mmio.write32(offset, @truncate(value)),
+        .w64 => try mmio.write64(offset, value),
+    }
+}
+
+fn itemOffset(base: u64, index: usize, stride: usize) ?u64 {
+    const delta = std.math.mul(u64, @intCast(index), @intCast(stride)) catch return null;
+    return std.math.add(u64, base, delta) catch null;
+}
+
+fn printMmioLine(w: anytype, width: AccessWidth, offset: u64, value: u64) !void {
+    switch (width) {
+        .w8 => try w.print("0x{x:0>8}: 0x{x:0>2}\n", .{ offset, value }),
+        .w16 => try w.print("0x{x:0>8}: 0x{x:0>4}\n", .{ offset, value }),
+        .w32 => try w.print("0x{x:0>8}: 0x{x:0>8}\n", .{ offset, value }),
+        .w64 => try w.print("0x{x:0>8}: 0x{x:0>16}\n", .{ offset, value }),
+    }
+}
+
+fn cmdBramInfo(
+    allocator: Allocator,
+    io: Io,
+    sysfs: Io.Dir,
+    dev_root: []const u8,
+    location: BramLocation,
+) u8 {
+    var opened = openBramMap(allocator, io, sysfs, dev_root, location) catch |err| {
+        reportBramOpenError(err, location);
+        return 1;
+    };
+    defer opened.deinit(allocator);
+
+    const device = opened.devices[opened.device_index];
+    const map = opened.map;
+    const plan = opened.mapped.plan;
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const path = uio.formatDevicePath(&path_buf, dev_root, device.index) catch "<path too long>";
+
+    var buffer: [8192]u8 = undefined;
+    var out = Io.File.stdout().writerStreaming(io, &buffer);
+    const w = &out.interface;
+    w.print("Device: {s} (uio{d})\n", .{ device.name, device.index }) catch return 1;
+    w.print("Device file: {s}\n", .{path}) catch return 1;
+    w.print("Map index: {d}\n", .{map.index}) catch return 1;
+    if (map.name.len > 0) {
+        w.print("Map name: {s}\n", .{map.name}) catch return 1;
+    }
+    w.print("Physical range: 0x{x}..0x{x}\n", .{ plan.physical_start, plan.physicalEnd() }) catch return 1;
+    w.print("Size: {d} bytes ({d} KiB)\n", .{ plan.usable_length, plan.usable_length / 1024 }) catch return 1;
+    w.print("Page size: {d} bytes\n", .{plan.page_size}) catch return 1;
+    w.print("mmap file offset: 0x{x} (map index {d} x page size)\n", .{ plan.mmap_file_offset, map.index }) catch return 1;
+    w.print("Sysfs map offset: 0x{x}\n", .{plan.sysfs_offset}) catch return 1;
+    w.print("Mapped length: {d} bytes; usable from device base: {d} bytes\n", .{ plan.mapped_length, plan.usable_length }) catch return 1;
+    w.print("GHRD BRAM range check: OK (0x{x}..0x{x})\n", .{ GHRD_BRAM_ADDR, GHRD_BRAM_END }) catch return 1;
+    out.end() catch return 1;
+    return 0;
+}
+
+fn cmdBramRead(
+    allocator: Allocator,
+    io: Io,
+    sysfs: Io.Dir,
+    dev_root: []const u8,
+    req: BramReadRequest,
+) u8 {
+    var opened = openBramMap(allocator, io, sysfs, dev_root, req.location) catch |err| {
+        reportBramOpenError(err, req.location);
+        return 1;
+    };
+    defer opened.deinit(allocator);
+
+    var buffer: [8192]u8 = undefined;
+    var out = Io.File.stdout().writerStreaming(io, &buffer);
+    const w = &out.interface;
+    var i: usize = 0;
+    while (i < req.count) : (i += 1) {
+        const off64 = itemOffset(req.offset, i, req.width.bytes()) orelse {
+            std.debug.print("Error: access offset overflow\n", .{});
+            return 1;
+        };
+        const off = std.math.cast(usize, off64) orelse {
+            reportAccessError(uio.UioError.AccessOutOfBounds);
+            return 1;
+        };
+        const value = readWidth(opened.mapped.mmio, req.width, off) catch |err| {
+            reportAccessError(err);
+            return 1;
+        };
+        printMmioLine(w, req.width, off64, value) catch return 1;
+    }
+    out.end() catch return 1;
+    return 0;
+}
+
+fn cmdBramWrite(
+    allocator: Allocator,
+    io: Io,
+    sysfs: Io.Dir,
+    dev_root: []const u8,
+    req: BramWriteRequest,
+) u8 {
+    var opened = openBramMap(allocator, io, sysfs, dev_root, req.location) catch |err| {
+        reportBramOpenError(err, req.location);
+        return 1;
+    };
+    defer opened.deinit(allocator);
+
+    const off = std.math.cast(usize, req.offset) orelse {
+        reportAccessError(uio.UioError.AccessOutOfBounds);
+        return 1;
+    };
+    writeWidth(opened.mapped.mmio, req.width, off, req.value) catch |err| {
+        reportAccessError(err);
+        return 1;
+    };
+    const readback = readWidth(opened.mapped.mmio, req.width, off) catch |err| {
+        reportAccessError(err);
+        return 1;
+    };
+    if (readback != req.value) {
+        std.debug.print("Error: readback 0x{x} does not match written value 0x{x}\n", .{ readback, req.value });
+        return 1;
+    }
+
+    var buffer: [8192]u8 = undefined;
+    var out = Io.File.stdout().writerStreaming(io, &buffer);
+    const w = &out.interface;
+    printMmioLine(w, req.width, req.offset, req.value) catch return 1;
+    w.print("write verified (readback 0x{x})\n", .{readback}) catch return 1;
+    out.end() catch return 1;
+    return 0;
+}
+
+fn cmdBramFill(
+    allocator: Allocator,
+    io: Io,
+    sysfs: Io.Dir,
+    dev_root: []const u8,
+    req: BramFillRequest,
+) u8 {
+    var opened = openBramMap(allocator, io, sysfs, dev_root, req.location) catch |err| {
+        reportBramOpenError(err, req.location);
+        return 1;
+    };
+    defer opened.deinit(allocator);
+
+    var i: usize = 0;
+    while (i < req.count) : (i += 1) {
+        const off64 = itemOffset(req.offset, i, req.width.bytes()) orelse {
+            std.debug.print("Error: access offset overflow\n", .{});
+            return 1;
+        };
+        const off = std.math.cast(usize, off64) orelse {
+            reportAccessError(uio.UioError.AccessOutOfBounds);
+            return 1;
+        };
+        writeWidth(opened.mapped.mmio, req.width, off, req.value) catch |err| {
+            reportAccessError(err);
+            return 1;
+        };
+        const readback = readWidth(opened.mapped.mmio, req.width, off) catch |err| {
+            reportAccessError(err);
+            return 1;
+        };
+        if (readback != req.value) {
+            std.debug.print(
+                "Error: readback 0x{x} at offset 0x{x} does not match written value 0x{x}\n",
+                .{ readback, off64, req.value },
+            );
+            return 1;
+        }
+    }
+
+    var buffer: [8192]u8 = undefined;
+    var out = Io.File.stdout().writerStreaming(io, &buffer);
+    out.interface.print(
+        "Filled {d} x {d}-bit value(s) 0x{x} starting at 0x{x}; readback verified\n",
+        .{ req.count, @backingInt(req.width), req.value, req.offset },
+    ) catch return 1;
     out.end() catch return 1;
     return 0;
 }
@@ -860,8 +1121,8 @@ fn cmdGhrdLedSet(value: u8) u8 {
 
 fn reportDiscoveryError(err: anyerror) void {
     switch (err) {
-        UioError.NoDevicesFound => std.debug.print("Error: no UIO devices found under class/uio\n", .{}),
-        UioError.FileAccessError => std.debug.print("Error: cannot read UIO device metadata from sysfs\n", .{}),
+        uio.UioError.NoDevicesFound => std.debug.print("Error: no UIO devices found under class/uio\n", .{}),
+        uio.UioError.FileAccessError => std.debug.print("Error: cannot read UIO device metadata from sysfs\n", .{}),
         else => std.debug.print("Error: {t}\n", .{err}),
     }
 }
@@ -884,181 +1145,27 @@ fn fixtureDevice(io: Io, dir: Io.Dir) !void {
     try dir.writeFile(io, .{ .sub_path = "class/uio/uio0/maps/map0/name", .data = "ctrl\n" });
 }
 
-test "discoverUioDevices returns NoDevicesFound for missing class/uio" {
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try testing.expectError(UioError.NoDevicesFound, discoverUioDevices(testing.allocator, io, tmp.dir));
+/// Creates the reviewed GHRD BRAM UIO fixture plus a regular file standing in
+/// for /dev/uio0 (mapped with the same mmap offset/length contract).
+fn fixtureBramDevice(io: Io, dir: Io.Dir) !void {
+    try dir.createDirPath(io, "class/uio/uio0/maps/map0");
+    try dir.writeFile(io, .{ .sub_path = "class/uio/uio0/name", .data = GHRD_BRAM_UIO_NAME ++ "\n" });
+    try dir.writeFile(io, .{ .sub_path = "class/uio/uio0/dev", .data = "253:0\n" });
+    try dir.writeFile(io, .{ .sub_path = "class/uio/uio0/maps/map0/addr", .data = "0xff220000\n" });
+    try dir.writeFile(io, .{ .sub_path = "class/uio/uio0/maps/map0/size", .data = "0x20000\n" });
+    try dir.writeFile(io, .{ .sub_path = "class/uio/uio0/maps/map0/offset", .data = "0x0\n" });
+    try dir.writeFile(io, .{ .sub_path = "class/uio/uio0/maps/map0/name", .data = "bram\n" });
+
+    try dir.createDirPath(io, "dev");
+    const file = try dir.createFile(io, "dev/uio0", .{ .read = true, .truncate = true });
+    defer file.close(io);
+    try file.setLength(io, GHRD_BRAM_SIZE);
 }
 
-test "discoverUioDevices returns NoDevicesFound for empty class/uio" {
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io, "class/uio");
-    try testing.expectError(UioError.NoDevicesFound, discoverUioDevices(testing.allocator, io, tmp.dir));
-}
-
-test "discoverUioDevices returns FileAccessError when name is missing" {
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io, "class/uio/uio0");
-    try testing.expectError(UioError.FileAccessError, discoverUioDevices(testing.allocator, io, tmp.dir));
-}
-
-test "parseUioDevice reads name, dev node, and sorted maps" {
-    const io = testing.io;
-    const allocator = testing.allocator;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    try fixtureDevice(io, tmp.dir);
-    // Second map written after map2 to exercise index-based sorting.
-    try tmp.dir.createDirPath(io, "class/uio/uio0/maps/map2");
-    try tmp.dir.writeFile(io, .{ .sub_path = "class/uio/uio0/maps/map2/addr", .data = "0xff210000\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "class/uio/uio0/maps/map2/size", .data = "0x1000\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "class/uio/uio0/maps/map2/offset", .data = "0x0\n" });
-
-    var class_uio = try tmp.dir.openDir(io, "class/uio", .{});
-    defer class_uio.close(io);
-
-    var device = try parseUioDevice(allocator, io, class_uio, "uio0", 0);
-    defer device.deinit(allocator);
-
-    try testing.expectEqualStrings("test-device", device.name);
-    try testing.expectEqualStrings("253:0", device.dev_node);
-    try testing.expectEqual(@as(usize, 0), device.index);
-    try testing.expectEqual(@as(usize, 2), device.maps.len);
-    try testing.expectEqual(@as(u64, 0xff200000), device.maps[0].addr);
-    try testing.expectEqual(@as(u64, 0x10000), device.maps[0].size);
-    try testing.expectEqualStrings("ctrl", device.maps[0].name);
-    try testing.expectEqual(@as(usize, 2), device.maps[1].index);
-    try testing.expectEqual(@as(u64, 0xff210000), device.maps[1].addr);
-    try testing.expectEqual(@as(u64, 0), device.maps[1].offset);
-    try testing.expectEqualStrings("", device.maps[1].name);
-}
-
-test "discoverUioDevices ignores non-uio entries" {
-    const io = testing.io;
-    const allocator = testing.allocator;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    try fixtureDevice(io, tmp.dir);
-    // Noise: not a uioN name, so it must not be parsed as a device.
-    try tmp.dir.createDirPath(io, "class/uio/not-uio");
-
-    const devices = try discoverUioDevices(allocator, io, tmp.dir);
-    defer {
-        for (devices) |*d| d.deinit(allocator);
-        allocator.free(devices);
-    }
-    try testing.expectEqual(@as(usize, 1), devices.len);
-}
-
-test "discoverUioDevices with multiple devices" {
-    const io = testing.io;
-    const allocator = testing.allocator;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    try fixtureDevice(io, tmp.dir);
-    try tmp.dir.createDirPath(io, "class/uio/uio1");
-    try tmp.dir.writeFile(io, .{ .sub_path = "class/uio/uio1/name", .data = "second-device\n" });
-
-    const devices = try discoverUioDevices(allocator, io, tmp.dir);
-    defer {
-        for (devices) |*d| d.deinit(allocator);
-        allocator.free(devices);
-    }
-    try testing.expectEqual(@as(usize, 2), devices.len);
-
-    const idx = try findDeviceByName(devices, "second-device");
-    try testing.expectEqual(@as(usize, 1), devices[idx].index);
-}
-
-test "findDeviceByName returns correct index" {
-    const allocator = testing.allocator;
-    var devices: [2]UioDevice = undefined;
-    devices[0] = .{
-        .name = try allocator.dupe(u8, "device-a"),
-        .index = 0,
-        .dev_node = try allocator.dupe(u8, "253:0"),
-        .maps = &.{},
-    };
-    devices[1] = .{
-        .name = try allocator.dupe(u8, "device-b"),
-        .index = 1,
-        .dev_node = try allocator.dupe(u8, "253:1"),
-        .maps = &.{},
-    };
-    defer for (&devices) |*d| d.deinit(allocator);
-
-    try testing.expectEqual(@as(usize, 1), try findDeviceByName(&devices, "device-b"));
-}
-
-test "findDeviceByName returns DeviceNotFound for unknown name" {
-    const allocator = testing.allocator;
-    var devices: [1]UioDevice = undefined;
-    devices[0] = .{
-        .name = try allocator.dupe(u8, "device-a"),
-        .index = 0,
-        .dev_node = try allocator.dupe(u8, "253:0"),
-        .maps = &.{},
-    };
-    defer devices[0].deinit(allocator);
-
-    try testing.expectError(UioError.DeviceNotFound, findDeviceByName(&devices, "unknown"));
-}
-
-test "findDeviceByName returns AmbiguousName for duplicate names" {
-    const allocator = testing.allocator;
-    var devices: [2]UioDevice = undefined;
-    devices[0] = .{
-        .name = try allocator.dupe(u8, "same-name"),
-        .index = 0,
-        .dev_node = try allocator.dupe(u8, "253:0"),
-        .maps = &.{},
-    };
-    devices[1] = .{
-        .name = try allocator.dupe(u8, "same-name"),
-        .index = 1,
-        .dev_node = try allocator.dupe(u8, "253:1"),
-        .maps = &.{},
-    };
-    defer for (&devices) |*d| d.deinit(allocator);
-
-    try testing.expectError(UioError.AmbiguousName, findDeviceByName(&devices, "same-name"));
-}
-
-test "malformed map address reports MalformedData" {
-    const io = testing.io;
-    const allocator = testing.allocator;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    try tmp.dir.createDirPath(io, "class/uio/uio0/maps/map0");
-    try tmp.dir.writeFile(io, .{ .sub_path = "class/uio/uio0/name", .data = "bad-hex\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "class/uio/uio0/maps/map0/addr", .data = "not-hex\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "class/uio/uio0/maps/map0/size", .data = "0x1000\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "class/uio/uio0/maps/map0/offset", .data = "0x0\n" });
-
-    var class_uio = try tmp.dir.openDir(io, "class/uio", .{});
-    defer class_uio.close(io);
-
-    try testing.expectError(
-        UioError.MalformedData,
-        parseUioDevice(allocator, io, class_uio, "uio0", 0),
-    );
-}
-
-test "parseHexU64 accepts hex with and without 0x prefix" {
-    try testing.expectEqual(@as(u64, 0xff200000), try parseHexU64("0xff200000\n"));
-    try testing.expectEqual(@as(u64, 0xff200000), try parseHexU64("ff200000\n"));
-    try testing.expectEqual(@as(u64, 0), try parseHexU64("0x0\n"));
-    try testing.expectError(UioError.MalformedData, parseHexU64("not-hex"));
-    try testing.expectError(UioError.MalformedData, parseHexU64(""));
+fn fixtureDevRoot(io: Io, dir: Io.Dir, buf: []u8) ![]const u8 {
+    var dir_path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const dir_len = try dir.realPath(io, &dir_path_buf);
+    return std.fmt.bufPrint(buf, "{s}/dev", .{dir_path_buf[0..dir_len]});
 }
 
 test "cmdUioList succeeds on fixture" {
@@ -1125,19 +1232,6 @@ test "cmdUioPlan fails for device without maps" {
     try tmp.dir.createDirPath(io, "class/uio/uio0");
     try tmp.dir.writeFile(io, .{ .sub_path = "class/uio/uio0/name", .data = "mapless\n" });
     try testing.expectEqual(@as(u8, 1), cmdUioPlan(testing.allocator, io, tmp.dir, "mapless", 0));
-}
-
-test "mmapFileOffsetForMap multiplies the map index by the host page size" {
-    // uio_mmap() treats the mmap offset (in pages) as the map index, so the
-    // file offset for map N is N * page_size — never the sysfs `offset`
-    // attribute (the device-memory offset within its page).
-    try testing.expectEqual(@as(u64, 0), try mmapFileOffsetForMap(0, 4096));
-    try testing.expectEqual(@as(u64, 4096), try mmapFileOffsetForMap(1, 4096));
-    try testing.expectEqual(@as(u64, 2 * 4096), try mmapFileOffsetForMap(2, 4096));
-    try testing.expectEqual(@as(u64, 8 * 8192), try mmapFileOffsetForMap(8, 8192));
-    // Host page size must never be zero, and the multiply must not overflow.
-    try testing.expectError(UioError.MalformedData, mmapFileOffsetForMap(1, 0));
-    try testing.expectError(UioError.MalformedData, mmapFileOffsetForMap(std.math.maxInt(usize), 4096));
 }
 
 test "CLI parses the UIO list command with a global sysfs flag" {
@@ -1237,4 +1331,283 @@ test "CLI parses bounded GHRD LED reads and writes" {
         CliParseError.MissingLedValue,
         parseArgs(&.{ "ingrid-hps", "ghrd", "led", "set" }),
     );
+}
+
+test "matchesGhrdBramPlan requires the exact reviewed window" {
+    const good = try uio.planMap(.{
+        .index = 0,
+        .name = "bram",
+        .addr = GHRD_BRAM_ADDR,
+        .size = GHRD_BRAM_SIZE,
+        .offset = 0,
+    }, 4096);
+    try testing.expect(matchesGhrdBramPlan(good));
+    try testing.expectEqual(@as(u64, 0xff23ffff), good.physicalEnd());
+
+    const wrong_addr = try uio.planMap(.{
+        .index = 0,
+        .name = "bram",
+        .addr = 0xff200000,
+        .size = GHRD_BRAM_SIZE,
+        .offset = 0,
+    }, 4096);
+    try testing.expect(!matchesGhrdBramPlan(wrong_addr));
+
+    const wrong_size = try uio.planMap(.{
+        .index = 0,
+        .name = "bram",
+        .addr = GHRD_BRAM_ADDR,
+        .size = GHRD_BRAM_SIZE / 2,
+        .offset = 0,
+    }, 4096);
+    try testing.expect(!matchesGhrdBramPlan(wrong_size));
+}
+
+test "CLI parses BRAM playground commands and defaults" {
+    const info = try parseArgs(&.{ "ingrid-hps", "bram", "info" });
+    const info_action = switch (info.action) {
+        .bram_info => |location| location,
+        else => return error.TestUnexpectedResult,
+    };
+    try testing.expectEqualStrings(GHRD_BRAM_UIO_NAME, info_action.device);
+    try testing.expectEqual(@as(usize, 0), info_action.map_index);
+
+    const read = try parseArgs(&.{
+        "ingrid-hps",
+        "--sysfs-root",
+        "/tmp/sys",
+        "--dev-root",
+        "/tmp/dev",
+        "bram",
+        "read",
+        "--device",
+        "custom-bram",
+        "--map",
+        "1",
+        "--offset",
+        "0x10",
+        "--width",
+        "16",
+        "--count",
+        "3",
+    });
+    try testing.expectEqualStrings("/tmp/sys", read.sysfs_root.?);
+    try testing.expectEqualStrings("/tmp/dev", read.dev_root.?);
+    switch (read.action) {
+        .bram_read => |req| {
+            try testing.expectEqualStrings("custom-bram", req.location.device);
+            try testing.expectEqual(@as(usize, 1), req.location.map_index);
+            try testing.expectEqual(@as(u64, 0x10), req.offset);
+            try testing.expectEqual(AccessWidth.w16, req.width);
+            try testing.expectEqual(@as(usize, 3), req.count);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+
+    const write = try parseArgs(&.{
+        "ingrid-hps",
+        "bram",
+        "write",
+        "--offset",
+        "4",
+        "--value",
+        "0xdeadbeef",
+    });
+    switch (write.action) {
+        .bram_write => |req| {
+            try testing.expectEqual(@as(u64, 4), req.offset);
+            try testing.expectEqual(AccessWidth.w32, req.width);
+            try testing.expectEqual(@as(u64, 0xdeadbeef), req.value);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+
+    const fill = try parseArgs(&.{
+        "ingrid-hps",
+        "bram",
+        "fill",
+        "--offset",
+        "0",
+        "--count",
+        "8",
+        "--width",
+        "8",
+        "--value",
+        "0xaa",
+    });
+    switch (fill.action) {
+        .bram_fill => |req| {
+            try testing.expectEqual(@as(usize, 8), req.count);
+            try testing.expectEqual(AccessWidth.w8, req.width);
+            try testing.expectEqual(@as(u64, 0xaa), req.value);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "CLI rejects invalid BRAM options and values" {
+    try testing.expectError(
+        CliParseError.MissingOffset,
+        parseArgs(&.{ "ingrid-hps", "bram", "read" }),
+    );
+    try testing.expectError(
+        CliParseError.MissingBramValue,
+        parseArgs(&.{ "ingrid-hps", "bram", "write", "--offset", "0" }),
+    );
+    try testing.expectError(
+        CliParseError.MissingCount,
+        parseArgs(&.{ "ingrid-hps", "bram", "fill", "--offset", "0", "--value", "1" }),
+    );
+    try testing.expectError(
+        CliParseError.InvalidWidth,
+        parseArgs(&.{ "ingrid-hps", "bram", "read", "--offset", "0", "--width", "24" }),
+    );
+    try testing.expectError(
+        CliParseError.InvalidCount,
+        parseArgs(&.{ "ingrid-hps", "bram", "fill", "--offset", "0", "--count", "0", "--value", "1" }),
+    );
+    try testing.expectError(
+        CliParseError.InvalidOffset,
+        parseArgs(&.{ "ingrid-hps", "bram", "read", "--offset", "nope" }),
+    );
+    try testing.expectError(
+        CliParseError.InvalidBramValue,
+        parseArgs(&.{ "ingrid-hps", "bram", "write", "--offset", "0", "--width", "8", "--value", "256" }),
+    );
+    try testing.expectError(
+        CliParseError.InvalidBramValue,
+        parseArgs(&.{ "ingrid-hps", "bram", "write", "--offset", "0", "--value", "0x1_0000_0000_0000_0000" }),
+    );
+    try testing.expectError(
+        CliParseError.UnexpectedOption,
+        parseArgs(&.{ "ingrid-hps", "bram", "read", "--offset", "0", "--value", "1" }),
+    );
+    try testing.expectError(
+        CliParseError.UnexpectedOption,
+        parseArgs(&.{ "ingrid-hps", "--dev-root", "/tmp/dev", "uio", "list" }),
+    );
+    try testing.expectError(
+        CliParseError.UnexpectedOption,
+        parseArgs(&.{ "ingrid-hps", "--dev-root", "/tmp/dev", "ghrd", "status" }),
+    );
+}
+
+test "cmdBramInfo succeeds on the GHRD BRAM fixture" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try fixtureBramDevice(io, tmp.dir);
+    var dev_root_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const dev_root = try fixtureDevRoot(io, tmp.dir, &dev_root_buf);
+
+    try testing.expectEqual(@as(u8, 0), cmdBramInfo(
+        testing.allocator,
+        io,
+        tmp.dir,
+        dev_root,
+        .{ .device = GHRD_BRAM_UIO_NAME, .map_index = 0 },
+    ));
+}
+
+test "cmdBramWrite and cmdBramRead access the mapped fixture" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try fixtureBramDevice(io, tmp.dir);
+    var dev_root_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const dev_root = try fixtureDevRoot(io, tmp.dir, &dev_root_buf);
+    const location = BramLocation{ .device = GHRD_BRAM_UIO_NAME, .map_index = 0 };
+
+    try testing.expectEqual(@as(u8, 0), cmdBramWrite(
+        testing.allocator,
+        io,
+        tmp.dir,
+        dev_root,
+        .{ .location = location, .offset = 0x10, .width = .w32, .value = 0xdeadbeef },
+    ));
+    try testing.expectEqual(@as(u8, 0), cmdBramRead(
+        testing.allocator,
+        io,
+        tmp.dir,
+        dev_root,
+        .{ .location = location, .offset = 0x10, .width = .w32, .count = 1 },
+    ));
+
+    // The write/read went through mmap; verify the backing file bytes too.
+    const file = try tmp.dir.openFile(io, "dev/uio0", .{});
+    defer file.close(io);
+    var bytes: [4]u8 = undefined;
+    _ = try file.readPositionalAll(io, &bytes, 0x10);
+    try testing.expectEqualSlices(u8, &.{ 0xef, 0xbe, 0xad, 0xde }, &bytes);
+
+    try testing.expectEqual(@as(u8, 0), cmdBramFill(
+        testing.allocator,
+        io,
+        tmp.dir,
+        dev_root,
+        .{ .location = location, .offset = 0, .width = .w64, .count = 2, .value = 0x0123456789abcdef },
+    ));
+}
+
+test "cmdBramRead and cmdBramWrite reject bounds, alignment, and wrong maps" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try fixtureBramDevice(io, tmp.dir);
+    var dev_root_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const dev_root = try fixtureDevRoot(io, tmp.dir, &dev_root_buf);
+    const location = BramLocation{ .device = GHRD_BRAM_UIO_NAME, .map_index = 0 };
+
+    try testing.expectEqual(@as(u8, 0), cmdBramRead(
+        testing.allocator,
+        io,
+        tmp.dir,
+        dev_root,
+        .{ .location = location, .offset = GHRD_BRAM_SIZE - 4, .width = .w32, .count = 1 },
+    ));
+    try testing.expectEqual(@as(u8, 1), cmdBramRead(
+        testing.allocator,
+        io,
+        tmp.dir,
+        dev_root,
+        .{ .location = location, .offset = GHRD_BRAM_SIZE - 2, .width = .w32, .count = 1 },
+    ));
+    try testing.expectEqual(@as(u8, 1), cmdBramRead(
+        testing.allocator,
+        io,
+        tmp.dir,
+        dev_root,
+        .{ .location = location, .offset = 1, .width = .w32, .count = 1 },
+    ));
+    try testing.expectEqual(@as(u8, 1), cmdBramWrite(
+        testing.allocator,
+        io,
+        tmp.dir,
+        dev_root,
+        .{ .location = location, .offset = GHRD_BRAM_SIZE - 2, .width = .w32, .value = 1 },
+    ));
+    try testing.expectEqual(@as(u8, 1), cmdBramRead(
+        testing.allocator,
+        io,
+        tmp.dir,
+        dev_root,
+        .{ .location = .{ .device = "missing", .map_index = 0 }, .offset = 0, .width = .w32, .count = 1 },
+    ));
+    try testing.expectEqual(@as(u8, 1), cmdBramInfo(
+        testing.allocator,
+        io,
+        tmp.dir,
+        dev_root,
+        .{ .device = GHRD_BRAM_UIO_NAME, .map_index = 1 },
+    ));
+
+    // A fixture with the wrong physical window must be refused before mapping.
+    try tmp.dir.writeFile(io, .{ .sub_path = "class/uio/uio0/maps/map0/addr", .data = "0xff200000\n" });
+    try testing.expectEqual(@as(u8, 1), cmdBramInfo(
+        testing.allocator,
+        io,
+        tmp.dir,
+        dev_root,
+        location,
+    ));
 }

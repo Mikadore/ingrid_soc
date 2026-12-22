@@ -359,6 +359,7 @@ def project(root: Path) -> ProjectConfig:
     # --------------------------------------------------------------------
     hps = HpsToolConfig(
         source=_P("hps/main.zig"),
+        extra_sources=(_P("hps/uio.zig"),),
         target="arm-linux-gnueabihf",
         mcpu="cortex_a9",
         optimize="ReleaseSmall",
@@ -380,6 +381,7 @@ def project(root: Path) -> ProjectConfig:
         kernel_config_fragment=_P("image/kernel-fragment.config"),
         kernel_source_patch=_P("image/kernel-de10-nano-platform.patch"),
         kernel_serial_patch=_P("image/kernel-serial-console.patch"),
+        kernel_uio_patch=_P("image/kernel-de10-nano-uio-bram.patch"),
         kernel_dtb="socfpga_cyclone5_de10nano.dtb",  # kernel-built name
         uboot_build_dir=_P("build/uboot"),
         kernel_build_dir=_P("build/linux"),
@@ -463,7 +465,7 @@ def project(root: Path) -> ProjectConfig:
         boot=BootConfig(
             hostname="ingrid-de10",
             console="ttyS0,115200",
-            extra_bootargs="earlycon",
+            extra_bootargs="earlycon uio_pdrv_genirq.of_id=uio_pdrv_genirq",
             root_device="/dev/mmcblk0p3",
             boot_partition="0:2",  # mmc 0, MBR partition 2 (FAT)
             # zImage must load in RAM's first 128 MiB for AUTO_ZRELADDR

@@ -341,8 +341,12 @@ class TestImageGraph:
         assert "/work/build/src/u-boot" in content
         assert "/work/image/uboot-fragment.config" in content
         assert "--kernel-addr 0x01000000" in content
-        assert "--console ttyS0,115200 --extra-bootargs earlycon" in content
+        assert (
+            "--console ttyS0,115200 --extra-bootargs "
+            "'earlycon uio_pdrv_genirq.of_id=uio_pdrv_genirq'"
+        ) in content
         assert "/work/image/kernel-serial-console.patch" in content
+        assert "/work/image/kernel-de10-nano-uio-bram.patch" in content
         assert (
             "build/rootfs/modules/modules.ok build/rootfs/bootstrap.ok "
             "build/linux/arch/arm/boot/zImage "
@@ -432,6 +436,23 @@ class TestRealNinjaParsesIt:
         )
         assert proc.returncode == 0, proc.stderr
         assert "riscv-none-elf-gcc" in proc.stdout
+
+    def test_hps_build_and_test_track_imported_zig_sources(self, fake_repo: Path, tool_env) -> None:
+        project = load_project(fake_repo)
+        result = graph_gen.generate(project, _inv(fake_repo, tool_env))
+        content = result.content
+        build_line = next(
+            ln for ln in content.splitlines()
+            if ln.startswith("build build/hps/ingrid-hps: ZIG_BUILD_EXE")
+        )
+        assert "hps/main.zig" in build_line
+        assert "hps/uio.zig" in build_line
+        test_line = next(
+            ln for ln in content.splitlines()
+            if ln.startswith("build build/test/hps-zig.stamp: ZIG_TEST")
+        )
+        assert "hps/main.zig" in test_line
+        assert "hps/uio.zig" in test_line
 
     def test_ninja_dry_run_of_hps_cli(self, fake_repo: Path, fake_bin: Path, fake_home: Path) -> None:
         """The HPS tool is a standalone Ninja build target."""
