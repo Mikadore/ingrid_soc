@@ -65,6 +65,7 @@ pub const UioError = error{
     MalformedData,
     InvalidPageSize,
     InvalidMapSize,
+    InvalidResourceLength,
     MapOffsetOutOfRange,
     MapAddrUnaligned,
     AccessOutOfBounds,
@@ -293,14 +294,15 @@ pub const MapPlan = struct {
     physical_start: u64,
     /// Length passed to mmap() (`map.size`, including sysfs_offset).
     mapped_length: u64,
-    /// Accessible bytes beginning at `physical_start` (`map.size - offset`).
-    usable_length: u64,
+    /// Bytes mappable beginning at `physical_start` (`map.size - offset`).
+    /// This can include page padding beyond the actual device resource.
+    mappable_length: u64,
     /// File offset passed to mmap() (`map_index * page_size`).
     mmap_file_offset: u64,
     page_size: u64,
 
     pub fn physicalEnd(self: MapPlan) u64 {
-        return self.physical_start + self.usable_length - 1;
+        return self.physical_start + self.mappable_length - 1;
     }
 };
 
@@ -319,7 +321,8 @@ pub fn planMap(map: UioMap, page_size: u64) UioError!MapPlan {
     if (map.offset >= map.size) return UioError.MapOffsetOutOfRange;
 
     const physical_start = std.math.add(u64, map.addr, map.offset) catch return UioError.MalformedData;
-    const usable_length = map.size - map.offset;
+    const mappable_length = map.size - map.offset;
+    _ = std.math.add(u64, physical_start, mappable_length - 1) catch return UioError.MalformedData;
     const mmap_file_offset = try mmapFileOffsetForMap(map.index, page_size);
     return .{
         .map_index = map.index,
@@ -327,7 +330,7 @@ pub fn planMap(map: UioMap, page_size: u64) UioError!MapPlan {
         .sysfs_offset = map.offset,
         .physical_start = physical_start,
         .mapped_length = map.size,
-        .usable_length = usable_length,
+        .mappable_length = mappable_length,
         .mmap_file_offset = mmap_file_offset,
         .page_size = page_size,
     };
@@ -347,11 +350,11 @@ pub inline fn ioBarrier() void {
 ///
 /// Accessors issue volatile loads/stores directly at the requested offset;
 /// they never use memcpy or normal slice reads/writes. Bounds are checked
-/// against the usable region length and every access must satisfy its natural
-/// alignment relative to the mapped device base. 64-bit helpers are two
-/// ordered 32-bit transactions (little-endian: low word at offset, high word
-/// at offset + 4); they are NOT atomic and must not be used as a lock-free
-/// primitive.
+/// against the caller-declared resource length, and every access must satisfy
+/// its natural alignment relative to the mapped device base. 64-bit helpers
+/// are two ordered 32-bit transactions, little-endian: the low word is at
+/// offset and the high word at offset + 4. They are not atomic and must not be
+/// used as a lock-free primitive.
 pub const Mmio = struct {
     base: [*]u8,
     len: usize,
@@ -417,11 +420,19 @@ pub const Mmio = struct {
         ioBarrier();
     }
 
-    fn checkAccess(self: Mmio, offset: usize, width: usize, alignment: usize) UioError!void {
-        if (offset > self.len or width > self.len - offset) return UioError.AccessOutOfBounds;
+    /// Checks the complete range and starting alignment without touching the
+    /// device. This lets bulk operations reject a bad request before making
+    /// any writes.
+    pub fn validateRange(self: Mmio, offset: usize, length: usize, alignment: usize) UioError!void {
+        if (alignment == 0) return UioError.AccessMisaligned;
+        if (offset > self.len or length > self.len - offset) return UioError.AccessOutOfBounds;
         if (offset % alignment != 0) return UioError.AccessMisaligned;
         const address = @intFromPtr(self.base) + offset;
         if (address % alignment != 0) return UioError.AccessMisaligned;
+    }
+
+    fn checkAccess(self: Mmio, offset: usize, width: usize, alignment: usize) UioError!void {
+        try self.validateRange(offset, width, alignment);
     }
 
     fn rawLoad8(self: Mmio, offset: usize) u8 {
@@ -458,20 +469,23 @@ pub const Mmio = struct {
 /// An open /dev/uioN file and its mapped region.
 ///
 /// `open` maps `map.size` bytes at file offset `map.index * page_size`, then
-/// exposes the device memory beginning at `mapping + map.offset` with length
-/// `map.size - map.offset`. `deinit` unmaps and closes the file descriptor;
-/// it is safe to call more than once.
+/// exposes exactly the caller-declared device resource length beginning at
+/// `mapping + map.offset`. UIO sysfs may report a page-rounded size, so callers
+/// must not use that size as the device access bound without an independent
+/// resource contract. `deinit` unmaps and closes the file descriptor; it is
+/// safe to call more than once.
 pub const MappedMap = struct {
     fd: std.posix.fd_t,
     mapping: ?[]align(std.heap.page_size_min) u8,
     plan: MapPlan,
     mmio: Mmio,
 
-    pub fn openPath(path: []const u8, map: UioMap, page_size: u64) OpenMapError!MappedMap {
+    pub fn openPath(path: []const u8, map: UioMap, page_size: u64, resource_length: u64) OpenMapError!MappedMap {
         const plan = try planMap(map, page_size);
+        if (resource_length == 0 or resource_length > plan.mappable_length) return UioError.InvalidResourceLength;
         const mapping_len = std.math.cast(usize, plan.mapped_length) orelse return UioError.MalformedData;
         const device_offset = std.math.cast(usize, plan.sysfs_offset) orelse return UioError.MapOffsetOutOfRange;
-        const usable_len = std.math.cast(usize, plan.usable_length) orelse return UioError.MalformedData;
+        const resource_len = std.math.cast(usize, resource_length) orelse return UioError.MalformedData;
 
         const fd = try std.posix.openat(
             std.posix.AT.FDCWD,
@@ -497,7 +511,7 @@ pub const MappedMap = struct {
             .plan = plan,
             .mmio = .{
                 .base = mapping.ptr + device_offset,
-                .len = usable_len,
+                .len = resource_len,
             },
         };
     }
@@ -526,16 +540,16 @@ pub fn formatDevicePath(buf: []u8, dev_root: []const u8, index: usize) UioError!
 
 /// Opens and maps a UIO device map from an alternate device directory root
 /// (default /dev for production; fixture tests can pass a temporary root).
-pub fn openMapIn(dev_root: []const u8, device: UioDevice, map_index: usize, page_size: u64) OpenMapError!MappedMap {
+pub fn openMapIn(dev_root: []const u8, device: UioDevice, map_index: usize, page_size: u64, resource_length: u64) OpenMapError!MappedMap {
     const map = try findMapByIndex(device, map_index);
     var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const path = try formatDevicePath(&path_buf, dev_root, device.index);
-    return MappedMap.openPath(path, map, page_size);
+    return MappedMap.openPath(path, map, page_size, resource_length);
 }
 
 /// Opens and maps a UIO device map from /dev/uioN.
-pub fn openUioMap(device: UioDevice, map_index: usize, page_size: u64) OpenMapError!MappedMap {
-    return openMapIn(DEV_DEFAULT, device, map_index, page_size);
+pub fn openUioMap(device: UioDevice, map_index: usize, page_size: u64, resource_length: u64) OpenMapError!MappedMap {
+    return openMapIn(DEV_DEFAULT, device, map_index, page_size, resource_length);
 }
 
 // ============================================================================
@@ -792,7 +806,7 @@ test "planMap accounts for sysfs offset and mmap index" {
     try testing.expectEqual(@as(u64, 0x120), plan.sysfs_offset);
     try testing.expectEqual(@as(u64, 0xff220120), plan.physical_start);
     try testing.expectEqual(@as(u64, 0x4000), plan.mapped_length);
-    try testing.expectEqual(@as(u64, 0x4000 - 0x120), plan.usable_length);
+    try testing.expectEqual(@as(u64, 0x4000 - 0x120), plan.mappable_length);
     try testing.expectEqual(@as(u64, 0xff220120 + 0x4000 - 0x120 - 1), plan.physicalEnd());
     try testing.expectEqual(@as(u64, 2 * 4096), plan.mmap_file_offset);
 }
@@ -844,6 +858,10 @@ test "Mmio bounds and alignment checks happen before access" {
     try testing.expectError(UioError.AccessMisaligned, mmio.write32(2, 0));
     try testing.expectError(UioError.AccessMisaligned, mmio.read16(1));
     try testing.expectError(UioError.AccessMisaligned, mmio.write16(3, 0));
+    try mmio.validateRange(4, 24, 4);
+    try testing.expectError(UioError.AccessOutOfBounds, mmio.validateRange(28, 8, 4));
+    try testing.expectError(UioError.AccessMisaligned, mmio.validateRange(1, 4, 4));
+    try testing.expectError(UioError.AccessMisaligned, mmio.validateRange(0, 4, 0));
     try testing.expectError(UioError.AccessMisaligned, mmio.read64(2));
     try testing.expectError(UioError.AccessMisaligned, mmio.write64(6, 0));
     try testing.expectError(UioError.AccessOutOfBounds, mmio.read64(28));
@@ -898,15 +916,18 @@ test "MappedMap opens a file at map index offset, applies sysfs offset, and clea
     var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/uio0", .{dir_path_buf[0..dir_path_len]});
 
-    var mapped = try MappedMap.openPath(path, map, page_size);
+    // The UIO map is two pages, but the caller knows the hardware resource
+    // occupies only 16 bytes. The rest can be page padding and stays
+    // inaccessible through Mmio.
+    var mapped = try MappedMap.openPath(path, map, page_size, 16);
     defer mapped.deinit();
 
     try testing.expectEqual(@as(u64, page_size), mapped.plan.mmap_file_offset);
     try testing.expectEqual(@as(u64, 0x120), mapped.plan.sysfs_offset);
     try testing.expectEqual(@as(u64, 0x120), mapped.plan.physical_start - map.addr);
-    try testing.expectEqual(@as(usize, @intCast(map.size - map.offset)), mapped.mmio.len);
+    try testing.expectEqual(@as(usize, 16), mapped.mmio.len);
     try testing.expectEqual(@as(u32, 0x11223344), try mapped.mmio.read32(0));
-    try testing.expectError(UioError.AccessOutOfBounds, mapped.mmio.read32(@intCast(map.size - map.offset)));
+    try testing.expectError(UioError.AccessOutOfBounds, mapped.mmio.read32(16));
 
     try mapped.mmio.write32(4, 0xaabbccdd);
     try testing.expectEqual(@as(u32, 0xaabbccdd), try mapped.mmio.read32(4));
@@ -933,13 +954,17 @@ test "MappedMap validation failures do not leak or open the path" {
     bad.offset = page_size;
     try testing.expectError(
         UioError.MapOffsetOutOfRange,
-        MappedMap.openPath("/definitely/not/a/uio/device", bad, page_size),
+        MappedMap.openPath("/definitely/not/a/uio/device", bad, page_size, 0x1000),
     );
 
     const good = UioMap{ .index = 0, .name = "", .addr = 0xff220000, .size = 0x2000, .offset = 0 };
     try testing.expectError(
         error.FileNotFound,
-        MappedMap.openPath("/definitely/not/a/uio/device", good, page_size),
+        MappedMap.openPath("/definitely/not/a/uio/device", good, page_size, 0x1000),
+    );
+    try testing.expectError(
+        UioError.InvalidResourceLength,
+        MappedMap.openPath("/definitely/not/a/uio/device", good, page_size, 0x3000),
     );
 }
 
@@ -948,6 +973,6 @@ test "openMapIn reports missing device maps and missing device files" {
     const map = UioMap{ .index = 0, .name = "", .addr = 0xff220000, .size = 0x2000, .offset = 0 };
     var maps = [_]UioMap{map};
     const device = UioDevice{ .name = "ghrd-bram", .index = 7, .dev_node = "253:7", .maps = &maps };
-    try testing.expectError(UioError.MapNotFound, openMapIn("/tmp", device, 3, page_size));
-    try testing.expectError(error.FileNotFound, openMapIn("/definitely/not/a/dev/root", device, 0, page_size));
+    try testing.expectError(UioError.MapNotFound, openMapIn("/tmp", device, 3, page_size, 0x1000));
+    try testing.expectError(error.FileNotFound, openMapIn("/definitely/not/a/dev/root", device, 0, page_size, 0x1000));
 }
