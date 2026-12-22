@@ -63,3 +63,17 @@ pub enum SystemOp {
     CsrReadSetImmediate,
     CsrReadClearImmediate,
 }
+
+// Why the core stopped. `None` means running (or reset). The ports carry the
+// declaration-order variant index; sim/ref/reference.py documents it and the
+// benches fail loudly if it changes.
+pub enum HaltReason {
+    None,
+    IllegalInstruction,
+    Ecall,
+    Ebreak,
+    TargetFault,
+    NextPcFault,
+    AddressFault,
+    FetchFault,
+}

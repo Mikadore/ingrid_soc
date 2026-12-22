@@ -1,10 +1,14 @@
+// Synchronous write, asynchronous dual read (architectural), plus one extra
+// asynchronous debug read so a testbench can observe the architectural state
+// through the core's dbg_addr/dbg_value ports.
 pub entity regfile<#uint XLEN>(
     clk: clock,
     rst: bool,
     rs1: uint<5>,
     rs2: uint<5>,
+    dbg: uint<5>,
     wr: Option<(uint<5>, uint<XLEN>)>,
-) -> (uint<XLEN>, uint<XLEN>) {
+) -> (uint<XLEN>, uint<XLEN>, uint<XLEN>) {
     reg(clk) regs: [uint<XLEN>; 32] reset(rst: [0; 32]) = match wr {
         Some((rd, data)) => regs.enumerate().map(fn |(i, old)| {
             if i == rd && rd != 0 { data } else { old }
@@ -12,7 +16,7 @@ pub entity regfile<#uint XLEN>(
         None => regs,
     };
 
-    (regs[rs1], regs[rs2])
+    (regs[rs1], regs[rs2], regs[dbg])
 }
 
 // Concrete, flattened test top for the RV64 specialization of the generic
@@ -24,15 +28,18 @@ entity ingrid_spade_regfile_dut(
     rst: bool,
     rs1: uint<5>,
     rs2: uint<5>,
+    dbg_addr: uint<5>,
     wr_valid: bool,
     wr_rd: uint<5>,
     wr_data: uint<64>,
     rs1_data: inv uint<64>,
     rs2_data: inv uint<64>,
+    dbg_data: inv uint<64>,
 ) {
     let wr = if wr_valid { Some((wr_rd, wr_data)) } else { None };
-    let (read1, read2) = inst regfile::<64>(clk:, rst:, rs1:, rs2:, wr:);
+    let (read1, read2, read_dbg) = inst regfile::<64>(clk:, rst:, rs1:, rs2:, dbg: dbg_addr, wr:);
 
     set rs1_data = read1;
     set rs2_data = read2;
+    set dbg_data = read_dbg;
 }
