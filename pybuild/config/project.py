@@ -114,7 +114,10 @@ class SimConfig:
     #: the Ninja graph runs them as separate explicit expected-failure edges
     #: instead of smoke passes.  They are never part of `test smoke`.
     expected_failures: tuple[tuple[str, str], ...]
-    spade_test_module: str
+    #: generated Spade Cocotb tops: test module name -> HDL top/fileset name.
+    #: These run under the dedicated `test-spade-*` aliases, including the
+    #: root shell and any independently testable Spade entities.
+    spade_tests: tuple[tuple[str, str], ...]
     #: importable package + directory of the cocotb bench modules.
     test_package: str  # e.g. "sim.test"
     test_dir: PurePosixPath  # e.g. "sim/test"

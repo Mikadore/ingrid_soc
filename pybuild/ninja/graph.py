@@ -942,16 +942,13 @@ def _tests(
                 )
             )
 
-    # The generated Spade shell is an opt-in cocotb suite, separate from the
-    # existing smoke group. Its Verilog is built by _spade and then fed through
-    # a dedicated Bender source set before the same runner is invoked.
-    spade_fs = project.filesets[project.spade.top]
-    spade_test = project.sim.spade_test_module
+    # Generated Spade entities are an opt-in Cocotb suite, separate from the
+    # existing smoke group. Swim emits all entities into one file; Bender
+    # resolves that file once and Cocotb selects each independent top.
     spade_flists: set[str] = set()
     for sim_name, tool_id in sim_tools:
         tool = inv.resolve(tool_id)
         alias = f"test-spade-{sim_name}"
-        stamp = _P(f"build/test/{project.spade.top}-{sim_name}.stamp")
         blockers: list[Blocker] = []
         if not swim.found:
             blocker = _missing_tool_blocker(inv, ToolId.SWIM, "required to build the Spade cocotb DUT")
@@ -968,60 +965,65 @@ def _tests(
                 blockers.append(blocker)
 
         if not blockers:
-            target = spade_fs.bender_target or spade_fs.name
-            flist = _P(f"build/hdl/{target}.f")
-            if target not in spade_flists:
-                flist_cmd = shjoin([str(bender.path), "script", "flist", "-t", target])
+            stamps: list[str] = []
+            for test_module, dut in project.sim.spade_tests:
+                spade_fs = project.filesets[dut]
+                target = spade_fs.bender_target or spade_fs.name
+                flist = _P(f"build/hdl/{target}.f")
+                if target not in spade_flists:
+                    flist_cmd = shjoin([str(bender.path), "script", "flist", "-t", target])
+                    edges.append(
+                        NinjaEdge(
+                            rule="BENDER_FLIST",
+                            outputs=(flist,),
+                            inputs=(_P("Bender.yml"), _P("Bender.lock"), project.spade.generated_verilog),
+                            command=f"mkdir -p build/hdl && {flist_cmd} > {shq(str(flist))}",
+                            description=f"bender sources {target}",
+                        )
+                    )
+                    spade_flists.add(target)
+                stamp = _P(f"build/test/{dut}-{sim_name}.stamp")
+                tb = project.sim.test_path(test_module)
+                implicit = [*spade_fs.files, tb, *([runner_dep] if runner_dep else [])]
+                run_cmd = shjoin(
+                    [
+                        py,
+                        "-m",
+                        "pybuild.sim.runner",
+                        "--root",
+                        str(project.root),
+                        "--dut",
+                        dut,
+                        "--sources-file",
+                        str(flist),
+                        "--sim",
+                        sim_name,
+                        "--test-module",
+                        test_module,
+                        "--stamp",
+                        str(stamp),
+                    ]
+                )
                 edges.append(
                     NinjaEdge(
-                        rule="BENDER_FLIST",
-                        outputs=(flist,),
-                        inputs=(_P("Bender.yml"), _P("Bender.lock"), project.spade.generated_verilog),
-                        command=f"mkdir -p build/hdl && {flist_cmd} > {shq(str(flist))}",
-                        description=f"bender sources {target}",
+                        rule="COCOTB_RUN",
+                        outputs=(stamp,),
+                        inputs=(flist,),
+                        implicit=tuple(implicit),
+                        pool=POOL_QUESTA if sim_name == "questa" else None,
+                        command=run_cmd,
+                        description=f"cocotb {sim_name}: {test_module} [{dut}]",
                     )
                 )
-                spade_flists.add(target)
-            tb = project.sim.test_path(spade_test)
-            implicit = [*spade_fs.files, tb, *([runner_dep] if runner_dep else [])]
-            run_cmd = shjoin(
-                [
-                    py,
-                    "-m",
-                    "pybuild.sim.runner",
-                    "--root",
-                    str(project.root),
-                    "--dut",
-                    project.spade.top,
-                    "--sources-file",
-                    str(flist),
-                    "--sim",
-                    sim_name,
-                    "--test-module",
-                    spade_test,
-                    "--stamp",
-                    str(stamp),
-                ]
-            )
-            edges.append(
-                NinjaEdge(
-                    rule="COCOTB_RUN",
-                    outputs=(stamp,),
-                    inputs=(flist,),
-                    implicit=tuple(implicit),
-                    pool=POOL_QUESTA if sim_name == "questa" else None,
-                    command=run_cmd,
-                    description=f"cocotb {sim_name}: {spade_test} [{project.spade.top}]",
-                )
-            )
-            aliases.append(NinjaAlias(alias, (str(stamp),)))
+                stamps.append(str(stamp))
+            aliases.append(NinjaAlias(alias, tuple(stamps)))
             results.append(
                 TargetResult(
                     name=alias,
                     group=None,
-                    description=f"Cocotb test of the generated Spade shell under {sim_name}",
+                    description=f"Cocotb tests of generated Spade entities under {sim_name}",
                     ready=True,
-                    outputs=(str(stamp),),
+                    outputs=tuple(stamps),
                     ninja_target=alias,
                 )
             )
@@ -1030,9 +1032,8 @@ def _tests(
                 TargetResult(
                     name=alias,
                     group=None,
-                    description=f"Cocotb test of the generated Spade shell under {sim_name}",
+                    description=f"Cocotb tests of generated Spade entities under {sim_name}",
                     ready=False,
-                    outputs=(str(stamp),),
                     blockers=tuple(blockers),
                 )
             )

@@ -1,0 +1,96 @@
+enum AluOp {
+    ADD,
+    SUB,
+    SLL,
+    SLT,
+    SLTU,
+    XOR,
+    SRL,
+    SRA,
+    OR,
+    AND,
+    ADDW,
+    SUBW,
+    SLLW,
+    SRLW,
+    SRAW,
+}
+
+struct AluResult {
+    result: uint<64>,
+    a_eq_b: bool,
+    a_lt_b: bool,
+    a_ltu_b: bool,
+}
+
+fn sext_w<#uint N>(x: uint<32>) -> uint<N> {
+    sext(x.as_int()).as_uint()
+}
+
+entity ingrid_alu(
+    op: AluOp,
+    a: uint<64>,
+    b: uint<64>,
+) -> AluResult {
+    let shamt: uint<6> = trunc(b);
+    let a_w: uint<32> = trunc(a);
+    let b_w: uint<32> = trunc(b);
+    let shamt_w: uint<5> = trunc(b);
+
+    let result = match op {
+        AluOp::ADD => trunc(a + b),
+        AluOp::SUB => trunc(a - b),
+        AluOp::SLL => a << zext(shamt),
+        AluOp::SLT => if a.as_int() < b.as_int() { 1 } else { 0 },
+        AluOp::SRL => a >> zext(shamt),
+        AluOp::SLTU => if a < b { 1 } else { 0 },
+        AluOp::XOR => a ^ b,
+        AluOp::SRA => {
+            let wide_s: int<128> = sext(a.as_int());
+            trunc(wide_s.as_uint() >> zext(shamt))
+        },
+        AluOp::OR => a | b,
+        AluOp::AND => a & b,
+        AluOp::ADDW => sext_w(trunc(a_w + b_w)),
+        AluOp::SUBW => sext_w(trunc(a_w - b_w)),
+        AluOp::SLLW => sext_w(a_w << zext(shamt_w)),
+        AluOp::SRLW => sext_w(a_w >> zext(shamt_w)),
+        AluOp::SRAW => {
+            let wide: uint<64> = sext_w(a_w);
+            let shifted: uint<32> = trunc(wide >> zext(shamt_w));
+            sext_w(shifted)
+        },
+    };
+
+    let a_eq_b = a == b;
+    let a_lt_b = a.as_int() < b.as_int();
+    let a_ltu_b = a < b;
+
+    AluResult {
+        result,
+        a_eq_b,
+        a_lt_b,
+        a_ltu_b,
+    }
+}
+
+// Flattened, stable-name top used by the Spade Cocotb suite. The production
+// ALU keeps its result as a struct; this adapter gives the testbench simple
+// scalar ports while exercising the same entity.
+#[no_mangle(all)]
+entity ingrid_spade_alu_dut(
+    op: AluOp,
+    a: uint<64>,
+    b: uint<64>,
+    result: inv uint<64>,
+    a_eq_b: inv bool,
+    a_lt_b: inv bool,
+    a_ltu_b: inv bool,
+) {
+    let alu_result = inst ingrid_alu(op:, a:, b:);
+
+    set result = alu_result.result;
+    set a_eq_b = alu_result.a_eq_b;
+    set a_lt_b = alu_result.a_lt_b;
+    set a_ltu_b = alu_result.a_ltu_b;
+}
