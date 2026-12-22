@@ -1,0 +1,317 @@
+use ingrid_spade::common::{AluOp, AluASource, AluBSource, MemoryOp, BranchOp, SystemOp};
+
+pub enum InstructionKind {
+    InstructionKind,
+    Illegal,
+    Alu,
+    Load,
+    Store,
+    Branch,
+    Jump,
+    JumpRegister,
+    Fence,
+    System,
+}
+
+pub struct DecodedInstruction {
+    kind:           InstructionKind,
+
+    rs1:            uint<5>,
+    rs2:            uint<5>,
+    rd:             uint<5>,
+
+    // These describe encoded operands; x0 reads as zero and ignores writes.
+    uses_rs1:       bool,
+    uses_rs2:       bool,
+    writes_rd:      bool,
+
+    immediate:      uint<64>,
+
+    alu_op:         AluOp,
+    alu_a:          AluASource,
+    alu_b:          AluBSource,
+
+    memory_op:      MemoryOp,
+    branch_op:      BranchOp,
+    system_op:      SystemOp,
+
+    // CSR immediate forms put the zero-extended zimm in `immediate`.
+    // CSRRW[I] skips the CSR read when rd is zero; CSRRS/CSRRC[I] skip
+    // the CSR write when the encoded rs1/zimm is zero.
+    csr_address:    uint<12>,
+}
+
+pub type RawInstruction = uint<32>;
+
+impl RawInstruction {
+    #[inline]
+    pub fn opcode(&self) -> uint<7> {
+        trunc(*self)
+    }
+
+    #[inline]
+    pub fn funct3(&self) -> uint<3> {
+        trunc(*self >> 12)
+    }
+
+    #[inline]
+    pub fn funct7(&self) -> uint<7> {
+        trunc(*self >> 25)
+    }
+
+    #[inline]
+    pub fn rd_addr(&self) -> uint<5> {
+        trunc(*self >> 7)
+    }
+
+    #[inline]
+    pub fn rs1_addr(&self) -> uint<5> {
+        trunc(*self >> 15)
+
+    }
+
+    #[inline]
+    pub fn rs2_addr(&self) -> uint<5> {
+        trunc(*self >> 20)
+    }
+
+    #[inline]
+    pub fn i_imm(&self) -> uint<64> {
+        let imm: uint<12> = trunc(*self >> 20);
+        sext(imm.as_int()).as_uint()
+    }
+
+    #[inline]
+    pub fn s_imm(&self) -> uint<64> {
+        let upper: uint<7> = trunc(*self >> 25);
+        let lower: uint<5> = trunc(*self >> 7);
+        let imm: uint<12> = concat(upper, lower);
+        sext(imm.as_int()).as_uint()
+    }
+
+    #[inline]
+    pub fn b_imm(&self) -> uint<64> {
+        let bit12: uint<1> = trunc(*self >> 31);
+        let bit11: uint<1> = trunc(*self >> 7);
+        let bits10_5: uint<6> = trunc(*self >> 25);
+        let bits4_1: uint<4> = trunc(*self >> 8);
+        let imm: uint<13> = concat(concat(concat(concat(bit12, bit11), bits10_5), bits4_1), 0u1);
+        sext(imm.as_int()).as_uint()
+    }
+
+    #[inline]
+    pub fn u_imm(&self) -> uint<64> {
+        let upper: uint<20> = trunc(*self >> 12);
+        let imm: uint<32> = concat(upper, 0u12);
+        sext(imm.as_int()).as_uint()
+    }
+
+    #[inline]
+    pub fn j_imm(&self) -> uint<64> {
+        let bit20: uint<1> = trunc(*self >> 31);
+        let bits19_12: uint<8> = trunc(*self >> 12);
+        let bit11: uint<1> = trunc(*self >> 20);
+        let bits10_1: uint<10> = trunc(*self >> 21);
+        let imm: uint<21> = concat(concat(concat(concat(bit20, bits19_12), bit11), bits10_1), 0u1);
+        sext(imm.as_int()).as_uint()
+    }
+}
+
+impl DecodedInstruction {
+    // Decode an RV64 instruction into control information. CSR operations are
+    // identified here; CSR storage, privilege checks, and traps are separate.
+    pub fn decode(raw: RawInstruction) -> DecodedInstruction {
+        let opcode = raw.opcode();
+        let funct3 = raw.funct3();
+        let funct7 = raw.funct7();
+        let funct6: uint<6> = trunc(raw >> 26);
+        let (kind, alu_op, memory_op, branch_op, system_op) = match opcode {
+            0b0110011 => {
+                let op = match (funct7, funct3) {
+                    (0b0000000, 0b000) => Some(AluOp::ADD),
+                    (0b0100000, 0b000) => Some(AluOp::SUB),
+                    (0b0000000, 0b001) => Some(AluOp::SLL),
+                    (0b0000000, 0b010) => Some(AluOp::SLT),
+                    (0b0000000, 0b011) => Some(AluOp::SLTU),
+                    (0b0000000, 0b100) => Some(AluOp::XOR),
+                    (0b0000000, 0b101) => Some(AluOp::SRL),
+                    (0b0100000, 0b101) => Some(AluOp::SRA),
+                    (0b0000000, 0b110) => Some(AluOp::OR),
+                    (0b0000000, 0b111) => Some(AluOp::AND),
+                    _ => None,
+                };
+                match op {
+                    Some(op) => (InstructionKind::Alu, op, MemoryOp::None, BranchOp::None, SystemOp::None),
+                    None => (InstructionKind::Illegal, AluOp::ADD, MemoryOp::None, BranchOp::None, SystemOp::None),
+                }
+            },
+            0b0111011 => {
+                let op = match (funct7, funct3) {
+                    (0b0000000, 0b000) => Some(AluOp::ADDW),
+                    (0b0100000, 0b000) => Some(AluOp::SUBW),
+                    (0b0000000, 0b001) => Some(AluOp::SLLW),
+                    (0b0000000, 0b101) => Some(AluOp::SRLW),
+                    (0b0100000, 0b101) => Some(AluOp::SRAW),
+                    _ => None,
+                };
+                match op {
+                    Some(op) => (InstructionKind::Alu, op, MemoryOp::None, BranchOp::None, SystemOp::None),
+                    None => (InstructionKind::Illegal, AluOp::ADD, MemoryOp::None, BranchOp::None, SystemOp::None),
+                }
+            },
+            0b0010011 => {
+                let op = match (funct3, funct6) {
+                    (0b000, _) => Some(AluOp::ADD),
+                    (0b010, _) => Some(AluOp::SLT),
+                    (0b011, _) => Some(AluOp::SLTU),
+                    (0b100, _) => Some(AluOp::XOR),
+                    (0b110, _) => Some(AluOp::OR),
+                    (0b111, _) => Some(AluOp::AND),
+                    (0b001, 0b000000) => Some(AluOp::SLL),
+                    (0b101, 0b000000) => Some(AluOp::SRL),
+                    (0b101, 0b010000) => Some(AluOp::SRA),
+                    _ => None,
+                };
+                match op {
+                    Some(op) => (InstructionKind::Alu, op, MemoryOp::None, BranchOp::None, SystemOp::None),
+                    None => (InstructionKind::Illegal, AluOp::ADD, MemoryOp::None, BranchOp::None, SystemOp::None),
+                }
+            },
+            0b0011011 => {
+                let op = match (funct3, funct7) {
+                    (0b000, _) => Some(AluOp::ADDW),
+                    (0b001, 0b0000000) => Some(AluOp::SLLW),
+                    (0b101, 0b0000000) => Some(AluOp::SRLW),
+                    (0b101, 0b0100000) => Some(AluOp::SRAW),
+                    _ => None,
+                };
+                match op {
+                    Some(op) => (InstructionKind::Alu, op, MemoryOp::None, BranchOp::None, SystemOp::None),
+                    None => (InstructionKind::Illegal, AluOp::ADD, MemoryOp::None, BranchOp::None, SystemOp::None),
+                }
+            },
+            0b0000011 => {
+                let op = match funct3 {
+                    0b000 => Some(MemoryOp::LB), 0b001 => Some(MemoryOp::LH),
+                    0b010 => Some(MemoryOp::LW), 0b011 => Some(MemoryOp::LD),
+                    0b100 => Some(MemoryOp::LBU), 0b101 => Some(MemoryOp::LHU),
+                    0b110 => Some(MemoryOp::LWU), _ => None,
+                };
+                match op {
+                    Some(op) => (InstructionKind::Load, AluOp::ADD, op, BranchOp::None, SystemOp::None),
+                    None => (InstructionKind::Illegal, AluOp::ADD, MemoryOp::None, BranchOp::None, SystemOp::None),
+                }
+            },
+            0b0100011 => {
+                let op = match funct3 {
+                    0b000 => Some(MemoryOp::SB), 0b001 => Some(MemoryOp::SH),
+                    0b010 => Some(MemoryOp::SW), 0b011 => Some(MemoryOp::SD), _ => None,
+                };
+                match op {
+                    Some(op) => (InstructionKind::Store, AluOp::ADD, op, BranchOp::None, SystemOp::None),
+                    None => (InstructionKind::Illegal, AluOp::ADD, MemoryOp::None, BranchOp::None, SystemOp::None),
+                }
+            },
+            0b1100011 => {
+                let op = match funct3 {
+                    0b000 => Some(BranchOp::Equal), 0b001 => Some(BranchOp::NotEqual),
+                    0b100 => Some(BranchOp::LessThanSigned), 0b101 => Some(BranchOp::GreaterOrEqualSigned),
+                    0b110 => Some(BranchOp::LessThanUnsigned), 0b111 => Some(BranchOp::GreaterOrEqualUnsigned),
+                    _ => None,
+                };
+                match op {
+                    Some(op) => (InstructionKind::Branch, AluOp::ADD, MemoryOp::None, op, SystemOp::None),
+                    None => (InstructionKind::Illegal, AluOp::ADD, MemoryOp::None, BranchOp::None, SystemOp::None),
+                }
+            },
+            0b1101111 => (InstructionKind::Jump, AluOp::ADD, MemoryOp::None, BranchOp::None, SystemOp::None),
+            0b1100111 => if funct3 == 0b000 {
+                (InstructionKind::JumpRegister, AluOp::ADD, MemoryOp::None, BranchOp::None, SystemOp::None)
+            } else {
+                (InstructionKind::Illegal, AluOp::ADD, MemoryOp::None, BranchOp::None, SystemOp::None)
+            },
+            0b0110111 => (InstructionKind::Alu, AluOp::ADD, MemoryOp::None, BranchOp::None, SystemOp::None),
+            0b0010111 => (InstructionKind::Alu, AluOp::ADD, MemoryOp::None, BranchOp::None, SystemOp::None),
+            // FENCE.I and unsupported encodings are not implemented.
+            0b0001111 => if funct3 == 0b000 {
+                (InstructionKind::Fence, AluOp::ADD, MemoryOp::None, BranchOp::None, SystemOp::None)
+            } else {
+                (InstructionKind::Illegal, AluOp::ADD, MemoryOp::None, BranchOp::None, SystemOp::None)
+            },
+            0b1110011 => {
+                let op = match funct3 {
+                    0b000 => match raw {
+                        0b000000000000_00000_000_00000_1110011 => Some(SystemOp::Ecall),
+                        0b000000000001_00000_000_00000_1110011 => Some(SystemOp::Ebreak),
+                        0b001100000010_00000_000_00000_1110011 => Some(SystemOp::Mret),
+                        _ => None,
+                    },
+                    0b001 => Some(SystemOp::CsrReadWrite),
+                    0b010 => Some(SystemOp::CsrReadSet),
+                    0b011 => Some(SystemOp::CsrReadClear),
+                    0b101 => Some(SystemOp::CsrReadWriteImmediate),
+                    0b110 => Some(SystemOp::CsrReadSetImmediate),
+                    0b111 => Some(SystemOp::CsrReadClearImmediate),
+                    _ => None,
+                };
+                match op {
+                    Some(op) => (InstructionKind::System, AluOp::ADD, MemoryOp::None, BranchOp::None, op),
+                    None => (InstructionKind::Illegal, AluOp::ADD, MemoryOp::None, BranchOp::None, SystemOp::None),
+                }
+            },
+            _ => (InstructionKind::Illegal, AluOp::ADD, MemoryOp::None, BranchOp::None, SystemOp::None),
+        };
+        let valid = match kind { InstructionKind::Illegal => false, _ => true };
+        let is_csr = opcode == 0b1110011 && funct3 != 0b000 && funct3 != 0b100;
+        let csr_immediate = is_csr && funct3 >= 0b101;
+        let uses_rs1 = valid && match opcode {
+            0b0110011 => true, 0b0111011 => true, 0b0010011 => true, 0b0011011 => true,
+            0b0000011 => true, 0b0100011 => true, 0b1100011 => true, 0b1100111 => true,
+            0b1110011 => is_csr && !csr_immediate,
+            _ => false,
+        };
+        let uses_rs2 = valid && (opcode == 0b0110011 || opcode == 0b0111011 || opcode == 0b0100011 || opcode == 0b1100011);
+        let writes_rd = valid && match opcode {
+            0b0110011 => true, 0b0111011 => true, 0b0010011 => true, 0b0011011 => true,
+            0b0000011 => true, 0b1101111 => true, 0b1100111 => true, 0b0110111 => true, 0b0010111 => true,
+            0b1110011 => is_csr,
+            _ => false,
+        };
+        let immediate: uint<64> = if !valid { 0 } else {
+            match opcode {
+                0b0010011 => if funct3 == 0b001 || funct3 == 0b101 {
+                    let shamt: uint<6> = trunc(raw >> 20);
+                    zext(shamt)
+                } else { raw.i_imm() },
+                0b0011011 => if funct3 == 0b001 || funct3 == 0b101 {
+                    let shamt: uint<5> = trunc(raw >> 20);
+                    zext(shamt)
+                } else { raw.i_imm() },
+                0b0000011 => raw.i_imm(), 0b1100111 => raw.i_imm(),
+                0b0100011 => raw.s_imm(), 0b1100011 => raw.b_imm(),
+                0b0110111 => raw.u_imm(), 0b0010111 => raw.u_imm(), 0b1101111 => raw.j_imm(),
+                0b1110011 => if csr_immediate { zext(raw.rs1_addr()) } else { 0 },
+                _ => 0,
+            }
+        };
+        let alu_a = if valid && (opcode == 0b0010111 || opcode == 0b1100011 || opcode == 0b1101111) {
+            AluASource::PC
+        } else { AluASource::RS1 };
+        let alu_b = if valid && (opcode == 0b0010011 || opcode == 0b0011011 || opcode == 0b0000011 ||
+            opcode == 0b0100011 || opcode == 0b1100011 || opcode == 0b1101111 || opcode == 0b1100111 ||
+            opcode == 0b0110111 || opcode == 0b0010111) { AluBSource::IMM } else { AluBSource::RS2 };
+        let csr_address: uint<12> = if valid && is_csr { trunc(raw >> 20) } else { 0 };
+        DecodedInstruction {
+            kind, rs1: if valid && opcode == 0b0110111 { 0 } else { raw.rs1_addr() },
+            rs2: raw.rs2_addr(), rd: raw.rd_addr(),
+            uses_rs1, uses_rs2, writes_rd, immediate, alu_op, alu_a, alu_b,
+            memory_op, branch_op, system_op, csr_address,
+        }
+    }
+}
+
+// Standalone top also ensures the decode function is elaborated by Swim.
+#[no_mangle(all)]
+entity ingrid_spade_decode(instr: RawInstruction, decoded: inv DecodedInstruction) {
+    set decoded = DecodedInstruction::decode(instr);
+}
