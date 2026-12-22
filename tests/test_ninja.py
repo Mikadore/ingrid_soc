@@ -156,6 +156,53 @@ class TestGeneration:
         assert "platform/ghrd/DE10_NANO_SoC_GHRD.qsf" in result.content
         assert "build build/ghrd/output_files/DE10_NANO_SoC_GHRD.sof: QUARTUS_COMPILE build/ghrd/soc_system/synthesis/soc_system.qip build/ghrd/soc_system.sopcinfo" in result.content
 
+    def test_ip_suite_generated_sources_have_a_producer(self, fake_repo: Path, tool_env) -> None:
+        """Every generated vendor HDL source of an opt-in IP cocotb suite
+        must be a declared output of the Platform Designer generation edge.
+
+        Without that, a clean checkout stops before Qsys even runs: Ninja
+        fails with "missing and no known rule to make it" because a
+        dependency on the .qip alone does not give the generated submodule
+        file a producer (regression: the GHRD on-chip RAM model needed
+        `ninja platform-generate` by hand before `test-ip-questa` worked).
+        """
+        project = load_project(fake_repo)
+        manifest, targets = graph_gen.build_graph(project, _inv(fake_repo, tool_env))
+        generated_sources = {
+            str(source)
+            for cfg in project.sim.ip_tests
+            for source in cfg.sources
+            if str(source).startswith(str(project.platform.baseline_build_dir) + "/")
+        }
+        assert generated_sources, "fixture must declare a generated IP source"
+        # Collect every output path the graph declares across all edges.
+        declared_outputs = {
+            str(out) for edge in manifest.edges for out in edge.outputs
+        }
+        missing = generated_sources - declared_outputs
+        assert missing == set(), (
+            f"generated IP sources without a producer edge: {sorted(missing)}"
+        )
+        # And the suite must be ready exactly when its tools are, without
+        # any extra pre-run requirement.
+        assert targets["test-ip-questa"].ready
+
+    def test_ip_suite_reruns_when_generated_hdl_content_changes(self, fake_repo: Path, tool_env) -> None:
+        """The SIM_SOURCES edge must depend on the generated vendor HDL
+        (not only on the .qip), so the suite reruns when that file's
+        content changes."""
+        project = load_project(fake_repo)
+        result = graph_gen.generate(project, _inv(fake_repo, tool_env))
+        for cfg in project.sim.ip_tests:
+            flist_line = next(
+                ln for ln in result.content.splitlines()
+                if ln.startswith(f"build build/hdl/{cfg.dut}.f: SIM_SOURCES")
+            )
+            for source in cfg.sources:
+                assert f" {source}" in f" {flist_line.split(':', 1)[1]}", (
+                    f"{cfg.dut} flist must track {source}"
+                )
+
     def test_regenerate_tracks_the_description_and_implementation(self, fake_repo: Path, tool_env) -> None:
         """The REGENERATE edge must fire when build.py or pybuild changes."""
         (fake_repo / "pybuild").mkdir()

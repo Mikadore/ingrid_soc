@@ -571,6 +571,16 @@ def _soc(
     # content-committed snapshot when configured, so Swim's per-invocation
     # output re-stamping does not force a full GHRD rebuild every time.
     spade_verilog = project.spade.committed_verilog or project.spade.generated_verilog
+    # Simulation-only wrappers (SimConfig.ip_tests) may bind generated vendor
+    # HDL under the Platform Designer build directory (for example the
+    # on-chip RAM synthesis module that qsys-generate writes next to the
+    # .qip).  The generation edge below declares those files as restat
+    # outputs, so they have a producer for clean checkouts and byproduct
+    # rewrites do not dirty downstream edges.
+    pd_generated_outputs = tuple(sorted({
+        source for cfg in project.sim.ip_tests for source in cfg.sources
+        if str(source).startswith(str(bd) + "/")
+    }))
     if qsys_generate.found and swim.found:
         # Stage only declared sources, not arbitrary local files or stale vendor outputs.
         stage_parts = []
@@ -580,14 +590,22 @@ def _soc(
             stage_parts.append(shjoin(["cp", str(source), str(dest)]))
         stage = " && ".join(stage_parts)
         generate = shjoin([str(qsys_generate.path), str(bd / f"{pd.baseline_system}.qsys"), "--synthesis=VERILOG"])
-        remove_outputs = f"rm -f {shq(str(qip))} {shq(str(sopc))}"
+        remove_targets = (qip, sopc, *pd_generated_outputs)
+        remove_outputs = "rm -f " + " ".join(
+            shq(str(p)) for p in remove_targets
+        )
         edges.append(NinjaEdge(
-            rule="QSYS_BASELINE", outputs=(qip, sopc, *staged_sources),
+            rule="QSYS_BASELINE", outputs=(qip, sopc, *staged_sources, *pd_generated_outputs),
             inputs=(*pd.baseline_sources, spade_verilog),
             command=(f"{stage} && {remove_outputs} && "
                      f"{{ {generate} && test -s {shq(str(qip))} && test -s {shq(str(sopc))}; }} "
                      f"|| {{ {remove_outputs}; exit 1; }}"),
             pool=POOL_QUARTUS,
+            # qsys-generate re-stamps every submodule on each run even when
+            # the design is unchanged; restat keeps these byproduct outputs
+            # from dirtying the simulation and bitstream edges when the
+            # content is identical.
+            restat=True,
         ))
         aliases.append(NinjaAlias("ghrd-generate", (str(qip), str(sopc))))
         aliases.append(NinjaAlias("platform-generate", (str(qip), str(sopc))))
@@ -604,7 +622,7 @@ def _soc(
             in_group_alias=False, blockers=blockers))
     if qsys_generate.found and quartus_sh.found and swim.found:
         compile_cmd = shjoin([str(quartus_sh.path), "--flow", "compile", pd.baseline_project])
-        edges.append(NinjaEdge(rule="QUARTUS_COMPILE", outputs=(sof,), inputs=(qip, sopc, *staged_sources),
+        edges.append(NinjaEdge(rule="QUARTUS_COMPILE", outputs=(sof,), inputs=(qip, sopc, *staged_sources, *pd_generated_outputs),
             workdir=bd, pool=POOL_QUARTUS,
             command=f"rm -f {shq(str(sof.relative_to(bd)))} && {compile_cmd}"))
         aliases.append(NinjaAlias("ghrd-bitstream", (str(sof),)))
@@ -1022,20 +1040,14 @@ def _tests(
     # Opt-in vendor-IP cocotb suites (SimConfig.ip_tests, IpTestConfig):
     # each DUT combines a simulation-only wrapper (sim/ip/) with generated
     # vendor HDL from another edge (for the GHRD on-chip RAM: a
-    # platform-generate byproduct).  The ordered source list is written by
-    # its own Ninja edge; when a source is generated under the Platform
-    # Designer build directory, the edge also depends on the generator's
-    # declared output (the system .qip) so a clean checkout regenerates the
-    # HDL before the suite can run.  The vendor model has no in-tree
-    # Verilator equivalent (altera_mf altsyncram), so these suites are
-    # Questa-only and never join the smoke aliases: like the Spade suite
-    # they stay explicit and license-gated.
+    # platform-generate byproduct).  The generated source is an explicit
+    # restat output of the QSYS_BASELINE edge (see _soc), so it has a
+    # producer on a clean checkout and the suite reruns when the generated
+    # HDL content changes.  The vendor model has no in-tree Verilator
+    # equivalent (altera_mf altsyncram), so these suites are Questa-only
+    # and never join the smoke aliases: like the Spade suite they stay
+    # explicit and license-gated.
     if project.sim.ip_tests:
-        pd_sim = project.platform
-        sim_qip = pd_sim.baseline_build_dir / pd_sim.baseline_system / \
-            "synthesis" / f"{pd_sim.baseline_system}.qip"
-        generator_ready = (inv.resolve(ToolId.QSYS_GENERATE).found
-                           and inv.resolve(ToolId.SWIM).found)
         # Questa only: vendor sim models resolve from precompiled vendor
         # libraries, not from the repository source sets.
         tool = inv.resolve(ToolId.VSIM)
@@ -1047,14 +1059,6 @@ def _tests(
                                       "optional (license-gated) simulator for the vendor-IP cocotb suites")
             if b is not None:
                 ip_blockers.append(b)
-        if not generator_ready:
-            for tool_id, context in (
-                (ToolId.QSYS_GENERATE, "needed to generate the vendor-IP simulation HDL"),
-                (ToolId.SWIM, "needed by the Platform Designer generation edge"),
-            ):
-                b = _missing_tool_blocker(inv, tool_id, context)
-                if b is not None:
-                    ip_blockers.append(b)
 
         if not ip_blockers:
             for cfg in project.sim.ip_tests:
@@ -1062,20 +1066,13 @@ def _tests(
                 stamp = _P(f"build/test/{cfg.dut}-{sim_name}.stamp")
                 results_xml = project.sim.build_dir / cfg.dut / project.sim.results_name
                 tb = project.sim.test_path(cfg.test_module)
-                # Generated vendor HDL is produced under the Platform
-                # Designer build directory; order after its generator edge.
-                generated = tuple(
-                    p for p in cfg.sources
-                    if str(p).startswith(str(pd_sim.baseline_build_dir) + "/")
-                )
-                flist_implicit = (*cfg.sources, sim_qip) if generated else cfg.sources
                 listing = " ".join(shq(str(project.root / str(p)))
                                    for p in cfg.sources)
                 edges.append(
                     NinjaEdge(
                         rule="SIM_SOURCES",
                         outputs=(flist,),
-                        implicit=flist_implicit,
+                        implicit=cfg.sources,
                         command=f"mkdir -p build/hdl && printf '%s\\n' {listing} > {shq(str(flist))}",
                         description=f"simulation sources {cfg.dut}",
                     )
