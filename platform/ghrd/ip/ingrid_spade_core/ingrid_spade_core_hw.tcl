@@ -76,4 +76,22 @@ proc elaborate {} {
     add_interface_port avm avm_waitrequest waitrequest Input 1
     add_interface_port avm avm_readdata readdata Input 64
     add_interface_port avm avm_readdatavalid readdatavalid Input 1
+
+    # Halt-on-fault status and debug observation (see
+    # docs/12-spade-workspace.md). Plain conduits: they may stay unconnected
+    # in the saved system until a consumer (LED, GPIO, HPS bridge) is agreed.
+    add_interface status conduit end
+    set_interface_property status associatedClock clk
+    set_interface_property status associatedReset reset
+    set_interface_property status ENABLED true
+    add_interface_port status halt halt Output 1
+    add_interface_port status halt_reason halt_reason Output 3
+    add_interface_port status halt_pc halt_pc Output 64
+
+    add_interface debug conduit end
+    set_interface_property debug associatedClock clk
+    set_interface_property debug associatedReset reset
+    set_interface_property debug ENABLED true
+    add_interface_port debug dbg_addr dbg_addr Input 5
+    add_interface_port debug dbg_value dbg_value Output 64
 }

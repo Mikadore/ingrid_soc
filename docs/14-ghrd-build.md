@@ -17,8 +17,15 @@ one-cycle reads, `OLD_DATA`) and the connected Spade core wrapper:
   `mm_bridge_0.m0 -> onchip_memory2_0.s1` at `0x00020000–0x0003ffff`.
 - Shell path: `ingrid_spade_core.avm -> onchip_memory2_0.s2`; the shell
   uses the `clk_0` clock/reset domain and its unused IRQ inputs are tied
-  low in the wrapper. The new core MVP fetches from address zero and may
-  write RAM after reset; it has not been validated with this GHRD design.
+  low in the wrapper. The core now implements the RV64I base integer set
+  with a halt-on-fault execution environment (see
+  [docs/12-spade-workspace.md](12-spade-workspace.md)) and, after reset,
+  fetches from address zero and may write RAM. It has not been validated
+  with this GHRD design or on a board. The component also exposes new
+  `status` (halt/halt_reason/halt_pc) and `debug` (dbg_addr/dbg_value)
+  conduits; they are unconnected in the saved system — the saved
+  `soc_system.qsys` predates them and needs a Platform Designer
+  regeneration before they can be routed anywhere.
 - `mm_bridge_0.m0 -> ILC.avalon_slave` (and the JTAG debug master mapping)
   is at `0x00006000–0x000060ff`, resolving the old `0x30000` mapping.
 
