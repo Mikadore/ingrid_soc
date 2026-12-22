@@ -7,6 +7,11 @@ bench for the Spade RV64 instruction decoder). The tests run entirely
 offline: the excerpt below is the pinned source of truth; nothing is
 fetched at test time.
 
+The same encoders also drive the differential program generator
+(`sim/ref/rv64_programs.py`) used by the core's QEMU-reference suite; the
+execution reference itself (pinned `qemu-riscv64` user mode) is documented
+in `sim/ref/qemu_reference.py`.
+
 ## Source and pin
 
 - Upstream: <https://github.com/riscv/riscv-opcodes>

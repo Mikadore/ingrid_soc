@@ -982,7 +982,9 @@ def _tests(
                         )
                     )
                     spade_flists.add(target)
-                stamp = _P(f"build/test/{dut}-{sim_name}.stamp")
+                # Several test modules may share one DUT (core + reference
+                # suite), so the stamp is per test module.
+                stamp = _P(f"build/test/{dut}-{sim_name}-{test_module}.stamp")
                 tb = project.sim.test_path(test_module)
                 implicit = [*spade_fs.files, tb, *([runner_dep] if runner_dep else [])]
                 run_cmd = shjoin(
