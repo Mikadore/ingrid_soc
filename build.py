@@ -178,6 +178,12 @@ def project(root: Path) -> ProjectConfig:
             (_P("build/spade.sv"),),
             "ingrid_spade_core",
         ),
+        "ingrid_spade_memory_dut": FileSet(
+            "ingrid_spade_memory_dut",
+            "generated Spade Avalon memory adapter Cocotb top",
+            (_P("build/spade.sv"),),
+            "ingrid_spade_core",
+        ),
         # Assembled RV64 core (rtl/ingrid/README.md): pkg must come first.
         "ingrid_core": FileSet(
             "ingrid_core",
@@ -308,6 +314,7 @@ def project(root: Path) -> ProjectConfig:
             ("test_spade_alu", "ingrid_spade_alu_dut"),
             ("test_spade_regfile", "ingrid_spade_regfile_dut"),
             ("test_spade_decode", "ingrid_spade_decode_dut"),
+            ("test_spade_memory", "ingrid_spade_memory_dut"),
         ),
         test_package="sim.test",
         test_dir=_P("sim/test"),
@@ -344,6 +351,9 @@ def project(root: Path) -> ProjectConfig:
         sources=(
             _P("src/main.spade"),
             _P("src/alu.spade"),
+            _P("src/common.spade"),
+            _P("src/decode.spade"),
+            _P("src/memory_unit.spade"),
             _P("src/regfile.spade"),
         ),
         generated_verilog=_P("build/spade.sv"),
