@@ -333,6 +333,8 @@ def project(root: Path) -> ProjectConfig:
             "DE10_NANO_SoC_GHRD.qsf", "DE10_NANO_SoC_GHRD.v",
             "DE10_NANO_SOC_GHRD.sdc", "ip/edge_detect/altera_edge_detector.v",
             "ip/debounce/debounce.v", "ip/altsource_probe/hps_reset.v",
+            "ip/ingrid_spade_core/ingrid_spade_core_hw.tcl",
+            "ip/ingrid_spade_core/ingrid_spade_core_wrapper.sv",
         )),
     )
 

@@ -41,7 +41,9 @@ the reusable build system, and Ninja executes the generated graph; Bender
 supplies the ordered HDL source sets. The repository root is itself a Swim
 project (`swim.toml` + `swim.lock`), so the Spade LSP works from a plain
 editor window on the repo folder. The Spade shell is inactive and proves
-tool integration only. See `docs/06`, `docs/07`, and `docs/12`.
+tool integration only; the GHRD Platform Designer system now connects it to
+on-chip RAM port `s2`, but it remains idle and this does not verify core
+execution. See `docs/06`, `docs/07`, `docs/12`, and `docs/14`.
 
 The RTL core is native RV64: `XLEN=64`, 32-bit instruction encoding, and
 `ADDR_WIDTH=32` are separate. The RV32 firmware smoke program and Zig HPS
