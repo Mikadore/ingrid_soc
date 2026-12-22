@@ -1,0 +1,65 @@
+pub enum AluOp {
+    ADD,
+    SUB,
+    SLL,
+    SLT,
+    SLTU,
+    XOR,
+    SRL,
+    SRA,
+    OR,
+    AND,
+    ADDW,
+    SUBW,
+    SLLW,
+    SRLW,
+    SRAW,
+}
+
+pub enum AluASource {
+    RS1,
+    PC,
+}
+
+pub enum AluBSource {
+    RS2,
+    IMM,
+}
+
+pub enum MemoryOp {
+    None,
+    LB,
+    LBU,
+    LH,
+    LHU,
+    LW,
+    LWU,
+    LD,
+    SB,
+    SH,
+    SW,
+    SD,
+}
+
+pub enum BranchOp {
+    None,
+    Equal,
+    NotEqual,
+    LessThanSigned,
+    GreaterOrEqualSigned,
+    LessThanUnsigned,
+    GreaterOrEqualUnsigned,
+}
+
+pub enum SystemOp {
+    None,
+    Ecall,
+    Ebreak,
+    Mret,
+    CsrReadWrite,
+    CsrReadSet,
+    CsrReadClear,
+    CsrReadWriteImmediate,
+    CsrReadSetImmediate,
+    CsrReadClearImmediate,
+}
