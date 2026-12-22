@@ -195,7 +195,7 @@ class TestImagePackages:
         assert "openssh-server" in image.packages.packages
         assert "login" in image.packages.packages
         assert image.boot.console == "ttyS0,115200"
-        assert image.boot.extra_bootargs == "earlycon"
+        assert image.boot.extra_bootargs == "earlycon uio_pdrv_genirq.of_id=uio_pdrv_genirq"
 
 
 class TestProject:

@@ -183,6 +183,9 @@ class HpsToolConfig:
     optimize: str
     out: PurePosixPath
     test_stamp: PurePosixPath
+    #: Imported Zig modules tracked as build/test inputs (the entry source is
+    #: listed separately in `source` and still the root passed to `zig`).
+    extra_sources: tuple[PurePosixPath, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -237,6 +240,7 @@ class LinuxFlowConfig:
     kernel_config_fragment: PurePosixPath
     kernel_source_patch: PurePosixPath
     kernel_serial_patch: PurePosixPath
+    kernel_uio_patch: PurePosixPath
     kernel_dtb: str  # kernel-built name
     uboot_build_dir: PurePosixPath
     kernel_build_dir: PurePosixPath

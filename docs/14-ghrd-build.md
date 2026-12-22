@@ -191,3 +191,21 @@ runtime lifecycle manager. The planned HPS-side Zig daemon will own FPGA and
 bridge lifecycle, with systemd available to supervise it. This smoke result
 does not verify the Ingrid CPU, shared RAM, or an Ingrid-owned Platform
 Designer system.
+
+## First-pass UIO BRAM binding (prepared, not board-tested)
+
+The confirmed `onchip_memory2_0.s1` window `0x00020000–0x0003ffff` behind
+`mm_bridge_0.m0` translates to HPS physical `0xff220000–0xff23ffff`
+(128 KiB). `hps/uio.zig` now provides sysfs discovery, map-offset-aware
+mapping, bounds/alignment-checked explicit 32-bit MMIO (with 64-bit helpers
+as two ordered 32-bit accesses), and cleanup; `ingrid-hps bram
+info/read/write/fill` is the playground. `image/kernel-de10-nano-uio-bram.patch`
+adds the base-DTB `bram@20000` node (`compatible = "uio_pdrv_genirq"`,
+`linux,uio-name = "ghrd-bram"`, no interrupts) and the bootargs set
+`uio_pdrv_genirq.of_id=uio_pdrv_genirq` for the built-in driver. Mainline
+6.18 has no configfs overlay endpoint, so no runtime overlay is assumed.
+Native Zig tests and the ARM cross-build pass; a board session is still
+required to rebuild/update the DTB and bootscript, confirm the UIO binding,
+and verify BRAM reads/writes. The idle Spade shell does not access RAM;
+once the core runs, concurrent HPS/core RAM access needs an explicit
+ownership policy.

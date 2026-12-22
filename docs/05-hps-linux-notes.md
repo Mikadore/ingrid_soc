@@ -58,22 +58,33 @@ is dated — any modern kernel works with the options above.
    ```
 6. Re-programming: `rmdir` the overlay dir, update files, repeat.
 
+Note: mainline Linux 6.18.68 in this project enables `CONFIG_OF_OVERLAY` but
+does not expose the `/sys/kernel/config/device-tree/overlays` endpoint. The
+GHRD BRAM node is therefore in the base board DTB (see `hps/README.md`), not a
+runtime configfs overlay; a runtime overlay path would need additional kernel
+support.
+
 Alternative at boot time: U-Boot `fpga load` from a `u-boot.scr` boot script
 (preferred over editing `config_distro_bootcmd.h` per zangman's example —
 the script survives kernel/U-Boot upgrades).
 
 ## MMIO + interrupts from userspace
 
-- Expose the FPGA fabric's AXI4-Lite register block via a device tree overlay
-  node (`compatible = "ingrid,ctrl-reg"`, reg = <bridge base, size>,
-  interrupts for FPGA→HPS lines), driver = `uio_pdrv_genirq`.
-- Userspace (Zig, `hps`): the standalone `ingrid-hps` binary discovers
-  UIO devices and can print a dry-run map plan. Actual MMIO reads/writes and
-  IRQ handling require the confirmed Platform Designer and device-tree
-  contracts.
-- The 0xFF200000 lw-bridge window from the classic GHRD map is the expected
-  home of the first control registers; final address comes from the Platform
-  Designer system we generate.
+- The first pass exposes the confirmed GHRD shared BRAM
+  (`onchip_memory2_0.s1`, HPS physical `0xff220000–0xff23ffff`) through
+  `uio_pdrv_genirq` with no interrupt. The DT node is in
+  `image/kernel-de10-nano-uio-bram.patch`; because the built-in driver's
+  compatible match table is empty by default, `BootConfig.extra_bootargs`
+  sets `uio_pdrv_genirq.of_id=uio_pdrv_genirq` and the node uses
+  `linux,uio-name = "ghrd-bram"`.
+- `hps/uio.zig` is the reusable Zig library (discovery, sysfs-offset-aware map
+  planning, bounds/alignment checks, `/dev/uioN` mapping, explicit volatile
+  8/16/32/64-bit MMIO with ordered 32-bit 64-bit helpers and ARM `DMB SY`).
+  `ingrid-hps bram info/read/write/fill` exercise it against `ghrd-bram`.
+- Interrupt wait/source-clear/rearm (`read()`/epoll on the UIO fd) is not
+  implemented yet; it needs a confirmed fabric-to-HPS IRQ assignment and DT
+  binding. The GHRD map confirmation and exact board steps are in
+  `hps/README.md`; the binding has not yet been verified on the board.
 
 ## Boot medium layout (implemented — see docs/06)
 
@@ -95,14 +106,15 @@ code is written against that API.
 
 ## HPS command-line tool (implemented, host-tested)
 
-`hps/main.zig` builds one `ingrid-hps` executable through the typed
-Python/Ninja build system. Its structured command parser currently provides
-UIO discovery and a dry-run map plan. It does not access registers or program
-an FPGA. It discovers UIO devices through sysfs instead of assuming
-`/dev/uio0`, so the tool stays usable while the Platform Designer address map
-and IRQ routes are unsettled.
+`hps/main.zig` and the reusable `hps/uio.zig` library build one
+`ingrid-hps` executable through the typed Python/Ninja build system. The tool
+provides UIO discovery, dry-run planning, and the GHRD BRAM playground
+(`bram info/read/write/fill`) using `/dev/uioN`; it does not program an FPGA
+or handle interrupts. It discovers UIO devices through sysfs instead of
+assuming `/dev/uio0`. `--dev-root` / `INGRID_DEV_ROOT` adds a fixture override
+alongside `--sysfs-root`.
 
-Commands:
+Commands (see `hps/README.md` for the library API and board steps):
 
 ```console
 $ ingrid-hps uio list
@@ -129,11 +141,12 @@ Device file: /dev/uio0
 Map index:   0
 Map name:    ctrl
 
-Physical address: 0xff200000
-Size:             65536 bytes (64 KiB)
-Page size:        4096 bytes
-mmap file offset: 0x0 (map index 0 x page size 4096)
-Sysfs map offset: 0x0 (device-memory offset within its page; not the mmap file offset)
+Physical map base: 0xff200000
+Device physical:   0xff200000..0xff20ffff
+Size:              65536 bytes (64 KiB)
+Page size:         4096 bytes
+mmap file offset:  0x0 (map index 0 x page size 4096)
+Sysfs map offset:  0x0 (device-memory offset within its page; not the mmap file offset)
 ...
 ```
 
@@ -173,12 +186,14 @@ $ build/hps/ingrid-hps --help
 
 The tests build sysfs-shaped fixture trees (including missing `name` files,
 malformed hex, ambiguous duplicate names, and non-`uioN` noise entries) in
-temporary directories and run discovery and every command against them. The
-same source builds both natively and for the ARM HPS target.
+temporary directories and exercise discovery, map planning, bounds/alignment
+errors, and a temp-file mmap path for the BRAM commands. The same source
+builds both natively and for the ARM HPS target.
 
-Remaining work (sprint item D.2): interrupt wait/source-clear/rearm
-(`read()`/epoll on the UIO fd), actual register access behind the dry-run
-plan, and the board inventory facts in item D.1 before any hardware run.
+Remaining work: hardware verification of the UIO DT binding and BRAM
+read/write values, interrupt wait/source-clear/rearm (`read()`/epoll on the
+UIO fd) once a confirmed IRQ is assigned, and the board inventory facts in
+item D.1 before any `ghrd` hardware run.
 
 
 ## Board inventory: current SD-card image (identified 2026-12-19)

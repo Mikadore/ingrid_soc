@@ -137,23 +137,26 @@ interface must be expanded deliberately.
 ### D. Zig deployment and board access
 
 **Status and next step.** The kernel includes UIO and `uio_pdrv_genirq`, but
-the board has no bound UIO devices. The Zig CLI can discover and plan a map;
-its `uio plan` command is still a dry run. The temporary GHRD commands use
-`/dev/mem` to prove the existing SYSID/LED path. For reusable user-space
-access, bind a confirmed FPGA region through a DT node and extend the CLI to
-map it through `/dev/uioN`. The current board has no
-`/sys/kernel/config/device-tree/overlays` endpoint, so a runtime overlay needs
-additional kernel support or the DT node must enter through another path.
+the currently booted board image has no bound UIO devices. The first-pass
+`hps/uio.zig` library and `ingrid-hps bram` playground now implement bounded
+`/dev/uioN` mapping and MMIO access; the GHRD BRAM DT node and bootarg
+(`uio_pdrv_genirq.of_id=uio_pdrv_genirq`) are tracked in
+`image/kernel-de10-nano-uio-bram.patch` and `build.py`, but still need a
+board rebuild/boot check. The temporary GHRD commands use `/dev/mem` for the
+existing SYSID/LED path. Mainline 6.18 has no
+`/sys/kernel/config/device-tree/overlays` endpoint, so the node enters through
+the base DTB; a runtime overlay path would need additional kernel support.
 
-1. Pick a confirmed region from Platform Designer output and add the matching
-   UIO DT node; do not guess its base, size, or IRQ.
-2. Extend UIO from the existing discovery/map-plan commands to bounded
-   `mmap` register access, then add interrupt wait, source clear, and rearm
-   when a confirmed IRQ is assigned. Add fixtures for discovery, mapping, and
-   errors.
+1. Build the updated DTB/boot files and verify the UIO binding on the board
+   (`/sys/class/uio/uio0` name `ghrd-bram`, physical
+   `0xff220000–0xff23ffff`) before relying on it. File-backed host tests do
+   not replace this hardware check.
+2. Interrupt wait, source clear, and rearm remain later work when a confirmed
+   fabric-to-HPS IRQ is assigned; the first pass has no interrupt support.
 3. Keep bitstream loading and runtime recovery as later daemon work. Any
    programming or board boot stays an explicit operator action, never a build
-   or test side effect.
+   or test side effect. Once the core runs, define a shared-RAM ownership /
+   collision policy for concurrent HPS and core access.
 
 ### E. Cocotb verification and shared constants
 

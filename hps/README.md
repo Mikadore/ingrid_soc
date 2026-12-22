@@ -1,16 +1,84 @@
 # HPS userspace component
 
-`hps/` contains the standalone Zig command-line program for future Linux
-interaction with the FPGA fabric. Python remains the typed project
-description; the existing Ninja graph builds this component without adding a
-second top-level build system.
+`hps/` contains the standalone Zig userspace library and CLI for the
+DE10-Nano HPS Linux side. Python remains the typed project description and the
+generated Ninja graph builds/tests this component without adding a second
+build system.
 
-The single executable is `build/hps/ingrid-hps`. Its current command tree is:
+Files:
+
+- `hps/uio.zig` — reusable Linux UIO discovery, map planning, `/dev/uioN`
+  mapping, bounds/alignment checking, and explicit MMIO access.
+- `hps/main.zig` — the `ingrid-hps` command-line tool, including the GHRD
+  BRAM playground commands.
+- Built executable: `build/hps/ingrid-hps` (ARM Cortex-A9).
+
+## UIO library API (`hps/uio.zig`)
+
+Discovery reads sysfs (`<sysfs>/class/uio/uioN`):
+
+- `discoverUioDevices(allocator, io, sysfs)` returns metadata for every
+  `uioN` device and its sorted maps.
+- `findDeviceByName(devices, name)` matches the stable sysfs device name and
+  rejects missing/ambiguous names.
+- `findMapByIndex(device, index)` selects a map by its sysfs index, including
+  sparse map indices.
+
+Planning separates the two offsets that UIO userspace commonly confuses:
+
+- `mmapFileOffsetForMap(map_index, page_size)` is `map_index * page_size`.
+  The kernel's `uio_mmap()` uses the file offset in pages as the map index.
+- `UioMap.offset` is the sysfs `offset` attribute (`struct uio_mem.offs`):
+  the device-memory offset within its page. It is *not* the mmap file offset.
+- `planMap(map, page_size)` validates non-zero page/map size, page-aligned
+  `addr`, sysfs `offset < page_size` and `offset < size`, and overflow, then
+  computes `MapPlan`:
+  - `page_base` = sysfs `addr`
+  - `sysfs_offset` = sysfs `offset`
+  - `physical_start` = `page_base + sysfs_offset`
+  - `mapped_length` = sysfs `size` (mmap length)
+  - `usable_length` = `size - sysfs_offset`
+  - `mmap_file_offset` = `map_index * page_size`
+
+Mapping and cleanup:
+
+- `MappedMap.openPath(path, map, page_size)` opens the file read/write, mmaps
+  `mapped_length` bytes at `mmap_file_offset` with `MAP_SHARED`, and exposes
+  `mmio` starting at `mapping + sysfs_offset` for `usable_length` bytes.
+- `MappedMap.openMapIn(dev_root, device, map_index, page_size)` formats
+  `<dev_root>/uioN` (default `/dev/uioN` for `openUioMap`).
+- `MappedMap.deinit()` unmaps and closes the descriptor; it is idempotent.
+- `--sysfs-root` / `INGRID_SYSFS_ROOT` and `--dev-root` /
+  `INGRID_DEV_ROOT` select fixture roots for host tests.
+
+MMIO access (`Mmio`):
+
+- Explicit volatile `read8/16/32/64` and `write8/16/32/64` methods perform
+  direct bus-width loads/stores; ordinary memory copies (`memcpy`/slice
+  assignment) are never used for device access.
+- Every access checks bounds against `usable_length` and alignment relative to
+  the mapped device base before touching memory. `8/16/32`-bit accesses
+  require their natural alignment; `64`-bit helpers require 4-byte alignment
+  because they are two 32-bit transactions.
+- `read64`/`write64` are deliberately **not atomic**: they issue two ordered
+  32-bit accesses (little-endian: low word at `offset`, high at `offset + 4`)
+  suitable for the 32-bit lightweight HPS bridge. Do not use them as a
+  lock-free primitive.
+- ARM/ARM64 accesses are followed by `DMB SY` (compiler barrier on other
+  hosts) so bus transactions complete in program order before returning.
+- No interrupt handling (`read()`/`write()`/epoll on the UIO file) is
+  implemented; the BRAM binding intentionally has no IRQ.
+
+## CLI commands
 
 ```text
-ingrid-hps [--sysfs-root PATH] uio list
+ingrid-hps [--sysfs-root PATH] [--dev-root PATH] uio list
 ingrid-hps [--sysfs-root PATH] uio show --device NAME
 ingrid-hps [--sysfs-root PATH] uio plan --device NAME --map INDEX
+ingrid-hps [--sysfs-root PATH] [--dev-root PATH] bram info [--device NAME] [--map INDEX]
+ingrid-hps ... bram read --offset OFFSET [--width 8|16|32|64] [--count N]
+ingrid-hps ... bram write --offset OFFSET --value VALUE [--width 8|16|32|64]
+ingrid-hps ... bram fill --offset OFFSET --count N --value VALUE [--width 8|16|32|64]
 ingrid-hps ghrd status
 ingrid-hps ghrd bridge enable
 ingrid-hps ghrd sysid
@@ -18,44 +86,52 @@ ingrid-hps ghrd led get
 ingrid-hps ghrd led set --value 0..127
 ```
 
-The UIO commands discover devices through Linux sysfs. `show` reports the
-maps associated with one unique device name. `plan` reports the corresponding
-device path, physical region, map index, and page-aligned `mmap` file offset
-without opening the device. `--sysfs-root` and `INGRID_SYSFS_ROOT` support
-local fixture tests.
+`uio list/show/plan` remain discovery/inspection commands; `plan` is still a
+dry run. `bram` defaults to the stable UIO name `ghrd-bram` and map 0, verifies
+that the map is exactly the reviewed GHRD BRAM window before mapping, and uses
+the library's explicit MMIO accessors. `bram write` and `bram fill` read back
+and verify each write. `--offset` and `--value` accept decimal or `0x` hex;
+`--width` defaults to 32 bits.
 
-The `ghrd` commands are a temporary DE10-Nano bring-up path for the reviewed
-GHRD only. They access fixed SoCFPGA and GHRD registers through `/dev/mem`, so
-they require root and must only be used while the matching GHRD is loaded.
-`bridge enable` applies the SoCFPGA lightweight bridge reset and L3-remap
-sequence, then verifies the reset state and reads the GHRD system ID. The L3
-remap register is write-only on Cyclone V, so the command refuses to overwrite
-its value if either other HPS/FPGA bridge is already out of reset. `sysid`
-checks the loaded design ID. The LED commands verify that ID before reading
-or writing the seven-bit LED PIO. They do not load an FPGA image; load the
-matching GHRD explicitly through JTAG first. The bridge state is volatile
-across reset or power cycle.
+## GHRD shared BRAM binding
 
-For example, after programming the GHRD with Quartus Programmer, copy the
-cross-built ARM executable to the board and run it over SSH as root:
+The tracked Platform Designer source `platform/ghrd/soc_system.qsys` confirms
+the map: `hps_0.h2f_lw_axi_master -> mm_bridge_0.s0` at offset 0,
+`mm_bridge_0.m0 -> onchip_memory2_0.s1` at `0x00020000–0x0003ffff`, and
+`onchip_memory2_0` `memorySize = 131072` (128 KiB, 64-bit, one-cycle reads).
+The SoCFPGA lightweight HPS-to-FPGA window starts at `0xff200000`, so the BRAM
+is:
 
-```bash
-scp build/hps/ingrid-hps de10nano:/tmp/ingrid-hps
-ssh de10nano chmod 0755 /tmp/ingrid-hps
-ssh de10nano /tmp/ingrid-hps ghrd bridge enable
-ssh de10nano /tmp/ingrid-hps ghrd status
-ssh de10nano /tmp/ingrid-hps ghrd led get
-ssh de10nano /tmp/ingrid-hps ghrd led set --value 1
-ssh de10nano /tmp/ingrid-hps ghrd led set --value 127
+```text
+HPS physical 0xff220000–0xff23ffff (0x20000 bytes)
 ```
 
-The GHRD register commands are not the planned long-lived runtime manager.
-The future Zig daemon will own FPGA and bridge lifecycle; this CLI gives us a
-working userspace-to-fabric check while the Ingrid platform and core are being
-built.
+Device-tree and boot configuration (tracked, but not yet board-tested):
 
-Install Zig once, then build the ARM Cortex-A9 HPS executable and run the
-native fixture tests with:
+- `image/kernel-de10-nano-uio-bram.patch` adds to the board DTS under the
+  existing `fpga: bus@ff200000` simple-bus:
+
+  ```dts
+  bram@20000 {
+      compatible = "uio_pdrv_genirq";
+      linux,uio-name = "ghrd-bram";
+      reg = <0x00020000 0x00020000>;
+  };
+  ```
+
+  It has no `interrupts` property; the pinned kernel's
+  `platform_get_irq_optional()` path maps the missing IRQ to `UIO_IRQ_NONE`.
+- The built-in `uio_pdrv_genirq` driver has an empty compatible match table by
+  default; its `of_id` module parameter must be set at boot. `build.py`
+  `BootConfig.extra_bootargs` therefore contains
+  `uio_pdrv_genirq.of_id=uio_pdrv_genirq`, matching the node's compatible.
+- Mainline Linux 6.18 in this project has no configfs device-tree-overlay
+  endpoint (only the in-kernel `CONFIG_OF_OVERLAY` API). The node therefore
+  ships in the base board DTB, not a runtime configfs overlay.
+
+## Build and host tests
+
+Install Zig once, then build the ARM executable and run native tests:
 
 ```bash
 toolchain/install-zig.sh
@@ -63,6 +139,100 @@ uv run ingrid build hps
 uv run ingrid test hps
 ```
 
-The component does not yet use UIO mappings, handle UIO interrupts, or flash
-an FPGA image. Those features need the final Ingrid Platform Designer address,
-interrupt, and programming contracts.
+The graph tracks both `hps/main.zig` and imported `hps/uio.zig`. Native tests
+cover discovery, malformed sysfs, ambiguous names, sparse map indices, map
+offsets/mmap arithmetic, bounds/alignment, error paths, and a temp-file mmap
+exercise (map index 1 plus non-zero sysfs offset, read/write/cleanup/backing
+file visibility) for the mapping logic. These are host tests, not hardware
+access.
+
+To rebuild the DTB/boot files carrying the UIO node and bootarg:
+
+```bash
+uv run ingrid sources fetch linux             # if needed
+uv run ingrid build linux                     # zImage + socfpga_cyclone5_de10nano.dtb
+uv run ingrid build sd-image                  # also regenerates boot.scr + image
+```
+
+`build/image/image-info.txt` records the UIO patch and boot configuration. A
+build never writes an SD card or programs the FPGA.
+
+## Board installation and verification steps (explicit, manual)
+
+These steps require a board session and were **not** executed while preparing
+this change:
+
+1. Load the reviewed matching GHRD bitstream explicitly (for example through
+   Quartus Programmer/JTAG). The build does not program the FPGA.
+2. Update the board's boot artifacts with the newly built
+   `socfpga_cyclone5_de10nano.dtb` and `boot.scr` (from
+   `build/image/bootfiles/`) or flash the newly built image manually, then
+   reboot. Check the serial/SSH console is reachable; this project does not
+   reboot the board automatically.
+3. Verify the kernel command line contains the driver match parameter and the
+   UIO binding exists:
+
+   ```bash
+   cat /proc/cmdline | grep -o 'uio_pdrv_genirq.of_id=[^ ]*'
+   ls -l /sys/class/uio/
+   cat /sys/class/uio/uio0/name
+   cat /sys/class/uio/uio0/maps/map0/{addr,size,offset}
+   ```
+
+   Expected: `uio_pdrv_genirq.of_id=uio_pdrv_genirq`, device name
+   `ghrd-bram`, map addr `0x00000000ff220000`, size `0x20000`, offset `0x0`.
+
+4. Ensure the lightweight HPS-to-FPGA bridge is enabled for the loaded GHRD
+   (the existing `/dev/mem` bring-up helper can do this explicitly):
+
+   ```bash
+   ingrid-hps ghrd status
+   ingrid-hps ghrd bridge enable    # only with the matching GHRD loaded
+   ```
+
+5. Copy the cross-built binary over SSH and exercise the playground as root:
+
+   ```bash
+   scp build/hps/ingrid-hps de10nano:/tmp/ingrid-hps
+   ssh de10nano chmod 0755 /tmp/ingrid-hps
+   ssh de10nano /tmp/ingrid-hps uio list
+   ssh de10nano /tmp/ingrid-hps uio show --device ghrd-bram
+   ssh de10nano /tmp/ingrid-hps bram info
+   ssh de10nano /tmp/ingrid-hps bram read --offset 0x0 --width 32 --count 4
+   ssh de10nano /tmp/ingrid-hps bram write --offset 0x0 --value 0x12345678
+   ssh de10nano /tmp/ingrid-hps bram read --offset 0x0 --width 64
+   ssh de10nano /tmp/ingrid-hps bram fill --offset 0x100 --count 4 --value 0xdeadbeef
+   ```
+
+Do not touch the BRAM until the GHRD is loaded and the bridge is enabled;
+the device node binds from the base DTB even when the fabric is idle.
+
+## `ghrd` `/dev/mem` bring-up commands (temporary)
+
+The `ghrd` commands remain a temporary DE10-Nano bring-up path for the
+reviewed GHRD only. They access fixed SoCFPGA and GHRD registers through
+`/dev/mem` (root required) and must only be used while the matching GHRD is
+loaded. `bridge enable` applies the SoCFPGA lightweight bridge reset and
+L3-remap sequence, verifies reset state and reads the GHRD system ID. The L3
+remap register is write-only on Cyclone V, so the command refuses to overwrite
+it if either other HPS/FPGA bridge is already out of reset. `sysid` checks the
+loaded design ID; LED commands verify that ID before reading/writing the
+seven-bit LED PIO. These commands do not load an FPGA image; the bridge state
+is volatile across reset or power cycle.
+
+## Verification limits and scope
+
+- Verified here: native Zig library/CLI tests, Python graph/configuration
+  tests, the UIO device-tree patch content and application to a clean DTS
+  fixture, the tracked Platform Designer map, and the ARM Cortex-A9 cross
+  build.
+- Not verified here: live `/sys/class/uio` binding, kernel command line, real
+  bridge transactions, and BRAM read/write values on the DE10-Nano. Those
+  require the board session above and rebuilding/flashing the image or
+  updating boot files manually.
+- The core Spade shell is currently idle and emits no Avalon commands. This
+  change only gives the HPS a BRAM path; once the core runs, concurrent
+  HPS/core access to the shared RAM will need an ownership/arbitration policy
+  (and a defined same-word collision contract).
+- Out of scope for this pass: UIO interrupts, new PIO blocks, runtime daemon
+  lifecycle management, bitstream loading, and the Spade core/ALU.
