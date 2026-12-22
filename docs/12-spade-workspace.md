@@ -7,8 +7,11 @@ instruction set (no M, no CSRs, no FENCE.I, no C; compressed and
 privileged extensions are explicit non-goals) with a halt-on-fault
 execution environment instead of architectural traps. After reset the core
 begins fetching at byte address zero. The three interrupt inputs are
-currently ignored. It is not hardware-validated; everything below is
-checked by simulation only.
+currently ignored. A first short controlled program run on the DE10-Nano
+through the GHRD bring-up controls is documented in
+[docs/15-core-program-bringup.md](15-core-program-bringup.md); the unit,
+ISA-contract, and differential claims below are checked by simulation only
+and do not constitute general hardware validation.
 
 ## Execution-environment contract (halt on fault)
 
@@ -99,18 +102,47 @@ hardware behavior.
 The DE10-Nano GHRD baseline instantiates the shell through a small
 Platform Designer wrapper (`platform/ghrd/ip/ingrid_spade_core/`). The
 component metadata exposes `clk`, active-high `reset`, the `avm`
-Avalon-MM master, and the `status`/`debug` conduits described above; the
-wrapper ties the IRQ inputs low. In the saved system the master connects
-to `onchip_memory2_0.s2` (64-bit data port of the dual-port 128 KiB
-on-chip RAM), the shell is clocked/reset by `clk_0`, and the HPS path
-remains `mm_bridge_0.m0 -> onchip_memory2_0.s1`. Consequences of the
-reset contract for this design: the RAM's fabric-side contents are not
-initialized by the saved system, so after reset the core executes
-whatever the RAM contains — a real program must be written through the
-HPS bridge *before* the fabric reset is released, which is an ownership
-policy the saved system does not yet enforce. The active core has not
-been validated against this RAM contract or on a board; no hardware
-result is claimed by the unit tests.
+Avalon-MM master, the `status` basic conduit (halt, reason, PC, and
+core-released indication), a `control` conduit carrying the sticky
+core-release input, and the `debug` conduit described above; the wrapper
+ties the IRQ inputs low. In the saved system the master connects to
+`onchip_memory2_0.s2` (64-bit data port of the dual-port 128 KiB
+on-chip RAM), the shell is clocked by the 40 MHz `core_pll.outclk0`,
+and the HPS path remains `mm_bridge_0.m0 -> onchip_memory2_0.s1` at
+50 MHz. Platform Designer generates handshake Avalon clock crossings for
+the core's command and response paths.
+
+The wrapper holds the core in synchronous reset while its 50 MHz
+`core_release` input is low, synchronizing the sticky release level into
+the 40 MHz domain through a two-flop synchronizer. On the first core clock
+edge where `halt` is observed, the wrapper latches `halt_reason` and
+`halt_pc` together with a `halt` flag so the multi-bit payload is stable
+before crossing to the HPS domain. The small `ingrid_bringup` Platform
+Designer component on the 50 MHz `clk_0` domain connects to
+`mm_bridge_0.m0` at `0x00007000–0x0000701f` (HPS physical
+`0xff207000–0xff20701f`) and exposes:
+
+| Offset | HPS physical | Register | Access/reset | Behavior |
+|---:|---:|---|---|---|
+| `0x00` | `0xff207000` | `CONTROL` | W1S / `0` | bit 0 `CORE_RELEASE`: write 1 sets; write 0 ignored; sticky until FPGA/base reset |
+| `0x04` | `0xff207004` | `STATUS` | RO / `0` | bit 0 `HALTED` (synchronized latch), bit 1 `CORE_RELEASED` (core reset deasserted) |
+| `0x08` | `0xff207008` | `HALT_REASON` | RO / `0` | bits [2:0] captured `HaltReason` index (`Ebreak` = 3) |
+| `0x0c` | `0xff20700c` | `HALT_PC_LO` | RO / `0` | low 32 bits of coherent captured halt PC |
+| `0x10` | `0xff207010` | `HALT_PC_HI` | RO / `0` | high 32 bits of coherent captured halt PC |
+
+Unmapped offsets read 0 and ignore writes. The status payload is held
+stable by the core-domain wrapper; the bringup block synchronizes the
+halt indication through two flops and waits one extra 50 MHz cycle before
+capturing reason/PC, so the captured register triple is coherent. The
+generated map confirms the 32-byte window does not overlap ILC
+(`0x6000–0x60ff`) or any other HPS slave. With `CONTROL.CORE_RELEASE`
+reset to 0 at configuration, the core stays off the Avalon bus while the
+HPS bridge and RAM remain accessible; the HPS writes the program and
+result-area sentinels, verifies them, and then releases the core. The
+RAM's fabric-side contents are not initialized by the saved system.
+
+The first controlled program run through these controls is documented
+in [docs/15-core-program-bringup.md](15-core-program-bringup.md).
 
 ### Reset contract
 
@@ -119,13 +151,24 @@ result is claimed by the unit tests.
   address 0.
 - Reset suppresses bus commands and clears the adapter's controller and
   response buffers. The interface has no transaction IDs and no
-  cancellation, so **the memory system must discard or drain any
-  outstanding read response across reset**; a stale response arriving
+  cancellation, so the memory system must discard or drain any
+  outstanding read response across reset; a stale response arriving
   after reset would otherwise be attributed to the wrong transaction.
-  With the on-chip RAM (single outstanding command, one-cycle reads) this
-  is satisfied; a slower endpoint would need its own drain.
 - Register file, PC, instruction and halt reason all reset; a committed
   RAM write from before the reset stays (RAM behavior).
+- In the GHRD bring-up path, FPGA configuration holds the core in reset
+  through the wrapper's synchronized release input (`CONTROL` reset
+  value 0); no Avalon request exists before the first release. The release
+  bit is write-one-to-set and stays set until FPGA/base reset, so the HPS
+  cannot assert a core-only reset during a running program. Do not rely on
+  the generated handshake clock crosser to drop an outstanding transaction
+  on a partial reset: cocotb simulation of the generated 139-bit crosser
+  (`sim/test/test_ghrd_clock_crosser_reset.py`) shows that resetting only
+  the destination side re-presents a pending token after release, and
+  resetting only the source side after consumption creates a phantom zero
+  token; asserting both sides together clears the buffered token. Repeat
+  board runs therefore use a fresh FPGA configuration rather than an
+  in-flight HPS reset.
 
 ### Avalon-MM host
 
@@ -241,10 +284,14 @@ cleanup: the next ingrid command regenerates `build/build.ninja` from
 
 ## Verification scope
 
-All results in this section are simulation results (Verilator 5.054 and
-Questa-Altera Starter 2025.2 under the generated Ninja graph). No hardware
-was programmed and no board run is claimed; the GHRD integration above is
-unvalidated. The suites run identically under both simulators:
+All core instruction results in this section are simulation results
+(Verilator 5.054 and Questa-Altera Starter 2025.2 under the generated Ninja
+graph). Bring-up integration/CDC coverage was added in
+`sim/test/test_ingrid_bringup.py`, `sim/test/test_ingrid_bringup_core.py`,
+and `sim/test/test_ghrd_clock_crosser_reset.py`; the first controlled
+DE10-Nano hardware run is in
+[docs/15-core-program-bringup.md](15-core-program-bringup.md). The suites run
+identically under both simulators:
 `uv run ingrid test spade --sim verilator|questa`.
 
 Directed coverage (`sim/test/test_ingrid_spade_core.py`, 31 benches):
@@ -295,4 +342,7 @@ ALU, register file, and Avalon adapter have their own benches
 Remaining limits: this is not ISA certification (no compliance suite was
 run; the official riscv-tests binaries require CSR instructions this core
 does not implement), no interrupt behavior, no caches, no bus-error
-detection, and no hardware validation of any kind.
+detection. Hardware validation is limited to the first controlled short
+program run documented in
+[docs/15-core-program-bringup.md](15-core-program-bringup.md); it does not
+establish general RV64I correctness on hardware.

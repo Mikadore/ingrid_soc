@@ -22,10 +22,19 @@ one-cycle reads, `OLD_DATA`) and the connected Spade core wrapper:
   IRQ inputs are tied low in the wrapper. The core implements the RV64I base
   integer set with a halt-on-fault execution environment (see
   [docs/12-spade-workspace.md](12-spade-workspace.md)) and, after reset,
-  fetches from address zero and may write RAM. It has not been validated
-  for program-level execution on the board. The component also exposes
-  `status` (halt/halt_reason/halt_pc) and `debug` (dbg_addr/dbg_value)
-  conduits; they are unconnected in the saved system.
+  fetches from address zero and may write RAM. It is now held in reset by
+  default and released by HPS control; the first controlled program-level
+  run on the board is documented in
+  [docs/15-core-program-bringup.md](15-core-program-bringup.md). The
+  component also exposes
+  `status` (halt/halt_reason/halt_pc/core_released) and `debug`
+  (dbg_addr/dbg_value) conduits. The `status` conduit and the new `control`
+  conduit (`core_release`) are connected to the 50 MHz
+  `ingrid_bringup` register block at `0x00007000–0x0000701f` (HPS physical
+  `0xff207000–0xff20701f`); `debug` remains unconnected. The wrapper holds
+  the core in reset until the HPS writes the sticky release bit, and
+  synchronizes the stable halt snapshot to the HPS-facing clock; see
+  [docs/15-core-program-bringup.md](15-core-program-bringup.md).
 - `mm_bridge_0.m0 -> ILC.avalon_slave` (and the JTAG debug master mapping)
   is at `0x00006000–0x000060ff`, resolving the old `0x30000` mapping.
 
@@ -77,8 +86,9 @@ files, generates the system and compiles the Quartus project. The toolchain
 must be installed locally; the baseline does not require the external GHRD
 directory. Platform Designer component metadata and the wrapper for the
 Spade core are staged under
-`platform/ghrd/ip/ingrid_spade_core/`; the Swim-generated `build/spade.sv` is
-an input to the `platform-generate` edge. `soc` continues to mean the existing
+`platform/ghrd/ip/ingrid_spade_core/`; the HPS bring-up register component is
+staged under `platform/ghrd/ip/ingrid_bringup/`; the Swim-generated
+`build/spade.sv` is an input to the `platform-generate` edge. `soc` continues to mean the existing
 blinky smoke design. The future `ingrid-platform-generate` remains blocked
 pending Ingrid's own map, IRQs and wiring; this reference build does not
 resolve them. Connecting the core does not verify core execution,
@@ -277,3 +287,32 @@ crossing. The physical clock was not measured on the board; 40.0 MHz is
 verified from the generated PLL configuration and Quartus timing report. The
 JTAG image remains volatile and may need to be reloaded after reset or power
 loss.
+
+## Core bring-up controls and first controlled program run (2026-12-22)
+
+The Spade GHRD shell now uses the minimal `ingrid_bringup` Platform Designer
+component at `mm_bridge_0.m0` offset `0x00007000–0x0000701f` (HPS physical
+`0xff207000–0xff20701f`). Its `CONTROL.CORE_RELEASE` bit resets to 0 at FPGA
+configuration, holding the core in reset while the HPS bridge and RAM remain
+accessible. The wrapper synchronizes the sticky release level to the 40 MHz
+core clock, snapshots halt/reason/PC together, and the 50 MHz bring-up block
+synchronizes/captures the payload coherently for HPS reads. The existing
+40 MHz core PLL, 50 MHz RAM, and generated handshake Avalon clock crossing
+are retained; targeted SDC false paths cover the new CDC paths. Register
+behavior, reset/transaction analysis (including the generated crosser's
+partial-reset hazards measured in Questa), the test program/disassembly,
+timing, and both fresh-configuration board runs are in
+[docs/15-core-program-bringup.md](15-core-program-bringup.md).
+
+The rebuilt SOF (SHA-256
+`a63a7f2b60d6d3de6be17baed067f90e3249c6e1ca3ec716df737092ca455cee`)
+completed with zero compile errors. Slow 1100 mV 100 C core-clock setup
+slack is `+1.886 ns` (Fmax `43.26 MHz`), hold slack `+0.461 ns`; all
+reported setup/hold corners have zero violations, though the overall design
+remains not fully constrained and the pre-existing HPS DDR calibration and
+pin-location warnings remain. Both controlled program runs (each loaded from
+a fresh FPGA configuration via Quartus Programmer, after writing and
+verifying the 88-byte RV64I program and sentinels through UIO) reached
+`STATUS=0x3` (`halted|released`), `HaltReason=3` (`Ebreak`), `halt_pc=0x48`,
+`mem64[0x400]=0x0000000000007f2a`, and `mem32[0x408]=0x00000123`. They do not
+claim general RV64I correctness or full timing closure.
