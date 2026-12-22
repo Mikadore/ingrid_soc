@@ -311,6 +311,7 @@ def project(root: Path) -> ProjectConfig:
         ),
         spade_tests=(
             ("test_ingrid_spade_core", "ingrid_spade_core"),
+            ("test_spade_core_reference", "ingrid_spade_core"),
             ("test_spade_alu", "ingrid_spade_alu_dut"),
             ("test_spade_regfile", "ingrid_spade_regfile_dut"),
             ("test_spade_decode", "ingrid_spade_decode_dut"),

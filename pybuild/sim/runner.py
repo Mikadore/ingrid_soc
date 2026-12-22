@@ -126,7 +126,12 @@ def run_dut(
         print(f"no test module mapped for DUT {dut!r}", file=sys.stderr)
         return 2
 
-    build_dir = project.root / str(project.sim.build_dir) / dut
+    # Several test modules can share one DUT (the Spade core runs the
+    # directed and the QEMU-reference suites). Key the simulator build
+    # directory on the module too, or concurrent Ninja edges would wipe and
+    # rebuild the same directory under each other.
+    dir_name = dut if test_module is None else f"{dut}__{test_module}"
+    build_dir = project.root / str(project.sim.build_dir) / dir_name
     # Simulator-generated files bake absolute paths; stale dirs break when
     # the tree moves (native vs container). Builds are cheap: wipe.
     shutil.rmtree(build_dir, ignore_errors=True)
