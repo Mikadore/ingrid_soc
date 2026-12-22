@@ -601,11 +601,11 @@ def _soc(
                      f"{{ {generate} && test -s {shq(str(qip))} && test -s {shq(str(sopc))}; }} "
                      f"|| {{ {remove_outputs}; exit 1; }}"),
             pool=POOL_QUARTUS,
-            # qsys-generate re-stamps every submodule on each run even when
-            # the design is unchanged; restat keeps these byproduct outputs
-            # from dirtying the simulation and bitstream edges when the
-            # content is identical.
-            restat=True,
+            # The command removes and recreates these outputs before running
+            # qsys-generate. Ninja's restat compares mtimes, not contents, so
+            # it cannot hide an unchanged-content regeneration here. Let
+            # downstream edges run when Qsys inputs change; normal repeat
+            # builds stay incremental through the content-stable Spade input.
         ))
         aliases.append(NinjaAlias("ghrd-generate", (str(qip), str(sopc))))
         aliases.append(NinjaAlias("platform-generate", (str(qip), str(sopc))))
@@ -1048,6 +1048,12 @@ def _tests(
     # and never join the smoke aliases: like the Spade suite they stay
     # explicit and license-gated.
     if project.sim.ip_tests:
+        # A generated HDL input only has a producer when the baseline Qsys
+        # edge is available. Keep this opt-in target blocked if either tool
+        # is missing so Ninja cannot advertise a clean-checkout test whose
+        # generated RAM source has no rule to make it.
+        generator_ready = (inv.resolve(ToolId.QSYS_GENERATE).found
+                           and inv.resolve(ToolId.SWIM).found)
         # Questa only: vendor sim models resolve from precompiled vendor
         # libraries, not from the repository source sets.
         tool = inv.resolve(ToolId.VSIM)
@@ -1059,6 +1065,14 @@ def _tests(
                                       "optional (license-gated) simulator for the vendor-IP cocotb suites")
             if b is not None:
                 ip_blockers.append(b)
+        if not generator_ready:
+            for tool_id, context in (
+                (ToolId.QSYS_GENERATE, "needed to generate the vendor-IP simulation HDL"),
+                (ToolId.SWIM, "needed by the Platform Designer generation edge"),
+            ):
+                b = _missing_tool_blocker(inv, tool_id, context)
+                if b is not None:
+                    ip_blockers.append(b)
 
         if not ip_blockers:
             for cfg in project.sim.ip_tests:
