@@ -45,6 +45,14 @@ const AccessWidth = enum(u8) {
     fn bytes(self: AccessWidth) usize {
         return @as(usize, @backingInt(self)) / 8;
     }
+
+    fn alignment(self: AccessWidth) usize {
+        return switch (self) {
+            .w8 => 1,
+            .w16 => 2,
+            .w32, .w64 => 4,
+        };
+    }
 };
 
 const BramLocation = struct {
@@ -613,12 +621,12 @@ fn cmdUioPlan(allocator: Allocator, io: Io, sysfs: Io.Dir, name: []const u8, map
     }
     w.print("\n", .{}) catch return 1;
     w.print("Physical map base: 0x{x}\n", .{plan.page_base}) catch return 1;
-    w.print("Device physical:   0x{x}..0x{x}\n", .{ plan.physical_start, plan.physicalEnd() }) catch return 1;
-    w.print("Size:              {d} bytes ({d} KiB)\n", .{ plan.usable_length, plan.usable_length / 1024 }) catch return 1;
+    w.print("Mappable range:    0x{x}..0x{x}\n", .{ plan.physical_start, plan.physicalEnd() }) catch return 1;
+    w.print("Mappable size:     {d} bytes ({d} KiB)\n", .{ plan.mappable_length, plan.mappable_length / 1024 }) catch return 1;
     w.print("Page size:         {d} bytes\n", .{page_size}) catch return 1;
     w.print("mmap file offset:  0x{x} (map index {d} x page size {d})\n", .{ plan.mmap_file_offset, map.index, page_size }) catch return 1;
     w.print("Sysfs map offset:  0x{x} (device-memory offset within its page; not the mmap file offset)\n", .{plan.sysfs_offset}) catch return 1;
-    w.print("Mapped length:     {d} bytes (usable from device base: {d} bytes)\n", .{ plan.mapped_length, plan.usable_length }) catch return 1;
+    w.print("Mapped length:     {d} bytes (mappable from device base: {d} bytes)\n", .{ plan.mapped_length, plan.mappable_length }) catch return 1;
     w.print("\n", .{}) catch return 1;
     w.print("Planned operations:\n", .{}) catch return 1;
     w.print("  1. Open /dev/uio{d} (requires root or the uio group)\n", .{device.index}) catch return 1;
@@ -626,8 +634,9 @@ fn cmdUioPlan(allocator: Allocator, io: Io, sysfs: Io.Dir, name: []const u8, map
     w.print("     with offset 0x{x} from /dev/uio{d}. The kernel's uio mmap uses the file\n", .{ plan.mmap_file_offset, device.index }) catch return 1;
     w.print("     offset as the map index, so map {d} is selected by offset {d} * page size.\n", .{ map.index, map.index }) catch return 1;
     w.print("     Do not pass the sysfs map `offset` value here.\n", .{}) catch return 1;
-    w.print("  3. Start device access at mapped + 0x{x} (sysfs map offset), for {d} bytes\n", .{ plan.sysfs_offset, plan.usable_length }) catch return 1;
-    w.print("     at physical 0x{x}..0x{x}\n", .{ plan.physical_start, plan.physicalEnd() }) catch return 1;
+    w.print("  3. Start device access at mapped + 0x{x} (sysfs map offset); exact resource size\n", .{plan.sysfs_offset}) catch return 1;
+    w.print("     must come from the component contract, not the possibly page-rounded map size.\n", .{}) catch return 1;
+    w.print("     Sysfs mappable range: 0x{x}..0x{x} ({d} bytes)\n", .{ plan.physical_start, plan.physicalEnd(), plan.mappable_length }) catch return 1;
     w.print("  4. munmap and close on exit\n", .{}) catch return 1;
     w.print("\n", .{}) catch return 1;
     w.print("NOTE: dry run only; no device access is performed.\n", .{}) catch return 1;
@@ -658,7 +667,7 @@ const OpenedBram = struct {
 /// onchip_memory2_0.s1 (128 KiB) behind mm_bridge_0.m0 at HPS physical
 /// 0xff220000..0xff23ffff.
 pub fn matchesGhrdBramPlan(plan: uio.MapPlan) bool {
-    return plan.physical_start == GHRD_BRAM_ADDR and plan.usable_length == GHRD_BRAM_SIZE;
+    return plan.physical_start == GHRD_BRAM_ADDR and plan.mappable_length == GHRD_BRAM_SIZE;
 }
 
 fn openBramMap(
@@ -681,7 +690,7 @@ fn openBramMap(
     const plan = try uio.planMap(map, page_size);
     if (!matchesGhrdBramPlan(plan)) return error.GhrdBramRangeMismatch;
 
-    var mapped = try uio.openMapIn(dev_root, device, location.map_index, page_size);
+    var mapped = try uio.openMapIn(dev_root, device, location.map_index, page_size, GHRD_BRAM_SIZE);
     errdefer mapped.deinit();
 
     return .{
@@ -781,11 +790,11 @@ fn cmdBramInfo(
         w.print("Map name: {s}\n", .{map.name}) catch return 1;
     }
     w.print("Physical range: 0x{x}..0x{x}\n", .{ plan.physical_start, plan.physicalEnd() }) catch return 1;
-    w.print("Size: {d} bytes ({d} KiB)\n", .{ plan.usable_length, plan.usable_length / 1024 }) catch return 1;
+    w.print("Size: {d} bytes ({d} KiB)\n", .{ opened.mapped.mmio.len, opened.mapped.mmio.len / 1024 }) catch return 1;
     w.print("Page size: {d} bytes\n", .{plan.page_size}) catch return 1;
     w.print("mmap file offset: 0x{x} (map index {d} x page size)\n", .{ plan.mmap_file_offset, map.index }) catch return 1;
     w.print("Sysfs map offset: 0x{x}\n", .{plan.sysfs_offset}) catch return 1;
-    w.print("Mapped length: {d} bytes; usable from device base: {d} bytes\n", .{ plan.mapped_length, plan.usable_length }) catch return 1;
+    w.print("Mapped length: {d} bytes; declared resource length: {d} bytes\n", .{ plan.mapped_length, opened.mapped.mmio.len }) catch return 1;
     w.print("GHRD BRAM range check: OK (0x{x}..0x{x})\n", .{ GHRD_BRAM_ADDR, GHRD_BRAM_END }) catch return 1;
     out.end() catch return 1;
     return 0;
@@ -878,6 +887,19 @@ fn cmdBramFill(
         return 1;
     };
     defer opened.deinit(allocator);
+
+    const start = std.math.cast(usize, req.offset) orelse {
+        reportAccessError(uio.UioError.AccessOutOfBounds);
+        return 1;
+    };
+    const total_bytes = std.math.mul(usize, req.count, req.width.bytes()) catch {
+        std.debug.print("Error: access length overflow\n", .{});
+        return 1;
+    };
+    opened.mapped.mmio.validateRange(start, total_bytes, req.width.alignment()) catch |err| {
+        reportAccessError(err);
+        return 1;
+    };
 
     var i: usize = 0;
     while (i < req.count) : (i += 1) {
@@ -1547,6 +1569,39 @@ test "cmdBramWrite and cmdBramRead access the mapped fixture" {
         dev_root,
         .{ .location = location, .offset = 0, .width = .w64, .count = 2, .value = 0x0123456789abcdef },
     ));
+}
+
+test "cmdBramFill rejects the whole range before writing anything" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try fixtureBramDevice(io, tmp.dir);
+    var dev_root_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const dev_root = try fixtureDevRoot(io, tmp.dir, &dev_root_buf);
+    const location = BramLocation{ .device = GHRD_BRAM_UIO_NAME, .map_index = 0 };
+    const last_word = GHRD_BRAM_SIZE - 4;
+    const sentinel: u32 = 0x13579bdf;
+
+    try testing.expectEqual(@as(u8, 0), cmdBramWrite(
+        testing.allocator,
+        io,
+        tmp.dir,
+        dev_root,
+        .{ .location = location, .offset = last_word, .width = .w32, .value = sentinel },
+    ));
+    try testing.expectEqual(@as(u8, 1), cmdBramFill(
+        testing.allocator,
+        io,
+        tmp.dir,
+        dev_root,
+        .{ .location = location, .offset = last_word, .width = .w32, .count = 2, .value = 0xdeadbeef },
+    ));
+
+    const file = try tmp.dir.openFile(io, "dev/uio0", .{});
+    defer file.close(io);
+    var bytes: [4]u8 = undefined;
+    _ = try file.readPositionalAll(io, &bytes, last_word);
+    try testing.expectEqualSlices(u8, &.{ 0xdf, 0x9b, 0x57, 0x13 }, &bytes);
 }
 
 test "cmdBramRead and cmdBramWrite reject bounds, alignment, and wrong maps" {

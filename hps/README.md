@@ -37,16 +37,20 @@ Planning separates the two offsets that UIO userspace commonly confuses:
   - `sysfs_offset` = sysfs `offset`
   - `physical_start` = `page_base + sysfs_offset`
   - `mapped_length` = sysfs `size` (mmap length)
-  - `usable_length` = `size - sysfs_offset`
+  - `mappable_length` = `size - sysfs_offset`; this may include page padding
+    beyond the hardware resource because UIO sysfs can report page-rounded
+    sizes
   - `mmap_file_offset` = `map_index * page_size`
 
 Mapping and cleanup:
 
-- `MappedMap.openPath(path, map, page_size)` opens the file read/write, mmaps
-  `mapped_length` bytes at `mmap_file_offset` with `MAP_SHARED`, and exposes
-  `mmio` starting at `mapping + sysfs_offset` for `usable_length` bytes.
-- `MappedMap.openMapIn(dev_root, device, map_index, page_size)` formats
-  `<dev_root>/uioN` (default `/dev/uioN` for `openUioMap`).
+- `MappedMap.openPath(path, map, page_size, resource_length)` opens the file
+  read/write, mmaps `mapped_length` bytes at `mmap_file_offset` with
+  `MAP_SHARED`, and exposes `mmio` starting at `mapping + sysfs_offset` for
+  exactly the caller-declared resource length. The length must be nonzero and
+  no larger than the sysfs-reported mappable extent.
+- `MappedMap.openMapIn(dev_root, device, map_index, page_size, resource_length)`
+  formats `<dev_root>/uioN` (default `/dev/uioN` for `openUioMap`).
 - `MappedMap.deinit()` unmaps and closes the descriptor; it is idempotent.
 - `--sysfs-root` / `INGRID_SYSFS_ROOT` and `--dev-root` /
   `INGRID_DEV_ROOT` select fixture roots for host tests.
@@ -56,10 +60,12 @@ MMIO access (`Mmio`):
 - Explicit volatile `read8/16/32/64` and `write8/16/32/64` methods perform
   direct bus-width loads/stores; ordinary memory copies (`memcpy`/slice
   assignment) are never used for device access.
-- Every access checks bounds against `usable_length` and alignment relative to
-  the mapped device base before touching memory. `8/16/32`-bit accesses
-  require their natural alignment; `64`-bit helpers require 4-byte alignment
-  because they are two 32-bit transactions.
+- Every access checks bounds against the declared resource length and
+  alignment relative to the mapped device base before touching memory.
+  `validateRange` checks a full byte range without accessing the device, so
+  callers can reject a bulk operation before making any writes. `8/16/32`-bit
+  accesses require their natural alignment; `64`-bit helpers require 4-byte
+  alignment because they are two 32-bit transactions.
 - `read64`/`write64` are deliberately **not atomic**: they issue two ordered
   32-bit accesses (little-endian: low word at `offset`, high at `offset + 4`)
   suitable for the 32-bit lightweight HPS bridge. Do not use them as a
@@ -162,14 +168,12 @@ build never writes an SD card or programs the FPGA.
 These steps require a board session and were **not** executed while preparing
 this change:
 
-1. Load the reviewed matching GHRD bitstream explicitly (for example through
-   Quartus Programmer/JTAG). The build does not program the FPGA.
-2. Update the board's boot artifacts with the newly built
+1. Update the board's boot artifacts with the newly built
    `socfpga_cyclone5_de10nano.dtb` and `boot.scr` (from
    `build/image/bootfiles/`) or flash the newly built image manually, then
    reboot. Check the serial/SSH console is reachable; this project does not
    reboot the board automatically.
-3. Verify the kernel command line contains the driver match parameter and the
+2. Verify the kernel command line contains the driver match parameter and the
    UIO binding exists:
 
    ```bash
@@ -182,26 +186,33 @@ this change:
    Expected: `uio_pdrv_genirq.of_id=uio_pdrv_genirq`, device name
    `ghrd-bram`, map addr `0x00000000ff220000`, size `0x20000`, offset `0x0`.
 
-4. Ensure the lightweight HPS-to-FPGA bridge is enabled for the loaded GHRD
-   (the existing `/dev/mem` bring-up helper can do this explicitly):
-
-   ```bash
-   ingrid-hps ghrd status
-   ingrid-hps ghrd bridge enable    # only with the matching GHRD loaded
-   ```
-
-5. Copy the cross-built binary over SSH and exercise the playground as root:
+3. Copy the cross-built binary to the board:
 
    ```bash
    scp build/hps/ingrid-hps de10nano:/tmp/ingrid-hps
    ssh de10nano chmod 0755 /tmp/ingrid-hps
-   ssh de10nano /tmp/ingrid-hps uio list
-   ssh de10nano /tmp/ingrid-hps uio show --device ghrd-bram
-   ssh de10nano /tmp/ingrid-hps bram info
-   ssh de10nano /tmp/ingrid-hps bram read --offset 0x0 --width 32 --count 4
-   ssh de10nano /tmp/ingrid-hps bram write --offset 0x0 --value 0x12345678
-   ssh de10nano /tmp/ingrid-hps bram read --offset 0x0 --width 64
-   ssh de10nano /tmp/ingrid-hps bram fill --offset 0x100 --count 4 --value 0xdeadbeef
+   ```
+
+4. Load the reviewed matching GHRD bitstream explicitly through Quartus
+   Programmer/JTAG. The build does not program the FPGA. Then enable the
+   lightweight bridge; this command checks the GHRD SYSID before it reports
+   success:
+
+   ```bash
+   ssh -t de10nano sudo /tmp/ingrid-hps ghrd bridge enable
+   ssh -t de10nano sudo /tmp/ingrid-hps ghrd status
+   ```
+
+5. Confirm the UIO map and exercise BRAM as root:
+
+   ```bash
+   ssh -t de10nano sudo /tmp/ingrid-hps uio list
+   ssh -t de10nano sudo /tmp/ingrid-hps uio show --device ghrd-bram
+   ssh -t de10nano sudo /tmp/ingrid-hps bram info
+   ssh -t de10nano sudo /tmp/ingrid-hps bram read --offset 0x0 --width 32 --count 4
+   ssh -t de10nano sudo /tmp/ingrid-hps bram write --offset 0x0 --value 0x12345678
+   ssh -t de10nano sudo /tmp/ingrid-hps bram read --offset 0x0 --width 64
+   ssh -t de10nano sudo /tmp/ingrid-hps bram fill --offset 0x100 --count 4 --value 0xdeadbeef
    ```
 
 Do not touch the BRAM until the GHRD is loaded and the bridge is enabled;

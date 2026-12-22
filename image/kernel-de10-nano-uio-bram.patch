@@ -19,16 +19,10 @@ UIO_IRQ_NONE.
 
 --- a/arch/arm/boot/dts/intel/socfpga/socfpga_cyclone5_de10nano.dts
 +++ b/arch/arm/boot/dts/intel/socfpga/socfpga_cyclone5_de10nano.dts
-@@ -31,6 +31,12 @@
- 			ranges = <0x00000000 0xff200000 0x00200000>;
- 			#address-cells = <1>;
- 			#size-cells = <1>;
+@@ -34,0 +35,6 @@
 +
 +			bram@20000 {
 +				compatible = "uio_pdrv_genirq";
 +				linux,uio-name = "ghrd-bram";
 +				reg = <0x00020000 0x00020000>;
 +			};
- 
- 			/*
- 			 * Here the devices will appear if an FPGA image is
