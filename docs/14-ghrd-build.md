@@ -11,14 +11,14 @@ The inputs in `platform/ghrd/` come from the reviewed working copy
 `soc_system.qsys` retains the existing HPS, clocks, reset, bridge, peripheral
 and interrupt configuration. It now also contains the user-configured
 dual-port 128 KiB on-chip RAM (`onchip_memory2_0`, 64-bit, single clock,
-one-cycle reads, `OLD_DATA`) and the connected inactive Spade shell:
+one-cycle reads, `OLD_DATA`) and the connected Spade core wrapper:
 
 - HPS path: `hps_0.h2f_lw_axi_master -> mm_bridge_0.s0` and
   `mm_bridge_0.m0 -> onchip_memory2_0.s1` at `0x00020000–0x0003ffff`.
 - Shell path: `ingrid_spade_core.avm -> onchip_memory2_0.s2`; the shell
   uses the `clk_0` clock/reset domain and its unused IRQ inputs are tied
-  low in the wrapper. The shell is connected but idle: it emits no Avalon
-  commands and is not a CPU implementation.
+  low in the wrapper. The new core MVP fetches from address zero and may
+  write RAM after reset; it has not been validated with this GHRD design.
 - `mm_bridge_0.m0 -> ILC.avalon_slave` (and the JTAG debug master mapping)
   is at `0x00006000–0x000060ff`, resolving the old `0x30000` mapping.
 
@@ -62,12 +62,12 @@ Python declares the input files in `build.py` and Ninja stages only those
 files, generates the system and compiles the Quartus project. The toolchain
 must be installed locally; the baseline does not require the external GHRD
 directory. Platform Designer component metadata and the wrapper for the
-inactive Spade shell are staged under
+Spade core are staged under
 `platform/ghrd/ip/ingrid_spade_core/`; the Swim-generated `build/spade.sv` is
 an input to the `platform-generate` edge. `soc` continues to mean the existing
 blinky smoke design. The future `ingrid-platform-generate` remains blocked
 pending Ingrid's own map, IRQs and wiring; this reference build does not
-resolve them. Connecting the idle shell also does not verify core execution,
+resolve them. Connecting the core does not verify core execution,
 program loading, or RAM behavior under a running core.
 
 The result includes `build/ghrd/soc_system.sopcinfo`, the Quartus reports
@@ -206,6 +206,5 @@ adds the base-DTB `bram@20000` node (`compatible = "uio_pdrv_genirq"`,
 6.18 has no configfs overlay endpoint, so no runtime overlay is assumed.
 Native Zig tests and the ARM cross-build pass; a board session is still
 required to rebuild/update the DTB and bootscript, confirm the UIO binding,
-and verify BRAM reads/writes. The idle Spade shell does not access RAM;
-once the core runs, concurrent HPS/core RAM access needs an explicit
-ownership policy.
+and verify BRAM reads/writes. The active core can access RAM; concurrent
+HPS/core RAM access needs an explicit ownership policy.

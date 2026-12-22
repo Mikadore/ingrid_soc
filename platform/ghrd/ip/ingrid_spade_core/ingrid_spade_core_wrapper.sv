@@ -1,5 +1,5 @@
-// Platform Designer wrapper for the inactive Spade Avalon-MM interface shell.
-// The shell is not a CPU implementation: it emits no Avalon commands.
+// Platform Designer wrapper for the sequential Spade core MVP.
+// The core fetches from address zero and can issue writes after reset.
 // The shell's `rst` input is active-high, matching clk_0.clk_reset.
 module ingrid_spade_core_wrapper (
     input  logic        clk,

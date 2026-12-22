@@ -1,35 +1,103 @@
-// Inactive Avalon-MM interface shell; this is not a core implementation.
-// See docs/12-spade-workspace.md for the candidate host profile.
+// Sequential RV64 core MVP. Unsupported system operations and faults halt.
 mod alu;
 mod common;
 mod decode;
 mod memory_unit;
 mod regfile;
 
+use std::rv::Rv;
+use ingrid_spade::alu::ingrid_alu;
+use ingrid_spade::common::{AluASource, AluBSource, BranchOp};
+use ingrid_spade::decode::{DecodedInstruction, InstructionKind};
+use ingrid_spade::memory_unit::{AvalonMasterMM, FetchRequest, DataRequest, ingrid_spade_memory};
+
+// Only one instruction is in flight: no speculation, pipeline, or caches.
+enum CoreState { FetchRequest, FetchResponse, Execute, DataRequest, DataResponse, Halt }
+
 #[no_mangle(all)]
 entity ingrid_spade_core(
-    clk: clock,
-    rst: bool,
-
-    avm_waitrequest: bool,
-    avm_readdata: uint<64>,
-    avm_readdatavalid: bool,
-
-    irq_software: bool,
-    irq_timer: bool,
-    irq_external: bool,
-
-    avm_address: inv uint<32>,
-    avm_read: inv bool,
-    avm_write: inv bool,
-    avm_writedata: inv uint<64>,
-    avm_byteenable: inv uint<8>,
+    clk: clock, rst: bool,
+    avm_waitrequest: bool, avm_readdata: uint<64>, avm_readdatavalid: bool,
+    irq_software: bool, irq_timer: bool, irq_external: bool,
+    avm_address: inv uint<32>, avm_read: inv bool, avm_write: inv bool,
+    avm_writedata: inv uint<64>, avm_byteenable: inv uint<8>,
 ) {
-    set avm_address = 0;
-    set avm_read = false;
-    set avm_write = false;
-
-    set avm_writedata = 0;
-    set avm_byteenable = 0;
-
+    decl next_state;
+    decl next_pc;
+    decl next_instruction;
+    reg(clk) state: CoreState reset(rst: CoreState::FetchRequest) = next_state;
+    reg(clk) pc: uint<64> reset(rst: 0) = next_pc;
+    reg(clk) instruction: uint<32> reset(rst: 0) = next_instruction;
+    let (fetching, awaiting_fetch, executing, requesting_data, awaiting_data) = match state {
+        CoreState::FetchRequest => (true, false, false, false, false),
+        CoreState::FetchResponse => (false, true, false, false, false),
+        CoreState::Execute => (false, false, true, false, false),
+        CoreState::DataRequest => (false, false, false, true, false),
+        CoreState::DataResponse => (false, false, false, false, true),
+        CoreState::Halt => (false, false, false, false, false),
+    };
+    // The fetched instruction remains registered until its operation completes.
+    let decoded = DecodedInstruction::decode(instruction);
+    decl writeback;
+    let (rs1, rs2) = inst regfile::regfile::<64>(clk:, rst:, rs1: decoded.rs1, rs2: decoded.rs2, wr: writeback);
+    let a = match decoded.alu_a { AluASource::PC => pc, AluASource::RS1 => rs1 };
+    let b = match decoded.alu_b { AluBSource::IMM => decoded.immediate, AluBSource::RS2 => rs2 };
+    let alu = inst ingrid_alu(op: decoded.alu_op, a:, b:);
+    // Branch comparisons use rs1/rs2, whereas the ALU selects PC + immediate.
+    let branch_taken = match decoded.branch_op {
+        BranchOp::Equal => rs1 == rs2, BranchOp::NotEqual => rs1 != rs2,
+        BranchOp::LessThanSigned => rs1.as_int() < rs2.as_int(),
+        BranchOp::GreaterOrEqualSigned => !(rs1.as_int() < rs2.as_int()),
+        BranchOp::LessThanUnsigned => rs1 < rs2,
+        BranchOp::GreaterOrEqualUnsigned => !(rs1 < rs2), _ => false,
+    };
+    let (is_alu, is_load, is_store, is_branch, is_jump, is_jalr, is_fence) = match decoded.kind {
+        InstructionKind::Alu => (true, false, false, false, false, false, false),
+        InstructionKind::Load => (false, true, false, false, false, false, false),
+        InstructionKind::Store => (false, false, true, false, false, false, false),
+        InstructionKind::Branch => (false, false, false, true, false, false, false),
+        InstructionKind::Jump => (false, false, false, false, true, false, false),
+        InstructionKind::JumpRegister => (false, false, false, false, false, true, false),
+        InstructionKind::Fence => (false, false, false, false, false, false, true),
+        _ => (false, false, false, false, false, false, false),
+    };
+    // Request ready acknowledges capture by the adapter, not bus completion.
+    let (fetch_ready, fetch_ready_inv) = port();
+    let (data_ready, data_ready_inv) = port();
+    // Keep RV64 arithmetic intact; never silently truncate a physical address.
+    let pc_in_range = (pc >> 32) == 0;
+    let data_in_range = (alu.result >> 32) == 0;
+    let fetch_request = Rv { _payload: if fetching && pc_in_range { Some(FetchRequest { address: trunc(pc) }) } else { None }, is_ready: fetch_ready_inv };
+    let data_request = Rv { _payload: if requesting_data && data_in_range { Some(DataRequest { address: trunc(alu.result), write_data: rs2, access_type: decoded.memory_op }) } else { None }, is_ready: data_ready_inv };
+    let avm = AvalonMasterMM { avm_waitrequest, avm_readdata, avm_readdatavalid, avm_address, avm_read, avm_write, avm_writedata, avm_byteenable };
+    let (fetch_response, data_response) = inst ingrid_spade_memory(clk:, rst:, avm:, fetch_req: fetch_request, data_req: data_request);
+    // The core accepts a response only in the matching wait state.
+    let fetched = fetch_response.with_readiness(awaiting_fetch);
+    let loaded = data_response.with_readiness(awaiting_data);
+    let fetch_done = match fetched { Some(_) => true, None => false };
+    let fetch_fault = match fetched { Some(r) => r.fault, None => false };
+    let data_done = match loaded { Some(_) => true, None => false };
+    let data_fault = match loaded { Some(r) => r.fault, None => false };
+    let load_value = match loaded { Some(r) => r.data, None => 0u64 };
+    let pc_plus_four: uint<64> = trunc(pc + 4u64);
+    // JALR clears bit zero as required by its instruction definition.
+    let jump_target = if is_jalr { alu.result & 0xfffffffffffffffeu64 } else { alu.result };
+    let next_instruction = match fetched { Some(r) => r.instruction, None => instruction };
+    let next_pc = if executing && (is_alu || is_fence) { pc_plus_four }
+        else if executing && is_branch { if branch_taken { alu.result } else { pc_plus_four } }
+        else if executing && (is_jump || is_jalr) { jump_target }
+        else if awaiting_data && data_done && !data_fault { pc_plus_four } else { pc };
+    // Loads write back only after a successful response; stores never do.
+    let writeback = if executing && is_alu { Some((decoded.rd, alu.result)) }
+        else if executing && (is_jump || is_jalr) { Some((decoded.rd, pc_plus_four)) }
+        else if awaiting_data && data_done && !data_fault && is_load { Some((decoded.rd, load_value)) } else { None };
+    // Unsupported system instructions and local faults halt until reset.
+    let next_state = match state {
+        CoreState::FetchRequest => if !pc_in_range { CoreState::Halt } else if fetch_ready { CoreState::FetchResponse } else { CoreState::FetchRequest },
+        CoreState::FetchResponse => if fetch_done { if fetch_fault { CoreState::Halt } else { CoreState::Execute } } else { CoreState::FetchResponse },
+        CoreState::Execute => if is_load || is_store { CoreState::DataRequest } else if is_alu || is_branch || is_jump || is_jalr || is_fence { CoreState::FetchRequest } else { CoreState::Halt },
+        CoreState::DataRequest => if !data_in_range { CoreState::Halt } else if data_ready { CoreState::DataResponse } else { CoreState::DataRequest },
+        CoreState::DataResponse => if data_done { if data_fault { CoreState::Halt } else { CoreState::FetchRequest } } else { CoreState::DataResponse },
+        CoreState::Halt => CoreState::Halt,
+    };
 }
