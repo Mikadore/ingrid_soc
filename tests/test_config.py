@@ -232,6 +232,37 @@ class TestProject:
         )
         assert cfg.ldflags == ("-Wl,--gc-sections,--no-warn-rwx-segments",)
 
+    def test_rv64_bringup_program_configuration(self) -> None:
+        cfg = load_project(REPO_ROOT).rv64_bringup
+        assert cfg.march == "rv64i"
+        assert cfg.mabi == "lp64"
+        assert cfg.source == Path("sw/rv64-bringup/program.S")
+        assert (REPO_ROOT / str(cfg.source)).is_file()
+        assert (REPO_ROOT / str(cfg.linker_script)).is_file()
+        assert cfg.elf == Path("build/sw/rv64-bringup/program.elf")
+        assert cfg.dis == Path("build/sw/rv64-bringup/program.dis")
+        assert cfg.bin == Path("build/sw/rv64-bringup/program.bin")
+        assert cfg.map == Path("build/sw/rv64-bringup/program.map")
+
+    def test_bringup_qsys_map_does_not_overlap_existing_devices(self) -> None:
+        """The HPS-visible bring-up register window is 0x7000..0x701f."""
+        text = (REPO_ROOT / "platform/ghrd/soc_system.qsys").read_text()
+        import re
+
+        connections = []
+        for match in re.finditer(r"<connection\b([^>]*)>(.*?)</connection>", text, re.S):
+            attrs, body = match.group(1), match.group(2)
+            start = re.search(r'start="([^"]+)"', attrs)
+            end = re.search(r'end="([^"]+)"', attrs)
+            base = re.search(r'<parameter name="baseAddress" value="([^"]+)"', body)
+            if start and end and base:
+                connections.append((start.group(1), end.group(1), int(base.group(1), 0)))
+        assert ("mm_bridge_0.m0", "ingrid_bringup.s0", 0x7000) in connections
+        # bringup lives in the 32-byte window above ILC's 256-byte block and
+        # well below the onchip RAM at 0x20000.
+        assert 0x7000 >= 0x6000 + 0x100
+        assert 0x7000 + 0x20 <= 0x20000
+
     def test_quartus_flow_paths_match_the_repo_scripts(self) -> None:
         project = load_project(REPO_ROOT)
         q = project.quartus

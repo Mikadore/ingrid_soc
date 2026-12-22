@@ -82,6 +82,26 @@ class TestGeneration:
         assert "sim/ref/qemu_reference.py" in content
         assert "sim/ref/rv64_programs.py" in content
 
+    def test_rv64_bringup_program_edges_and_firmware_alias(
+        self, fake_repo: Path, tool_env
+    ) -> None:
+        project = load_project(fake_repo)
+        result = graph_gen.generate(project, _inv(fake_repo, tool_env))
+        content = result.content
+        assert (
+            "build build/sw/rv64-bringup/program.elf build/sw/rv64-bringup/program.map: RV64_LINK"
+            in content
+        )
+        assert "-march=rv64i -mabi=lp64" in content
+        assert "-Wl,--no-relax" in content
+        assert "build/sw/rv64-bringup/program.dis: RV64_OBJDUMP" in content
+        assert "build/sw/rv64-bringup/program.bin: RV64_OBJCOPY" in content
+        fw_line = next(
+            ln for ln in content.splitlines() if ln.startswith("build firmware: phony")
+        )
+        assert "build/sw/rv64-bringup/program.bin" in fw_line
+        assert result.targets["rv64-bringup"].ready
+
     def test_quartus_uses_a_generated_flattened_spade_copy(
         self, fake_repo: Path, tool_env
     ) -> None:

@@ -187,6 +187,14 @@
          type = "boolean";
       }
    }
+   element ingrid_bringup
+   {
+      datum _sortIndex
+      {
+         value = "17";
+         type = "int";
+      }
+   }
    element ingrid_spade_core
    {
       datum _sortIndex
@@ -1224,6 +1232,7 @@
   <parameter name="PLI_PORT" value="50000" />
   <parameter name="USE_PLI" value="0" />
  </module>
+ <module name="ingrid_bringup" kind="ingrid_bringup" version="1.0" enabled="1" />
  <module
    name="ingrid_spade_core"
    kind="ingrid_spade_core"
@@ -1365,6 +1374,15 @@
   <parameter name="baseAddress" value="0x1000" />
   <parameter name="defaultConnection" value="false" />
  </connection>
+ <connection
+   kind="avalon"
+   version="25.1"
+   start="mm_bridge_0.m0"
+   end="ingrid_bringup.s0">
+  <parameter name="arbitrationPriority" value="1" />
+  <parameter name="baseAddress" value="0x7000" />
+  <parameter name="defaultConnection" value="false" />
+ </connection>
  <connection kind="avalon" version="25.1" start="mm_bridge_0.m0" end="led_pio.s1">
   <parameter name="arbitrationPriority" value="1" />
   <parameter name="baseAddress" value="0x3000" />
@@ -1494,8 +1512,8 @@
  <connection
    kind="clock"
    version="25.1"
-   start="core_pll.outclk0"
-   end="ingrid_spade_core.clk" />
+   start="clk_0.clk"
+   end="ingrid_bringup.clk" />
  <connection
    kind="clock"
    version="25.1"
@@ -1526,12 +1544,39 @@
    kind="clock"
    version="25.1"
    start="core_pll.outclk0"
+   end="ingrid_spade_core.clk" />
+ <connection
+   kind="clock"
+   version="25.1"
+   start="core_pll.outclk0"
    end="core_reset_controller.clk" />
+ <connection
+   kind="conduit"
+   version="25.1"
+   start="ingrid_bringup.control"
+   end="ingrid_spade_core.control">
+  <parameter name="endPort" value="" />
+  <parameter name="endPortLSB" value="0" />
+  <parameter name="startPort" value="" />
+  <parameter name="startPortLSB" value="0" />
+  <parameter name="width" value="0" />
+ </connection>
  <connection
    kind="conduit"
    version="25.1"
    start="core_pll.locked"
    end="core_pll_reset_from_locked_signal.locked">
+  <parameter name="endPort" value="" />
+  <parameter name="endPortLSB" value="0" />
+  <parameter name="startPort" value="" />
+  <parameter name="startPortLSB" value="0" />
+  <parameter name="width" value="0" />
+ </connection>
+ <connection
+   kind="conduit"
+   version="25.1"
+   start="ingrid_spade_core.status"
+   end="ingrid_bringup.status">
   <parameter name="endPort" value="" />
   <parameter name="endPortLSB" value="0" />
   <parameter name="startPort" value="" />
@@ -1616,13 +1661,13 @@
  <connection
    kind="reset"
    version="25.1"
-   start="core_reset_controller.reset_out"
-   end="ingrid_spade_core.reset" />
+   start="clk_0.clk_reset"
+   end="core_pll.reset" />
  <connection
    kind="reset"
    version="25.1"
    start="clk_0.clk_reset"
-   end="core_pll.reset" />
+   end="ingrid_bringup.reset" />
  <connection
    kind="reset"
    version="25.1"
@@ -1634,6 +1679,11 @@
    start="clk_0.clk_reset"
    end="core_reset_controller.reset_in0" />
  <connection kind="reset" version="25.1" start="clk_0.clk_reset" end="ILC.reset_n" />
+ <connection
+   kind="reset"
+   version="25.1"
+   start="core_reset_controller.reset_out"
+   end="ingrid_spade_core.reset" />
  <connection
    kind="reset"
    version="25.1"

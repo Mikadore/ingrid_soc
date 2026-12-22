@@ -56,6 +56,7 @@ ALIAS_LINT = "lint"
 ALIAS_BITSTREAM = "bitstream"
 ALIAS_RBF = "rbf"
 ALIAS_HELLO = "hello"
+ALIAS_RV64_BRINGUP = "rv64-bringup"
 ALIAS_HPS = "hps"
 ALIAS_TEST_HPS = "test-hps-zig"
 ALIAS_TEST_SMOKE_VERILATOR = "test-smoke-verilator"
@@ -211,6 +212,91 @@ def _firmware(
                 description="RV32I bare-metal hello (elf/dis/bin/hex)",
                 ready=False,
                 outputs=tuple(str(p) for p in (cfg.elf, cfg.dis, cfg.bin, cfg.hex)),
+                blockers=tuple(hello_blockers),
+            )
+        )
+
+    # RV64I bring-up program linked at byte address 0 (same pinned toolchain).
+    rv_cfg = project.rv64_bringup
+    if gcc.found and objcopy is not None and objdump is not None and not hello_blockers:
+        cc = [
+            str(gcc.path),
+            f"-march={rv_cfg.march}",
+            f"-mabi={rv_cfg.mabi}",
+            *rv_cfg.cflags,
+        ]
+        edges.append(
+            NinjaEdge(
+                rule="RV64_LINK",
+                outputs=(rv_cfg.elf, rv_cfg.map),
+                inputs=(rv_cfg.source, rv_cfg.linker_script),
+                command=shjoin(
+                    [
+                        *cc,
+                        "-T",
+                        str(rv_cfg.linker_script),
+                        *rv_cfg.ldflags,
+                        f"-Wl,-Map={rv_cfg.map}",
+                        str(rv_cfg.source),
+                        "-o",
+                        str(rv_cfg.elf),
+                    ]
+                ),
+                description=f"RV64I link {rv_cfg.elf} (linked at 0)",
+            )
+        )
+        edges.append(
+            NinjaEdge(
+                rule="RV64_OBJDUMP",
+                outputs=(rv_cfg.dis,),
+                inputs=(rv_cfg.elf,),
+                command=(
+                    f"{shjoin([str(objdump), '-d', '-M', 'no-aliases', str(rv_cfg.elf)])} "
+                    f"> {shq(str(rv_cfg.dis))}"
+                ),
+                description=f"RV64I disassemble {rv_cfg.dis}",
+            )
+        )
+        edges.append(
+            NinjaEdge(
+                rule="RV64_OBJCOPY",
+                outputs=(rv_cfg.bin,),
+                inputs=(rv_cfg.elf,),
+                command=shjoin(
+                    [str(objcopy), "-O", "binary", str(rv_cfg.elf), str(rv_cfg.bin)]
+                ),
+                description=f"RV64I raw image {rv_cfg.bin}",
+            )
+        )
+        aliases.append(
+            NinjaAlias(
+                ALIAS_RV64_BRINGUP,
+                (str(rv_cfg.elf), str(rv_cfg.dis), str(rv_cfg.bin), str(rv_cfg.map)),
+            )
+        )
+        results.append(
+            TargetResult(
+                name=ALIAS_RV64_BRINGUP,
+                group=TargetId.FIRMWARE,
+                description="RV64I bare-metal bring-up program (ELF/dis/binary/map at address 0)",
+                ready=True,
+                outputs=(str(rv_cfg.elf), str(rv_cfg.dis), str(rv_cfg.bin), str(rv_cfg.map)),
+                ninja_target=ALIAS_RV64_BRINGUP,
+            )
+        )
+    else:
+        results.append(
+            TargetResult(
+                name=ALIAS_RV64_BRINGUP,
+                group=TargetId.FIRMWARE,
+                description="RV64I bare-metal bring-up program (ELF/dis/binary/map at address 0)",
+                ready=False,
+                outputs=(
+                    str(rv_cfg.elf),
+                    str(rv_cfg.dis),
+                    str(rv_cfg.bin),
+                    str(rv_cfg.map),
+                ),
                 blockers=tuple(hello_blockers),
             )
         )
@@ -1844,6 +1930,9 @@ _RULES: tuple[NinjaRule, ...] = (
     NinjaRule("RV32_LINK", "RV32 link $out"),
     NinjaRule("RV32_OBJDUMP", "RV32 disassemble $out"),
     NinjaRule("RV32_OBJCOPY", "RV32 raw image $out"),
+    NinjaRule("RV64_LINK", "RV64I link $out"),
+    NinjaRule("RV64_OBJDUMP", "RV64I disassemble $out"),
+    NinjaRule("RV64_OBJCOPY", "RV64I raw image $out"),
     NinjaRule("BIN2HEX", "$$readmemh image $out"),
     NinjaRule("ZIG_BUILD_EXE", "zig cross-build $out"),
     NinjaRule("ZIG_TEST", "zig native HPS tests $out"),

@@ -81,12 +81,17 @@ proc elaborate {} {
     # docs/12-spade-workspace.md). Plain conduits: they may stay unconnected
     # in the saved system until a consumer (LED, GPIO, HPS bridge) is agreed.
     add_interface status conduit end
-    set_interface_property status associatedClock clk
-    set_interface_property status associatedReset reset
     set_interface_property status ENABLED true
     add_interface_port status halt halt Output 1
     add_interface_port status halt_reason halt_reason Output 3
     add_interface_port status halt_pc halt_pc Output 64
+    add_interface_port status core_released core_released Output 1
+
+    # Sticky release request from the HPS-facing bring-up register block.
+    # It is asynchronous to clk and synchronized inside the wrapper.
+    add_interface control conduit end
+    set_interface_property control ENABLED true
+    add_interface_port control core_release core_release Input 1
 
     add_interface debug conduit end
     set_interface_property debug associatedClock clk
