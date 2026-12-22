@@ -1,6 +1,8 @@
 // Inactive Avalon-MM interface shell; this is not a core implementation.
 // See docs/12-spade-workspace.md for the candidate host profile.
 mod alu;
+mod common;
+mod decode;
 mod regfile;
 
 #[no_mangle(all)]
