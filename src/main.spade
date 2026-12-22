@@ -1,4 +1,38 @@
-// Sequential RV64 core MVP. Unsupported system operations and faults halt.
+// Sequential RV64I core. Halt-on-fault execution environment: the core never
+// raises architectural traps; a faulting instruction is abandoned with none of
+// its side effects and the core stops with halt/halt_reason/halt_pc set.
+//
+// Completion contract: an instruction commits its register write and its
+// next-PC update together, and only if everything it needs is servable:
+//
+//   * the instruction must decode to an implemented, unprivileged RV64I
+//     operation (no CSRs, no M-extension, no FENCE.I, no privileged code);
+//   * for a taken branch or a jump, the target must be 4-byte aligned and
+//     inside the 32-bit physical address space. A bad target is detected on
+//     the jump/branch itself: the link register is NOT written and the PC is
+//     NOT changed (the old MVP wrote the link first and faulted on the
+//     following fetch);
+//   * the next sequential fetch address (PC + 4) must also be servable, so an
+//     instruction never commits at a PC from which the core could not
+//     continue;
+//   * for loads and stores, the translated data address must be naturally
+//     aligned for its access size and inside the physical address space.
+//
+// On any violation the core enters Halt with the reason latched and PC held
+// at the faulting instruction. ECALL and EBREAK stop the machine the same way
+// (with their own reasons) so an outer execution environment can inspect
+// HaltReason/HaltPC; they do not trap. MRET, CSR operations, FENCE.I, WFI and
+// any other unsupported encoding stop with IllegalInstruction.
+//
+// FENCE (funct3=0) completes like a plain instruction with no bus traffic.
+// This core issues at most one Avalon command at a time and waits for its
+// response before anything else, so there is no reordering for FENCE to
+// enforce: command acceptance on the bus is itself the commit point, and
+// reads are only consumed after the bus delivered them. The guarantee is
+// therefore "all commands before the FENCE have been accepted and
+// responded to on the same Avalon interface before any later command".
+// Anything stronger (peripheral FIFO draining, interrupt ordering) depends
+// on the endpoint and is not claimed here.
 mod alu;
 mod common;
 mod decode;
@@ -7,7 +41,7 @@ mod regfile;
 
 use std::rv::Rv;
 use ingrid_spade::alu::ingrid_alu;
-use ingrid_spade::common::{AluASource, AluBSource, BranchOp};
+use ingrid_spade::common::{AluASource, AluBSource, BranchOp, HaltReason, SystemOp};
 use ingrid_spade::decode::{DecodedInstruction, InstructionKind};
 use ingrid_spade::memory_unit::{AvalonMasterMM, FetchRequest, DataRequest, ingrid_spade_memory};
 
@@ -18,16 +52,28 @@ enum CoreState { FetchRequest, FetchResponse, Execute, DataRequest, DataResponse
 entity ingrid_spade_core(
     clk: clock, rst: bool,
     avm_waitrequest: bool, avm_readdata: uint<64>, avm_readdatavalid: bool,
+    // Reserved for a future interrupt contract; currently ignored.
     irq_software: bool, irq_timer: bool, irq_external: bool,
+    // Debug observation: dbg_value reads the architectural register selected
+    // by dbg_addr every cycle (x0 reads as zero).
+    dbg_addr: uint<5>,
     avm_address: inv uint<32>, avm_read: inv bool, avm_write: inv bool,
     avm_writedata: inv uint<64>, avm_byteenable: inv uint<8>,
+    // Status: set when the core stopped. See HaltReason in common.spade and
+    // the completion contract in the header comment. halt_pc is the PC of the
+    // instruction that faulted (or, for ECALL/EBREAK, the instruction that
+    // stopped the machine).
+    halt: inv bool, halt_reason: inv HaltReason, halt_pc: inv uint<64>,
+    dbg_value: inv uint<64>,
 ) {
     decl next_state;
     decl next_pc;
     decl next_instruction;
+    decl next_halt_reason;
     reg(clk) state: CoreState reset(rst: CoreState::FetchRequest) = next_state;
     reg(clk) pc: uint<64> reset(rst: 0) = next_pc;
     reg(clk) instruction: uint<32> reset(rst: 0) = next_instruction;
+    reg(clk) latched_reason: HaltReason reset(rst: HaltReason::None) = next_halt_reason;
     let (fetching, awaiting_fetch, executing, requesting_data, awaiting_data) = match state {
         CoreState::FetchRequest => (true, false, false, false, false),
         CoreState::FetchResponse => (false, true, false, false, false),
@@ -39,7 +85,7 @@ entity ingrid_spade_core(
     // The fetched instruction remains registered until its operation completes.
     let decoded = DecodedInstruction::decode(instruction);
     decl writeback;
-    let (rs1, rs2) = inst regfile::regfile::<64>(clk:, rst:, rs1: decoded.rs1, rs2: decoded.rs2, wr: writeback);
+    let (rs1, rs2, dbg_read) = inst regfile::regfile::<64>(clk:, rst:, rs1: decoded.rs1, rs2: decoded.rs2, dbg: dbg_addr, wr: writeback);
     let a = match decoded.alu_a { AluASource::PC => pc, AluASource::RS1 => rs1 };
     let b = match decoded.alu_b { AluBSource::IMM => decoded.immediate, AluBSource::RS2 => rs2 };
     let alu = inst ingrid_alu(op: decoded.alu_op, a:, b:);
@@ -51,15 +97,17 @@ entity ingrid_spade_core(
         BranchOp::LessThanUnsigned => rs1 < rs2,
         BranchOp::GreaterOrEqualUnsigned => !(rs1 < rs2), _ => false,
     };
-    let (is_alu, is_load, is_store, is_branch, is_jump, is_jalr, is_fence) = match decoded.kind {
-        InstructionKind::Alu => (true, false, false, false, false, false, false),
-        InstructionKind::Load => (false, true, false, false, false, false, false),
-        InstructionKind::Store => (false, false, true, false, false, false, false),
-        InstructionKind::Branch => (false, false, false, true, false, false, false),
-        InstructionKind::Jump => (false, false, false, false, true, false, false),
-        InstructionKind::JumpRegister => (false, false, false, false, false, true, false),
-        InstructionKind::Fence => (false, false, false, false, false, false, true),
-        _ => (false, false, false, false, false, false, false),
+    let (is_illegal, is_alu, is_load, is_store, is_branch, is_jump, is_jalr, is_fence, is_system) = match decoded.kind {
+        InstructionKind::Illegal => (true, false, false, false, false, false, false, false, false),
+        InstructionKind::Alu => (false, true, false, false, false, false, false, false, false),
+        InstructionKind::Load => (false, false, true, false, false, false, false, false, false),
+        InstructionKind::Store => (false, false, false, true, false, false, false, false, false),
+        InstructionKind::Branch => (false, false, false, false, true, false, false, false, false),
+        InstructionKind::Jump => (false, false, false, false, false, true, false, false, false),
+        InstructionKind::JumpRegister => (false, false, false, false, false, false, true, false, false),
+        InstructionKind::Fence => (false, false, false, false, false, false, false, true, false),
+        InstructionKind::System => (false, false, false, false, false, false, false, false, true),
+        _ => (true, false, false, false, false, false, false, false, false),
     };
     // Request ready acknowledges capture by the adapter, not bus completion.
     let (fetch_ready, fetch_ready_inv) = port();
@@ -79,25 +127,70 @@ entity ingrid_spade_core(
     let data_done = match loaded { Some(_) => true, None => false };
     let data_fault = match loaded { Some(r) => r.fault, None => false };
     let load_value = match loaded { Some(r) => r.data, None => 0u64 };
-    let pc_plus_four: uint<64> = trunc(pc + 4u64);
+    // Link values stay full 64-bit RV64 values; only fetch/data *addresses*
+    // are constrained to the 32-bit physical bus. Spade adds with a carry,
+    // so keep the sum wide for the range check and truncate for the register
+    // value (no wrap is possible for pc < 2^32).
+    let pc_sum: uint<65> = pc + 4u64;
+    let pc_plus_four: uint<64> = trunc(pc_sum);
     // JALR clears bit zero as required by its instruction definition.
-    let jump_target = if is_jalr { alu.result & 0xfffffffffffffffeu64 } else { alu.result };
+    let target: uint<64> = if is_jalr { alu.result & 0xfffffffffffffffeu64 } else { alu.result };
+    // A servable instruction address is 4-byte aligned (RV64I has no C
+    // extension) and inside the 32-bit physical address space.
+    let target_ok = ((target >> 32) == 0) && ((target & 3u64) == 0);
+    // The next sequential instruction must be servable too: an instruction
+    // never commits at a PC from which the core could not continue.
+    let seq_ok = (pc_sum >> 32) == 0;
+    let is_jump_or_jalr = is_jump || is_jalr;
+    let needs_seq_next = is_alu || is_fence || is_load || is_store || (is_branch && !branch_taken);
+    // Precise faults at execute: nothing commits, the PC does not move.
+    let execute_faulting = executing && (
+        is_illegal
+        || is_system
+        || ((is_branch && branch_taken) || is_jump_or_jalr) && !target_ok
+        || needs_seq_next && !seq_ok
+    );
+    let execute_reason = if is_illegal || is_system {
+        if is_system { match decoded.system_op {
+            SystemOp::Ecall => HaltReason::Ecall,
+            SystemOp::Ebreak => HaltReason::Ebreak,
+            _ => HaltReason::IllegalInstruction, // MRET and CSRs are unsupported
+        } } else { HaltReason::IllegalInstruction }
+    } else if (is_branch && branch_taken) || is_jump_or_jalr { HaltReason::TargetFault }
+    else { HaltReason::NextPcFault };
     let next_instruction = match fetched { Some(r) => r.instruction, None => instruction };
-    let next_pc = if executing && (is_alu || is_fence) { pc_plus_four }
-        else if executing && is_branch { if branch_taken { alu.result } else { pc_plus_four } }
-        else if executing && (is_jump || is_jalr) { jump_target }
-        else if awaiting_data && data_done && !data_fault { pc_plus_four } else { pc };
+    let next_pc = if executing && execute_faulting { pc }
+        else if executing && is_jump_or_jalr { target }
+        else if executing && is_branch && branch_taken { alu.result }
+        // Untaken branches and completing ALU/FENCE instructions advance
+        // immediately; loads and stores advance when their data completes.
+        else if executing && (is_alu || is_fence || is_branch) { pc_plus_four }
+        else if awaiting_data && data_done && !data_fault { pc_plus_four }
+        else { pc };
     // Loads write back only after a successful response; stores never do.
-    let writeback = if executing && is_alu { Some((decoded.rd, alu.result)) }
-        else if executing && (is_jump || is_jalr) { Some((decoded.rd, pc_plus_four)) }
+    let writeback = if executing && execute_faulting { None }
+        else if executing && is_alu { Some((decoded.rd, alu.result)) }
+        else if executing && is_jump_or_jalr { Some((decoded.rd, pc_plus_four)) }
         else if awaiting_data && data_done && !data_fault && is_load { Some((decoded.rd, load_value)) } else { None };
     // Unsupported system instructions and local faults halt until reset.
     let next_state = match state {
         CoreState::FetchRequest => if !pc_in_range { CoreState::Halt } else if fetch_ready { CoreState::FetchResponse } else { CoreState::FetchRequest },
         CoreState::FetchResponse => if fetch_done { if fetch_fault { CoreState::Halt } else { CoreState::Execute } } else { CoreState::FetchResponse },
-        CoreState::Execute => if is_load || is_store { CoreState::DataRequest } else if is_alu || is_branch || is_jump || is_jalr || is_fence { CoreState::FetchRequest } else { CoreState::Halt },
+        CoreState::Execute => if execute_faulting { CoreState::Halt } else if is_load || is_store { CoreState::DataRequest } else { CoreState::FetchRequest },
         CoreState::DataRequest => if !data_in_range { CoreState::Halt } else if data_ready { CoreState::DataResponse } else { CoreState::DataRequest },
         CoreState::DataResponse => if data_done { if data_fault { CoreState::Halt } else { CoreState::FetchRequest } } else { CoreState::DataResponse },
         CoreState::Halt => CoreState::Halt,
     };
+    let halted = match state { CoreState::Halt => true, _ => false };
+    let next_state_halts = match next_state { CoreState::Halt => true, _ => false };
+    let next_halt_reason = if !next_state_halts { HaltReason::None }
+        else if halted { latched_reason } // stay latched
+        else if executing { execute_reason }
+        else if awaiting_fetch { HaltReason::FetchFault }
+        else if awaiting_data || requesting_data { HaltReason::AddressFault }
+        else { HaltReason::FetchFault };
+    set halt = halted;
+    set halt_reason = latched_reason;
+    set halt_pc = pc;
+    set dbg_value = dbg_read;
 }

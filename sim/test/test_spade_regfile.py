@@ -1,4 +1,4 @@
-"""Synchronous write and dual asynchronous read checks for the Spade regfile."""
+"""Synchronous write and asynchronous read checks for the Spade regfile."""
 
 import cocotb
 from cocotb.clock import Clock
@@ -14,9 +14,10 @@ async def tick(dut) -> None:
     await Timer(1, unit="ns")
 
 
-async def check_reads(dut, model: list[int], rs1: int, rs2: int) -> None:
+async def check_reads(dut, model: list[int], rs1: int, rs2: int, dbg: int = 0) -> None:
     dut.rs1.value = rs1
     dut.rs2.value = rs2
+    dut.dbg_addr.value = dbg
     await Timer(1, unit="ns")
     assert int(dut.rs1_data.value) == model[rs1], (
         f"rs1={rs1}: got {int(dut.rs1_data.value):#018x}, "
@@ -34,6 +35,7 @@ async def reset_write_zero_register_and_dual_read_ports(dut):
     dut.rst.value = 1
     dut.rs1.value = 0
     dut.rs2.value = 0
+    dut.dbg_addr.value = 0
     dut.wr_valid.value = 0
     dut.wr_rd.value = 0
     dut.wr_data.value = 0
@@ -54,10 +56,12 @@ async def reset_write_zero_register_and_dual_read_ports(dut):
         dut.wr_data.value = value
         dut.rs1.value = rd
         dut.rs2.value = (rd - 1) & 0x1F
+        dut.dbg_addr.value = rd
         await tick(dut)
         model[rd] = value
         assert int(dut.rs1_data.value) == value, f"write to x{rd} was not visible"
         assert int(dut.rs2_data.value) == model[(rd - 1) & 0x1F]
+        assert int(dut.dbg_data.value) == value, f"dbg read of x{rd} was not visible"
 
     dut.wr_valid.value = 0
     await check_reads(dut, model, 31, 7)
