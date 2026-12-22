@@ -37,6 +37,16 @@ implementation must match the host's clock, width, byte-enable, latency, and
 collision contract; no RAM implementation is mandated by this interface.
 With the current shell, `avm_read` and `avm_write` are always low.
 
+The DE10-Nano GHRD baseline now instantiates the shell through a small
+Platform Designer wrapper (`platform/ghrd/ip/ingrid_spade_core/`). The
+component metadata exposes `clk`, active-high `reset`, and the `avm`
+Avalon-MM master; the wrapper ties `irq_software`, `irq_timer`, and
+`irq_external` low. In the saved system the master connects to
+`onchip_memory2_0.s2`, the shell is clocked/reset by `clk_0`, and the HPS
+path remains `mm_bridge_0.m0 -> onchip_memory2_0.s1`. The shell is connected
+but idle: this integration checks component generation and wiring only and
+does not verify core execution.
+
 ## Project layout
 
 ```text
@@ -120,4 +130,6 @@ cleanup: the next ingrid command regenerates `build/build.ninja` from
 expected Avalon-MM ports and keeps commands and payloads idle. A passing
 test confirms the Spade-to-SystemVerilog, Bender-to-Cocotb integration
 and the shell's port contract. The RAM wrapper's Cocotb suite exercises
-actual memory transactions independently of the idle shell.
+actual memory transactions independently of the idle shell. In the GHRD
+Platform Designer system the shell is connected to RAM port `s2` but remains
+idle; this does not verify core execution.

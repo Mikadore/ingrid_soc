@@ -8,15 +8,26 @@ It is a reference baseline, not the finished Ingrid shell.
 
 The inputs in `platform/ghrd/` come from the reviewed working copy
 `ghrd-ignore-partitions-test-2026-12-19-ingrid-working-copy`. The saved
-`soc_system.qsys` is unchanged (SHA-256
-`fa6c63977af499238e3bb44c27f04dcf8477882b6c2db0eef49c56ae436c640c`).
-It contains the existing HPS, clocks, reset, bridge, peripheral and interrupt
-configuration. The QSF and top-level are derived from the Terasic DE10-Nano
-GHRD; the debounce source retains its Altera license notice. Generated vendor
-files and the external GHRD's compilation databases are not checked in.
-The supplied GHRD copy did not include a general redistribution license; the
-applicable terms for the imported Terasic and Altera sources have not been
-independently established.
+`soc_system.qsys` retains the existing HPS, clocks, reset, bridge, peripheral
+and interrupt configuration. It now also contains the user-configured
+dual-port 128 KiB on-chip RAM (`onchip_memory2_0`, 64-bit, single clock,
+one-cycle reads, `OLD_DATA`) and the connected inactive Spade shell:
+
+- HPS path: `hps_0.h2f_lw_axi_master -> mm_bridge_0.s0` and
+  `mm_bridge_0.m0 -> onchip_memory2_0.s1` at `0x00020000–0x0003ffff`.
+- Shell path: `ingrid_spade_core.avm -> onchip_memory2_0.s2`; the shell
+  uses the `clk_0` clock/reset domain and its unused IRQ inputs are tied
+  low in the wrapper. The shell is connected but idle: it emits no Avalon
+  commands and is not a CPU implementation.
+- `mm_bridge_0.m0 -> ILC.avalon_slave` (and the JTAG debug master mapping)
+  is at `0x00006000–0x000060ff`, resolving the old `0x30000` mapping.
+
+The QSF and top-level are derived from the Terasic DE10-Nano GHRD; the
+debounce source retains its Altera license notice. Generated vendor files and
+the external GHRD's compilation databases are not checked in. The supplied
+GHRD copy did not include a general redistribution license; the applicable
+terms for the imported Terasic and Altera sources have not been independently
+established.
 
 The QSF now explicitly registers the top-level HDL and removes the dangling
 `intr_capturer.v` entry, which did not exist in the reviewed copy. The
@@ -39,9 +50,14 @@ ninja -f build/build.ninja ghrd-rbf            # optional SOF to RBF conversion
 Python declares the input files in `build.py` and Ninja stages only those
 files, generates the system and compiles the Quartus project. The toolchain
 must be installed locally; the baseline does not require the external GHRD
-directory. `soc` continues to mean the existing blinky smoke design. The
-future `ingrid-platform-generate` remains blocked pending Ingrid's own map,
-IRQs and wiring; this reference build does not resolve them.
+directory. Platform Designer component metadata and the wrapper for the
+inactive Spade shell are staged under
+`platform/ghrd/ip/ingrid_spade_core/`; the Swim-generated `build/spade.sv` is
+an input to the `platform-generate` edge. `soc` continues to mean the existing
+blinky smoke design. The future `ingrid-platform-generate` remains blocked
+pending Ingrid's own map, IRQs and wiring; this reference build does not
+resolve them. Connecting the idle shell also does not verify core execution,
+program loading, or RAM behavior under a running core.
 
 The result includes `build/ghrd/soc_system.sopcinfo`, the Quartus reports
 under `build/ghrd/output_files/`, and HPS handoff under

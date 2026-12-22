@@ -351,6 +351,7 @@ def _soc(
     quartus_cpf = inv.resolve(ToolId.QUARTUS_CPF)
     qsys_script = inv.resolve(ToolId.QSYS_SCRIPT)
     qsys_generate = inv.resolve(ToolId.QSYS_GENERATE)
+    swim = inv.resolve(ToolId.SWIM)
 
     # --- lint (Verilator) ------------------------------------------------
     lint_stamps = {name: _P(f"build/lint/{name}.ok") for name in project.lint_filesets}
@@ -535,7 +536,8 @@ def _soc(
     sof = bd / "output_files" / f"{pd.baseline_project}.sof"
     staged_sources = tuple(bd / source.relative_to(pd.baseline_source_dir)
                            for source in pd.baseline_sources)
-    if qsys_generate.found:
+    spade_verilog = project.spade.generated_verilog
+    if qsys_generate.found and swim.found:
         # Stage only declared sources, not arbitrary local files or stale vendor outputs.
         stage_parts = []
         for source in pd.baseline_sources:
@@ -546,7 +548,8 @@ def _soc(
         generate = shjoin([str(qsys_generate.path), str(bd / f"{pd.baseline_system}.qsys"), "--synthesis=VERILOG"])
         remove_outputs = f"rm -f {shq(str(qip))} {shq(str(sopc))}"
         edges.append(NinjaEdge(
-            rule="QSYS_BASELINE", outputs=(qip, sopc, *staged_sources), inputs=pd.baseline_sources,
+            rule="QSYS_BASELINE", outputs=(qip, sopc, *staged_sources),
+            inputs=(*pd.baseline_sources, spade_verilog),
             command=(f"{stage} && {remove_outputs} && "
                      f"{{ {generate} && test -s {shq(str(qip))} && test -s {shq(str(sopc))}; }} "
                      f"|| {{ {remove_outputs}; exit 1; }}"),
@@ -558,12 +561,14 @@ def _soc(
             description="Generate the reviewed DE10-Nano GHRD baseline", ready=True,
             in_group_alias=False, outputs=(str(qip), str(sopc)), ninja_target="platform-generate"))
     else:
-        blocker = _missing_tool_blocker(inv, ToolId.QSYS_GENERATE, "needed to generate the GHRD baseline")
-        assert blocker is not None
+        blockers = tuple(b for b in (
+            _missing_tool_blocker(inv, ToolId.QSYS_GENERATE, "needed to generate the GHRD baseline"),
+            _missing_tool_blocker(inv, ToolId.SWIM, "needed to generate the Spade shell component"),
+        ) if b is not None)
         results.append(TargetResult(name="platform-generate", group=TargetId.SOC,
             description="Generate the reviewed DE10-Nano GHRD baseline", ready=False,
-            in_group_alias=False, blockers=(blocker,)))
-    if qsys_generate.found and quartus_sh.found:
+            in_group_alias=False, blockers=blockers))
+    if qsys_generate.found and quartus_sh.found and swim.found:
         compile_cmd = shjoin([str(quartus_sh.path), "--flow", "compile", pd.baseline_project])
         edges.append(NinjaEdge(rule="QUARTUS_COMPILE", outputs=(sof,), inputs=(qip, sopc, *staged_sources),
             workdir=bd, pool=POOL_QUARTUS,
@@ -576,12 +581,13 @@ def _soc(
         blockers = tuple(b for b in (
             _missing_tool_blocker(inv, ToolId.QSYS_GENERATE, "needed to generate the GHRD baseline"),
             _missing_tool_blocker(inv, ToolId.QUARTUS_SH, "needed to compile the GHRD baseline"),
+            _missing_tool_blocker(inv, ToolId.SWIM, "needed to generate the Spade shell component"),
         ) if b is not None)
         results.append(TargetResult(name="ghrd-bitstream", group=TargetId.SOC,
             description="Compile the reviewed DE10-Nano GHRD baseline", ready=False,
             in_group_alias=False, blockers=blockers))
     rbf = bd / f"{pd.baseline_project}.rbf"
-    if qsys_generate.found and quartus_sh.found and quartus_cpf.found:
+    if qsys_generate.found and quartus_sh.found and quartus_cpf.found and swim.found:
         cpf_cmd = shjoin([str(quartus_cpf.path), "-c", str(sof.relative_to(bd)), str(rbf.relative_to(bd))])
         edges.append(NinjaEdge(rule="QUARTUS_RBF", outputs=(rbf,), inputs=(sof,),
             workdir=bd, command=cpf_cmd))
@@ -594,6 +600,7 @@ def _soc(
             _missing_tool_blocker(inv, ToolId.QSYS_GENERATE, "needed to generate the GHRD baseline"),
             _missing_tool_blocker(inv, ToolId.QUARTUS_SH, "needed to compile the GHRD baseline"),
             _missing_tool_blocker(inv, ToolId.QUARTUS_CPF, "needed to convert the GHRD bitstream"),
+            _missing_tool_blocker(inv, ToolId.SWIM, "needed to generate the Spade shell component"),
         ) if b is not None)
         results.append(TargetResult(name="ghrd-rbf", group=TargetId.SOC,
             description="Convert the GHRD baseline to RBF", ready=False,
