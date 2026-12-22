@@ -1,90 +1,159 @@
 # Spade workspace and simulation path
 
 The repository root is the Swim project. `ingrid_spade_core` is a sequential
-RV64 core MVP connecting fetch, decoder, register file, ALU and the Avalon
-memory adapter. It begins fetching at byte address zero after reset. It is not
-a complete or hardware-validated core; the three interrupt inputs are currently
-ignored.
+RV64I core connecting fetch, decoder, register file, ALU and the Avalon
+memory adapter. It implements the unprivileged RV64I base integer
+instruction set (no M, no CSRs, no FENCE.I, no C; compressed and
+privileged extensions are explicit non-goals) with a halt-on-fault
+execution environment instead of architectural traps. After reset the core
+begins fetching at byte address zero. The three interrupt inputs are
+currently ignored. It is not hardware-validated; everything below is
+checked by simulation only.
 
-The controller executes one instruction at a time. ALU operations, aligned
-loads and stores, branches, jumps, and FENCE are connected. Unsupported or
-system instructions (including EBREAK), misaligned accesses, and addresses
-outside the 32-bit physical bus halt the core until reset. There are no
-architectural traps, CSRs, interrupts, bus error reporting, or halt output.
-FENCE is a no-op because the core issues only one request at a time. A
-misaligned or out-of-range jump target is detected on the subsequent fetch;
-the link register may already have been written. This is not precise RISC-V
-exception behavior.
+## Execution-environment contract (halt on fault)
 
-A programmed GHRD design incorporating this version will start fetching and
-may write RAM after reset. Do not treat it as an inactive shell. No board
-programming or hardware validation is implied by the unit tests.
+There is no privileged mode, no CSRs, and no trap handling in this core.
+Instead of raising exceptions, the core *stops* on any condition it cannot
+complete architecturally, and exposes the reason on its ports:
 
-## Avalon-MM host
+- `halt`: high while the core is stopped (latched until reset),
+- `halt_reason`: a 3-bit `HaltReason` index (declaration order in
+  `src/common.spade`; `sim/ref/reference.py` documents the mapping):
+  `0` running, `1` illegal/unsupported instruction, `2` ECALL,
+  `3` EBREAK, `4` bad branch/jump target, `5` un-servable next
+  sequential PC, `6` misaligned or out-of-range data access, `7` fetch
+  fault (defensive; unreachable with the checks below),
+- `halt_pc`: the PC of the instruction that faulted or stopped the
+  machine,
+- `dbg_addr`/`dbg_value`: an asynchronous read port of the architectural
+  register file (x0 reads as zero), so a testbench or debugger can
+  observe register state in any state, including after a halt.
 
-The port prefix is `avm_`. The core host has a 32-bit byte
-address, 64-bit read and write data, and eight byte enables. Use one command
-at a time and `waitrequestAllowance=0`. A command transfers on the rising
-edge where `read` or `write` is asserted and `waitrequest` is low. Hold the
-command and payload together while stalled. Sample each read result when
-`readdatavalid` is high. The profile uses single beats and has no separate
-write response.
+ECALL and EBREAK are *stops*, not traps: they terminate execution with
+their own reasons and the faulting PC so an outer environment (testbench,
+later monitor) can inspect the machine. MRET, CSR operations, WFI,
+FENCE.I and every other unimplemented encoding stop with reason
+`IllegalInstruction`.
 
-One Avalon-MM master can serve both instruction fetches and data accesses.
-The core must arbitrate them before driving `avm_`: it issues one command,
-keeps the other request pending or stalled, and remembers whether an accepted
-read response belongs to a fetch or a load. This serializes simultaneous
-fetch/data requests; it does not provide two independent same-cycle memory
-transactions. The sequential core uses the memory adapter described below.
+### Completion contract
 
-## Standalone Spade memory adapter MVP
+An instruction commits its register write and its PC update together, and
+only if everything it needs is servable:
 
-`src/memory_unit.spade` implements a separate 64-bit-data, 32-bit-byte-address
-adapter. Its fetch and data requests use `std::rv::Rv`. It captures one
-request while idle, gives data requests priority, and backpressures the other
-request until the outstanding transaction and its response are complete.
-Sustained data traffic may starve fetches. The producer must hold a valid
-payload stable until its ready/valid handshake.
+1. The instruction must decode to an implemented RV64I operation.
+2. A taken branch or a jump target must be 4-byte aligned (RV64I has no C
+   extension) and inside the 32-bit physical address space. The check
+   happens on the jump/branch itself: **the link register is not written
+   and the PC does not move when the target is bad**. (The earlier MVP
+   wrote the link first and faulted on the following fetch.)
+3. The next sequential fetch address (PC+4) must also be servable, so an
+   instruction never commits at a PC from which the core could not
+   continue. PC+4 is computed as a full 64-bit value — a JAL at
+   `0xFFFFFFFC` writes the link `0x1_0000_0000` — and the *fetch* side is
+   separately constrained to the 32-bit bus; architectural values are
+   never silently truncated.
+4. Loads and stores must be naturally aligned for their access size and
+   inside the physical address space. Misaligned or out-of-range accesses
+   never issue a bus command.
 
-The adapter issues single-beat Avalon commands and holds their fields during
-`waitrequest`. It accepts a read response either with command acceptance or
-later, using `readdatavalid`; the response is buffered until its consumer is
-ready. Every request receives one response, including a store after Avalon
-accepts it. There is no separate Avalon write response or bus-error input.
-Aligned LB/LBU/LH/LHU/LW/LWU/LD and SB/SH/SW/SD use little-endian lanes;
-signed loads are extended to 64 bits. Fetches select a 32-bit half-word.
-Misaligned accesses and `MemoryOp::None` return a local fault without issuing a
-command; mapping these faults to architectural traps is future core work.
+On any violation the core enters `Halt` with the reason latched and the
+PC held at the faulting instruction; no register write, no memory write
+and no PC change has occurred for that instruction. Fault ordering at
+execute time is: decode/system faults, then target faults, then
+next-sequential-PC faults, then (for loads/stores) data-access faults
+detected after the execute-time checks.
 
-Reset clears the controller and response buffers and suppresses new commands.
-The system must reset or drain the slave/interconnect so an old outstanding
-read response cannot arrive after reset; the interface has no transaction ID
-or cancellation mechanism. The adapter assumes the addressed slave supports
-the required byte enables and has not been validated against the GHRD RAM or
-peripherals. The adapter tests alone do not establish core execution or hardware behavior.
+What the core cannot detect: the Avalon-MM interface has no bus-error or
+response-status signal, so a bus master timeout, an unwritable slave, or
+an address-decode mismatch on the interconnect is invisible to the core —
+such failures are out of the core's observable contract and belong to the
+system integration (documented further in the Avalon section below).
 
-The 64-bit host drives an 8-byte-aligned bus address. Byte enables select
-the desired lanes on stores and subword reads. For a 32-bit instruction
-fetch, use the PC's bit 2 to select the low or high half of the 64-bit
-read result. When implementing the core, retain whether each outstanding
-read is a fetch or a load so the result reaches the right consumer.
+### FENCE
 
-The host can connect through Platform Designer to an Avalon-MM memory slave.
-Candidates include the reference shared RAM wrapper in
-[docs/11-dpram.md](11-dpram.md) and Quartus On-Chip Memory IP. The selected
-implementation must match the host's clock, width, byte-enable, latency, and
-collision contract; no RAM implementation is mandated by this interface.
-The core now drives `avm_read` and `avm_write` while executing.
+`FENCE` (funct3=0) completes like a plain instruction and issues no bustraffic. Justification from the actual memory contract: the core issues
+at most one Avalon command at a time and always waits for its response
+before starting anything else, so there is no reordering for FENCE to
+enforce; a command's acceptance on the bus *is* its commit point, and
+read data is only consumed after `readdatavalid`. The guarantee this core
+therefore provides is: every command issued before the FENCE has been
+accepted *and responded to* on the same Avalon interface before any later
+command. Anything stronger (draining endpoint FIFOs, interrupt ordering,
+cross-interface ordering) depends on the connected endpoint and is not
+claimed. FENCE.I (Zifencei) is unsupported and halts as illegal.
 
-The DE10-Nano GHRD baseline now instantiates the shell through a small
+### Standalone memory adapter
+
+`src/memory_unit.spade` remains usable on its own: its fetch/data requests
+use `std::rv::Rv`, it captures one request while idle, gives data requests
+priority, and backpressures the other request until the outstanding
+transaction and its response are complete. Sustained data traffic may
+starve fetches; producers must hold a valid payload until the handshake.
+`MemoryOp::None` and misaligned addresses return a local fault without a
+bus command. It assumes the addressed slave supports the required byte
+enables; the adapter tests alone do not establish core execution or
+hardware behavior.
+
+### GHRD integration
+
+The DE10-Nano GHRD baseline instantiates the shell through a small
 Platform Designer wrapper (`platform/ghrd/ip/ingrid_spade_core/`). The
-component metadata exposes `clk`, active-high `reset`, and the `avm`
-Avalon-MM master; the wrapper ties `irq_software`, `irq_timer`, and
-`irq_external` low. In the saved system the master connects to
-`onchip_memory2_0.s2`, the shell is clocked/reset by `clk_0`, and the HPS
-path remains `mm_bridge_0.m0 -> onchip_memory2_0.s1`. The earlier integration
-was checked with an idle shell; the active core has not been validated against
-this RAM contract or on the board.
+component metadata exposes `clk`, active-high `reset`, the `avm`
+Avalon-MM master, and the `status`/`debug` conduits described above; the
+wrapper ties the IRQ inputs low. In the saved system the master connects
+to `onchip_memory2_0.s2` (64-bit data port of the dual-port 128 KiB
+on-chip RAM), the shell is clocked/reset by `clk_0`, and the HPS path
+remains `mm_bridge_0.m0 -> onchip_memory2_0.s1`. Consequences of the
+reset contract for this design: the RAM's fabric-side contents are not
+initialized by the saved system, so after reset the core executes
+whatever the RAM contains — a real program must be written through the
+HPS bridge *before* the fabric reset is released, which is an ownership
+policy the saved system does not yet enforce. The active core has not
+been validated against this RAM contract or on a board; no hardware
+result is claimed by the unit tests.
+
+### Reset contract
+
+- Reset is synchronous, active-high; the reset PC is 0. Execution starts
+  on the first clock after reset deasserts: the core immediately fetches
+  address 0.
+- Reset suppresses bus commands and clears the adapter's controller and
+  response buffers. The interface has no transaction IDs and no
+  cancellation, so **the memory system must discard or drain any
+  outstanding read response across reset**; a stale response arriving
+  after reset would otherwise be attributed to the wrong transaction.
+  With the on-chip RAM (single outstanding command, one-cycle reads) this
+  is satisfied; a slower endpoint would need its own drain.
+- Register file, PC, instruction and halt reason all reset; a committed
+  RAM write from before the reset stays (RAM behavior).
+
+### Avalon-MM host
+
+The port prefix is `avm_`. The core host has a 32-bit byte address
+(`ADDR_WIDTH`, independent of XLEN), 64-bit read and write data, and
+eight byte enables. Use one command at a time and
+`waitrequestAllowance=0`. A command transfers on the rising edge where
+`read` or `write` is asserted and `waitrequest` is low. Hold the command
+and payload together while stalled. Sample each read result when
+`readdatavalid` is high; the profile uses single beats and has no
+separate write response. Read latency may be zero (same edge as command
+acceptance) or any number of cycles. Every request receives exactly one
+response, including stores after Avalon accepts them.
+
+One Avalon-MM master serves both instruction fetches and data accesses.
+The core serializes them (one request in flight; data wins a simultaneous
+request) and remembers whether an accepted read is a fetch or a load.
+
+Byte lanes are little-endian: the low three address bits select lanes
+within the 64-bit bus word, byte enables are shifted accordingly, and
+sub-word loads are extended (sign or zero, per the ISA). Instruction
+fetches select the 32-bit half of the 64-bit word with PC bit 2, so both
+halves of a bus word are fetchable.
+
+There is no bus-error input; see the completion contract for what the
+core can and cannot detect. Addresses beyond the connected slave's decode
+(e.g. beyond the 128 KiB GHRD RAM) are undefined at the interconnect —
+the core only guarantees its own accesses stay in the 32-bit space.
 
 ## Project layout
 
@@ -93,9 +162,10 @@ swim.toml          Swim project file + pinned Spade compiler revision
 swim.lock          resolved Spade compiler revision
 src/main.spade     sequential core controller and module connections
 src/alu.spade      combinational RV64 ALU entity
-src/regfile.spade  generic synchronous-write, dual-read register file
-                   (src/ is Swim's Spade-module area; each module directory
-                   has a main.spade, while the root module can contain files)
+src/regfile.spade  generic synchronous-write, triple-read register file
+                   (third port is the debug observation interface)
+src/decode.spade   RV64 decoder (reference-backed Cocotb suite)
+src/memory_unit.spade Avalon-MM adapter (fetch/data serialization)
 build/spade.sv     generated SystemVerilog (ignored, disposable; see below)
 ```
 
@@ -171,8 +241,58 @@ cleanup: the next ingrid command regenerates `build/build.ninja` from
 
 ## Verification scope
 
-The Spade Cocotb suite exercises the core using small programs against a
-stalling Avalon memory model, alongside individual ALU, register-file, decode,
-and memory-adapter tests. Program tests check arithmetic, load/store, branches,
-jumps, word operations, and a misaligned store. These are limited functional
-simulations, not ISA certification or DE10-Nano hardware verification.
+All results in this section are simulation results (Verilator 5.054 and
+Questa-Altera Starter 2025.2 under the generated Ninja graph). No hardware
+was programmed and no board run is claimed; the GHRD integration above is
+unvalidated. The suites run identically under both simulators:
+`uv run ingrid test spade --sim verilator|questa`.
+
+Directed coverage (`sim/test/test_ingrid_spade_core.py`, 31 benches):
+
+- every RV64I instruction family as small programs, with results observed
+  through the core's debug register port and the memory image: arithmetic,
+  logic, comparison and shift operations on comparison-boundary values
+  (0, ±1, min/max signed, all-ones), immediate boundaries (0, +2047,
+  −2048, shift amounts 0/31/63 and the RV64 word variants), RV64 word
+  operations with their sign extension, LUI/AUIPC (including PC-relative
+  values after a jump), all six branches taken and not taken on signed and
+  unsigned boundary values (and a bounded countdown loop with the maximum
+  forward branch offset), JAL/JALR link values, the JALR bit-zero rule,
+  loads and stores of every width at every byte lane with sign/zero
+  extension, x0 semantics through every writing instruction, and both
+  halves of a 64-bit fetch word;
+- the fault contract: JAL/JALR/branch targets out of range or misaligned
+  (no link write, no PC change, no bus write), next-sequential-PC
+  overflow at the top of the 32-bit space (instruction does not commit),
+  full-64-bit link preservation for a jump at that boundary, misaligned
+  loads/stores of every width (no bus command issued), out-of-range data
+  addresses, ECALL/EBREAK stopping with reason and PC, and 17
+  unsupported/privileged/reserved encodings halting as illegal with no
+  side effects;
+- Avalon timing: the same program converges to the identical architectural
+  state under read latencies 0/1/2/3/5 and several deterministic
+  waitrequest-stall patterns (the model also asserts command stability
+  during stalls and no new command while a read response is pending),
+  plus reset with an outstanding read response and the reset-PC/quiet
+  outputs contract.
+
+Differential reference coverage (`sim/test/test_spade_core_reference.py`):
+eight seeded random RV64I programs (~100–150 instructions each; ALU ops,
+loads/stores through pointer registers, forward branches, bounded loops,
+single-level JAL/JALR calls, FENCE) run on the core and on the independent
+QEMU user-mode reference, pinned in `sim/ref/qemu_reference.py` (verified
+builds 11.1.3/11.2.0; re-pinning documented there). Per program the bench
+compares every architectural register after the program body, the full
+register dump the program stores to memory (cross-checking store lanes and
+the debug read path), and the halt reason/PC at the ECALL. The tests skip
+themselves with a logged reason when the pinned emulator is unavailable.
+
+Unit-level suites back the components: the decoder is checked against the
+vendored, pinned riscv-opcodes excerpt (see `sim/ref/README.md`), and the
+ALU, register file, and Avalon adapter have their own benches
+(`test_spade_alu`, `test_spade_regfile`, `test_spade_memory`).
+
+Remaining limits: this is not ISA certification (no compliance suite was
+run; the official riscv-tests binaries require CSR instructions this core
+does not implement), no interrupt behavior, no caches, no bus-error
+detection, and no hardware validation of any kind.
