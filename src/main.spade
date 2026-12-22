@@ -3,6 +3,7 @@
 mod alu;
 mod common;
 mod decode;
+mod memory_unit;
 mod regfile;
 
 #[no_mangle(all)]

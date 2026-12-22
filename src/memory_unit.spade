@@ -1,0 +1,187 @@
+use ingrid_spade::common::MemoryOp;
+use std::rv::Rv;
+
+// MVP: a 64-bit, byte-addressed Avalon master; waitrequestAllowance=0.
+pub struct AvalonMasterMM<#uint DWIDTH, #uint AWIDTH> {
+    avm_waitrequest: bool,
+    avm_readdata: uint<DWIDTH>,
+    avm_readdatavalid: bool,
+    avm_address: inv uint<AWIDTH>,
+    avm_read: inv bool,
+    avm_write: inv bool,
+    avm_writedata: inv uint<DWIDTH>,
+    avm_byteenable: inv uint<{DWIDTH / 8}>,
+}
+
+pub struct FetchRequest<#uint AWIDTH> { address: uint<AWIDTH> }
+pub struct DataRequest<#uint DWIDTH, #uint AWIDTH> {
+    address: uint<AWIDTH>,
+    write_data: uint<DWIDTH>,
+    access_type: MemoryOp,
+}
+
+pub struct FetchResponse { instruction: uint<32>, fault: bool }
+pub struct DataResponse { data: uint<64>, fault: bool }
+
+// Capture a request, issue its bus command, wait for read data if needed,
+// then hold the response until its consumer accepts it.
+enum MemoryState { Idle, Issue, WaitRead, Respond }
+
+enum BusRequest {
+    Fetch { req: FetchRequest<32> },
+    Data { req: DataRequest<64, 32> },
+}
+
+fn size(op: MemoryOp) -> uint<4> {
+    // Number of bytes accessed; zero makes unsupported operations fault.
+    match op {
+        MemoryOp::LB => 1, MemoryOp::LBU => 1, MemoryOp::SB => 1,
+        MemoryOp::LH => 2, MemoryOp::LHU => 2, MemoryOp::SH => 2,
+        MemoryOp::LW => 4, MemoryOp::LWU => 4, MemoryOp::SW => 4,
+        MemoryOp::LD => 8, MemoryOp::SD => 8,
+        _ => 0,
+    }
+}
+fn is_store(op: MemoryOp) -> bool {
+    match op { MemoryOp::SB => true, MemoryOp::SH => true, MemoryOp::SW => true, MemoryOp::SD => true, _ => false }
+}
+fn aligned(addr: uint<32>, width: uint<4>) -> bool {
+    // A naturally aligned access has all address bits below its size cleared.
+    // Reject unsupported widths instead of issuing a bus command.
+    match width {
+        1 => true,
+        2 => (addr & 1) == 0,
+        4 => (addr & 3) == 0,
+        8 => (addr & 7) == 0,
+        _ => false,
+    }
+}
+fn load_result(word: uint<64>, offset: uint<3>, op: MemoryOp) -> uint<64> {
+    // Byte offset * 8 gives the bit position of the requested little-endian lane.
+    let shift: uint<6> = concat(offset, 0u3);
+    let value = word >> zext(shift);
+    // Truncate to the load width before sign- or zero-extending to RV64.
+    match op {
+        MemoryOp::LB => { let x: uint<8> = trunc(value); sext(x.as_int()).as_uint() },
+        MemoryOp::LBU => { let x: uint<8> = trunc(value); zext(x) },
+        MemoryOp::LH => { let x: uint<16> = trunc(value); sext(x.as_int()).as_uint() },
+        MemoryOp::LHU => { let x: uint<16> = trunc(value); zext(x) },
+        MemoryOp::LW => { let x: uint<32> = trunc(value); sext(x.as_int()).as_uint() },
+        MemoryOp::LWU => { let x: uint<32> = trunc(value); zext(x) },
+        MemoryOp::LD => value,
+        _ => 0,
+    }
+}
+
+// One captured request at a time; responses remain valid until consumed.
+// Reset requires the Avalon slave to discard any earlier in-flight response.
+pub entity ingrid_spade_memory(
+    clk: clock, rst: bool,
+    avm: AvalonMasterMM<64, 32>,
+    fetch_req: Rv<FetchRequest<32>>,
+    data_req: Rv<DataRequest<64, 32>>,
+) -> (Rv<FetchResponse>, Rv<DataResponse>) {
+    // Both channels become one tagged stream. Data wins a simultaneous request;
+    // the fetch producer must hold its request until it is ready.
+    let selected = data_req.map(fn |r| BusRequest::Data(r))
+        .append_lower_priority(fetch_req.map(fn |r| BusRequest::Fetch(r)));
+    decl next_state;
+    reg(clk) state: MemoryState reset(rst: MemoryState::Idle) = next_state;
+    let (idle, issuing, waiting, responding) = match state {
+        MemoryState::Idle => (true, false, false, false),
+        MemoryState::Issue => (false, true, false, false),
+        MemoryState::WaitRead => (false, false, true, false),
+        MemoryState::Respond => (false, false, false, true),
+    };
+    // An Rv transfer captures a request locally; Avalon accepts it later.
+    let accepted = selected.with_readiness(idle && !rst);
+    // Keep the request and its response tag unchanged through stalls and reads.
+    reg(clk) pending: Option<BusRequest> reset(rst: None) = match accepted {
+        Some(req) => Some(req), None => pending,
+    };
+    let (address, op, write_data, fetching) = match pending {
+        Some(BusRequest::Fetch(req)) => (req.address, MemoryOp::LWU, 0u64, true),
+        Some(BusRequest::Data(req)) => (req.address, req.access_type, req.write_data, false),
+        None => (0u32, MemoryOp::None, 0u64, false),
+    };
+    // Instructions are 4 bytes even though the Avalon word is 8 bytes.
+    let width = if fetching { 4u4 } else { size(op) };
+    let valid_request = aligned(address, width);
+    let store = !fetching && is_store(op);
+    // The low three address bits choose a byte lane within the 64-bit word.
+    let offset: uint<3> = trunc(address);
+    // Multiplying the byte offset by eight gives the bit shift for data.
+    let shift: uint<6> = concat(offset, 0u3);
+    // Start with one enabled bit per byte, then shift it to the selected lanes.
+    let mask: uint<8> = match width { 1 => 1, 2 => 3, 4 => 15, 8 => 255, _ => 0 };
+    // Clear address bits [2:0] to address the containing 8-byte Avalon word.
+    set avm.avm_address = address & 0xfffffff8u32;
+    // The captured request holds these signals stable while waitrequest is high.
+    set avm.avm_read = issuing && valid_request && !store && !rst;
+    set avm.avm_write = issuing && valid_request && store && !rst;
+    set avm.avm_byteenable = mask << zext(offset);
+    // Place the least-significant bytes of store data in the selected lanes.
+    set avm.avm_writedata = write_data << zext(shift);
+    // With waitrequestAllowance=0, the command transfers on this clock edge.
+    let issue_accepted = issuing && valid_request && !avm.avm_waitrequest && !rst;
+    // A read may return on the acceptance edge or after one or more cycles.
+    let read_arrived = (waiting || (issue_accepted && !store)) && avm.avm_readdatavalid && !rst;
+    // Fault locally, acknowledge an accepted store, or deliver a read result.
+    let completion = (issuing && !valid_request && !rst) || (issue_accepted && store) || read_arrived;
+    let fault = !valid_request;
+    // A valid instruction offset is 0 or 4, selecting the low or high half.
+    let instr_word: uint<32> = trunc(avm.avm_readdata >> zext(shift));
+    let response_data = if read_arrived && !fetching { load_result(avm.avm_readdata, offset, op) } else { 0u64 };
+    let (fetch_ready, fetch_ready_inv) = port();
+    let (data_ready, data_ready_inv) = port();
+    // Avalon has no response-ready signal, so buffer results for stalled consumers.
+    reg(clk) saved_fetch: FetchResponse reset(rst: FetchResponse { instruction: 0, fault: false }) =
+        if completion { FetchResponse { instruction: if read_arrived { instr_word } else { 0 }, fault } } else { saved_fetch };
+    reg(clk) saved_data: DataResponse reset(rst: DataResponse { data: 0, fault: false }) =
+        if completion { DataResponse { data: response_data, fault } } else { saved_data };
+    let response_taken = responding && if fetching { fetch_ready } else { data_ready };
+    // Do not accept another request until the selected response is consumed.
+    let next_state = match state {
+        MemoryState::Idle => match accepted { Some(_) => MemoryState::Issue, None => MemoryState::Idle },
+        MemoryState::Issue => if completion { MemoryState::Respond } else if issue_accepted { MemoryState::WaitRead } else { MemoryState::Issue },
+        MemoryState::WaitRead => if completion { MemoryState::Respond } else { MemoryState::WaitRead },
+        MemoryState::Respond => if response_taken { MemoryState::Idle } else { MemoryState::Respond },
+    };
+    (Rv { _payload: if responding && fetching { Some(saved_fetch) } else { None }, is_ready: fetch_ready_inv },
+     Rv { _payload: if responding && !fetching { Some(saved_data) } else { None }, is_ready: data_ready_inv })
+}
+
+// Concrete, flattened simulation boundary for the Rv adapter.
+#[no_mangle(all)]
+entity ingrid_spade_memory_dut(
+    clk: clock, rst: bool,
+    fetch_valid: bool, fetch_address: uint<32>, fetch_ready: inv bool,
+    data_valid: bool, data_address: uint<32>, data_write_data: uint<64>, data_op: uint<4>, data_ready: inv bool,
+    fetch_rsp_ready: bool, fetch_rsp_valid: inv bool, fetch_instruction: inv uint<32>, fetch_fault: inv bool,
+    data_rsp_ready: bool, data_rsp_valid: inv bool, data_result: inv uint<64>, data_fault: inv bool,
+    waitrequest: bool, readdata: uint<64>, readdatavalid: bool,
+    address: inv uint<32>, read: inv bool, write: inv bool, writedata: inv uint<64>, byteenable: inv uint<8>,
+) {
+    let op = match data_op {
+        1 => MemoryOp::LB, 2 => MemoryOp::LBU, 3 => MemoryOp::LH, 4 => MemoryOp::LHU,
+        5 => MemoryOp::LW, 6 => MemoryOp::LWU, 7 => MemoryOp::LD, 8 => MemoryOp::SB,
+        9 => MemoryOp::SH, 10 => MemoryOp::SW, 11 => MemoryOp::SD, _ => MemoryOp::None,
+    };
+    let fetch = Rv { _payload: if fetch_valid { Some(FetchRequest { address: fetch_address }) } else { None }, is_ready: fetch_ready };
+    let data = Rv { _payload: if data_valid { Some(DataRequest { address: data_address, write_data: data_write_data, access_type: op }) } else { None }, is_ready: data_ready };
+    let avm = AvalonMasterMM { avm_waitrequest: waitrequest, avm_readdata: readdata,
+        avm_readdatavalid: readdatavalid, avm_address: address, avm_read: read, avm_write: write,
+        avm_writedata: writedata, avm_byteenable: byteenable };
+    let (fetch_response, data_response) = inst ingrid_spade_memory(clk:, rst:, avm:, fetch_req: fetch, data_req: data);
+    // Use response ready to exercise buffering. Report valid independently of ready.
+    set fetch_response.is_ready = fetch_rsp_ready;
+    set data_response.is_ready = data_rsp_ready;
+    set fetch_rsp_valid = fetch_response._payload.is_some();
+    set data_rsp_valid = data_response._payload.is_some();
+    let f = match fetch_response._payload { Some(x) => x, None => FetchResponse { instruction: 0, fault: false } };
+    let d = match data_response._payload { Some(x) => x, None => DataResponse { data: 0, fault: false } };
+    set fetch_instruction = f.instruction;
+    set fetch_fault = f.fault;
+    set data_result = d.data;
+    set data_fault = d.fault;
+}

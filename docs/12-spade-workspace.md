@@ -21,8 +21,35 @@ The core must arbitrate them before driving `avm_`: it issues one command,
 keeps the other request pending or stalled, and remembers whether an accepted
 read response belongs to a fetch or a load. This serializes simultaneous
 fetch/data requests; it does not provide two independent same-cycle memory
-transactions. The inactive shell emits no requests, so this arbitration has
-not been implemented or verified yet.
+transactions. The inactive shell emits no requests; it is not yet connected
+to the standalone memory adapter described below.
+
+## Standalone Spade memory adapter MVP
+
+`src/memory_unit.spade` implements a separate 64-bit-data, 32-bit-byte-address
+adapter. Its fetch and data requests use `std::rv::Rv`. It captures one
+request while idle, gives data requests priority, and backpressures the other
+request until the outstanding transaction and its response are complete.
+Sustained data traffic may starve fetches. The producer must hold a valid
+payload stable until its ready/valid handshake.
+
+The adapter issues single-beat Avalon commands and holds their fields during
+`waitrequest`. It accepts a read response either with command acceptance or
+later, using `readdatavalid`; the response is buffered until its consumer is
+ready. Every request receives one response, including a store after Avalon
+accepts it. There is no separate Avalon write response or bus-error input.
+Aligned LB/LBU/LH/LHU/LW/LWU/LD and SB/SH/SW/SD use little-endian lanes;
+signed loads are extended to 64 bits. Fetches select a 32-bit half-word.
+Misaligned accesses and `MemoryOp::None` return a local fault without issuing a
+command; mapping these faults to architectural traps is future core work.
+
+Reset clears the controller and response buffers and suppresses new commands.
+The system must reset or drain the slave/interconnect so an old outstanding
+read response cannot arrive after reset; the interface has no transaction ID
+or cancellation mechanism. The adapter assumes the addressed slave supports
+the required byte enables and has not been validated against the GHRD RAM or
+peripherals. The core shell remains idle, so these unit tests do not establish
+program execution or hardware behavior.
 
 The 64-bit host drives an 8-byte-aligned bus address. Byte enables select
 the desired lanes on stores and subword reads. For a 32-bit instruction
