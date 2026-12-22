@@ -75,6 +75,23 @@ def _ensure_questa_path(inv: ToolInventory) -> None:
         os.environ["PATH"] = bin_dir + os.pathsep + path
 
 
+def _ensure_verilator_path(inv: ToolInventory) -> None:
+    """Put Verilator's bin directory first so Cocotb uses its matching Perl.
+
+    Cocotb invokes the Verilator Perl wrapper by running ``perl`` explicitly.
+    When Verilator and Perl come from a prefix such as Linuxbrew, a system Perl
+    earlier on PATH may not have the wrapper's core modules (for example
+    ``FindBin``). Prefer the selected Verilator prefix for this simulator run.
+    """
+    verilator = inv.resolve(ToolId.VERILATOR)
+    if verilator.path is None:
+        return
+    bin_dir = str(verilator.path.parent)
+    parts = [part for part in os.environ.get("PATH", "").split(os.pathsep) if part]
+    parts = [part for part in parts if part != bin_dir]
+    os.environ["PATH"] = os.pathsep.join((bin_dir, *parts))
+
+
 def run_dut(
     project: ProjectConfig,
     inv: ToolInventory,
@@ -96,6 +113,8 @@ def run_dut(
 
     if sim == "questa":
         _ensure_questa_path(inv)
+    elif sim == "verilator":
+        _ensure_verilator_path(inv)
 
     test_module = test_module_override
     if test_module is None:
