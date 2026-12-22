@@ -103,7 +103,7 @@ class IpTestConfig:
 
 @dataclass(frozen=True)
 class SimConfig:
-    """cocotb test schema (per-test Bender filesets, sim_build/<dut>/)."""
+    """cocotb test schema (per-test Bender filesets and simulator builds)."""
 
     #: test module name -> DUT (top) name; DUT names match fileset names.
     tests: tuple[tuple[str, str], ...]
@@ -123,12 +123,19 @@ class SimConfig:
     test_dir: PurePosixPath  # e.g. "sim/test"
     build_dir: PurePosixPath = _P("sim_build")
     results_name: str = "results.xml"
+    #: Python helpers imported by the Spade benches. These are explicit Ninja
+    #: inputs so edits invalidate their simulator stamps.
+    spade_test_support_files: tuple[PurePosixPath, ...] = ()
     #: opt-in vendor-IP cocotb suites (see :class:`IpTestConfig`); empty by
     #: default.  The altera_mf GHRD RAM model is Questa-only.
     ip_tests: tuple[IpTestConfig, ...] = ()
 
     def test_path(self, test_module: str) -> PurePosixPath:
         return self.test_dir / f"{test_module}.py"
+
+    def build_path(self, dut: str, test_module: str, simulator: str) -> PurePosixPath:
+        """Return an isolated build directory for one simulator test edge."""
+        return self.build_dir / f"{dut}__{test_module}__{simulator}"
 
     def dut_for(self, test_module: str) -> str:
         for name, dut in self.tests:

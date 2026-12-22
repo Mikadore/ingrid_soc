@@ -319,6 +319,12 @@ def project(root: Path) -> ProjectConfig:
         ),
         test_package="sim.test",
         test_dir=_P("sim/test"),
+        spade_test_support_files=(
+            _P("sim/ref/reference.py"),
+            _P("sim/ref/qemu_reference.py"),
+            _P("sim/ref/rv64_programs.py"),
+            _P("sim/test/spade_core_harness.py"),
+        ),
         # Opt-in vendor-IP suite: the saved GHRD system's dual-port on-chip
         # RAM (`onchip_memory2_0`) behind a simulation-only wrapper.  The
         # first source is the generated synthesis module (a platform-generate

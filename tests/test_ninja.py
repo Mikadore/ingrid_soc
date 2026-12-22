@@ -77,6 +77,10 @@ class TestGeneration:
         ) in content
         assert "build test-spade-verilator: phony" in content
         assert "--test-module test_ingrid_spade_core" in content
+        assert "sim/ref/reference.py" in content
+        assert "sim/test/spade_core_harness.py" in content
+        assert "sim/ref/qemu_reference.py" in content
+        assert "sim/ref/rv64_programs.py" in content
 
     def test_quartus_project_edge_has_multiple_outputs(self, fake_repo: Path, tool_env) -> None:
         project = load_project(fake_repo)

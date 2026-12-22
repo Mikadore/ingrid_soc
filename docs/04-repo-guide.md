@@ -84,8 +84,9 @@ uv run ingrid graph soc           # shows the QSys/HPS platform target and its b
 ## cocotb/Verilator flow notes (hard-won API details)
 
 - Ninja asks Bender for each ordered HDL fileset; the cocotb runner builds
-  each test in its own `sim_build/<dut>/` directory and always rebuilds
-  (cheap, avoids staleness).
+  each test and simulator pair in its own
+  `sim_build/<dut>__<test_module>__<simulator>/` directory and always
+  rebuilds (cheap, avoids staleness and lets simulator aliases run together).
 - Verilator build args: `-Wno-fatal --timing` (timing is needed for
   `always @(posedge)` style RTL; -Wno-fatal keeps lint noise non-fatal until
   the code is cleaned deliberately).
