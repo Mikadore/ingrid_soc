@@ -133,11 +133,30 @@ class TestBuildDescription:
 class TestSimulationLayout:
     def test_every_mapped_test_module_exists_in_sim_test(self) -> None:
         project = load_project(REPO_ROOT)
-        mapped = [*project.sim.test_modules, *(m for m, _ in project.sim.expected_failures)]
+        mapped = [
+            *project.sim.test_modules,
+            *(m for m, _ in project.sim.expected_failures),
+            *(cfg.test_module for cfg in project.sim.ip_tests),
+        ]
         for module in mapped:
             path = REPO_ROOT / str(project.sim.test_path(module))
             assert path.is_file(), path
             assert f"sim.test.{module}" == f"{project.sim.test_package}.{module}"
+
+    def test_ip_suites_stay_out_of_the_smoke_and_bender_sets(self) -> None:
+        """Vendor-IP suites are opt-in: their DUTs are not Bender filesets
+        and never join the default smoke/expected-failure aliases."""
+        project = load_project(REPO_ROOT)
+        smoke_duts = {dut for _, dut in project.sim.tests}
+        smoke_duts |= {dut for _, dut in project.sim.expected_failures}
+        for cfg in project.sim.ip_tests:
+            assert cfg.dut not in smoke_duts, cfg.dut
+            assert cfg.dut not in project.filesets, cfg.dut
+            for source in cfg.sources:
+                path = REPO_ROOT / str(source)
+                # Generated vendor HDL only exists after its generator edge.
+                if not str(source).startswith(str(project.platform.baseline_build_dir) + "/"):
+                    assert path.is_file(), source
 
     def test_benches_never_reference_the_old_flat_layout(self) -> None:
         old = [

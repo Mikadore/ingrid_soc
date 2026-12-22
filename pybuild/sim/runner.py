@@ -82,8 +82,15 @@ def run_dut(
     sim: str,
     sources_file: Path | None = None,
     test_module_override: str | None = None,
+    vsim_libs: tuple[str, ...] = (),
 ) -> int:
-    """Build + run one cocotb test; returns the runner's exit code."""
+    """Build + run one cocotb test; returns the runner's exit code.
+
+    ``vsim_libs`` names extra precompiled Questa libraries to add as
+    ``-L <lib>`` search paths for the run; vendor simulation models that
+    live outside the compiled sources (for example altera_mf_ver for
+    altera_mf IP) need them at elaboration.
+    """
     from cocotb_tools.runner import get_runner  # imported lazily: sim-only dep
     from cocotb_tools.check_results import get_results  # sim-only dep
 
@@ -112,6 +119,7 @@ def run_dut(
     else:
         build_args = []
         test_args = ["-voptargs=+acc"]  # keep visibility for cocotb VPI access
+        test_args += [arg for lib in vsim_libs for arg in ("-L", lib)]
 
     runner.build(
         sources=_sources_for(project, dut, sources_file),
@@ -172,6 +180,16 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     ap.add_argument("--stamp", default=None, help="write this stamp file after all runs pass")
+    ap.add_argument(
+        "--vsim-lib",
+        action="append",
+        default=[],
+        metavar="LIB",
+        help=(
+            "extra precompiled Questa library search path (-L LIB) for the "
+            "run; repeatable (vendor sim models such as altera_mf_ver)"
+        ),
+    )
     ap.add_argument("filter", nargs="?", default=None, help="substring filter on DUT names")
     args = ap.parse_args(argv)
 
@@ -208,7 +226,8 @@ def main(argv: list[str] | None = None) -> int:
         sources_file = root / sources_file
     for dut in duts:
         rc = run_dut(
-            project, inv, dut, args.sim, sources_file, args.test_module
+            project, inv, dut, args.sim, sources_file, args.test_module,
+            tuple(args.vsim_lib),
         )
         if rc != 0:
             return rc

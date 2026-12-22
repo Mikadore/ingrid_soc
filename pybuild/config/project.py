@@ -80,6 +80,28 @@ class PlatformDesignerConfig:
 
 
 @dataclass(frozen=True)
+class IpTestConfig:
+    """One opt-in vendor-IP cocotb suite.
+
+    DUTs in this group are not Bender source sets: they combine a
+    simulation-only repo wrapper (``sim/ip/``) with generated vendor HDL
+    paths produced by other edges (for example the GHRD on-chip RAM model,
+    a ``platform-generate`` byproduct).  They never join the smoke aliases;
+    the Ninja graph runs them only where both the simulator and the
+    generator are available.
+    """
+
+    test_module: str
+    dut: str
+    #: ordered compile sources (repo wrapper first? generated vendor HDL
+    #: first, so the wrapper can reference it -- order matters).
+    sources: tuple[PurePosixPath, ...]
+    #: extra precompiled Questa libraries needed at elaboration (``-L``);
+    #: vendor models such as altera_mf IP live outside the compiled sources.
+    vsim_libs: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class SimConfig:
     """cocotb test schema (per-test Bender filesets, sim_build/<dut>/)."""
 
@@ -98,6 +120,9 @@ class SimConfig:
     test_dir: PurePosixPath  # e.g. "sim/test"
     build_dir: PurePosixPath = _P("sim_build")
     results_name: str = "results.xml"
+    #: opt-in vendor-IP cocotb suites (see :class:`IpTestConfig`); empty by
+    #: default.  The altera_mf GHRD RAM model is Questa-only.
+    ip_tests: tuple[IpTestConfig, ...] = ()
 
     def test_path(self, test_module: str) -> PurePosixPath:
         return self.test_dir / f"{test_module}.py"
@@ -183,6 +208,13 @@ class SpadeConfig:
     sources: tuple[PurePosixPath, ...]
     generated_verilog: PurePosixPath
     top: str
+    #: Content-committed snapshot of :attr:`generated_verilog` for edges
+    #: that must not re-run merely because Swim rewrites its outputs (and
+    #: ``swim.lock``) on every invocation even when up to date.  The graph
+    #: produces this snapshot (copy-on-content-change + restat) when set;
+    #: consumers that must survive that churn use it instead of
+    #: :attr:`generated_verilog`.
+    committed_verilog: PurePosixPath | None = None
 
 
 @dataclass(frozen=True)

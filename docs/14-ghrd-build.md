@@ -29,6 +29,16 @@ GHRD copy did not include a general redistribution license; the applicable
 terms for the imported Terasic and Altera sources have not been independently
 established.
 
+One Platform Designer integration detail: the Swim-generated `build/spade.sv`
+ends with an active `default_nettype none` and never resets it. Platform
+Designer copies that file into the system's submodule list ahead of other
+components, so the directive leaks and the first later file that relies on
+implicit nets (`hps_sdram_pll.sv`) fails Analysis & Synthesis with Error
+10162. The component wrapper
+(`platform/ghrd/ip/ingrid_spade_core/ingrid_spade_core_wrapper.sv`) therefore
+resets `default_nettype wire` at its end; it sits directly after `spade.sv`
+in the component filesets, so the rest of the compile order is unaffected.
+
 The QSF now explicitly registers the top-level HDL and removes the dangling
 `intr_capturer.v` entry, which did not exist in the reviewed copy. The
 previous generated `hps_reset` wrapper is replaced by a small explicit
@@ -45,6 +55,7 @@ uv run ingrid graph soc
 ninja -f build/build.ninja platform-generate  # Qsys and sopcinfo
 ninja -f build/build.ninja ghrd-bitstream      # full compile, SOF and handoff
 ninja -f build/build.ninja ghrd-rbf            # optional SOF to RBF conversion
+ninja -f build/build.ninja test-ip-questa      # Questa cocotb suite for the RAM IP
 ```
 
 Python declares the input files in `build.py` and Ninja stages only those
@@ -62,7 +73,52 @@ program loading, or RAM behavior under a running core.
 The result includes `build/ghrd/soc_system.sopcinfo`, the Quartus reports
 under `build/ghrd/output_files/`, and HPS handoff under
 `build/ghrd/hps_isw_handoff/`. The SYSID timestamp is generated at build
-time, so bit-for-bit reproducibility is not expected.
+time, so bit-for-bit reproducibility is not expected. Repeat invocations
+re-run `swim build` (a cheap no-op — Swim re-stamps its output and lock
+every time) but do not regenerate the Platform Designer system or
+recompile: the GHRD edges consume the content-committed Spade snapshot
+`build/spade.sv.committed`, which is only rewritten when the Spade output
+actually changes (restat keeps it clean when the copy is skipped).
+
+## RAM simulation IP (Questa cocotb suite)
+
+The saved system's actual RAM IP — `onchip_memory2_0`
+(altera_avalon_onchip_memory2: 128 KiB dual-port 64-bit M10K, single clock,
+one-cycle reads, OLD_DATA mixed-port read-during-write) — has a dedicated
+opt-in cocotb suite that drives the *generated synthesis module* rather than
+the portable reference RAM of docs/11:
+
+- DUT wrapper: `sim/ip/ghrd_onchip_ram_sim.sv` (simulation-only; it binds
+  `build/ghrd/soc_system/synthesis/submodules/soc_system_onchip_memory2_0.v`,
+  a `platform-generate` byproduct, and ties the vendor control inputs the
+  GHRD connections imply: ports enabled, no freeze/reset/reset-request).
+- Bench: `sim/test/test_ghrd_onchip_ram.py`; Ninja alias
+  `test-ip-questa` (`ninja -f build/build.ninja test-ip-questa`).
+- The vendor model instantiates altera_mf `altsyncram`, which resolves from
+  Questa's precompiled `altera_mf_ver` library (`--vsim-lib altera_mf_ver`
+  on the runner; `-L altera_mf_ver` for vsim). There is no in-tree Verilator
+  model, so the suite is Questa-only (license-gated) and never joins the
+  smoke aliases; a clean checkout regenerates the HDL first because the
+  sources-list edge depends on the generated system's `.qip`.
+
+Covered: writes and reads through both ports (`s1` HPS side, `s2` shell
+side), byte-enable lane masking and preservation on both ports, the
+configured one-cycle synchronous read (registered output: no pre-edge
+combinational update, data holds while the address is held even with the
+port deselected), no-commit cases (no chipselect / no write), cross-port
+visibility with partial byte writes, simultaneous same-word reads on both
+ports, and concurrent different-word accesses in both directions.
+
+Deliberately not asserted: any same-edge cross-port access to the same word
+with a write on either port. The IP configures mixed-port read-during-write
+as OLD_DATA, but the altera_mf behavioral model resolves that same-timestep
+read/write race by internal event ordering (observed new-data), so a
+simulator value is not a contract; a same-edge write-write is undefined for
+M10K dual-port memory as well (docs/11 collision rule). Same-port
+read-during-write is also left out. If a mixed-port same-word
+read-during-write value ever matters to the platform, verify it on
+hardware. The bench initializes all checked words through the ports, so the
+(uninitialized) power-up contents never influence results.
 
 ## Verification boundaries
 

@@ -46,6 +46,7 @@ from pybuild.config.maps import MapsConfig, MemoryRegionSpec, RegisterSpec
 from pybuild.config.project import (
     HelloConfig,
     HpsToolConfig,
+    IpTestConfig,
     LinuxFlowConfig,
     PlatformDesignerConfig,
     ProjectConfig,
@@ -230,6 +231,38 @@ def project(root: Path) -> ProjectConfig:
     )
 
     # --------------------------------------------------------------------
+    # Quartus smoke flow + (blocked) Platform Designer generation.
+    # --------------------------------------------------------------------
+    quartus = QuartusFlowConfig(
+        project_name="ingrid_smoke",
+        top_level="de10_nano_blinky",
+        project_script=_P("quartus/scripts/create_project.tcl"),
+        pins_script=_P("quartus/de10_nano_pins.tcl"),
+        sdc=_P("quartus/de10_nano.sdc"),
+        build_dir=_P("quartus/build"),
+        fileset="de10_nano_blinky",
+        command_dir=_P("quartus"),  # Tcl paths are relative to quartus/
+    )
+    platform = PlatformDesignerConfig(
+        script=_P("platform/hps_minimal.tcl"),
+        system_name="hps_minimal",
+        command_dir=_P("platform"),
+        build_dir=_P("platform/build"),
+        baseline_source_dir=_P("platform/ghrd"),
+        baseline_build_dir=_P("build/ghrd"),
+        baseline_project="DE10_NANO_SoC_GHRD",
+        baseline_system="soc_system",
+        baseline_sources=tuple(_P("platform/ghrd") / p for p in (
+            "soc_system.qsys", "DE10_NANO_SoC_GHRD.qpf",
+            "DE10_NANO_SoC_GHRD.qsf", "DE10_NANO_SoC_GHRD.v",
+            "DE10_NANO_SOC_GHRD.sdc", "ip/edge_detect/altera_edge_detector.v",
+            "ip/debounce/debounce.v", "ip/altsource_probe/hps_reset.v",
+            "ip/ingrid_spade_core/ingrid_spade_core_hw.tcl",
+            "ip/ingrid_spade_core/ingrid_spade_core_wrapper.sv",
+        )),
+    )
+
+    # --------------------------------------------------------------------
     # cocotb benches (sim/test/<module>.py, DUTs match fileset names).
     # --------------------------------------------------------------------
     sim = SimConfig(
@@ -253,6 +286,27 @@ def project(root: Path) -> ProjectConfig:
         spade_test_module="test_ingrid_spade_core",
         test_package="sim.test",
         test_dir=_P("sim/test"),
+        # Opt-in vendor-IP suite: the saved GHRD system's dual-port on-chip
+        # RAM (`onchip_memory2_0`) behind a simulation-only wrapper.  The
+        # first source is the generated synthesis module (a platform-generate
+        # byproduct), derived from the platform description above; the
+        # wrapper lives with the benches (sim/ip/).  The vendor model
+        # instantiates altera_mf `altsyncram`, so the suite runs under Questa
+        # only (-L altera_mf_ver) and stays out of the smoke aliases.
+        ip_tests=(
+            IpTestConfig(
+                test_module="test_ghrd_onchip_ram",
+                dut="ghrd_onchip_ram_sim",
+                # Generated vendor HDL first (the wrapper instantiates it).
+                sources=(
+                    _P(f"{platform.baseline_build_dir}/{platform.baseline_system}"
+                       f"/synthesis/submodules/{platform.baseline_system}"
+                       "_onchip_memory2_0.v"),
+                    _P("sim/ip/ghrd_onchip_ram_sim.sv"),
+                ),
+                vsim_libs=("altera_mf_ver",),
+            ),
+        ),
     )
 
     # --------------------------------------------------------------------
@@ -264,6 +318,12 @@ def project(root: Path) -> ProjectConfig:
         compiler_lock=_P("swim.lock"),
         sources=(_P("src/main.spade"),),
         generated_verilog=_P("build/spade.sv"),
+        # Content-committed snapshot of build/spade.sv for the Platform
+        # Designer dependency: Swim rewrites its output and swim.lock on
+        # every invocation even when it reports "up to date", so a direct
+        # dependency on build/spade.sv would re-run the whole GHRD
+        # generation + Quartus compile on every invocation.
+        committed_verilog=_P("build/spade.sv.committed"),
         top="ingrid_spade_core",
     )
 
@@ -304,38 +364,6 @@ def project(root: Path) -> ProjectConfig:
         optimize="ReleaseSmall",
         out=_P("build/hps/ingrid-hps"),
         test_stamp=_P("build/test/hps-zig.stamp"),
-    )
-
-    # --------------------------------------------------------------------
-    # Quartus smoke flow + (blocked) Platform Designer generation.
-    # --------------------------------------------------------------------
-    quartus = QuartusFlowConfig(
-        project_name="ingrid_smoke",
-        top_level="de10_nano_blinky",
-        project_script=_P("quartus/scripts/create_project.tcl"),
-        pins_script=_P("quartus/de10_nano_pins.tcl"),
-        sdc=_P("quartus/de10_nano.sdc"),
-        build_dir=_P("quartus/build"),
-        fileset="de10_nano_blinky",
-        command_dir=_P("quartus"),  # Tcl paths are relative to quartus/
-    )
-    platform = PlatformDesignerConfig(
-        script=_P("platform/hps_minimal.tcl"),
-        system_name="hps_minimal",
-        command_dir=_P("platform"),
-        build_dir=_P("platform/build"),
-        baseline_source_dir=_P("platform/ghrd"),
-        baseline_build_dir=_P("build/ghrd"),
-        baseline_project="DE10_NANO_SoC_GHRD",
-        baseline_system="soc_system",
-        baseline_sources=tuple(_P("platform/ghrd") / p for p in (
-            "soc_system.qsys", "DE10_NANO_SoC_GHRD.qpf",
-            "DE10_NANO_SoC_GHRD.qsf", "DE10_NANO_SoC_GHRD.v",
-            "DE10_NANO_SOC_GHRD.sdc", "ip/edge_detect/altera_edge_detector.v",
-            "ip/debounce/debounce.v", "ip/altsource_probe/hps_reset.v",
-            "ip/ingrid_spade_core/ingrid_spade_core_hw.tcl",
-            "ip/ingrid_spade_core/ingrid_spade_core_wrapper.sv",
-        )),
     )
 
     # --------------------------------------------------------------------

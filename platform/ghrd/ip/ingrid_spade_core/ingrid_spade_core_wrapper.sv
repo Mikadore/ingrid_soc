@@ -31,3 +31,12 @@ module ingrid_spade_core_wrapper (
         .avm_byteenable    (avm_byteenable)
     );
 endmodule
+
+// The Swim-generated spade.sv ends with an active `default_nettype none
+// and never resets it. Platform Designer copies that file into the
+// system's submodule list ahead of other components (for example
+// hps_sdram_pll.sv), so the directive would leak into files that rely on
+// implicit nets and fail Quartus Analysis & Synthesis with Error 10162.
+// Reset it here: this wrapper sits directly after spade.sv in both the
+// QUARTUS_SYNTH and SIM_VERILOG component filesets.
+`default_nettype wire

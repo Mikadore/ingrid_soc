@@ -300,7 +300,12 @@ The manager's monitor block separately generates interrupts to the MPU/GIC
 | `led_pio` | Memory-mapped FPGA LED output PIO | `0x3000` |
 | `dipsw_pio` | Memory-mapped switch input PIO | `0x4000` |
 | `button_pio` | Memory-mapped button input PIO | `0x5000` |
-| `ILC` | Interrupt-latency counter/monitor | `0x30000` |
+| `onchip_memory2_0` | Shared 128 KiB dual-port on-chip RAM (s1 only; see docs/14) | `0x20000` |
+| `ILC` | Interrupt-latency counter/monitor | `0x6000` |
+
+The RAM `s1` window is `0x20000`–`0x3ffff` (128 KiB, 64-bit words). Its
+second port `s2` is connected to the idle Spade shell in the saved system,
+not to `mm_bridge_0.m0`, so it has no lightweight-bridge offset (docs/14).
 
 Other components: `hps_0` is the hard ARM/HPS, DDR, and HPS peripheral
 subsystem; `mm_bridge_0` adapts its lightweight AXI-Lite control path to
