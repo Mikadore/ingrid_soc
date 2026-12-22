@@ -16,16 +16,16 @@ one-cycle reads, `OLD_DATA`) and the connected Spade core wrapper:
 - HPS path: `hps_0.h2f_lw_axi_master -> mm_bridge_0.s0` and
   `mm_bridge_0.m0 -> onchip_memory2_0.s1` at `0x00020000–0x0003ffff`.
 - Shell path: `ingrid_spade_core.avm -> onchip_memory2_0.s2`; the shell
-  uses the `clk_0` clock/reset domain and its unused IRQ inputs are tied
-  low in the wrapper. The core now implements the RV64I base integer set
-  with a halt-on-fault execution environment (see
+  runs from `core_pll.outclk0`, generated at 40 MHz from the 50 MHz
+  `clk_0` reference. Its reset controller combines the base reset and PLL
+  unlock, with deassertion synchronized to the core clock. The core's unused
+  IRQ inputs are tied low in the wrapper. The core implements the RV64I base
+  integer set with a halt-on-fault execution environment (see
   [docs/12-spade-workspace.md](12-spade-workspace.md)) and, after reset,
   fetches from address zero and may write RAM. It has not been validated
-  with this GHRD design or on a board. The component also exposes new
+  for program-level execution on the board. The component also exposes
   `status` (halt/halt_reason/halt_pc) and `debug` (dbg_addr/dbg_value)
-  conduits; they are unconnected in the saved system — the saved
-  `soc_system.qsys` predates them and needs a Platform Designer
-  regeneration before they can be routed anywhere.
+  conduits; they are unconnected in the saved system.
 - `mm_bridge_0.m0 -> ILC.avalon_slave` (and the JTAG debug master mapping)
   is at `0x00006000–0x000060ff`, resolving the old `0x30000` mapping.
 
@@ -153,13 +153,12 @@ assignment); the saved reference fitter reported the same warnings. Platform
 Designer also warned about clock/reset on the IRQ mappers. These observations
 are not a review or a waiver of the warnings.
 
-The original saved design has been reported working on the board. A new
-compile does not by itself establish that its generated handoff matches the
-running preloader, that Linux can access the peripherals, or that its
-bitstream has been loaded and tested. Confirm those together during a
-separate explicit board session. Existing Quartus pin, DDR calibration and
-timing warnings must be examined in the new reports; the build does not
-silence them.
+The original saved design was reported working on the board. A new compile
+does not by itself establish that its generated handoff matches the running
+preloader, that Linux can access the peripherals, or that its bitstream has
+been loaded and tested. Those were checked for the 40 MHz follow-up below.
+Existing Quartus pin, DDR calibration and timing warnings must still be
+examined in the new reports; the build does not silence them.
 
 ## First DE10-Nano HPS-to-fabric smoke result
 
@@ -206,7 +205,7 @@ bridge lifecycle, with systemd available to supervise it. This smoke result
 does not verify the Ingrid CPU, shared RAM, or an Ingrid-owned Platform
 Designer system.
 
-## UIO BRAM binding and latest board smoke (2026-12-22)
+## UIO BRAM binding and initial 50 MHz board smoke (2026-12-22)
 
 The confirmed `onchip_memory2_0.s1` window `0x00020000–0x0003ffff` behind
 `mm_bridge_0.m0` translates to HPS physical `0xff220000–0xff23ffff`
@@ -239,10 +238,42 @@ image and bridge enable are volatile and may need to be reapplied after reset
 or power loss.
 
 Quartus completed Analysis & Synthesis, fitting, timing analysis, and RBF
-conversion with zero compile errors. The result is not timing-closed at the
-configured 50 MHz: the Slow 1100 mV 100 C `FPGA_CLK1_50` setup slack is
-`-2.251 ns`, with reported Fmax `44.94 MHz`. The fitter also reports 72 of 172
-pins without exact location assignments (warning 169085) and no exact
-location assignment for `HPS_DDR3_RZQ` (warning 174073). Treat the board result
-as an HPS bridge, LED, and UIO binding smoke test only; it is not evidence that
-the RV64 core meets timing or executes a program on hardware.
+conversion with zero compile errors. At this point the core was on the 50 MHz
+`clk_0` clock and missed timing: Slow 1100 mV 100 C setup slack was
+`-2.251 ns`, with reported Fmax `44.94 MHz`. The fitter also reported 72 of
+172 pins without exact location assignments (warning 169085) and no exact
+location assignment for `HPS_DDR3_RZQ` (warning 174073). This was only an HPS
+bridge, LED, and UIO binding smoke test; it did not establish core timing or
+program execution.
+
+## 40 MHz core clock follow-up (2026-12-22)
+
+To give the current core design timing margin, `core_pll` now takes the
+existing 50 MHz `clk_0` reference and generates a 40.0 MHz core clock. The rest
+of the GHRD, including `onchip_memory2_0`, remains at 50 MHz. Platform
+Designer inserted handshake clock-crossing logic for both Avalon command and
+response paths between the core and the 50 MHz RAM. The core reset combines
+the existing base reset with PLL unlock and deasserts synchronously to the
+40 MHz core clock.
+
+The full Platform Designer, Quartus, and RBF build completed with zero compile
+errors. The timing report identifies the generated core clock at 40.0 MHz.
+For the Slow 1100 mV 100 C corner, the worst core-clock setup slack is
+`+2.480 ns` and hold slack is `+0.461 ns`; both reports have zero violations.
+The critical setup path is still the instruction-to-register-file path, with
+17 logic levels and 21.895 ns data delay. Quartus still reports that the
+design is not fully constrained overall; unrelated HPS DDR calibration
+reports and the existing pin-location warnings remain separate items to
+review. A fresh Spade Verilator run passed 43 test cases; its QEMU differential
+reference case was skipped because `qemu-riscv64` is not installed.
+
+The 40 MHz SOF was loaded into the board through JTAG. On the running Debian
+system, `ghrd status` read the expected SYSID `0x494e4752`; UIO reported
+`0xff220000–0xff23ffff` as a 128 KiB range; `bram info` passed its range check;
+and the LED PIO changed from `0x7f` to `0x01` and was restored to `0x7f`. No
+BRAM contents were read or written. No test program was loaded on the board,
+so these checks do not prove program execution across the Qsys Avalon clock
+crossing. The physical clock was not measured on the board; 40.0 MHz is
+verified from the generated PLL configuration and Quartus timing report. The
+JTAG image remains volatile and may need to be reloaded after reset or power
+loss.
