@@ -1,5 +1,7 @@
 // Inactive Avalon-MM interface shell; this is not a core implementation.
 // See docs/12-spade-workspace.md for the candidate host profile.
+mod alu;
+mod regfile;
 
 #[no_mangle(all)]
 entity ingrid_spade_core(
@@ -23,6 +25,8 @@ entity ingrid_spade_core(
     set avm_address = 0;
     set avm_read = false;
     set avm_write = false;
+
     set avm_writedata = 0;
     set avm_byteenable = 0;
+
 }

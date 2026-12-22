@@ -158,6 +158,20 @@ def project(root: Path) -> ProjectConfig:
             (_P("build/spade.sv"),),
             "ingrid_spade_core",
         ),
+        # These are stable, flattened test tops emitted into the same
+        # generated Spade file as the shell. They share its Bender source set.
+        "ingrid_spade_alu_dut": FileSet(
+            "ingrid_spade_alu_dut",
+            "generated Spade RV64 ALU Cocotb top",
+            (_P("build/spade.sv"),),
+            "ingrid_spade_core",
+        ),
+        "ingrid_spade_regfile_dut": FileSet(
+            "ingrid_spade_regfile_dut",
+            "generated Spade RV64 register-file Cocotb top",
+            (_P("build/spade.sv"),),
+            "ingrid_spade_core",
+        ),
         # Assembled RV64 core (rtl/ingrid/README.md): pkg must come first.
         "ingrid_core": FileSet(
             "ingrid_core",
@@ -283,7 +297,11 @@ def project(root: Path) -> ProjectConfig:
         expected_failures=(
             ("test_ingrid_dpram_collision", "ingrid_dpram"),
         ),
-        spade_test_module="test_ingrid_spade_core",
+        spade_tests=(
+            ("test_ingrid_spade_core", "ingrid_spade_core"),
+            ("test_spade_alu", "ingrid_spade_alu_dut"),
+            ("test_spade_regfile", "ingrid_spade_regfile_dut"),
+        ),
         test_package="sim.test",
         test_dir=_P("sim/test"),
         # Opt-in vendor-IP suite: the saved GHRD system's dual-port on-chip
@@ -316,7 +334,11 @@ def project(root: Path) -> ProjectConfig:
         project_dir=_P("."),
         swim_config=_P("swim.toml"),
         compiler_lock=_P("swim.lock"),
-        sources=(_P("src/main.spade"),),
+        sources=(
+            _P("src/main.spade"),
+            _P("src/alu.spade"),
+            _P("src/regfile.spade"),
+        ),
         generated_verilog=_P("build/spade.sv"),
         # Content-committed snapshot of build/spade.sv for the Platform
         # Designer dependency: Swim rewrites its output and swim.lock on
