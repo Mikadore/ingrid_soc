@@ -315,3 +315,47 @@ impl DecodedInstruction {
 entity ingrid_spade_decode(instr: RawInstruction, decoded: inv DecodedInstruction) {
     set decoded = DecodedInstruction::decode(instr);
 }
+
+// Flattened, stable-name top for the decoder Cocotb suite (same pattern as
+// ingrid_spade_alu_dut / ingrid_spade_regfile_dut). The decoder's result is
+// one packed struct; this adapter exposes every field as a scalar port so
+// the bench does not depend on the compiler's struct-field packing. Enum
+// ports still carry the declaration-order variant index of src/common.spade
+// and src/decode.spade; sim/test/test_spade_decode.py documents those
+// mappings and fails loudly if they change.
+#[no_mangle(all)]
+entity ingrid_spade_decode_dut(
+    instr: RawInstruction,
+    kind: inv InstructionKind,
+    rs1: inv uint<5>,
+    rs2: inv uint<5>,
+    rd: inv uint<5>,
+    uses_rs1: inv bool,
+    uses_rs2: inv bool,
+    writes_rd: inv bool,
+    immediate: inv uint<64>,
+    alu_op: inv AluOp,
+    alu_a: inv AluASource,
+    alu_b: inv AluBSource,
+    memory_op: inv MemoryOp,
+    branch_op: inv BranchOp,
+    system_op: inv SystemOp,
+    csr_address: inv uint<12>,
+) {
+    let d = DecodedInstruction::decode(instr);
+    set kind = d.kind;
+    set rs1 = d.rs1;
+    set rs2 = d.rs2;
+    set rd = d.rd;
+    set uses_rs1 = d.uses_rs1;
+    set uses_rs2 = d.uses_rs2;
+    set writes_rd = d.writes_rd;
+    set immediate = d.immediate;
+    set alu_op = d.alu_op;
+    set alu_a = d.alu_a;
+    set alu_b = d.alu_b;
+    set memory_op = d.memory_op;
+    set branch_op = d.branch_op;
+    set system_op = d.system_op;
+    set csr_address = d.csr_address;
+}
