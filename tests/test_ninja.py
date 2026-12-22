@@ -183,14 +183,41 @@ class TestGeneration:
         assert missing == set(), (
             f"generated IP sources without a producer edge: {sorted(missing)}"
         )
+        for source in generated_sources:
+            producers = [edge for edge in manifest.edges if source in map(str, edge.outputs)]
+            assert len(producers) == 1, f"{source} must have exactly one producer"
+            assert producers[0].rule == "QSYS_BASELINE"
+            # Qsys removes and recreates outputs; Ninja restat compares mtimes,
+            # so it cannot hide downstream dirtiness after a regeneration.
+            assert not producers[0].restat
         # And the suite must be ready exactly when its tools are, without
         # any extra pre-run requirement.
         assert targets["test-ip-questa"].ready
 
-    def test_ip_suite_reruns_when_generated_hdl_content_changes(self, fake_repo: Path, tool_env) -> None:
-        """The SIM_SOURCES edge must depend on the generated vendor HDL
-        (not only on the .qip), so the suite reruns when that file's
-        content changes."""
+    @pytest.mark.parametrize("missing_tool", ["qsys-generate", "swim"])
+    def test_ip_suite_is_blocked_without_generator_tools(
+        self, fake_repo: Path, tool_env, fake_bin: Path, fake_home: Path, missing_tool: str
+    ) -> None:
+        """The IP suite must not be ready when its generated-source producer
+        cannot be present in the Ninja graph."""
+        if missing_tool == "qsys-generate":
+            qsys_generate = (fake_home / "altera_lite" / "25.1std" / "quartus"
+                             / "sopc_builder" / "bin" / "qsys-generate")
+            qsys_generate.unlink()
+        else:
+            (fake_bin / "swim").unlink()
+
+        project = load_project(fake_repo)
+        _, targets = graph_gen.build_graph(project, _inv(fake_repo, tool_env))
+        target = targets["test-ip-questa"]
+        assert not target.ready
+        assert any(b.kind is BlockerKind.MISSING_TOOL for b in target.blockers)
+        expected = "Platform Designer generation" if missing_tool == "qsys-generate" else "Swim"
+        assert any(expected in b.message for b in target.blockers)
+
+    def test_ip_suite_tracks_generated_hdl_in_sim_edges(self, fake_repo: Path, tool_env) -> None:
+        """The flist and run edges must depend on generated vendor HDL, so
+        Ninja schedules the suite when that source changes."""
         project = load_project(fake_repo)
         result = graph_gen.generate(project, _inv(fake_repo, tool_env))
         for cfg in project.sim.ip_tests:
@@ -201,6 +228,13 @@ class TestGeneration:
             for source in cfg.sources:
                 assert f" {source}" in f" {flist_line.split(':', 1)[1]}", (
                     f"{cfg.dut} flist must track {source}"
+                )
+                run_line = next(
+                    ln for ln in result.content.splitlines()
+                    if ln.startswith(f"build build/test/{cfg.dut}-questa.stamp: COCOTB_RUN")
+                )
+                assert f" {source}" in f" {run_line.split(':', 1)[1]}", (
+                    f"{cfg.dut} run edge must track {source}"
                 )
 
     def test_regenerate_tracks_the_description_and_implementation(self, fake_repo: Path, tool_env) -> None:
