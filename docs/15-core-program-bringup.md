@@ -103,16 +103,25 @@ synchronous reset; any RAM write committed before an unexpected external
 reset would remain, which is why the HPS rewrites the program and sentinels
 while reset is held for each fresh configuration.
 
+A loss of PLL lock during execution also resets the core-side wrapper while
+the HPS-side release bit can remain set. The current design does not establish
+safe recovery from that partial reset: after lock returns the core may restart
+with the clock crossing still holding an earlier transaction. Recover by
+reconfiguring the FPGA before loading and running another program; do not
+rely on automatic restart following a PLL lock loss.
+
 ### Timing constraints
 
-`platform/ghrd/DE10_NANO_SOC_GHRD.sdc` adds targeted asynchronous CDC
-constraints: the 40 MHz -> 50 MHz bring-up status paths are false-pathed into
-`*ingrid_bringup*`, and the 50 MHz -> 40 MHz release level is false-pathed
-into the wrapper's `release_meta` synchronizer flop. The synchronizer
-flip-flops carry Quartus synchronizer/preserve attributes; the multi-bit
-status payload is held stable for multiple destination cycles before capture.
-The generated 40 MHz clock and existing Avalon handshake crossing remain in
-the design and timing reports.
+`platform/ghrd/DE10_NANO_SOC_GHRD.sdc` false-paths the 40 MHz -> 50 MHz
+single-bit halt and release indications only to their first synchronizer
+flops, and the 50 MHz -> 40 MHz release level only to the wrapper's
+`release_meta` synchronizer flop. The synchronizer flip-flops carry Quartus
+synchronizer/preserve attributes. The multi-bit halt reason and PC are held
+stable and captured after the halt synchronizer and an extra destination
+clock edge. A 20 ns maximum delay bounds their path to the capture registers;
+the hold path is exempt because those registers capture only after the
+handshake's settling interval. The generated 40 MHz clock and existing
+Avalon handshake crossing remain in the design and timing reports.
 
 ### Instrumented SOF and timing result
 
@@ -133,13 +142,14 @@ Fmax 44.19 MHz. The 50 MHz `FPGA_CLK1_50` clock has Slow 100 C setup slack
 +8.632 ns and hold +0.264 ns. All reported clock setup/hold corners have
 zero violations.
 
-The new CDC constraints are recognized as Complete in
+For the original board-tested SOF, the CDC constraints were recognized as Complete in
 `build/ghrd/BRINGUP_exceptions.rpt`; the custom CDC reports
 (`BRINGUP_CDC_50_to_40_setup.rpt`, `BRINGUP_CDC_40_to_50_setup.rpt`) show
 only the existing generated handshake-crosser data-buffer paths (positive
 slack 90–100 ns under their vendor constraints), while the new bring-up
-status/release paths are excluded from inter-clock analysis by the explicit
-false-path/synchronizer scheme. Quartus reports **68 synchronizer chains
+status/release paths were excluded from inter-clock analysis by the original
+false-path scheme. That scheme was narrowed in review to constrain the
+multi-bit payload, as described above. Quartus reported **68 synchronizer chains
 found** (up from 65 before the change), including the three new two-flop
 chains (`release_meta/release_sync`, `halt_meta/halt_sync`,
 `released_meta/released_sync`). The pre-existing fitter critical warnings
@@ -285,8 +295,8 @@ those occurred in either run.
 
 ### Final board state
 
-The **tested instrumented SOF remains loaded** (JTAG-volatile); the prior
-40 MHz SOF was not restored (preserved copy:
+At the end of the initial runs the **tested instrumented SOF remained loaded**
+(JTAG-volatile); the prior 40 MHz SOF was not restored (preserved copy:
 `build/preserved/DE10_NANO_SoC_GHRD_40mhz_prior.sof`, SHA-256
 `c954b807...`). The HPS bridge remains enabled, SYSID `0x494e4752`, UIO
 mapping unchanged, LED PIO `0x7f`, and the core is halted at the successful
@@ -294,6 +304,27 @@ program end: `CONTROL=0x00000001`, `STATUS=0x00000003`,
 `HALT_REASON=0x00000003`, `HALT_PC=0x0000000000000048`, RAM `0x400` =
 `0x0000000000007f2a`, RAM `0x408` = `0x00000123`. No SD card or root
 filesystem writes were made.
+
+### Review follow-up: constrained status payload
+
+The review replaced the broad 40-to-50 MHz false path with the targeted
+synchronizer exceptions and 20 ns payload limit described above. A fresh
+Platform Designer, Quartus and RBF build completed with zero errors. The
+revised SOF's BLAKE3 hash is
+`672c7988200abf7d479cd6258441b7a58f4304923c0252fcfe17b37c905a6175`.
+At the Slow 1100 mV 100 C corner, core-clock setup slack was +2.218 ns and
+hold slack +0.448 ns. The targeted report found the payload setup paths,
+with worst slack +12.238 ns and no violations; the maximum-delay exception
+was reported as Complete. Existing overall constraint and pin warnings
+remain.
+
+The revised SOF was loaded twice via JTAG, once per fresh run. On each run,
+all control/status registers initially read zero, all 22 program words and
+the result sentinels were read back, and the released core halted with
+`STATUS=3`, `REASON=3` and `PC=0x48`. Both runs returned result
+`0x0000000000007f2a` and marker `0x00000123`. The revised JTAG-volatile SOF
+remained loaded after the second run, with the core halted at the success
+instruction.
 
 ## Limitations and boundaries
 

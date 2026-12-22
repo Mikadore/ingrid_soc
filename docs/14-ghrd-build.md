@@ -298,19 +298,20 @@ accessible. The wrapper synchronizes the sticky release level to the 40 MHz
 core clock, snapshots halt/reason/PC together, and the 50 MHz bring-up block
 synchronizes/captures the payload coherently for HPS reads. The existing
 40 MHz core PLL, 50 MHz RAM, and generated handshake Avalon clock crossing
-are retained; targeted SDC false paths cover the new CDC paths. Register
+are retained; the SDC exempts synchronizer inputs and bounds the status
+payload's arrival time. Register
 behavior, reset/transaction analysis (including the generated crosser's
 partial-reset hazards measured in Questa), the test program/disassembly,
 timing, and both fresh-configuration board runs are in
 [docs/15-core-program-bringup.md](15-core-program-bringup.md).
 
-The rebuilt SOF (SHA-256
-`a63a7f2b60d6d3de6be17baed067f90e3249c6e1ca3ec716df737092ca455cee`)
+The review build (SOF BLAKE3
+`672c7988200abf7d479cd6258441b7a58f4304923c0252fcfe17b37c905a6175`)
 completed with zero compile errors. Slow 1100 mV 100 C core-clock setup
-slack is `+1.886 ns` (Fmax `43.26 MHz`), hold slack `+0.461 ns`; all
-reported setup/hold corners have zero violations, though the overall design
-remains not fully constrained and the pre-existing HPS DDR calibration and
-pin-location warnings remain. Both controlled program runs (each loaded from
+slack is `+2.218 ns`, hold slack `+0.448 ns`; the constrained status payload
+has `+12.238 ns` worst setup slack. The overall design remains not fully
+constrained and the pre-existing HPS DDR calibration and pin-location
+warnings remain. Both controlled program runs (each loaded from
 a fresh FPGA configuration via Quartus Programmer, after writing and
 verifying the 88-byte RV64I program and sentinels through UIO) reached
 `STATUS=0x3` (`halted|released`), `HaltReason=3` (`Ebreak`), `halt_pc=0x48`,
