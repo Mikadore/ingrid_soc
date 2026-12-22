@@ -1,4 +1,4 @@
-entity regfile<#uint XLEN>(
+pub entity regfile<#uint XLEN>(
     clk: clock,
     rst: bool,
     rs1: uint<5>,

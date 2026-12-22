@@ -1,22 +1,6 @@
-enum AluOp {
-    ADD,
-    SUB,
-    SLL,
-    SLT,
-    SLTU,
-    XOR,
-    SRL,
-    SRA,
-    OR,
-    AND,
-    ADDW,
-    SUBW,
-    SLLW,
-    SRLW,
-    SRAW,
-}
+use ingrid_spade::common::AluOp;
 
-struct AluResult {
+pub struct AluResult {
     result: uint<64>,
     a_eq_b: bool,
     a_lt_b: bool,
@@ -27,7 +11,7 @@ fn sext_w<#uint N>(x: uint<32>) -> uint<N> {
     sext(x.as_int()).as_uint()
 }
 
-entity ingrid_alu(
+pub entity ingrid_alu(
     op: AluOp,
     a: uint<64>,
     b: uint<64>,

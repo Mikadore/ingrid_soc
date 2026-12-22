@@ -154,7 +154,7 @@ def project(root: Path) -> ProjectConfig:
         # Generated Spade core-shell HDL, built by Swim before Bender emits its flist.
         "ingrid_spade_core": FileSet(
             "ingrid_spade_core",
-            "generated inactive Spade shell with an Avalon-MM host",
+            "generated sequential Spade core with an Avalon-MM host",
             (_P("build/spade.sv"),),
             "ingrid_spade_core",
         ),

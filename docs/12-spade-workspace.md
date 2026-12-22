@@ -1,14 +1,28 @@
 # Spade workspace and simulation path
 
-The repository root is the Swim project, and the Spade sources live under
-`src/` (today `src/main.spade`). There is no current core implementation;
-`ingrid_spade_core` is only an inactive interface shell. It sketches one
-Avalon-MM master host for the future core's instruction fetches and data
-accesses. Its three interrupt inputs are level signals.
+The repository root is the Swim project. `ingrid_spade_core` is a sequential
+RV64 core MVP connecting fetch, decoder, register file, ALU and the Avalon
+memory adapter. It begins fetching at byte address zero after reset. It is not
+a complete or hardware-validated core; the three interrupt inputs are currently
+ignored.
+
+The controller executes one instruction at a time. ALU operations, aligned
+loads and stores, branches, jumps, and FENCE are connected. Unsupported or
+system instructions (including EBREAK), misaligned accesses, and addresses
+outside the 32-bit physical bus halt the core until reset. There are no
+architectural traps, CSRs, interrupts, bus error reporting, or halt output.
+FENCE is a no-op because the core issues only one request at a time. A
+misaligned or out-of-range jump target is detected on the subsequent fetch;
+the link register may already have been written. This is not precise RISC-V
+exception behavior.
+
+A programmed GHRD design incorporating this version will start fetching and
+may write RAM after reset. Do not treat it as an inactive shell. No board
+programming or hardware validation is implied by the unit tests.
 
 ## Avalon-MM host
 
-The port prefix is `avm_`. The shell's candidate host has a 32-bit byte
+The port prefix is `avm_`. The core host has a 32-bit byte
 address, 64-bit read and write data, and eight byte enables. Use one command
 at a time and `waitrequestAllowance=0`. A command transfers on the rising
 edge where `read` or `write` is asserted and `waitrequest` is low. Hold the
@@ -21,8 +35,7 @@ The core must arbitrate them before driving `avm_`: it issues one command,
 keeps the other request pending or stalled, and remembers whether an accepted
 read response belongs to a fetch or a load. This serializes simultaneous
 fetch/data requests; it does not provide two independent same-cycle memory
-transactions. The inactive shell emits no requests; it is not yet connected
-to the standalone memory adapter described below.
+transactions. The sequential core uses the memory adapter described below.
 
 ## Standalone Spade memory adapter MVP
 
@@ -48,8 +61,7 @@ The system must reset or drain the slave/interconnect so an old outstanding
 read response cannot arrive after reset; the interface has no transaction ID
 or cancellation mechanism. The adapter assumes the addressed slave supports
 the required byte enables and has not been validated against the GHRD RAM or
-peripherals. The core shell remains idle, so these unit tests do not establish
-program execution or hardware behavior.
+peripherals. The adapter tests alone do not establish core execution or hardware behavior.
 
 The 64-bit host drives an 8-byte-aligned bus address. Byte enables select
 the desired lanes on stores and subword reads. For a 32-bit instruction
@@ -62,7 +74,7 @@ Candidates include the reference shared RAM wrapper in
 [docs/11-dpram.md](11-dpram.md) and Quartus On-Chip Memory IP. The selected
 implementation must match the host's clock, width, byte-enable, latency, and
 collision contract; no RAM implementation is mandated by this interface.
-With the current shell, `avm_read` and `avm_write` are always low.
+The core now drives `avm_read` and `avm_write` while executing.
 
 The DE10-Nano GHRD baseline now instantiates the shell through a small
 Platform Designer wrapper (`platform/ghrd/ip/ingrid_spade_core/`). The
@@ -70,16 +82,16 @@ component metadata exposes `clk`, active-high `reset`, and the `avm`
 Avalon-MM master; the wrapper ties `irq_software`, `irq_timer`, and
 `irq_external` low. In the saved system the master connects to
 `onchip_memory2_0.s2`, the shell is clocked/reset by `clk_0`, and the HPS
-path remains `mm_bridge_0.m0 -> onchip_memory2_0.s1`. The shell is connected
-but idle: this integration checks component generation and wiring only and
-does not verify core execution.
+path remains `mm_bridge_0.m0 -> onchip_memory2_0.s1`. The earlier integration
+was checked with an idle shell; the active core has not been validated against
+this RAM contract or on the board.
 
 ## Project layout
 
 ```text
 swim.toml          Swim project file + pinned Spade compiler revision
 swim.lock          resolved Spade compiler revision
-src/main.spade     inactive Avalon-MM interface shell and imports
+src/main.spade     sequential core controller and module connections
 src/alu.spade      combinational RV64 ALU entity
 src/regfile.spade  generic synchronous-write, dual-read register file
                    (src/ is Swim's Spade-module area; each module directory
@@ -159,11 +171,8 @@ cleanup: the next ingrid command regenerates `build/build.ninja` from
 
 ## Verification scope
 
-The Spade Cocotb suite checks that the generated shell has the expected
-Avalon-MM ports and keeps commands and payloads idle, compares all RV64 ALU
-operations and comparison flags against a Python reference model, and checks
-register-file reset, writes, x0 behavior, and both read ports. These tests
-exercise the generated entities and their Spade-to-SystemVerilog integration;
-they do not verify a complete core. The RAM wrapper's Cocotb suite exercises
-memory transactions independently of the idle shell. In the GHRD Platform
-Designer system the shell is connected to RAM port `s2` but remains idle.
+The Spade Cocotb suite exercises the core using small programs against a
+stalling Avalon memory model, alongside individual ALU, register-file, decode,
+and memory-adapter tests. Program tests check arithmetic, load/store, branches,
+jumps, word operations, and a misaligned store. These are limited functional
+simulations, not ISA certification or DE10-Nano hardware verification.
