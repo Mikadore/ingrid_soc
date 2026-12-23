@@ -357,7 +357,9 @@ def test(
     if suite is TestSuite.SMOKE:
         aliases = [f"test-smoke-{sim.value}"]
     elif suite is TestSuite.SPADE:
-        aliases = [f"test-spade-{sim.value}"]
+        # The Spade suite covers the generated baseline and the hand-written
+        # SystemVerilog twin (same benches), including the differential run.
+        aliases = [f"test-spade-{sim.value}", f"test-spade-sv-{sim.value}"]
     elif suite is TestSuite.SW:
         aliases = ["test-sw"]
     elif suite is TestSuite.HPS:
