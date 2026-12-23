@@ -33,6 +33,56 @@ sources:
     files:
       - build/spade.sv
 
+  # Hand-written SystemVerilog twin of the Spade core workspace
+  # (rtl/spade_sv/): selectable alternative to the generated build/spade.sv
+  # for the post-fit Fmax comparison and the differential suite. Package
+  # first; the core file instantiates the memory unit / regfile / alu.
+  - target: ingrid_sv_core
+    files:
+      - rtl/spade_sv/ingrid_sv_pkg.sv
+      - rtl/spade_sv/ingrid_sv_alu.sv
+      - rtl/spade_sv/ingrid_sv_regfile.sv
+      - rtl/spade_sv/ingrid_sv_memory.sv
+      - rtl/spade_sv/ingrid_sv_core.sv
+
+  # Flattened test tops for the unit benches (same ports as the Spade
+  # *_dut tops, so the same cocotb modules run against both).
+  - target: ingrid_sv_alu_dut
+    files:
+      - rtl/spade_sv/ingrid_sv_pkg.sv
+      - rtl/spade_sv/ingrid_sv_alu.sv
+      - rtl/spade_sv/ingrid_sv_dut_tops.sv
+
+  - target: ingrid_sv_regfile_dut
+    files:
+      - rtl/spade_sv/ingrid_sv_pkg.sv
+      - rtl/spade_sv/ingrid_sv_regfile.sv
+      - rtl/spade_sv/ingrid_sv_dut_tops.sv
+
+  - target: ingrid_sv_decode_dut
+    files:
+      - rtl/spade_sv/ingrid_sv_pkg.sv
+      - rtl/spade_sv/ingrid_sv_dut_tops.sv
+
+  - target: ingrid_sv_memory_dut
+    files:
+      - rtl/spade_sv/ingrid_sv_pkg.sv
+      - rtl/spade_sv/ingrid_sv_memory.sv
+      - rtl/spade_sv/ingrid_sv_dut_tops.sv
+
+  # Differential bench top: generated Spade core + hand-written twin in one
+  # simulation, driven with identical inputs. build/spade.sv is produced by
+  # the pinned Swim project before this flist is emitted.
+  - target: ingrid_spade_sv_diff
+    files:
+      - build/spade.sv
+      - rtl/spade_sv/ingrid_sv_pkg.sv
+      - rtl/spade_sv/ingrid_sv_alu.sv
+      - rtl/spade_sv/ingrid_sv_regfile.sv
+      - rtl/spade_sv/ingrid_sv_memory.sv
+      - rtl/spade_sv/ingrid_sv_core.sv
+      - sim/diff/ingrid_spade_sv_diff_top.sv
+
   # Minimal HPS core bring-up register block and its two-clock simulation
   # top with the Spade core wrapper.
   - target: ingrid_bringup
