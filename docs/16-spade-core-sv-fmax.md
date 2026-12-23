@@ -307,3 +307,97 @@ Source revision of this work: branch `codex/spade-core-sv-translation`
 from `master` `01bf2cd` ("Constrain bring-up status payload timing").
 Simulation environment: Verilator 5.054, Questa 2025.2 (node-locked
 license present), cocotb 2.0.1, Python 3.12 (`uv` venv).
+
+## 7. Structural comparison: generated Spade HDL vs the hand-written twin
+
+This section compares *how the two HDL sources are written* (the behavioral
+equivalence was already established in §2; nothing here is a substitute
+for those simulator results). Reference sources: the generated output
+`build/spade.sv` (and its Quartus name-flattened copy
+`build/spade.quartus.sv`) versus `rtl/spade_sv/`.
+
+### 7.1 What the Spade compiler emits
+
+`build/spade.sv` is compiler output, not hand-written HDL: a
+straight-line encoding of the Spade syntax tree. Its characteristic
+properties:
+
+* **One module per entity *and* per function/lambda/stdlib helper** — 67
+  modules in total (a handful of stdlib helpers, e.g. the CDC/edge
+  detectors, are emitted but not instantiated). Every named Spade
+  expression becomes its own wire, and every std-library operation
+  (ready-handshake plumbing, array `enumerate`/`concat`/`split_at`, enum
+  conversions, CDC helpers) instantiates its own module with real gates:
+  10× `array::concat` + 10× `array::split_at`, 7× `conv::as_int`,
+  3× `rv::with_readiness`, 2× `rv::map`, `rv::append_lower_priority`,
+  `option::map`, …
+* **Traceability**: each wire carries `(* src = "src/<file>:line,col" *)`;
+  module names are escaped scoped identifiers
+  (`\ingrid_spade::alu::ingrid_alu`), flattened to `spade_scoped_<hex>`
+  names in the Quartus copy (285 occurrences).
+* **Everything is `assign`s plus a few register blocks**: 2,672 `assign`
+  statements, 13 `always @(posedge clk)` blocks and 57 `priority casez`
+  selection blocks and 537 `localparam`s. Of the 13 register blocks, 9
+  are in the live hierarchy (memory adapter: state, pending,
+  saved_fetch, saved_data; core: state, pc, instruction, latched_reason;
+  regfile: the packed vector) and 4 belong to uninstantiated stdlib
+  helper modules the compiler still emits (`std::cdc::sync2[_bool]`,
+  `std::io::rising_edge`, `std::io::falling_edge`). Match/enum selection
+  is compiled to one-hot comparator vectors feeding `priority casez`
+  with an explicit X-default arm (≈47 explicit X don't-care defaults,
+  e.g. `{1'd0, 33'bX}` for invalid `Option` payloads).
+* The file ends with an active `default_nettype none` (reset by the
+  component wrapper, docs/14) and carries `COCOTB_CODE` VCD macros that
+  are only defined under `COCOTB_SIM`.
+* Per-unit sizes: core module 1,846 lines, decode function 3,241 lines,
+  memory adapter 1,073 lines, regfile 1,038 lines, ALU 317 lines —
+  10,691 lines total including the five flattened cocotb tops.
+
+### 7.2 How the twin is written
+
+`rtl/spade_sv/` is author-level SystemVerilog: a package plus five
+modules (1,237 lines for the implementation proper; the flattened unit
+tops and the Quartus alias live in separate files). The same behaviors
+are expressed with language constructs instead of generated scaffolding:
+
+| Aspect | Generated Spade HDL | Twin (`ingrid_sv_*`) |
+|---|---|---|
+| Module count | 67 (entities + functions + stdlib helpers) | 9 modules + 1 package |
+| Decoder | separate module `impl#51::decode`, 3,241 lines, per-match-arm comparator/mux module trees, immediates assembled through `array::concat` and `conv::sext` modules | `sv_decode` function in the package (~200 lines): one `case`/`if` structure over `opcode`/`funct3`/`funct6`/`funct7` with localparam enum values, native part-selects and replication sign-extends |
+| ALU | literal intermediates — e.g. `SRA` materializes the 128-bit sign-extended operand (`logic[127:0] wide_s`); comparisons via generated comparator expression trees with `0/1` localparam muxes | native operators (`$signed(a) >>> shamt`, `$signed(a) < $signed(b)`); explicit 32-bit word paths for the `*W` ops |
+| Register file | one packed `reg[63:0]`-vector (2048-bit) whose next value is computed by a balanced `enumerate`/`concat`/`split_at` module tree (the write is a 32-way mux over the whole vector); reads are part-selects — the reason the Spade critical-path endpoint is `regs[1434]` | `logic [63:0] regs [0:31]` unpacked array, single indexed synchronous write, asynchronous reads — endpoint `regs[*][*]` |
+| Memory adapter | `Option<BusRequest>` packed into a 102-bit vector with X-invalid payloads; the Rv handshake (data wins, fetch must hold) realized through `rv::map`/`append_lower_priority`/`with_readiness` module instances | five separate pending registers (`valid/is_fetch/address/write_data/op`); the same ready semantics as two `assign`s (`data_ready = idle && !rst`, `fetch_ready = idle && !rst && !data_valid`); same state encoding, completion/`read_arrived`/fault equations, byte-enable and write-data shifts |
+| Core FSM | state match compiled to comparator + `priority casez` one-hot chains; `next_pc`/writeback/`next_halt_reason` as nested ternary trees across named wires | `case` on the 3-bit state register and `always_comb` if/else chains in the same priority order |
+| Handshake boundary | consumer-ready flows through Spade `port()` pairs (wire loops between parent/child Rv fields) | ready as ordinary output ports, response-ready as ordinary inputs |
+| Naming/attributes | escaped scoped identifiers, `spade_scoped_<hex>` after flattening, per-wire `src` attributes, `default_nettype none`, `COCOTB_CODE` macros | plain identifiers, package localparams, no directives, Verilator lint pragmas only |
+
+### 7.3 Semantics that differ on paper but not observably
+
+* **X handling.** The generated code puts X into invalid `Option` payload
+  bits and X-default arms of `priority casez`; the twin drives zeros for
+  the `None` arms and has no X-defaults. All *defined* results are
+  identical (each side only consumes a payload when its validity bit is
+  proven). The one place this is visible in a 4-state simulator is the
+  pre-first-clock-edge power-up state (the Questa differential run starts
+  comparing after the first reset edge for that reason, §2.2).
+* **Elaboration shape.** Spade's per-expression module hierarchy
+  (`map_1`, `append_lower_priority_0`, …) exists only pre-synthesis;
+  Quartus flattens both sources to the same register + combinational
+  cloud shape. The measured post-fit differences (§4: same critical-path
+  structure, twin ≈ +12% core ALUTs, 42.13 vs 44.38 MHz) come from how
+  the 64-bit datapath and the decode tables decompose into ALUT groups —
+  neither source is "the smaller encoding" across the board: the twin
+  drops the packed-vector mux trees and 128-bit intermediates, but its
+  explicit `case`/`if` decoders and per-bit 64-bit muxes synthesize into
+  wide ALUT groups as well.
+
+### 7.4 How the correspondence is pinned
+
+Nothing above rests on inspection alone: each row of the §7.2 table is
+exercised by the shared unit benches (§2.1), the whole-boundary
+cycle-by-cycle differential suite (§2.2) and the QEMU reference run; the
+decode field layout ([114:0], same field boundaries) is additionally
+pinned by `test_spade_decode`, which drives every field and fails loudly
+on packing changes. The generated file remains the behavioral
+specification; the twin is checked against it, never the other way
+around.
