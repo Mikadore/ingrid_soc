@@ -483,8 +483,9 @@ def _spade(
 
 
 def _soc(
-    project: ProjectConfig, inv
+    project: ProjectConfig, inv, flist_registry: set[str] | None = None
 ) -> tuple[list[NinjaEdge], list[NinjaAlias], list[TargetResult]]:
+    flist_registry = flist_registry if flist_registry is not None else set()
     edges: list[NinjaEdge] = []
     aliases: list[NinjaAlias] = []
     results: list[TargetResult] = []
@@ -505,6 +506,7 @@ def _soc(
             top = name
             target = fs.bender_target or fs.name
             flist = _P(f"build/hdl/{target}.f")
+            flist_registry.add(target)
             flist_cmd = shjoin([str(bender.path), "script", "flist", "-t", target])
             edges.append(
                 NinjaEdge(
@@ -671,108 +673,178 @@ def _soc(
         )
 
     # --- Platform Designer generation: blocked until QSys/HPS revision 1 ----
-    pd = project.platform
     # The reviewed GHRD is a separate, opt-in baseline. It does not resolve
     # Ingrid's own future platform map or make the blinky flow depend on HPS.
-    bd = pd.baseline_build_dir
-    qip = bd / pd.baseline_system / "synthesis" / f"{pd.baseline_system}.qip"
-    sopc = bd / f"{pd.baseline_system}.sopcinfo"
-    sof = bd / "output_files" / f"{pd.baseline_project}.sof"
-    staged_sources = tuple(bd / source.relative_to(pd.baseline_source_dir)
-                           for source in pd.baseline_sources)
-    # The Platform Designer component consumes a Quartus-compatible generated
-    # copy. Its producer uses the content-committed Spade snapshot when
-    # configured, so Swim's output restamping does not force a full GHRD build.
-    spade_verilog = project.spade.quartus_verilog
-    # Simulation-only wrappers (SimConfig.ip_tests) may bind generated vendor
-    # HDL under the Platform Designer build directory (for example the
-    # on-chip RAM synthesis module that qsys-generate writes next to the
-    # .qip).  The generation edge below declares those files as restat
-    # outputs, so they have a producer for clean checkouts and byproduct
-    # rewrites do not dirty downstream edges.
-    pd_generated_outputs = tuple(sorted({
-        source for cfg in project.sim.ip_tests for source in cfg.sources
-        if str(source).startswith(str(bd) + "/")
-    }))
-    if qsys_generate.found and swim.found and python.found:
-        # Stage only declared sources, not arbitrary local files or stale vendor outputs.
-        stage_parts = []
-        for source in pd.baseline_sources:
-            dest = bd / source.relative_to(pd.baseline_source_dir)
-            stage_parts.append(shjoin(["mkdir", "-p", str(dest.parent)]))
-            stage_parts.append(shjoin(["cp", str(source), str(dest)]))
-        stage = " && ".join(stage_parts)
-        generate = shjoin([str(qsys_generate.path), str(bd / f"{pd.baseline_system}.qsys"), "--synthesis=VERILOG"])
-        remove_targets = (qip, sopc, *pd_generated_outputs)
-        remove_outputs = "rm -f " + " ".join(
-            shq(str(p)) for p in remove_targets
-        )
-        edges.append(NinjaEdge(
-            rule="QSYS_BASELINE", outputs=(qip, sopc, *staged_sources, *pd_generated_outputs),
-            inputs=(*pd.baseline_sources, spade_verilog),
-            command=(f"{stage} && {remove_outputs} && "
-                     f"{{ {generate} && test -s {shq(str(qip))} && test -s {shq(str(sopc))}; }} "
-                     f"|| {{ {remove_outputs}; exit 1; }}"),
-            pool=POOL_QUARTUS,
-            # The command removes and recreates these outputs before running
-            # qsys-generate. Ninja's restat compares mtimes, not contents, so
-            # it cannot hide an unchanged-content regeneration here. Let
-            # downstream edges run when Qsys inputs change; normal repeat
-            # builds stay incremental through the content-stable Spade input.
-        ))
-        aliases.append(NinjaAlias("ghrd-generate", (str(qip), str(sopc))))
-        aliases.append(NinjaAlias("platform-generate", (str(qip), str(sopc))))
-        results.append(TargetResult(name="platform-generate", group=TargetId.SOC,
-            description="Generate the reviewed DE10-Nano GHRD baseline", ready=True,
-            in_group_alias=False, outputs=(str(qip), str(sopc)), ninja_target="platform-generate"))
-    else:
-        blockers = tuple(b for b in (
-            _missing_tool_blocker(inv, ToolId.QSYS_GENERATE, "needed to generate the GHRD baseline"),
-            _missing_tool_blocker(inv, ToolId.SWIM, "needed to generate the Spade shell component"),
-            _missing_tool_blocker(inv, ToolId.PYTHON, "needed to flatten Spade names for Quartus"),
-        ) if b is not None)
-        results.append(TargetResult(name="platform-generate", group=TargetId.SOC,
-            description="Generate the reviewed DE10-Nano GHRD baseline", ready=False,
-            in_group_alias=False, blockers=blockers))
-    if qsys_generate.found and quartus_sh.found and swim.found and python.found:
-        compile_cmd = shjoin([str(quartus_sh.path), "--flow", "compile", pd.baseline_project])
-        edges.append(NinjaEdge(rule="QUARTUS_COMPILE", outputs=(sof,), inputs=(qip, sopc, *staged_sources, *pd_generated_outputs),
-            workdir=bd, pool=POOL_QUARTUS,
-            command=f"rm -f {shq(str(sof.relative_to(bd)))} && {compile_cmd}"))
-        aliases.append(NinjaAlias("ghrd-bitstream", (str(sof),)))
-        results.append(TargetResult(name="ghrd-bitstream", group=TargetId.SOC,
-            description="Compile the reviewed DE10-Nano GHRD baseline", ready=True,
-            in_group_alias=False, outputs=(str(sof),), ninja_target="ghrd-bitstream"))
-    else:
-        blockers = tuple(b for b in (
-            _missing_tool_blocker(inv, ToolId.QSYS_GENERATE, "needed to generate the GHRD baseline"),
-            _missing_tool_blocker(inv, ToolId.QUARTUS_SH, "needed to compile the GHRD baseline"),
-            _missing_tool_blocker(inv, ToolId.SWIM, "needed to generate the Spade shell component"),
-            _missing_tool_blocker(inv, ToolId.PYTHON, "needed to flatten Spade names for Quartus"),
-        ) if b is not None)
-        results.append(TargetResult(name="ghrd-bitstream", group=TargetId.SOC,
-            description="Compile the reviewed DE10-Nano GHRD baseline", ready=False,
-            in_group_alias=False, blockers=blockers))
-    rbf = bd / f"{pd.baseline_project}.rbf"
-    if qsys_generate.found and quartus_sh.found and quartus_cpf.found and swim.found and python.found:
-        cpf_cmd = shjoin([str(quartus_cpf.path), "-c", str(sof.relative_to(bd)), str(rbf.relative_to(bd))])
-        edges.append(NinjaEdge(rule="QUARTUS_RBF", outputs=(rbf,), inputs=(sof,),
-            workdir=bd, command=cpf_cmd))
-        aliases.append(NinjaAlias("ghrd-rbf", (str(rbf),)))
-        results.append(TargetResult(name="ghrd-rbf", group=TargetId.SOC,
-            description="Convert the GHRD baseline to RBF", ready=True,
-            in_group_alias=False, outputs=(str(rbf),), ninja_target="ghrd-rbf"))
-    else:
-        blockers = tuple(b for b in (
-            _missing_tool_blocker(inv, ToolId.QSYS_GENERATE, "needed to generate the GHRD baseline"),
-            _missing_tool_blocker(inv, ToolId.QUARTUS_SH, "needed to compile the GHRD baseline"),
-            _missing_tool_blocker(inv, ToolId.QUARTUS_CPF, "needed to convert the GHRD bitstream"),
-            _missing_tool_blocker(inv, ToolId.SWIM, "needed to generate the Spade shell component"),
-            _missing_tool_blocker(inv, ToolId.PYTHON, "needed to flatten Spade names for Quartus"),
-        ) if b is not None)
-        results.append(TargetResult(name="ghrd-rbf", group=TargetId.SOC,
-            description="Convert the GHRD baseline to RBF", ready=False,
-            in_group_alias=False, blockers=blockers))
+    # An optional second variant (project.platform_sv) stages the identical
+    # GHRD into a separate build directory with the hand-written SystemVerilog
+    # core twin in place of the generated Spade core HDL, for the post-fit
+    # Fmax comparison. Only the core HDL differs; the staged qsys/qsf/sdc and
+    # component metadata are byte-identical copies.
+    def emit_ghrd_variant(pd, suffix: str, *, baseline: bool) -> None:
+        # suffix is "" for the baseline variant and "-sv" for the twin build.
+        bd = pd.baseline_build_dir
+        qip = bd / pd.baseline_system / "synthesis" / f"{pd.baseline_system}.qip"
+        sopc = bd / f"{pd.baseline_system}.sopcinfo"
+        sof = bd / "output_files" / f"{pd.baseline_project}.sof"
+        staged_sources = tuple(bd / source.relative_to(pd.baseline_source_dir)
+                               for source in pd.baseline_sources)
+        # The Platform Designer component consumes a Quartus-compatible core
+        # HDL copy. For the baseline that is the flattened generated Spade
+        # file (its producer uses the content-committed Spade snapshot when
+        # configured, so Swim's output restamping does not force a full GHRD
+        # build); for the twin variant it is the concatenated hand-written
+        # SystemVerilog core.
+        core_verilog = project.spade.quartus_verilog if baseline else pd.core_override_verilog
+        override_output = None
+        override_staged = None
+        if not baseline:
+            assert core_verilog is not None
+            override_staged = (bd / "ip" / "ingrid_spade_core" / "spade.quartus.sv")
+        # Simulation-only wrappers (SimConfig.ip_tests) may bind generated
+        # vendor HDL under the Platform Designer build directory (for example
+        # the on-chip RAM synthesis module that qsys-generate writes next to
+        # the .qip).  The generation edge below declares those files as restat
+        # outputs, so they have a producer for clean checkouts and byproduct
+        # rewrites do not dirty downstream edges.
+        pd_generated_outputs = tuple(sorted({
+            source for cfg in project.sim.ip_tests for source in cfg.sources
+            if str(source).startswith(str(bd) + "/")
+        }))
+        # The concatenated core bundle has one producer edge (per variant).
+        if not baseline and pd.core_override_sources:
+            override_output = _P("build/sv_core/spade.quartus.sv")
+            if python.found:
+                cat_parts = [shjoin(["mkdir", "-p", str(override_output.parent)])]
+                cat_parts.append(
+                    "cat " + " ".join(shq(str(project.root / s))
+                                      for s in pd.core_override_sources)
+                    + f" > {shq(str(override_output))}"
+                )
+                edges.append(NinjaEdge(
+                    rule="SV_CORE_BUNDLE",
+                    outputs=(override_output,),
+                    inputs=pd.core_override_sources,
+                    command=" && ".join(cat_parts),
+                    description=(
+                        "concatenate the hand-written SystemVerilog core twin "
+                        f"for Platform Designer -> {override_output}"
+                    ),
+                ))
+        if qsys_generate.found and swim.found and python.found:
+            # Stage only declared sources, not arbitrary local files or stale vendor outputs.
+            stage_parts = []
+            for source in pd.baseline_sources:
+                dest = bd / source.relative_to(pd.baseline_source_dir)
+                stage_parts.append(shjoin(["mkdir", "-p", str(dest.parent)]))
+                stage_parts.append(shjoin(["cp", str(source), str(dest)]))
+            if not baseline and override_output is not None and override_staged is not None:
+                stage_parts.append(shjoin(["mkdir", "-p", str(override_staged.parent)]))
+                stage_parts.append(shjoin(["cp", str(override_output), str(override_staged)]))
+            stage = " && ".join(stage_parts)
+            generate = shjoin([str(qsys_generate.path), str(bd / f"{pd.baseline_system}.qsys"), "--synthesis=VERILOG"])
+            remove_targets = (qip, sopc, *pd_generated_outputs)
+            remove_outputs = "rm -f " + " ".join(
+                shq(str(p)) for p in remove_targets
+            )
+            variant_outputs = (qip, sopc, *staged_sources, *pd_generated_outputs)
+            variant_inputs = (*pd.baseline_sources, core_verilog)
+            if not baseline:
+                variant_outputs = (*variant_outputs, override_staged)
+                variant_inputs = (*variant_inputs, override_output)
+            edges.append(NinjaEdge(
+                rule="QSYS_BASELINE", outputs=variant_outputs,
+                inputs=variant_inputs,
+                command=(f"{stage} && {remove_outputs} && "
+                         f"{{ {generate} && test -s {shq(str(qip))} && test -s {shq(str(sopc))}; }} "
+                         f"|| {{ {remove_outputs}; exit 1; }}"),
+                pool=POOL_QUARTUS,
+                # The command removes and recreates these outputs before running
+                # qsys-generate. Ninja's restat compares mtimes, not contents, so
+                # it cannot hide an unchanged-content regeneration here. Let
+                # downstream edges run when Qsys inputs change; normal repeat
+                # builds stay incremental through the content-stable core input.
+            ))
+            gen_target = f"platform-generate{suffix}"
+            aliases.append(NinjaAlias(f"ghrd{suffix}-generate", (str(qip), str(sopc))))
+            aliases.append(NinjaAlias(gen_target, (str(qip), str(sopc))))
+            results.append(TargetResult(name=gen_target, group=TargetId.SOC,
+                description=("Generate the reviewed DE10-Nano GHRD baseline"
+                             if baseline else
+                             "Generate the GHRD baseline with the hand-written "
+                             "SystemVerilog core twin"),
+                ready=True, in_group_alias=False,
+                outputs=(str(qip), str(sopc)), ninja_target=gen_target))
+        else:
+            blockers = tuple(b for b in (
+                _missing_tool_blocker(inv, ToolId.QSYS_GENERATE, "needed to generate the GHRD baseline"),
+                _missing_tool_blocker(inv, ToolId.SWIM, "needed to generate the Spade shell component"),
+                _missing_tool_blocker(inv, ToolId.PYTHON, "needed to flatten Spade names for Quartus"),
+            ) if b is not None)
+            gen_target = f"platform-generate{suffix}"
+            results.append(TargetResult(name=gen_target, group=TargetId.SOC,
+                description=("Generate the reviewed DE10-Nano GHRD baseline"
+                             if baseline else
+                             "Generate the GHRD baseline with the hand-written "
+                             "SystemVerilog core twin"),
+                ready=False, in_group_alias=False, blockers=blockers))
+        compile_target = f"ghrd-bitstream{suffix}"
+        if qsys_generate.found and quartus_sh.found and swim.found and python.found:
+            compile_cmd = shjoin([str(quartus_sh.path), "--flow", "compile", pd.baseline_project])
+            variant_outputs = (qip, sopc, *staged_sources, *pd_generated_outputs)
+            if not baseline:
+                variant_outputs = (*variant_outputs, override_staged)
+            edges.append(NinjaEdge(rule="QUARTUS_COMPILE", outputs=(sof,), inputs=variant_outputs,
+                workdir=bd, pool=POOL_QUARTUS,
+                command=f"rm -f {shq(str(sof.relative_to(bd)))} && {compile_cmd}"))
+            aliases.append(NinjaAlias(compile_target, (str(sof),)))
+            results.append(TargetResult(name=compile_target, group=TargetId.SOC,
+                description=("Compile the reviewed DE10-Nano GHRD baseline"
+                             if baseline else
+                             "Compile the GHRD baseline with the hand-written "
+                             "SystemVerilog core twin"),
+                ready=True, in_group_alias=False, outputs=(str(sof),), ninja_target=compile_target))
+        else:
+            blockers = tuple(b for b in (
+                _missing_tool_blocker(inv, ToolId.QSYS_GENERATE, "needed to generate the GHRD baseline"),
+                _missing_tool_blocker(inv, ToolId.QUARTUS_SH, "needed to compile the GHRD baseline"),
+                _missing_tool_blocker(inv, ToolId.SWIM, "needed to generate the Spade shell component"),
+                _missing_tool_blocker(inv, ToolId.PYTHON, "needed to flatten Spade names for Quartus"),
+            ) if b is not None)
+            results.append(TargetResult(name=compile_target, group=TargetId.SOC,
+                description=("Compile the reviewed DE10-Nano GHRD baseline"
+                             if baseline else
+                             "Compile the GHRD baseline with the hand-written "
+                             "SystemVerilog core twin"),
+                ready=False, in_group_alias=False, blockers=blockers))
+        rbf = bd / f"{pd.baseline_project}.rbf"
+        rbf_target = f"ghrd-rbf{suffix}"
+        if qsys_generate.found and quartus_sh.found and quartus_cpf.found and swim.found and python.found:
+            cpf_cmd = shjoin([str(quartus_cpf.path), "-c", str(sof.relative_to(bd)), str(rbf.relative_to(bd))])
+            edges.append(NinjaEdge(rule="QUARTUS_RBF", outputs=(rbf,), inputs=(sof,),
+                workdir=bd, command=cpf_cmd))
+            aliases.append(NinjaAlias(rbf_target, (str(rbf),)))
+            results.append(TargetResult(name=rbf_target, group=TargetId.SOC,
+                description=("Convert the GHRD baseline to RBF"
+                             if baseline else
+                             "Convert the SystemVerilog-core GHRD build to RBF"),
+                ready=True, in_group_alias=False, outputs=(str(rbf),), ninja_target=rbf_target))
+        else:
+            blockers = tuple(b for b in (
+                _missing_tool_blocker(inv, ToolId.QSYS_GENERATE, "needed to generate the GHRD baseline"),
+                _missing_tool_blocker(inv, ToolId.QUARTUS_SH, "needed to compile the GHRD baseline"),
+                _missing_tool_blocker(inv, ToolId.QUARTUS_CPF, "needed to convert the GHRD bitstream"),
+                _missing_tool_blocker(inv, ToolId.SWIM, "needed to generate the Spade shell component"),
+                _missing_tool_blocker(inv, ToolId.PYTHON, "needed to flatten Spade names for Quartus"),
+            ) if b is not None)
+            results.append(TargetResult(name=rbf_target, group=TargetId.SOC,
+                description=("Convert the GHRD baseline to RBF"
+                             if baseline else
+                             "Convert the SystemVerilog-core GHRD build to RBF"),
+                ready=False, in_group_alias=False, blockers=blockers))
+
+    emit_ghrd_variant(project.platform, "", baseline=True)
+    if project.platform_sv is not None:
+        emit_ghrd_variant(project.platform_sv, "-sv", baseline=False)
     pd_blockers = [_decision_blocker(project, DecisionId.QSYS_HPS_REVISION, "needed before any QSys generation runs")]
     for tool_id in (ToolId.QSYS_SCRIPT, ToolId.QSYS_GENERATE):
         b = _missing_tool_blocker(inv, tool_id, "needed by the future Ingrid platform target")
@@ -780,8 +852,8 @@ def _soc(
             pd_blockers.append(b)
     planned = (
         f"Planned command (once revision 1 is settled): "
-        f"qsys-script --script={pd.script.name} --qsys-dir=build && "
-        f"qsys-generate build/{pd.system_name} --synthesis=verilog (in {pd.command_dir}/)"
+        f"qsys-script --script={project.platform.script.name} --qsys-dir=build && "
+        f"qsys-generate build/{project.platform.system_name} --synthesis=verilog (in {project.platform.command_dir}/)"
     )
     results.append(
         TargetResult(
@@ -790,7 +862,7 @@ def _soc(
             description="Platform Designer (QSys) HPS generation from platform/hps_minimal.tcl",
             ready=False,
             in_group_alias=False,  # deliberately NOT part of the soc alias yet
-            outputs=(str(pd.build_dir / f"{pd.system_name}.qsys"),),
+            outputs=(str(project.platform.build_dir / f"{project.platform.system_name}.qsys"),),
             blockers=tuple(pd_blockers + [Blocker(kind=BlockerKind.NOT_IMPLEMENTED, message=planned, remedy="Blocked until the first QSys/HPS revision is settled; see docs/06.")]),
         )
     )
@@ -803,8 +875,9 @@ def _soc(
 
 
 def _tests(
-    project: ProjectConfig, inv
+    project: ProjectConfig, inv, flist_registry: set[str] | None = None
 ) -> tuple[list[NinjaEdge], list[NinjaAlias], list[TargetResult]]:
+    flist_registry = flist_registry if flist_registry is not None else set()
     edges: list[NinjaEdge] = []
     aliases: list[NinjaAlias] = []
     results: list[TargetResult] = []
@@ -1063,105 +1136,141 @@ def _tests(
     # Generated Spade entities are an opt-in Cocotb suite, separate from the
     # existing smoke group. Swim emits all entities into one file; Bender
     # resolves that file once and Cocotb selects each independent top.
+    # The hand-written SystemVerilog twins (SimConfig.sv_tests) reuse the
+    # same machinery with their own Bender source sets and aliases; the twin
+    # benches are the same test modules, so the shared support files apply.
     spade_flists: set[str] = set()
-    for sim_name, tool_id in sim_tools:
-        tool = inv.resolve(tool_id)
-        alias = f"test-spade-{sim_name}"
-        blockers: list[Blocker] = []
-        if not swim.found:
-            blocker = _missing_tool_blocker(inv, ToolId.SWIM, "required to build the Spade cocotb DUT")
-            if blocker is not None:
-                blockers.append(blocker)
-        if not bender.found:
-            blocker = _missing_tool_blocker(inv, ToolId.BENDER, "required to resolve the generated Spade source set")
-            if blocker is not None:
-                blockers.append(blocker)
-        if not tool.found:
-            kind = "required" if sim_name == "verilator" else "optional (license-gated)"
-            blocker = _missing_tool_blocker(inv, tool_id, f"{kind} simulator for the Spade cocotb test")
-            if blocker is not None:
-                blockers.append(blocker)
 
-        if not blockers:
-            stamps: list[str] = []
-            for test_module, dut in project.sim.spade_tests:
-                spade_fs = project.filesets[dut]
-                target = spade_fs.bender_target or spade_fs.name
-                flist = _P(f"build/hdl/{target}.f")
-                if target not in spade_flists:
-                    flist_cmd = shjoin([str(bender.path), "script", "flist", "-t", target])
+    def emit_spade_style_tests(
+        tests: tuple[tuple[str, str], ...],
+        alias_fmt: str,
+        description: str,
+        *,
+        requires_swim: bool,
+    ) -> None:
+        for sim_name, tool_id in sim_tools:
+            tool = inv.resolve(tool_id)
+            alias = alias_fmt.format(sim=sim_name)
+            blockers: list[Blocker] = []
+            if requires_swim and not swim.found:
+                blocker = _missing_tool_blocker(inv, ToolId.SWIM, "required to build the Spade cocotb DUT")
+                if blocker is not None:
+                    blockers.append(blocker)
+            if not bender.found:
+                blocker = _missing_tool_blocker(inv, ToolId.BENDER, "required to resolve the Spade source set")
+                if blocker is not None:
+                    blockers.append(blocker)
+            if not tool.found:
+                kind = "required" if sim_name == "verilator" else "optional (license-gated)"
+                blocker = _missing_tool_blocker(inv, tool_id, f"{kind} simulator for the Spade cocotb test")
+                if blocker is not None:
+                    blockers.append(blocker)
+
+            if not blockers:
+                stamps: list[str] = []
+                for test_module, dut in tests:
+                    dut_fs = project.filesets[dut]
+                    target = dut_fs.bender_target or dut_fs.name
+                    flist = _P(f"build/hdl/{target}.f")
+                    if target not in spade_flists:
+                        # A generated-Spade source set rebuilds its flist when
+                        # Swim output changes; the hand-written twins only
+                        # need Bender. The lint edges (see _soc) may already
+                        # emit the same flist path: one producer only.
+                        flist_inputs = [
+                            _P("Bender.yml"), _P("Bender.lock"),
+                        ]
+                        if any(str(f) == str(project.spade.generated_verilog)
+                               for f in dut_fs.files):
+                            flist_inputs.append(project.spade.generated_verilog)
+                        if target not in flist_registry:
+                            flist_cmd = shjoin([str(bender.path), "script", "flist", "-t", target])
+                            edges.append(
+                                NinjaEdge(
+                                    rule="BENDER_FLIST",
+                                    outputs=(flist,),
+                                    inputs=tuple(flist_inputs),
+                                    command=f"mkdir -p build/hdl && {flist_cmd} > {shq(str(flist))}",
+                                    description=f"bender sources {target}",
+                                )
+                            )
+                            flist_registry.add(target)
+                        spade_flists.add(target)
+                    # Several test modules may share one DUT (core + reference
+                    # suite), so the stamp is per test module.
+                    stamp = _P(f"build/test/{dut}-{sim_name}-{test_module}.stamp")
+                    tb = project.sim.test_path(test_module)
+                    implicit = [
+                        *dut_fs.files,
+                        tb,
+                        *project.sim.spade_test_support_files,
+                        *([runner_dep] if runner_dep else []),
+                    ]
+                    run_cmd = shjoin(
+                        [
+                            py,
+                            "-m",
+                            "pybuild.sim.runner",
+                            "--root",
+                            str(project.root),
+                            "--dut",
+                            dut,
+                            "--sources-file",
+                            str(flist),
+                            "--sim",
+                            sim_name,
+                            "--test-module",
+                            test_module,
+                            "--stamp",
+                            str(stamp),
+                        ]
+                    )
                     edges.append(
                         NinjaEdge(
-                            rule="BENDER_FLIST",
-                            outputs=(flist,),
-                            inputs=(_P("Bender.yml"), _P("Bender.lock"), project.spade.generated_verilog),
-                            command=f"mkdir -p build/hdl && {flist_cmd} > {shq(str(flist))}",
-                            description=f"bender sources {target}",
+                            rule="COCOTB_RUN",
+                            outputs=(stamp,),
+                            inputs=(flist,),
+                            implicit=tuple(implicit),
+                            pool=POOL_QUESTA if sim_name == "questa" else None,
+                            command=run_cmd,
+                            description=f"cocotb {sim_name}: {test_module} [{dut}]",
                         )
                     )
-                    spade_flists.add(target)
-                # Several test modules may share one DUT (core + reference
-                # suite), so the stamp is per test module.
-                stamp = _P(f"build/test/{dut}-{sim_name}-{test_module}.stamp")
-                tb = project.sim.test_path(test_module)
-                implicit = [
-                    *spade_fs.files,
-                    tb,
-                    *project.sim.spade_test_support_files,
-                    *([runner_dep] if runner_dep else []),
-                ]
-                run_cmd = shjoin(
-                    [
-                        py,
-                        "-m",
-                        "pybuild.sim.runner",
-                        "--root",
-                        str(project.root),
-                        "--dut",
-                        dut,
-                        "--sources-file",
-                        str(flist),
-                        "--sim",
-                        sim_name,
-                        "--test-module",
-                        test_module,
-                        "--stamp",
-                        str(stamp),
-                    ]
-                )
-                edges.append(
-                    NinjaEdge(
-                        rule="COCOTB_RUN",
-                        outputs=(stamp,),
-                        inputs=(flist,),
-                        implicit=tuple(implicit),
-                        pool=POOL_QUESTA if sim_name == "questa" else None,
-                        command=run_cmd,
-                        description=f"cocotb {sim_name}: {test_module} [{dut}]",
+                    stamps.append(str(stamp))
+                aliases.append(NinjaAlias(alias, tuple(stamps)))
+                results.append(
+                    TargetResult(
+                        name=alias,
+                        group=None,
+                        description=description.format(sim=sim_name),
+                        ready=True,
+                        outputs=tuple(stamps),
+                        ninja_target=alias,
                     )
                 )
-                stamps.append(str(stamp))
-            aliases.append(NinjaAlias(alias, tuple(stamps)))
-            results.append(
-                TargetResult(
-                    name=alias,
-                    group=None,
-                    description=f"Cocotb tests of generated Spade entities under {sim_name}",
-                    ready=True,
-                    outputs=tuple(stamps),
-                    ninja_target=alias,
+            else:
+                results.append(
+                    TargetResult(
+                        name=alias,
+                        group=None,
+                        description=description.format(sim=sim_name),
+                        ready=False,
+                        blockers=tuple(blockers),
+                    )
                 )
-            )
-        else:
-            results.append(
-                TargetResult(
-                    name=alias,
-                    group=None,
-                    description=f"Cocotb tests of generated Spade entities under {sim_name}",
-                    ready=False,
-                    blockers=tuple(blockers),
-                )
-            )
+
+    emit_spade_style_tests(
+        project.sim.spade_tests,
+        "test-spade-{sim}",
+        "Cocotb tests of generated Spade entities under {sim}",
+        requires_swim=True,
+    )
+    emit_spade_style_tests(
+        project.sim.sv_tests,
+        "test-spade-sv-{sim}",
+        "Cocotb tests of the hand-written SystemVerilog Spade core twin under {sim}",
+        requires_swim=False,
+    )
 
     # Opt-in vendor-IP cocotb suites (SimConfig.ip_tests, IpTestConfig):
     # each DUT combines a simulation-only wrapper (sim/ip/) with generated
@@ -1947,6 +2056,7 @@ _RULES: tuple[NinjaRule, ...] = (
     NinjaRule("SPADE_BUILD", "swim build Spade HDL $out", restat=True),
     NinjaRule("SPADE_COMMIT", "commit Spade HDL snapshot $out", restat=True),
     NinjaRule("SPADE_QUARTUS", "flatten Spade scoped module names for Quartus $out", restat=True),
+    NinjaRule("SV_CORE_BUNDLE", "concatenate the hand-written SystemVerilog core twin for Quartus $out"),
     NinjaRule("QEMU_RUN", "qemu smoke run $out"),
     NinjaRule("CONTAINER_BUILD", "podman build ingrid-image"),
     NinjaRule("UBOOT_CONFIG", "u-boot defconfig $out"),
@@ -1993,9 +2103,12 @@ def build_graph(
     collect((_image_container(project, inv),))
     collect((_firmware(project, inv),))
     collect((_hps(project, inv),))
-    collect((_soc(project, inv),))
+    # The Bender flist edges are shared between the soc group (lint) and the
+    # cocotb test edges: one registry keeps the graph single-producer.
+    flist_registry: set[str] = set()
+    collect((_soc(project, inv, flist_registry),))
     collect((_spade(project, inv),))
-    collect((_tests(project, inv),))
+    collect((_tests(project, inv, flist_registry),))
     collect((_linux(project, inv),))
     collect((_sd_image(project, inv),))
 

@@ -100,7 +100,7 @@ class TestBuildDescription:
         assert project.name == "ingrid_soc_reborn"
         assert project.board.fpga_device == "5CSEBA6U23I7"
         assert set(project.filesets) >= {"ingrid_core", "ingrid_spade_core", "ingrid_dpram"}
-        assert project.lint_filesets == ("ingrid_core", "ingrid_memory")
+        assert project.lint_filesets == ("ingrid_core", "ingrid_memory", "ingrid_sv_core")
 
     def test_project_without_build_py_is_not_a_project_root(self, tmp_path, monkeypatch) -> None:
         from pybuild.errors import ProjectRootError

@@ -77,6 +77,14 @@ class PlatformDesignerConfig:
     baseline_system: str
     baseline_sources: tuple[PurePosixPath, ...]
     blocks_on: DecisionId = DecisionId.QSYS_HPS_REVISION
+    # Optional core-HDL override for a selectable-alternative GHRD build
+    # (the hand-written SystemVerilog twin of the generated Spade core).
+    # `core_override_verilog` is the staged artifact consumed by the
+    # Platform Designer component in place of the generated Spade copy;
+    # `core_override_sources` are its ordered producers (concatenated by the
+    # graph into one file). Both are None/() for the baseline Spade build.
+    core_override_verilog: PurePosixPath | None = None
+    core_override_sources: tuple[PurePosixPath, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -118,6 +126,10 @@ class SimConfig:
     #: These run under the dedicated `test-spade-*` aliases, including the
     #: root shell and any independently testable Spade entities.
     spade_tests: tuple[tuple[str, str], ...]
+    #: Hand-written SystemVerilog twins of the Spade cocotb tops: test module
+    #: name -> HDL top/fileset name (rtl/spade_sv/). Same bench modules as
+    #: `spade_tests`, run under the dedicated `test-spade-sv-*` aliases.
+    sv_tests: tuple[tuple[str, str], ...]
     #: importable package + directory of the cocotb bench modules.
     test_package: str  # e.g. "sim.test"
     test_dir: PurePosixPath  # e.g. "sim/test"
@@ -327,6 +339,9 @@ class ProjectConfig:
     linux: LinuxFlowConfig
     image: ImageConfig
     sources: tuple[SourceCheckout, ...]
+    #: Optional selectable-alternative GHRD build (hand-written SystemVerilog
+    #: core twin): separate build outputs, identical staging otherwise.
+    platform_sv: PlatformDesignerConfig | None = None
     #: build-system policy records (pybuild.config.decisions); build.py
     #: passes them explicitly so the description dependency is visible.
     decisions: tuple[Decision, ...] = ALL_DECISIONS
