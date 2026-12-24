@@ -41,12 +41,45 @@ mod regfile;
 
 use std::rv::Rv;
 use ingrid_spade::alu::ingrid_alu;
-use ingrid_spade::common::{AluASource, AluBSource, BranchOp, HaltReason, SystemOp};
+use ingrid_spade::common::{AluOp, AluASource, AluBSource, BranchOp, HaltReason, SystemOp};
 use ingrid_spade::decode::{DecodedInstruction, InstructionKind};
 use ingrid_spade::memory_unit::{AvalonMasterMM, FetchRequest, DataRequest, ingrid_spade_memory};
 
 // Only one instruction is in flight: no speculation, pipeline, or caches.
-enum CoreState { FetchRequest, FetchResponse, Execute, DataRequest, DataResponse, Halt }
+//
+// Execute is split across two core clocks to shorten the critical path:
+// `Execute` decodes the fetched instruction and captures the ALU operands
+// and the execution context into the `prepared` register; `Compute`
+// evaluates the ALU on the registered operands and commits (register
+// write, next PC) exactly where the single-cycle core committed. Every
+// implemented instruction therefore spends one extra core clock between
+// fetch-response and commit; ECALL, EBREAK and illegal encodings fault in
+// `Execute` without entering `Compute`. Faults stay precise: nothing
+// commits before the fault is detected, and the PC is held at the faulting
+// instruction. The registered operands and context stay stable through the
+// data-request and data-response states, so load/store addresses, store
+// data and access widths remain valid while the Avalon transaction
+// completes.
+enum CoreState { FetchRequest, FetchResponse, Execute, Compute, DataRequest, DataResponse, Halt }
+
+// Execution context captured in Execute and consumed in Compute and in the
+// data-request states. `a`/`b` are the ALU operand mux outputs (PC or rs1;
+// immediate or rs2), `write_data` is rs2 as read in Execute (store data).
+struct PreparedExec {
+    alu_op: AluOp,
+    a: uint<64>,
+    b: uint<64>,
+    write_data: uint<64>,
+    rd: uint<5>,
+    is_alu: bool,
+    is_load: bool,
+    is_store: bool,
+    is_branch: bool,
+    is_jump_or_jalr: bool,
+    is_jalr: bool,
+    is_fence: bool,
+    branch_taken: bool,
+}
 
 #[no_mangle(all)]
 entity ingrid_spade_core(
@@ -70,26 +103,40 @@ entity ingrid_spade_core(
     decl next_pc;
     decl next_instruction;
     decl next_halt_reason;
+    decl next_prepared;
     reg(clk) state: CoreState reset(rst: CoreState::FetchRequest) = next_state;
     reg(clk) pc: uint<64> reset(rst: 0) = next_pc;
     reg(clk) instruction: uint<32> reset(rst: 0) = next_instruction;
     reg(clk) latched_reason: HaltReason reset(rst: HaltReason::None) = next_halt_reason;
-    let (fetching, awaiting_fetch, executing, requesting_data, awaiting_data) = match state {
-        CoreState::FetchRequest => (true, false, false, false, false),
-        CoreState::FetchResponse => (false, true, false, false, false),
-        CoreState::Execute => (false, false, true, false, false),
-        CoreState::DataRequest => (false, false, false, true, false),
-        CoreState::DataResponse => (false, false, false, false, true),
-        CoreState::Halt => (false, false, false, false, false),
+    reg(clk) prepared: PreparedExec reset(rst: PreparedExec {
+        alu_op: AluOp::ADD, a: 0, b: 0, write_data: 0, rd: 0,
+        is_alu: false, is_load: false, is_store: false, is_branch: false,
+        is_jump_or_jalr: false, is_jalr: false, is_fence: false,
+        branch_taken: false,
+    }) = next_prepared;
+    let (fetching, awaiting_fetch, executing, computing, requesting_data, awaiting_data) = match state {
+        CoreState::FetchRequest => (true, false, false, false, false, false),
+        CoreState::FetchResponse => (false, true, false, false, false, false),
+        CoreState::Execute => (false, false, true, false, false, false),
+        CoreState::Compute => (false, false, false, true, false, false),
+        CoreState::DataRequest => (false, false, false, false, true, false),
+        CoreState::DataResponse => (false, false, false, false, false, true),
+        CoreState::Halt => (false, false, false, false, false, false),
     };
     // The fetched instruction remains registered until its operation completes.
     let decoded = DecodedInstruction::decode(instruction);
     decl writeback;
     let (rs1, rs2, dbg_read) = inst regfile::regfile::<64>(clk:, rst:, rs1: decoded.rs1, rs2: decoded.rs2, dbg: dbg_addr, wr: writeback);
-    let a = match decoded.alu_a { AluASource::PC => pc, AluASource::RS1 => rs1 };
-    let b = match decoded.alu_b { AluBSource::IMM => decoded.immediate, AluBSource::RS2 => rs2 };
-    let alu = inst ingrid_alu(op: decoded.alu_op, a:, b:);
+    // Operand capture in Execute: the ALU consumes the registered values in
+    // Compute (and, for loads/stores, the registered address stays stable
+    // through the data transaction).
+    let prepare_a = match decoded.alu_a { AluASource::PC => pc, AluASource::RS1 => rs1 };
+    let prepare_b = match decoded.alu_b { AluBSource::IMM => decoded.immediate, AluBSource::RS2 => rs2 };
+    let alu = inst ingrid_alu(op: prepared.alu_op, a: prepared.a, b: prepared.b);
     // Branch comparisons use rs1/rs2, whereas the ALU selects PC + immediate.
+    // The decision is captured in Execute; no register write happens between
+    // the capture and the Compute commit, so the captured decision matches
+    // the architectural registers this instruction observes.
     let branch_taken = match decoded.branch_op {
         BranchOp::Equal => rs1 == rs2, BranchOp::NotEqual => rs1 != rs2,
         BranchOp::LessThanSigned => rs1.as_int() < rs2.as_int(),
@@ -109,6 +156,7 @@ entity ingrid_spade_core(
         InstructionKind::System => (false, false, false, false, false, false, false, false, true),
         _ => (true, false, false, false, false, false, false, false, false),
     };
+    let is_jump_or_jalr = is_jump || is_jalr;
     // Request ready acknowledges capture by the adapter, not bus completion.
     let (fetch_ready, fetch_ready_inv) = port();
     let (data_ready, data_ready_inv) = port();
@@ -116,7 +164,7 @@ entity ingrid_spade_core(
     let pc_in_range = (pc >> 32) == 0;
     let data_in_range = (alu.result >> 32) == 0;
     let fetch_request = Rv { _payload: if fetching && pc_in_range { Some(FetchRequest { address: trunc(pc) }) } else { None }, is_ready: fetch_ready_inv };
-    let data_request = Rv { _payload: if requesting_data && data_in_range { Some(DataRequest { address: trunc(alu.result), write_data: rs2, access_type: decoded.memory_op }) } else { None }, is_ready: data_ready_inv };
+    let data_request = Rv { _payload: if requesting_data && data_in_range { Some(DataRequest { address: trunc(alu.result), write_data: prepared.write_data, access_type: decoded.memory_op }) } else { None }, is_ready: data_ready_inv };
     let avm = AvalonMasterMM { avm_waitrequest, avm_readdata, avm_readdatavalid, avm_address, avm_read, avm_write, avm_writedata, avm_byteenable };
     let (fetch_response, data_response) = inst ingrid_spade_memory(clk:, rst:, avm:, fetch_req: fetch_request, data_req: data_request);
     // The core accepts a response only in the matching wait state.
@@ -133,21 +181,27 @@ entity ingrid_spade_core(
     // value (no wrap is possible for pc < 2^32).
     let pc_sum: uint<65> = pc + 4u64;
     let pc_plus_four: uint<64> = trunc(pc_sum);
-    // JALR clears bit zero as required by its instruction definition.
-    let target: uint<64> = if is_jalr { alu.result & 0xfffffffffffffffeu64 } else { alu.result };
+    // JALR clears bit zero as required by its instruction definition. The
+    // target is computed in Compute from the registered operands; `pc` is
+    // unchanged until the Compute commit, so PC-relative terms are valid in
+    // both execute cycles.
+    let target: uint<64> = if prepared.is_jalr { alu.result & 0xfffffffffffffffeu64 } else { alu.result };
     // A servable instruction address is 4-byte aligned (RV64I has no C
     // extension) and inside the 32-bit physical address space.
     let target_ok = ((target >> 32) == 0) && ((target & 3u64) == 0);
     // The next sequential instruction must be servable too: an instruction
     // never commits at a PC from which the core could not continue.
     let seq_ok = (pc_sum >> 32) == 0;
-    let is_jump_or_jalr = is_jump || is_jalr;
-    let needs_seq_next = is_alu || is_fence || is_load || is_store || (is_branch && !branch_taken);
-    // Precise faults at execute: nothing commits, the PC does not move.
-    let execute_faulting = executing && (
-        is_illegal
-        || is_system
-        || ((is_branch && branch_taken) || is_jump_or_jalr) && !target_ok
+    let needs_seq_next = prepared.is_alu || prepared.is_fence || prepared.is_load
+        || prepared.is_store || (prepared.is_branch && !prepared.branch_taken);
+    // Precise faults: unsupported encodings and system instructions are
+    // detected in Execute (they need no ALU result); target and next-PC
+    // faults need the ALU result and are detected in Compute. Nothing
+    // commits before the fault is detected, so the fault stays precise and
+    // the PC is held at the faulting instruction.
+    let execute_faulting = executing && (is_illegal || is_system);
+    let compute_faulting = computing && (
+        ((prepared.is_branch && prepared.branch_taken) || prepared.is_jump_or_jalr) && !target_ok
         || needs_seq_next && !seq_ok
     );
     let execute_reason = if is_illegal || is_system {
@@ -156,27 +210,43 @@ entity ingrid_spade_core(
             SystemOp::Ebreak => HaltReason::Ebreak,
             _ => HaltReason::IllegalInstruction, // MRET and CSRs are unsupported
         } } else { HaltReason::IllegalInstruction }
-    } else if (is_branch && branch_taken) || is_jump_or_jalr { HaltReason::TargetFault }
+    } else if (prepared.is_branch && prepared.branch_taken) || prepared.is_jump_or_jalr { HaltReason::TargetFault }
     else { HaltReason::NextPcFault };
+    let next_prepared = if executing {
+        PreparedExec {
+            alu_op: decoded.alu_op,
+            a: prepare_a,
+            b: prepare_b,
+            write_data: rs2,
+            rd: decoded.rd,
+            is_alu, is_load, is_store, is_branch,
+            is_jump_or_jalr, is_jalr, is_fence,
+            branch_taken,
+        }
+    } else { prepared };
     let next_instruction = match fetched { Some(r) => r.instruction, None => instruction };
     let next_pc = if executing && execute_faulting { pc }
-        else if executing && is_jump_or_jalr { target }
-        else if executing && is_branch && branch_taken { alu.result }
-        // Untaken branches and completing ALU/FENCE instructions advance
-        // immediately; loads and stores advance when their data completes.
-        else if executing && (is_alu || is_fence || is_branch) { pc_plus_four }
+        else if computing && compute_faulting { pc }
+        else if computing && prepared.is_jump_or_jalr { target }
+        else if computing && prepared.is_branch && prepared.branch_taken { alu.result }
+        // Untaken branches and completing ALU/FENCE instructions advance at
+        // the Compute commit; loads and stores advance when their data
+        // completes.
+        else if computing && (prepared.is_alu || prepared.is_fence || prepared.is_branch) { pc_plus_four }
         else if awaiting_data && data_done && !data_fault { pc_plus_four }
         else { pc };
     // Loads write back only after a successful response; stores never do.
     let writeback = if executing && execute_faulting { None }
-        else if executing && is_alu { Some((decoded.rd, alu.result)) }
-        else if executing && is_jump_or_jalr { Some((decoded.rd, pc_plus_four)) }
+        else if computing && compute_faulting { None }
+        else if computing && prepared.is_alu { Some((prepared.rd, alu.result)) }
+        else if computing && prepared.is_jump_or_jalr { Some((prepared.rd, pc_plus_four)) }
         else if awaiting_data && data_done && !data_fault && is_load { Some((decoded.rd, load_value)) } else { None };
     // Unsupported system instructions and local faults halt until reset.
     let next_state = match state {
         CoreState::FetchRequest => if !pc_in_range { CoreState::Halt } else if fetch_ready { CoreState::FetchResponse } else { CoreState::FetchRequest },
         CoreState::FetchResponse => if fetch_done { if fetch_fault { CoreState::Halt } else { CoreState::Execute } } else { CoreState::FetchResponse },
-        CoreState::Execute => if execute_faulting { CoreState::Halt } else if is_load || is_store { CoreState::DataRequest } else { CoreState::FetchRequest },
+        CoreState::Execute => if execute_faulting { CoreState::Halt } else { CoreState::Compute },
+        CoreState::Compute => if compute_faulting { CoreState::Halt } else if is_load || is_store { CoreState::DataRequest } else { CoreState::FetchRequest },
         CoreState::DataRequest => if !data_in_range { CoreState::Halt } else if data_ready { CoreState::DataResponse } else { CoreState::DataRequest },
         CoreState::DataResponse => if data_done { if data_fault { CoreState::Halt } else { CoreState::FetchRequest } } else { CoreState::DataResponse },
         CoreState::Halt => CoreState::Halt,
@@ -185,7 +255,7 @@ entity ingrid_spade_core(
     let next_state_halts = match next_state { CoreState::Halt => true, _ => false };
     let next_halt_reason = if !next_state_halts { HaltReason::None }
         else if halted { latched_reason } // stay latched
-        else if executing { execute_reason }
+        else if executing || computing { execute_reason }
         else if awaiting_fetch { HaltReason::FetchFault }
         else if awaiting_data || requesting_data { HaltReason::AddressFault }
         else { HaltReason::FetchFault };

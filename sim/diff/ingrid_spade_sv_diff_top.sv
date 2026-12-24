@@ -1,23 +1,39 @@
 // Differential simulation top: the generated Spade core and the hand-written
-// SystemVerilog twin, side by side, driven with identical inputs.
+// SystemVerilog twin, side by side, each with its own Avalon slave
+// interface so the bench can run them to architectural completion
+// independently.
 //
-// The cocotb bench (sim/test/test_spade_sv_differential.py) drives both
-// instances with the same stimulus every cycle and compares every observable
-// output port cycle by cycle (Avalon command outputs, halt status, debug
-// read). This top exposes each implementation's outputs separately so the
-// bench can name the exact port that diverges.
+// Since the registered-ALU-inputs change (docs/17), the Spade core spends
+// one extra core clock in the Compute state and is therefore NOT
+// cycle-equivalent to the twin anymore (the twin still implements the
+// single-cycle-execute core). The cocotb bench
+// (sim/test/test_spade_sv_differential.py) consequently compares
+// *architectural outcomes*: it runs the same program on each core against
+// an identical slave model (same stall pattern, same read latency) and
+// compares registers (through dbg_addr/dbg_value), memory contents, the
+// accepted write transactions, and the halt reason/PC. The former
+// cycle-by-cycle comparison of the unchanged pair is available in the base
+// branch (codex/spade-core-sv-translation).
 module ingrid_spade_sv_diff_top (
     input  logic        clk,
-    input  logic        rst,
-    input  logic        avm_waitrequest,
-    input  logic [63:0] avm_readdata,
-    input  logic        avm_readdatavalid,
+    input  logic        spade_rst,
+    input  logic        sv_rst,
     input  logic        irq_software,
     input  logic        irq_timer,
     input  logic        irq_external,
     input  logic [4:0]  dbg_addr,
 
-    // Generated Spade core (build/spade.sv).
+    // Avalon slave inputs for the generated Spade core.
+    input  logic        spade_waitrequest,
+    input  logic [63:0] spade_readdata,
+    input  logic        spade_readdatavalid,
+
+    // Avalon slave inputs for the SystemVerilog twin.
+    input  logic        sv_waitrequest,
+    input  logic [63:0] sv_readdata,
+    input  logic        sv_readdatavalid,
+
+    // Generated Spade core outputs.
     output logic [31:0] spade_avm_address,
     output logic        spade_avm_read,
     output logic        spade_avm_write,
@@ -28,7 +44,7 @@ module ingrid_spade_sv_diff_top (
     output logic [63:0] spade_halt_pc,
     output logic [63:0] spade_dbg_value,
 
-    // Hand-written SystemVerilog twin (rtl/spade_sv/).
+    // SystemVerilog twin outputs.
     output logic [31:0] sv_avm_address,
     output logic        sv_avm_read,
     output logic        sv_avm_write,
@@ -37,19 +53,15 @@ module ingrid_spade_sv_diff_top (
     output logic        sv_halt,
     output logic [2:0]  sv_halt_reason,
     output logic [63:0] sv_halt_pc,
-    output logic [63:0] sv_dbg_value,
-
-    // Combinational "any port differs" flag for cheap cycle monitoring.
-    output logic        mismatch
+    output logic [63:0] sv_dbg_value
 );
-    logic mismatch_comb;
 
     ingrid_spade_core u_spade (
         .clk               (clk),
-        .rst               (rst),
-        .avm_waitrequest   (avm_waitrequest),
-        .avm_readdata      (avm_readdata),
-        .avm_readdatavalid (avm_readdatavalid),
+        .rst               (spade_rst),
+        .avm_waitrequest   (spade_waitrequest),
+        .avm_readdata      (spade_readdata),
+        .avm_readdatavalid (spade_readdatavalid),
         .irq_software      (irq_software),
         .irq_timer         (irq_timer),
         .irq_external      (irq_external),
@@ -67,10 +79,10 @@ module ingrid_spade_sv_diff_top (
 
     ingrid_sv_core u_sv (
         .clk               (clk),
-        .rst               (rst),
-        .avm_waitrequest   (avm_waitrequest),
-        .avm_readdata      (avm_readdata),
-        .avm_readdatavalid (avm_readdatavalid),
+        .rst               (sv_rst),
+        .avm_waitrequest   (sv_waitrequest),
+        .avm_readdata      (sv_readdata),
+        .avm_readdatavalid (sv_readdatavalid),
         .irq_software      (irq_software),
         .irq_timer         (irq_timer),
         .irq_external      (irq_external),
@@ -85,18 +97,5 @@ module ingrid_spade_sv_diff_top (
         .halt_pc           (sv_halt_pc),
         .dbg_value         (sv_dbg_value)
     );
-
-    assign mismatch_comb =
-        (spade_avm_address   !== sv_avm_address)   ||
-        (spade_avm_read      !== sv_avm_read)      ||
-        (spade_avm_write     !== sv_avm_write)     ||
-        (spade_avm_writedata !== sv_avm_writedata) ||
-        (spade_avm_byteenable !== sv_avm_byteenable) ||
-        (spade_halt          !== sv_halt)          ||
-        (spade_halt_reason   !== sv_halt_reason)   ||
-        (spade_halt_pc       !== sv_halt_pc)       ||
-        (spade_dbg_value     !== sv_dbg_value);
-
-    assign mismatch = mismatch_comb;
 
 endmodule
