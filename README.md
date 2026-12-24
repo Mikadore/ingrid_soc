@@ -16,6 +16,11 @@ Terasic DE10-Nano (Cyclone V SoC, 5CSEBA6U23I7).
   documents the hand-written SystemVerilog alternative implementation, its
   cycle-by-cycle verification against the generated Spade core, and the
   post-fit Fmax comparison of both through the GHRD Quartus flow.
+- [Registered ALU inputs](docs/17-registered-alu-inputs.md) documents the
+  two-cycle execute experiment in the Spade core (registered ALU operands,
+  operation and context) and its post-fit Fmax measurement: 44.78 →
+  54.10 MHz on the core clock at one extra execute cycle per implemented
+  instruction.
 - [HPS userspace component](hps/README.md) documents the Zig UIO library/CLI,
   GHRD shared BRAM binding, and manual board-test steps.
 - The previous iterations were audited in `docs/01`; the local archive
