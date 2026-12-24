@@ -384,6 +384,31 @@ async def branch_comparisons_taken_and_not_taken(dut):
 
 
 @cocotb.test()
+async def branch_and_operands_see_the_previous_writeback(dut):
+    # Operand-capture alignment across the execute cycles (docs/17): a
+    # register written by the immediately preceding instruction must be
+    # visible as a branch operand, as ALU operand and as store data. The
+    # commit of instruction N happens before instruction N+1 reaches the
+    # operand-capture cycle, so no forwarding or replay is involved.
+    program = [
+        addi(1, 0, 1),                          # x1 = 1 (fresh write)
+        b_type(8, 1, 0, 1),                     # bne x0, x1 -> taken on x1
+        addi(0xBAD, 0, 21),                     # skipped when taken
+        addi(22, 0, 22),                        # fallthrough target
+        addi(0x5A, 0, 6),                       # x6 = 0x5A (fresh write)
+        s_type(0x100, 6, 0, 0),                 # sb x6, 0x100(x0): fresh data
+        i_type(0x100, 0, 4, 8, LOAD),           # lbu x8 = 0x5A
+        addi(3, 0, 9),                          # x9 = 3 (fresh write)
+        r_type(0, 9, 9, 0, 10, 0x33),           # add x10, x9, x9 = 6
+        ebreak(),
+    ]
+    result = await run_core(dut, program)
+    result.assert_halted_ok()
+    expect_regs(result, {1: 1, 21: 0, 22: 22, 6: 0x5A, 8: 0x5A, 10: 6})
+    assert result.memory.word(0x100, 1) == 0x5A
+
+
+@cocotb.test()
 async def branch_offset_boundaries(dut):
     # A bounded countdown loop exercises the backward branch; the largest
     # forward branch offset (+4092) lands on the program's last word.
