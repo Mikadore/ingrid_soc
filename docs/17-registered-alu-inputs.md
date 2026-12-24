@@ -243,7 +243,97 @@ Reading the numbers:
   (§3). Cycle-by-cycle equivalence claims now live with the base branch
   pair only.
 
-## 7. Reproduction summary
+### 5.1 The critical paths mapped to the Spade source
+
+The Timing Analyzer node names map back to Spade through the generated
+HDL's `(* src = "src/…:line,col" *)` attributes and the packed-struct bit
+positions. Both critical paths are the same *architectural* path in both
+builds — the precise-fault gating of the current instruction's own commit
+— and both are walked here netlist stage by netlist stage
+(`build/alu-reg-{baseline,experiment}/core_setup_paths.rpt`, path #1).
+
+**Baseline** (`instruction[18]` → regfile `regs[70]`, 18 levels,
+21.730 ns data delay, +2.670 ns slack). `instruction[18]` is raw bit 18 =
+rs1 field bit 3 (`RawInstruction::rs1_addr`, decode.spade:68).
+
+1. `decode_0|Equal84…/Selector37/Equal93` — the decoder's big
+   `(kind, alu_op, …) = match opcode {…}` (decode.spade:128): opcode/funct
+   comparators and the match-arm mux chain.
+2. `decode_0|_e_3236` — the decoded `rs1` field (decode.spade:305,
+   `rs1: … raw.rs1_addr()`).
+3. `regfile_0|Mux16~9/10` — the 32-entry asynchronous read mux for rs1
+   (regfile.spade:19, `(regs[rs1], …)`).
+4. `a[16]~0` — the ALU operand-A source mux
+   (main.spade:89, `let a = match decoded.alu_a { AluASource::PC => pc, …
+   => rs1 }`; the generated HDL implements this match as an equality on
+   the enum plus a `priority casez`).
+5. `ingrid_alu_0|ShiftLeft1~9/10 → Selector0 → Selector31~8/6` — inside
+   the ALU: the shift network and the 15-way result select
+   (alu.spade:19 `shamt = trunc(b)`, :24 `let result = match op {…}`,
+   shift arms at :27/:29/:32-35). The reported thread runs operand bits
+   through the shifter into one result bit.
+6. `Equal23~10/24/13` — the wide zero-comparisons on the ALU result
+   consumed by `target_ok` (main.spade:140, `(target >> 32) == 0 && …`)
+   and `data_in_range` (main.spade:117); Quartus shares the comparator
+   logic between the two consumers.
+7. `_e_7977` — `execute_faulting` / the writeback-Option tag
+   (main.spade:147 `let execute_faulting = …`, main.spade:171
+   `let writeback = if executing && execute_faulting { None } …`): the
+   ALU-computed target *vetoes* the very register write this cycle would
+   commit — that is the "nothing commits on a fault" rule (§ header
+   comment of main.spade).
+8. `regfile_0|regs[72]~20 → regs[70]|ena → regs[70]` — the regfile write
+   condition and destination flop (regfile.spade:13-17,
+   `if i == rd && rd != 0 { data } else { old }`); `regs[70]` is `x1`
+   bit 6 in the packed 2048-bit register vector.
+
+Paths 5-10 of the report repeat the same chain starting at
+`instruction[24]` (rs2 field bit 4), i.e. through the operand-B mux
+(main.spade:90) instead.
+
+**Experiment** (`prepared[78]` → memory adapter `pending[69]`, 11 levels,
+17.860 ns data delay, +6.516 ns slack). `prepared[78]` is bit 1 of the
+registered operand `b` (the `PreparedExec` packing places `b` at
+bits 140:77). The chain is the same architectural path, with the first
+half now registered:
+
+1. `prepared[78]|q` — the operand register captured in Execute
+   (main.spade:215 `let next_prepared = if executing { PreparedExec {…} }`).
+2. `ingrid_alu_0|ShiftLeft1~17/52 → Selector26~0/4/5` — the ALU on the
+   registered operands (main.spade:135 `inst ingrid_alu(op: prepared.alu_op,
+   a: prepared.a, b: prepared.b)`): here the reported thread is the shift
+   *amount* path — `b` supplies `shamt` (alu.spade:19) — through the shift
+   network into one result bit.
+3. `_e_8102~16/31/17/27/18` — the shared zero-comparator cone on the ALU
+   result: `target_ok` (main.spade:191) and `data_in_range`
+   (main.spade:165), feeding `compute_faulting` (main.spade:203) and the
+   data-request validity (main.spade:167).
+4. `ingrid_spade_memory_0|with_readiness_0|_e_2054[101]~1 → pending[69]|ena
+   → pending[69]` — the request-validity tag through the Rv merge
+   (memory_unit.spade:86-97) into the captured-request register's enable
+   (memory_unit.spade:99): an out-of-range ALU address must not let the
+   adapter capture the request (the AddressFault rule). Sibling paths at
+   ~17.6 ns end at the regfile write enable instead (the writeback
+   version of the same gating).
+
+The **prepare half** was measured explicitly (report_timing from
+`instruction[*]` to `prepared[*]`, `build/ghrd/prepare_half.rpt`): the
+longest path is `instruction[14]` (funct3 bit 2) → decode branch_op
+selection (decode.spade:215-233) → the six-way branch comparator mux over
+rs1/rs2 (main.spade:93 `let branch_taken = match decoded.branch_op {…}`)
+→ `prepared[0]` (`branch_taken`), slack +7.309 ns. So after registering,
+the two execute halves are nearly balanced (≈17.3 ns prepare vs
+≈17.9 ns commit); the commit half remains the worst path and sets the
+54.10 MHz Fmax.
+
+The common architectural tail — ALU result → wide zero-compare →
+fault/validity gating → destination register enable — is the direct HDL
+consequence of the core's completion contract: an instruction's own
+commit must wait for its ALU result to prove the target/data address is
+servable. Any single-cycle-commit core (or a twin of it) carries this
+path; splitting the commit decision from the ALU evaluation further
+(e.g. committing speculatively and rolling back) would change the
+architecture, not just the timing.
 
 ```bash
 git worktree add /var/data/code/ingrid_soc_reborn_alu_reg \
