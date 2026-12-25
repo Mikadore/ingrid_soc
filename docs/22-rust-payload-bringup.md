@@ -1,5 +1,12 @@
 # 22 — Bare-metal Rust payload bring-up for the Ingrid RV64 core
 
+> Migration note (docs/25): the agreed repository baseline now runs Ingrid
+> soft-core firmware in Zig under `sw/` and HPS userspace tooling as a Rust
+> library/CLI under `hps/`. This document records the pre-migration Rust
+> payload implementation; its `sw/rust-payload/` target is superseded by the
+> Zig firmware flow. The hardware/register-map/handoff contract in docs/19 is
+> unchanged.
+
 Status: implemented and verified in host tests + Verilator simulation on
 2026-12-25; **no board run was performed** (no FPGA programming, reset, or
 SD-card action). Base tree: `master` at
