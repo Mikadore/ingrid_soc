@@ -8,23 +8,36 @@
 //     return to the main loop);
 //   * identifies pending sources from the mailbox IRQ_STATUS and UART
 //     IRQ_PENDING/IRQ_ENABLE registers (docs/23);
-//   * drains and echoes RX bytes while waiting for TX_SPACE, clears sticky
-//     UART error bits via IRQ_CLEAR, and acknowledges any pending mailbox
-//     sequence so the shared irq_external level drops before MRET;
-//   * services pending sources until both are clear.
+//   * drains and echoes RX bytes while waiting for TX_SPACE and clears sticky
+//     UART error bits via IRQ_CLEAR;
+//   * rejects any later mailbox request as PAYLOAD_ACTIVE, publishes the
+//     handoff and CORE_STATUS result before ACK, then services until clear.
 //
-// Register-map bases come from the generated platform constants via the
-// read-only `UART_IRQ_BASES` table, not duplicated in assembly.
+// Register-map bases and mailbox rejection values come from generated
+// platform constants via the read-only `IRQ_CONTEXT` table.
 
 use core::arch::global_asm;
 use core::ptr::write_volatile;
 
 use crate::platform;
 
-/// [UART_BASE, MAILBOX_BASE] read by the assembly handler via `la`.
+/// [UART_BASE, MAILBOX_BASE, HANDOFF_BASE, HANDOFF_MAGIC,
+///  CORE_STATUS_BUSY_BASE, CORE_STATUS_PAYLOAD_ACTIVE_BASE,
+///  BOOT_REASON_PAYLOAD_ACTIVE] read by the assembly handler via `la`.
 #[unsafe(no_mangle)]
 #[used]
-static UART_IRQ_BASES: [u64; 2] = [platform::UART_BASE, platform::MAILBOX_BASE];
+static IRQ_CONTEXT: [u64; 7] = [
+    platform::UART_BASE,
+    platform::MAILBOX_BASE,
+    platform::HANDOFF_BASE,
+    platform::HANDOFF_MAGIC,
+    (1u64 << platform::MBOX_CORE_STATUS_READY_BIT)
+        | (1u64 << platform::MBOX_CORE_STATUS_BUSY_BIT),
+    (1u64 << platform::MBOX_CORE_STATUS_READY_BIT)
+        | (platform::MBOX_RESULT_REJECTED << platform::MBOX_CORE_STATUS_RESULT_SHIFT)
+        | (platform::BOOT_REASON_PAYLOAD_ACTIVE << platform::MBOX_CORE_STATUS_REASON_SHIFT),
+    platform::BOOT_REASON_PAYLOAD_ACTIVE,
+];
 
 unsafe extern "C" {
     fn ingrid_uart_irq_handler();
@@ -72,7 +85,7 @@ global_asm!(
     "    csrr t0, mcause",
     "    li t1, 0x800000000000000B",
     "    bne t0, t1, .Luart_irq_done",
-    "    la t0, UART_IRQ_BASES",
+    "    la t0, IRQ_CONTEXT",
     "    ld t0, 0(t0)",             // t0 = UART base
     ".Luart_irq_loop:",
     "    ld t1, 0x18(t0)",          // IRQ_PENDING
@@ -94,15 +107,44 @@ global_asm!(
     "    sb t4, 0x00(t0)",          // DATA lane 0: echo byte
     "    j .Luart_irq_drain",
     ".Luart_irq_mbox:",
-    "    la t5, UART_IRQ_BASES",
+    "    la t5, IRQ_CONTEXT",
     "    ld t5, 8(t5)",             // t5 = mailbox base
     "    ld t6, 0x38(t5)",          // IRQ_STATUS
-    "    andi t6, t6, 1",           // PENDING
-    "    beqz t6, .Luart_irq_done",
-    "    ld t6, 0x28(t5)",          // REQ_META; sequence in [63:32]
+    "    andi t3, t6, 1",           // PENDING
+    "    beqz t3, .Luart_irq_done",
     "    srli t6, t6, 32",
+    // Publish BUSY for this sequence while the rejection record is written.
+    "    la t3, IRQ_CONTEXT",
+    "    ld t3, 32(t3)",            // CORE_STATUS ready | busy
+    "    slli t4, t6, 32",
+    "    or t3, t3, t4",
+    "    sd t3, 0x48(t5)",          // CORE_STATUS
+    // A later BOOT request cannot re-enter the bootloader from this payload.
+    // Publish a complete rejection record before CORE_STATUS and ACK.
+    "    la t3, IRQ_CONTEXT",
+    "    ld t4, 16(t3)",            // t4 = HANDOFF_BASE
+    "    ld t3, 24(t3)",            // generated HANDOFF_MAGIC
+    "    sd t3, 0(t4)",
+    "    sd t6, 8(t4)",             // seq
+    "    li t3, 2",
+    "    sd t3, 16(t4)",            // HANDOFF state = rejected
+    "    la t3, IRQ_CONTEXT",
+    "    ld t3, 48(t3)",            // generated PAYLOAD_ACTIVE reason
+    "    sd t3, 24(t4)",
+    "    ld t3, 0x10(t5)",
+    "    sd t3, 0x20(t4)",          // requested ENTRY_PC
+    "    ld t3, 0x18(t5)",
+    "    sd t3, 0x28(t4)",          // requested IMG_BASE
+    "    ld t3, 0x20(t5)",
+    "    sd t3, 0x30(t4)",          // requested IMG_LEN
+    "    sd t5, 0x38(t4)",          // MAILBOX_BASE
+    // Final result makes the matching HPS waitResult() observable.
+    "    la t3, IRQ_CONTEXT",
+    "    ld t4, 40(t3)",            // CORE_STATUS ready | rejected | reason
     "    slli t6, t6, 32",
-    "    sd t6, 0x40(t5)",          // ACK clears PENDING on seq match
+    "    or t4, t4, t6",
+    "    sd t4, 0x48(t5)",          // CORE_STATUS
+    "    sd t6, 0x40(t5)",          // ACK only after result publication
     "    j .Luart_irq_loop",
     ".Luart_irq_done:",
     "    ld t0, 0(sp)",

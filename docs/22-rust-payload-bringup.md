@@ -238,15 +238,17 @@ Subsequent UART integration (docs/23) adds:
 - `sw/rust-payload/src/uart_irq.rs`: a payload-installed direct-mode M-mode
   handler (`mtvec` replaced), UART RX-not-empty IRQ enable, register
   save/restore on the inherited stack, RX drain/echo, sticky error W1C, and
-  mailbox pending ACK for the shared combined `irq_external` vector.
+  explicit rejection of later mailbox requests as `PAYLOAD_ACTIVE` with
+  handoff/CORE_STATUS publication before ACK.
 - The final linked audit remains green for the expanded payload (all
   instructions in the RV64I + documented Zicsr/MRET/WFI subset; no
   compressed/M/A/F/D or unsupported CSR instructions).
 - `sim/test/test_ingrid_boot_slice_rust.py` verifies the real Rust payload
   through the bootloader handoff: `.bss` clear, result magic/counter, the
   polled `INGRID\r\n` banner decoded from the real UART TX pin, preserved
-  `sp`, and one echoed RX byte driven through the real UART RX pin via the
-  payload's RX IRQ handler. The combined mailbox+UART IRQ path has a dedicated
+  `sp`, one echoed RX byte driven through the real UART RX pin via the
+  payload's RX IRQ handler, and an explicit `PAYLOAD_ACTIVE` result for a
+  second mailbox request. The combined mailbox+UART IRQ path has a dedicated
   boot-slice test (`sim/test/test_ingrid_uart_irq.py`).
 - No board programming/observation was performed; JP7 header wiring and the
   external 3.3 V USB-UART adapter step are documented in docs/23.

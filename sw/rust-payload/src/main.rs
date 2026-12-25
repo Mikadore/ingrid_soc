@@ -3,13 +3,14 @@
 // Handoff (docs/19 section 6.4): pc = validated ENTRY_PC (0x8000 here),
 // sp = BOOT_STACK_TOP (0x4000), a0 = HANDOFF_BASE, a1 = MAILBOX_BASE,
 // mstatus.MIE = 0. The Rust entry receives a0/a1 as its first two C-ABI
-// arguments; this demo ignores the mailbox, initializes the fabric UART via
-// the generated map constants, prints a short boot message over the polled
-// console, and writes liveness evidence in the example RESULT area
-// convention: INGRID_RESULT_MAGIC at +0 and an advancing 64-bit counter at +8.
+// arguments; this demo initializes the fabric UART via generated map
+// constants, prints a short boot message over the polled console, writes
+// liveness evidence in the example RESULT area convention (magic at +0 and
+// an advancing 64-bit counter at +8), then installs its own UART IRQ handler.
 //
-// Hard rules (docs/19): never return, never enable interrupts or enter the
-// bootloader trap path, and never exceed the payload region.
+// Hard rules (docs/19): never return to the bootloader; replace the bootloader
+// trap handler before enabling interrupts; reject later mailbox boot requests
+// explicitly; and never exceed the payload region.
 
 #![no_std]
 #![no_main]
@@ -41,7 +42,8 @@ pub unsafe extern "C" fn rust_entry(
     let bss_counter = addr_of_mut!(COUNTER);
 
     // Polled fabric-UART boot console (fixed 8N1, register map from the
-    // generated platform view). Keep interrupts disabled in this demo.
+    // generated platform view). MIE remains clear until the banner and result
+    // magic are published and the payload handler is installed.
     console::init();
     console::write_str("INGRID\r\n");
 
