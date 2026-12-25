@@ -277,7 +277,7 @@ def render_platform_zig(cfg: PlatformMapConfig) -> str:
 
 
 def render_platform_rust(cfg: PlatformMapConfig) -> str:
-    """Rust constants module for the bare-metal RV64I payload."""
+    """Rust constants module for the HPS boundary library."""
     def u64(value: int) -> str:
         return f"0x{value:x}"
 
