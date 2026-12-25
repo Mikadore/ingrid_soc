@@ -147,6 +147,8 @@ class TestRequirements:
         for target in (TargetId.LINUX, TargetId.SD_IMAGE):
             assert inv.requirement(ToolId.ARM_LINUX_GNUEABIHF_GCC, target).value == "required"
             assert inv.requirement(ToolId.ARM_LINUX_GNUEABIHF_GCC, TargetId.SOC) is None
+        assert inv.requirement(ToolId.CARGO, TargetId.FIRMWARE).value == "required"
+        assert inv.resolve(ToolId.CARGO).found
 
     def test_missing_required_for_target(self, inventory_factory, tool_env, fake_bin) -> None:
         # with no podman, the sd-image flow reports the container-provided

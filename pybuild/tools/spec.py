@@ -39,6 +39,7 @@ class ToolId(enum.StrEnum):
     RISCV_NONE_ELF_GCC = "riscv-none-elf-gcc"
     QEMU_SYSTEM_RISCV32 = "qemu-system-riscv32"
     ZIG = "zig"
+    CARGO = "cargo"
     MKIMAGE = "mkimage"
     DTC = "dtc"
     SGDISK = "sgdisk"
@@ -348,6 +349,21 @@ SPECS: dict[ToolId, ToolSpec] = {
             required_by=_reqs(((TargetId.HPS, _R),)),
             repo_globs=("toolchain/zig-*/zig",),
             missing_hint="Run toolchain/install-zig.sh (pinned Zig 0.17.1).",
+        ),
+        ToolSpec(
+            id=ToolId.CARGO,
+            exe="cargo",
+            description=(
+                "Cargo (rustup proxy) -- pinned nightly Rust RV64I payload "
+                "with rust-src/build-std"
+            ),
+            version_args=("--version",),
+            required_by=_reqs(((TargetId.FIRMWARE, _R),)),
+            missing_hint=(
+                "Install rustup and run toolchain/install-rust.sh "
+                "(pinned nightly-2026-12-24 + rust-src; see "
+                "sw/rust-payload/README.md)."
+            ),
         ),
         # --- Linux / SD-image toolchain --------------------------------------
         ToolSpec(

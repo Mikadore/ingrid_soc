@@ -152,6 +152,7 @@ class TestRealProjectMap:
             render_mbox_pkg,
             render_platform_header,
             render_platform_json,
+            render_platform_rust,
             render_platform_zig,
         )
 
@@ -168,6 +169,15 @@ class TestRealProjectMap:
         assert "INGRID_BOOT_STACK_TOP = 0x00004000;" in ld
         assert "INGRID_PAYLOAD_BASE = 0x00008000;" in ld
 
+        rust = render_platform_rust(pm)
+        assert "pub const BOOT_STACK_TOP: u64 = 0x4000;" in rust
+        assert "pub const PAYLOAD_BASE: u64 = 0x8000;" in rust
+        assert "pub const RESULT_MAGIC: u64 = 0x494e475249444f4b;" in rust
+        assert "pub const HANDOFF_MAGIC_OFFSET: u64 = 0x0;" in rust
+        assert "pub const RESULT_COUNTER_OFFSET: u64 = 0x8;" in rust
+        assert "pub const MBOX_ID_VALUE: u64 = 0x494e47524d424f58;" in rust
+        assert "pub const BOOT_REASON_NONE: u64 = 0;" in rust
+
         zig = render_platform_zig(pm)
         assert "pub const base: u64 = 0x20000;" in zig
         assert "pub const bad_command: u32 = 1;" in zig
@@ -183,12 +193,27 @@ class TestRealProjectMap:
         assert data["payload"]["base"] == pm.payload.base
 
     def test_generated_files_match_the_renderers_when_present(self, project) -> None:
-        from pybuild.mapgen import render_platform_zig
+        from pybuild.mapgen import (
+            render_linker_fragment,
+            render_platform_header,
+            render_platform_json,
+            render_platform_rust,
+            render_platform_zig,
+        )
 
-        generated = REPO_ROOT / "build/generated/ingrid_platform.zig"
-        if not generated.is_file():
+        generated = REPO_ROOT / "build/generated"
+        if not (generated / "ingrid_platform.zig").is_file():
             pytest.skip("run the register-map target to render build/generated/")
-        assert generated.read_text() == render_platform_zig(project.platform_map)
+        pm = project.platform_map
+        expected = {
+            "ingrid_platform.h": render_platform_header(pm),
+            "ingrid_platform.ld": render_linker_fragment(pm),
+            "ingrid_platform.rs": render_platform_rust(pm),
+            "ingrid_platform.zig": render_platform_zig(pm),
+            "ingrid_platform.json": render_platform_json(pm),
+        }
+        for name, text in expected.items():
+            assert (generated / name).read_text() == text, name
 
 
 class TestIntelHex:
