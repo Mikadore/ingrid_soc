@@ -36,6 +36,8 @@ mod csr;
 mod decode;
 mod memory_unit;
 mod regfile;
+mod timer;
+mod uart;
 
 use std::rv::Rv;
 use ingrid_spade::alu::ingrid_alu;
@@ -81,7 +83,7 @@ entity ingrid_spade_core(
     clk: clock, rst: bool,
     avm_waitrequest: bool, avm_readdata: uint<64>, avm_readdatavalid: bool,
     // Synchronous, active-high, level-sensitive pending interrupt inputs in
-    // the core clock domain. Sampled only at the FetchRequest boundary.
+    // the core clock domain. Sampled only at the FetchReque1st boundary.
     irq_software: bool, irq_timer: bool, irq_external: bool,
     // Debug observation: dbg_value reads the architectural register selected
     // by dbg_addr every cycle (x0 reads as zero).
