@@ -300,6 +300,68 @@ class Rv64BootImageConfig:
 
 
 @dataclass(frozen=True)
+class RustPayloadConfig:
+    """Bare-metal RV64I Rust payload built with a pinned nightly toolchain.
+
+    The custom target JSON disables M/A/F/D/C/relax; core and
+    compiler_builtins are rebuilt from rust-src via -Z build-std. The final
+    linked ELF is audited against the core's implemented instruction subset
+    by `checker` before it is usable as a staged raw payload.
+    """
+
+    crate_dir: PurePosixPath
+    manifest: PurePosixPath
+    lockfile: PurePosixPath
+    toolchain_file: PurePosixPath
+    target_spec: PurePosixPath
+    linker_script: PurePosixPath
+    build_dir: PurePosixPath
+    sources: tuple[PurePosixPath, ...]
+    generated_inputs: tuple[PurePosixPath, ...]
+    checker: PurePosixPath
+    platform_json: PurePosixPath
+    toolchain: str
+    package: str
+    profile: str = "release"
+
+    @property
+    def target_name(self) -> str:
+        """Cargo's per-target output directory uses the target JSON stem."""
+        return self.target_spec.stem
+
+    @property
+    def cargo_target_dir(self) -> PurePosixPath:
+        return self.build_dir / "cargo"
+
+    @property
+    def cargo_elf(self) -> PurePosixPath:
+        return (
+            self.cargo_target_dir / self.target_name / self.profile
+            / self.package
+        )
+
+    @property
+    def elf(self) -> PurePosixPath:
+        return self.build_dir / "ingrid-payload.elf"
+
+    @property
+    def dis(self) -> PurePosixPath:
+        return self.build_dir / "ingrid-payload.dis"
+
+    @property
+    def bin(self) -> PurePosixPath:
+        return self.build_dir / "ingrid-payload.bin"
+
+    @property
+    def map(self) -> PurePosixPath:
+        return self.build_dir / "ingrid-payload.map"
+
+    @property
+    def audit(self) -> PurePosixPath:
+        return self.build_dir / "ingrid-payload.audit.txt"
+
+
+@dataclass(frozen=True)
 class HpsToolConfig:
     """Standalone HPS userspace CLI and its cross-build outputs."""
 
@@ -413,6 +475,8 @@ class ProjectConfig:
     #: freestanding RV64 images for the HPS boot milestone.
     bootloader: Rv64BootImageConfig
     payload: Rv64BootImageConfig
+    #: bare-metal Rust payload (custom RV64I target, build-std, ISA audit).
+    rust_payload: RustPayloadConfig
     #: bender targets linted by the `lint` alias, in project.filesets
     lint_filesets: tuple[str, ...]
     quartus: QuartusFlowConfig

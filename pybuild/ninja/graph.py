@@ -57,6 +57,7 @@ ALIAS_BITSTREAM = "bitstream"
 ALIAS_RBF = "rbf"
 ALIAS_HELLO = "hello"
 ALIAS_RV64_BRINGUP = "rv64-bringup"
+ALIAS_RUST_PAYLOAD = "rust-payload"
 ALIAS_HPS = "hps"
 ALIAS_TEST_HPS = "test-hps-zig"
 ALIAS_TEST_SMOKE_VERILATOR = "test-smoke-verilator"
@@ -111,6 +112,7 @@ def _firmware(
     aliases: list[NinjaAlias] = []
     results: list[TargetResult] = []
     gcc = inv.resolve(ToolId.RISCV_NONE_ELF_GCC)
+    cargo = inv.resolve(ToolId.CARGO)
     python = inv.resolve(ToolId.PYTHON)
     assert python.path is not None  # we are running in it
     py = str(python.path)
@@ -420,6 +422,172 @@ def _firmware(
         "payload",
         "RV64I example payload (ELF/dis/binary/map + HEX)",
     )
+
+    # Bare-metal Rust payload: custom RV64I-only target, pinned nightly
+    # toolchain + rust-src, build-std core/compiler_builtins from source, and
+    # a final linked-instruction audit against the core's decode subset.
+    rust_cfg = project.rust_payload
+    rust_outputs = (
+        str(rust_cfg.elf), str(rust_cfg.dis), str(rust_cfg.bin),
+        str(rust_cfg.map), str(rust_cfg.audit),
+    )
+    rust_blockers: list[Blocker] = []
+    if not cargo.found:
+        b = _missing_tool_blocker(
+            inv, ToolId.CARGO,
+            "required to build the Rust RV64I payload (pinned nightly + rust-src)",
+        )
+        if b is not None:
+            rust_blockers.append(b)
+    if not gcc.found:
+        b = _missing_tool_blocker(
+            inv, ToolId.RISCV_NONE_ELF_GCC,
+            "required (objcopy/objdump) to produce the Rust payload views",
+        )
+        if b is not None:
+            rust_blockers.append(b)
+    else:
+        for sibling, name in (
+            (objcopy, "riscv-none-elf-objcopy"),
+            (objdump, "riscv-none-elf-objdump"),
+        ):
+            if sibling is None:
+                rust_blockers.append(
+                    Blocker(
+                        kind=BlockerKind.MISSING_TOOL,
+                        message=(
+                            f"{name} not found next to {gcc.path} "
+                            "(incomplete toolchain for Rust payload views)"
+                        ),
+                        remedy="Re-extract the pinned xPack toolchain into toolchain/ (docs/03).",
+                    )
+                )
+    if cargo.found and gcc.found and objcopy is not None and objdump is not None and not rust_blockers:
+        assert cargo.path is not None and objcopy is not None and objdump is not None
+        assert python.path is not None
+        # rustc/the linker run with the crate directory as the working
+        # directory, so linker-script and map paths passed in RUSTFLAGS are
+        # relative to sw/rust-payload/. The generated platform fragment is
+        # INCLUDE'd by the link script with the same crate-relative base.
+        rel_linker = os.path.relpath(str(rust_cfg.linker_script), str(rust_cfg.crate_dir))
+        rel_map = os.path.relpath(str(rust_cfg.map), str(rust_cfg.crate_dir))
+        rustflags = " ".join([
+            "-C", f"link-arg=-T{rel_linker}",
+            "-C", "link-arg=--no-relax",
+            "-C", f"link-arg=-Map={rel_map}",
+        ])
+        cargo_cmd = [
+            str(cargo.path),
+            f"+{rust_cfg.toolchain}",
+            "build",
+            "--release",
+            "--locked",
+            "--offline",
+            "--manifest-path", str(rust_cfg.manifest),
+            "--target", str(rust_cfg.target_spec),
+            "--target-dir", str(rust_cfg.cargo_target_dir),
+            "-Zjson-target-spec",
+            "-Z", "build-std=core",
+            "-Z", "build-std-features=compiler-builtins-mem",
+        ]
+        build_cmd = (
+            f"rm -f {shq(str(rust_cfg.elf))} {shq(str(rust_cfg.map))} && "
+            f"env -u CARGO_ENCODED_RUSTFLAGS RUSTFLAGS={shq(rustflags)} "
+            f"{shjoin(cargo_cmd)} && "
+            f"cp {shq(str(rust_cfg.cargo_elf))} {shq(str(rust_cfg.elf))}"
+        )
+        edges.append(
+            NinjaEdge(
+                rule="RUST_BUILD",
+                outputs=(rust_cfg.elf, rust_cfg.map),
+                inputs=(
+                    rust_cfg.manifest,
+                    rust_cfg.lockfile,
+                    rust_cfg.toolchain_file,
+                    rust_cfg.target_spec,
+                    rust_cfg.linker_script,
+                    *rust_cfg.sources,
+                    *rust_cfg.generated_inputs,
+                ),
+                command=build_cmd,
+                description=(
+                    f"Rust RV64I build-std payload {rust_cfg.elf} "
+                    f"({rust_cfg.toolchain})"
+                ),
+            )
+        )
+        edges.append(
+            NinjaEdge(
+                rule="RV64_OBJDUMP",
+                outputs=(rust_cfg.dis,),
+                inputs=(rust_cfg.elf,),
+                command=(
+                    f"{shjoin([str(objdump), '-d', '-M', 'no-aliases', str(rust_cfg.elf)])} "
+                    f"> {shq(str(rust_cfg.dis))}"
+                ),
+                description=f"RV64I disassemble {rust_cfg.dis}",
+            )
+        )
+        edges.append(
+            NinjaEdge(
+                rule="RV64_OBJCOPY",
+                outputs=(rust_cfg.bin,),
+                inputs=(rust_cfg.elf,),
+                command=shjoin(
+                    [str(objcopy), "-O", "binary", str(rust_cfg.elf), str(rust_cfg.bin)]
+                ),
+                description=f"RV64I raw image {rust_cfg.bin}",
+            )
+        )
+        audit_tmp = str(rust_cfg.audit) + ".tmp"
+        audit_cmd = shjoin([
+            py, str(rust_cfg.checker),
+            "--elf", str(rust_cfg.elf),
+            "--bin", str(rust_cfg.bin),
+            "--platform-json", str(rust_cfg.platform_json),
+        ])
+        edges.append(
+            NinjaEdge(
+                rule="RV64_AUDIT",
+                outputs=(rust_cfg.audit,),
+                inputs=(rust_cfg.elf, rust_cfg.bin, rust_cfg.platform_json),
+                implicit=(rust_cfg.checker,),
+                command=(
+                    f"rm -f {shq(str(rust_cfg.audit))} {shq(audit_tmp)} && "
+                    f"{audit_cmd} > {shq(audit_tmp)} && "
+                    f"mv {shq(audit_tmp)} {shq(str(rust_cfg.audit))}"
+                ),
+                description=f"RV64I instruction audit {rust_cfg.audit}",
+            )
+        )
+        aliases.append(NinjaAlias(ALIAS_RUST_PAYLOAD, rust_outputs))
+        results.append(
+            TargetResult(
+                name=ALIAS_RUST_PAYLOAD,
+                group=TargetId.FIRMWARE,
+                description=(
+                    "RV64I bare-metal Rust payload (custom target, pinned "
+                    "nightly, build-std, ISA audit)"
+                ),
+                ready=True,
+                outputs=rust_outputs,
+                ninja_target=ALIAS_RUST_PAYLOAD,
+            )
+        )
+    else:
+        results.append(
+            TargetResult(
+                name=ALIAS_RUST_PAYLOAD,
+                group=TargetId.FIRMWARE,
+                description=(
+                    "RV64I bare-metal Rust payload (custom target, pinned "
+                    "nightly, build-std, ISA audit)"
+                ),
+                ready=False,
+                outputs=rust_outputs,
+                blockers=tuple(rust_blockers),
+            )
+        )
 
     return edges, aliases, results
 
@@ -1071,11 +1239,13 @@ def _tests(
     map_sv = _P("build/generated/smoke_axil_regs_pkg.sv")
     map_header = _P("build/generated/ingrid_smoke_axil_regs.h")
     # Platform views rendered from ProjectConfig.platform_map (docs/19): the
-    # firmware header + linker fragment, the HPS Zig constants module, the
-    # mailbox SystemVerilog package, and a JSON view for host tests.
+    # firmware C header + linker fragment + Rust module, the HPS Zig
+    # constants module, the mailbox SystemVerilog package, and a JSON view
+    # for host tests.
     platform_outputs = (
         _P("build/generated/ingrid_platform.h"),
         _P("build/generated/ingrid_platform.ld"),
+        _P("build/generated/ingrid_platform.rs"),
         _P("build/generated/ingrid_platform.zig"),
         _P("build/generated/ingrid_mbox_map_pkg.sv"),
         _P("build/generated/ingrid_platform.json"),
@@ -1101,8 +1271,8 @@ def _tests(
             name="register-map",
             group=None,
             description=(
-                "generated SystemVerilog/C/Zig/ld/JSON views of the smoke map "
-                "and the HPS boot platform map"
+                "generated SystemVerilog/C/Rust/Zig/ld/JSON views of the smoke "
+                "map and the HPS boot platform map"
             ),
             ready=True,
             outputs=tuple(str(p) for p in generated_map_outputs),
@@ -2267,6 +2437,8 @@ _RULES: tuple[NinjaRule, ...] = (
     NinjaRule("RV64_LINK", "RV64I link $out"),
     NinjaRule("RV64_OBJDUMP", "RV64I disassemble $out"),
     NinjaRule("RV64_OBJCOPY", "RV64I raw image $out"),
+    NinjaRule("RUST_BUILD", "Rust RV64I build-std payload $out"),
+    NinjaRule("RV64_AUDIT", "RV64I instruction audit $out"),
     NinjaRule("BIN2HEX", "$$readmemh image $out"),
     NinjaRule("ZIG_BUILD_EXE", "zig cross-build $out"),
     NinjaRule("ZIG_TEST", "zig native HPS tests $out"),

@@ -289,9 +289,12 @@ class BootSliceBench:
             await RisingEdge(d.clk50)
         await Timer(1, unit="ns")
 
-    def load_images(self) -> None:
+    def load_images(self, payload_bytes: bytes | None = None) -> None:
         self.responder.mem.load(RAM_BASE, _bootloader_bytes())
-        self.responder.mem.load(PAYLOAD_BASE, _payload_bytes())
+        self.responder.mem.load(
+            PAYLOAD_BASE,
+            _payload_bytes() if payload_bytes is None else payload_bytes,
+        )
 
     async def release_core(self) -> None:
         await self.bringup.write32(REG_CONTROL, CORE_RELEASE_MASK)
@@ -392,9 +395,13 @@ def _decode_reason(reason: int) -> str:
     return f"UNKNOWN({reason})"
 
 
-async def _boot_slice(dut, clk40_offset_ns: int = 0) -> BootSliceBench:
+async def _boot_slice(
+    dut,
+    clk40_offset_ns: int = 0,
+    payload_bytes: bytes | None = None,
+) -> BootSliceBench:
     bench = BootSliceBench(dut, clk40_offset_ns=clk40_offset_ns)
-    bench.load_images()
+    bench.load_images(payload_bytes=payload_bytes)
     await bench.reset()
     return bench
 

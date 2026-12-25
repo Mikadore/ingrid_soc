@@ -29,6 +29,11 @@ Terasic DE10-Nano (Cyclone V SoC, 5CSEBA6U23I7).
   bootloader, genuine WFI, the shadow-latching `ingrid_mailbox` doorbell
   peripheral, the bootloader/handoff contract, the reusable Zig boot
   library/playground, and the first board bring-up results.
+- [Bare-metal Rust payload bring-up](docs/22-rust-payload-bringup.md)
+  documents the greenfield `sw/rust-payload/` target/toolchain setup
+  (custom RV64I-only target, pinned nightly + `rust-src`, `build-std`,
+  final-instruction audit), startup/linker/panic/memory-init behavior,
+  simulation evidence, and UART console next steps.
 - [HPS userspace component](hps/README.md) documents the Zig UIO library/CLI,
   GHRD shared BRAM binding, mailbox/boot commands, and manual board-test
   steps.
@@ -43,6 +48,7 @@ uv sync                                # python env (uv): cocotb 2.0.1, typer, r
 toolchain/install-bender.sh           # pinned HDL dependency/source-set manager (cargo)
 toolchain/install-swim.sh             # pinned Spade project/build tool (cargo)
 toolchain/install-zig.sh              # pinned Zig HPS toolchain
+toolchain/install-rust.sh             # pinned Rust nightly + rust-src for the RV64I payload
 uv run ingrid doctor                   # tool/dependency report (required vs optional)
 uv run ingrid test                     # lint + cocotb + QEMU + HPS CLI tests
 uv run ingrid build spade              # Swim -> generated SystemVerilog under build/spade.sv

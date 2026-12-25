@@ -57,6 +57,7 @@ from pybuild.config.project import (
     PlatformDesignerConfig,
     ProjectConfig,
     QuartusFlowConfig,
+    RustPayloadConfig,
     Rv64BootImageConfig,
     Rv64BringupProgramConfig,
     SimConfig,
@@ -512,6 +513,33 @@ def project(root: Path) -> ProjectConfig:
     )
 
     # --------------------------------------------------------------------
+    # Greenfield bare-metal Rust payload (RV64I-only custom target, pinned
+    # nightly + build-std core/compiler_builtins, final-instruction audit).
+    # --------------------------------------------------------------------
+    rust_payload = RustPayloadConfig(
+        crate_dir=_P("sw/rust-payload"),
+        manifest=_P("sw/rust-payload/Cargo.toml"),
+        lockfile=_P("sw/rust-payload/Cargo.lock"),
+        toolchain_file=_P("sw/rust-payload/rust-toolchain.toml"),
+        target_spec=_P("sw/rust-payload/targets/riscv64i-ingrid-none-elf.json"),
+        linker_script=_P("sw/rust-payload/link.ld"),
+        build_dir=_P("build/sw/rust-payload"),
+        sources=(
+            _P("sw/rust-payload/src/main.rs"),
+            _P("sw/rust-payload/src/startup.rs"),
+            _P("sw/rust-payload/src/panic.rs"),
+        ),
+        generated_inputs=(
+            _P("build/generated/ingrid_platform.rs"),
+            _P("build/generated/ingrid_platform.ld"),
+        ),
+        checker=_P("sw/tools/check_rv64i.py"),
+        platform_json=_P("build/generated/ingrid_platform.json"),
+        toolchain="nightly-2026-12-24",
+        package="ingrid-rust-payload",
+    )
+
+    # --------------------------------------------------------------------
     # Quartus smoke flow + (blocked) Platform Designer generation.
     # --------------------------------------------------------------------
     quartus = QuartusFlowConfig(
@@ -591,6 +619,7 @@ def project(root: Path) -> ProjectConfig:
             ("test_spade_timer", "ingrid_spade_timer"),
             ("test_ingrid_bringup_core", "ingrid_bringup_core_sim"),
             ("test_ingrid_boot_slice", "ingrid_boot_slice_sim"),
+            ("test_ingrid_boot_slice_rust", "ingrid_boot_slice_sim"),
         ),
         # ARCHIVED hand-written SystemVerilog twin suites
         # (rtl/archive/spade_sv/): explicit opt-in comparison only, never part
@@ -619,6 +648,11 @@ def project(root: Path) -> ProjectConfig:
             ("test_ingrid_boot_slice", (
                 _P("build/sw/bootloader/bootloader.bin"),
                 _P("build/sw/payload/payload.bin"),
+                _P("build/generated/ingrid_platform.json"),
+            )),
+            ("test_ingrid_boot_slice_rust", (
+                _P("build/sw/bootloader/bootloader.bin"),
+                _P("build/sw/rust-payload/ingrid-payload.bin"),
                 _P("build/generated/ingrid_platform.json"),
             )),
         ),
@@ -936,6 +970,7 @@ def project(root: Path) -> ProjectConfig:
         platform_map=platform_map,
         bootloader=bootloader,
         payload=payload,
+        rust_payload=rust_payload,
         lint_filesets=("ingrid_core", "ingrid_memory"),
         quartus=quartus,
         platform=platform,

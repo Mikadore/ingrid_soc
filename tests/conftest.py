@@ -24,6 +24,7 @@ FAKE_TOOLS: dict[str, str] = {
     "gcc": "gcc (GCC) 16.2.1",
     "bender": "Bender 0.31.0",
     "swim": "swim v0.21.0",
+    "cargo": "cargo 1.103.0-nightly (fake)",
     "verilator": "Verilator 5.054 2026-11-01",
     "qemu-system-riscv32": "QEMU emulator version 10.2.2",
     "dtc": "Version: DTC 1.7.3-dirty",
@@ -95,7 +96,14 @@ def fake_repo(tmp_path: Path) -> Path:
         _touch(root / "sw" / "bootloader" / name)
     for name in ("payload.S", "link.ld"):
         _touch(root / "sw" / "payload" / name)
+    for name in (
+        "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "link.ld",
+        "targets/riscv64i-ingrid-none-elf.json",
+        "src/main.rs", "src/startup.rs", "src/panic.rs",
+    ):
+        _touch(root / "sw" / "rust-payload" / name)
     _touch(root / "sw" / "tools" / "bin2hex.py", "#!/usr/bin/env python3\n")
+    _touch(root / "sw" / "tools" / "check_rv64i.py", "#!/usr/bin/env python3\n")
     _touch(root / "hps" / "main.zig")
     _touch(root / "hps" / "uio.zig")
     _touch(root / "hps" / "ingrid.zig")
