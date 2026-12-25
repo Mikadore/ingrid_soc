@@ -1,13 +1,12 @@
-"""Cocotb suite for the Avalon-MM UART peripheral (GATED, no RTL yet).
+"""Cocotb suite for the standalone Avalon-MM UART peripheral.
 
 The register/serial contract is confirmed in ``sim/uart/README.md`` and
-encoded in ``sim/test/uart_contract.py``.  Details the proposal left open are
-listed in ``uart_contract.ASSUMPTIONS`` and must be checked against the RTL.
-
-There is no UART RTL in the checkout, so ``UART_RTL_AVAILABLE`` is False and
-every test is skipped.  When the RTL lands: wire a fileset + ``SimConfig``
-entry (as done for the timer), set ``UART_RTL_AVAILABLE = True``, and run
-``uv run ingrid test smoke --sim verilator`` / ``--sim questa``.
+encoded in ``sim/test/uart_contract.py``. ``src/uart.spade`` implements the
+single-clock depth-1 UART and is wired as the ``ingrid_uart`` Spade test DUT;
+``UART_RTL_AVAILABLE`` is True so the seven active checks run (one ordering
+check remains skipped because there is no FIFO). The Rust ``rust-console``
+payload and boot-slice integration are covered separately by
+``test_ingrid_boot_slice_rust.py``.
 
 All observable checks use the Avalon slave and the serial pins; no internal
 RTL signals are inspected.
@@ -30,6 +29,10 @@ from sim.test.uart_contract import (
 
 
 async def _bench(dut):
+    # Drive the serial RX pin to its idle level before releasing reset so
+    # four-state simulators (Questa) do not inject X into the synchronizer.
+    rx = _pin(dut, CONTRACT["rx_pin"])
+    rx.value = CONTRACT["idle_tx"]
     m = AvmmMaster(
         dut,
         prefix=CONTRACT["avmm_prefix"],

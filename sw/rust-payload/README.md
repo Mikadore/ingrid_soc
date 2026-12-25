@@ -21,6 +21,7 @@ bootloader/HPS path.
 | `src/startup.rs` | `.text.entry` `_start`, `.bss` clear, panic park loop |
 | `src/main.rs` | `rust_entry`, result convention and `.bss` counter |
 | `src/panic.rs` | aborting panic handler + distinct failure magic |
+| `src/console.rs` | optional polled UART console (`uart-console` feature) |
 
 Build outputs (under disposable `build/sw/rust-payload/`):
 
@@ -29,6 +30,13 @@ Build outputs (under disposable `build/sw/rust-payload/`):
 - `ingrid-payload.dis` (`riscv-none-elf-objdump -d -M no-aliases`)
 - `ingrid-payload.map` (rust-lld link map)
 - `ingrid-payload.audit.txt` (final linked-instruction audit report)
+
+The same crate builds the optional UART bring-up variant with
+`--features uart-console` as target `rust-console`, outputting
+`build/sw/rust-console/ingrid-console.{elf,bin,dis,map,audit.txt}`. The
+default payload stays UART-free; the console variant publishes the result
+magic, configures the Avalon UART at `platform::UART_BASE` (`0x20100`),
+polls LSR.THRE and transmits `RUST UART\n` before entering its counter loop.
 
 ## Toolchain and target requirements
 
@@ -112,26 +120,33 @@ in any linked panic/helper path.
 ```bash
 toolchain/install-rust.sh
 uv run ingrid graph firmware
-ninja -f build/build.ninja rust-payload
+ninja -f build/build.ninja rust-payload rust-console
 # or, together with the rest of firmware:
 uv run ingrid build firmware
 ```
 
 The build requires the pinned xPack RISC-V tools for `objcopy`/`objdump` as
-well as Cargo; `ingrid doctor --target firmware` reports missing tools. The
-Rust payload is part of the `firmware` group and is also its own
-`rust-payload` target.
+well as Cargo; `ingrid doctor --target firmware` reports missing tools. Both
+`rust-payload` and `rust-console` are part of the `firmware` group and are
+also their own targets.
 
-Simulation exercises the real bootloader + Rust payload in the boot-slice
-bench:
+Simulation exercises the real bootloader + Rust payload + real UART RTL in
+the boot-slice bench:
 
 ```bash
+ninja -f build/build.ninja \
+  build/test/ingrid_uart-verilator-test_uart_avmm.stamp
 ninja -f build/build.ninja \
   build/test/ingrid_boot_slice_sim-verilator-test_ingrid_boot_slice_rust.stamp
 uv run ingrid test spade --sim verilator
 # Questa (license-gated):
 uv run ingrid test spade --sim questa
 ```
+
+The console payload test decodes the real `uart_tx` pin in the boot-slice
+simulation: the core issues byte-lane Avalon THR/LSR transactions at
+`0x20100`, the UART polls THRE and transmits `RUST UART\n`, and the result
+magic/counter liveness convention is preserved.
 
 On hardware (manual, only after explicit authorization; never implicit):
 
@@ -150,14 +165,19 @@ and host tests were executed. The existing bootloader and HPS loader are
 unchanged, so a matching FPGA image only needs the Rust payload staged like
 any other raw payload.
 
-## Connecting a UART console later
+## UART console bring-up
 
-When the UART contract/address is ready, add a small Rust console module
-behind a generated platform constant (no hard-coded authored address), poll
-the TX status register, and write bytes with `volatile` accesses. Keep the
-UART work in the UART owner's files; only consume its published register
-map. Keep `mstatus.MIE=0` (or install a payload trap handler first), avoid
-`core::hint::spin_loop()`/unsupported intrinsics, keep the result convention
-writes so HPS can still observe liveness, and re-run the RV64I audit. The
-existing UART BFM and boot-slice benches can then verify the console path
-without touching the bootloader/handoff.
+`src/console.rs` (compiled only with `--features uart-console`) uses volatile
+byte loads/stores at generated `platform::UART_BASE` offsets 0 (THR/DLL),
+1 (DLH), 3 (LCR) and 5 (LSR). It writes divisor 6 (~416.7 kbaud at 40 MHz)
+via the DLAB aliases, polls LSR bit 5 (THRE), and sends a short line before
+the result counter loop. It remains polled, heap-free, and interrupt-free
+(`mstatus.MIE=0`); the link/audit checks keep all instructions in the RV64I
+subset and avoid `core::hint::spin_loop()` (which emits unsupported `pause`).
+
+The boot-slice simulation now instantiates the real `ingrid_uart` RTL in the
+core clock domain and routes core Avalon commands in the core-local
+`0x20100..0x20107` window to its slave port; the bench decodes `uart_tx` and
+asserts the transmitted line plus result evidence. This is simulation
+bring-up only: QSys component/pin wiring for the board and explicit board
+runs remain pending.

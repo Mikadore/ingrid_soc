@@ -52,6 +52,20 @@ module ingrid_boot_slice_sim (
     input  logic [3:0]  mbox_byteenable,
     output logic [31:0] mbox_readdata,
 
+    // Core-facing UART Avalon-MM slave (bench bridges core avm commands in
+    // the UART window to this port on the core clock).
+    input  logic [31:0] uart_s_address,
+    input  logic        uart_s_read,
+    input  logic        uart_s_write,
+    input  logic [63:0] uart_s_writedata,
+    input  logic [7:0]  uart_s_byteenable,
+    output logic [63:0] uart_s_readdata,
+    output logic        uart_s_waitrequest,
+    output logic        uart_s_readdatavalid,
+    input  logic        uart_rx,
+    output logic        uart_tx,
+    output logic        uart_irq,
+
     // Observation: pre-synchronizer mailbox IRQ level.
     output logic        mailbox_irq,
 
@@ -122,5 +136,21 @@ module ingrid_boot_slice_sim (
         .s1_byteenable (mbox_byteenable),
         .s1_readdata   (mbox_readdata),
         .irq           (mbox_irq)
+    );
+
+    ingrid_uart u_uart (
+        .clk            (clk40),
+        .rst            (base_reset),
+        .s_address      (uart_s_address),
+        .s_read         (uart_s_read),
+        .s_write        (uart_s_write),
+        .s_writedata    (uart_s_writedata),
+        .s_byteenable   (uart_s_byteenable),
+        .s_waitrequest  (uart_s_waitrequest),
+        .s_readdata     (uart_s_readdata),
+        .s_readdatavalid(uart_s_readdatavalid),
+        .tx             (uart_tx),
+        .rx             (uart_rx),
+        .irq_uart       (uart_irq)
     );
 endmodule

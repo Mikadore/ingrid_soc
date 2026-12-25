@@ -323,6 +323,8 @@ class RustPayloadConfig:
     toolchain: str
     package: str
     profile: str = "release"
+    artifact_stem: str = "ingrid-payload"
+    features: tuple[str, ...] = ()
 
     @property
     def target_name(self) -> str:
@@ -342,23 +344,23 @@ class RustPayloadConfig:
 
     @property
     def elf(self) -> PurePosixPath:
-        return self.build_dir / "ingrid-payload.elf"
+        return self.build_dir / f"{self.artifact_stem}.elf"
 
     @property
     def dis(self) -> PurePosixPath:
-        return self.build_dir / "ingrid-payload.dis"
+        return self.build_dir / f"{self.artifact_stem}.dis"
 
     @property
     def bin(self) -> PurePosixPath:
-        return self.build_dir / "ingrid-payload.bin"
+        return self.build_dir / f"{self.artifact_stem}.bin"
 
     @property
     def map(self) -> PurePosixPath:
-        return self.build_dir / "ingrid-payload.map"
+        return self.build_dir / f"{self.artifact_stem}.map"
 
     @property
     def audit(self) -> PurePosixPath:
-        return self.build_dir / "ingrid-payload.audit.txt"
+        return self.build_dir / f"{self.artifact_stem}.audit.txt"
 
 
 @dataclass(frozen=True)
@@ -477,6 +479,8 @@ class ProjectConfig:
     payload: Rv64BootImageConfig
     #: bare-metal Rust payload (custom RV64I target, build-std, ISA audit).
     rust_payload: RustPayloadConfig
+    #: Rust console bring-up payload (same crate, uart-console feature).
+    rust_console: RustPayloadConfig
     #: bender targets linted by the `lint` alias, in project.filesets
     lint_filesets: tuple[str, ...]
     quartus: QuartusFlowConfig

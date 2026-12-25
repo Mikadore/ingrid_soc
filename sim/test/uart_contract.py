@@ -1,12 +1,12 @@
 """Confirmed UART contract + explicit assumptions for the cocotb suite.
 
 The contract shape was confirmed by the user; see ``sim/uart/README.md`` for
-the proposal and its provenance.  There is still no UART RTL in the checkout,
-so no item here is a claim about implemented behavior.
+the proposal and its provenance. ``src/uart.spade`` implements the standalone
+peripheral and the active suite is enabled here.
 
 ``CONTRACT`` holds the confirmed choices.  ``ASSUMPTIONS`` holds the details
-the proposal left to be stated; each is a deliberate test choice that must be
-checked against the RTL when it lands.  Nothing is silently implied.
+the proposal left to be stated; each is a deliberate test choice verified
+against the implemented RTL where applicable.  Nothing is silently implied.
 """
 
 from __future__ import annotations
@@ -67,7 +67,7 @@ ASSUMPTIONS = {
     "reset_during_tx": "TX returns to the idle level and LSR returns to its reset value",
 }
 
-UART_RTL_AVAILABLE = False  # flip to True once the UART RTL is wired into a fileset
+UART_RTL_AVAILABLE = True  # ingrid_uart is now wired into the Spade suite
 
 
 def bit_period_ns(divisor: int, clock_period_ns: int = 25) -> float:
@@ -77,7 +77,7 @@ def bit_period_ns(divisor: int, clock_period_ns: int = 25) -> float:
 
 async def sample_at(ns: float) -> None:
     """Wait until an absolute simulation time (nanoseconds)."""
-    now = float(get_sim_time(units="ns"))
+    now = float(get_sim_time(unit="ns"))
     if ns > now:
         await Timer(ns - now, unit="ns")
 
@@ -97,11 +97,12 @@ async def sample_tx_byte(dut, tx, byte: int, divisor: int, timeout_cycles: int =
     else:
         raise AssertionError("TX start bit was never observed")
 
-    t_start = float(get_sim_time(units="ns"))
+    t_start = float(get_sim_time(unit="ns"))
     samples = []
-    # 8 data bits, LSB first, then the stop bit.
+    # The detected low edge begins the start bit; data bit `index` is centred
+    # 1.5 + index bit periods after that edge, and the stop bit at 9.5.
     for index in range(9):
-        await sample_at(t_start + (index + 0.5) * period)
+        await sample_at(t_start + (index + 1.5) * period)
         samples.append(int(tx.value))
     expected = [(byte >> i) & 1 for i in range(8)] + [CONTRACT["stop_bit"]]
     assert samples == expected, (

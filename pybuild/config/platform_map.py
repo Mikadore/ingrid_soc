@@ -65,6 +65,9 @@ class PlatformMapConfig:
     #: little-endian u64 field offsets inside the handoff record / result area.
     handoff_fields: tuple[MboxRegister, ...] = ()
     result_fields: tuple[MboxRegister, ...] = ()
+    #: optional core-facing UART Avalon window (byte base + span).
+    uart_core_base: int | None = None
+    uart_core_span: int | None = None
 
     def __post_init__(self) -> None:
         validate_platform_map(self)
@@ -150,6 +153,22 @@ def validate_platform_map(cfg: PlatformMapConfig) -> None:
         raise ValueError("mailbox core view must be 8-byte aligned")
     if cfg.mailbox_core_span <= 0 or cfg.mailbox_core_span & (cfg.mailbox_core_span - 1):
         raise ValueError("mailbox core span must be a positive power of two")
+    if (cfg.uart_core_base is None) != (cfg.uart_core_span is None):
+        raise ValueError("uart core base and span must be set together")
+    if cfg.uart_core_base is not None and cfg.uart_core_span is not None:
+        if cfg.uart_core_base < ram.end:
+            raise ValueError("uart core view must not overlap the RAM window")
+        if not _aligned(cfg.uart_core_base, 8):
+            raise ValueError("uart core view must be 8-byte aligned")
+        if (
+            cfg.uart_core_span <= 0
+            or cfg.uart_core_span & (cfg.uart_core_span - 1)
+        ):
+            raise ValueError("uart core span must be a positive power of two")
+        mbox_end = cfg.mailbox_core_base + cfg.mailbox_core_span
+        uart_end = cfg.uart_core_base + cfg.uart_core_span
+        if not (uart_end <= cfg.mailbox_core_base or cfg.uart_core_base >= mbox_end):
+            raise ValueError("uart core view must not overlap the mailbox core view")
 
     window_size = 1 << 20  # lightweight HPS-to-FPGA window (1 MiB)
     if not _aligned(cfg.mailbox_hps_page, 0x1000):

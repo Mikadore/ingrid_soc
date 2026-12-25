@@ -8,6 +8,10 @@ publish = false
 # rust-src component and are rebuilt for the Ingrid target (see README).
 [dependencies]
 
+[features]
+# Builds the optional polled UART console into the payload (rust-console).
+uart-console = []
+
 [profile.release]
 opt-level = "s"
 lto = true

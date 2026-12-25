@@ -1,9 +1,17 @@
-# UART verification scaffold — contract required before tests
+# UART verification scaffold — contract and implementation
 
-This directory holds the **test side only** for a future Avalon-MM UART
-peripheral. No UART RTL exists in this checkout, so no UART behavior is
-claimed or tested here. Nothing in this directory is wired into `build.py`,
-`Bender.yml`, or the normal `ingrid test` targets.
+> **Status update (2026-12-25):** `src/uart.spade` now implements the
+> standalone 16550-style Avalon-MM UART (single 40 MHz clock, depth-1 TX/RX,
+> DLAB divisor, LSR, RX IRQ, 8N1 TX/RX). It is wired into the Spade cocotb
+> suite as DUT `ingrid_uart` and `test_uart_avmm.py` is enabled
+> (`UART_RTL_AVAILABLE = True`): 7/8 tests pass, with the FIFO-ordering test
+> skipped by design. The Rust `rust-console` payload drives it at core
+> `platform::UART_BASE` (`0x20100`) in the boot-slice simulation. The
+> original "no RTL" notes below are retained as design history; QSys
+> component wiring / FPGA pin assignment and board runs remain separate
+> manual integration steps.
+
+This directory holds the test side for the Avalon-MM UART peripheral.
 
 ## What was inspected
 

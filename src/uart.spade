@@ -1,26 +1,31 @@
-// Starting point for the Avalon-MM UART peripheral.
+// Minimal working Avalon-MM UART for the Ingrid core (single clock).
 //
-// This is a COMPILABLE SKELETON, not an implementation. The port list matches
-// the confirmed contract in sim/uart/README.md and the constants in
-// sim/test/uart_contract.py::CONTRACT. The gated cocotb suite in
-// sim/test/test_uart_avmm.py cannot pass until the TODOs below are resolved.
+// The peripheral is a 16550-style byte-register block inside one 64-bit
+// Avalon word (offsets 0..7 are byte lanes):
+//   0x00 THR (write) / RBR (read) / DLL (read/write when LCR.DLAB=1)
+//   0x01 IER (read/write) / DLH (read/write when LCR.DLAB=1)
+//   0x02 FCR (write-only; no FIFO, writes are accepted and ignored)
+//   0x03 LCR (read/write; bit 7 is DLAB, bits 1:0 format 8N1)
+//   0x05 LSR (read-only): bit 0 DR (received byte waiting), bit 5 THRE
 //
-// TODO(before behavior): confirm the assumptions in
-// sim/test/uart_contract.py::ASSUMPTIONS -- register reset values, the
-// unsupported-access response, the 16x baud formula, depth-1 FIFO, the
-// irq_uart clear sequence, target core IRQ, and reset-during-TX behavior.
+// The slave accepts single-lane accesses and can be addressed two ways:
+//   - standalone/BFM convention: s_address = byte offset (0..7) and
+//     byteenable = 1 << offset;
+//   - core Avalon master convention: s_address = word base (low 3 bits zero)
+//     and the byte lane is selected by byteenable (1 << offset).
+// Unsupported offsets (>= 0x08) read as zero and ignore writes.
+//
+// Serial TX is 8N1, LSB first, idle high. A THR write while a frame is in
+// progress is ignored (one active byte; depth-1). The serial bit period is
+// 16 * divisor clocks (16x oversampling formula; default divisor 22 gives
+// ~113.6 kbaud from the 40 MHz core/peripheral clock). RX uses a two-flop
+// synchronizer and samples start/data/stop bits at bit centers using the
+// same divisor; receiving a byte sets LSR.DR, and reading RBR clears DR.
+// irq_uart is a level: asserted while DR is set and IER bit 0 (RX enable)
+// is set; reading RBR clears it.
 
-// Register byte offsets (on a 64-bit word, byte lane `i` is byte address `i`):
-//   0x00 THR (write) / RBR (read) / DLL (DLAB=1)
-//   0x01 IER / DLH (DLAB=1)
-//   0x02 FCR (write)
-//   0x03 LCR, DLAB = bit 7
-//   0x05 LSR, bit 0 = DR, bit 5 = THRE
-
-// TX state machine sketch. Confirmed serial format: 8N1, LSB first, one
-// start bit (0), one stop bit (1), TX idle high. Bit period is 16*divisor
-// clock cycles under the assumed 16x oversampling formula.
 enum TxState { TxIdle, TxStart, TxData, TxStop }
+enum RxState { RxIdle, RxStart, RxData, RxStop }
 
 #[no_mangle(all)]
 entity ingrid_uart(
@@ -40,38 +45,237 @@ entity ingrid_uart(
     rx: bool,
     irq_uart: inv bool,
 ) {
-    // --- TODO: register storage -----------------------------------------
-    // IER, LCR (with DLAB), DLL/DLH divisor, FCR and LSR.  Reset values are
-    // an explicit assumption, not a derived contract.
-    reg(clk) ier: uint<8> reset(rst: 0u8) = ier;
-    reg(clk) lcr: uint<8> reset(rst: 0u8) = lcr;
-    reg(clk) divisor: uint<16> reset(rst: 0u16) = divisor;
-    reg(clk) lsr: uint<8> reset(rst: 0x20u8) = lsr;
+    decl next_ier;
+    decl next_lcr;
+    decl next_divisor;
+    decl next_tx_shift;
+    decl next_tx_state;
+    decl next_tx_bit;
+    decl next_tx_count;
+    decl next_rx_state;
+    decl next_rx_shift;
+    decl next_rx_bit;
+    decl next_rx_count;
+    decl next_rx_data;
+    decl next_rx_dr;
 
-    // --- TODO: TX path --------------------------------------------------
-    // Idle -> start -> 8 data bits (LSB first) -> stop; load THR on an
-    // accepted write to offset 0x00; drive THRE in LSR from the shifter.
-    reg(clk) tx_state: TxState reset(rst: TxState::TxIdle) = tx_state;
-    reg(clk) tx_shift: uint<8> reset(rst: 0u8) = tx_shift;
-    reg(clk) baud_counter: uint<16> reset(rst: 0u16) = baud_counter;
+    // Register file.
+    reg(clk) ier: uint<8> reset(rst: 0u8) = next_ier;
+    reg(clk) lcr: uint<8> reset(rst: 0u8) = next_lcr;
+    // Default 115200-ish divisor at 40 MHz: 40e6 / (16 * 22) = 113636 baud.
+    reg(clk) divisor: uint<16> reset(rst: 22u16) = next_divisor;
 
-    // --- TODO: RX path --------------------------------------------------
-    // Synchronize `rx`, detect the start bit, sample 8 bits at bit centers,
-    // expose the byte through RBR and set LSR.DR.
+    // TX engine: one active byte (no FIFO).
+    reg(clk) tx_shift: uint<8> reset(rst: 0u8) = next_tx_shift;
+    reg(clk) tx_state: TxState reset(rst: TxState::TxIdle) = next_tx_state;
+    reg(clk) tx_bit: uint<3> reset(rst: 0u3) = next_tx_bit;
+    reg(clk) tx_count: uint<20> reset(rst: 0u20) = next_tx_count;
 
-    // --- TODO: Avalon slave ---------------------------------------------
-    // Replace the placeholder outputs with the single-beat state machine:
-    // accept on an edge where read/write is high and waitrequest is low,
-    // hold the whole request bundle while stalled, and assert
-    // readdatavalid for exactly one edge per read (latency 0 or 1).
+    // RX synchronizer and sampling engine.
+    reg(clk) rx_meta: bool reset(rst: true) = rx;
+    reg(clk) rx_sync: bool reset(rst: true) = rx_meta;
+    reg(clk) rx_state: RxState reset(rst: RxState::RxIdle) = next_rx_state;
+    reg(clk) rx_shift: uint<8> reset(rst: 0u8) = next_rx_shift;
+    reg(clk) rx_bit: uint<3> reset(rst: 0u3) = next_rx_bit;
+    reg(clk) rx_count: uint<20> reset(rst: 0u20) = next_rx_count;
+    reg(clk) rx_data: uint<8> reset(rst: 0u8) = next_rx_data;
+    reg(clk) rx_dr: bool reset(rst: false) = next_rx_dr;
 
-    // --- TODO: interrupt ------------------------------------------------
-    // irq_uart is an active-high level from the enabled pending condition;
-    // assumed clear is an RBR read.
+    // ------------------------------------------------------------------
+    // Avalon access decode
+    // ------------------------------------------------------------------
+    // The BFM puts the byte offset in s_address[2:0] and selects the lane
+    // in byteenable; the core Avalon master masks the address low bits to
+    // the word base and selects the lane only through byteenable. Accept a
+    // single enabled lane and take the offset from s_address when non-zero,
+    // otherwise from the byteenable lane.
+    let lane_offset: uint<3> = match s_byteenable {
+        1u8 => 0u3,
+        2u8 => 1u3,
+        4u8 => 2u3,
+        8u8 => 3u3,
+        16u8 => 4u3,
+        32u8 => 5u3,
+        64u8 => 6u3,
+        128u8 => 7u3,
+        _ => 0u3,
+    };
+    let single_lane: bool = match s_byteenable {
+        1u8 => true,
+        2u8 => true,
+        4u8 => true,
+        8u8 => true,
+        16u8 => true,
+        32u8 => true,
+        64u8 => true,
+        128u8 => true,
+        _ => false,
+    };
+    let addr_in_window: bool = s_address < 8u32;
+    let addr_low: uint<3> = trunc(s_address);
+    let offset: uint<3> = if addr_low != 0u3 { addr_low } else { lane_offset };
+    let valid_access: bool = addr_in_window && single_lane;
+    let shift: uint<6> = concat(offset, 0u3);
 
+    let accept_read: bool = s_read && !s_write && !rst;
+    let accept_write: bool = s_write && !s_read && !rst;
+    let write_accept: bool = accept_write && valid_access;
+    let write_byte: uint<8> = trunc(s_writedata >> zext(shift));
+
+    let dlab: bool = (lcr & 0x80u8) != 0u8;
+    let dll: uint<8> = trunc(divisor);
+    let dlh: uint<8> = trunc(divisor >> 8);
+
+    let tx_idle: bool = match tx_state { TxState::TxIdle => true, _ => false };
+    let tx_data: bool = match tx_state { TxState::TxData => true, _ => false };
+    let lsr_value: uint<8> = (if tx_idle { 0x20u8 } else { 0u8 })
+        | (if rx_dr { 0x01u8 } else { 0u8 });
+
+    let selected_read: uint<8> = match offset {
+        0u3 => if dlab { dll } else { rx_data },
+        1u3 => if dlab { dlh } else { ier },
+        2u3 => 0u8,
+        3u3 => lcr,
+        5u3 => lsr_value,
+        _ => 0u8,
+    };
+    let read_byte: uint<8> = if valid_access { selected_read } else { 0u8 };
+
+    let thr_write: bool = write_accept && offset == 0u3 && !dlab && tx_idle;
+    let dll_write: bool = write_accept && offset == 0u3 && dlab;
+    let ier_write: bool = write_accept && offset == 1u3 && !dlab;
+    let dlh_write: bool = write_accept && offset == 1u3 && dlab;
+    let lcr_write: bool = write_accept && offset == 3u3;
+    let rbr_read: bool = accept_read && valid_access && offset == 0u3 && !dlab;
+
+    let next_ier: uint<8> = if ier_write { write_byte } else { ier };
+    let next_lcr: uint<8> = if lcr_write { write_byte } else { lcr };
+    let write_byte_ext: uint<16> = zext(write_byte);
+    let next_divisor: uint<16> = if dll_write {
+        (divisor & 0xff00u16) | write_byte_ext
+    } else if dlh_write {
+        (divisor & 0x00ffu16) | (write_byte_ext << 8)
+    } else {
+        divisor
+    };
+
+    // ------------------------------------------------------------------
+    // TX: 8N1 shifter, one bit period = 16 * divisor clock cycles
+    // ------------------------------------------------------------------
+    let bit_ticks: uint<20> = concat(divisor, 0u4);
+    let half_ticks: uint<20> = concat(0u1, concat(divisor, 0u3));
+    let tx_tick: bool = trunc(tx_count + 1u20) >= bit_ticks;
+
+    let next_tx_shift: uint<8> = if thr_write { write_byte } else { tx_shift };
+    let next_tx_state: TxState = if thr_write {
+        TxState::TxStart
+    } else {
+        match tx_state {
+            TxState::TxIdle => TxState::TxIdle,
+            TxState::TxStart => if tx_tick { TxState::TxData } else { TxState::TxStart },
+            TxState::TxData => if tx_tick {
+                if tx_bit == 7u3 { TxState::TxStop } else { TxState::TxData }
+            } else {
+                TxState::TxData
+            },
+            TxState::TxStop => if tx_tick { TxState::TxIdle } else { TxState::TxStop },
+        }
+    };
+    let next_tx_bit: uint<3> = if thr_write {
+        0u3
+    } else if tx_data && tx_tick {
+        if tx_bit == 7u3 { 0u3 } else { trunc(tx_bit + 1u3) }
+    } else {
+        tx_bit
+    };
+    let next_tx_count: uint<20> = if thr_write {
+        0u20
+    } else if tx_idle {
+        0u20
+    } else if tx_tick {
+        0u20
+    } else {
+        trunc(tx_count + 1u20)
+    };
+
+    let tx_bit_sample: uint<8> = tx_shift >> zext(tx_bit);
+    let tx_bit_value: bool = (tx_bit_sample & 0x01u8) != 0u8;
+
+    // ------------------------------------------------------------------
+    // RX: detect start, sample at bit centers, capture one byte
+    // ------------------------------------------------------------------
+    let rx_half_tick: bool = trunc(rx_count + 1u20) >= half_ticks;
+    let rx_full_tick: bool = trunc(rx_count + 1u20) >= bit_ticks;
+    let rx_idle: bool = match rx_state { RxState::RxIdle => true, _ => false };
+    let rx_start_state: bool = match rx_state { RxState::RxStart => true, _ => false };
+    let rx_in_data: bool = match rx_state { RxState::RxData => true, _ => false };
+    let rx_in_stop: bool = match rx_state { RxState::RxStop => true, _ => false };
+    let rx_start_seen: bool = rx_idle && !rx_sync;
+    let rx_sample_tick: bool = rx_in_data && rx_full_tick;
+    let rx_stop_tick: bool = rx_in_stop && rx_full_tick;
+    let rx_complete: bool = rx_stop_tick && rx_sync;
+
+    let next_rx_state: RxState = match rx_state {
+        RxState::RxIdle => if !rx_sync { RxState::RxStart } else { RxState::RxIdle },
+        RxState::RxStart => if rx_half_tick {
+            if !rx_sync { RxState::RxData } else { RxState::RxIdle }
+        } else {
+            RxState::RxStart
+        },
+        RxState::RxData => if rx_full_tick {
+            if rx_bit == 7u3 { RxState::RxStop } else { RxState::RxData }
+        } else {
+            RxState::RxData
+        },
+        RxState::RxStop => if rx_full_tick { RxState::RxIdle } else { RxState::RxStop },
+    };
+
+    let rx_bit_mask: uint<8> = 1u8 << zext(rx_bit);
+    let next_rx_shift: uint<8> = if rx_start_seen {
+        0u8
+    } else if rx_start_state && rx_half_tick {
+        0u8
+    } else if rx_sample_tick {
+        if rx_sync { rx_shift | rx_bit_mask } else { rx_shift & (rx_bit_mask ^ 0xffu8) }
+    } else {
+        rx_shift
+    };
+    let next_rx_bit: uint<3> = if rx_start_seen {
+        0u3
+    } else if rx_in_data && rx_full_tick {
+        if rx_bit == 7u3 { 0u3 } else { trunc(rx_bit + 1u3) }
+    } else {
+        rx_bit
+    };
+    let next_rx_count: uint<20> = if rx_idle || rx_start_seen {
+        0u20
+    } else if rx_start_state || rx_in_data || rx_in_stop {
+        if (rx_start_state && rx_half_tick) || ((rx_in_data || rx_in_stop) && rx_full_tick) {
+            0u20
+        } else {
+            trunc(rx_count + 1u20)
+        }
+    } else {
+        0u20
+    };
+    let next_rx_data: uint<8> = if rx_complete { rx_shift } else { rx_data };
+    let next_rx_dr: bool = if rx_complete { true } else if rbr_read { false } else { rx_dr };
+
+    // ------------------------------------------------------------------
+    // Outputs
+    // ------------------------------------------------------------------
     set s_waitrequest = rst;
-    set s_readdata = 0u64;
-    set s_readdatavalid = false;
-    set tx = true;          // idle high
-    set irq_uart = false;
+    set s_readdatavalid = accept_read;
+    set s_readdata = if accept_read && valid_access {
+        zext(read_byte) << zext(shift)
+    } else {
+        0u64
+    };
+    set tx = match tx_state {
+        TxState::TxIdle => true,
+        TxState::TxStart => false,
+        TxState::TxData => tx_bit_value,
+        TxState::TxStop => true,
+    };
+    set irq_uart = rx_dr && ((ier & 0x01u8) != 0u8);
 }

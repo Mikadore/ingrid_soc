@@ -58,7 +58,11 @@ PAYLOAD_END = PAYLOAD_BASE + PAYLOAD_SIZE
 HANDOFF = PLATFORM["handoff"]
 RESULT = PLATFORM["result"]
 MAILBOX_BASE = PLATFORM["mailbox"]["core_base"]
+MAILBOX_SPAN = PLATFORM["mailbox"]["core_span"]
 MBOX = PLATFORM["mailbox"]["registers"]
+_UART = PLATFORM.get("uart")
+UART_BASE = _UART["core_base"] if _UART else None
+UART_WINDOW = 8  # one 64-bit register word (byte lanes 0..7)
 REASONS = PLATFORM["reasons"]
 
 RESULT_NONE = 0
@@ -126,6 +130,7 @@ class BootResponder:
         self.writes = []
         self.pending_read = None
         self.mbox_commands = []
+        self.uart_commands = []
         cocotb.start_soon(self.run())
 
     def _mbox_idle(self) -> None:
@@ -135,6 +140,43 @@ class BootResponder:
         d.mbox_s0_write.value = 0
         d.mbox_s0_writedata.value = 0
         d.mbox_s0_byteenable.value = 0
+
+    def _uart_idle(self) -> None:
+        d = self.dut
+        d.uart_s_address.value = 0
+        d.uart_s_read.value = 0
+        d.uart_s_write.value = 0
+        d.uart_s_writedata.value = 0
+        d.uart_s_byteenable.value = 0
+
+    async def _uart_transaction(self, address, is_read, is_write, byteenable, writedata):
+        """Bridge one core command in the UART window to the real RTL slave.
+
+        The UART lives in the core clock domain in this vertical slice; the
+        bench still holds ``avm_waitrequest`` while the slave accepts the
+        command, matching the interconnect crossing contract, then returns
+        read data/reads on the following cycle like the RAM/mailbox model.
+        """
+        d = self.dut
+        offset = address - UART_BASE
+        assert offset % 8 == 0, f"UART command at unaligned offset {offset:#x}"
+        d.avm_waitrequest.value = 1
+        d.uart_s_address.value = offset
+        d.uart_s_writedata.value = writedata
+        d.uart_s_byteenable.value = byteenable
+        d.uart_s_read.value = bool(is_read)
+        d.uart_s_write.value = bool(is_write)
+        await Timer(1, unit="ns")
+        await RisingEdge(d.clk40)
+        await Timer(1, unit="ns")
+        data = int(d.uart_s_readdata.value) if is_read else 0
+        self.uart_commands.append((offset, is_read, is_write, byteenable, writedata, data))
+        self._uart_idle()
+        # Re-align to the core clock domain before releasing the command.
+        await FallingEdge(d.clk40)
+        d.avm_waitrequest.value = 0
+        if is_read:
+            self.pending_read = data
 
     async def _mbox_transaction(self, address, is_read, is_write, byteenable, writedata):
         """One core-visible command bridged to the mailbox's 50 MHz s0 port.
@@ -169,9 +211,15 @@ class BootResponder:
         d.avm_readdata.value = 0
         d.avm_readdatavalid.value = 0
         self._mbox_idle()
+        self._uart_idle()
         while True:
             await FallingEdge(d.clk40)
             d.avm_readdatavalid.value = 0
+            # While base reset is asserted (including the boundary between
+            # back-to-back cocotb tests) ignore any stale core command.
+            if _known_int(d.base_reset.value) == 1:
+                self.pending_read = None
+                continue
             if self.pending_read is not None:
                 d.avm_readdata.value = self.pending_read
                 d.avm_readdatavalid.value = 1
@@ -190,11 +238,18 @@ class BootResponder:
             assert address is not None and byteenable is not None and writedata is not None
             self.commands.append((address, read, write, byteenable, writedata))
             assert address % 8 == 0, f"core issued unaligned word address {address:#x}"
-            if address >= MAILBOX_BASE:
+            if UART_BASE is not None and UART_BASE <= address < UART_BASE + UART_WINDOW:
+                await self._uart_transaction(
+                    address, read, write, byteenable, writedata
+                )
+                continue
+            if MAILBOX_BASE <= address < MAILBOX_BASE + MAILBOX_SPAN:
                 await self._mbox_transaction(
                     address, read, write, byteenable, writedata
                 )
                 continue
+            if address >= MAILBOX_BASE:
+                raise AssertionError(f"unmapped core address {address:#x}")
             if read:
                 assert self.pending_read is None, "command issued with a read pending"
                 self.pending_read = self.mem.read_word64(address)
@@ -260,6 +315,7 @@ class BootSliceBench:
         dut.clk40.value = 0
         dut.base_reset.value = 1
         dut.dbg_addr.value = 0
+        dut.uart_rx.value = 1
         self.responder = BootResponder(dut)
         self.bringup = RegisterBus(dut, "bu")
         self.mbox = RegisterBus(dut, "mbox")
@@ -401,8 +457,8 @@ async def _boot_slice(
     payload_bytes: bytes | None = None,
 ) -> BootSliceBench:
     bench = BootSliceBench(dut, clk40_offset_ns=clk40_offset_ns)
-    bench.load_images(payload_bytes=payload_bytes)
     await bench.reset()
+    bench.load_images(payload_bytes=payload_bytes)
     return bench
 
 

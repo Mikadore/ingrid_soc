@@ -163,12 +163,17 @@ class TestGeneration:
         assert "build/sw/rust-payload/ingrid-payload.dis: RV64_OBJDUMP" in content
         assert "build/sw/rust-payload/ingrid-payload.bin: RV64_OBJCOPY" in content
         assert "build/sw/rust-payload/ingrid-payload.audit.txt: RV64_AUDIT" in content
+        assert "build/sw/rust-console/ingrid-console.elf" in content
+        assert "--features uart-console" in content
+        assert "build/sw/rust-console/ingrid-console.audit.txt: RV64_AUDIT" in content
         assert result.targets["rust-payload"].ready
+        assert result.targets["rust-console"].ready
         fw_line = next(
             ln for ln in content.splitlines() if ln.startswith("build firmware: phony")
         )
         assert "build/sw/rust-payload/ingrid-payload.audit.txt" in fw_line
         assert "build/sw/rust-payload/ingrid-payload.bin" in fw_line
+        assert "build/sw/rust-console/ingrid-console.bin" in fw_line
 
     def test_missing_cargo_blocks_rust_payload_target(
         self, fake_repo: Path, tool_env, fake_bin

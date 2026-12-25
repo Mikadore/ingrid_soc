@@ -247,6 +247,12 @@ def project(root: Path) -> ProjectConfig:
             (_P("build/spade.sv"),),
             "ingrid_spade_core",
         ),
+        "ingrid_uart": FileSet(
+            "ingrid_uart",
+            "generated Spade Avalon-MM UART Cocotb top",
+            (_P("build/spade.sv"),),
+            "ingrid_spade_core",
+        ),
         # ARCHIVED hand-written SystemVerilog twin of the Spade core
         # (rtl/archive/spade_sv/): opt-in historical comparison only, never the
         # active core or a default build/test input. Package file first.
@@ -406,6 +412,8 @@ def project(root: Path) -> ProjectConfig:
         result=Region("result", 0x4040, 0x40),
         mailbox_core_base=0x20000,
         mailbox_core_span=0x100,
+        uart_core_base=0x20100,
+        uart_core_span=0x100,
         mailbox_hps_page=0x8000,  # lightweight-bridge byte offset
         mailbox_hps_span=0x1000,
         mailbox_hps_window_base=0xFF200000,  # verified from soc_system.sopcinfo
@@ -528,6 +536,7 @@ def project(root: Path) -> ProjectConfig:
             _P("sw/rust-payload/src/main.rs"),
             _P("sw/rust-payload/src/startup.rs"),
             _P("sw/rust-payload/src/panic.rs"),
+            _P("sw/rust-payload/src/console.rs"),
         ),
         generated_inputs=(
             _P("build/generated/ingrid_platform.rs"),
@@ -537,6 +546,31 @@ def project(root: Path) -> ProjectConfig:
         platform_json=_P("build/generated/ingrid_platform.json"),
         toolchain="nightly-2026-12-24",
         package="ingrid-rust-payload",
+    )
+    rust_console = RustPayloadConfig(
+        crate_dir=_P("sw/rust-payload"),
+        manifest=_P("sw/rust-payload/Cargo.toml"),
+        lockfile=_P("sw/rust-payload/Cargo.lock"),
+        toolchain_file=_P("sw/rust-payload/rust-toolchain.toml"),
+        target_spec=_P("sw/rust-payload/targets/riscv64i-ingrid-none-elf.json"),
+        linker_script=_P("sw/rust-payload/link.ld"),
+        build_dir=_P("build/sw/rust-console"),
+        sources=(
+            _P("sw/rust-payload/src/main.rs"),
+            _P("sw/rust-payload/src/startup.rs"),
+            _P("sw/rust-payload/src/panic.rs"),
+            _P("sw/rust-payload/src/console.rs"),
+        ),
+        generated_inputs=(
+            _P("build/generated/ingrid_platform.rs"),
+            _P("build/generated/ingrid_platform.ld"),
+        ),
+        checker=_P("sw/tools/check_rv64i.py"),
+        platform_json=_P("build/generated/ingrid_platform.json"),
+        toolchain="nightly-2026-12-24",
+        package="ingrid-rust-payload",
+        artifact_stem="ingrid-console",
+        features=("uart-console",),
     )
 
     # --------------------------------------------------------------------
@@ -617,6 +651,7 @@ def project(root: Path) -> ProjectConfig:
             ("test_spade_decode", "ingrid_spade_decode_dut"),
             ("test_spade_memory", "ingrid_spade_memory_dut"),
             ("test_spade_timer", "ingrid_spade_timer"),
+            ("test_uart_avmm", "ingrid_uart"),
             ("test_ingrid_bringup_core", "ingrid_bringup_core_sim"),
             ("test_ingrid_boot_slice", "ingrid_boot_slice_sim"),
             ("test_ingrid_boot_slice_rust", "ingrid_boot_slice_sim"),
@@ -653,7 +688,12 @@ def project(root: Path) -> ProjectConfig:
             ("test_ingrid_boot_slice_rust", (
                 _P("build/sw/bootloader/bootloader.bin"),
                 _P("build/sw/rust-payload/ingrid-payload.bin"),
+                _P("build/sw/rust-console/ingrid-console.bin"),
                 _P("build/generated/ingrid_platform.json"),
+            )),
+            ("test_uart_avmm", (
+                _P("sim/test/uart_contract.py"),
+                _P("sim/test/uart_avmm_bfm.py"),
             )),
         ),
         # Opt-in vendor-IP suite: the saved GHRD system's dual-port on-chip
@@ -971,6 +1011,7 @@ def project(root: Path) -> ProjectConfig:
         bootloader=bootloader,
         payload=payload,
         rust_payload=rust_payload,
+        rust_console=rust_console,
         lint_filesets=("ingrid_core", "ingrid_memory"),
         quartus=quartus,
         platform=platform,

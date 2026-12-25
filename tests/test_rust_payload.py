@@ -53,9 +53,18 @@ class TestRustTargetConfig:
         assert "test_ingrid_boot_slice_rust" in {
             name for name, _ in project.sim.spade_tests
         }
+        rust_console = project.rust_console
+        assert rust_console.crate_dir == cfg.crate_dir
+        assert rust_console.features == ("uart-console",)
+        assert rust_console.artifact_stem == "ingrid-console"
+        assert rust_console.bin == Path("build/sw/rust-console/ingrid-console.bin")
         assert (
-            REPO_ROOT / "sim/test/test_ingrid_boot_slice_rust.py"
+            REPO_ROOT / "sw/rust-payload/src/console.rs"
         ).is_file()
+        assert "UART_BASE" in (REPO_ROOT / "sw/rust-payload/src/console.rs").read_text()
+        generated_rs = REPO_ROOT / "build/generated/ingrid_platform.rs"
+        if generated_rs.is_file():
+            assert "UART_BASE" in generated_rs.read_text()
         # The panic park must not use core::hint::spin_loop(), which emits the
         # unsupported Zihintpause `pause` instruction on RV64.
         panic_src = (REPO_ROOT / "sw/rust-payload/src/panic.rs").read_text()
@@ -112,11 +121,15 @@ class TestIngridIsaWhitelist:
 
     def test_built_payload_passes_full_elf_audit_if_present(self) -> None:
         project = load_project(REPO_ROOT)
-        cfg = project.rust_payload
-        elf = REPO_ROOT / str(cfg.elf)
-        if not elf.is_file():
-            pytest.skip("run `ninja -f build/build.ninja rust-payload` first")
-        platform = json.loads((REPO_ROOT / str(cfg.platform_json)).read_text())
-        report = audit_elf(elf, platform, REPO_ROOT / str(cfg.bin))
-        assert "ISA audit: PASS" in report
-        assert "_start" in report
+        platform = json.loads(
+            (REPO_ROOT / str(project.rust_payload.platform_json)).read_text()
+        )
+        for cfg in (project.rust_payload, project.rust_console):
+            elf = REPO_ROOT / str(cfg.elf)
+            if not elf.is_file():
+                if cfg is project.rust_payload:
+                    pytest.skip("run `ninja -f build/build.ninja rust-payload` first")
+                continue
+            report = audit_elf(elf, platform, REPO_ROOT / str(cfg.bin))
+            assert "ISA audit: PASS" in report, cfg.elf
+            assert "_start" in report

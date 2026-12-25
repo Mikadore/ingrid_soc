@@ -18,6 +18,9 @@ mod platform;
 mod panic;
 mod startup;
 
+#[cfg(feature = "uart-console")]
+mod console;
+
 use core::ptr::{addr_of_mut, read_volatile, write_volatile};
 
 // Kept in .bss so startup's .bss clear is part of the runtime contract:
@@ -39,6 +42,15 @@ pub unsafe extern "C" fn rust_entry(
 
     unsafe {
         write_volatile(result_magic, platform::RESULT_MAGIC);
+
+        // Optional console bring-up variant: publish the result magic first
+        // (so HPS liveness is already visible), then transmit one line over
+        // the polled Avalon UART before entering the liveness counter loop.
+        #[cfg(feature = "uart-console")]
+        {
+            console::init();
+            console::puts(console::BRINGUP_LINE);
+        }
 
         let mut counter = read_volatile(bss_counter);
         loop {

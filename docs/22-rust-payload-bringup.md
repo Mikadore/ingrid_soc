@@ -212,12 +212,10 @@ reset, or SD-card write was performed for this change.**
 - No payload return/interrupt handling; `mtvec` still points at the
   bootloader handler. Any interrupt/console work must install its own trap
   path first.
-- UART: user UART work is untouched. Once the UART contract/address is
-  published, expose its base/register constants through `build.py`'s
-  platform map (rendered into `ingrid_platform.rs`), add a small polling
-  console module in `sw/rust-payload` (volatile TX/LSR accesses, no
-  interrupts), re-run the audit, and extend the boot-slice/UART simulation
-  and only then do an explicitly authorized board test. The existing
-  `boot run --payload` path needs no HPS loader changes.
+- UART: follow-up work in [docs/23-uart-rust-console.md](23-uart-rust-console.md)
+  now implements the standalone UART, adds the core-local `0x20100` window,
+  enables the UART cocotb suite, and builds the `rust-console` payload that
+  transmits through the real UART in boot-slice simulation. QSys component/
+  pin/wiring integration and an authorized board run remain pending.
 - Hardware evidence is still pending; simulation and host tests are not a
   DE10-Nano board run.

@@ -124,6 +124,13 @@ def render_platform_header(cfg: PlatformMapConfig) -> str:
         f"#define INGRID_MBOX_ID_VALUE {_h(cfg.mailbox_id, 16)}",
         f"#define INGRID_MBOX_CAPS_VALUE {_h(cfg.mailbox_caps, 16)}",
     ]
+    if cfg.uart_core_base is not None and cfg.uart_core_span is not None:
+        lines += [
+            "",
+            "/* Core-facing Avalon UART window (byte base + span). */",
+            f"#define INGRID_UART_BASE {_h(cfg.uart_core_base)}",
+            f"#define INGRID_UART_SPAN {_h(cfg.uart_core_span)}",
+        ]
     for register in cfg.mailbox_regs:
         lines.append(f"#define INGRID_MBOX_{register.name} {_h(register.offset)}")
     lines += [
@@ -173,6 +180,12 @@ def render_linker_fragment(cfg: PlatformMapConfig) -> str:
         f"INGRID_MAILBOX_BASE = {_h(cfg.mailbox_core_base)};",
         "",
     ]
+    if cfg.uart_core_base is not None and cfg.uart_core_span is not None:
+        lines += [
+            f"INGRID_UART_BASE = {_h(cfg.uart_core_base)};",
+            f"INGRID_UART_SPAN = {_h(cfg.uart_core_span)};",
+            "",
+        ]
     return "\n".join(lines)
 
 
@@ -300,6 +313,12 @@ def render_platform_rust(cfg: PlatformMapConfig) -> str:
         f"pub const MBOX_ID_VALUE: u64 = 0x{cfg.mailbox_id:016x};",
         f"pub const MBOX_CAPS_VALUE: u64 = 0x{cfg.mailbox_caps:016x};",
     ]
+    if cfg.uart_core_base is not None and cfg.uart_core_span is not None:
+        lines += [
+            "",
+            f"pub const UART_BASE: u64 = {u64(cfg.uart_core_base)};",
+            f"pub const UART_SPAN: u64 = {u64(cfg.uart_core_span)};",
+        ]
     for register in cfg.mailbox_regs:
         lines.append(
             f"pub const MBOX_{register.name.upper()}: u64 = "
@@ -384,6 +403,11 @@ def render_platform_json(cfg: PlatformMapConfig) -> str:
         },
         "reasons": {r.name: r.value for r in cfg.reasons},
     }
+    if cfg.uart_core_base is not None and cfg.uart_core_span is not None:
+        data["uart"] = {
+            "core_base": cfg.uart_core_base,
+            "core_span": cfg.uart_core_span,
+        }
     return json.dumps(data, indent=2, sort_keys=True) + "\n"
 
 

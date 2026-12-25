@@ -80,6 +80,17 @@ class TestPlatformMapValidation:
                 **_base_config(mailbox_regs=(MboxRegister("ID", 0x100),))
             )
 
+    def test_uart_core_view_must_be_paired_and_non_overlapping(self) -> None:
+        with pytest.raises(ValueError):
+            PlatformMapConfig(**_base_config(uart_core_base=0x20100))
+        with pytest.raises(ValueError):
+            PlatformMapConfig(
+                **_base_config(uart_core_base=0x20080, uart_core_span=0x100)
+            )
+        PlatformMapConfig(
+            **_base_config(uart_core_base=0x20100, uart_core_span=0x100)
+        )
+
     def test_reason_codes_are_unique_and_byte_sized(self) -> None:
         with pytest.raises(ValueError):
             PlatformMapConfig(
@@ -176,6 +187,8 @@ class TestRealProjectMap:
         assert "pub const HANDOFF_MAGIC_OFFSET: u64 = 0x0;" in rust
         assert "pub const RESULT_COUNTER_OFFSET: u64 = 0x8;" in rust
         assert "pub const MBOX_ID_VALUE: u64 = 0x494e47524d424f58;" in rust
+        assert "pub const UART_BASE: u64 = 0x20100;" in rust
+        assert "pub const UART_SPAN: u64 = 0x100;" in rust
         assert "pub const BOOT_REASON_NONE: u64 = 0;" in rust
 
         zig = render_platform_zig(pm)
@@ -191,6 +204,8 @@ class TestRealProjectMap:
         assert data["mailbox"]["core_base"] == pm.mailbox_core_base
         assert data["handoff"]["magic"] == pm.handoff_magic
         assert data["payload"]["base"] == pm.payload.base
+        assert data["uart"]["core_base"] == pm.uart_core_base
+        assert data["uart"]["core_span"] == pm.uart_core_span
 
     def test_generated_files_match_the_renderers_when_present(self, project) -> None:
         from pybuild.mapgen import (

@@ -34,6 +34,10 @@ Terasic DE10-Nano (Cyclone V SoC, 5CSEBA6U23I7).
   (custom RV64I-only target, pinned nightly + `rust-src`, `build-std`,
   final-instruction audit), startup/linker/panic/memory-init behavior,
   simulation evidence, and UART console next steps.
+- [Working Avalon UART and Rust console bring-up](docs/23-uart-rust-console.md)
+  documents the implemented single-clock UART RTL, core-local UART window,
+  boot-slice integration, `rust-console` payload feature, and simulation
+  results (hardware QSys/pin wiring and board runs remain manual/pending).
 - [HPS userspace component](hps/README.md) documents the Zig UIO library/CLI,
   GHRD shared BRAM binding, mailbox/boot commands, and manual board-test
   steps.
