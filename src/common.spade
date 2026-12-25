@@ -51,6 +51,10 @@ pub enum BranchOp {
     GreaterOrEqualUnsigned,
 }
 
+// M-mode system-operation select. Declaration-order indices 0..9 are
+// contractual (the CSR DUT contract and the decode bench oracle depend on
+// them); Wfi (WFI, docs/19 section 5) is appended at index 10 so no existing
+// index shifts.
 pub enum SystemOp {
     None,
     Ecall,
@@ -62,6 +66,7 @@ pub enum SystemOp {
     CsrReadWriteImmediate,
     CsrReadSetImmediate,
     CsrReadClearImmediate,
+    Wfi,
 }
 
 // Why the core stopped. `None` means running (or reset). The ports carry the

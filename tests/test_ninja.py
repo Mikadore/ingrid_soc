@@ -323,7 +323,7 @@ class TestGeneration:
 
     def test_regenerate_tracks_the_description_and_implementation(self, fake_repo: Path, tool_env) -> None:
         """The REGENERATE edge must fire when build.py or pybuild changes."""
-        (fake_repo / "pybuild").mkdir()
+        (fake_repo / "pybuild").mkdir(exist_ok=True)
         (fake_repo / "pybuild" / "graph.py").write_text("# fixture\n")
         project = load_project(fake_repo)
         content = graph_gen.generate(project, _inv(fake_repo, tool_env)).content
@@ -531,12 +531,15 @@ class TestRealNinjaParsesIt:
         )
         assert "hps/main.zig" in build_line
         assert "hps/uio.zig" in build_line
+        assert "hps/ingrid.zig" in build_line
+        assert "build/generated/ingrid_platform.zig" in build_line
         test_line = next(
             ln for ln in content.splitlines()
             if ln.startswith("build build/test/hps-zig.stamp: ZIG_TEST")
         )
         assert "hps/main.zig" in test_line
         assert "hps/uio.zig" in test_line
+        assert "build/generated/ingrid_platform.zig" in test_line
 
     def test_ninja_dry_run_of_hps_cli(self, fake_repo: Path, fake_bin: Path, fake_home: Path) -> None:
         """The HPS tool is a standalone Ninja build target."""
@@ -557,7 +560,8 @@ class TestRealNinjaParsesIt:
             env={**env},
         )
         assert proc.returncode == 0, proc.stderr
-        assert "zig build-exe hps/main.zig" in proc.stdout
+        assert "-Mroot=hps/main.zig" in proc.stdout
+        assert "-Mplatform=build/generated/ingrid_platform.zig" in proc.stdout
         assert "build/hps/ingrid-hps" in proc.stdout
 
 

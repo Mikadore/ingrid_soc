@@ -56,9 +56,16 @@ def intel_hex_record(address: int, record_type: int, payload: bytes) -> str:
     return ":" + body.hex().upper() + f"{checksum:02X}"
 
 
-def render_intel_hex(data: bytes, word_bytes: int) -> str:
+def render_intel_hex(data: bytes, word_bytes: int, pad_words: int | None = None) -> str:
     pad = (-len(data)) % word_bytes
     data += b"\x00" * pad
+    word_count = len(data) // word_bytes
+    if pad_words is not None:
+        if pad_words < word_count:
+            raise ValueError(
+                f"--pad-words {pad_words} is smaller than the {word_count}-word image"
+            )
+        data += b"\x00" * (pad_words - word_count) * word_bytes
     lines = []
     upper = 0
     for index in range(0, len(data) // word_bytes):
@@ -85,6 +92,13 @@ def main() -> int:
         default=None,
         help="fail if the raw image is larger than this many bytes",
     )
+    ap.add_argument(
+        "--pad-words",
+        type=lambda value: int(value, 0),
+        default=None,
+        help="intel-hex only: emit zero records up to this word index "
+        "(full memory depth, like the vendor-generated file)",
+    )
     args = ap.parse_args()
     if args.word_bytes <= 0:
         ap.error("--word-bytes must be positive")
@@ -100,7 +114,7 @@ def main() -> int:
     if args.format == "readmemh":
         text = render_readmemh(data, args.word_bytes, int(args.base, 0))
     else:
-        text = render_intel_hex(data, args.word_bytes)
+        text = render_intel_hex(data, args.word_bytes, args.pad_words)
 
     Path(args.output).write_text(text)
     word_count = (len(data) + args.word_bytes - 1) // args.word_bytes

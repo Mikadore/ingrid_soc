@@ -241,9 +241,14 @@ impl DecodedInstruction {
             0b1110011 => {
                 let op = match funct3 {
                     0b000 => match raw {
+                        // SYSTEM with funct3=000: exact 32-bit matches only.
+                        // Ecall/Ebreak/Mret and Wfi (docs/19 section 5); every
+                        // other encoding in this space (SRET, SFENCE.VMA,
+                        // hints) stays illegal.
                         0b000000000000_00000_000_00000_1110011 => Some(SystemOp::Ecall),
                         0b000000000001_00000_000_00000_1110011 => Some(SystemOp::Ebreak),
                         0b001100000010_00000_000_00000_1110011 => Some(SystemOp::Mret),
+                        0b000100000101_00000_000_00000_1110011 => Some(SystemOp::Wfi),
                         _ => None,
                     },
                     0b001 => Some(SystemOp::CsrReadWrite),

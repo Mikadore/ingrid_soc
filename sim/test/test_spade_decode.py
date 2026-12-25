@@ -367,14 +367,43 @@ async def csr_forms_follow_the_documented_contract(dut):
     # SYSTEM funct3=100 is reserved (no CSR op maps to it).
     await _check(dut, "system funct3=100",
                  0b000000000000_00001_100_00001_1110011, _illegal_expected())
-    # SYSTEM funct3=000 with a non-matching pattern (wfi shape is tested
-    # below via the reference; here a modified ecall: rd != 0).  The ISA
+    # SYSTEM funct3=000 with a non-matching pattern (WFI has its own
+    # implementation test below; here a modified ecall: rd != 0).  The ISA
     # calls this a HINT space; the decoder's whitelist policy rejects it.
     await _check(dut, "ecall with rd!=0",
                  0b000000000000_00000_000_00001_1110011, _illegal_expected())
     # modified mret (imm12 != 0x302) is reserved and rejected.
     await _check(dut, "mret with rd!=0",
                  0b001100000010_00000_000_00001_1110011, _illegal_expected())
+
+
+@cocotb.test()
+async def wfi_decodes_as_system_wfi(dut):
+    """WFI (0x10500073) is implemented: System kind, SystemOp::Wfi (index 10).
+
+    The word comes from the vendored rv_system encoding (an independent
+    oracle); the expected signals are the WFI contract: no rs1/rs2 use, no rd
+    write, and neutral immediate/CSR/memory/branch fields.  The 32-bit match is
+    exact, so a single-bit change must stay illegal.
+    """
+    raw = ref.SUPPORTED["wfi"].encoding({})
+    assert raw == 0x10500073, f"reference wfi word {raw:#010x}"
+    expected = {
+        "kind": ref.KIND["System"],
+        "uses_rs1": 0,
+        "uses_rs2": 0,
+        "writes_rd": 0,
+        "immediate": 0,
+        "memory_op": ref.MEMORY_OP["None"],
+        "branch_op": ref.BRANCH_OP["None"],
+        "system_op": 10,          # SystemOp::Wfi, appended after indices 0..9
+        "csr_address": 0,
+    }
+    await _check(dut, "wfi", raw, expected)
+    await _check(dut, "wfi rs1!=0", raw | (1 << 15), _illegal_expected())
+    await _check(dut, "wfi rd!=0", raw | (1 << 7), _illegal_expected())
+    await _check(dut, "wfi imm12 changed", raw ^ (1 << 22),
+                 _illegal_expected())
 
 
 @cocotb.test()
@@ -390,7 +419,9 @@ async def unsupported_extensions_and_reserved_encodings_are_illegal(dut):
     """
     neutral = _illegal_expected()
 
-    # reference-backed, ISA-valid, not implemented
+    # reference-backed, ISA-valid, not implemented. WFI is implemented since
+    # the WFI workstream (System/Wfi, index 10; see
+    # ``wfi_decodes_as_system_wfi``) and lives in ref.SUPPORTED now.
     for name in sorted(ref.UNSUPPORTED):
         ins = ref.UNSUPPORTED[name]
         raw = ins.encoding({op: 0 for op in ins.operands})

@@ -43,10 +43,11 @@ the 40 MHz core clock domain.
   registered read data holds between reads. Writes commit on the accepted
   edge and merge the byte-enabled lanes; a write with `byteenable == 0` is
   ignored.
-- **W1C rule** for `IRQ_STATUS`: OVERRUN/ACK_ERROR are considered written
-  when `s1_byteenable[0]` is set (byte 0 contains the flags); with that,
-  `writedata[1]` clears OVERRUN and `writedata[2]` clears ACK_ERROR. Writes
-  that do not enable byte 0 have no effect.
+- **W1C rule** for `IRQ_STATUS`: OVERRUN/ACK_ERROR live in the low word and
+  are considered written when the write targets the low word and
+  `s1_byteenable[0]` is set; with that, `writedata[1]` clears OVERRUN and
+  `writedata[2]` clears ACK_ERROR. Writes that do not enable that byte, or
+  that target the high word, have no effect.
 - The input ports carry an explicit `wire` net type (`input wire logic`):
   under `` `default_nettype none `` Questa's `vlog` treats a bare
   `input logic` port as an implicit net and fails with vlog-2892.

@@ -270,6 +270,10 @@ class Rv64BootImageConfig:
     hex_base: str = "0x0"
     #: linked-image region limit; the conversion fails when exceeded.
     hex_max_bytes: int | None = None
+    #: intel-hex only: pad the image with zero words up to this word count so
+    #: the file spans the full memory depth (matches the vendor-generated
+    #: file and avoids Quartus warning 127005 about a partial depth).
+    hex_pad_words: int | None = None
 
     def cc_args(self) -> tuple[str, ...]:
         return (f"-march={self.march}", f"-mabi={self.mabi}", *self.cflags)
