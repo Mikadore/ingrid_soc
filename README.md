@@ -39,6 +39,9 @@ Terasic DE10-Nano (Cyclone V SoC, 5CSEBA6U23I7).
   component and 50→40 MHz IRQ clock-crosser integration, the combined
   `irq_external` source handling, and the DE10-Nano Arduino D0/D1 header
   wiring for a Pi Zero 2 W or external 3.3 V USB-UART adapter.
+- [M-mode Fmax analysis](docs/24-m-mode-fmax.md) records the historical
+  post-fit comparison of the M-mode trap/interrupt MVP, the critical-path
+  change into CSR trap capture, and the separate 50 MHz-constrained build.
 - [HPS userspace component](hps/README.md) documents the Zig UIO library/CLI,
   GHRD shared BRAM binding, mailbox/boot commands, and manual board-test
   steps.
