@@ -169,14 +169,14 @@ frame and the inherited `sp=0x4000` is preserved.
 
 On the DE10-Nano the onboard J4 USB-UART FT232R is connected only to the HPS
 (`HPS_UART_RX`/`HPS_UART_TX`) and is not reachable from the fabric UART. The
-fabric UART is exported on JP7 GPIO_1 header pins: `FABRIC_UART_TX` is
-`GPIO_1[0]`/`PIN_Y15` (JP7 pin 1), `FABRIC_UART_RX` is
-`GPIO_1[1]`/`PIN_AC24` (JP7 pin 2), and JP7 pin 12 is GND. Use an external
-3.3 V USB-UART adapter (adapter RX to pin 1, adapter TX to pin 2, common GND
-to pin 12; do not apply 5 V) and open the port at 115200 8N1. This board
-hookup and a programming/observation run are explicit manual steps; this
-change is verified by host tests and Verilator simulation only, not by a
-DE10-Nano boot.
+fabric UART is exported on the Arduino Uno expansion header: FPGA TX is
+`FABRIC_UART_TX` on D0/RX (`Arduino_IO0`, `PIN_AG13`), and FPGA RX is
+`FABRIC_UART_RX` on D1/TX (`Arduino_IO1`, `PIN_AF13`). Connect D0/RX to the
+receiver (for example Pi physical pin 10), D1/TX to the transmitter (Pi
+physical pin 8), and Arduino-header GND to Pi physical pin 6. These are
+3.3-V signals; do not connect either board's power pin. Open the Pi UART at
+115200 8N1. Board programming/observation is an explicit manual step; no
+DE10-Nano boot is claimed here.
 
 The boot-slice Rust bench (`sim/test/test_ingrid_boot_slice_rust.py`) checks
 the real generated payload through the bootloader handoff, the polled

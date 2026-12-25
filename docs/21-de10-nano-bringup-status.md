@@ -5,7 +5,7 @@ Status date: 2026-12-25. Tree: `master` at
 
 > **Later tree note.** The tree also now contains the fabric Avalon-MM
 > UART, combined mailbox+UART external IRQ integration, Rust UART console,
-> and DE10-Nano JP7 header pin constraints documented in
+> and DE10-Nano Arduino D0/D1 header pin constraints documented in
 > [docs/23-uart.md](23-uart.md). Those changes are verified by host tests and
 > Verilator simulation only; no new DE10-Nano programming or board UART
 > observation was performed, and the board results below remain the earlier

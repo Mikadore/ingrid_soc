@@ -221,7 +221,8 @@ reset, or SD-card write was performed for this change.**
 - UART is now integrated (docs/23): generated constants, polled boot banner
   (`src/console.rs`), and RX echo IRQ demo (`src/uart_irq.rs`). The existing
   `boot run --payload` path still needs no HPS loader changes. Board
-  wiring uses the external 3.3 V adapter on JP7 (`FABRIC_UART_TX`/`RX`);
+  wiring uses the DE10-Nano Arduino D0/RX and D1/TX header pins
+  (`FABRIC_UART_TX`/`RX`);
   the remaining manual step is a hardware programming/observation run.
 - Hardware evidence is still pending; simulation and host tests are not a
   DE10-Nano board run.
@@ -250,5 +251,5 @@ Subsequent UART integration (docs/23) adds:
   payload's RX IRQ handler, and an explicit `PAYLOAD_ACTIVE` result for a
   second mailbox request. The combined mailbox+UART IRQ path has a dedicated
   boot-slice test (`sim/test/test_ingrid_uart_irq.py`).
-- No board programming/observation was performed; JP7 header wiring and the
-  external 3.3 V USB-UART adapter step are documented in docs/23.
+- No board programming/observation was performed; Arduino header wiring and
+  the Raspberry Pi/3.3 V UART receiver step are documented in docs/23.

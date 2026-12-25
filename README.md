@@ -37,8 +37,8 @@ Terasic DE10-Nano (Cyclone V SoC, 5CSEBA6U23I7).
 - [Fabric Avalon-MM UART and combined IRQ contract](docs/23-uart.md)
   documents the non-16550 register map/FIFOs/fixed baud, the QSys UART
   component and 50→40 MHz IRQ clock-crosser integration, the combined
-  `irq_external` source handling, and the verified DE10-Nano JP7 header
-  wiring for an external 3.3 V USB-UART adapter.
+  `irq_external` source handling, and the DE10-Nano Arduino D0/D1 header
+  wiring for a Pi Zero 2 W or external 3.3 V USB-UART adapter.
 - [HPS userspace component](hps/README.md) documents the Zig UIO library/CLI,
   GHRD shared BRAM binding, mailbox/boot commands, and manual board-test
   steps.

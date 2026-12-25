@@ -205,17 +205,16 @@ set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to HPS_UART_RX
 set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to HPS_UART_TX
 
 #============================================================
-# FABRIC UART (JP7 GPIO_1 header, external 3.3V USB-UART adapter)
+# FABRIC UART (Arduino Uno expansion header)
 #============================================================
-# JP7 pin 1 (GPIO_1[0]) is the fabric TX output; connect it to the
-# adapter's RX input. JP7 pin 2 (GPIO_1[1]) is the fabric RX input; connect
-# it to the adapter's TX output. JP7 pin 12 is GND. Both pins are 3.3-V
-# LVTTL on the DE10-Nano (User Manual Table 3-10); the onboard J4 FT232R is
-# connected to HPS_UART_RX/HPS_UART_TX only.
+# Arduino D0/RX (Arduino_IO0, PIN_AG13) is the fabric TX output. Arduino
+# D1/TX (Arduino_IO1, PIN_AF13) is the fabric RX input. Connect Arduino
+# header GND to the Pi/adapter ground. Both signals are 3.3-V LVTTL on the
+# DE10-Nano (User Manual Table 3-11); onboard J4 FT232R remains HPS-only.
 set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to FABRIC_UART_TX
 set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to FABRIC_UART_RX
-set_location_assignment PIN_Y15 -to FABRIC_UART_TX
-set_location_assignment PIN_AC24 -to FABRIC_UART_RX
+set_location_assignment PIN_AG13 -to FABRIC_UART_TX
+set_location_assignment PIN_AF13 -to FABRIC_UART_RX
 set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to HPS_USB_CLKOUT
 set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to HPS_USB_DATA[0]
 set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to HPS_USB_DATA[1]
