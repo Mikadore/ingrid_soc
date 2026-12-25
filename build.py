@@ -43,6 +43,12 @@ from pybuild.config.image import (
 )
 from pybuild.config.image import PartitionType
 from pybuild.config.maps import MapsConfig, MemoryRegionSpec, RegisterSpec
+from pybuild.config.platform_map import (
+    MboxRegister,
+    PlatformMapConfig,
+    ReasonCode,
+    Region,
+)
 from pybuild.config.project import (
     HelloConfig,
     HpsToolConfig,
@@ -51,6 +57,7 @@ from pybuild.config.project import (
     PlatformDesignerConfig,
     ProjectConfig,
     QuartusFlowConfig,
+    Rv64BootImageConfig,
     Rv64BringupProgramConfig,
     SimConfig,
     SpadeConfig,
@@ -164,6 +171,31 @@ def project(root: Path) -> ProjectConfig:
             "HPS core bring-up register block with status CDC",
             (_P("platform/ghrd/ip/ingrid_bringup/ingrid_bringup.sv"),),
             "ingrid_bringup",
+        ),
+        # HPS <-> core doorbell mailbox (docs/19). The generated register-map
+        # package must compile (and elaborate) before the module that imports
+        # it.
+        "ingrid_mailbox": FileSet(
+            "ingrid_mailbox",
+            "HPS<->core doorbell mailbox (shadow latch, sticky pending, seq ack)",
+            (
+                _P("build/generated/ingrid_mbox_map_pkg.sv"),
+                _P("platform/ghrd/ip/ingrid_mailbox/ingrid_mailbox.sv"),
+            ),
+            "ingrid_mailbox",
+        ),
+        "ingrid_boot_slice_sim": FileSet(
+            "ingrid_boot_slice_sim",
+            "two-clock HPS boot vertical slice (core wrapper + bring-up + mailbox + RAM model)",
+            (
+                _P("build/spade.sv"),
+                _P("platform/ghrd/ip/ingrid_spade_core/ingrid_spade_core_wrapper.sv"),
+                _P("platform/ghrd/ip/ingrid_bringup/ingrid_bringup.sv"),
+                _P("build/generated/ingrid_mbox_map_pkg.sv"),
+                _P("platform/ghrd/ip/ingrid_mailbox/ingrid_mailbox.sv"),
+                _P("sim/bringup/ingrid_boot_slice_sim.sv"),
+            ),
+            "ingrid_boot_slice_sim",
         ),
         "ingrid_bringup_core_sim": FileSet(
             "ingrid_bringup_core_sim",
@@ -353,6 +385,126 @@ def project(root: Path) -> ProjectConfig:
     )
 
     # --------------------------------------------------------------------
+    # HPS boot platform map (docs/19): the single authoritative description
+    # of the BRAM layout, the mailbox register map, and the boot protocol
+    # constants. pybuild.mapgen renders it into the firmware header, linker
+    # fragment, HPS Zig module, mailbox SystemVerilog package, and JSON view.
+    # --------------------------------------------------------------------
+    platform_map = PlatformMapConfig(
+        ram=Region("ram", 0x00000, 131072),
+        boot=Region("boot", 0x00000, 0x4000),
+        reserved=Region("reserved", 0x4000, 0x4000),
+        payload=Region("payload", 0x8000, 0x18000),
+        handoff=Region("handoff", 0x4000, 0x40),
+        result=Region("result", 0x4040, 0x40),
+        mailbox_core_base=0x20000,
+        mailbox_core_span=0x100,
+        mailbox_hps_page=0x8000,  # lightweight-bridge byte offset
+        mailbox_hps_span=0x1000,
+        mailbox_hps_window_base=0xFF200000,  # verified from soc_system.sopcinfo
+        mailbox_regs=(
+            MboxRegister("ID", 0x00),
+            MboxRegister("CAPS", 0x08),
+            MboxRegister("ENTRY_PC", 0x10),
+            MboxRegister("IMG_BASE", 0x18),
+            MboxRegister("IMG_LEN", 0x20),
+            MboxRegister("REQ_META", 0x28),
+            MboxRegister("DOORBELL", 0x30),
+            MboxRegister("IRQ_STATUS", 0x38),
+            MboxRegister("ACK", 0x40),
+            MboxRegister("CORE_STATUS", 0x48),
+            MboxRegister("DOORBELL_COUNT", 0x50),
+        ),
+        mailbox_version=1,
+        mailbox_id=0x494E47524D424F58,  # "INGRMBOX"
+        handoff_magic=0x494E47524944484F,  # "INGRIDHO"
+        result_magic=0x494E475249444F4B,  # "INGRIDOK"
+        reasons=(
+            ReasonCode("NONE", 0),
+            ReasonCode("BAD_COMMAND", 1),
+            ReasonCode("BAD_IMAGE", 2),
+            ReasonCode("BAD_ENTRY", 3),
+            ReasonCode("UNEXPECTED", 4),
+            ReasonCode("ACK_MISMATCH", 5),
+            ReasonCode("INTERNAL", 255),
+        ),
+        handoff_fields=(
+            MboxRegister("MAGIC", 0x00),
+            MboxRegister("SEQ", 0x08),
+            MboxRegister("STATE", 0x10),
+            MboxRegister("REASON", 0x18),
+            MboxRegister("ENTRY_PC", 0x20),
+            MboxRegister("IMG_BASE", 0x28),
+            MboxRegister("IMG_LEN", 0x30),
+            MboxRegister("MAILBOX_BASE", 0x38),
+        ),
+        result_fields=(
+            MboxRegister("MAGIC", 0x00),
+            MboxRegister("COUNTER", 0x08),
+        ),
+    )
+
+    # --------------------------------------------------------------------
+    # Freestanding RV64 images for the HPS boot milestone (docs/19): the
+    # Quartus-initialized bootloader and the example raw payload. Both link
+    # against the generated platform constants/fragment.
+    # --------------------------------------------------------------------
+    bootloader = Rv64BootImageConfig(
+        name="bootloader",
+        source=_P("sw/bootloader/bootloader.S"),
+        linker_script=_P("sw/bootloader/link.ld"),
+        build_dir=_P("build/sw/bootloader"),
+        march="rv64i_zicsr",
+        mabi="lp64",
+        cflags=(
+            "-nostdlib",
+            "-nostartfiles",
+            "-ffreestanding",
+            "-Wall",
+            "-Wextra",
+            "-Ibuild/generated",
+        ),
+        ldflags=("-Wl,--no-relax", "-Wl,--no-warn-rwx-segments"),
+        bin2hex=_P("sw/tools/bin2hex.py"),
+        generated_inputs=(
+            _P("build/generated/ingrid_platform.h"),
+            _P("build/generated/ingrid_platform.ld"),
+        ),
+        linker_fragment=_P("build/generated/ingrid_platform.ld"),
+        hex_format="intel-hex",
+        hex_word_bytes=8,
+        hex_base="0x0",
+        hex_max_bytes=0x4000,
+    )
+    payload = Rv64BootImageConfig(
+        name="payload",
+        source=_P("sw/payload/payload.S"),
+        linker_script=_P("sw/payload/link.ld"),
+        build_dir=_P("build/sw/payload"),
+        march="rv64i_zicsr",
+        mabi="lp64",
+        cflags=(
+            "-nostdlib",
+            "-nostartfiles",
+            "-ffreestanding",
+            "-Wall",
+            "-Wextra",
+            "-Ibuild/generated",
+        ),
+        ldflags=("-Wl,--no-relax", "-Wl,--no-warn-rwx-segments"),
+        bin2hex=_P("sw/tools/bin2hex.py"),
+        generated_inputs=(
+            _P("build/generated/ingrid_platform.h"),
+            _P("build/generated/ingrid_platform.ld"),
+        ),
+        linker_fragment=_P("build/generated/ingrid_platform.ld"),
+        hex_format="intel-hex",
+        hex_word_bytes=8,
+        hex_base="0x0",
+        hex_max_bytes=0x18000,
+    )
+
+    # --------------------------------------------------------------------
     # Quartus smoke flow + (blocked) Platform Designer generation.
     # --------------------------------------------------------------------
     quartus = QuartusFlowConfig(
@@ -383,7 +535,16 @@ def project(root: Path) -> ProjectConfig:
             "ip/ingrid_spade_core/ingrid_spade_core_wrapper.sv",
             "ip/ingrid_bringup/ingrid_bringup_hw.tcl",
             "ip/ingrid_bringup/ingrid_bringup.sv",
+            "ip/ingrid_mailbox/ingrid_mailbox_hw.tcl",
+            "ip/ingrid_mailbox/ingrid_mailbox.sv",
         )),
+        # Generated component input: the mailbox register-map package is
+        # rendered from the platform map (build.py) and staged next to the
+        # mailbox module before qsys-generate.
+        extra_staged=(
+            (_P("build/generated/ingrid_mbox_map_pkg.sv"),
+             _P("ip/ingrid_mailbox/ingrid_mbox_map_pkg.sv")),
+        ),
     )
 
     # --------------------------------------------------------------------
@@ -402,6 +563,7 @@ def project(root: Path) -> ProjectConfig:
             ("test_ingrid_shared_ram", "ingrid_shared_ram"),
             ("test_ingrid_core_slot", "ingrid_core_slot"),
             ("test_ingrid_bringup", "ingrid_bringup"),
+            ("test_ingrid_mailbox", "ingrid_mailbox"),
         ),
         # Expected-failure runs: conditions the RTL boundary check must flag
         # (the RAM's same-word cross-port write collision). See docs/11.
@@ -412,6 +574,7 @@ def project(root: Path) -> ProjectConfig:
             ("test_ingrid_spade_core", "ingrid_spade_core"),
             ("test_ingrid_spade_traps", "ingrid_spade_core"),
             ("test_ingrid_spade_interrupts", "ingrid_spade_core"),
+            ("test_ingrid_spade_wfi", "ingrid_spade_core"),
             ("test_spade_core_reference", "ingrid_spade_core"),
             ("test_spade_csr", "ingrid_spade_csr_dut"),
             ("test_spade_alu", "ingrid_spade_alu_dut"),
@@ -419,6 +582,7 @@ def project(root: Path) -> ProjectConfig:
             ("test_spade_decode", "ingrid_spade_decode_dut"),
             ("test_spade_memory", "ingrid_spade_memory_dut"),
             ("test_ingrid_bringup_core", "ingrid_bringup_core_sim"),
+            ("test_ingrid_boot_slice", "ingrid_boot_slice_sim"),
         ),
         # ARCHIVED hand-written SystemVerilog twin suites
         # (rtl/archive/spade_sv/): explicit opt-in comparison only, never part
@@ -439,6 +603,14 @@ def project(root: Path) -> ProjectConfig:
             _P("sim/ref/qemu_reference.py"),
             _P("sim/ref/rv64_programs.py"),
             _P("sim/test/spade_core_harness.py"),
+        ),
+        # Per-test build inputs (Ninja inputs to the matching cocotb edge).
+        # The boot-slice integration bench loads the real linked images.
+        test_inputs=(
+            ("test_ingrid_boot_slice", (
+                _P("build/sw/bootloader/bootloader.bin"),
+                _P("build/sw/payload/payload.bin"),
+            )),
         ),
         # Opt-in vendor-IP suite: the saved GHRD system's dual-port on-chip
         # RAM (`onchip_memory2_0`) behind a simulation-only wrapper.  The
@@ -583,7 +755,14 @@ def project(root: Path) -> ProjectConfig:
     # --------------------------------------------------------------------
     hps = HpsToolConfig(
         source=_P("hps/main.zig"),
-        extra_sources=(_P("hps/uio.zig"),),
+        extra_sources=(
+            _P("hps/uio.zig"),
+            _P("hps/ingrid.zig"),
+        ),
+        # The generated platform constants arrive as a named module (Zig's
+        # `--dep`/`-M` wiring in the graph); hps/main.zig does
+        # `@import("platform")`.
+        modules=(("platform", _P("build/generated/ingrid_platform.zig")),),
         target="arm-linux-gnueabihf",
         mcpu="cortex_a9",
         optimize="ReleaseSmall",
@@ -738,6 +917,9 @@ def project(root: Path) -> ProjectConfig:
         board=board,
         filesets=filesets,
         maps=maps,
+        platform_map=platform_map,
+        bootloader=bootloader,
+        payload=payload,
         lint_filesets=("ingrid_core", "ingrid_memory"),
         quartus=quartus,
         platform=platform,

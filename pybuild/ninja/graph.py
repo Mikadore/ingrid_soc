@@ -301,6 +301,121 @@ def _firmware(
             )
         )
 
+    # Freestanding RV64 boot images (docs/19): the Quartus-initialized
+    # bootloader and the example raw payload. Both link against the generated
+    # platform fragment (an explicit input, so a layout change relinks) and
+    # emit the ELF/dis/bin/map views; the bootloader additionally emits the
+    # Intel HEX initialization view the GHRD QSYS edge consumes.
+    def emit_boot_image(rv, alias: str, description: str) -> None:
+        outputs = (str(rv.elf), str(rv.dis), str(rv.bin), str(rv.map), str(rv.hex))
+        ready = gcc.found and objcopy is not None and objdump is not None and not hello_blockers
+        if ready:
+            cc = [str(gcc.path), *rv.cc_args()]
+            edges.append(
+                NinjaEdge(
+                    rule="RV64_LINK",
+                    outputs=(rv.elf, rv.map),
+                    inputs=(rv.source, rv.linker_script, *rv.generated_inputs),
+                    command=shjoin(
+                        [
+                            *cc,
+                            "-T",
+                            str(rv.linker_script),
+                            *rv.ldflags,
+                            f"-Wl,-Map={rv.map}",
+                            str(rv.source),
+                            "-o",
+                            str(rv.elf),
+                        ]
+                    ),
+                    description=f"RV64I link {rv.elf} ({rv.name})",
+                )
+            )
+            edges.append(
+                NinjaEdge(
+                    rule="RV64_OBJDUMP",
+                    outputs=(rv.dis,),
+                    inputs=(rv.elf,),
+                    command=(
+                        f"{shjoin([str(objdump), '-d', '-M', 'no-aliases', str(rv.elf)])} "
+                        f"> {shq(str(rv.dis))}"
+                    ),
+                    description=f"RV64I disassemble {rv.dis}",
+                )
+            )
+            edges.append(
+                NinjaEdge(
+                    rule="RV64_OBJCOPY",
+                    outputs=(rv.bin,),
+                    inputs=(rv.elf,),
+                    command=shjoin(
+                        [str(objcopy), "-O", "binary", str(rv.elf), str(rv.bin)]
+                    ),
+                    description=f"RV64I raw image {rv.bin}",
+                )
+            )
+            edges.append(
+                NinjaEdge(
+                    rule="BIN2HEX",
+                    outputs=(rv.hex,),
+                    inputs=(rv.bin,),
+                    implicit=(rv.bin2hex,),
+                    command=shjoin(
+                        [
+                            py,
+                            str(rv.bin2hex),
+                            str(rv.bin),
+                            str(rv.hex),
+                            "--word-bytes",
+                            str(rv.hex_word_bytes),
+                            "--format",
+                            rv.hex_format,
+                            "--base",
+                            rv.hex_base,
+                            *(
+                                ["--max-bytes", str(rv.hex_max_bytes)]
+                                if rv.hex_max_bytes is not None
+                                else []
+                            ),
+                        ]
+                    ),
+                    description=f"{rv.hex_format} initialization image {rv.hex}",
+                )
+            )
+            aliases.append(NinjaAlias(alias, outputs))
+            results.append(
+                TargetResult(
+                    name=alias,
+                    group=TargetId.FIRMWARE,
+                    description=description,
+                    ready=True,
+                    outputs=outputs,
+                    ninja_target=alias,
+                )
+            )
+        else:
+            results.append(
+                TargetResult(
+                    name=alias,
+                    group=TargetId.FIRMWARE,
+                    description=description,
+                    ready=False,
+                    outputs=outputs,
+                    blockers=tuple(hello_blockers),
+                )
+            )
+
+    emit_boot_image(
+        project.bootloader,
+        "bootloader",
+        "RV64I HPS bootloader (ELF/dis/binary/map + Quartus init HEX)",
+    )
+    emit_boot_image(
+        project.payload,
+        "payload",
+        "RV64I example payload (ELF/dis/binary/map + HEX)",
+    )
+
     return edges, aliases, results
 
 
@@ -319,16 +434,26 @@ def _hps(
     cfg = project.hps
 
     if zig.found:
+        # Named module wiring: the generated platform constants module is
+        # imported as `platform` (see the `modules` field in build.py).
+        module_args: list[str] = []
+        if cfg.modules:
+            for import_name, _ in cfg.modules:
+                module_args += ["--dep", import_name]
+            module_args.append(f"-Mroot={cfg.source}")
+            for import_name, module_path in cfg.modules:
+                module_args.append(f"-M{import_name}={module_path}")
+        else:
+            module_args.append(str(cfg.source))
         edges.append(
             NinjaEdge(
                 rule="ZIG_BUILD_EXE",
                 outputs=(cfg.out,),
-                inputs=(cfg.source, *cfg.extra_sources),
+                inputs=(cfg.source, *cfg.extra_sources, *(path for _, path in cfg.modules)),
                 command=shjoin(
                     [
                         str(zig.path),
                         "build-exe",
-                        str(cfg.source),
                         "-target",
                         cfg.target,
                         "-mcpu",
@@ -336,6 +461,7 @@ def _hps(
                         "-O",
                         cfg.optimize,
                         f"-femit-bin={cfg.out}",
+                        *module_args,
                     ]
                 ),
                 description=f"zig cross-build {cfg.out} ({cfg.target}, {cfg.mcpu})",
@@ -497,6 +623,12 @@ def _soc(
     qsys_generate = inv.resolve(ToolId.QSYS_GENERATE)
     swim = inv.resolve(ToolId.SWIM)
     python = inv.resolve(ToolId.PYTHON)
+    # The GHRD image embeds the linked bootloader through the on-chip RAM
+    # initialization file (docs/19 section 7), so the RISC-V toolchain is a
+    # hard prerequisite of the QSys/Quartus GHRD variant edges.
+    riscv_gcc = inv.resolve(ToolId.RISCV_NONE_ELF_GCC)
+    riscv_objcopy = _toolchain_sibling(inv, ToolId.RISCV_NONE_ELF_GCC, "riscv-none-elf-objcopy")
+    bootloader_ready = riscv_gcc.found and riscv_objcopy is not None
 
     # --- lint (Verilator) ------------------------------------------------
     lint_stamps = {name: _P(f"build/lint/{name}.ok") for name in project.lint_filesets}
@@ -733,11 +865,35 @@ def _soc(
                         f"core twin for Platform Designer -> {override_output}"
                     ),
                 ))
-        if qsys_generate.found and swim.found and python.found:
+        # Generated component inputs staged next to their consumers (for
+        # example the mailbox register-map package rendered from the platform
+        # map by the register-map edge).
+        extra_staged_pairs = tuple((src, bd / dest) for src, dest in pd.extra_staged)
+        # The staged system enables onchip_memory2_0.initMemContent. The
+        # qsys-generate run rewrites the auto-named init file to all zeros, so
+        # this edge overwrites it with the linked bootloader image *after*
+        # generation; declaring it as an output keeps the Quartus compile (and
+        # any firmware change) correctly ordered (docs/19 section 7).
+        init_hex = (
+            bd / pd.baseline_system / "synthesis" / "submodules"
+            / f"{pd.baseline_system}_onchip_memory2_0.hex"
+        )
+        # Every file the QSYS edge produces; the Quartus compile consumes them
+        # all, so a regenerated system or a new bootloader image recompiles.
+        qsys_variant_outputs = (
+            qip, sopc, *staged_sources,
+            *(dest for _, dest in extra_staged_pairs),
+            init_hex, *pd_generated_outputs,
+        )
+        if (qsys_generate.found and swim.found and python.found
+                and bootloader_ready):
             # Stage only declared sources, not arbitrary local files or stale vendor outputs.
             stage_parts = []
             for source in pd.baseline_sources:
                 dest = bd / source.relative_to(pd.baseline_source_dir)
+                stage_parts.append(shjoin(["mkdir", "-p", str(dest.parent)]))
+                stage_parts.append(shjoin(["cp", str(source), str(dest)]))
+            for source, dest in extra_staged_pairs:
                 stage_parts.append(shjoin(["mkdir", "-p", str(dest.parent)]))
                 stage_parts.append(shjoin(["cp", str(source), str(dest)]))
             if not baseline and override_output is not None and override_staged is not None:
@@ -749,8 +905,13 @@ def _soc(
             remove_outputs = "rm -f " + " ".join(
                 shq(str(p)) for p in remove_targets
             )
-            variant_outputs = (qip, sopc, *staged_sources, *pd_generated_outputs)
-            variant_inputs = (*pd.baseline_sources, core_verilog)
+            place_init = shjoin(["cp", str(project.bootloader.hex), str(init_hex)])
+            variant_outputs = qsys_variant_outputs
+            variant_inputs = (
+                *pd.baseline_sources, core_verilog,
+                *(src for src, _ in extra_staged_pairs),
+                project.bootloader.hex,
+            )
             if not baseline:
                 variant_outputs = (*variant_outputs, override_staged)
                 variant_inputs = (*variant_inputs, override_output)
@@ -759,7 +920,8 @@ def _soc(
                 inputs=variant_inputs,
                 command=(f"{stage} && {remove_outputs} && "
                          f"{{ {generate} && test -s {shq(str(qip))} && test -s {shq(str(sopc))}; }} "
-                         f"|| {{ {remove_outputs}; exit 1; }}"),
+                         f"|| {{ {remove_outputs}; exit 1; }} "
+                         f"&& {place_init}"),
                 pool=POOL_QUARTUS,
                 # The command removes and recreates these outputs before running
                 # qsys-generate. Ninja's restat compares mtimes, not contents, so
@@ -782,6 +944,8 @@ def _soc(
                 _missing_tool_blocker(inv, ToolId.QSYS_GENERATE, "needed to generate the GHRD baseline"),
                 _missing_tool_blocker(inv, ToolId.SWIM, "needed to generate the Spade shell component"),
                 _missing_tool_blocker(inv, ToolId.PYTHON, "needed to flatten Spade names for Quartus"),
+                _missing_tool_blocker(inv, ToolId.RISCV_NONE_ELF_GCC,
+                                      "needed to link the bootloader embedded in the GHRD image"),
             ) if b is not None)
             gen_target = f"platform-generate{suffix}"
             results.append(TargetResult(name=gen_target, group=TargetId.SOC,
@@ -791,9 +955,10 @@ def _soc(
                              "core twin GHRD (opt-in comparison only)"),
                 ready=False, in_group_alias=False, blockers=blockers))
         compile_target = f"ghrd-bitstream{suffix}"
-        if qsys_generate.found and quartus_sh.found and swim.found and python.found:
+        if (qsys_generate.found and quartus_sh.found and swim.found
+                and python.found and bootloader_ready):
             compile_cmd = shjoin([str(quartus_sh.path), "--flow", "compile", pd.baseline_project])
-            variant_outputs = (qip, sopc, *staged_sources, *pd_generated_outputs)
+            variant_outputs = qsys_variant_outputs
             if not baseline:
                 variant_outputs = (*variant_outputs, override_staged)
             edges.append(NinjaEdge(rule="QUARTUS_COMPILE", outputs=(sof,), inputs=variant_outputs,
@@ -812,6 +977,8 @@ def _soc(
                 _missing_tool_blocker(inv, ToolId.QUARTUS_SH, "needed to compile the GHRD baseline"),
                 _missing_tool_blocker(inv, ToolId.SWIM, "needed to generate the Spade shell component"),
                 _missing_tool_blocker(inv, ToolId.PYTHON, "needed to flatten Spade names for Quartus"),
+                _missing_tool_blocker(inv, ToolId.RISCV_NONE_ELF_GCC,
+                                      "needed to link the bootloader embedded in the GHRD image"),
             ) if b is not None)
             results.append(TargetResult(name=compile_target, group=TargetId.SOC,
                 description=("Compile the reviewed DE10-Nano GHRD baseline"
@@ -821,7 +988,8 @@ def _soc(
                 ready=False, in_group_alias=False, blockers=blockers))
         rbf = bd / f"{pd.baseline_project}.rbf"
         rbf_target = f"ghrd-rbf{suffix}"
-        if qsys_generate.found and quartus_sh.found and quartus_cpf.found and swim.found and python.found:
+        if (qsys_generate.found and quartus_sh.found and quartus_cpf.found
+                and swim.found and python.found and bootloader_ready):
             cpf_cmd = shjoin([str(quartus_cpf.path), "-c", str(sof.relative_to(bd)), str(rbf.relative_to(bd))])
             edges.append(NinjaEdge(rule="QUARTUS_RBF", outputs=(rbf,), inputs=(sof,),
                 workdir=bd, command=cpf_cmd))
@@ -838,6 +1006,8 @@ def _soc(
                 _missing_tool_blocker(inv, ToolId.QUARTUS_CPF, "needed to convert the GHRD bitstream"),
                 _missing_tool_blocker(inv, ToolId.SWIM, "needed to generate the Spade shell component"),
                 _missing_tool_blocker(inv, ToolId.PYTHON, "needed to flatten Spade names for Quartus"),
+                _missing_tool_blocker(inv, ToolId.RISCV_NONE_ELF_GCC,
+                                      "needed to link the bootloader embedded in the GHRD image"),
             ) if b is not None)
             results.append(TargetResult(name=rbf_target, group=TargetId.SOC,
                 description=("Convert the GHRD baseline to RBF"
@@ -895,27 +1065,42 @@ def _tests(
 
     map_sv = _P("build/generated/smoke_axil_regs_pkg.sv")
     map_header = _P("build/generated/ingrid_smoke_axil_regs.h")
+    # Platform views rendered from ProjectConfig.platform_map (docs/19): the
+    # firmware header + linker fragment, the HPS Zig constants module, the
+    # mailbox SystemVerilog package, and a JSON view for host tests.
+    platform_outputs = (
+        _P("build/generated/ingrid_platform.h"),
+        _P("build/generated/ingrid_platform.ld"),
+        _P("build/generated/ingrid_platform.zig"),
+        _P("build/generated/ingrid_mbox_map_pkg.sv"),
+        _P("build/generated/ingrid_platform.json"),
+    )
+    generated_map_outputs = (map_sv, map_header, *platform_outputs)
     map_inputs = (
         _P("build.py"),
         _P("pybuild/mapgen.py"),
+        _P("pybuild/config/platform_map.py"),
     )
     edges.append(
         NinjaEdge(
             rule="MAP_GENERATE",
-            outputs=(map_sv, map_header),
+            outputs=generated_map_outputs,
             inputs=map_inputs,
             command=shjoin([py, "-m", "pybuild.mapgen", "--root", str(project.root)]),
             description="generate declarative register-map views",
         )
     )
-    aliases.append(NinjaAlias("register-map", (str(map_sv), str(map_header))))
+    aliases.append(NinjaAlias("register-map", tuple(str(p) for p in generated_map_outputs)))
     results.append(
         TargetResult(
             name="register-map",
             group=None,
-            description="generated SystemVerilog/C views of the local smoke AXI-Lite map",
+            description=(
+                "generated SystemVerilog/C/Zig/ld/JSON views of the smoke map "
+                "and the HPS boot platform map"
+            ),
             ready=True,
-            outputs=(str(map_sv), str(map_header)),
+            outputs=tuple(str(p) for p in generated_map_outputs),
             ninja_target="register-map",
         )
     )
@@ -923,13 +1108,26 @@ def _tests(
     # Keep Zig's native fixture tests inside the same generated Ninja graph.
     hps = project.hps
     if zig.found:
+        test_args: list[str] = []
+        if hps.modules:
+            for import_name, _ in hps.modules:
+                test_args += ["--dep", import_name]
+            test_args.append(f"-Mroot={hps.source}")
+            for import_name, module_path in hps.modules:
+                test_args.append(f"-M{import_name}={module_path}")
+        else:
+            test_args.append(str(hps.source))
         edges.append(
             NinjaEdge(
                 rule="ZIG_TEST",
                 outputs=(hps.test_stamp,),
-                inputs=(hps.source, *hps.extra_sources),
+                inputs=(
+                    hps.source,
+                    *hps.extra_sources,
+                    *(path for _, path in hps.modules),
+                ),
                 command=f"mkdir -p build/test && "
-                + shjoin([str(zig.path), "test", str(hps.source)])
+                + shjoin([str(zig.path), "test", *test_args])
                 + f" && touch {shq(str(hps.test_stamp))}",
                 description="zig native HPS CLI tests",
             )
@@ -975,8 +1173,11 @@ def _tests(
             emitted_targets.add(target)
             flist_cmd = shjoin([str(bender.path), "script", "flist", "-t", target])
             flist_inputs = [_P("Bender.yml"), _P("Bender.lock")]
-            if dut == "smoke_axil_periph":
-                flist_inputs.append(map_sv)
+            # Source sets that include generated map views depend on the
+            # register-map edge output(s) they list.
+            flist_inputs.extend(
+                f for f in fs.files if str(f).startswith("build/generated/")
+            )
             edges.append(
                 NinjaEdge(
                     rule="BENDER_FLIST",
@@ -1185,6 +1386,13 @@ def _tests(
                         flist_inputs = [
                             _P("Bender.yml"), _P("Bender.lock"),
                         ]
+                        # Generated map views listed by the source set depend
+                        # on the register-map edge; the generated Spade file on
+                        # the Swim edge.
+                        flist_inputs.extend(
+                            f for f in dut_fs.files
+                            if str(f).startswith("build/generated/")
+                        )
                         if any(str(f) == str(project.spade.generated_verilog)
                                for f in dut_fs.files):
                             flist_inputs.append(project.spade.generated_verilog)
@@ -1209,6 +1417,7 @@ def _tests(
                         *dut_fs.files,
                         tb,
                         *project.sim.spade_test_support_files,
+                        *project.sim.test_input_files(test_module),
                         *([runner_dep] if runner_dep else []),
                     ]
                     run_cmd = shjoin(

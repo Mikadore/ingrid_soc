@@ -93,6 +93,18 @@ proc elaborate {} {
     set_interface_property control ENABLED true
     add_interface_port control core_release core_release Input 1
 
+    # Level interrupt inputs from peripherals: irq_ext carries the mailbox
+    # doorbell (wired from ingrid_mailbox.irq), irq_timer is reserved for a
+    # future timer component. Both are synchronized into the core clock
+    # domain inside the wrapper (docs/19 sections 4.4 and 11).
+    add_interface irq_ext conduit end
+    set_interface_property irq_ext ENABLED true
+    add_interface_port irq_ext irq_ext irq_ext Input 1
+
+    add_interface irq_timer conduit end
+    set_interface_property irq_timer ENABLED true
+    add_interface_port irq_timer irq_timer irq_timer Input 1
+
     add_interface debug conduit end
     set_interface_property debug associatedClock clk
     set_interface_property debug associatedReset reset

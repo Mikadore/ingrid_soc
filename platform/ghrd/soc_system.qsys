@@ -195,6 +195,14 @@
          type = "int";
       }
    }
+   element ingrid_mailbox
+   {
+      datum _sortIndex
+      {
+         value = "18";
+         type = "int";
+      }
+   }
    element ingrid_spade_core
    {
       datum _sortIndex
@@ -1233,6 +1241,7 @@
   <parameter name="USE_PLI" value="0" />
  </module>
  <module name="ingrid_bringup" kind="ingrid_bringup" version="1.0" enabled="1" />
+ <module name="ingrid_mailbox" kind="ingrid_mailbox" version="1.0" enabled="1" />
  <module
    name="ingrid_spade_core"
    kind="ingrid_spade_core"
@@ -1307,7 +1316,7 @@
   <parameter name="ecc_enabled" value="false" />
   <parameter name="enPRInitMode" value="false" />
   <parameter name="enableDiffWidth" value="false" />
-  <parameter name="initMemContent" value="false" />
+  <parameter name="initMemContent" value="true" />
   <parameter name="initializationFileName" value="onchip_mem.hex" />
   <parameter name="instanceID" value="NONE" />
   <parameter name="memorySize" value="131072" />
@@ -1336,6 +1345,15 @@
    end="onchip_memory2_0.s2">
   <parameter name="arbitrationPriority" value="1" />
   <parameter name="baseAddress" value="0x0000" />
+  <parameter name="defaultConnection" value="false" />
+ </connection>
+ <connection
+   kind="avalon"
+   version="25.1"
+   start="ingrid_spade_core.avm"
+   end="ingrid_mailbox.s0">
+  <parameter name="arbitrationPriority" value="1" />
+  <parameter name="baseAddress" value="0x00020000" />
   <parameter name="defaultConnection" value="false" />
  </connection>
  <connection
@@ -1413,6 +1431,15 @@
    end="onchip_memory2_0.s1">
   <parameter name="arbitrationPriority" value="1" />
   <parameter name="baseAddress" value="0x00020000" />
+  <parameter name="defaultConnection" value="false" />
+ </connection>
+ <connection
+   kind="avalon"
+   version="25.1"
+   start="mm_bridge_0.m0"
+   end="ingrid_mailbox.s1">
+  <parameter name="arbitrationPriority" value="1" />
+  <parameter name="baseAddress" value="0x00008000" />
   <parameter name="defaultConnection" value="false" />
  </connection>
  <connection
@@ -1518,6 +1545,11 @@
    kind="clock"
    version="25.1"
    start="clk_0.clk"
+   end="ingrid_mailbox.clk" />
+ <connection
+   kind="clock"
+   version="25.1"
+   start="clk_0.clk"
    end="onchip_memory2_0.clk1" />
  <connection
    kind="clock"
@@ -1560,6 +1592,17 @@
   <parameter name="startPort" value="" />
   <parameter name="startPortLSB" value="0" />
   <parameter name="width" value="0" />
+ </connection>
+ <connection
+   kind="conduit"
+   version="25.1"
+   start="ingrid_mailbox.irq"
+   end="ingrid_spade_core.irq_ext">
+  <parameter name="endPort" value="irq_ext" />
+  <parameter name="endPortLSB" value="0" />
+  <parameter name="startPort" value="irq" />
+  <parameter name="startPortLSB" value="0" />
+  <parameter name="width" value="1" />
  </connection>
  <connection
    kind="conduit"
@@ -1668,6 +1711,11 @@
    version="25.1"
    start="clk_0.clk_reset"
    end="ingrid_bringup.reset" />
+ <connection
+   kind="reset"
+   version="25.1"
+   start="clk_0.clk_reset"
+   end="ingrid_mailbox.reset" />
  <connection
    kind="reset"
    version="25.1"

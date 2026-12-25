@@ -106,3 +106,8 @@ set ingrid_status_capture [get_registers {*ingrid_bringup*|*capture*}]
 set_max_delay -from $ingrid_clk40 -to $ingrid_status_capture 20.000
 set_false_path -hold -from $ingrid_clk40 -to $ingrid_status_capture
 set_false_path -from $ingrid_clk50 -to [get_registers {*ingrid_spade_core_wrapper*release_meta*}]
+# Peripheral level IRQs (mailbox doorbell on irq_ext; irq_timer reserved)
+# originate in the 50 MHz clk_0 domain and pass through two-flop
+# synchronizers in the 40 MHz core wrapper before the core samples them.
+set_false_path -from $ingrid_clk50 -to [get_registers {*ingrid_spade_core_wrapper*irq_ext_meta*}]
+set_false_path -from $ingrid_clk50 -to [get_registers {*ingrid_spade_core_wrapper*irq_timer_meta*}]

@@ -26,6 +26,7 @@ from pybuild.config.decisions import ALL_DECISIONS, Decision, DecisionId
 from pybuild.config.filesets import FileSet
 from pybuild.config.image import ImageConfig
 from pybuild.config.maps import MapsConfig
+from pybuild.config.platform_map import PlatformMapConfig
 from pybuild.config.toml import load_build_overrides
 from pybuild.config.sources import SourceCheckout
 from pybuild.errors import ProjectRootError
@@ -86,6 +87,11 @@ class PlatformDesignerConfig:
     # graph into one file). Both are None/() for the baseline Spade build.
     core_override_verilog: PurePosixPath | None = None
     core_override_sources: tuple[PurePosixPath, ...] = ()
+    #: (repo-relative generated source, destination under the staged build
+    #: directory) pairs copied alongside `baseline_sources` before
+    #: qsys-generate runs; used for generated component inputs such as the
+    #: mailbox register-map package that cannot live in platform/ghrd/.
+    extra_staged: tuple[tuple[PurePosixPath, PurePosixPath], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -144,9 +150,18 @@ class SimConfig:
     #: opt-in vendor-IP cocotb suites (see :class:`IpTestConfig`); empty by
     #: default.  The altera_mf GHRD RAM model is Questa-only.
     ip_tests: tuple[IpTestConfig, ...] = ()
+    #: per-test-module extra build inputs (Ninja inputs for the matching
+    #: cocotb edge): for example linked firmware images a bench loads.
+    test_inputs: tuple[tuple[str, tuple[PurePosixPath, ...]], ...] = ()
 
     def test_path(self, test_module: str) -> PurePosixPath:
         return self.test_dir / f"{test_module}.py"
+
+    def test_input_files(self, test_module: str) -> tuple[PurePosixPath, ...]:
+        for name, files in self.test_inputs:
+            if name == test_module:
+                return files
+        return ()
 
     def build_path(self, dut: str, test_module: str, simulator: str) -> PurePosixPath:
         """Return an isolated build directory for one simulator test edge."""
@@ -228,6 +243,59 @@ class Rv64BringupProgramConfig:
 
 
 @dataclass(frozen=True)
+class Rv64BootImageConfig:
+    """Freestanding RV64 image (bootloader or payload) with output views.
+
+    Used for images linked at a fixed address with the generated
+    `ingrid_platform.ld` fragment; `hex` conversion targets the Intel HEX
+    form the Quartus on-chip RAM initialization consumes.
+    """
+
+    name: str
+    source: PurePosixPath
+    linker_script: PurePosixPath
+    build_dir: PurePosixPath
+    march: str
+    mabi: str
+    cflags: tuple[str, ...]
+    ldflags: tuple[str, ...]
+    bin2hex: PurePosixPath
+    #: generated files (register map views / linker fragment) the image
+    #: depends on; Ninja inputs, in addition to source + linker script.
+    generated_inputs: tuple[PurePosixPath, ...] = ()
+    linker_fragment: PurePosixPath | None = None
+    #: `bin2hex.py` arguments for the initialization-file view.
+    hex_format: str = "intel-hex"
+    hex_word_bytes: int = 8
+    hex_base: str = "0x0"
+    #: linked-image region limit; the conversion fails when exceeded.
+    hex_max_bytes: int | None = None
+
+    def cc_args(self) -> tuple[str, ...]:
+        return (f"-march={self.march}", f"-mabi={self.mabi}", *self.cflags)
+
+    @property
+    def elf(self) -> PurePosixPath:
+        return self.build_dir / f"{self.name}.elf"
+
+    @property
+    def dis(self) -> PurePosixPath:
+        return self.build_dir / f"{self.name}.dis"
+
+    @property
+    def bin(self) -> PurePosixPath:
+        return self.build_dir / f"{self.name}.bin"
+
+    @property
+    def map(self) -> PurePosixPath:
+        return self.build_dir / f"{self.name}.map"
+
+    @property
+    def hex(self) -> PurePosixPath:
+        return self.build_dir / f"{self.name}.hex"
+
+
+@dataclass(frozen=True)
 class HpsToolConfig:
     """Standalone HPS userspace CLI and its cross-build outputs."""
 
@@ -240,6 +308,10 @@ class HpsToolConfig:
     #: Imported Zig modules tracked as build/test inputs (the entry source is
     #: listed separately in `source` and still the root passed to `zig`).
     extra_sources: tuple[PurePosixPath, ...] = ()
+    #: (import name, source path) modules wired with `--dep`/`-M` for both the
+    #: cross-build and the native tests (for example the generated platform
+    #: constants module).
+    modules: tuple[tuple[str, PurePosixPath], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -330,6 +402,12 @@ class ProjectConfig:
     board: BoardConfig
     filesets: dict[str, FileSet]
     maps: MapsConfig
+    #: authoritative platform map (BRAM layout, mailbox, boot protocol);
+    #: rendered into firmware/Zig/SystemVerilog views by pybuild.mapgen.
+    platform_map: PlatformMapConfig
+    #: freestanding RV64 images for the HPS boot milestone.
+    bootloader: Rv64BootImageConfig
+    payload: Rv64BootImageConfig
     #: bender targets linted by the `lint` alias, in project.filesets
     lint_filesets: tuple[str, ...]
     quartus: QuartusFlowConfig
