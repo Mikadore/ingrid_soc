@@ -90,7 +90,7 @@ pub fn coreResultName(result: CoreResult) []const u8 {
     };
 }
 
-/// Decodes a bootloader reject/diagnostic reason code (docs/19 §6.3) to a
+/// Decodes a boot-request reject/diagnostic reason code (docs/19 §6.3) to a
 /// stable name. The code values come from `platform.boot_reason`.
 pub fn bootReasonName(reason: u64) []const u8 {
     return switch (reason) {
@@ -99,6 +99,7 @@ pub fn bootReasonName(reason: u64) []const u8 {
         platform.boot_reason.bad_image => "bad_image",
         platform.boot_reason.bad_entry => "bad_entry",
         platform.boot_reason.unexpected => "unexpected",
+        platform.boot_reason.payload_active => "payload_active",
         platform.boot_reason.ack_mismatch => "ack_mismatch",
         platform.boot_reason.internal => "internal",
         else => "unknown",
@@ -1024,6 +1025,7 @@ test "irqStatus and coreStatus decode all documented fields" {
     try testing.expectEqualStrings("accepted", status.resultName());
     try testing.expectEqualStrings("unexpected", status.reasonName());
     try testing.expectEqualStrings("bad_entry", bootReasonName(platform.boot_reason.bad_entry));
+    try testing.expectEqualStrings("payload_active", bootReasonName(platform.boot_reason.payload_active));
     try testing.expectEqualStrings("internal", bootReasonName(platform.boot_reason.internal));
     try testing.expectEqualStrings("unknown", bootReasonName(0x7f));
 

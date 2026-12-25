@@ -53,7 +53,7 @@ class UartBitfield:
 
 @dataclass(frozen=True)
 class ReasonCode:
-    """A bootloader reject/diagnostic reason shared across all views."""
+    """A boot-request reject/diagnostic reason shared across firmware views."""
 
     name: str
     value: int

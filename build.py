@@ -449,6 +449,7 @@ def project(root: Path) -> ProjectConfig:
             ReasonCode("BAD_ENTRY", 3),
             ReasonCode("UNEXPECTED", 4),
             ReasonCode("ACK_MISMATCH", 5),
+            ReasonCode("PAYLOAD_ACTIVE", 6),
             ReasonCode("INTERNAL", 255),
         ),
         handoff_fields=(

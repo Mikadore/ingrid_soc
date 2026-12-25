@@ -182,15 +182,16 @@ the 40 MHz UART interrupt sender share the core component's 2-bit
 `irq_external` receiver vector, which the wrapper reduces to the core's level
 `irq_external` input; the core samples it only at `FetchRequest`. Firmware
 identifies the source(s) from mailbox `IRQ_STATUS.PENDING` and UART
-`IRQ_PENDING`/`IRQ_ENABLE` and services pending sources until none remain
-(docs/23). The core acks the mailbox by writing `ACK`; the write crosses to
-the mailbox and `PENDING` drops, while the crosser output level drops a few
-core cycles later. Software must tolerate a spurious/second entry if it
-re-enables interrupts (MIE via MRET) before the synchronized level has
-dropped; because the handler's subsequent register read is ordered after its
-own ACK write through the same crossing, the read observes `PENDING == 0` and
-the handler returns without re-processing. This is tested (§10 and
-`sim/test/test_ingrid_uart_irq.py`).
+`IRQ_PENDING`/`IRQ_ENABLE`. The bootloader processes boot requests before
+handoff; the Rust UART demo rejects a later mailbox request as
+`PAYLOAD_ACTIVE`, publishes its result and handoff record, then writes `ACK`.
+The ACK write crosses to the mailbox and `PENDING` drops, while the crosser
+output level drops a few core cycles later. Software must tolerate a
+spurious/second entry if it re-enables interrupts (MIE via MRET) before the
+synchronized level has dropped; because the handler's subsequent register
+read is ordered after its own ACK write through the same crossing, the read
+observes `PENDING == 0` and the handler returns without re-processing. This is
+tested (§10 and `sim/test/test_ingrid_uart_irq.py`).
 
 ## 5. Core WFI behavior (implemented contract)
 
@@ -273,6 +274,7 @@ Reject, in order, with the first applicable reason:
 | `BAD_ENTRY` | 3 | `ENTRY_PC & 3 != 0`, `ENTRY_PC < IMG_BASE`, or `ENTRY_PC - IMG_BASE >= IMG_LEN` |
 | `UNEXPECTED` | 4 | non-mailbox trap (not a request rejection) |
 | `ACK_MISMATCH` | 5 | hardware `ACK_ERROR` observed (reserved for software/diagnostics) |
+| `PAYLOAD_ACTIVE` | 6 | a new mailbox boot request arrives after the Rust demo has replaced the bootloader trap handler; reject and ACK without jumping |
 | `INTERNAL` | 255 | any future internal error |
 
 The arithmetic never wraps: `IMG_LEN > PAYLOAD_SIZE` is checked before
@@ -296,7 +298,13 @@ When jumping to the payload entry:
 tested re-entry path: the bootloader's trap handler does not preserve a
 resume context for an arbitrary payload, and nothing restores `sp`/CSRs on a
 "return". A payload that needs more work should re-enter Wait itself or set
-up its own trap path; the demo payload spins after writing its result.
+up its own trap path; the demo payload spins after writing its result. The
+Rust UART demo handles a later mailbox doorbell in its payload-owned trap
+handler by publishing a rejected `PAYLOAD_ACTIVE` result (including the
+request sequence and handoff record) before ACK. It never jumps to a new
+entry or claims that the bootloader resumed. Other payloads must either
+service the combined external IRQ sources themselves or keep `mie.MEIE`
+disabled.
 
 ### 6.5 Visibility/ordering assumptions (no caches, no FENCE.I)
 

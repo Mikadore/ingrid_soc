@@ -106,10 +106,10 @@ in any linked panic/helper path.
   then installs its own direct-mode M-mode handler (`src/uart_irq.rs`) for
   the UART RX echo demo. That handler saves/restores `t0`–`t6` on the
   inherited boot stack (restoring `sp` to `0x4000` before `mret`), services
-  UART pending conditions and any mailbox pending sequence until clear, and
-  never returns to the bootloader. It hard-codes no register addresses:
-  bases come from the generated `ingrid_platform.rs` constants via a static
-  table.
+  UART pending conditions, and rejects a later mailbox boot request with a
+  `PAYLOAD_ACTIVE` result plus handoff record before ACK. It hard-codes no
+  register bases or rejection-status values: generated constants supply
+  them through a static table.
 - Panics write `INGRIDERR` (`0x494E475249444552`) to the result magic slot
   (so HPS evidence reports a missing/mismatched success magic), then park in
   an RV64I self-branch. They do not format the panic message, touch the

@@ -26,6 +26,8 @@ from sim.test.test_ingrid_boot_slice import (
     PAYLOAD_END,
     RESULT,
     RESULT_ACCEPTED,
+    RESULT_REJECTED,
+    REASONS,
     _decode_reason,
 )
 
@@ -169,8 +171,46 @@ async def rust_payload_boots_clears_bss_and_advances_counter(dut):
         raise AssertionError("Rust RX IRQ handler did not echo the received byte")
     assert echo == bytes([rx_byte]), f"Rust RX echo mismatch: {echo!r}"
 
+    # A payload cannot jump back into the bootloader after replacing mtvec.
+    # A new HPS boot doorbell must therefore publish an explicit rejection
+    # before ACK, rather than silently clearing the request.
+    await bench.submit(
+        entry=PAYLOAD_BASE,
+        img_base=PAYLOAD_BASE,
+        img_len=len(payload),
+        seq=2,
+    )
+    rejected = await bench.wait_result(2)
+    assert rejected["result"] == RESULT_REJECTED, rejected
+    assert rejected["reason"] == REASONS["PAYLOAD_ACTIVE"], rejected
+    assert rejected["ready"] == 1 and rejected["busy"] == 0
+    handoff_rejected = await bench.wait_handoff(2)
+    assert handoff_rejected["state"] == RESULT_REJECTED
+    assert handoff_rejected["reason"] == REASONS["PAYLOAD_ACTIVE"]
+    assert handoff_rejected["entry_pc"] == PAYLOAD_BASE
+    assert handoff_rejected["img_base"] == PAYLOAD_BASE
+    assert handoff_rejected["img_len"] == len(payload)
+    await bench.wait_pending_clear()
     dut.dbg_addr.value = 2
-    await Timer(1, unit="ns")
+    for _ in range(256):
+        await Timer(1, unit="ns")
+        if (
+            int(dut.dbg_value.value) == 0x4000
+            and int(dut.irq_external_vector.value) == 0
+        ):
+            break
+        await RisingEdge(dut.clk40)
+    else:
+        raise AssertionError(
+            "payload IRQ handler did not return to its inherited stack; "
+            f"sp={int(dut.dbg_value.value):#x} "
+            f"irq={int(dut.irq_external_vector.value):#x}"
+        )
+    for _ in range(16):
+        await RisingEdge(dut.clk40)
+    assert int(dut.mailbox_irq.value) == 0
+    assert int(dut.irq_external_vector.value) == 0
+
     assert int(dut.dbg_value.value) == 0x4000, (
         f"handler changed sp: {int(dut.dbg_value.value):#x}"
     )

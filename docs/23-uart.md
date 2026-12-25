@@ -94,10 +94,12 @@ The single source of truth is `build.py`'s `PlatformMapConfig`:
   combined timer vector); its wrapper synchronizer and `irq_timer` conduit
   are unchanged and currently unconnected in the GHRD.
 - Firmware identifies external sources from mailbox `IRQ_STATUS.PENDING` and
-  UART `IRQ_PENDING & IRQ_ENABLE`, services all active sources (mailbox ACK;
-  UART RX drain, sticky-error W1C), and loops until none remain before MRET.
-  The bootloader trap handler implements this combined-source loop; the Rust
-  payload installs its own M-mode handler for its RX/IRQ echo demo.
+  UART `IRQ_PENDING & IRQ_ENABLE`. The bootloader services valid boot
+  requests. After the Rust demo replaces `mtvec`, its handler drains UART RX,
+  clears sticky errors, and rejects any later mailbox request with
+  `PAYLOAD_ACTIVE`, publishing the handoff and `CORE_STATUS` before ACK.
+  This keeps the combined level IRQ from retriggering while making the
+  rejected request visible to the HPS.
 - Existing HPS IRQ assignments (`dipsw_pio=0`, `button_pio=1`,
   `jtag_uart=2` on `f2h_irq0`/`ILC.irq`) are unchanged; the new UART/core
   external vector is core-only and does not add an HPS IRQ.
@@ -124,13 +126,35 @@ USB-UART adapter is required; connect adapter RX/TX/GND as above and do not
 apply 5 V to the header pins. No onboard wire or header rework connects JP7
 to J4.
 
+### Raspberry Pi Zero 2 W wiring
+
+The Pi Zero 2 W can act as the 3.3 V UART receiver using its primary UART on
+the 40-pin header. Cross TX and RX, and connect ground:
+
+| DE10-Nano JP7 | FPGA signal | Raspberry Pi Zero 2 W header | Pi signal |
+|---:|---|---:|---|
+| pin 1 | `FABRIC_UART_TX` / `GPIO_1[0]` | physical pin 10 | GPIO15 / RXD0 (`/dev/serial0` receive) |
+| pin 2 | `FABRIC_UART_RX` / `GPIO_1[1]` | physical pin 8 | GPIO14 / TXD0 (`/dev/serial0` transmit) |
+| pin 12 | GND | physical pin 6 | GND |
+
+Use female-to-female Dupont leads at the Pi's male header and the DE10-Nano
+Arduino-style female header. Do not connect either board's 5 V or 3.3 V power
+pin; the UART signals are already 3.3 V and the two boards only need the
+shared ground. The Pi TX connection is included for a later bidirectional
+console, though this milestone only prints from the FPGA.
+
+On the Pi, enable the hardware serial port and disable the serial login
+console so `/dev/serial0` is available to the reader. Open it at 115200 baud,
+8 data bits, no parity, one stop bit (8N1), for example with
+`picocom -b 115200 /dev/serial0`. Start the reader before issuing `boot run`
+so the one-time `INGRID\r\n` banner is not missed.
+
 **Remaining hardware step (not performed here):** build/program a fresh SOF
-containing this system, attach the external 3.3 V USB-UART adapter to JP7
-pins 1/2/12, open the adapter's serial port at 115200 8N1, and observe the
-Rust payload banner `INGRID\r\n` after `boot run`. The board run is explicit
-and manual; no DE10-Nano programming or observation was performed for this
-change, so no board-boot claim is made. The onboard J4 interface only
-remains the HPS Linux console.
+containing this system, connect the Pi Zero 2 W as above, open `/dev/serial0`
+at 115200 8N1, and observe the Rust payload banner `INGRID\r\n` after
+`boot run`. The board run is explicit and manual; no DE10-Nano programming
+or observation was performed for this change, so no board-boot claim is
+made. The onboard J4 interface remains the HPS Linux console.
 
 ## 4. Verification status in this tree
 
@@ -146,14 +170,19 @@ remains the HPS Linux console.
   and drops both levels with no retrigger. Verilator and Questa: 1/1 pass
   each.
 - Rust payload (`test_ingrid_boot_slice_rust`): bootloader handoff, polled
-  UART banner over the real UART slave, result magic/counter/BSS/stack, and
-  RX-not-empty IRQ echo through the payload-installed handler. Verilator and
-  Questa: 1/1 pass each.
-- Host tests: `uv run pytest` collected 180 tests — 179 passed, 1 skipped
-  (`tests/test_serial_patch.py`: optional serial-console patch is not
-  installed); includes the platform-map round-trips, QSys connection/CDC
-  checks, and board pin-constraint checks. Full Verilator Spade suite: 17
-  suites / 110 cocotb cases passed with 0 failures.
+  UART banner over the real UART slave, result magic/counter/BSS/stack,
+  RX-not-empty IRQ echo through the payload-installed handler, plus a second
+  mailbox request rejected with `PAYLOAD_ACTIVE`, published to the handoff
+  and `CORE_STATUS`, and ACKed. Questa Altera Starter 2025.2: 1/1 pass,
+  including the follow-up rejection path. Verilator is not installed in the
+  current environment, so that updated test was not rerun under Verilator.
+- Host tests: the latest `uv run python -m pytest` run collected 180 tests;
+  178 passed, 1 skipped (`tests/test_serial_patch.py`: optional serial-console
+  patch is not installed), and 1 failed in setup because the host Podman
+  binary could not load `libsubid.so.6` in this environment. The
+  platform-map and QSys/pin checks passed. The earlier full Verilator Spade
+  run recorded 17 suites / 110 cocotb cases; the new mailbox rejection path
+  was revalidated under Questa.
 - Platform Designer / Quartus: `qsys-generate` succeeds for the modified
   `soc_system.qsys` with the UART component and IRQ crosser, and
   `ninja -f build/build.ninja ghrd-bitstream` completes with 0 compile

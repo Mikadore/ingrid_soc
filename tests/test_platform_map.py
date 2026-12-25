@@ -239,6 +239,7 @@ class TestRealProjectMap:
             in header
         )
         assert "#define INGRID_BOOT_REASON_BAD_COMMAND 1" in header
+        assert "#define INGRID_BOOT_REASON_PAYLOAD_ACTIVE 6" in header
         assert "#define INGRID_UART_BASE 0x00020100" in header
         assert "#define INGRID_UART_CORE_SPAN 0x00000100" in header
         assert "#define INGRID_UART_STATUS 0x00000008" in header
@@ -259,6 +260,7 @@ class TestRealProjectMap:
         assert "pub const RESULT_COUNTER_OFFSET: u64 = 0x8;" in rust
         assert "pub const MBOX_ID_VALUE: u64 = 0x494e47524d424f58;" in rust
         assert "pub const BOOT_REASON_NONE: u64 = 0;" in rust
+        assert "pub const BOOT_REASON_PAYLOAD_ACTIVE: u64 = 6;" in rust
         assert "pub const UART_BASE: u64 = 0x20100;" in rust
         assert "pub const UART_CORE_SPAN: u64 = 0x100;" in rust
         assert "pub const UART_STATUS: u64 = 0x8;" in rust
@@ -269,6 +271,7 @@ class TestRealProjectMap:
         zig = render_platform_zig(pm)
         assert "pub const base: u64 = 0x20000;" in zig
         assert "pub const bad_command: u32 = 1;" in zig
+        assert "pub const payload_active: u32 = 6;" in zig
         assert "pub const magic_offset: u64 = 0x0;" in zig
         assert "pub const base: u64 = 0x20100;" in zig
         assert "pub const status_rx_ready_bit: u6 = 0;" in zig
