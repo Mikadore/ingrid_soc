@@ -131,6 +131,7 @@ does) and must not return.
 
 ```bash
 scp build/hps/ingrid-hps de10nano:/tmp/ && ssh de10nano chmod 755 /tmp/ingrid-hps
+scp build/sw/payload/payload.bin de10nano:/tmp/payload.bin
 # after an explicit JTAG load of the matching SOF and bridge enable:
 ssh -t de10nano sudo /tmp/ingrid-hps ghrd bridge enable
 ssh -t de10nano sudo /tmp/ingrid-hps core release      # existing sticky CORE_RELEASE
@@ -145,12 +146,18 @@ record and prints the payload's result magic and an advancing counter.
 offsets are exported from `hps/ingrid.zig` for custom experiments.
 
 Board prerequisites: an FPGA image built from this branch, and the
-`ingrid-mbox` UIO device tree node — the updated
-`image/kernel-de10-nano-uio-bram.patch` adds it, so the image (or at least the
-DTB and boot files) must be rebuilt/updated once
+`ingrid-mbox` UIO device tree node — `image/kernel-de10-nano-uio-mbox.patch`
+adds it (alongside the existing `image/kernel-de10-nano-uio-bram.patch`), so
+the image (or at least the DTB and boot files) must be rebuilt/updated once
 (`uv run ingrid build linux && uv run ingrid build sd-image`, then update the
 board's boot files or card manually). On a board image without the node, the
 tool reports the missing `ingrid-mbox` device explicitly.
+
+Review follow-up: the mailbox DT node is a separate patch so an existing
+BRAM-patched kernel tree updates without duplicating `bram@20000`, and
+`Mbox.waitResult` ignores a previous request's `CORE_STATUS` result while the
+matching new request is pending or has just completed, so retrying after a
+rejected request does not spuriously report `StaleResult`.
 
 ## 4. Replacing the mailbox state machine and attaching a timer
 
@@ -180,7 +187,7 @@ Quartus Prime Lite 25.1std.0, xPack RISC-V GCC 15.2.0, Zig 0.17.1.
 
 | Check | Result |
 |---|---|
-| `uv run pytest` | 143 passed, 1 skipped (144 host tests: config, ninja graph, CLI, platform map, Intel HEX; the skip is the pre-existing host-dependent one) |
+| `uv run pytest` | 145 passed, 1 skipped (146 host tests: config, ninja graph, CLI, platform map, Intel HEX, UIO DT patches; the skip is the pre-existing host-dependent one) |
 | `ninja … test-spade-verilator` | pass — 12 active suites, 93 cases: core 21, WFI 10, traps 19, interrupts 12, reference 1, CSR 10, ALU 1, regfile 1, decode 8, memory 3, bringup-core 3, boot-slice 4 |
 | `ninja … test-spade-questa` | same 93 cases pass under Questa |
 | `ninja … build/test/ingrid_mailbox-verilator.stamp` / `…-questa.stamp` | 11/11 mailbox protocol tests pass under both simulators |
@@ -188,15 +195,17 @@ Quartus Prime Lite 25.1std.0, xPack RISC-V GCC 15.2.0, Zig 0.17.1.
 | `ninja … test-hps-zig` | 75/75 native Zig tests pass (44 uio + 18 ingrid library + 13 CLI, including `core release`/`core status`) |
 | `ninja … hps` | ARM Cortex-A9 static cross-build succeeds |
 | `ninja … platform-generate` | Qsys generation succeeds with the mailbox; generated sopcinfo shows `ingrid_mailbox.s0` at `0x20000` (core), `ingrid_mailbox.s1` at `0xff208000` span 256, RAM unchanged at `0xff220000` |
-| `ninja … ghrd-bitstream ghrd-rbf` | Quartus compile 0 errors; log confirms the init file was parsed and warning 127005 is gone after padding the HEX to the full memory depth; SOF `ef4f0307…4817` (7,456,773 B), RBF `5eea18a3…ecce` (7,007,204 B) |
-| Timing Slow 1100mV 100C | core `divclk` (40 MHz): Fmax 54.69 MHz, setup slack +6.714 ns, hold +0.414 ns; `FPGA_CLK1_50` (50 MHz): Fmax 82.35 MHz, setup +7.857 ns, hold +0.255 ns; all TNS 0.000 |
-| Timing Slow 1100mV −40C | core `divclk` setup +6.791 ns, hold +0.421 ns; `FPGA_CLK1_50` setup +8.204 ns, hold +0.245 ns; all TNS 0.000 |
+| `ninja … ghrd-bitstream ghrd-rbf` | Quartus compile 0 errors; log confirms the init file was parsed and warning 127005 is gone after padding the HEX to the full memory depth; SOF `796faa98…9940` (7,456,771 B), RBF `979b0b4b…b3a8` (7,007,204 B) |
+| Timing Slow 1100mV 100C | core `divclk` (40 MHz): Fmax 53.78 MHz, setup slack +6.406 ns, hold +0.402 ns; `FPGA_CLK1_50` (50 MHz): Fmax 87.1 MHz, setup +8.519 ns, hold +0.271 ns; all TNS 0.000 |
+| Timing Slow 1100mV −40C | core `divclk` setup +6.536 ns, hold +0.412 ns; `FPGA_CLK1_50` setup +8.705 ns, hold +0.257 ns; all TNS 0.000 |
 | CDC constraints | the new mailbox IRQ level is false-pathed to the wrapper's `irq_meta` synchronizer, `DE10_NANO_SOC_GHRD.sdc` is read with status OK, and no new timing violations appear |
 | `uv run ingrid test lint` | passes (pre-existing warnings only) |
 
 Quartus critical warnings in the final build: the two pre-existing
 pin-location items (169085, 174073) only; the init-file depth warning was
-removed.
+removed. The SOF/RBF hashes and timing numbers above are from the final
+review rebuild; Quartus placement can vary slightly between runs, but the
+compile remained at 0 errors with positive setup/hold slack and TNS 0.
 
 Limitations and explicit non-claims:
 

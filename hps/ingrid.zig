@@ -444,21 +444,30 @@ pub const Mbox = struct {
 
     /// Polls CORE_STATUS (and IRQ_STATUS) until the core publishes a result,
     /// with a real deadline. Returns the decoded result whose `seq` matches;
-    /// a result for another sequence is `error.StaleResult`, the sticky
-    /// OVERRUN/ACK_ERROR diagnostics are surfaced as errors, and an expired
-    /// deadline is `error.Timeout`. At least one poll is always performed.
+    /// the sticky OVERRUN/ACK_ERROR diagnostics are surfaced as errors, and
+    /// an expired deadline is `error.Timeout`. A result for another sequence
+    /// is `error.StaleResult` only when no matching request is still pending:
+    /// the previous request's result remains in CORE_STATUS until the
+    /// bootloader traps and writes BUSY, so a new request must not be
+    /// misreported as stale in that window. At least one poll is always
+    /// performed.
     pub fn waitResult(self: *Mbox, io: Io, seq: u64, timeout_ms: u64) ResultWaitError!CoreStatus {
         try checkSequence(seq);
         const deadline = pollDeadline(io, timeout_ms);
         while (true) {
             const status = try self.coreStatus();
-            if (status.result != .none) {
-                if (status.seq != seq) return error.StaleResult;
-                return status;
-            }
+            if (status.result != .none and status.seq == seq) return status;
             const irq = try self.irqStatus();
             if (irq.overrun) return error.DoorbellOverrun;
             if (irq.ack_error) return error.AckError;
+            if (status.result != .none) {
+                // The old result is expected to remain visible while the
+                // matching request is pending, and it may also have been
+                // replaced between the CORE_STATUS and IRQ_STATUS reads
+                // (pending_seq still identifies the request). Only call it
+                // stale when the last accepted request was a different one.
+                if (irq.pending_seq != seq) return error.StaleResult;
+            }
             if (deadlineReached(io, deadline)) return error.Timeout;
             try pollSleep(io);
         }
@@ -1109,6 +1118,23 @@ test "waitResult returns the decoded result, rejects stale sequences, and times 
 
     // A result belonging to another sequence is refused, not misattributed.
     try testing.expectError(error.StaleResult, mbox.waitResult(io, 2, 100));
+
+    // The previous result may still be visible while the next request is
+    // pending (the bootloader writes BUSY only after trapping). That is not
+    // a stale result: keep polling until the deadline.
+    const pending_next: u64 = (@as(u64, 2) << platform.mbox.irq_pending_seq_shift) |
+        (@as(u64, 1) << platform.mbox.irq_pending_bit);
+    try mbox.mmio.write64(regs.irq_status, pending_next);
+    try testing.expectError(error.Timeout, mbox.waitResult(io, 2, 1));
+
+    // The request may complete and ACK between the CORE_STATUS and IRQ_STATUS
+    // reads; pending_seq still identifies it as ours, so do not call it stale.
+    const acked_next: u64 = @as(u64, 2) << platform.mbox.irq_pending_seq_shift;
+    try mbox.mmio.write64(regs.irq_status, acked_next);
+    try testing.expectError(error.Timeout, mbox.waitResult(io, 2, 1));
+
+    // A pending/previous request for a different sequence is stale.
+    try testing.expectError(error.StaleResult, mbox.waitResult(io, 3, 100));
 
     // Sticky protocol diagnostics surface from IRQ_STATUS.
     try mbox.mmio.write64(regs.core_status, 0);

@@ -81,7 +81,9 @@ the script survives kernel/U-Boot upgrades).
   `ingrid_mailbox` doorbell at lightweight offset `0x8000` (HPS physical
   `0xff208000`, register span `0x100`, one page claimed in the DT) as a
   second `uio_pdrv_genirq` node named `ingrid-mbox`, also without an
-  interrupt. `hps/ingrid.zig` is the reusable boot library built on
+  interrupt. Its DT node is in `image/kernel-de10-nano-uio-mbox.patch`
+  (kept separate from the BRAM patch so an existing BRAM-patched kernel
+  tree updates cleanly). `hps/ingrid.zig` is the reusable boot library built on
   `hps/uio.zig` (staging/readback verification, mailbox request/status,
   timeouts, handoff/result readers); `ingrid-hps mbox ...` and
   `ingrid-hps boot run --payload FILE` exercise it. Both devices are

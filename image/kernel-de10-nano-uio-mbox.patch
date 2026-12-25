@@ -1,0 +1,31 @@
+From: Ingrid SoC project
+Subject: arm: dts: bind the GHRD boot mailbox to uio_pdrv_genirq
+
+The HPS boot milestone (docs/19-hps-boot-handoff.md) adds the
+ingrid_mailbox doorbell peripheral behind mm_bridge_0.m0 at
+0x00008000..0x000080ff (register span; the node claims one page so the
+UIO mmap has a page-sized resource): HPS physical 0xff208000. Bind it
+to uio_pdrv_genirq as "ingrid-mbox" with no interrupt in this milestone
+(the tooling polls status; F2H IRQ wiring is a documented extension
+point). The Zig library discovers both devices by name and never
+assumes a /dev/uioN index.
+
+This patch is separate from the BRAM node patch so it applies both to a
+clean pinned tree (after the BRAM patch) and to an existing tree that
+already has the earlier BRAM-only patch applied.
+
+--- a/arch/arm/boot/dts/intel/socfpga/socfpga_cyclone5_de10nano.dts
++++ b/arch/arm/boot/dts/intel/socfpga/socfpga_cyclone5_de10nano.dts
+@@ -38,6 +38,12 @@
+ 				linux,uio-name = "ghrd-bram";
+ 				reg = <0x00020000 0x00020000>;
+ 			};
++
++			mbox@8000 {
++				compatible = "uio_pdrv_genirq";
++				linux,uio-name = "ingrid-mbox";
++				reg = <0x00008000 0x00001000>;
++			};
+ 			/*
+ 			 * Here the devices will appear if an FPGA image is
+ 			 * loaded. Their description is expected to be added

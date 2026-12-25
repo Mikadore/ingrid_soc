@@ -791,6 +791,7 @@ def project(root: Path) -> ProjectConfig:
         kernel_source_patch=_P("image/kernel-de10-nano-platform.patch"),
         kernel_serial_patch=_P("image/kernel-serial-console.patch"),
         kernel_uio_patch=_P("image/kernel-de10-nano-uio-bram.patch"),
+        kernel_uio_mbox_patch=_P("image/kernel-de10-nano-uio-mbox.patch"),
         kernel_dtb="socfpga_cyclone5_de10nano.dtb",  # kernel-built name
         uboot_build_dir=_P("build/uboot"),
         kernel_build_dir=_P("build/linux"),

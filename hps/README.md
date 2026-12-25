@@ -164,7 +164,9 @@ Device-tree and boot configuration (tracked, but not yet board-tested):
 
   It has no `interrupts` property; the pinned kernel's
   `platform_get_irq_optional()` path maps the missing IRQ to `UIO_IRQ_NONE`.
-- The same patch adds the mailbox node behind the same bridge:
+- `image/kernel-de10-nano-uio-mbox.patch` adds the mailbox node behind the
+  same bridge (kept separate from the BRAM patch so an existing BRAM-patched
+  kernel tree updates cleanly):
 
   ```dts
   mbox@8000 {
@@ -302,9 +304,10 @@ output; bootloader readiness is visible through `mbox status`
   bridge transactions, and BRAM read/write values on the DE10-Nano. Those
   require the board session above and rebuilding/flashing the image or
   updating boot files manually.
-- The core Spade shell is currently idle and emits no Avalon commands. This
-  change only gives the HPS a BRAM path; once the core runs, concurrent
-  HPS/core access to the shared RAM will need an ownership/arbitration policy
-  (and a defined same-word collision contract).
+- The core now runs the Quartus-initialized bootloader and the HPS-staged
+  payload (docs/19/20). Concurrent HPS/core access to the shared RAM follows
+  the docs/19 section 6.5 contract: HPS stages and verifies the image before
+  ringing the doorbell, and same-word cross-port accesses are not a
+  synchronization primitive.
 - Out of scope for this pass: UIO interrupts, new PIO blocks, runtime daemon
   lifecycle management, bitstream loading, and the Spade core/ALU.
