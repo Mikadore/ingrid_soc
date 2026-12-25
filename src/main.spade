@@ -51,6 +51,8 @@ mod csr;
 mod decode;
 mod memory_unit;
 mod regfile;
+mod timer;
+mod uart;
 
 use std::rv::Rv;
 use ingrid_spade::alu::ingrid_alu;

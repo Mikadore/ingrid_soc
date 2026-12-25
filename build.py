@@ -240,6 +240,12 @@ def project(root: Path) -> ProjectConfig:
             (_P("build/spade.sv"),),
             "ingrid_spade_core",
         ),
+        "ingrid_spade_timer": FileSet(
+            "ingrid_spade_timer",
+            "generated Spade timer Cocotb top",
+            (_P("build/spade.sv"),),
+            "ingrid_spade_core",
+        ),
         # ARCHIVED hand-written SystemVerilog twin of the Spade core
         # (rtl/archive/spade_sv/): opt-in historical comparison only, never the
         # active core or a default build/test input. Package file first.
@@ -582,6 +588,7 @@ def project(root: Path) -> ProjectConfig:
             ("test_spade_regfile", "ingrid_spade_regfile_dut"),
             ("test_spade_decode", "ingrid_spade_decode_dut"),
             ("test_spade_memory", "ingrid_spade_memory_dut"),
+            ("test_spade_timer", "ingrid_spade_timer"),
             ("test_ingrid_bringup_core", "ingrid_bringup_core_sim"),
             ("test_ingrid_boot_slice", "ingrid_boot_slice_sim"),
         ),
@@ -704,6 +711,8 @@ def project(root: Path) -> ProjectConfig:
             _P("src/decode.spade"),
             _P("src/memory_unit.spade"),
             _P("src/regfile.spade"),
+            _P("src/timer.spade"),
+            _P("src/uart.spade"),
         ),
         generated_verilog=_P("build/spade.sv"),
         quartus_verilog=_P("build/spade.quartus.sv"),
