@@ -39,15 +39,21 @@ _start:
     addi    x10, x10, -0xd6           // x10 = 0x0000000000007f2a
     bne     x9, x10, fail
 
-    // 4. Success: write 0x00000123 as a 32-bit marker at 0x408, then EBREAK.
+    // 4. Success: write 0x00000123 as a 32-bit marker at 0x408, then signal
+    //    simulation completion with the testbench mailbox store at 0x7f0 and
+    //    park in a self-loop (EBREAK is an architectural trap under the
+    //    M-mode MVP and is no longer used for completion).
     addi    x11, x0, 0x123
     sw      x11, 8(x4)                // mem32[0x408] = 0x00000123
-success_ebreak:
-    ebreak
+success_mailbox:
+    sd      x0, 0x7f0(x0)             // simulation completion mailbox
+success_loop:
+    jal     x0, 0                     // park after completion
 
-    // 5. Failure: write 0x00000456 as a 32-bit marker at 0x408, then EBREAK.
+    // 5. Failure: write 0x00000456 as a 32-bit marker at 0x408, never touch
+    //    the mailbox, and park in a self-loop.
 fail:
     addi    x12, x0, 0x456
     sw      x12, 8(x4)                // mem32[0x408] = 0x00000456
-failure_ebreak:
-    ebreak
+failure_loop:
+    jal     x0, 0                     // park on failure

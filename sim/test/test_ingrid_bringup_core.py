@@ -4,15 +4,19 @@ Two independent clock generators model the 40 MHz core clock and the 50 MHz
 HPS-facing register clock.  The core's Avalon memory port is driven by a
 one-cycle-latency byte-enabled memory responder, and the bring-up registers are
 accessed through their Avalon-MM slave.  The program loaded at address 0 is
-the exact 88-byte RV64I bring-up program built for the DE10-Nano run.
+the coordinated RV64I M-mode trap-MVP bring-up program (success writes marker
+0x123, stores the completion mailbox at 0x7f0, and parks; failure writes
+marker 0x456 and parks without touching the mailbox; no EBREAK is used).
 
 Checked here (before hardware):
   - with base reset released but CORE_RELEASE still 0 (the FPGA-configuration
     default), the core issues no Avalon command even with code in memory;
   - writing CORE_RELEASE=1 crosses to the 40 MHz domain and the core starts
     fetching at address 0, then executes through the store/load checks;
-  - the halt reason and PC reach the 50 MHz registers coherently (reason=3
-    Ebreak, PC=0x48 success EBREAK), and the marker/result values are correct.
+  - completion is detected by the slave accepting the mailbox write at
+    0x7f0; the legacy GHRD/ingrid_bringup halt status registers stay
+    inactive (0) with the trap core;
+  - the marker/result values are correct.
 """
 
 import cocotb
@@ -32,7 +36,8 @@ REG_HALT_REASON = 0x08
 REG_HALT_PC_LO = 0x0C
 REG_HALT_PC_HI = 0x10
 
-# Linked at 0, 32-bit RV64I instructions only; success EBREAK at 0x48.
+# Linked at 0, 32-bit RV64I instructions only. Success stores the mailbox at
+# 0x48 and parks at 0x4c; failure writes its marker at 0x50 and parks at 0x58.
 FIRMWARE_WORDS = [
     0x01300093,  # 0x00 addi x1,x0,19
     0x01700113,  # 0x04 addi x2,x0,23
@@ -41,23 +46,26 @@ FIRMWARE_WORDS = [
     0x00323023,  # 0x10 sd   x3,0(x4)
     0x00023283,  # 0x14 ld   x5,0(x4)
     0x02A00313,  # 0x18 addi x6,x0,42
-    0x02629863,  # 0x1c bne  x5,x6,0x4c
+    0x02629863,  # 0x1c bne  x5,x6,0x50 (fail)
     0x07F00393,  # 0x20 addi x7,x0,0x7f
     0x007200A3,  # 0x24 sb   x7,1(x4)
     0x00124403,  # 0x28 lbu  x8,1(x4)
-    0x02741063,  # 0x2c bne  x8,x7,0x4c
+    0x02741063,  # 0x2c bne  x8,x7,0x50 (fail)
     0x00023483,  # 0x30 ld   x9,0(x4)
     0x00008537,  # 0x34 lui  x10,0x8
     0xF2A50513,  # 0x38 addi x10,x10,-214
-    0x00A49863,  # 0x3c bne  x9,x10,0x4c
+    # bne x9,x10,+0x14 -> 0x50 (fail); coordinated raw word 0x00A49863
+    # encoded +0x10 -> 0x4c (success loop), so the corrected encoding is used.
+    0x00A49A63,  # 0x3c bne  x9,x10,0x50 (fail)
     0x12300593,  # 0x40 addi x11,x0,0x123
     0x00B22423,  # 0x44 sw   x11,8(x4)
-    0x00100073,  # 0x48 ebreak (success)
-    0x45600613,  # 0x4c addi x12,x0,0x456
-    0x00C22423,  # 0x50 sw   x12,8(x4)
-    0x00100073,  # 0x54 ebreak (failure)
+    0x7E003823,  # 0x48 sd   x0,0x7f0(x0)  completion mailbox
+    0x0000006F,  # 0x4c jal  x0,0 (success park loop)
+    0x45600613,  # 0x50 addi x12,x0,0x456
+    0x00C22423,  # 0x54 sw   x12,8(x4)
+    0x0000006F,  # 0x58 jal  x0,0 (failure park loop)
 ]
-SUCCESS_EBREAK_PC = 0x48
+MAILBOX_ADDRESS = 0x7F0
 RESULT_SENTINEL = 0x1122334455667788
 MARKER_SENTINEL = 0xA5A5A5A5
 
@@ -259,6 +267,33 @@ async def held_reset_default_issues_no_commands(dut):
     assert bench.memory.mem.read_word32(0x408) == MARKER_SENTINEL
 
 
+async def wait_for_mailbox(bench, max_clk50_cycles=4000):
+    """Bounded wait for the slave-observed mailbox write at 0x7f0."""
+    for _ in range(max_clk50_cycles):
+        await RisingEdge(bench.dut.clk50)
+        mailbox = [
+            write
+            for write in bench.memory.writes
+            if write[0] == MAILBOX_ADDRESS and write[1] != 0
+        ]
+        if mailbox:
+            return mailbox[-1]
+        if bench.memory.mem.read_word32(0x408) == 0x00000456:
+            raise AssertionError(
+                "bring-up program took the failure path (marker 0x00000456): "
+                f"writes={bench.memory.writes[-8:]} "
+                f"commands={bench.memory.commands[-8:]}"
+            )
+    raise AssertionError(
+        f"bring-up program did not write mailbox {MAILBOX_ADDRESS:#x} "
+        f"within {max_clk50_cycles} clk50 cycles; "
+        f"result={bench.memory.mem.read_word64(0x400):#x} "
+        f"marker={bench.memory.mem.read_word32(0x408):#x} "
+        f"commands={bench.memory.commands[-8:]} "
+        f"writes={bench.memory.writes[-8:]}"
+    )
+
+
 async def run_program_and_check(dut, clk40_offset_ns=0):
     bench = IntegrationBench(dut, clk40_offset_ns=clk40_offset_ns)
     await bench.reset()
@@ -268,19 +303,19 @@ async def run_program_and_check(dut, clk40_offset_ns=0):
     status = await bench.poll_status(0x2, 0x2)
     assert status == 0x2, f"expected CORE_RELEASED only, got {status:#x}"
 
-    # Wait for halt through the synchronized 50 MHz status.
-    status = await bench.poll_status(0x1, 0x1)
-    assert status == 0x3, f"expected halted + released, got {status:#x}"
-    reason = await bench.bus.read(REG_HALT_REASON)
-    pc_lo = await bench.bus.read(REG_HALT_PC_LO)
-    pc_hi = await bench.bus.read(REG_HALT_PC_HI)
-    assert reason == 3, f"halt reason {reason} != Ebreak (3)"
-    assert pc_lo == SUCCESS_EBREAK_PC, f"halt PC low {pc_lo:#x} != {SUCCESS_EBREAK_PC:#x}"
-    assert pc_hi == 0, f"halt PC high {pc_hi:#x} != 0"
-    # Re-read to confirm the captured snapshot is stable.
-    assert await bench.bus.read(REG_HALT_REASON) == reason
-    assert await bench.bus.read(REG_HALT_PC_LO) == pc_lo
-    assert await bench.bus.read(REG_HALT_PC_HI) == pc_hi
+    # Completion is the mailbox write observed by the slave memory model;
+    # the legacy halt status registers remain inactive with the trap core.
+    mailbox_write = await wait_for_mailbox(bench)
+    assert mailbox_write == (MAILBOX_ADDRESS, 0xFF, 0), (
+        f"unexpected mailbox write {mailbox_write}"
+    )
+
+    status = await bench.bus.read(REG_STATUS)
+    assert status == 0x2, f"expected CORE_RELEASED only, got {status:#x}"
+    assert int(dut.status_halt.value) == 0
+    assert await bench.bus.read(REG_HALT_REASON) == 0
+    assert await bench.bus.read(REG_HALT_PC_LO) == 0
+    assert await bench.bus.read(REG_HALT_PC_HI) == 0
 
     # Check the memory result and marker produced by the core.
     assert bench.memory.mem.read_word64(0x400) == 0x0000000000007F2A
@@ -289,10 +324,8 @@ async def run_program_and_check(dut, clk40_offset_ns=0):
     assert bench.memory.commands[0][0] == 0, (
         f"first core fetch was {bench.memory.commands[0][0]:#x}, expected 0"
     )
-    # Record the expected write sequence (addresses include byte-lane selection
-    # in the core adapter; the memory word base is 0x400 for all of these).
     written_bases = {base for base, _, _ in bench.memory.writes}
-    assert 0x400 in written_bases and 0x408 in written_bases
+    assert {0x400, 0x408, MAILBOX_ADDRESS} <= written_bases
 
 
 @cocotb.test()

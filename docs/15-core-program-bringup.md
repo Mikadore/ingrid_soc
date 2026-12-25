@@ -1,5 +1,16 @@
 # Controlled RV64I program bring-up on the DE10-Nano
 
+> **Historical pre-M-mode report.** This document records the board run at
+> commit `b481f897c3d25bc15c47ec1b7adfa48f979dcaca` and its EBREAK-halt
+> success contract. The M-mode trap/interrupt MVP in
+> [docs/18-m-mode-trap-mvp.md](18-m-mode-trap-mvp.md) supersedes that
+> execution environment: EBREAK/ECALL trap, the core's legacy halt outputs
+> stay inactive, and `sw/rv64-bringup/program.S` now signals simulation
+> completion with a mailbox store at `0x7F0` followed by a self-loop (see the
+> update note under “Test program”). No board run of the M-mode MVP or the
+> updated firmware has been performed; the hardware evidence below is for the
+> historical revision only.
+
 This is the first controlled program-level execution run of the Spade RV64I
 core on the DE10-Nano. It establishes whether a short bare-metal program
 executes correctly on the board through the generated Platform Designer
@@ -159,7 +170,24 @@ items.
 
 ## Test program
 
-`sw/rv64-bringup/program.S` is assembled and linked at byte address 0 with
+> **Current-branch update (not re-run on the board).** Under the M-mode MVP,
+> `sw/rv64-bringup/program.S` and the embedded `FIRMWARE_WORDS` in
+> `sim/test/test_ingrid_bringup_core.py` replace the two EBREAK termination
+> points with mailbox completion: at `0x48` `sd x0, 0x7F0(x0)` (word
+> `0x7E003823`), at `0x4C` a success park loop `jal x0, 0` (`0x0000006F`),
+> failure at `0x50` (`addi x12, x0, 0x456` = `0x45600613`), `0x54` marker
+> store (`sw x12, 8(x4)` = `0x00C22423`), and `0x58` failure park loop
+> (`0x0000006F`). The three failure branches now target `0x50` (words at
+> `0x1C/0x2C/0x3C` are `0x02629A63`, `0x02741063`, `0x00A49A63`); the
+> binary is 92 bytes (`0x5C`). The bring-up core simulation observes the
+> accepted mailbox write and asserts the legacy `STATUS.HALTED`/reason/PC
+> registers remain 0. The firmware could not be reassembled in the M-mode
+> worktree because the xPack RISC-V GCC toolchain is absent (`uv run ingrid
+> build firmware` blocked as missing-tool); the bench's embedded words and
+> assembler source were updated consistently. The description below is the
+> historical pre-M-mode program and board evidence.
+
+`sw/rv64-bringup/program.S` was assembled and linked at byte address 0 with
 `sw/rv64-bringup/link.ld` using `-march=rv64i -mabi=lp64`, `.option norvc`,
 `.option norelax`, and `-Wl,--no-relax`. The Ninja target `rv64-bringup`
 (also part of the `firmware` group) produces the ELF, objdump disassembly

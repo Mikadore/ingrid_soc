@@ -1,0 +1,338 @@
+// Machine-mode CSR storage and trap/MRET bookkeeping for the trap/interrupt
+// MVP (docs/18-m-mode-trap-mvp.md). Only the eight CSRs in section 5 exist;
+// anything else or any non-CSR SystemOp is reported illegal on a query.
+//
+// The query pins (`csr_check`) are purely combinational. State only changes
+// on a rising clock edge for trap entry, MRET, or a successful CSR commit,
+// with deterministic priority rst > trap_valid > mret_valid > csr_commit.
+use ingrid_spade::common::SystemOp;
+
+pub struct MachineCsrResult {
+    csr_read_value: uint<64>,
+    csr_illegal: bool,
+    interrupt_pending: bool,
+    interrupt_cause: uint<64>,
+    trap_target: uint<64>,
+    mret_target: uint<64>,
+    mstatus: uint<64>,
+    mtvec: uint<64>,
+    mepc: uint<64>,
+    mcause: uint<64>,
+    mtval: uint<64>,
+    mie: uint<64>,
+    mip: uint<64>,
+    mscratch: uint<64>,
+}
+
+pub entity ingrid_machine_csr(
+    clk: clock,
+    rst: bool,
+    csr_check: bool,
+    csr_commit: bool,
+    csr_op: SystemOp,
+    csr_address: uint<12>,
+    csr_source: uint<64>,
+    csr_source_field: uint<5>,
+    csr_rd: uint<5>,
+    trap_valid: bool,
+    trap_cause: uint<64>,
+    trap_pc: uint<64>,
+    trap_tval: uint<64>,
+    mret_valid: bool,
+    irq_software: bool,
+    irq_timer: bool,
+    irq_external: bool,
+) -> MachineCsrResult {
+    decl next_mstatus;
+    decl next_mtvec;
+    decl next_mepc;
+    decl next_mcause;
+    decl next_mtval;
+    decl next_mie;
+    decl next_mscratch;
+
+    // mstatus stores the canonical read value: MPP fixed at 3 (bits 12:11)
+    // with only MPIE (bit 7) and MIE (bit 3) writable.
+    reg(clk) mstatus_r: uint<64> reset(rst: 0x1800u64) = next_mstatus;
+    reg(clk) mtvec_r: uint<64> reset(rst: 0u64) = next_mtvec;
+    reg(clk) mepc_r: uint<64> reset(rst: 0u64) = next_mepc;
+    reg(clk) mcause_r: uint<64> reset(rst: 0u64) = next_mcause;
+    reg(clk) mtval_r: uint<64> reset(rst: 0u64) = next_mtval;
+    reg(clk) mie_r: uint<64> reset(rst: 0u64) = next_mie;
+    reg(clk) mscratch_r: uint<64> reset(rst: 0u64) = next_mscratch;
+
+    // mip is not stored: its implemented bits (3/7/11) are the live,
+    // synchronous core interrupt inputs. Writes to mip are ignored.
+    let mip_value: uint<64> =
+        (if irq_software { 0x8u64 } else { 0u64 })
+        | (if irq_timer { 0x80u64 } else { 0u64 })
+        | (if irq_external { 0x800u64 } else { 0u64 });
+
+    let is_csr_op = match csr_op {
+        SystemOp::CsrReadWrite => true,
+        SystemOp::CsrReadSet => true,
+        SystemOp::CsrReadClear => true,
+        SystemOp::CsrReadWriteImmediate => true,
+        SystemOp::CsrReadSetImmediate => true,
+        SystemOp::CsrReadClearImmediate => true,
+        _ => false,
+    };
+    let is_immediate = match csr_op {
+        SystemOp::CsrReadWriteImmediate => true,
+        SystemOp::CsrReadSetImmediate => true,
+        SystemOp::CsrReadClearImmediate => true,
+        _ => false,
+    };
+    let is_read_write = match csr_op {
+        SystemOp::CsrReadWrite => true,
+        SystemOp::CsrReadWriteImmediate => true,
+        _ => false,
+    };
+
+    let address_supported = csr_address == 0x300u12
+        || csr_address == 0x304u12
+        || csr_address == 0x305u12
+        || csr_address == 0x340u12
+        || csr_address == 0x341u12
+        || csr_address == 0x342u12
+        || csr_address == 0x343u12
+        || csr_address == 0x344u12;
+
+    // Old value for an address. Unsupported addresses read as zero and are
+    // rejected by csr_illegal before any write/read-suppression logic.
+    let selected_read: uint<64> = match csr_address {
+        0x300 => mstatus_r,
+        0x304 => mie_r,
+        0x305 => mtvec_r,
+        0x340 => mscratch_r,
+        0x341 => mepc_r,
+        0x342 => mcause_r,
+        0x343 => mtval_r,
+        0x344 => mip_value,
+        _ => 0u64,
+    };
+
+    // Illegal is checked before rd/rs1/x0 read/write suppression so an
+    // unsupported address or operation traps even for CSRRS x0 / CSRRW rd=x0.
+    let csr_illegal_internal = csr_check && (!is_csr_op || !address_supported);
+
+    // CSRRW[I] skips the old-value read when rd is x0. The other forms always
+    // return the old value (even with rd=x0). Illegal/low-check returns zero.
+    let csr_read_value_internal = if csr_check
+        && !csr_illegal_internal
+        && !(is_read_write && csr_rd == 0u5) {
+        selected_read
+    } else {
+        0u64
+    };
+
+    // Immediate CSR forms take the zero-extended 5-bit zimm from the raw
+    // instr[19:15] field and ignore csr_source.
+    let source_value: uint<64> = if is_immediate { zext(csr_source_field) } else { csr_source };
+
+    // CSRRW[I] always writes; CSRRS/CSRRC[I] only write when the encoded
+    // rs1/zimm field is nonzero (not when the runtime source value is zero).
+    let write_enabled = match csr_op {
+        SystemOp::CsrReadWrite => true,
+        SystemOp::CsrReadWriteImmediate => true,
+        SystemOp::CsrReadSet => csr_source_field != 0u5,
+        SystemOp::CsrReadClear => csr_source_field != 0u5,
+        SystemOp::CsrReadSetImmediate => csr_source_field != 0u5,
+        SystemOp::CsrReadClearImmediate => csr_source_field != 0u5,
+        _ => false,
+    };
+
+    // Full 64-bit Zicsr result before per-CSR WARL masks.
+    let write_base_value: uint<64> = match csr_op {
+        SystemOp::CsrReadWrite => source_value,
+        SystemOp::CsrReadWriteImmediate => source_value,
+        SystemOp::CsrReadSet => selected_read | source_value,
+        SystemOp::CsrReadClear => selected_read & (source_value ^ 0xffffffffffffffffu64),
+        SystemOp::CsrReadSetImmediate => selected_read | source_value,
+        SystemOp::CsrReadClearImmediate => selected_read & (source_value ^ 0xffffffffffffffffu64),
+        _ => selected_read,
+    };
+
+    // Writes are accepted only together with a legal check, and only when no
+    // higher-priority trap/MRET event is being applied on this edge.
+    let commit_allowed = !trap_valid && !mret_valid && csr_commit && csr_check
+        && !csr_illegal_internal && write_enabled;
+
+    let commit_mstatus = commit_allowed && csr_address == 0x300u12;
+    let commit_mie = commit_allowed && csr_address == 0x304u12;
+    let commit_mtvec = commit_allowed && csr_address == 0x305u12;
+    let commit_mscratch = commit_allowed && csr_address == 0x340u12;
+    let commit_mepc = commit_allowed && csr_address == 0x341u12;
+    let commit_mcause = commit_allowed && csr_address == 0x342u12;
+    let commit_mtval = commit_allowed && csr_address == 0x343u12;
+    // 0x344 mip has no stored state; writes are supported but ignored.
+
+    // WARL masks and fixed fields (section 5).
+    let mstatus_write_value: uint<64> = 0x1800u64 | (write_base_value & 0x88u64);
+    let mie_write_value: uint<64> = write_base_value & 0x888u64;
+    let mtvec_write_value: uint<64> = (write_base_value & 0xfffffffffffffffcu64)
+        | (if (write_base_value & 3u64) == 1u64 { 1u64 } else { 0u64 });
+    let mepc_write_value: uint<64> = write_base_value & 0xfffffffffffffffcu64;
+
+    // Trap entry: MIE <- 0, MPIE <- old MIE, MPP remains fixed M (3).
+    let trap_mstatus_value: uint<64> = 0x1800u64
+        | (if (mstatus_r & 0x8u64) != 0u64 { 0x80u64 } else { 0u64 });
+    // MRET: MIE <- old MPIE, MPIE <- 1, MPP remains fixed M (3).
+    let mret_mstatus_value: uint<64> = 0x1800u64 | 0x80u64
+        | (if (mstatus_r & 0x80u64) != 0u64 { 0x8u64 } else { 0u64 });
+
+    // Trap entry and MRET are mutually exclusive in the core; if tested
+    // together trap_valid wins (checked by the explicit if-chain below).
+    let next_mstatus: uint<64> = if trap_valid {
+        trap_mstatus_value
+    } else if mret_valid {
+        mret_mstatus_value
+    } else if commit_mstatus {
+        mstatus_write_value
+    } else {
+        mstatus_r
+    };
+    let next_mtvec: uint<64> = if commit_mtvec { mtvec_write_value } else { mtvec_r };
+    let next_mepc: uint<64> = if trap_valid {
+        trap_pc & 0xfffffffffffffffcu64
+    } else if commit_mepc {
+        mepc_write_value
+    } else {
+        mepc_r
+    };
+    let next_mcause: uint<64> = if trap_valid {
+        trap_cause
+    } else if commit_mcause {
+        write_base_value
+    } else {
+        mcause_r
+    };
+    let next_mtval: uint<64> = if trap_valid {
+        trap_tval
+    } else if commit_mtval {
+        write_base_value
+    } else {
+        mtval_r
+    };
+    let next_mie: uint<64> = if commit_mie { mie_write_value } else { mie_r };
+    let next_mscratch: uint<64> = if commit_mscratch { write_base_value } else { mscratch_r };
+
+    // Pending/enable semantics: mip is live, mie stores only bits 3/7/11,
+    // and global enable is mstatus.MIE (bit 3). interrupt_cause is computed
+    // independently of global MIE; only interrupt_pending is gated by it.
+    // Priority: external (11) > software (3) > timer (7).
+    let enabled_pending = mie_r & mip_value;
+    let interrupt_pending_internal = ((mstatus_r & 0x8u64) != 0u64) && (enabled_pending != 0u64);
+    let interrupt_cause_internal: uint<64> = if (enabled_pending & 0x800u64) != 0u64 {
+        0x800000000000000bu64
+    } else if (enabled_pending & 0x8u64) != 0u64 {
+        0x8000000000000003u64
+    } else if (enabled_pending & 0x80u64) != 0u64 {
+        0x8000000000000007u64
+    } else {
+        0u64
+    };
+
+    // trap_target uses the current (pre-trap) mtvec and the supplied cause.
+    // Vectored mode only applies to bits-with-63-set interrupt causes;
+    // synchronous exceptions always use the base. Addition wraps at 64 bits.
+    let mtvec_base = mtvec_r & 0xfffffffffffffffcu64;
+    let mtvec_mode = mtvec_r & 3u64;
+    let is_interrupt_cause = (trap_cause & 0x8000000000000000u64) != 0u64;
+    let vector_offset: uint<64> = (trap_cause & 0x7fffffffffffffffu64) << 2;
+    let trap_target_sum: uint<65> = mtvec_base + vector_offset;
+    let trap_target_internal: uint<64> = if mtvec_mode == 1u64 && is_interrupt_cause {
+        trunc(trap_target_sum)
+    } else {
+        mtvec_base
+    };
+
+    MachineCsrResult {
+        csr_read_value: csr_read_value_internal,
+        csr_illegal: csr_illegal_internal,
+        interrupt_pending: interrupt_pending_internal,
+        interrupt_cause: interrupt_cause_internal,
+        trap_target: trap_target_internal,
+        mret_target: mepc_r,
+        mstatus: mstatus_r,
+        mtvec: mtvec_r,
+        mepc: mepc_r,
+        mcause: mcause_r,
+        mtval: mtval_r,
+        mie: mie_r,
+        mip: mip_value,
+        mscratch: mscratch_r,
+    }
+}
+
+// Flattened, stable-name top for the CSR Cocotb suite. Inputs match the
+// production entity exactly; one scalar output per MachineCsrResult field.
+#[no_mangle(all)]
+entity ingrid_spade_csr_dut(
+    clk: clock,
+    rst: bool,
+    csr_check: bool,
+    csr_commit: bool,
+    csr_op: SystemOp,
+    csr_address: uint<12>,
+    csr_source: uint<64>,
+    csr_source_field: uint<5>,
+    csr_rd: uint<5>,
+    trap_valid: bool,
+    trap_cause: uint<64>,
+    trap_pc: uint<64>,
+    trap_tval: uint<64>,
+    mret_valid: bool,
+    irq_software: bool,
+    irq_timer: bool,
+    irq_external: bool,
+    csr_read_value: inv uint<64>,
+    csr_illegal: inv bool,
+    interrupt_pending: inv bool,
+    interrupt_cause: inv uint<64>,
+    trap_target: inv uint<64>,
+    mret_target: inv uint<64>,
+    mstatus: inv uint<64>,
+    mtvec: inv uint<64>,
+    mepc: inv uint<64>,
+    mcause: inv uint<64>,
+    mtval: inv uint<64>,
+    mie: inv uint<64>,
+    mip: inv uint<64>,
+    mscratch: inv uint<64>,
+) {
+    let result = inst ingrid_machine_csr(
+        clk: clk,
+        rst: rst,
+        csr_check: csr_check,
+        csr_commit: csr_commit,
+        csr_op: csr_op,
+        csr_address: csr_address,
+        csr_source: csr_source,
+        csr_source_field: csr_source_field,
+        csr_rd: csr_rd,
+        trap_valid: trap_valid,
+        trap_cause: trap_cause,
+        trap_pc: trap_pc,
+        trap_tval: trap_tval,
+        mret_valid: mret_valid,
+        irq_software: irq_software,
+        irq_timer: irq_timer,
+        irq_external: irq_external,
+    );
+
+    set csr_read_value = result.csr_read_value;
+    set csr_illegal = result.csr_illegal;
+    set interrupt_pending = result.interrupt_pending;
+    set interrupt_cause = result.interrupt_cause;
+    set trap_target = result.trap_target;
+    set mret_target = result.mret_target;
+    set mstatus = result.mstatus;
+    set mtvec = result.mtvec;
+    set mepc = result.mepc;
+    set mcause = result.mcause;
+    set mtval = result.mtval;
+    set mie = result.mie;
+    set mip = result.mip;
+    set mscratch = result.mscratch;
+}
