@@ -475,6 +475,7 @@ def project(root: Path) -> ProjectConfig:
         hex_word_bytes=8,
         hex_base="0x0",
         hex_max_bytes=0x4000,
+        hex_pad_words=131072 // 8,
     )
     payload = Rv64BootImageConfig(
         name="payload",

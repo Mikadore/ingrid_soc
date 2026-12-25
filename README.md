@@ -22,8 +22,14 @@ Terasic DE10-Nano (Cyclone V SoC, 5CSEBA6U23I7).
   operation and context) and its post-fit Fmax measurement: 44.78 →
   54.10 MHz on the core clock at one extra execute cycle per implemented
   instruction.
+- [HPS boot handoff contract](docs/19-hps-boot-handoff.md) and its
+  [delivery/evidence report](docs/20-hps-boot-evidence.md) document the
+  HPS-controlled boot milestone: the Quartus-initialized RV64 bootloader,
+  genuine WFI, the shadow-latching `ingrid_mailbox` doorbell peripheral, the
+  bootloader/handoff contract, and the reusable Zig boot library/playground.
 - [HPS userspace component](hps/README.md) documents the Zig UIO library/CLI,
-  GHRD shared BRAM binding, and manual board-test steps.
+  GHRD shared BRAM binding, mailbox/boot commands, and manual board-test
+  steps.
 - The previous iterations were audited in `docs/01`; the local archive
   (`old-stuff/`) was removed in the 2026-12 repository-layout refactor and
   the audit stands as the record.
@@ -58,9 +64,14 @@ on-chip RAM port `s2`, but it remains idle and this does not verify core
 execution. See `docs/06`, `docs/07`, `docs/12`, and `docs/14`.
 
 The RTL core is native RV64: `XLEN=64`, 32-bit instruction encoding, and
-`ADDR_WIDTH=32` are separate. The RV32 firmware smoke program and Zig HPS
-userspace build remain separate workflows. The core is not yet integrated
-with the synchronous RAM; see [the RV64 architecture notes](docs/07-rv64-architecture.md).
+`ADDR_WIDTH=32` are separate. It implements the RV64I base integer set,
+Zicsr/MRET M-mode traps and interrupts (docs/18), and genuine `WFI`
+(docs/19 section 5). The HPS boot milestone boots a Quartus-initialized
+bootloader from the shared BRAM, waits in WFI, validates an HPS-submitted
+BOOT request through the `ingrid_mailbox` doorbell, and transfers to the
+payload (docs/19/20). The RV32 firmware smoke program and Zig HPS userspace
+build remain separate workflows; see
+[the RV64 architecture notes](docs/07-rv64-architecture.md).
 
 ## Vendor flow (one manual download required)
 

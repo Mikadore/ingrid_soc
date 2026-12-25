@@ -91,9 +91,18 @@ def fake_repo(tmp_path: Path) -> Path:
         _touch(root / "sw" / "hello" / name)
     for name in ("program.S", "link.ld"):
         _touch(root / "sw" / "rv64-bringup" / name)
+    for name in ("bootloader.S", "link.ld"):
+        _touch(root / "sw" / "bootloader" / name)
+    for name in ("payload.S", "link.ld"):
+        _touch(root / "sw" / "payload" / name)
     _touch(root / "sw" / "tools" / "bin2hex.py", "#!/usr/bin/env python3\n")
     _touch(root / "hps" / "main.zig")
     _touch(root / "hps" / "uio.zig")
+    _touch(root / "hps" / "ingrid.zig")
+    # pybuild sources the map/render edges list as explicit inputs; the
+    # fixture mirrors the layout so Ninja can resolve them.
+    _touch(root / "pybuild" / "mapgen.py", "# fixture\n")
+    _touch(root / "pybuild" / "config" / "platform_map.py", "# fixture\n")
     _touch(root / "quartus" / "scripts" / "create_project.tcl")
     _touch(root / "quartus" / "de10_nano_pins.tcl")
     _touch(root / "quartus" / "de10_nano.sdc")

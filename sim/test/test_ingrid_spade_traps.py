@@ -63,7 +63,6 @@ from sim.test.spade_core_harness import (
     srli,
     trap_log_handler_words,
     trap_return_handler_words,
-    wfi,
 )
 
 TRAP_HANDLER_ADDR = 0x400
@@ -193,13 +192,16 @@ async def ecall_and_ebreak_enter_handler_never_halt(dut):
 
 @cocotb.test()
 async def illegal_encodings_trap_with_zero_extended_instruction_mtval(dut):
+    # WFI (0x10500073) is implemented (System/Wfi, docs/19 section 5) and is
+    # covered by test_ingrid_spade_wfi.py; SFENCE.VMA replaces it here as a
+    # still-illegal SYSTEM encoding.
     illegal_words = [
         0x8000000B,                                  # custom-0 (bit 31 set)
         0x0000007B,                                  # custom-3
         0x02A00033,                                  # mul (M extension)
         0x023302B3,                                  # div (M extension)
         fence_i(),                                   # FENCE.I
-        0x10500073,                                  # WFI
+        0x12000073,                                  # SFENCE.VMA
         0x10200073,                                  # SRET
         0x40000033 | (1 << 12),                      # sub with funct3=1
         i_type(0x401, 0, 1, 5, OPIMM),               # invalid slli funct6

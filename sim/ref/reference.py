@@ -114,15 +114,16 @@ _RV_M = _parse_extension("rv_m")
 _RV_ZIFENCEI = _parse_extension("rv_zifencei")
 
 #: The decoder's implemented set: RV64I base (rv_i + rv64_i), the six Zicsr
-#: instructions, and MRET (WFI from rv_system is *not* implemented).
+#: instructions, MRET, and WFI (docs/19 section 5).
 SUPPORTED: dict[str, Instruction] = {
-    **_RV_I, **_RV64_I, **_RV_ZICSR, "mret": _RV_SYSTEM["mret"],
+    **_RV_I, **_RV64_I, **_RV_ZICSR,
+    "mret": _RV_SYSTEM["mret"], "wfi": _RV_SYSTEM["wfi"],
 }
 
 #: Reference-backed instructions the decoder deliberately does not support
 #: (project policy: whitelist decode; these are ISA-valid but unimplemented).
 UNSUPPORTED: dict[str, Instruction] = {
-    **_RV_M, "wfi": _RV_SYSTEM["wfi"], "fence.i": _RV_ZIFENCEI["fence.i"],
+    **_RV_M, "fence.i": _RV_ZIFENCEI["fence.i"],
 }
 
 # --- Ingrid control-signal encodings ---------------------------------------
@@ -169,7 +170,7 @@ BRANCH_OP = {
 SYSTEM_OP = {
     "None": 0, "Ecall": 1, "Ebreak": 2, "Mret": 3, "CsrReadWrite": 4,
     "CsrReadSet": 5, "CsrReadClear": 6, "CsrReadWriteImmediate": 7,
-    "CsrReadSetImmediate": 8, "CsrReadClearImmediate": 9,
+    "CsrReadSetImmediate": 8, "CsrReadClearImmediate": 9, "Wfi": 10,
 }
 
 # --- immediate formats (per the unprivileged spec) --------------------------
@@ -429,6 +430,10 @@ EXPECTED_CONTROL: dict[str, Expected] = {
                 sys="Ebreak"),
     "mret":   E("System", u1=False, u2=False, wr=False, imm=zero_immediate,
                 sys="Mret"),
+    # WFI (docs/19 section 5): no operands, no rd write; the core waits and
+    # wakes on a locally enabled pending interrupt.
+    "wfi":    E("System", u1=False, u2=False, wr=False, imm=zero_immediate,
+                sys="Wfi"),
     # CSR register forms: the flags describe the encoding (an rs1 operand is
     # present and a destination is written even when the field is x0); the
     # struct comment's x0 read/write suppression happens downstream.

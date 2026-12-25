@@ -377,6 +377,11 @@ def _firmware(
                                 if rv.hex_max_bytes is not None
                                 else []
                             ),
+                            *(
+                                ["--pad-words", str(rv.hex_pad_words)]
+                                if rv.hex_pad_words is not None
+                                else []
+                            ),
                         ]
                     ),
                     description=f"{rv.hex_format} initialization image {rv.hex}",

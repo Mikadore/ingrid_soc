@@ -30,6 +30,21 @@
 // FENCE (funct3=0) is a no-op with no bus traffic. The core issues at most one
 // Avalon command at a time and waits for its response, so all earlier commands
 // are accepted and responded to before later commands. FENCE.I is illegal.
+//
+// WFI is implemented per docs/19-hps-boot-handoff.md section 5: 0x10500073
+// decodes to SystemOp::Wfi. Executing WFI checks pc+4 like other
+// Execute-resolved instructions (cause 1, mtval=pc+4 when out of the 32-bit
+// physical range) and otherwise writes nothing, holds the PC, and enters the
+// Wait state. Wait issues no Avalon command in any cycle; it wakes when a
+// locally enabled interrupt is pending, (mie & mip) != 0, evaluated every
+// clock and NOT gated by mstatus.MIE. On wake with mstatus.MIE set the
+// interrupt is taken on that edge exactly like a FetchRequest-boundary trap,
+// but the boundary PC is pc+4 (WFI has completed): mepc = pc+4,
+// mcause = interrupt_cause, mtval = 0. On wake with mstatus.MIE clear the core
+// resumes at pc+4 with no trap and the pending interrupt stays pending. Reset
+// during Wait behaves like the existing reset. The wait is a plain stall (no
+// clock gating or power management), and mip has no edge captures, so
+// integration must hold interrupt levels (docs/18 section 6).
 mod alu;
 mod common;
 mod csr;
@@ -55,7 +70,11 @@ use ingrid_spade::memory_unit::{AvalonMasterMM, FetchRequest, DataRequest, ingri
 // in Execute. The registered operands and context stay stable through the data
 // transaction so addresses, store data, and access widths remain valid through
 // arbitrary waitrequest stalls and delayed/same-edge read responses.
-enum CoreState { FetchRequest, FetchResponse, Execute, Compute, DataRequest, DataResponse }
+// `Wait` is entered by WFI (after its Execute-side pc+4 range check) and holds
+// the core with no bus activity until (mie & mip) != 0, independent of
+// mstatus.MIE; see the WFI paragraph at the top. Existing variant indices are
+// kept (Wait is appended) because debug/probe tooling reads the state index.
+enum CoreState { FetchRequest, FetchResponse, Execute, Compute, DataRequest, DataResponse, Wait }
 
 // Execution context captured in Execute and consumed in Compute and in the
 // data-request states. `a`/`b` are the ALU operand mux outputs (PC or rs1;
@@ -101,10 +120,12 @@ entity ingrid_spade_core(
     // and response-dependent trap selection without forming a logic cycle:
     // the CSR outputs used here (illegal/pending/cause/read/mret_target) do not
     // depend on these trap inputs, while trap_target only depends on the
-    // resulting cause.
+    // resulting cause. trap_pc_value is pc for instruction-boundary traps and
+    // pc+4 for a WFI Wait wake trap (WFI completed).
     decl trap_taken;
     decl trap_cause_value;
     decl trap_tval_value;
+    decl trap_pc_value;
     decl mret_valid;
     decl csr_commit;
 
@@ -124,7 +145,12 @@ entity ingrid_spade_core(
         CoreState::Compute => (false, false, false, true, false, false),
         CoreState::DataRequest => (false, false, false, false, true, false),
         CoreState::DataResponse => (false, false, false, false, false, true),
+        // WFI wait: no bus/compute activity in any cycle; the wake condition
+        // is evaluated separately below.
+        CoreState::Wait => (false, false, false, false, false, false),
     };
+    // Wait is the WFI hold state; its wake rule is evaluated every cycle.
+    let waiting = match state { CoreState::Wait => true, _ => false };
     // The fetched instruction remains registered until its operation completes.
     let decoded = DecodedInstruction::decode(instruction);
     let (rs1, rs2, dbg_read) = inst regfile::regfile::<64>(clk:, rst:, rs1: decoded.rs1, rs2: decoded.rs2, dbg: dbg_addr, wr: writeback);
@@ -169,6 +195,8 @@ entity ingrid_spade_core(
     let is_mret_op = match decoded.system_op { SystemOp::Mret => true, _ => false };
     let is_ecall_op = match decoded.system_op { SystemOp::Ecall => true, _ => false };
     let is_ebreak_op = match decoded.system_op { SystemOp::Ebreak => true, _ => false };
+    // WFI resolves in Execute (pc+4 range check, then Wait); no Compute cycle.
+    let is_wfi_op = match decoded.system_op { SystemOp::Wfi => true, _ => false };
 
     // Combinational CSR query in Execute for decoded CSR instructions. It has
     // no state effect; csr_commit is asserted only for a successful commit.
@@ -186,7 +214,7 @@ entity ingrid_spade_core(
         csr_rd: decoded.rd,
         trap_valid: trap_taken,
         trap_cause: trap_cause_value,
-        trap_pc: pc,
+        trap_pc: trap_pc_value,
         trap_tval: trap_tval_value,
         mret_valid: mret_valid,
         irq_software: irq_software,
@@ -278,13 +306,17 @@ entity ingrid_spade_core(
     // FetchResponse: adapter fetch fault, consumed here with mepc=pc/mtval=pc.
     let fetch_response_trap = awaiting_fetch && !rst && fetch_done && fetch_fault;
 
-    // Execute: illegal > ECALL > EBREAK > MRET > CSR (illegal check before the
-    // CSR next-PC check). MRET target alignment precedes range.
+    // Execute: illegal > ECALL > EBREAK > MRET > CSR > WFI. The CSR illegal
+    // check precedes its next-PC check; MRET target alignment precedes range;
+    // WFI checks only the pc+4 range (cause 1, mtval=pc+4) before it may enter
+    // Wait, exactly like other Execute-resolved instructions.
     let mret_trap = executing && !rst && is_mret_op && !mret_target_ok;
     let csr_illegal = csr.csr_illegal;
     let csr_trap = executing && !rst && is_csr_op && (csr_illegal || !seq_ok);
+    let wfi_trap = executing && !rst && is_wfi_op && !seq_ok;
     let execute_trap = executing && !rst
-        && (is_illegal || is_ecall_op || is_ebreak_op || mret_trap || csr_trap);
+        && (is_illegal || is_ecall_op || is_ebreak_op || mret_trap || csr_trap
+            || wfi_trap);
     let execute_cause: uint<64> = if is_illegal {
         2u64
     } else if is_ecall_op {
@@ -295,6 +327,8 @@ entity ingrid_spade_core(
         if !mret_target_aligned { 0u64 } else { 1u64 }
     } else if is_csr_op {
         if csr_illegal { 2u64 } else { 1u64 }
+    } else if is_wfi_op {
+        1u64
     } else {
         0u64
     };
@@ -304,7 +338,7 @@ entity ingrid_spade_core(
         illegal_tval
     } else if is_mret_op {
         mret_target
-    } else if is_csr_op {
+    } else if is_csr_op || is_wfi_op {
         pc_plus_four
     } else {
         0u64
@@ -332,8 +366,20 @@ entity ingrid_spade_core(
     // 4 load / 6 store), consuming the fault response.
     let data_response_trap = awaiting_data && !rst && data_done && data_fault;
 
+    // Wait (WFI): wake when a locally enabled interrupt is pending, evaluated
+    // every clock and NOT gated by mstatus.MIE. csr.interrupt_pending is
+    // mstatus.MIE && (mie & mip): with MIE set the wake takes the interrupt on
+    // this edge exactly like a FetchRequest-boundary trap, except the boundary
+    // PC is pc+4 because WFI has completed; with MIE clear the core resumes at
+    // pc+4 with no trap and the pending interrupt stays pending for a later
+    // FetchRequest boundary. No Avalon command is issued from Wait, so the
+    // wake edge must not issue a fetch either (it only changes state/PC).
+    let wait_wake = waiting && !rst && ((csr.mie & csr.mip) != 0u64);
+    let wait_wake_trap = wait_wake && csr.interrupt_pending;
+
     let trap_taken = fetch_request_trap || fetch_response_trap || execute_trap
-        || compute_trap || data_request_trap || data_response_trap;
+        || compute_trap || data_request_trap || data_response_trap
+        || wait_wake_trap;
     let trap_cause_value: uint<64> = if fetch_request_trap {
         fetch_request_cause
     } else if fetch_response_trap {
@@ -346,6 +392,8 @@ entity ingrid_spade_core(
         if prepared.is_load { 5u64 } else { 7u64 }
     } else if data_response_trap {
         if prepared.is_load { 4u64 } else { 6u64 }
+    } else if wait_wake_trap {
+        csr.interrupt_cause
     } else {
         0u64
     };
@@ -361,9 +409,15 @@ entity ingrid_spade_core(
         alu.result
     } else if data_response_trap {
         alu.result
+    } else if wait_wake_trap {
+        // WFI wake interrupts have mtval=0 like FetchRequest-boundary ones.
+        0u64
     } else {
         0u64
     };
+    // Trap-entry boundary PC: only a Wait wake trap completed its instruction
+    // (WFI at pc, so the boundary is pc+4); all other sources use pc.
+    let trap_pc_value: uint<64> = if wait_wake_trap { pc_plus_four } else { pc };
 
     // Successful commit signals: only when the instruction does not trap and
     // is not suppressed by reset.
@@ -387,12 +441,15 @@ entity ingrid_spade_core(
             branch_taken,
         }
     } else { prepared };
-    // Trap entry has priority over MRET and CSR PC updates; successful MRET
-    // redirects to mepc; successful CSR advances pc+4; normal jumps/branches/
-    // ALU/FENCE complete in Compute; successful data access advances pc+4.
+    // Trap entry has priority over MRET and CSR PC updates; a WFI wake trap
+    // (trap_taken above) redirects to trap_target, while a wake with MIE clear
+    // resumes at pc+4 here; successful MRET redirects to mepc; successful CSR
+    // advances pc+4; normal jumps/branches/ALU/FENCE complete in Compute;
+    // successful data access advances pc+4.
     let next_pc = if trap_taken { csr.trap_target }
         else if mret_valid { mret_target }
         else if csr_commit { pc_plus_four }
+        else if wait_wake { pc_plus_four }
         else if computing && prepared.is_jump_or_jalr { target }
         else if computing && prepared.is_branch && prepared.branch_taken { target }
         else if computing && (prepared.is_alu || prepared.is_fence || prepared.is_branch) { pc_plus_four }
@@ -421,6 +478,9 @@ entity ingrid_spade_core(
         CoreState::Execute => if trap_taken { CoreState::FetchRequest }
             else if mret_valid { CoreState::FetchRequest }
             else if csr_commit { CoreState::FetchRequest }
+            // WFI commits nothing in Execute: hold PC and wait. A pc+4 range
+            // fault was selected above (trap_taken) instead of Wait.
+            else if is_wfi_op { CoreState::Wait }
             else { CoreState::Compute },
         CoreState::Compute => if trap_taken { CoreState::FetchRequest }
             else if prepared.is_load || prepared.is_store { CoreState::DataRequest }
@@ -431,6 +491,10 @@ entity ingrid_spade_core(
         CoreState::DataResponse => if trap_taken { CoreState::FetchRequest }
             else if data_done { CoreState::FetchRequest }
             else { CoreState::DataResponse },
+        // WFI wait: resume on any locally enabled pending interrupt; the trap
+        // case (mstatus.MIE set) is selected through wait_wake_trap above and
+        // uses the same FetchRequest destination, with no fetch in this cycle.
+        CoreState::Wait => if wait_wake { CoreState::FetchRequest } else { CoreState::Wait },
     };
     // Legacy status outputs stay inactive every cycle, including reset and
     // while handling traps; completion is the testbench mailbox convention.

@@ -25,6 +25,8 @@ as stated, never silently invented):
 - M/A/F/D/C extensions, `FENCE.I`, WFI, SRET, and every other encoding not
   already accepted by `src/decode.spade` (except that MRET and the six Zicsr
   encodings, already decoded as `System`/`SystemOp`, are now implemented);
+  **update:** WFI is now implemented too (docs/19 section 5, this document's
+  WFI exclusion is superseded there);
 - bus-error reporting: Avalon-MM has no error response, so an interconnect
   decode/timeout error is not observable by the core;
 - a non-architectural halt instruction/CSR. No instruction exists whose

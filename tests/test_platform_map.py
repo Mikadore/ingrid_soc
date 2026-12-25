@@ -208,6 +208,17 @@ class TestIntelHex:
         text = render_intel_hex(data, 8)
         assert ":020000040001F9" in text.splitlines()
 
+    def test_pad_words_extends_to_the_full_depth(self) -> None:
+        text = render_intel_hex(b"\x6f\x00\x00\x00", 8, pad_words=4)
+        lines = text.splitlines()
+        assert lines[0] == ":080000006F0000000000000089"
+        assert lines[1] == ":080001000000000000000000F7"
+        assert lines[2] == ":080002000000000000000000F6"
+        assert lines[3] == ":080003000000000000000000F5"
+        assert lines[4] == ":00000001FF"
+        with pytest.raises(ValueError):
+            render_intel_hex(b"\x6f" * 16, 8, pad_words=1)
+
     def test_readmemh_output_is_unchanged(self) -> None:
         text = render_readmemh(b"\x01\x02\x03\x04", 4, 0x80000000)
         assert text == "@80000000\n04030201\n"
