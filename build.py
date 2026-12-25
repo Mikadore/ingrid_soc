@@ -605,11 +605,13 @@ def project(root: Path) -> ProjectConfig:
             _P("sim/test/spade_core_harness.py"),
         ),
         # Per-test build inputs (Ninja inputs to the matching cocotb edge).
-        # The boot-slice integration bench loads the real linked images.
+        # The boot-slice integration bench loads the real linked images and
+        # reads the generated platform view for its layout constants.
         test_inputs=(
             ("test_ingrid_boot_slice", (
                 _P("build/sw/bootloader/bootloader.bin"),
                 _P("build/sw/payload/payload.bin"),
+                _P("build/generated/ingrid_platform.json"),
             )),
         ),
         # Opt-in vendor-IP suite: the saved GHRD system's dual-port on-chip

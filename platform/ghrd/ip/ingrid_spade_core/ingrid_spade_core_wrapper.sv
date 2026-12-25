@@ -13,9 +13,9 @@ module ingrid_spade_core_wrapper (
     input  logic        core_release,
 
     // Level interrupt inputs from the 50 MHz peripheral domain (mailbox
-    // doorbell on irq_ext; irq_timer is reserved for a future timer). They
+    // doorbell on irq; irq_timer is reserved for a future timer). They
     // are synchronized to the core clock here; see docs/19 section 4.4.
-    input  logic        irq_ext,
+    input  logic        irq,
     input  logic        irq_timer,
 
     input  logic        avm_waitrequest,
@@ -50,9 +50,9 @@ module ingrid_spade_core_wrapper (
     // Two-flop synchronizers for the peripheral-domain level IRQs. Quartus
     // synchronizer attributes mirror the release synchronizer above.
     (* altera_attribute = {"-name ADV_NETLIST_OPT_ALLOWED NEVER_ALLOW; -name SYNCHRONIZER_IDENTIFICATION FORCED; -name DONT_MERGE_REGISTER ON; -name PRESERVE_REGISTER ON"} *)
-    logic irq_ext_meta;
+    logic irq_meta;
     (* altera_attribute = {"-name DONT_MERGE_REGISTER ON; -name PRESERVE_REGISTER ON"} *)
-    logic irq_ext_sync;
+    logic irq_sync;
     (* altera_attribute = {"-name ADV_NETLIST_OPT_ALLOWED NEVER_ALLOW; -name SYNCHRONIZER_IDENTIFICATION FORCED; -name DONT_MERGE_REGISTER ON; -name PRESERVE_REGISTER ON"} *)
     logic irq_timer_meta;
     (* altera_attribute = {"-name DONT_MERGE_REGISTER ON; -name PRESERVE_REGISTER ON"} *)
@@ -68,8 +68,8 @@ module ingrid_spade_core_wrapper (
         if (rst) begin
             release_meta   <= 1'b0;
             release_sync   <= 1'b0;
-            irq_ext_meta   <= 1'b0;
-            irq_ext_sync   <= 1'b0;
+            irq_meta   <= 1'b0;
+            irq_sync   <= 1'b0;
             irq_timer_meta <= 1'b0;
             irq_timer_sync <= 1'b0;
             status_halt_q  <= 1'b0;
@@ -79,8 +79,8 @@ module ingrid_spade_core_wrapper (
             release_meta <= core_release;
             release_sync <= release_meta;
 
-            irq_ext_meta   <= irq_ext;
-            irq_ext_sync   <= irq_ext_meta;
+            irq_meta   <= irq;
+            irq_sync   <= irq_meta;
             irq_timer_meta <= irq_timer;
             irq_timer_sync <= irq_timer_meta;
 
@@ -105,7 +105,7 @@ module ingrid_spade_core_wrapper (
         .avm_readdatavalid (avm_readdatavalid),
         .irq_software      (1'b0),
         .irq_timer         (irq_timer_sync),
-        .irq_external      (irq_ext_sync),
+        .irq_external      (irq_sync),
         .dbg_addr          (dbg_addr),
         .avm_address       (avm_address),
         .avm_read          (avm_read),

@@ -79,15 +79,17 @@ proc elaborate {} {
     # Level IRQ to the core wrapper (synchronized there).
     add_interface irq conduit end
     set_interface_property irq ENABLED true
-    add_interface_port irq irq Output 1
-
-    add_fileset QUARTUS_SYNTH QUARTUS_SYNTH "" ""
-    set_fileset_property QUARTUS_SYNTH TOP_LEVEL ingrid_mailbox
-    add_fileset_file ingrid_mbox_map_pkg.sv SYSTEM_VERILOG PATH ingrid_mbox_map_pkg.sv
-    add_fileset_file ingrid_mailbox.sv SYSTEM_VERILOG PATH ingrid_mailbox.sv
-
-    add_fileset SIM_VERILOG SIM_VERILOG "" ""
-    set_fileset_property SIM_VERILOG TOP_LEVEL ingrid_mailbox
-    add_fileset_file ingrid_mbox_map_pkg.sv SYSTEM_VERILOG PATH ingrid_mbox_map_pkg.sv
-    add_fileset_file ingrid_mailbox.sv SYSTEM_VERILOG PATH ingrid_mailbox.sv
+    add_interface_port irq irq irq Output 1
 }
+
+# Filesets are declared at module scope (Platform Designer rejects
+# add_fileset during the elaboration callback).
+add_fileset QUARTUS_SYNTH QUARTUS_SYNTH "" ""
+set_fileset_property QUARTUS_SYNTH TOP_LEVEL ingrid_mailbox
+add_fileset_file ingrid_mbox_map_pkg.sv SYSTEM_VERILOG PATH ingrid_mbox_map_pkg.sv
+add_fileset_file ingrid_mailbox.sv SYSTEM_VERILOG PATH ingrid_mailbox.sv
+
+add_fileset SIM_VERILOG SIM_VERILOG "" ""
+set_fileset_property SIM_VERILOG TOP_LEVEL ingrid_mailbox
+add_fileset_file ingrid_mbox_map_pkg.sv SYSTEM_VERILOG PATH ingrid_mbox_map_pkg.sv
+add_fileset_file ingrid_mailbox.sv SYSTEM_VERILOG PATH ingrid_mailbox.sv

@@ -122,7 +122,7 @@ HANDOFF record (little-endian u64 fields, at `HANDOFF_BASE`, 64 bytes):
 | Component clock/reset | `clk_0` 50 MHz / `clk_0.clk_reset` (single domain) |
 | Core view `s0` | 64-bit data, word-addressed, 16 words, base `0x20000` in the core byte space, shared with `onchip_memory2_0.s2` on the core's single Avalon master |
 | HPS view `s1` | 32-bit data, byte-addressed (`SYMBOLS`), span 0x100, lightweight bridge offset `0x8000` → HPS physical `0xFF208000` |
-| IRQ | level output `irq` = pending, wired to the core component conduit and synchronized (2FF) into the core clock domain inside the wrapper; delivered as `irq_external` (machine external, cause 11) |
+| IRQ | level output `irq` = pending, wired by a name-matching conduit to the core component's `irq` input (the `irq_timer` input is present on the component and reserved for a future timer; it is unconnected), synchronized (2FF) into the core clock domain inside the wrapper; delivered as `irq_external` (machine external, cause 11) |
 | HPS IRQ | **not implemented**: no `f2h_irq` connection; polling is the contract. Extension point in §11 |
 
 The core's 64-bit view crosses the existing 40 MHz→50 MHz handshake crossing
@@ -332,7 +332,10 @@ up its own trap path; the demo payload spins after writing its result.
   address = word index, image zero-padded to a whole word. This format was
   verified against the file `qsys-generate` writes for this exact
   `initMemContent=true` configuration (`:08<0000>00<16 hex digits>CC`
-  records, word-index addresses, EOF record).
+  records, word-index addresses, EOF record). The same conversion enforces
+  the linked-image region limit (`--max-bytes`: 0x4000 for the bootloader,
+  0x18000 for the payload), so an oversized image fails the build instead of
+  silently overwriting adjacent state.
 - The GHRD build enables `initMemContent` on `onchip_memory2_0`. Because
   `qsys-generate` rewrites the auto-named file
   `build/ghrd/soc_system/synthesis/submodules/soc_system_onchip_memory2_0.hex`
@@ -412,11 +415,11 @@ doorbell.
 
 | Workstream | Owns |
 |---|---|
-| Orchestrator | `build.py`, `pybuild/`, `docs/`, `platform/ghrd/soc_system.qsys`, `platform/ghrd/DE10_NANO_SoC_GHRD.*`, `platform/ghrd/ip/ingrid_spade_core/*`, `sim/bringup/ingrid_boot_slice_sim.sv`, `tests/`, `Bender.yml` |
-| WFI (core) | `src/common.spade`, `src/decode.spade`, `src/main.spade`, `sim/test/test_ingrid_spade_wfi.py` |
-| Mailbox | `platform/ghrd/ip/ingrid_mailbox/*`, `sim/test/test_ingrid_mailbox.py` |
+| Orchestrator | `build.py`, `pybuild/`, `docs/`, `platform/ghrd/soc_system.qsys`, `platform/ghrd/DE10_NANO_SoC_GHRD.*`, `platform/ghrd/ip/ingrid_spade_core/*`, `platform/ghrd/ip/ingrid_mailbox/ingrid_mailbox_hw.tcl`, `sim/bringup/ingrid_boot_slice_sim.sv`, `tests/`, `Bender.yml` |
+| WFI (core) | `src/common.spade`, `src/decode.spade`, `src/main.spade`, `sim/test/test_ingrid_spade_wfi.py`, plus the WFI regression updates in `sim/test/test_ingrid_spade_traps.py` and `sim/test/test_spade_decode.py` |
+| Mailbox | `platform/ghrd/ip/ingrid_mailbox/ingrid_mailbox.sv`, `platform/ghrd/ip/ingrid_mailbox/README.md`, `sim/test/test_ingrid_mailbox.py` |
 | Firmware | `sw/bootloader/*`, `sw/payload/*` |
-| Zig | `hps/*.zig` |
+| Zig | `hps/ingrid.zig`, `hps/main.zig` |
 
 Interface changes are negotiated through this document first; dependent code
 is not changed until the contract is updated.
