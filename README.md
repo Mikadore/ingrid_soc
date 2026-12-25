@@ -22,11 +22,13 @@ Terasic DE10-Nano (Cyclone V SoC, 5CSEBA6U23I7).
   operation and context) and its post-fit Fmax measurement: 44.78 →
   54.10 MHz on the core clock at one extra execute cycle per implemented
   instruction.
-- [HPS boot handoff contract](docs/19-hps-boot-handoff.md) and its
-  [delivery/evidence report](docs/20-hps-boot-evidence.md) document the
-  HPS-controlled boot milestone: the Quartus-initialized RV64 bootloader,
-  genuine WFI, the shadow-latching `ingrid_mailbox` doorbell peripheral, the
-  bootloader/handoff contract, and the reusable Zig boot library/playground.
+- [HPS boot handoff contract](docs/19-hps-boot-handoff.md), its
+  [delivery/evidence report](docs/20-hps-boot-evidence.md), and the
+  [DE10-Nano bring-up status report](docs/21-de10-nano-bringup-status.md)
+  document the HPS-controlled boot milestone: the Quartus-initialized RV64
+  bootloader, genuine WFI, the shadow-latching `ingrid_mailbox` doorbell
+  peripheral, the bootloader/handoff contract, the reusable Zig boot
+  library/playground, and the first board bring-up results.
 - [HPS userspace component](hps/README.md) documents the Zig UIO library/CLI,
   GHRD shared BRAM binding, mailbox/boot commands, and manual board-test
   steps.
