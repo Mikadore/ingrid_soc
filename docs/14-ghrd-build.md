@@ -229,7 +229,7 @@ FPGA manager, so `/sys/class/fpga_manager/fpga0/state` still reports
 the bridge enable is volatile. After a reset or power cycle, reload and
 re-enable may be necessary. The current CLI uses fixed addresses for the
 reviewed GHRD and accesses `/dev/mem`; it is a one-shot bring-up path, not the
-runtime lifecycle manager. The planned HPS-side Zig daemon will own FPGA and
+runtime lifecycle manager. The planned Rust HPS lifecycle owner will own FPGA and
 bridge lifecycle, with systemd available to supervise it. This smoke result
 does not verify the Ingrid CPU, shared RAM, or an Ingrid-owned Platform
 Designer system.
@@ -238,7 +238,7 @@ Designer system.
 
 The confirmed `onchip_memory2_0.s1` window `0x00020000–0x0003ffff` behind
 `mm_bridge_0.m0` translates to HPS physical `0xff220000–0xff23ffff`
-(128 KiB). `hps/uio.zig` provides sysfs discovery, map-offset-aware mapping,
+(128 KiB). The Rust `hps/ingrid-hps` library provides sysfs discovery, map-offset-aware mapping,
 bounds/alignment-checked explicit 32-bit MMIO (with 64-bit helpers as two
 ordered 32-bit accesses), and cleanup. `ingrid-hps bram info/read/write/fill`
 provides explicit BRAM commands. `image/kernel-de10-nano-uio-bram.patch` adds

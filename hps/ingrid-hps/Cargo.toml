@@ -1,0 +1,11 @@
+[package]
+name = "ingrid-hps"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+description = "Reusable Ingrid HPS/FPGA boundary library"
+
+[dependencies]
+libc = "0.2.192"
+tracing = "0.1.44"

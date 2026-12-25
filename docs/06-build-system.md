@@ -76,7 +76,7 @@ uv run ingrid test-hardware   # planned; reports blockers, does nothing
     standard Cocotb runner. This checks the Spade-to-Verilog-to-Cocotb path
     and the Avalon-MM host ports on the idle shell. It stays separate from
     `smoke` until there is a real core.
-  - `hps` — native Zig HPS CLI fixture tests.
+  - `hps` — Rust HPS workspace compile check (`test-hps-rust`).
   - `all` (default) — lint + smoke + sw + hps.
 - `sources fetch` is the **only** place sources are downloaded, always as
   pinned immutable refs (tags/commits; branch refs are refused by the
@@ -94,7 +94,7 @@ Resolution order (first hit wins), centralized in
 4. `ingrid.toml` / `ingrid.local.toml` `[tools]` overrides
    (`<tool-id> = "/path"`; unknown ids are rejected loudly),
 5. repository-local toolchains (`toolchain/riscv-none-elf-gcc-*/`,
-   `toolchain/zig-*/`) and build outputs (Bender at
+   `toolchain/zig-*/` for firmware) and build outputs (Bender at
    `build/tools/bender/bin/bender`, Swim at `build/tools/swim/bin/swim`;
    U-Boot host tools at
    `build/src/u-boot/tools/mkimage`),
@@ -178,7 +178,7 @@ optional for every target** — the documented flow does not require them.
   `ingrid graph` / the build commands.
 - Default Ninja targets: the ready group aliases (`soc`, `firmware`, `hps`).
 
-Aliases: `soc`, `firmware`, `hps`, `hello`, `test-hps-zig`, `lint`,
+Aliases: `soc`, `firmware`, `hps`, `hello`, `test-hps-rust`, `lint`,
 `quartus-project`, `bitstream`, `rbf`, `test-smoke-verilator`,
 `test-smoke-questa`, `test-sw`, `register-map`.
 
@@ -404,8 +404,8 @@ Zig 0.17.1 (repo-local) was evaluated as the C cross toolchain for
 U-Boot/Linux.  Verdict (empirical, inside the pinned container):
 
 - sanity: `zig cc -target arm-linux-gnueabihf` compiles plain C to ARM
-  objects (verified); `zig build-exe` also builds the Zig-native HPS CLI
-  (`hps`, validated in v1).
+  objects (verified); the earlier `zig build-exe` HPS CLI build is superseded
+  by the Rust HPS workspace (docs/25).
 - U-Boot attempt with `CROSS_COMPILE` pointing at a `zig cc` wrapper:
   kbuild's arch/arm Makefile passes `-march=armv7-a`/`-msoft-float`/
   `-mgeneral-regs-only` style flags; zig cc (clang-based, Zig-native CPU
@@ -415,9 +415,10 @@ U-Boot/Linux.  Verdict (empirical, inside the pinned container):
   **Not viable for U-Boot or the kernel without a maintained
   flag-translation layer and upstream porting work** -- both trees are
   GCC/Clang-first.
-- Conclusion: `zig cc` stays available for the HPS userspace tooling
-  (Zig-native, `hps`); the Linux/U-Boot cross builds use the
-  container's Debian arm GCC 14.2.0.
+- Conclusion: `zig cc` remains validated for self-contained cross checks
+  (and Zig is used for soft-core firmware under `sw/`); the HPS userspace
+  tooling is now Rust under `hps/` (docs/25). The Linux/U-Boot cross builds
+  use the container's Debian arm GCC 14.2.0.
 
 ## Package layout
 

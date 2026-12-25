@@ -1,0 +1,17 @@
+[package]
+name = "ingrid-hps-cli"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+description = "Thin first client of the Ingrid HPS boundary library"
+
+[[bin]]
+name = "ingrid-hps"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.6", features = ["derive"] }
+tracing = "0.1.44"
+tracing-subscriber = "0.3.23"
+ingrid-hps = { path = "../ingrid-hps" }

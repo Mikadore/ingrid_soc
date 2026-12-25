@@ -1,0 +1,7 @@
+[workspace]
+resolver = "3"
+members = ["hps/ingrid-hps", "hps/cli"]
+default-members = ["hps/cli"]
+# Firmware runs on the FPGA soft core in Zig and is intentionally not a
+# Cargo member; `sw` is excluded so it can never be treated as a Rust crate.
+exclude = ["build", "sw"]

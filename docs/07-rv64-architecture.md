@@ -18,7 +18,8 @@ the intended RV64 contract, not an existing core.
 RV64I word operations work on the low 32 bits and sign-extend the result to
 XLEN. Normal RV64 shifts use six-bit shift amounts; word shifts use five bits.
 The RV32 bare-metal QEMU hello remains a build-system smoke program, while the
-HPS deploy utility remains Zig. Neither defines the core's ISA.
+HPS deploy utility is a Rust boundary library/CLI and soft-core firmware runs
+in Zig (see docs/25). Neither defines the core's ISA.
 
 The reference decoder covers the base RV64 integer arithmetic, control flow,
 loads/stores, and word instructions. FENCE is currently a no-op, SYSTEM

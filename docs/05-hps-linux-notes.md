@@ -14,7 +14,7 @@ de10-nano guide (checked live today — it is maintained, now referencing
 | FPGA fabric image | `.sof` → `.rbf` via `quartus_cpf` | **Yes** — always from the matching Quartus compile |
 | Platform Designer system | `qsys-script`/`qsys-generate` from Tcl in `platform/` | **Yes** — and its interface naming is what RTL must match |
 | IP simulation libs | `quartus/eda/sim_lib` compiled by Questa | **Yes** — recompile per Quartus version |
-| Userspace tooling (Zig) | `hps`, cross via Zig musl | **No** |
+| HPS userspace tooling (Rust) | `hps`, Cargo cross-build via static ARMv7 musl | **No** |
 
 Conclusion: the *only* things pinned to a Quartus release are the generated
 Platform Designer RTL/handoff, the fabric bitstream, and vendor sim libs.
@@ -83,18 +83,20 @@ the script survives kernel/U-Boot upgrades).
   second `uio_pdrv_genirq` node named `ingrid-mbox`, also without an
   interrupt. Its DT node is in `image/kernel-de10-nano-uio-mbox.patch`
   (kept separate from the BRAM patch so an existing BRAM-patched kernel
-  tree updates cleanly). `hps/ingrid.zig` is the reusable boot library built on
-  `hps/uio.zig` (staging/readback verification, mailbox request/status,
-  timeouts, handoff/result readers); `ingrid-hps mbox ...` and
-  `ingrid-hps boot run --payload FILE` exercise it. Both devices are
-  discovered by sysfs name; no `/dev/uioN` index is assumed.
-- `hps/uio.zig` is the reusable Zig library (discovery, sysfs-offset-aware map
-  planning, bounds/alignment checks, `/dev/uioN` mapping, explicit volatile
-  8/16/32/64-bit MMIO with ordered 32-bit 64-bit helpers and ARM `DMB SY`).
-  `ingrid-hps bram info/read/write/fill` exercise it against `ghrd-bram`.
+  tree updates cleanly). The Rust `ingrid-hps` library owns the reusable boot
+  boundary (staging/readback verification, mailbox request/status, timeouts,
+  handoff/result readers) behind one public API; `ingrid-hps mbox ...` and
+  `ingrid-hps boot run --payload FILE` are thin CLI clients built on it. Both
+  devices are discovered by sysfs name; no `/dev/uioN` index is assumed.
+- The Rust library's composable primitives provide discovery,
+  sysfs-offset-aware map planning, bounds/alignment checks, `/dev/uioN`
+  mapping, explicit volatile 8/16/32/64-bit MMIO with ordered 32-bit 64-bit
+  helpers and ARM `DMB SY` barriers. `ingrid-hps bram info/read/write/fill`
+  exercises it against `ghrd-bram`.
 - The pinned kernel's `uio_mmap_physical` applies `pgprot_noncached` for
   `UIO_MEM_PHYS` mappings (`build/src/linux/drivers/uio/uio.c`), which both
-  nodes use; the userspace library additionally orders MMIO with `dmb sy`.
+  nodes use; the Rust library additionally orders MMIO with explicit memory
+  barriers.
 - Interrupt wait/source-clear/rearm (`read()`/epoll on the UIO fd) is not
   implemented yet; it needs a confirmed fabric-to-HPS IRQ assignment and DT
   binding. The mailbox → `hps_0.f2h_irq0` wiring and the DT `interrupts`
@@ -114,22 +116,25 @@ ext4 rootfs.  U-Boot env sits at card offset 0x4400 (defconfig
 `build.py`; the build is
 `uv run ingrid build sd-image` (docs/06).
 
-## Zig cross-compilation (validated)
+## Rust Cortex-A9 cross-compilation (validated)
 
-`toolchain/zig-0.17.1` cross-compiles to `arm-linux-gnueabihf -mcpu cortex_a9`
-with statically-linked musl output, no external sysroot
-(`uv run ingrid build hps`). Zig 0.17 std API is Io-based; HPS userspace
-code is written against that API.
+Rust 1.96 stable cross-builds the HPS workspace to
+`armv7-unknown-linux-musleabihf` (Cortex-A9, statically linked ARM EABI5)
+using the target's self-contained musl CRT/libc and `rust-lld`; no external
+ARM sysroot is required (`uv run ingrid build hps`). Zig 0.17.1 remains the
+FPGA soft-core firmware toolchain (`sw/`), not HPS userspace tooling. See
+`docs/25-hps-firmware-migration-baseline.md` for the agreed supersession of
+the legacy Zig-HPS tooling.
 
 ## HPS command-line tool (implemented, host-tested)
 
-`hps/main.zig` and the reusable `hps/uio.zig` library build one
-`ingrid-hps` executable through the typed Python/Ninja build system. The tool
-provides UIO discovery, dry-run planning, and the GHRD BRAM playground
-(`bram info/read/write/fill`) using `/dev/uioN`; it does not program an FPGA
-or handle interrupts. It discovers UIO devices through sysfs instead of
-assuming `/dev/uio0`. `--dev-root` / `INGRID_DEV_ROOT` adds a fixture override
-alongside `--sysfs-root`.
+The Rust `hps/cli` binary is built by Cargo through the typed Python/Ninja
+build system and links the reusable `hps/ingrid-hps` library. The tool
+provides UIO discovery, dry-run planning, BRAM and mailbox inspection/boot
+commands using `/dev/uioN`; it does not program an FPGA or handle interrupts.
+It discovers UIO devices through sysfs instead of assuming `/dev/uio0`.
+`--dev-root` / `INGRID_DEV_ROOT` adds a fixture override alongside
+`--sysfs-root`.
 
 Commands (see `hps/README.md` for the library API and board steps):
 
@@ -193,11 +198,12 @@ Behavior:
   (default `/sys`). The tool never assumes a physical address, IRQ number, or
   board-specific device name; everything shown is read from sysfs.
 
-Build and tests (`toolchain/install-zig.sh` vendors Zig first):
+Build and compile checks (`toolchain/install-rust.sh` installs Rust and the
+ARM musl target first):
 
 ```console
-$ uv run ingrid test hps               # native fixture tests
-$ uv run ingrid build hps              # arm-linux-gnueabihf cross build
+$ uv run ingrid test hps               # Rust workspace compile check
+$ uv run ingrid build hps              # ARM Cortex-A9 static cross-build
 $ build/hps/ingrid-hps --help
 ```
 
@@ -244,5 +250,5 @@ Default-credentials cheat sheet for the common DE10-Nano SD images:
 | Generic Arch Linux ARM | `alarm` / `alarm` |
 
 Upgrade path for our architecture (FPGA-manager overlays, modern kernel,
-configfs, Zig userspace) is the zangman Debian/Arch image or our own build —
-see the kernel/FPGA-manager sections above.
+configfs, Rust HPS userspace) is the zangman Debian/Arch image or our own
+build — see the kernel/FPGA-manager sections above.

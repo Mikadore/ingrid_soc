@@ -17,7 +17,7 @@ swim.toml / swim.lock    the root Swim project: pinned Spade compiler revision
 src/                     Spade sources (Swim expects src/main.spade; every
                          subdirectory there would be a Spade module)
 src/main.spade           inactive Avalon-MM interface shell (docs/12)
-hps/                     standalone Zig HPS userspace CLI component
+hps/                     Rust library + thin CLI for the Ingrid HPS boundary (Cargo workspace)
 rtl/                     project SystemVerilog
   ingrid/                  historical RV64 reference components and tests
                            (see rtl/ingrid/README.md); not the new core
@@ -54,14 +54,15 @@ Ninja graph:
 uv sync                          # python env (uv): cocotb 2.0.1, typer, rich
 toolchain/install-bender.sh      # pinned Bender in ignored build/tools/
 toolchain/install-swim.sh        # pinned Swim in ignored build/tools/
-toolchain/install-zig.sh         # pinned Zig HPS toolchain
+toolchain/install-zig.sh         # pinned Zig firmware toolchain (soft core)
+toolchain/install-rust.sh        # Rust + ARM Cortex-A9 musl target for HPS library/CLI
 uv run ingrid doctor             # per-target dependency report (versions, paths, blockers)
-uv run ingrid test               # lint + cocotb + QEMU + HPS CLI tests
+uv run ingrid test               # lint + cocotb + QEMU + HPS compile check
 uv run ingrid test spade         # Cocotb smoke of the generated Spade shell
 uv run ingrid test smoke --sim questa   # cocotb tests under licensed Questa-Altera Starter
-uv run ingrid build firmware     # RV32 hello (elf/dis/bin/hex)
-uv run ingrid build hps          # standalone Zig CLI cross-build for the HPS
-uv run ingrid test hps           # native Zig fixture tests
+uv run ingrid build firmware     # Zig soft-core firmware build
+uv run ingrid build hps          # Rust HPS library/CLI ARM Cortex-A9 cross-build
+uv run ingrid test hps           # Rust HPS workspace compile check
 uv run ingrid build soc          # headless Quartus compile -> SOF -> RBF
 ```
 
@@ -154,13 +155,14 @@ Key points relevant to our architecture:
   - Independent: U-Boot (upstream `v2026.07` works), Linux kernel
     (5.15+ has the FPGA manager/bridge drivers for Cyclone V; newer is fine),
     device tree overlays, userspace tooling (UIO for MMIO, `uio_pdrv_genirq`
-    + interrupt handling for f2h IRQs), Zig userspace (cross-build with
-    `uv run ingrid build hps`; musl bundled).
+    + interrupt handling for f2h IRQs), Rust HPS library/CLI (cross-build with
+    `uv run ingrid build hps`; static musl bundled).
 - **MMIO/interrupts from userspace**: UIO (`uio_pdrv_genirq`) can bind to a
   confirmed FPGA-region device-tree node; confirmed FPGA→HPS lines can then
-  appear as UIO IRQs. The current Zig CLI only discovers devices and prints a
-  dry-run map plan. Register access and IRQ handling await the HPS address,
-  interrupt, and device-tree contracts.
+  appear as UIO IRQs. The Rust boundary library discovers devices, plans maps,
+  exposes BRAM/mailbox/boot primitives, and hides the Linux adapters behind
+  one API. Register access is implemented for the reviewed GHRD; confirmed
+  IRQ handling still awaits the HPS address/interrupt/device-tree contract.
 
 ## JTAG / USB-Blaster II bring-up (verified on hardware 2026-12-19)
 

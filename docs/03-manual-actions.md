@@ -105,7 +105,8 @@ for Lite.
 - cocotb 2.0.1 / cocotbext-axi 0.1.28 — installed (`uv sync`). ✅
 - xPack riscv-none-elf-gcc 15.2.0-1 — installed (`toolchain/`). ✅
 - QEMU riscv32 10.2.2 — installed (brew). ✅
-- Zig 0.17.1 — installed (`toolchain/install-zig.sh`). ✅
+- Zig 0.17.1 — installed (`toolchain/install-zig.sh`); FPGA soft-core firmware toolchain (docs/25). ✅
+- Rust + ARM Cortex-A9 musl target — installed (`toolchain/install-rust.sh`); HPS boundary library/CLI cross-build. ✅
 - `mkimage` — **missing**; install Fedora `uboot-tools` (or build the
   fetched U-Boot host tools). Policy: never copy it into the SoC EDS
   install tree (`~/intelFPGA/20.1/embedded` on this host is missing its

@@ -395,7 +395,7 @@ class BootSliceBench:
         raise AssertionError("payload result magic never appeared")
 
     async def submit(self, entry: int, img_base: int, img_len: int, seq: int, cmd: int = CMD_BOOT) -> None:
-        """Stage + verify + ring, mirroring the Zig library's ordering."""
+        """Stage + verify + ring, mirroring the HPS boundary library's ordering."""
         await self.mbox.write64(MBOX["ENTRY_PC"], entry)
         await self.mbox.write64(MBOX["IMG_BASE"], img_base)
         await self.mbox.write64(MBOX["IMG_LEN"], img_len)

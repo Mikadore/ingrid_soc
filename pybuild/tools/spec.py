@@ -324,9 +324,9 @@ SPECS: dict[ToolId, ToolSpec] = {
         ToolSpec(
             id=ToolId.RISCV_NONE_ELF_GCC,
             exe="riscv-none-elf-gcc",
-            description="xPack RISC-V GCC -- bare-metal RV32I firmware",
+            description="xPack RISC-V GCC -- legacy RV32/RV64 C/assembly firmware toolchain",
             version_args=("--version",),
-            required_by=_reqs(((TargetId.FIRMWARE, _R),)),
+            required_by=_reqs(((TargetId.FIRMWARE, _O),)),
             repo_globs=("toolchain/riscv-none-elf-gcc-*/bin/riscv-none-elf-gcc",),
             missing_hint=(
                 "Install the pinned xPack toolchain into toolchain/ "
@@ -344,9 +344,9 @@ SPECS: dict[ToolId, ToolSpec] = {
         ToolSpec(
             id=ToolId.ZIG,
             exe="zig",
-            description="Zig -- HPS (Cortex-A9) userspace cross toolchain",
+            description="Zig -- FPGA soft-core firmware toolchain",
             version_args=("version",),
-            required_by=_reqs(((TargetId.HPS, _R),)),
+            required_by=_reqs(((TargetId.FIRMWARE, _R),)),
             repo_globs=("toolchain/zig-*/zig",),
             missing_hint="Run toolchain/install-zig.sh (pinned Zig 0.17.1).",
         ),
@@ -354,15 +354,14 @@ SPECS: dict[ToolId, ToolSpec] = {
             id=ToolId.CARGO,
             exe="cargo",
             description=(
-                "Cargo (rustup proxy) -- pinned nightly Rust RV64I payload "
-                "with rust-src/build-std"
+                "Cargo (rustup proxy) -- Rust HPS library/CLI workspace and "
+                "ARM Cortex-A9 cross-build"
             ),
             version_args=("--version",),
-            required_by=_reqs(((TargetId.FIRMWARE, _R),)),
+            required_by=_reqs(((TargetId.HPS, _R),)),
             missing_hint=(
-                "Install rustup and run toolchain/install-rust.sh "
-                "(pinned nightly-2026-12-24 + rust-src; see "
-                "sw/rust-payload/README.md)."
+                "Install Rust via rustup and run toolchain/install-rust.sh "
+                "(adds armv7-unknown-linux-musleabihf); see hps/README.md."
             ),
         ),
         # --- Linux / SD-image toolchain --------------------------------------

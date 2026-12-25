@@ -2,8 +2,9 @@
 
 pybuild provides the schema and its validation; the actual values live in the
 root ``build.py`` (``ProjectConfig.platform_map``) and are rendered by
-``pybuild.mapgen`` into the firmware C header, the linker-script fragment, the
-HPS Zig module, the mailbox SystemVerilog package, and a JSON view.  This is
+``pybuild.mapgen`` into the firmware C header, the linker-script fragment,
+the HPS Rust constants module, the Zig firmware constants module, the
+mailbox SystemVerilog package, and a JSON view.  This is
 the single authoritative description; see docs/19-hps-boot-handoff.md.
 """
 

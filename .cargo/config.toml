@@ -1,0 +1,15 @@
+# Cargo output stays under the repo's documented build/ directory.
+[build]
+target-dir = "build/cargo"
+
+# Cross-build for the DE10-Nano HPS ARM Cortex-A9 (armv7-A) using the Rust
+# toolchain's static musl target plus the bundled rust-lld linker. Rustup's
+# `armv7-unknown-linux-musleabihf` target includes the self-contained musl CRT
+# and libc; no external ARM sysroot is required.
+[target.armv7-unknown-linux-musleabihf]
+linker = "rust-lld"
+rustflags = [
+  "-C", "link-arg=-m",
+  "-C", "link-arg=armelf_linux_eabi",
+  "-C", "target-cpu=cortex-a9",
+]

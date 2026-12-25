@@ -562,25 +562,35 @@ class TestRealNinjaParsesIt:
         assert proc.returncode == 0, proc.stderr
         assert "riscv-none-elf-gcc" in proc.stdout
 
-    def test_hps_build_and_test_track_imported_zig_sources(self, fake_repo: Path, tool_env) -> None:
+    def test_hps_build_and_test_track_rust_sources(self, fake_repo: Path, tool_env) -> None:
         project = load_project(fake_repo)
         result = graph_gen.generate(project, _inv(fake_repo, tool_env))
         content = result.content
         build_line = next(
             ln for ln in content.splitlines()
-            if ln.startswith("build build/hps/ingrid-hps: ZIG_BUILD_EXE")
+            if ln.startswith("build build/hps/ingrid-hps: CARGO_BUILD")
         )
-        assert "hps/main.zig" in build_line
-        assert "hps/uio.zig" in build_line
-        assert "hps/ingrid.zig" in build_line
-        assert "build/generated/ingrid_platform.zig" in build_line
+        for source in (
+            "Cargo.toml",
+            "Cargo.lock",
+            "hps/ingrid-hps/Cargo.toml",
+            "hps/ingrid-hps/src/lib.rs",
+            "hps/cli/Cargo.toml",
+            "hps/cli/src/main.rs",
+            ".cargo/config.toml",
+            "build/generated/ingrid_platform.rs",
+        ):
+            assert source in build_line, source
         test_line = next(
             ln for ln in content.splitlines()
-            if ln.startswith("build build/test/hps-zig.stamp: ZIG_TEST")
+            if ln.startswith("build build/test/hps-rust.stamp: CARGO_CHECK")
         )
-        assert "hps/main.zig" in test_line
-        assert "hps/uio.zig" in test_line
-        assert "build/generated/ingrid_platform.zig" in test_line
+        for source in (
+            "Cargo.toml",
+            "hps/ingrid-hps/src/lib.rs",
+            "build/generated/ingrid_platform.rs",
+        ):
+            assert source in test_line, source
 
     def test_ninja_dry_run_of_hps_cli(self, fake_repo: Path, fake_bin: Path, fake_home: Path) -> None:
         """The HPS tool is a standalone Ninja build target."""
@@ -601,8 +611,8 @@ class TestRealNinjaParsesIt:
             env={**env},
         )
         assert proc.returncode == 0, proc.stderr
-        assert "-Mroot=hps/main.zig" in proc.stdout
-        assert "-Mplatform=build/generated/ingrid_platform.zig" in proc.stdout
+        assert "cargo build --release --locked" in proc.stdout
+        assert "--target armv7-unknown-linux-musleabihf" in proc.stdout
         assert "build/hps/ingrid-hps" in proc.stdout
 
 

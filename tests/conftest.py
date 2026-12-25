@@ -105,9 +105,31 @@ def fake_repo(tmp_path: Path) -> Path:
         _touch(root / "sw" / "rust-payload" / name)
     _touch(root / "sw" / "tools" / "bin2hex.py", "#!/usr/bin/env python3\n")
     _touch(root / "sw" / "tools" / "check_rv64i.py", "#!/usr/bin/env python3\n")
-    _touch(root / "hps" / "main.zig")
-    _touch(root / "hps" / "uio.zig")
-    _touch(root / "hps" / "ingrid.zig")
+    # Rust HPS workspace (root manifest/lock + explicit library/CLI sources).
+    for path in (
+        "Cargo.toml",
+        "Cargo.lock",
+        ".cargo/config.toml",
+        "hps/ingrid-hps/Cargo.toml",
+        "hps/ingrid-hps/src/config.rs",
+        "hps/ingrid-hps/src/error.rs",
+        "hps/ingrid-hps/src/ghrd.rs",
+        "hps/ingrid-hps/src/hps.rs",
+        "hps/ingrid-hps/src/lib.rs",
+        "hps/ingrid-hps/src/linux/dev_mem.rs",
+        "hps/ingrid-hps/src/linux/fpga_manager.rs",
+        "hps/ingrid-hps/src/linux/mod.rs",
+        "hps/ingrid-hps/src/linux/uio.rs",
+        "hps/ingrid-hps/src/mapping.rs",
+        "hps/ingrid-hps/src/mmio.rs",
+        "hps/ingrid-hps/src/protocol/boot.rs",
+        "hps/ingrid-hps/src/protocol/bram.rs",
+        "hps/ingrid-hps/src/protocol/mailbox.rs",
+        "hps/ingrid-hps/src/protocol/mod.rs",
+        "hps/cli/Cargo.toml",
+        "hps/cli/src/main.rs",
+    ):
+        _touch(root / path)
     # pybuild sources the map/render edges list as explicit inputs; the
     # fixture mirrors the layout so Ninja can resolve them.
     _touch(root / "pybuild" / "mapgen.py", "# fixture\n")

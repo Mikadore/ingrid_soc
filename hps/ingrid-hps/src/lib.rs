@@ -1,0 +1,38 @@
+//! Reusable Ingrid HPS/FPGA boundary library.
+//!
+//! One coherent public API spans hardware primitives (`Mmio`, map planning,
+//! GHRD bridge/reset primitives) and composable protocols (`Mailbox`, `Bram`,
+//! boot sequencing). Linux mechanisms (UIO discovery/mmap, `/dev/mem`,
+//! FPGA-manager/overlay detection, bridge controls/resets) stay behind this API.
+//! The CLI is a thin first client of the facade and protocol types.
+
+pub mod config;
+pub mod error;
+pub mod ghrd;
+pub mod hps;
+mod linux;
+pub mod mapping;
+pub mod mmio;
+#[path = "../../../build/generated/ingrid_platform.rs"]
+pub mod platform;
+pub mod protocol;
+
+pub use config::{
+    BoundaryConfig, DEFAULT_DEV_MEM, DEFAULT_DEV_ROOT, DEFAULT_SYSFS_ROOT, ENV_DEV_MEM,
+    ENV_DEV_ROOT, ENV_SYSFS_ROOT,
+};
+pub use error::{AccessError, HpsError};
+pub use ghrd::{
+    BridgeEnableOutcome, BridgeStatus, CoreControlState, GhrdHardware, LedReadback, SysIdInfo,
+};
+pub use hps::{
+    BootRunOptions, BootRunOutcome, BramFillResult, BramInfo, BramSample, BramSelector,
+    BramWriteResult, FpgaManagerInfo, GhrdStatusOutcome, IngridHps, MboxInfo, MboxStatus,
+    ResultEvidence, SysIdOutcome, UioPlanInfo,
+};
+pub use mapping::{mmap_file_offset_for_map, plan_map, MapPlan, UioDevice, UioMap};
+pub use mmio::{AccessWidth, Mmio};
+pub use protocol::{
+    boot_reason_name, boot_execute, handoff_state_name, BootOptions, Bram, Caps, CoreResult,
+    CoreStatus, Handoff, IrqStatus, Mailbox, ResultArea,
+};
