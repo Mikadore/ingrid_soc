@@ -375,6 +375,7 @@ class LinuxFlowConfig:
     kernel_source_patch: PurePosixPath
     kernel_serial_patch: PurePosixPath
     kernel_uio_patch: PurePosixPath
+    kernel_uio_mbox_patch: PurePosixPath
     kernel_dtb: str  # kernel-built name
     uboot_build_dir: PurePosixPath
     kernel_build_dir: PurePosixPath

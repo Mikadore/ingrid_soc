@@ -1,42 +1,28 @@
 From: Ingrid SoC project
-Subject: arm: dts: bind the GHRD shared BRAM and boot mailbox to uio_pdrv_genirq
+Subject: arm: dts: bind the GHRD shared BRAM to uio_pdrv_genirq
 
 The reviewed DE10-Nano GHRD places onchip_memory2_0.s1 behind
 mm_bridge_0.m0 at offset 0x00020000..0x0003ffff in the 0xff200000
 lightweight HPS-to-FPGA window: HPS physical 0xff220000..0xff23ffff
 (128 KiB). Add it as a child of the existing bus@ff200000 simple-bus
 so Linux creates the platform device from the boot DTB. This kernel
-tree has no configfs device-tree-overlay endpoint, so the nodes are
+tree has no configfs device-tree-overlay endpoint, so the node is
 part of the base board DTB rather than a runtime overlay.
-
-The HPS boot milestone (docs/19-hps-boot-handoff.md) adds the
-ingrid_mailbox doorbell peripheral behind mm_bridge_0.m0 at
-0x00008000..0x000080ff (register span; the node claims one page so the
-UIO mmap has a page-sized resource): HPS physical 0xff208000. It is
-also bound to uio_pdrv_genirq as "ingrid-mbox" with no interrupt in
-this milestone (the tooling polls status; F2H IRQ wiring is a documented
-extension point). The Zig library discovers both devices by name and
-never assumes a /dev/uioN index.
 
 The built-in uio_pdrv_genirq driver has an empty compatible match table
 until its of_id module parameter is set. The image bootargs therefore
-carry uio_pdrv_genirq.of_id=uio_pdrv_genirq, matching both nodes'
-compatible string. No interrupts property is present on either node; the
-pinned driver uses platform_get_irq_optional() and treats the missing
-IRQ as UIO_IRQ_NONE.
+carry uio_pdrv_genirq.of_id=uio_pdrv_genirq, matching this node's
+compatible string. linux,uio-name gives userspace the stable device
+name "ghrd-bram". No interrupts property is present; the pinned driver
+uses platform_get_irq_optional() and treats the missing IRQ as
+UIO_IRQ_NONE.
 
 --- a/arch/arm/boot/dts/intel/socfpga/socfpga_cyclone5_de10nano.dts
 +++ b/arch/arm/boot/dts/intel/socfpga/socfpga_cyclone5_de10nano.dts
-@@ -34,0 +35,12 @@
+@@ -34,0 +35,6 @@
 +
 +			bram@20000 {
 +				compatible = "uio_pdrv_genirq";
 +				linux,uio-name = "ghrd-bram";
 +				reg = <0x00020000 0x00020000>;
-+			};
-+
-+			mbox@8000 {
-+				compatible = "uio_pdrv_genirq";
-+				linux,uio-name = "ingrid-mbox";
-+				reg = <0x00008000 0x00001000>;
 +			};

@@ -1879,6 +1879,11 @@ def _linux(
         f"else patch --batch --forward -p1 -d /work/{linux.dest} "
         f"< /work/{k.kernel_uio_patch}; fi && "
         f"if patch --dry-run --reverse -p1 -d /work/{linux.dest} "
+        f"< /work/{k.kernel_uio_mbox_patch} >/dev/null 2>&1; then "
+        f"echo 'DE10-Nano mailbox UIO device-tree patch already applied'; "
+        f"else patch --batch --forward -p1 -d /work/{linux.dest} "
+        f"< /work/{k.kernel_uio_mbox_patch}; fi && "
+        f"if patch --dry-run --reverse -p1 -d /work/{linux.dest} "
         f"< /work/{k.kernel_serial_patch} >/dev/null 2>&1; then "
         f"echo 'DE10-Nano serial console settings already present'; "
         f"else patch --batch --forward -p1 -d /work/{linux.dest} "
@@ -1894,7 +1899,7 @@ def _linux(
     edges.append(NinjaEdge(
         rule="KERNEL_CONFIG",
         outputs=(k.kernel_build_dir / ".config",),
-        implicit=(_source_stamp_path(linux), frag, k.kernel_source_patch, k.kernel_serial_patch, k.kernel_uio_patch),
+        implicit=(_source_stamp_path(linux), frag, k.kernel_source_patch, k.kernel_serial_patch, k.kernel_uio_patch, k.kernel_uio_mbox_patch),
         command=merge_cmd,
         description=f"kernel {k.kernel_defconfig} + fragment ({frag})",
         pool=POOL_KBUILD,
@@ -1904,7 +1909,7 @@ def _linux(
         rule="KERNEL_BUILD",
         outputs=(k.kernel_build_dir / "arch/arm/boot/zImage", dtb_out),
         inputs=(k.kernel_build_dir / ".config",),
-        implicit=(_source_stamp_path(linux), k.kernel_source_patch, k.kernel_serial_patch, k.kernel_uio_patch),
+        implicit=(_source_stamp_path(linux), k.kernel_source_patch, k.kernel_serial_patch, k.kernel_uio_patch, k.kernel_uio_mbox_patch),
         # `dtbs` (not per-file targets): subdir DTBs have no top-level rule
         command=kern_make("zImage", "dtbs"),
         description="kernel zImage + socfpga_cyclone5_de10nano.dtb",
@@ -1916,7 +1921,7 @@ def _linux(
         rule="KERNEL_MODULES",
         outputs=(k.modules_dir / "modules.ok",),
         inputs=(k.kernel_build_dir / ".config",),
-        implicit=(_source_stamp_path(linux), k.kernel_source_patch, k.kernel_serial_patch, k.kernel_uio_patch),
+        implicit=(_source_stamp_path(linux), k.kernel_source_patch, k.kernel_serial_patch, k.kernel_uio_patch, k.kernel_uio_mbox_patch),
         command=kern_make("modules") + " && " + _container_run(project, inv, [
             "bash", "-c",
             f"cd /work/{k.kernel_build_dir} && make -f /work/{linux.dest}/Makefile "
@@ -2210,6 +2215,7 @@ def _write_image_info(project: ProjectConfig, inv) -> None:
         f"uboot HPS QTS patch: {k.uboot_hps_patch} (saved DE10-Nano handoff)",
         f"kernel board DT patch: {k.kernel_source_patch} (DE10-Nano lightweight H2F bridge)",
         f"kernel UIO BRAM patch: {k.kernel_uio_patch} (GHRD BRAM UIO node, 0xff220000-0xff23ffff)",
+        f"kernel UIO mailbox patch: {k.kernel_uio_mbox_patch} (GHRD mailbox UIO node, 0xff208000)",
         f"kernel serial recovery patch: {k.kernel_serial_patch}",
         "",
         "[debian]",

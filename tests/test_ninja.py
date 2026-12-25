@@ -431,6 +431,7 @@ class TestImageGraph:
         ) in content
         assert "/work/image/kernel-serial-console.patch" in content
         assert "/work/image/kernel-de10-nano-uio-bram.patch" in content
+        assert "/work/image/kernel-de10-nano-uio-mbox.patch" in content
         assert (
             "build/rootfs/modules/modules.ok build/rootfs/bootstrap.ok "
             "build/linux/arch/arm/boot/zImage "
