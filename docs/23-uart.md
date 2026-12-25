@@ -154,7 +154,13 @@ remains the HPS Linux console.
   installed); includes the platform-map round-trips, QSys connection/CDC
   checks, and board pin-constraint checks. Full Verilator Spade suite: 17
   suites / 110 cocotb cases passed with 0 failures.
-- Platform Designer: `qsys-generate` succeeds for the modified
-  `soc_system.qsys` with the UART component and IRQ crosser. Questa targeted
-  suites above ran with the available local license; full-suite Questa and
-  the board programming/observation step were not run.
+- Platform Designer / Quartus: `qsys-generate` succeeds for the modified
+  `soc_system.qsys` with the UART component and IRQ crosser, and
+  `ninja -f build/build.ninja ghrd-bitstream` completes with 0 compile
+  errors (fitter 0 errors / 135 warnings, timing analyzer 0 errors / 138
+  warnings; core `divclk` 40 MHz Slow 1100mV 100C setup slack +5.530 ns,
+  hold +0.382 ns, TNS 0.000; fitted pin report confirms `FABRIC_UART_TX` at
+  `PIN_Y15` and `FABRIC_UART_RX` at `PIN_AC24`, both 3.3-V LVTTL). The only
+  critical warnings are the pre-existing unassigned-pin warnings 169085 /
+  174073. Questa targeted suites above ran with the available local license;
+  full-suite Questa and the board programming/observation step were not run.
