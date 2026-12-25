@@ -96,6 +96,25 @@ sources:
       - platform/ghrd/ip/ingrid_bringup/ingrid_bringup.sv
       - sim/bringup/ingrid_bringup_core_sim.sv
 
+  # HPS <-> core doorbell mailbox (docs/19). The generated register-map
+  # package must come first; it is written by pybuild.mapgen before Bender
+  # emits this flist.
+  - target: ingrid_mailbox
+    files:
+      - build/generated/ingrid_mbox_map_pkg.sv
+      - platform/ghrd/ip/ingrid_mailbox/ingrid_mailbox.sv
+
+  # Two-clock vertical-slice simulation top: core wrapper + bring-up block +
+  # mailbox + RAM model, driven by the HPS-side cocotb agent.
+  - target: ingrid_boot_slice_sim
+    files:
+      - build/spade.sv
+      - platform/ghrd/ip/ingrid_spade_core/ingrid_spade_core_wrapper.sv
+      - platform/ghrd/ip/ingrid_bringup/ingrid_bringup.sv
+      - build/generated/ingrid_mbox_map_pkg.sv
+      - platform/ghrd/ip/ingrid_mailbox/ingrid_mailbox.sv
+      - sim/bringup/ingrid_boot_slice_sim.sv
+
   - target: rv64_core
     files:
       - rtl/ingrid/ingrid_pkg.sv

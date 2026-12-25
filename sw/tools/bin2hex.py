@@ -1,18 +1,75 @@
 #!/usr/bin/env python3
-"""bin2hex.py -- convert a raw binary image into a Verilog $readmemh file.
+"""bin2hex.py -- convert a raw binary image into a text initialization file.
 
 Usage: bin2hex.py input.bin output.hex [--word-bytes 4] [--base 0x80000000]
+                   [--format readmemh|intel-hex]
 
-Emits 32-bit big-endian-in-file-order words (i.e. plain little-endian memory
-content packed 4 bytes per word, first byte in the LSB position) at the
-original addresses as @ADDR lines. Unaligned tails are zero-padded.
+Formats:
 
-This avoids the objcopy -O verilog address-scaling quirk where addresses are
-emitted multiplied by the data width.
+* ``readmemh`` (default): Verilog ``$readmemh`` text with ``@ADDR`` lines.
+  Words are plain little-endian memory content packed ``--word-bytes`` bytes
+  per word, first byte in the LSB position.  Emitted at the original
+  addresses (``--base``), which avoids the objcopy -O verilog address-scaling
+  quirk where addresses are emitted multiplied by the data width.
+
+* ``intel-hex``: Intel HEX records the Quartus ``altsyncram`` initialization
+  consumes for the GHRD on-chip RAM.  Verified against a ``qsys-generate``
+  run of the exact ``initMemContent=true`` configuration: one record per
+  ``--word-bytes``-wide word, little-endian data bytes, and the record
+  address is the **word index** (not a byte address).  Extended linear
+  address records (type 04) are emitted when the word index exceeds 16 bits.
+  Unaligned tails are zero-padded.
 """
+
 import argparse
 import sys
 from pathlib import Path
+
+
+def render_readmemh(data: bytes, word_bytes: int, base: int) -> str:
+    pad = (-len(data)) % word_bytes
+    data += b"\x00" * pad
+    lines = []
+    addr = base
+    for i in range(0, len(data), 16):
+        chunk = data[i:i + 16]
+        words = [
+            int.from_bytes(chunk[j:j + word_bytes], "little")
+            for j in range(0, len(chunk), word_bytes)
+        ]
+        lines.append(f"@{addr:08X}")
+        lines.append(" ".join(f"{w:0{word_bytes * 2}X}" for w in words))
+        addr += len(chunk)
+    return "\n".join(lines) + "\n"
+
+
+def intel_hex_record(address: int, record_type: int, payload: bytes) -> str:
+    body = bytes(
+        [
+            len(payload),
+            (address >> 8) & 0xFF,
+            address & 0xFF,
+            record_type,
+        ]
+    ) + payload
+    checksum = (-sum(body)) & 0xFF
+    return ":" + body.hex().upper() + f"{checksum:02X}"
+
+
+def render_intel_hex(data: bytes, word_bytes: int) -> str:
+    pad = (-len(data)) % word_bytes
+    data += b"\x00" * pad
+    lines = []
+    upper = 0
+    for index in range(0, len(data) // word_bytes):
+        word = data[index * word_bytes:(index + 1) * word_bytes]
+        high = (index >> 16) & 0xFFFF
+        if high != upper:
+            upper = high
+            lines.append(intel_hex_record(0, 0x04, bytes([(high >> 8) & 0xFF, high & 0xFF])))
+        lines.append(intel_hex_record(index & 0xFFFF, 0x00, word))
+    lines.append(intel_hex_record(0, 0x01, b""))
+    return "\n".join(lines) + "\n"
 
 
 def main() -> int:
@@ -21,25 +78,37 @@ def main() -> int:
     ap.add_argument("output")
     ap.add_argument("--word-bytes", type=int, default=4)
     ap.add_argument("--base", default="0x0")
+    ap.add_argument("--format", choices=("readmemh", "intel-hex"), default="readmemh")
+    ap.add_argument(
+        "--max-bytes",
+        type=lambda value: int(value, 0),
+        default=None,
+        help="fail if the raw image is larger than this many bytes",
+    )
     args = ap.parse_args()
+    if args.word_bytes <= 0:
+        ap.error("--word-bytes must be positive")
 
     data = Path(args.input).read_bytes()
-    wb = args.word_bytes
-    pad = (-len(data)) % wb
-    data += b"\x00" * pad
-    base = int(args.base, 0)
+    if args.max_bytes is not None and len(data) > args.max_bytes:
+        print(
+            f"{args.input}: image is {len(data)} bytes, exceeding the "
+            f"{args.max_bytes}-byte region limit",
+            file=sys.stderr,
+        )
+        return 1
+    if args.format == "readmemh":
+        text = render_readmemh(data, args.word_bytes, int(args.base, 0))
+    else:
+        text = render_intel_hex(data, args.word_bytes)
 
-    lines = []
-    addr = base
-    for i in range(0, len(data), 16):
-        chunk = data[i:i+16]
-        words = [int.from_bytes(chunk[j:j+wb], "little") for j in range(0, len(chunk), wb)]
-        lines.append(f"@{addr:08X}")
-        lines.append(" ".join(f"{w:0{wb*2}X}" for w in words))
-        addr += len(chunk)
-
-    Path(args.output).write_text("\n".join(lines) + "\n")
-    print(f"{args.output}: {len(data)//wb} words from {args.input}", file=sys.stderr)
+    Path(args.output).write_text(text)
+    word_count = (len(data) + args.word_bytes - 1) // args.word_bytes
+    print(
+        f"{args.output}: {word_count} x {args.word_bytes}-byte words "
+        f"from {args.input} ({args.format})",
+        file=sys.stderr,
+    )
     return 0
 
 
