@@ -22,6 +22,11 @@ Terasic DE10-Nano (Cyclone V SoC, 5CSEBA6U23I7).
   operation and context) and its post-fit Fmax measurement: 44.78 →
   54.10 MHz on the core clock at one extra execute cycle per implemented
   instruction.
+- [M-mode Fmax analysis](docs/19-m-mode-fmax.md) measures the timing cost
+  of the M-mode trap/interrupt MVP: 54.59 → 53.97 MHz reported core-clock
+  Fmax at the 40 MHz constraint (within single-seed noise), the new
+  critical path ending at the CSR `mtval` capture, and a real
+  50 MHz-constrained build closing with +3.753 ns slack.
 - [HPS userspace component](hps/README.md) documents the Zig UIO library/CLI,
   GHRD shared BRAM binding, and manual board-test steps.
 - The previous iterations were audited in `docs/01`; the local archive
