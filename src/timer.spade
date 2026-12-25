@@ -1,0 +1,13 @@
+#[no_mangle(all)]
+entity ingrid_spade_timer(
+    clk: clock,
+    rst: bool,
+    compare: uint<64>,
+    mtime: inv uint<64>,
+    irq_timer: inv bool,
+) {
+    reg(clk) mtime_reg: uint<64> reset(rst: 0) = trunc(mtime_reg + 1);
+
+    set mtime = mtime_reg;
+    set irq_timer = mtime_reg >= compare;
+}

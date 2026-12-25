@@ -1,0 +1,77 @@
+// Starting point for the Avalon-MM UART peripheral.
+//
+// This is a COMPILABLE SKELETON, not an implementation. The port list matches
+// the confirmed contract in sim/uart/README.md and the constants in
+// sim/test/uart_contract.py::CONTRACT. The gated cocotb suite in
+// sim/test/test_uart_avmm.py cannot pass until the TODOs below are resolved.
+//
+// TODO(before behavior): confirm the assumptions in
+// sim/test/uart_contract.py::ASSUMPTIONS -- register reset values, the
+// unsupported-access response, the 16x baud formula, depth-1 FIFO, the
+// irq_uart clear sequence, target core IRQ, and reset-during-TX behavior.
+
+// Register byte offsets (on a 64-bit word, byte lane `i` is byte address `i`):
+//   0x00 THR (write) / RBR (read) / DLL (DLAB=1)
+//   0x01 IER / DLH (DLAB=1)
+//   0x02 FCR (write)
+//   0x03 LCR, DLAB = bit 7
+//   0x05 LSR, bit 0 = DR, bit 5 = THRE
+
+// TX state machine sketch. Confirmed serial format: 8N1, LSB first, one
+// start bit (0), one stop bit (1), TX idle high. Bit period is 16*divisor
+// clock cycles under the assumed 16x oversampling formula.
+enum TxState { TxIdle, TxStart, TxData, TxStop }
+
+#[no_mangle(all)]
+entity ingrid_uart(
+    clk: clock,
+    rst: bool,
+    // Avalon-MM slave: byte address, 64-bit data, 8 byte lanes, single beat.
+    s_address: uint<32>,
+    s_read: bool,
+    s_write: bool,
+    s_writedata: uint<64>,
+    s_byteenable: uint<8>,
+    s_waitrequest: inv bool,
+    s_readdata: inv uint<64>,
+    s_readdatavalid: inv bool,
+    // Serial pins and interrupt.
+    tx: inv bool,
+    rx: bool,
+    irq_uart: inv bool,
+) {
+    // --- TODO: register storage -----------------------------------------
+    // IER, LCR (with DLAB), DLL/DLH divisor, FCR and LSR.  Reset values are
+    // an explicit assumption, not a derived contract.
+    reg(clk) ier: uint<8> reset(rst: 0u8) = ier;
+    reg(clk) lcr: uint<8> reset(rst: 0u8) = lcr;
+    reg(clk) divisor: uint<16> reset(rst: 0u16) = divisor;
+    reg(clk) lsr: uint<8> reset(rst: 0x20u8) = lsr;
+
+    // --- TODO: TX path --------------------------------------------------
+    // Idle -> start -> 8 data bits (LSB first) -> stop; load THR on an
+    // accepted write to offset 0x00; drive THRE in LSR from the shifter.
+    reg(clk) tx_state: TxState reset(rst: TxState::TxIdle) = tx_state;
+    reg(clk) tx_shift: uint<8> reset(rst: 0u8) = tx_shift;
+    reg(clk) baud_counter: uint<16> reset(rst: 0u16) = baud_counter;
+
+    // --- TODO: RX path --------------------------------------------------
+    // Synchronize `rx`, detect the start bit, sample 8 bits at bit centers,
+    // expose the byte through RBR and set LSR.DR.
+
+    // --- TODO: Avalon slave ---------------------------------------------
+    // Replace the placeholder outputs with the single-beat state machine:
+    // accept on an edge where read/write is high and waitrequest is low,
+    // hold the whole request bundle while stalled, and assert
+    // readdatavalid for exactly one edge per read (latency 0 or 1).
+
+    // --- TODO: interrupt ------------------------------------------------
+    // irq_uart is an active-high level from the enabled pending condition;
+    // assumed clear is an RBR read.
+
+    set s_waitrequest = rst;
+    set s_readdata = 0u64;
+    set s_readdatavalid = false;
+    set tx = true;          // idle high
+    set irq_uart = false;
+}
