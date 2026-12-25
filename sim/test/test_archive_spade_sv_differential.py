@@ -1,12 +1,19 @@
-"""Cycle-by-cycle differential test: generated Spade core vs the hand-written
-SystemVerilog twin (``ingrid_sv_core``).
+"""ARCHIVED opt-in cycle-by-cycle differential test: generated Spade core vs
+the archived hand-written SystemVerilog twin (``archive_spade_sv_core``).
 
-DUT: ``ingrid_spade_sv_diff_top`` (sim/diff/ingrid_spade_sv_diff_top.sv), which
-instantiates ``ingrid_spade_core`` (build/spade.sv, the behavioral
-specification) and ``ingrid_sv_core`` (rtl/spade_sv/) side by side. Both are
-driven with identical inputs; the bench compares every observable output port
-(Avalon command outputs, halt status, halt_pc and the debug register read)
-after every input change and every clock edge, for the entire run.
+This suite lives under the explicit `spade-archive-sv` test suite only and is
+never part of `ingrid test spade` or a default build/test path. It is the
+historical comparison for the archived twin in rtl/archive/spade_sv/ and is
+valid for this single-cycle Spade core revision (a later core that changes
+the cycle model must compare architecture, not cycles).
+
+DUT: ``archive_spade_sv_diff_top`` (sim/diff/archive_spade_sv_diff_top.sv),
+which instantiates ``ingrid_spade_core`` (build/spade.sv, the behavioral
+specification) and ``archive_spade_sv_core`` (rtl/archive/spade_sv/) side by side.
+Both are driven with identical inputs; the bench compares every observable
+output port (Avalon command outputs, halt status, halt_pc and the debug
+register read) after every input change and every clock edge, for the entire
+run.
 
 What this establishes
 ---------------------

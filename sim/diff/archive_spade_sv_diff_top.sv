@@ -1,12 +1,14 @@
-// Differential simulation top: the generated Spade core and the hand-written
-// SystemVerilog twin, side by side, driven with identical inputs.
+// ARCHIVED opt-in differential simulation top: the generated Spade core and
+// the archived hand-written SystemVerilog twin (rtl/archive/spade_sv/), side
+// by side, driven with identical inputs for historical comparison only.
 //
-// The cocotb bench (sim/test/test_spade_sv_differential.py) drives both
-// instances with the same stimulus every cycle and compares every observable
+// The cocotb bench (sim/test/test_archive_spade_sv_differential.py) drives
+// both instances with the same stimulus every cycle and, on this revision
+// where the Spade core is still single-cycle, compares every observable
 // output port cycle by cycle (Avalon command outputs, halt status, debug
 // read). This top exposes each implementation's outputs separately so the
-// bench can name the exact port that diverges.
-module ingrid_spade_sv_diff_top (
+// bench can name the exact port that diverges. It is not built by default.
+module archive_spade_sv_diff_top (
     input  logic        clk,
     input  logic        rst,
     input  logic        avm_waitrequest,
@@ -28,7 +30,7 @@ module ingrid_spade_sv_diff_top (
     output logic [63:0] spade_halt_pc,
     output logic [63:0] spade_dbg_value,
 
-    // Hand-written SystemVerilog twin (rtl/spade_sv/).
+    // ARCHIVED hand-written SystemVerilog twin (rtl/archive/spade_sv/).
     output logic [31:0] sv_avm_address,
     output logic        sv_avm_read,
     output logic        sv_avm_write,
@@ -65,7 +67,7 @@ module ingrid_spade_sv_diff_top (
         .dbg_value         (spade_dbg_value)
     );
 
-    ingrid_sv_core u_sv (
+    archive_spade_sv_core u_sv (
         .clk               (clk),
         .rst               (rst),
         .avm_waitrequest   (avm_waitrequest),

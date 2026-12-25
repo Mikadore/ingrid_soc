@@ -12,10 +12,11 @@ Terasic DE10-Nano (Cyclone V SoC, 5CSEBA6U23I7).
   documents the handwritten Avalon-MM cocotb target.
 - [Spade workspace](docs/12-spade-workspace.md) documents the generated-HDL
   build edge, inactive slot shell, and dedicated Cocotb smoke target.
-- [Spade core SystemVerilog twin + Fmax comparison](docs/16-spade-core-sv-fmax.md)
-  documents the hand-written SystemVerilog alternative implementation, its
-  cycle-by-cycle verification against the generated Spade core, and the
-  post-fit Fmax comparison of both through the GHRD Quartus flow.
+- [ARCHIVED Spade core SystemVerilog twin + historical Fmax comparison](docs/16-spade-core-sv-fmax.md)
+  documents the archived hand-written SystemVerilog comparison artifact
+  under `rtl/archive/spade_sv/`, its explicit opt-in verification route
+  (`ingrid test spade-archive-sv`; excluded from default paths), and the
+  preserved single-seed post-fit Fmax evidence with its scope and limits.
 - [HPS userspace component](hps/README.md) documents the Zig UIO library/CLI,
   GHRD shared BRAM binding, and manual board-test steps.
 - The previous iterations were audited in `docs/01`; the local archive

@@ -53,6 +53,41 @@ class TestFilesetsAgainstRealRepo:
         assert core.files[0].name == "ingrid_pkg.sv"
         assert core.files[-1].name == "ingrid_core.sv"
 
+    def test_archived_sv_twin_is_path_scoped_and_opt_in(self) -> None:
+        project = load_project(REPO_ROOT)
+        archive_filesets = {
+            name: fs for name, fs in project.filesets.items()
+            if name.startswith("archive_spade_sv")
+        }
+        assert set(archive_filesets) == {
+            "archive_spade_sv_core",
+            "archive_spade_sv_alu_dut",
+            "archive_spade_sv_regfile_dut",
+            "archive_spade_sv_decode_dut",
+            "archive_spade_sv_memory_dut",
+            "archive_spade_sv_diff_top",
+        }
+        for fs in archive_filesets.values():
+            for source in fs.files:
+                if str(source).startswith("rtl/"):
+                    assert str(source).startswith("rtl/archive/spade_sv/"), source
+                assert str(source) != "rtl/spade_sv/" and not str(source).startswith("rtl/spade_sv/")
+        assert "archive_spade_sv_core" not in project.lint_filesets
+        # The active Spade suite and the archived SV comparison suite are
+        # disjoint: no archive DUT is reachable through the default alias.
+        active_duts = {dut for _, dut in project.sim.spade_tests}
+        archived_duts = {dut for _, dut in project.sim.archive_sv_tests}
+        assert active_duts.isdisjoint(archived_duts)
+        assert "archive_spade_sv_core" in archived_duts
+        assert project.platform_archive_sv is not None
+        assert project.platform_archive_sv.build_dir == Path("build/ghrd-archive-sv")
+        assert project.platform_archive_sv.core_override_verilog == Path(
+            "build/archive_sv_core/spade.quartus.sv"
+        )
+        for source in project.platform_archive_sv.core_override_sources:
+            assert str(source).startswith("rtl/archive/spade_sv/"), source
+            assert (REPO_ROOT / str(source)).is_file(), source
+
     def test_avalon_fixture_is_a_single_handwritten_source(self) -> None:
         project = load_project(REPO_ROOT)
         fixture = project.filesets["avalon_mm_fixture"]
@@ -100,7 +135,7 @@ class TestBuildDescription:
         assert project.name == "ingrid_soc_reborn"
         assert project.board.fpga_device == "5CSEBA6U23I7"
         assert set(project.filesets) >= {"ingrid_core", "ingrid_spade_core", "ingrid_dpram"}
-        assert project.lint_filesets == ("ingrid_core", "ingrid_memory", "ingrid_sv_core")
+        assert project.lint_filesets == ("ingrid_core", "ingrid_memory")
 
     def test_project_without_build_py_is_not_a_project_root(self, tmp_path, monkeypatch) -> None:
         from pybuild.errors import ProjectRootError
@@ -151,6 +186,8 @@ class TestSimulationLayout:
         mapped = [
             *project.sim.test_modules,
             *(m for m, _ in project.sim.expected_failures),
+            *(m for m, _ in project.sim.spade_tests),
+            *(m for m, _ in project.sim.archive_sv_tests),
             *(cfg.test_module for cfg in project.sim.ip_tests),
         ]
         for module in mapped:

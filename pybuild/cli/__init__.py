@@ -4,7 +4,7 @@ Commands:
     ingrid doctor [--target soc|firmware|linux|sd-image|all]
     ingrid graph [soc|firmware|image|all] [--list]
     ingrid build [soc|firmware|linux|sd-image] [--dry-run] [-j N]
-    ingrid test [smoke|sw|lint|all] [--sim verilator|questa]
+    ingrid test [smoke|spade|spade-archive-sv|sw|lint|all] [--sim verilator|questa]
     ingrid sources list|status|fetch
     ingrid deploy        (planned -- reports blockers, does nothing)
     ingrid test-hardware (planned -- reports blockers, does nothing)
@@ -86,6 +86,9 @@ class TestSuite(enum.StrEnum):
     ALL = "all"
     SMOKE = "smoke"
     SPADE = "spade"
+    # Explicit opt-in suite for the archived SV twin comparison only; never
+    # included in `spade` or `all`.
+    ARCHIVE_SV = "spade-archive-sv"
     HPS = "hps"
     SW = "sw"
     LINT = "lint"
@@ -357,9 +360,13 @@ def test(
     if suite is TestSuite.SMOKE:
         aliases = [f"test-smoke-{sim.value}"]
     elif suite is TestSuite.SPADE:
-        # The Spade suite covers the generated baseline and the hand-written
-        # SystemVerilog twin (same benches), including the differential run.
-        aliases = [f"test-spade-{sim.value}", f"test-spade-sv-{sim.value}"]
+        # Active generated Spade core/unit suites only. The archived
+        # SystemVerilog twin is deliberately excluded (opt-in
+        # `spade-archive-sv` below).
+        aliases = [f"test-spade-{sim.value}"]
+    elif suite is TestSuite.ARCHIVE_SV:
+        # Explicit opt-in archived SV twin comparison (rtl/archive/spade_sv/).
+        aliases = [f"test-archive-spade-sv-{sim.value}"]
     elif suite is TestSuite.SW:
         aliases = ["test-sw"]
     elif suite is TestSuite.HPS:
@@ -369,7 +376,10 @@ def test(
     else:
         aliases = [f"test-smoke-{sim.value}", "test-sw", "test-hps-zig", "lint"]
 
-    if sim is SimChoice.QUESTA and any(a.startswith(("test-smoke-questa", "test-spade-questa")) for a in aliases):
+    if sim is SimChoice.QUESTA and any(
+        a.startswith(("test-smoke-questa", "test-spade-questa", "test-archive-spade-sv-questa"))
+        for a in aliases
+    ):
         problems = sim_runner.check_questa_prereqs(inv)
         if problems:
             body = "\n".join(problems)

@@ -675,13 +675,16 @@ def _soc(
     # --- Platform Designer generation: blocked until QSys/HPS revision 1 ----
     # The reviewed GHRD is a separate, opt-in baseline. It does not resolve
     # Ingrid's own future platform map or make the blinky flow depend on HPS.
-    # An optional second variant (project.platform_sv) stages the identical
-    # GHRD into a separate build directory with the hand-written SystemVerilog
-    # core twin in place of the generated Spade core HDL, for the post-fit
-    # Fmax comparison. Only the core HDL differs; the staged qsys/qsf/sdc and
-    # component metadata are byte-identical copies.
+    # An optional ARCHIVED variant (project.platform_archive_sv) stages the
+    # identical GHRD into a separate build directory with the archived
+    # hand-written SystemVerilog core twin (rtl/archive/spade_sv/) in place
+    # of the generated Spade core HDL, for the historical post-fit Fmax
+    # comparison only. It is never part of the default baseline `soc` group.
+    # Only the core HDL differs; the staged qsys/qsf/sdc and component
+    # metadata are byte-identical copies.
     def emit_ghrd_variant(pd, suffix: str, *, baseline: bool) -> None:
-        # suffix is "" for the baseline variant and "-sv" for the twin build.
+        # suffix is "" for the baseline variant and "-archive-sv" for the
+        # archived twin build.
         bd = pd.baseline_build_dir
         qip = bd / pd.baseline_system / "synthesis" / f"{pd.baseline_system}.qip"
         sopc = bd / f"{pd.baseline_system}.sopcinfo"
@@ -692,8 +695,8 @@ def _soc(
         # HDL copy. For the baseline that is the flattened generated Spade
         # file (its producer uses the content-committed Spade snapshot when
         # configured, so Swim's output restamping does not force a full GHRD
-        # build); for the twin variant it is the concatenated hand-written
-        # SystemVerilog core.
+        # build); for the archived twin variant it is the concatenated
+        # archived hand-written SystemVerilog core.
         core_verilog = project.spade.quartus_verilog if baseline else pd.core_override_verilog
         override_output = None
         override_staged = None
@@ -712,7 +715,7 @@ def _soc(
         }))
         # The concatenated core bundle has one producer edge (per variant).
         if not baseline and pd.core_override_sources:
-            override_output = _P("build/sv_core/spade.quartus.sv")
+            override_output = _P("build/archive_sv_core/spade.quartus.sv")
             if python.found:
                 cat_parts = [shjoin(["mkdir", "-p", str(override_output.parent)])]
                 cat_parts.append(
@@ -721,13 +724,13 @@ def _soc(
                     + f" > {shq(str(override_output))}"
                 )
                 edges.append(NinjaEdge(
-                    rule="SV_CORE_BUNDLE",
+                    rule="ARCHIVE_SV_CORE_BUNDLE",
                     outputs=(override_output,),
                     inputs=pd.core_override_sources,
                     command=" && ".join(cat_parts),
                     description=(
-                        "concatenate the hand-written SystemVerilog core twin "
-                        f"for Platform Designer -> {override_output}"
+                        "concatenate the ARCHIVED hand-written SystemVerilog "
+                        f"core twin for Platform Designer -> {override_output}"
                     ),
                 ))
         if qsys_generate.found and swim.found and python.found:
@@ -770,8 +773,8 @@ def _soc(
             results.append(TargetResult(name=gen_target, group=TargetId.SOC,
                 description=("Generate the reviewed DE10-Nano GHRD baseline"
                              if baseline else
-                             "Generate the GHRD baseline with the hand-written "
-                             "SystemVerilog core twin"),
+                             "Generate the ARCHIVED hand-written SystemVerilog "
+                             "core twin GHRD (opt-in comparison only)"),
                 ready=True, in_group_alias=False,
                 outputs=(str(qip), str(sopc)), ninja_target=gen_target))
         else:
@@ -784,8 +787,8 @@ def _soc(
             results.append(TargetResult(name=gen_target, group=TargetId.SOC,
                 description=("Generate the reviewed DE10-Nano GHRD baseline"
                              if baseline else
-                             "Generate the GHRD baseline with the hand-written "
-                             "SystemVerilog core twin"),
+                             "Generate the ARCHIVED hand-written SystemVerilog "
+                             "core twin GHRD (opt-in comparison only)"),
                 ready=False, in_group_alias=False, blockers=blockers))
         compile_target = f"ghrd-bitstream{suffix}"
         if qsys_generate.found and quartus_sh.found and swim.found and python.found:
@@ -800,8 +803,8 @@ def _soc(
             results.append(TargetResult(name=compile_target, group=TargetId.SOC,
                 description=("Compile the reviewed DE10-Nano GHRD baseline"
                              if baseline else
-                             "Compile the GHRD baseline with the hand-written "
-                             "SystemVerilog core twin"),
+                             "Compile the ARCHIVED hand-written SystemVerilog "
+                             "core twin GHRD (opt-in comparison only)"),
                 ready=True, in_group_alias=False, outputs=(str(sof),), ninja_target=compile_target))
         else:
             blockers = tuple(b for b in (
@@ -813,8 +816,8 @@ def _soc(
             results.append(TargetResult(name=compile_target, group=TargetId.SOC,
                 description=("Compile the reviewed DE10-Nano GHRD baseline"
                              if baseline else
-                             "Compile the GHRD baseline with the hand-written "
-                             "SystemVerilog core twin"),
+                             "Compile the ARCHIVED hand-written SystemVerilog "
+                             "core twin GHRD (opt-in comparison only)"),
                 ready=False, in_group_alias=False, blockers=blockers))
         rbf = bd / f"{pd.baseline_project}.rbf"
         rbf_target = f"ghrd-rbf{suffix}"
@@ -826,7 +829,7 @@ def _soc(
             results.append(TargetResult(name=rbf_target, group=TargetId.SOC,
                 description=("Convert the GHRD baseline to RBF"
                              if baseline else
-                             "Convert the SystemVerilog-core GHRD build to RBF"),
+                             "Convert the ARCHIVED SV-core GHRD build to RBF (opt-in)"),
                 ready=True, in_group_alias=False, outputs=(str(rbf),), ninja_target=rbf_target))
         else:
             blockers = tuple(b for b in (
@@ -839,12 +842,12 @@ def _soc(
             results.append(TargetResult(name=rbf_target, group=TargetId.SOC,
                 description=("Convert the GHRD baseline to RBF"
                              if baseline else
-                             "Convert the SystemVerilog-core GHRD build to RBF"),
+                             "Convert the ARCHIVED SV-core GHRD build to RBF (opt-in)"),
                 ready=False, in_group_alias=False, blockers=blockers))
 
     emit_ghrd_variant(project.platform, "", baseline=True)
-    if project.platform_sv is not None:
-        emit_ghrd_variant(project.platform_sv, "-sv", baseline=False)
+    if project.platform_archive_sv is not None:
+        emit_ghrd_variant(project.platform_archive_sv, "-archive-sv", baseline=False)
     pd_blockers = [_decision_blocker(project, DecisionId.QSYS_HPS_REVISION, "needed before any QSys generation runs")]
     for tool_id in (ToolId.QSYS_SCRIPT, ToolId.QSYS_GENERATE):
         b = _missing_tool_blocker(inv, tool_id, "needed by the future Ingrid platform target")
@@ -1136,9 +1139,11 @@ def _tests(
     # Generated Spade entities are an opt-in Cocotb suite, separate from the
     # existing smoke group. Swim emits all entities into one file; Bender
     # resolves that file once and Cocotb selects each independent top.
-    # The hand-written SystemVerilog twins (SimConfig.sv_tests) reuse the
-    # same machinery with their own Bender source sets and aliases; the twin
-    # benches are the same test modules, so the shared support files apply.
+    # The ARCHIVED hand-written SystemVerilog twins
+    # (SimConfig.archive_sv_tests, rtl/archive/spade_sv/) reuse the same
+    # machinery with their own Bender source sets and explicit opt-in
+    # aliases only; the archived benches are the same test modules, so the
+    # shared support files apply. They never join `test-spade-*`.
     spade_flists: set[str] = set()
 
     def emit_spade_style_tests(
@@ -1266,9 +1271,9 @@ def _tests(
         requires_swim=True,
     )
     emit_spade_style_tests(
-        project.sim.sv_tests,
-        "test-spade-sv-{sim}",
-        "Cocotb tests of the hand-written SystemVerilog Spade core twin under {sim}",
+        project.sim.archive_sv_tests,
+        "test-archive-spade-sv-{sim}",
+        "ARCHIVED opt-in Cocotb comparison of the hand-written SystemVerilog Spade core twin under {sim}",
         requires_swim=False,
     )
 
@@ -2056,7 +2061,7 @@ _RULES: tuple[NinjaRule, ...] = (
     NinjaRule("SPADE_BUILD", "swim build Spade HDL $out", restat=True),
     NinjaRule("SPADE_COMMIT", "commit Spade HDL snapshot $out", restat=True),
     NinjaRule("SPADE_QUARTUS", "flatten Spade scoped module names for Quartus $out", restat=True),
-    NinjaRule("SV_CORE_BUNDLE", "concatenate the hand-written SystemVerilog core twin for Quartus $out"),
+    NinjaRule("ARCHIVE_SV_CORE_BUNDLE", "concatenate the ARCHIVED hand-written SystemVerilog core twin for Quartus $out"),
     NinjaRule("QEMU_RUN", "qemu smoke run $out"),
     NinjaRule("CONTAINER_BUILD", "podman build ingrid-image"),
     NinjaRule("UBOOT_CONFIG", "u-boot defconfig $out"),
