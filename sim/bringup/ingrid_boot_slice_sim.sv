@@ -72,7 +72,7 @@ module ingrid_boot_slice_sim (
         .clk               (clk40),
         .rst               (base_reset),
         .core_release      (core_release),
-        .irq_ext           (mbox_irq),
+        .irq               (mbox_irq),
         .irq_timer         (1'b0),
         .avm_waitrequest   (avm_waitrequest),
         .avm_readdata      (avm_readdata),

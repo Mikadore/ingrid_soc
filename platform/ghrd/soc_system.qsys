@@ -1597,12 +1597,12 @@
    kind="conduit"
    version="25.1"
    start="ingrid_mailbox.irq"
-   end="ingrid_spade_core.irq_ext">
-  <parameter name="endPort" value="irq_ext" />
+   end="ingrid_spade_core.irq">
+  <parameter name="endPort" value="" />
   <parameter name="endPortLSB" value="0" />
-  <parameter name="startPort" value="irq" />
+  <parameter name="startPort" value="" />
   <parameter name="startPortLSB" value="0" />
-  <parameter name="width" value="1" />
+  <parameter name="width" value="0" />
  </connection>
  <connection
    kind="conduit"

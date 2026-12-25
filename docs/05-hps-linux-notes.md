@@ -77,14 +77,29 @@ the script survives kernel/U-Boot upgrades).
   compatible match table is empty by default, `BootConfig.extra_bootargs`
   sets `uio_pdrv_genirq.of_id=uio_pdrv_genirq` and the node uses
   `linux,uio-name = "ghrd-bram"`.
+- The HPS boot milestone (docs/19-hps-boot-handoff.md) adds the
+  `ingrid_mailbox` doorbell at lightweight offset `0x8000` (HPS physical
+  `0xff208000`, register span `0x100`, one page claimed in the DT) as a
+  second `uio_pdrv_genirq` node named `ingrid-mbox`, also without an
+  interrupt. `hps/ingrid.zig` is the reusable boot library built on
+  `hps/uio.zig` (staging/readback verification, mailbox request/status,
+  timeouts, handoff/result readers); `ingrid-hps mbox ...` and
+  `ingrid-hps boot run --payload FILE` exercise it. Both devices are
+  discovered by sysfs name; no `/dev/uioN` index is assumed.
 - `hps/uio.zig` is the reusable Zig library (discovery, sysfs-offset-aware map
   planning, bounds/alignment checks, `/dev/uioN` mapping, explicit volatile
   8/16/32/64-bit MMIO with ordered 32-bit 64-bit helpers and ARM `DMB SY`).
   `ingrid-hps bram info/read/write/fill` exercise it against `ghrd-bram`.
+- The pinned kernel's `uio_mmap_physical` applies `pgprot_noncached` for
+  `UIO_MEM_PHYS` mappings (`build/src/linux/drivers/uio/uio.c`), which both
+  nodes use; the userspace library additionally orders MMIO with `dmb sy`.
 - Interrupt wait/source-clear/rearm (`read()`/epoll on the UIO fd) is not
   implemented yet; it needs a confirmed fabric-to-HPS IRQ assignment and DT
-  binding. The GHRD map confirmation and exact board steps are in
-  `hps/README.md`; the binding has not yet been verified on the board.
+  binding. The mailbox → `hps_0.f2h_irq0` wiring and the DT `interrupts`
+  property are the documented extension point (docs/19 section 11); the
+  milestone polling path does not need them. The GHRD map confirmation and
+  exact board steps are in `hps/README.md`; the binding has not yet been
+  verified on the board.
 
 ## Boot medium layout (implemented — see docs/06)
 

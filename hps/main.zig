@@ -2,6 +2,8 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const uio = @import("uio.zig");
+const ingrid = @import("ingrid.zig");
+const platform = @import("platform");
 
 // Ingrid HPS command-line binary.
 //
@@ -82,6 +84,18 @@ const BramFillRequest = struct {
     value: u64,
 };
 
+const MboxLocation = struct {
+    device: []const u8,
+};
+
+const BootRunRequest = struct {
+    payload: []const u8,
+    base: u64,
+    entry: u64,
+    seq: ?u64,
+    timeout_ms: u64,
+};
+
 const CliAction = union(enum) {
     help,
     uio_list,
@@ -91,6 +105,9 @@ const CliAction = union(enum) {
     bram_read: BramReadRequest,
     bram_write: BramWriteRequest,
     bram_fill: BramFillRequest,
+    mbox_info: MboxLocation,
+    mbox_status: MboxLocation,
+    boot_run: BootRunRequest,
     ghrd_status,
     ghrd_bridge_enable,
     ghrd_sysid,
@@ -106,21 +123,28 @@ const CliArgs = struct {
 
 const CliParseError = error{
     DuplicateOption,
+    InvalidBase,
     InvalidBramValue,
     InvalidCount,
+    InvalidEntry,
     InvalidLedValue,
     InvalidMapIndex,
     InvalidOffset,
+    InvalidSeq,
+    InvalidTimeout,
     InvalidWidth,
     MissingBramValue,
+    MissingBootSubcommand,
     MissingCommand,
     MissingCount,
     MissingDevice,
     MissingMapIndex,
+    MissingMboxSubcommand,
     MissingGhrdSubcommand,
     MissingLedValue,
     MissingOffset,
     MissingOptionValue,
+    MissingPayload,
     MissingBramSubcommand,
     MissingSubcommand,
     TooManyPositionals,
@@ -132,21 +156,28 @@ const CliParseError = error{
 fn parseErrorMessage(err: CliParseError) []const u8 {
     return switch (err) {
         CliParseError.DuplicateOption => "an option was supplied more than once",
+        CliParseError.InvalidBase => "boot --base must be a non-negative integer (decimal or 0x hex)",
         CliParseError.InvalidBramValue => "BRAM --value must fit the selected --width (8/16/32/64 bits)",
         CliParseError.InvalidCount => "BRAM --count must be a positive integer",
+        CliParseError.InvalidEntry => "boot --entry must be a non-negative integer (decimal or 0x hex)",
         CliParseError.InvalidLedValue => "LED value must be an integer from 0 through 127",
         CliParseError.InvalidMapIndex => "--map must be a non-negative integer",
         CliParseError.InvalidOffset => "--offset must be a non-negative integer (decimal or 0x hex)",
+        CliParseError.InvalidSeq => "boot --seq must be a non-negative integer",
+        CliParseError.InvalidTimeout => "boot --timeout must be a non-negative integer of milliseconds",
         CliParseError.InvalidWidth => "--width must be one of 8, 16, 32, 64",
         CliParseError.MissingBramValue => "bram write/fill requires --value",
+        CliParseError.MissingBootSubcommand => "boot requires a subcommand (run)",
         CliParseError.MissingCommand => "provide a command (for example: uio list or bram info)",
         CliParseError.MissingCount => "bram fill requires --count",
         CliParseError.MissingDevice => "this command requires --device NAME",
         CliParseError.MissingMapIndex => "this command requires --map INDEX",
+        CliParseError.MissingMboxSubcommand => "mbox requires a subcommand (info, status)",
         CliParseError.MissingGhrdSubcommand => "ghrd requires a subcommand (status, bridge, sysid, led)",
         CliParseError.MissingLedValue => "ghrd led set requires --value 0..127",
         CliParseError.MissingOffset => "bram read/write/fill requires --offset",
         CliParseError.MissingOptionValue => "an option is missing its value",
+        CliParseError.MissingPayload => "boot run requires --payload FILE",
         CliParseError.MissingBramSubcommand => "bram requires a subcommand (info, read, write, fill)",
         CliParseError.MissingSubcommand => "uio requires a subcommand (list, show, plan)",
         CliParseError.TooManyPositionals => "too many positional arguments",
@@ -193,6 +224,11 @@ fn parseArgs(args: []const []const u8) CliParseError!CliArgs {
     var width: ?AccessWidth = null;
     var count: ?usize = null;
     var value_raw: ?[]const u8 = null;
+    var payload_path: ?[]const u8 = null;
+    var base_raw: ?u64 = null;
+    var entry_raw: ?u64 = null;
+    var seq_raw: ?u64 = null;
+    var timeout_raw: ?u64 = null;
     var i: usize = 1;
 
     while (i < args.len) {
@@ -253,6 +289,41 @@ fn parseArgs(args: []const []const u8) CliParseError!CliArgs {
                 return CliParseError.MissingOptionValue;
             }
             value_raw = args[i];
+        } else if (std.mem.eql(u8, arg, "--payload")) {
+            if (payload_path != null) return CliParseError.DuplicateOption;
+            i += 1;
+            if (i >= args.len or args[i].len == 0 or std.mem.startsWith(u8, args[i], "--")) {
+                return CliParseError.MissingOptionValue;
+            }
+            payload_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--base")) {
+            if (base_raw != null) return CliParseError.DuplicateOption;
+            i += 1;
+            if (i >= args.len or args[i].len == 0 or std.mem.startsWith(u8, args[i], "--")) {
+                return CliParseError.MissingOptionValue;
+            }
+            base_raw = std.fmt.parseInt(u64, args[i], 0) catch return CliParseError.InvalidBase;
+        } else if (std.mem.eql(u8, arg, "--entry")) {
+            if (entry_raw != null) return CliParseError.DuplicateOption;
+            i += 1;
+            if (i >= args.len or args[i].len == 0 or std.mem.startsWith(u8, args[i], "--")) {
+                return CliParseError.MissingOptionValue;
+            }
+            entry_raw = std.fmt.parseInt(u64, args[i], 0) catch return CliParseError.InvalidEntry;
+        } else if (std.mem.eql(u8, arg, "--seq")) {
+            if (seq_raw != null) return CliParseError.DuplicateOption;
+            i += 1;
+            if (i >= args.len or args[i].len == 0 or std.mem.startsWith(u8, args[i], "--")) {
+                return CliParseError.MissingOptionValue;
+            }
+            seq_raw = std.fmt.parseInt(u64, args[i], 0) catch return CliParseError.InvalidSeq;
+        } else if (std.mem.eql(u8, arg, "--timeout")) {
+            if (timeout_raw != null) return CliParseError.DuplicateOption;
+            i += 1;
+            if (i >= args.len or args[i].len == 0 or std.mem.startsWith(u8, args[i], "--")) {
+                return CliParseError.MissingOptionValue;
+            }
+            timeout_raw = std.fmt.parseInt(u64, args[i], 0) catch return CliParseError.InvalidTimeout;
         } else if (std.mem.startsWith(u8, arg, "-")) {
             return CliParseError.UnknownOption;
         } else {
@@ -264,9 +335,13 @@ fn parseArgs(args: []const []const u8) CliParseError!CliArgs {
     }
 
     if (positional_count == 0) return CliParseError.MissingCommand;
+    // Options that only the mbox/boot commands accept; every other branch
+    // rejects them explicitly instead of silently ignoring them.
+    const needs_boot_options = payload_path != null or base_raw != null or entry_raw != null or
+        seq_raw != null or timeout_raw != null;
     if (std.mem.eql(u8, positionals[0], "uio")) {
         if (positional_count != 2) return CliParseError.TooManyPositionals;
-        if (dev_root != null or offset != null or width != null or count != null or value_raw != null) {
+        if (dev_root != null or offset != null or width != null or count != null or value_raw != null or needs_boot_options) {
             return CliParseError.UnexpectedOption;
         }
 
@@ -293,6 +368,7 @@ fn parseArgs(args: []const []const u8) CliParseError!CliArgs {
     if (std.mem.eql(u8, positionals[0], "bram")) {
         if (positional_count < 2) return CliParseError.MissingBramSubcommand;
         if (positional_count != 2) return CliParseError.TooManyPositionals;
+        if (needs_boot_options) return CliParseError.UnexpectedOption;
 
         const location = BramLocation{
             .device = device orelse GHRD_BRAM_UIO_NAME,
@@ -354,9 +430,60 @@ fn parseArgs(args: []const []const u8) CliParseError!CliArgs {
         }
         return CliParseError.UnknownCommand;
     }
+    if (std.mem.eql(u8, positionals[0], "mbox")) {
+        if (positional_count < 2) return CliParseError.MissingMboxSubcommand;
+        if (positional_count != 2) return CliParseError.TooManyPositionals;
+        if (map_index != null or offset != null or width != null or count != null or
+            value_raw != null or needs_boot_options)
+        {
+            return CliParseError.UnexpectedOption;
+        }
+
+        const location = MboxLocation{ .device = device orelse ingrid.Mbox.DEVICE_NAME };
+        const subcommand = positionals[1];
+        if (std.mem.eql(u8, subcommand, "info")) {
+            return .{
+                .sysfs_root = sysfs_root,
+                .dev_root = dev_root,
+                .action = .{ .mbox_info = location },
+            };
+        }
+        if (std.mem.eql(u8, subcommand, "status")) {
+            return .{
+                .sysfs_root = sysfs_root,
+                .dev_root = dev_root,
+                .action = .{ .mbox_status = location },
+            };
+        }
+        return CliParseError.UnknownCommand;
+    }
+    if (std.mem.eql(u8, positionals[0], "boot")) {
+        if (positional_count < 2) return CliParseError.MissingBootSubcommand;
+        if (positional_count != 2) return CliParseError.TooManyPositionals;
+        if (device != null or map_index != null or offset != null or width != null or count != null or value_raw != null) {
+            return CliParseError.UnexpectedOption;
+        }
+
+        const subcommand = positionals[1];
+        if (std.mem.eql(u8, subcommand, "run")) {
+            const base = base_raw orelse platform.payload_base;
+            return .{
+                .sysfs_root = sysfs_root,
+                .dev_root = dev_root,
+                .action = .{ .boot_run = .{
+                    .payload = payload_path orelse return CliParseError.MissingPayload,
+                    .base = base,
+                    .entry = entry_raw orelse base,
+                    .seq = seq_raw,
+                    .timeout_ms = timeout_raw orelse ingrid.DEFAULT_TIMEOUT_MS,
+                } },
+            };
+        }
+        return CliParseError.UnknownCommand;
+    }
     if (std.mem.eql(u8, positionals[0], "ghrd")) {
         if (sysfs_root != null or dev_root != null or device != null or map_index != null or
-            offset != null or width != null or count != null)
+            offset != null or width != null or count != null or needs_boot_options)
         {
             return CliParseError.UnexpectedOption;
         }
@@ -429,6 +556,9 @@ pub fn main(init: std.process.Init) !u8 {
         .bram_read => |req| cmdBramRead(gpa, io, sysfs, dev_root, req),
         .bram_write => |req| cmdBramWrite(gpa, io, sysfs, dev_root, req),
         .bram_fill => |req| cmdBramFill(gpa, io, sysfs, dev_root, req),
+        .mbox_info => |loc| cmdMboxInfo(gpa, io, sysfs_root, dev_root, loc.device),
+        .mbox_status => |loc| cmdMboxStatus(gpa, io, sysfs_root, dev_root, loc.device),
+        .boot_run => |req| cmdBootRun(gpa, io, sysfs_root, dev_root, req),
         .ghrd_status => cmdGhrdStatus(),
         .ghrd_bridge_enable => cmdGhrdBridgeEnable(),
         .ghrd_sysid => cmdGhrdSysid(),
@@ -452,6 +582,9 @@ fn printUsage(io: Io) bool {
         \\  bram read --offset OFFSET [--width 8|16|32|64] [--count N]
         \\  bram write --offset OFFSET --value VALUE [--width 8|16|32|64]
         \\  bram fill --offset OFFSET --count N --value VALUE [--width 8|16|32|64]
+        \\  mbox info [--device NAME]
+        \\  mbox status [--device NAME]
+        \\  boot run --payload FILE [--base BASE] [--entry ENTRY] [--seq N] [--timeout MS]
         \\  ghrd status
         \\  ghrd bridge enable
         \\  ghrd sysid
@@ -461,12 +594,18 @@ fn printUsage(io: Io) bool {
         \\Options:
         \\  --sysfs-root PATH     Override sysfs root (default: /sys)
         \\  --dev-root PATH       Override device root (default: /dev)
-        \\  --device NAME         UIO device name (bram default: ghrd-bram)
+        \\  --device NAME         UIO device name (bram default: ghrd-bram;
+        \\                        mbox default: ingrid-mbox)
         \\  --map INDEX           UIO map index (bram default: 0)
         \\  --offset OFFSET       Byte offset from the map's device base
         \\  --width BITS          MMIO access width: 8, 16, 32 (default), or 64
         \\  --count N             Number of values to read/fill
         \\  --value VALUE         Value to write (decimal or 0x hex)
+        \\  --payload FILE        Raw payload image to stage (boot run)
+        \\  --base BASE           Payload staging base (default: platform payload base)
+        \\  --entry ENTRY         Payload entry address (default: --base)
+        \\  --seq N               Request sequence (default: next doorbell count)
+        \\  --timeout MS          Result/handoff budget in ms (default: 2000)
         \\  -h, --help            Show this help and exit
         \\
         \\The INGRID_SYSFS_ROOT and INGRID_DEV_ROOT environment variables
@@ -935,6 +1074,374 @@ fn cmdBramFill(
         .{ req.count, @backingInt(req.width), req.value, req.offset },
     ) catch return 1;
     out.end() catch return 1;
+    return 0;
+}
+
+// ============================================================================
+// Ingrid mailbox and boot (docs/19)
+// ============================================================================
+
+/// Time between the two payload-evidence reads, in milliseconds.
+const EVIDENCE_INTERVAL_MS: i64 = 50;
+
+fn yesNo(value: bool) []const u8 {
+    return if (value) "yes" else "no";
+}
+
+fn onOff(value: bool) []const u8 {
+    return if (value) "set" else "clear";
+}
+
+/// Reports a failure to open a UIO device through the ingrid library.
+fn reportIngridOpenError(err: anyerror, device_name: []const u8) void {
+    switch (err) {
+        uio.UioError.NoDevicesFound => std.debug.print("Error: no UIO devices found under class/uio\n", .{}),
+        uio.UioError.DeviceNotFound => std.debug.print(
+            "Error: UIO device '{s}' not found (check the device-tree binding)\n",
+            .{device_name},
+        ),
+        uio.UioError.AmbiguousName => std.debug.print(
+            "Error: multiple UIO devices match '{s}'; use a unique name\n",
+            .{device_name},
+        ),
+        uio.UioError.NoMaps => std.debug.print("Error: device '{s}' has no memory maps\n", .{device_name}),
+        uio.UioError.MapNotFound => std.debug.print("Error: device '{s}' has no map 0\n", .{device_name}),
+        uio.UioError.InvalidResourceLength => std.debug.print(
+            "Error: device '{s}' map is smaller than the declared resource span\n",
+            .{device_name},
+        ),
+        error.MapWindowMismatch => std.debug.print(
+            "Error: device '{s}' is not mapped at the expected mailbox HPS window 0x{x}\n",
+            .{ device_name, platform.mbox.hps_phys_base },
+        ),
+        error.FileNotFound => std.debug.print(
+            "Error: UIO device file not found (check the UIO binding)\n",
+            .{},
+        ),
+        error.PermissionDenied, error.AccessDenied => std.debug.print(
+            "Error: permission denied opening the UIO device file (run as root or grant UIO access)\n",
+            .{},
+        ),
+        else => std.debug.print("Error: cannot open or map UIO device '{s}': {t}\n", .{ device_name, err }),
+    }
+}
+
+fn reportMboxError(err: anyerror) void {
+    switch (err) {
+        error.NotIngridMbox => std.debug.print("Error: the device is not the Ingrid mailbox (ID/CAPS mismatch)\n", .{}),
+        error.StagingMismatch => std.debug.print("Error: the staging register readback did not match the request\n", .{}),
+        error.SequenceOutOfRange => std.debug.print("Error: the request sequence does not fit the 32-bit mailbox fields\n", .{}),
+        else => std.debug.print("Error: mailbox register access failed: {t}\n", .{err}),
+    }
+}
+
+fn reportWaitError(err: anyerror) void {
+    switch (err) {
+        error.Timeout => std.debug.print("Error: timed out waiting for the core result\n", .{}),
+        error.StaleResult => std.debug.print("Error: the core published a result for a different sequence\n", .{}),
+        error.DoorbellOverrun => std.debug.print(
+            "Error: the mailbox reports sticky OVERRUN (a doorbell was refused while PENDING was set)\n",
+            .{},
+        ),
+        error.AckError => std.debug.print(
+            "Error: the mailbox reports sticky ACK_ERROR (an acknowledgement did not match PENDING_SEQ)\n",
+            .{},
+        ),
+        error.SequenceOutOfRange => std.debug.print("Error: the request sequence does not fit the 32-bit mailbox fields\n", .{}),
+        else => std.debug.print("Error: waiting for the core result failed: {t}\n", .{err}),
+    }
+}
+
+fn cmdMboxInfo(
+    allocator: Allocator,
+    io: Io,
+    sysfs_root: []const u8,
+    dev_root: []const u8,
+    device_name: []const u8,
+) u8 {
+    var mbox = ingrid.Mbox.open(allocator, io, .{
+        .sysfs_root = sysfs_root,
+        .dev_root = dev_root,
+        .device_name = device_name,
+    }) catch |err| {
+        reportIngridOpenError(err, device_name);
+        return 1;
+    };
+    defer mbox.deinit();
+
+    const id_raw = mbox.mmio.read64(ingrid.regs.id) catch |err| {
+        reportMboxError(err);
+        return 1;
+    };
+    const caps = ingrid.Mbox.Caps.decode(mbox.mmio.read64(ingrid.regs.caps) catch |err| {
+        reportMboxError(err);
+        return 1;
+    });
+    const id_ok = id_raw == platform.mbox.id_value;
+    const expected_version: u16 = @intCast(platform.mbox.caps_value & 0xFFFF);
+    const caps_ok = caps.version == expected_version;
+
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const path = uio.formatDevicePath(&path_buf, dev_root, mbox.index) catch "<path too long>";
+
+    var buffer: [8192]u8 = undefined;
+    var out = Io.File.stdout().writerStreaming(io, &buffer);
+    const w = &out.interface;
+    w.print("Device: {s} (uio{d})\n", .{ device_name, mbox.index }) catch return 1;
+    w.print("Device file: {s}\n", .{path}) catch return 1;
+    w.print("Sysfs root: {s}; device root: {s}\n", .{ sysfs_root, dev_root }) catch return 1;
+    if (mbox.plan) |plan| {
+        w.print("Physical window: 0x{x}..0x{x}\n", .{ plan.physical_start, plan.physicalEnd() }) catch return 1;
+        w.print("Page size: {d} bytes; mmap file offset: 0x{x}\n", .{ plan.page_size, plan.mmap_file_offset }) catch return 1;
+    }
+    w.print("Declared register span: 0x{x} bytes\n", .{mbox.mmio.len}) catch return 1;
+    w.print("ID: 0x{x:0>16} ({s})\n", .{ id_raw, if (id_ok) "ok" else "MISMATCH" }) catch return 1;
+    w.print("CAPS: 0x{x:0>16} (version {d}, expected {d}: {s})\n", .{
+        caps.raw, caps.version, expected_version, if (caps_ok) "ok" else "MISMATCH",
+    }) catch return 1;
+    w.print("  STAGE_SHADOW: {s}\n", .{onOff(caps.stage_shadow)}) catch return 1;
+    w.print("  SEQ_ACK: {s}\n", .{onOff(caps.seq_ack)}) catch return 1;
+    w.print("  OVERRUN flag: {s}\n", .{onOff(caps.overrun_flag)}) catch return 1;
+    w.print("  ACK_ERROR flag: {s}\n", .{onOff(caps.ack_error_flag)}) catch return 1;
+    w.print("  DOORBELL_COUNT: {s}\n", .{onOff(caps.doorbell_count)}) catch return 1;
+    out.end() catch return 1;
+    return if (id_ok and caps_ok) 0 else 1;
+}
+
+fn cmdMboxStatus(
+    allocator: Allocator,
+    io: Io,
+    sysfs_root: []const u8,
+    dev_root: []const u8,
+    device_name: []const u8,
+) u8 {
+    var mbox = ingrid.Mbox.open(allocator, io, .{
+        .sysfs_root = sysfs_root,
+        .dev_root = dev_root,
+        .device_name = device_name,
+    }) catch |err| {
+        reportIngridOpenError(err, device_name);
+        return 1;
+    };
+    defer mbox.deinit();
+
+    _ = mbox.id() catch |err| {
+        reportMboxError(err);
+        return 1;
+    };
+    const irq = mbox.irqStatus() catch |err| {
+        reportMboxError(err);
+        return 1;
+    };
+    const status = mbox.coreStatus() catch |err| {
+        reportMboxError(err);
+        return 1;
+    };
+    const count = mbox.doorbellCount() catch |err| {
+        reportMboxError(err);
+        return 1;
+    };
+
+    var buffer: [8192]u8 = undefined;
+    var out = Io.File.stdout().writerStreaming(io, &buffer);
+    const w = &out.interface;
+    w.print("IRQ_STATUS: 0x{x:0>16}\n", .{irq.raw}) catch return 1;
+    w.print("  PENDING: {s}\n", .{onOff(irq.pending)}) catch return 1;
+    w.print("  OVERRUN: {s}\n", .{onOff(irq.overrun)}) catch return 1;
+    w.print("  ACK_ERROR: {s}\n", .{onOff(irq.ack_error)}) catch return 1;
+    w.print("  PENDING_SEQ: {d}\n", .{irq.pending_seq}) catch return 1;
+    w.print("CORE_STATUS: 0x{x:0>16}\n", .{status.raw}) catch return 1;
+    w.print("  CORE_READY: {s}\n", .{yesNo(status.ready)}) catch return 1;
+    w.print("  CORE_BUSY: {s}\n", .{yesNo(status.busy)}) catch return 1;
+    w.print("  LAST_RESULT: {s} ({d})\n", .{ status.resultName(), @backingInt(status.result) }) catch return 1;
+    w.print("  LAST_REASON: {s} (0x{x})\n", .{ status.reasonName(), status.reason }) catch return 1;
+    w.print("  LAST_SEQ: {d}\n", .{status.seq}) catch return 1;
+    w.print("DOORBELL_COUNT: {d}\n", .{count}) catch return 1;
+    out.end() catch return 1;
+    return 0;
+}
+
+fn cmdBootRun(
+    allocator: Allocator,
+    io: Io,
+    sysfs_root: []const u8,
+    dev_root: []const u8,
+    request: BootRunRequest,
+) u8 {
+    var mbox = ingrid.Mbox.open(allocator, io, .{
+        .sysfs_root = sysfs_root,
+        .dev_root = dev_root,
+    }) catch |err| {
+        reportIngridOpenError(err, ingrid.Mbox.DEVICE_NAME);
+        return 1;
+    };
+    defer mbox.deinit();
+    var bram = ingrid.Bram.open(allocator, io, .{
+        .sysfs_root = sysfs_root,
+        .dev_root = dev_root,
+    }) catch |err| {
+        reportIngridOpenError(err, ingrid.Bram.DEVICE_NAME);
+        return 1;
+    };
+    defer bram.deinit();
+
+    _ = mbox.id() catch |err| {
+        reportMboxError(err);
+        return 1;
+    };
+
+    // Read the payload file bounded by the payload region before staging.
+    const payload = Io.Dir.cwd().readFileAlloc(
+        io,
+        request.payload,
+        allocator,
+        .limited64(platform.payload_size + 1),
+    ) catch |err| switch (err) {
+        error.StreamTooLong => {
+            std.debug.print(
+                "Error: payload file is larger than the payload region ({d} bytes)\n",
+                .{platform.payload_size},
+            );
+            return 1;
+        },
+        else => {
+            std.debug.print("Error: cannot read payload file '{s}': {t}\n", .{ request.payload, err });
+            return 1;
+        },
+    };
+    defer allocator.free(payload);
+
+    const seq = request.seq orelse blk: {
+        const count = mbox.doorbellCount() catch |err| {
+            reportMboxError(err);
+            return 1;
+        };
+        break :blk count + 1;
+    };
+
+    std.debug.print("Payload: {s} ({d} bytes)\n", .{ request.payload, payload.len });
+    std.debug.print(
+        "Staging: base 0x{x}, entry 0x{x}, seq {d}, timeout {d} ms\n",
+        .{ request.base, request.entry, seq, request.timeout_ms },
+    );
+
+    // docs/19 §6.5 steps 1-2: commit the image and verify the readback
+    // through the same UIO mapping before staging the request.
+    var mismatch: u64 = std.math.maxInt(u64);
+    bram.loadImage(payload, request.base, &mismatch) catch |err| {
+        switch (err) {
+            error.ImageVerifyMismatch => std.debug.print(
+                "Error: staged image readback mismatch at image byte offset 0x{x}\n",
+                .{mismatch},
+            ),
+            error.ImageEmpty => std.debug.print("Error: payload file '{s}' is empty\n", .{request.payload}),
+            error.ImageOutOfPayloadRegion => {
+                const end = std.math.add(u64, request.base, payload.len) catch std.math.maxInt(u64);
+                std.debug.print(
+                    "Error: image [0x{x}, 0x{x}) is not fully inside the payload region [0x{x}, 0x{x})\n",
+                    .{ request.base, end, platform.payload_base, platform.payload_end },
+                );
+            },
+            else => std.debug.print("Error: cannot stage the payload image: {t}\n", .{err}),
+        }
+        return 1;
+    };
+    std.debug.print("Staged and verified {d} bytes at 0x{x}\n", .{ payload.len, request.base });
+
+    // docs/19 §6.5 steps 3-4: field readback, then one doorbell store.
+    mbox.writeStaging(request.entry, request.base, payload.len, platform.mbox.cmd_boot, seq) catch |err| {
+        reportMboxError(err);
+        return 1;
+    };
+    std.debug.print("Request staged and verified: cmd BOOT, entry 0x{x}, seq {d}\n", .{ request.entry, seq });
+    mbox.ringDoorbell() catch |err| {
+        reportMboxError(err);
+        return 1;
+    };
+    std.debug.print("Doorbell rung; waiting up to {d} ms for the core result\n", .{request.timeout_ms});
+
+    const status = mbox.waitResult(io, seq, request.timeout_ms) catch |err| {
+        reportWaitError(err);
+        // Best-effort diagnostics for the failure.
+        if (mbox.irqStatus()) |irq| {
+            std.debug.print(
+                "  IRQ_STATUS: 0x{x} (pending {s}, overrun {s}, ack_error {s}, pending_seq {d})\n",
+                .{ irq.raw, onOff(irq.pending), onOff(irq.overrun), onOff(irq.ack_error), irq.pending_seq },
+            );
+        } else |_| {}
+        if (mbox.coreStatus()) |core| {
+            std.debug.print(
+                "  CORE_STATUS: 0x{x} (ready {s}, busy {s}, result {s}, reason {s}, seq {d})\n",
+                .{ core.raw, yesNo(core.ready), yesNo(core.busy), core.resultName(), core.reasonName(), core.seq },
+            );
+        } else |_| {}
+        return 1;
+    };
+    std.debug.print("Core result: {s} (seq {d}, reason {s})\n", .{
+        status.resultName(), status.seq, status.reasonName(),
+    });
+
+    if (status.result == .rejected) {
+        const hint: []const u8 = switch (status.reason) {
+            platform.boot_reason.bad_command => "REQ_META.cmd is not the BOOT command",
+            platform.boot_reason.bad_image => "the image is empty or outside the payload region",
+            platform.boot_reason.bad_entry => "the entry is misaligned or outside the image",
+            platform.boot_reason.unexpected => "a non-mailbox trap was taken by the bootloader",
+            platform.boot_reason.ack_mismatch => "the hardware reported ACK_ERROR",
+            platform.boot_reason.internal => "internal bootloader error",
+            else => "unknown reject reason",
+        };
+        std.debug.print("Error: the bootloader rejected the request: {s} (0x{x}): {s}\n", .{
+            status.reasonName(), status.reason, hint,
+        });
+        return 1;
+    }
+
+    // Accepted: the handoff record is coherent once magic and seq match
+    // (docs/19 §6.5); it must appear within the same timeout budget.
+    const record = bram.waitHandoff(io, seq, request.timeout_ms) catch |err| {
+        switch (err) {
+            error.Timeout => std.debug.print(
+                "Error: the handoff record did not appear within {d} ms\n",
+                .{request.timeout_ms},
+            ),
+            else => std.debug.print("Error: cannot read the handoff record: {t}\n", .{err}),
+        }
+        return 1;
+    };
+    std.debug.print(
+        "Handoff: magic 0x{x} seq {d} state {s} ({d}) reason {s} (0x{x})\n",
+        .{ record.magic, record.seq, record.stateName(), record.state, record.reasonName(), record.reason },
+    );
+    std.debug.print(
+        "Handoff: entry_pc 0x{x} img_base 0x{x} img_len {d} mailbox_base 0x{x}\n",
+        .{ record.entry_pc, record.img_base, record.img_len, record.mailbox_base },
+    );
+
+    // Payload evidence from the RESULT convention: two reads separated in
+    // time show the example payload's liveness counter.
+    const first = bram.resultArea() catch |err| {
+        std.debug.print("Error: cannot read the result area: {t}\n", .{err});
+        return 1;
+    };
+    Io.sleep(io, Io.Duration.fromMilliseconds(EVIDENCE_INTERVAL_MS), .awake) catch {};
+    const second = bram.resultArea() catch |err| {
+        std.debug.print("Error: cannot read the result area: {t}\n", .{err});
+        return 1;
+    };
+    if (first.magic == platform.result.magic and second.magic == platform.result.magic) {
+        std.debug.print("Payload evidence: magic 0x{x} counter 0x{x} -> 0x{x} ({s})\n", .{
+            second.magic,
+            first.counter,
+            second.counter,
+            if (second.counter != first.counter) "advancing" else "unchanged",
+        });
+    } else {
+        std.debug.print(
+            "Payload evidence: result magic 0x{x}/0x{x} (expected 0x{x}); the payload has not published the result area\n",
+            .{ first.magic, second.magic, platform.result.magic },
+        );
+    }
     return 0;
 }
 
@@ -1665,4 +2172,386 @@ test "cmdBramRead and cmdBramWrite reject bounds, alignment, and wrong maps" {
         dev_root,
         location,
     ));
+}
+
+// ----------------------------------------------------------------------------
+// Ingrid mailbox and boot fixtures
+// ----------------------------------------------------------------------------
+
+fn writeFixtureU64(io: Io, file: Io.File, offset: u64, value: u64) !void {
+    var bytes: [8]u8 = undefined;
+    std.mem.writeInt(u64, &bytes, value, .little);
+    try file.writePositionalAll(io, &bytes, offset);
+}
+
+fn readFixtureU64(io: Io, file: Io.File, offset: u64) !u64 {
+    var bytes: [8]u8 = undefined;
+    const count = try file.readPositionalAll(io, &bytes, offset);
+    if (count != 8) return error.ShortFixtureRead;
+    return std.mem.readInt(u64, &bytes, .little);
+}
+
+fn fixtureSysfsRoot(io: Io, dir: Io.Dir, buf: []u8) ![]const u8 {
+    var dir_path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const dir_len = try dir.realPath(io, &dir_path_buf);
+    return std.fmt.bufPrint(buf, "{s}", .{dir_path_buf[0..dir_len]});
+}
+
+/// Combined fixture matching the real bindings: uio0 "ingrid-mbox" at
+/// 0xff208000 (one page, ID/CAPS answered by the backing file) and uio1
+/// "ghrd-bram" at 0xff220000 (128 KiB).
+fn fixtureIngridDevices(io: Io, dir: Io.Dir) !void {
+    try dir.createDirPath(io, "class/uio/uio0/maps/map0");
+    try dir.writeFile(io, .{ .sub_path = "class/uio/uio0/name", .data = ingrid.Mbox.DEVICE_NAME ++ "\n" });
+    try dir.writeFile(io, .{ .sub_path = "class/uio/uio0/dev", .data = "253:0\n" });
+    try dir.writeFile(io, .{ .sub_path = "class/uio/uio0/maps/map0/addr", .data = "0xff208000\n" });
+    try dir.writeFile(io, .{ .sub_path = "class/uio/uio0/maps/map0/size", .data = "0x1000\n" });
+    try dir.writeFile(io, .{ .sub_path = "class/uio/uio0/maps/map0/offset", .data = "0x0\n" });
+    try dir.writeFile(io, .{ .sub_path = "class/uio/uio0/maps/map0/name", .data = "mbox\n" });
+
+    try dir.createDirPath(io, "class/uio/uio1/maps/map0");
+    try dir.writeFile(io, .{ .sub_path = "class/uio/uio1/name", .data = ingrid.Bram.DEVICE_NAME ++ "\n" });
+    try dir.writeFile(io, .{ .sub_path = "class/uio/uio1/dev", .data = "253:1\n" });
+    try dir.writeFile(io, .{ .sub_path = "class/uio/uio1/maps/map0/addr", .data = "0xff220000\n" });
+    try dir.writeFile(io, .{ .sub_path = "class/uio/uio1/maps/map0/size", .data = "0x20000\n" });
+    try dir.writeFile(io, .{ .sub_path = "class/uio/uio1/maps/map0/offset", .data = "0x0\n" });
+    try dir.writeFile(io, .{ .sub_path = "class/uio/uio1/maps/map0/name", .data = "bram\n" });
+
+    try dir.createDirPath(io, "dev");
+    const mbox_file = try dir.createFile(io, "dev/uio0", .{ .read = true, .truncate = true });
+    defer mbox_file.close(io);
+    try mbox_file.setLength(io, 0x1000);
+    try writeFixtureU64(io, mbox_file, ingrid.regs.id, platform.mbox.id_value);
+    try writeFixtureU64(io, mbox_file, ingrid.regs.caps, platform.mbox.caps_value);
+
+    const bram_file = try dir.createFile(io, "dev/uio1", .{ .read = true, .truncate = true });
+    defer bram_file.close(io);
+    try bram_file.setLength(io, platform.ram_size);
+}
+
+test "CLI parses mbox info and status with the default and custom device" {
+    const info = try parseArgs(&.{ "ingrid-hps", "mbox", "info" });
+    switch (info.action) {
+        .mbox_info => |loc| try testing.expectEqualStrings(ingrid.Mbox.DEVICE_NAME, loc.device),
+        else => return error.TestUnexpectedResult,
+    }
+
+    const status = try parseArgs(&.{
+        "ingrid-hps",
+        "--sysfs-root",
+        "/tmp/sys",
+        "--dev-root",
+        "/tmp/dev",
+        "mbox",
+        "status",
+        "--device",
+        "custom-mbox",
+    });
+    try testing.expectEqualStrings("/tmp/sys", status.sysfs_root.?);
+    try testing.expectEqualStrings("/tmp/dev", status.dev_root.?);
+    switch (status.action) {
+        .mbox_status => |loc| try testing.expectEqualStrings("custom-mbox", loc.device),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "CLI parses boot run defaults and explicit options" {
+    const defaults = try parseArgs(&.{ "ingrid-hps", "boot", "run", "--payload", "/tmp/payload.bin" });
+    switch (defaults.action) {
+        .boot_run => |req| {
+            try testing.expectEqualStrings("/tmp/payload.bin", req.payload);
+            try testing.expectEqual(platform.payload_base, req.base);
+            try testing.expectEqual(platform.payload_base, req.entry);
+            try testing.expectEqual(@as(?u64, null), req.seq);
+            try testing.expectEqual(ingrid.DEFAULT_TIMEOUT_MS, req.timeout_ms);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+
+    const explicit = try parseArgs(&.{
+        "ingrid-hps",
+        "--sysfs-root",
+        "/tmp/sys",
+        "--dev-root",
+        "/tmp/dev",
+        "boot",
+        "run",
+        "--payload",
+        "/tmp/p.bin",
+        "--base",
+        "0x9000",
+        "--entry",
+        "0x9004",
+        "--seq",
+        "7",
+        "--timeout",
+        "250",
+    });
+    try testing.expectEqualStrings("/tmp/sys", explicit.sysfs_root.?);
+    try testing.expectEqualStrings("/tmp/dev", explicit.dev_root.?);
+    switch (explicit.action) {
+        .boot_run => |req| {
+            try testing.expectEqual(@as(u64, 0x9000), req.base);
+            try testing.expectEqual(@as(u64, 0x9004), req.entry);
+            try testing.expectEqual(@as(?u64, 7), req.seq);
+            try testing.expectEqual(@as(u64, 250), req.timeout_ms);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "CLI rejects missing or invalid mbox and boot options" {
+    try testing.expectError(CliParseError.MissingMboxSubcommand, parseArgs(&.{ "ingrid-hps", "mbox" }));
+    try testing.expectError(CliParseError.MissingBootSubcommand, parseArgs(&.{ "ingrid-hps", "boot" }));
+    try testing.expectError(CliParseError.MissingPayload, parseArgs(&.{ "ingrid-hps", "boot", "run" }));
+    try testing.expectError(
+        CliParseError.InvalidBase,
+        parseArgs(&.{ "ingrid-hps", "boot", "run", "--payload", "img", "--base", "later" }),
+    );
+    try testing.expectError(
+        CliParseError.InvalidEntry,
+        parseArgs(&.{ "ingrid-hps", "boot", "run", "--payload", "img", "--entry", "later" }),
+    );
+    try testing.expectError(
+        CliParseError.InvalidSeq,
+        parseArgs(&.{ "ingrid-hps", "boot", "run", "--payload", "img", "--seq", "next" }),
+    );
+    try testing.expectError(
+        CliParseError.InvalidTimeout,
+        parseArgs(&.{ "ingrid-hps", "boot", "run", "--payload", "img", "--timeout", "soon" }),
+    );
+    try testing.expectError(
+        CliParseError.UnexpectedOption,
+        parseArgs(&.{ "ingrid-hps", "mbox", "info", "--offset", "0" }),
+    );
+    try testing.expectError(
+        CliParseError.UnexpectedOption,
+        parseArgs(&.{ "ingrid-hps", "mbox", "status", "--payload", "img" }),
+    );
+    try testing.expectError(
+        CliParseError.UnexpectedOption,
+        parseArgs(&.{ "ingrid-hps", "bram", "info", "--payload", "img" }),
+    );
+    try testing.expectError(
+        CliParseError.UnexpectedOption,
+        parseArgs(&.{ "ingrid-hps", "uio", "list", "--timeout", "5" }),
+    );
+    try testing.expectError(
+        CliParseError.UnexpectedOption,
+        parseArgs(&.{ "ingrid-hps", "ghrd", "status", "--seq", "1" }),
+    );
+    try testing.expectError(CliParseError.UnknownCommand, parseArgs(&.{ "ingrid-hps", "mbox", "explode" }));
+    try testing.expectError(CliParseError.UnknownCommand, parseArgs(&.{ "ingrid-hps", "boot", "explode" }));
+}
+
+test "cmdMboxInfo and cmdMboxStatus succeed on the combined fixture" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try fixtureIngridDevices(io, tmp.dir);
+
+    var sysfs_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    var dev_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const sysfs_root = try fixtureSysfsRoot(io, tmp.dir, &sysfs_buf);
+    const dev_root = try fixtureDevRoot(io, tmp.dir, &dev_buf);
+
+    try testing.expectEqual(@as(u8, 0), cmdMboxInfo(
+        testing.allocator,
+        io,
+        sysfs_root,
+        dev_root,
+        ingrid.Mbox.DEVICE_NAME,
+    ));
+    try testing.expectEqual(@as(u8, 0), cmdMboxStatus(
+        testing.allocator,
+        io,
+        sysfs_root,
+        dev_root,
+        ingrid.Mbox.DEVICE_NAME,
+    ));
+}
+
+test "cmdMboxInfo and cmdMboxStatus fail on a wrong mailbox ID" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try fixtureIngridDevices(io, tmp.dir);
+
+    const file = try tmp.dir.openFile(io, "dev/uio0", .{ .mode = .read_write });
+    defer file.close(io);
+    try writeFixtureU64(io, file, ingrid.regs.id, 0);
+
+    var sysfs_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    var dev_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const sysfs_root = try fixtureSysfsRoot(io, tmp.dir, &sysfs_buf);
+    const dev_root = try fixtureDevRoot(io, tmp.dir, &dev_buf);
+
+    try testing.expectEqual(@as(u8, 1), cmdMboxInfo(
+        testing.allocator,
+        io,
+        sysfs_root,
+        dev_root,
+        ingrid.Mbox.DEVICE_NAME,
+    ));
+    try testing.expectEqual(@as(u8, 1), cmdMboxStatus(
+        testing.allocator,
+        io,
+        sysfs_root,
+        dev_root,
+        ingrid.Mbox.DEVICE_NAME,
+    ));
+}
+
+test "cmdBootRun stages, verifies, rings, and accepts the handoff record" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try fixtureIngridDevices(io, tmp.dir);
+
+    const payload = [_]u8{
+        0x13, 0x05, 0x00, 0x00, // addi a0, x0, 0
+        0x6F, 0x00, 0x00, 0x00, // j .
+        0x73, 0x00, 0x10, 0x00, // wfi (unreachable here, just bytes)
+        0x00, 0x00, // tail bytes to exercise the partial-word path
+    };
+    try tmp.dir.writeFile(io, .{ .sub_path = "payload.bin", .data = &payload });
+
+    // What the bootloader would have written for seq 1 before ACKing.
+    const bram_file = try tmp.dir.openFile(io, "dev/uio1", .{ .mode = .read_write });
+    defer bram_file.close(io);
+    try writeFixtureU64(io, bram_file, platform.handoff.base + platform.handoff.magic_offset, platform.handoff.magic);
+    try writeFixtureU64(io, bram_file, platform.handoff.base + platform.handoff.seq_offset, 1);
+    try writeFixtureU64(io, bram_file, platform.handoff.base + platform.handoff.state_offset, ingrid.handoff_state_accepted);
+    try writeFixtureU64(io, bram_file, platform.handoff.base + platform.handoff.entry_pc_offset, platform.payload_base);
+    try writeFixtureU64(io, bram_file, platform.handoff.base + platform.handoff.img_base_offset, platform.payload_base);
+    try writeFixtureU64(io, bram_file, platform.handoff.base + platform.handoff.img_len_offset, payload.len);
+    try writeFixtureU64(io, bram_file, platform.handoff.base + platform.handoff.mailbox_base_offset, platform.mbox.base);
+    try writeFixtureU64(io, bram_file, platform.result.base + platform.result.magic_offset, platform.result.magic);
+    try writeFixtureU64(io, bram_file, platform.result.base + platform.result.counter_offset, 0x1234);
+
+    // The core has already accepted seq 1 (as it would after the bootloader ran).
+    const mbox_file = try tmp.dir.openFile(io, "dev/uio0", .{ .mode = .read_write });
+    defer mbox_file.close(io);
+    const accepted_status: u64 = (@as(u64, 1) << platform.mbox.core_status_seq_shift) |
+        (@as(u64, @backingInt(ingrid.CoreResult.accepted)) << platform.mbox.core_status_result_shift) |
+        (@as(u64, 1) << platform.mbox.core_status_ready_bit);
+    try writeFixtureU64(io, mbox_file, ingrid.regs.core_status, accepted_status);
+
+    var sysfs_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    var dev_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    var payload_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const sysfs_root = try fixtureSysfsRoot(io, tmp.dir, &sysfs_buf);
+    const dev_root = try fixtureDevRoot(io, tmp.dir, &dev_buf);
+    const payload_path = try std.fmt.bufPrint(&payload_buf, "{s}/payload.bin", .{sysfs_root});
+
+    try testing.expectEqual(@as(u8, 0), cmdBootRun(testing.allocator, io, sysfs_root, dev_root, .{
+        .payload = payload_path,
+        .base = platform.payload_base,
+        .entry = platform.payload_base,
+        .seq = null, // resolves to doorbell count 0 + 1
+        .timeout_ms = 500,
+    }));
+
+    // The image was staged and verified into the BRAM fixture file.
+    var staged: [payload.len]u8 = undefined;
+    _ = try bram_file.readPositionalAll(io, &staged, platform.payload_base);
+    try testing.expectEqualSlices(u8, &payload, &staged);
+
+    // The staging registers and REQ_META landed in the mailbox fixture file.
+    try testing.expectEqual(@as(u64, platform.payload_base), try readFixtureU64(io, mbox_file, ingrid.regs.entry_pc));
+    try testing.expectEqual(@as(u64, platform.payload_base), try readFixtureU64(io, mbox_file, ingrid.regs.img_base));
+    try testing.expectEqual(@as(u64, payload.len), try readFixtureU64(io, mbox_file, ingrid.regs.img_len));
+    const meta = try readFixtureU64(io, mbox_file, ingrid.regs.req_meta);
+    try testing.expectEqual(platform.mbox.cmd_boot, meta & platform.mbox.req_meta_cmd_mask);
+    try testing.expectEqual(@as(u64, 1), meta >> platform.mbox.req_meta_seq_shift);
+}
+
+test "cmdBootRun exits non-zero on a rejected result" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try fixtureIngridDevices(io, tmp.dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "payload.bin", .data = &[_]u8{ 1, 2, 3, 4 } });
+
+    const mbox_file = try tmp.dir.openFile(io, "dev/uio0", .{ .mode = .read_write });
+    defer mbox_file.close(io);
+    const rejected_status: u64 = (@as(u64, 1) << platform.mbox.core_status_seq_shift) |
+        (@as(u64, @backingInt(ingrid.CoreResult.rejected)) << platform.mbox.core_status_result_shift) |
+        (@as(u64, platform.boot_reason.bad_image) << platform.mbox.core_status_reason_shift) |
+        (@as(u64, 1) << platform.mbox.core_status_ready_bit);
+    try writeFixtureU64(io, mbox_file, ingrid.regs.core_status, rejected_status);
+
+    var sysfs_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    var dev_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    var payload_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const sysfs_root = try fixtureSysfsRoot(io, tmp.dir, &sysfs_buf);
+    const dev_root = try fixtureDevRoot(io, tmp.dir, &dev_buf);
+    const payload_path = try std.fmt.bufPrint(&payload_buf, "{s}/payload.bin", .{sysfs_root});
+
+    try testing.expectEqual(@as(u8, 1), cmdBootRun(testing.allocator, io, sysfs_root, dev_root, .{
+        .payload = payload_path,
+        .base = platform.payload_base,
+        .entry = platform.payload_base,
+        .seq = null,
+        .timeout_ms = 500,
+    }));
+}
+
+test "cmdBootRun exits non-zero when the core never publishes a result" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try fixtureIngridDevices(io, tmp.dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "payload.bin", .data = &[_]u8{ 1, 2, 3, 4 } });
+
+    var sysfs_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    var dev_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    var payload_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const sysfs_root = try fixtureSysfsRoot(io, tmp.dir, &sysfs_buf);
+    const dev_root = try fixtureDevRoot(io, tmp.dir, &dev_buf);
+    const payload_path = try std.fmt.bufPrint(&payload_buf, "{s}/payload.bin", .{sysfs_root});
+
+    // CORE_STATUS stays zero: the bounded wait must time out and report.
+    try testing.expectEqual(@as(u8, 1), cmdBootRun(testing.allocator, io, sysfs_root, dev_root, .{
+        .payload = payload_path,
+        .base = platform.payload_base,
+        .entry = platform.payload_base,
+        .seq = 1,
+        .timeout_ms = 5,
+    }));
+}
+
+test "cmdBootRun fails for a missing or oversized payload file" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try fixtureIngridDevices(io, tmp.dir);
+
+    var sysfs_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    var dev_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const sysfs_root = try fixtureSysfsRoot(io, tmp.dir, &sysfs_buf);
+    const dev_root = try fixtureDevRoot(io, tmp.dir, &dev_buf);
+
+    const missing = try std.fmt.bufPrint(&path_buf, "{s}/missing.bin", .{sysfs_root});
+    try testing.expectEqual(@as(u8, 1), cmdBootRun(testing.allocator, io, sysfs_root, dev_root, .{
+        .payload = missing,
+        .base = platform.payload_base,
+        .entry = platform.payload_base,
+        .seq = 1,
+        .timeout_ms = 10,
+    }));
+
+    const huge = try tmp.dir.createFile(io, "huge.bin", .{ .read = true, .truncate = true });
+    defer huge.close(io);
+    try huge.setLength(io, platform.payload_size + 1);
+    var huge_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const huge_path = try std.fmt.bufPrint(&huge_buf, "{s}/huge.bin", .{sysfs_root});
+    try testing.expectEqual(@as(u8, 1), cmdBootRun(testing.allocator, io, sysfs_root, dev_root, .{
+        .payload = huge_path,
+        .base = platform.payload_base,
+        .entry = platform.payload_base,
+        .seq = 1,
+        .timeout_ms = 10,
+    }));
 }
