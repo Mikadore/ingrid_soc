@@ -4,7 +4,7 @@
 // enum encodings) as its Spade counterpart so the existing benches can run
 // against either implementation.
 /* verilator lint_off DECLFILENAME */
-module ingrid_sv_alu_dut (
+module archive_spade_sv_alu_dut (
     input  logic [3:0]  op,
     input  logic [63:0] a,
     input  logic [63:0] b,
@@ -25,7 +25,7 @@ module ingrid_sv_alu_dut (
 /* verilator lint_on DECLFILENAME */
 endmodule
 
-module ingrid_sv_regfile_dut (
+module archive_spade_sv_regfile_dut (
     input  logic        clk,
     input  logic        rst,
     input  logic [4:0]  rs1,
@@ -54,7 +54,7 @@ module ingrid_sv_regfile_dut (
 /* verilator lint_on DECLFILENAME */
 endmodule
 
-module ingrid_sv_decode_dut (
+module archive_spade_sv_decode_dut (
     input  logic [31:0] instr,
     output logic [3:0]  kind,
     output logic [4:0]  rs1,
@@ -95,7 +95,7 @@ module ingrid_sv_decode_dut (
 /* verilator lint_on DECLFILENAME */
 endmodule
 
-module ingrid_sv_memory_dut (
+module archive_spade_sv_memory_dut (
     input  logic        clk,
     input  logic        rst,
     input  logic        fetch_valid,

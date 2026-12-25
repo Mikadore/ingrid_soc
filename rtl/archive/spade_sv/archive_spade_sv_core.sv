@@ -30,7 +30,7 @@
 // The state register uses the declaration-order encoding of CoreState in
 // src/main.spade (FetchRequest=0 .. Halt=5).
 /* verilator lint_off UNUSEDSIGNAL */
-module ingrid_sv_core (
+module archive_spade_sv_core (
     input  logic        clk,
     input  logic        rst,
     input  logic        avm_waitrequest,

@@ -1,19 +1,31 @@
-# Hand-written SystemVerilog twin of the Spade core: post-fit Fmax comparison
+# ARCHIVED hand-written SystemVerilog twin of the Spade core: post-fit Fmax comparison
 
-This document records a selectable-alternative implementation experiment:
-the sequential Spade RV64I core (`src/*.spade`, generated `build/spade.sv`)
-was translated 1:1 into hand-written SystemVerilog
-(`rtl/spade_sv/`, top module `ingrid_sv_core`), verified for
-cycle-equivalent behavior, and both implementations were then compiled
-through the full DE10-Nano GHRD Quartus flow to compare post-fit Fmax for
-the 40 MHz core clock. The Spade implementation remains the baseline; the
-twin is an alternative build of the same design, not a replacement.
+> **Archive status.** The SystemVerilog twin is archived under
+> `rtl/archive/spade_sv/` and retained only for explicit, opt-in historical
+> comparison. It is **not** the active core and is excluded from the default
+> build, `ingrid test spade`, default lint, and default `soc`/GHRD paths. It
+> is reachable only through the explicit `spade-archive-sv` test suite or the
+> `*-archive-sv` Ninja comparison targets. The active mainline is the Spade
+> workspace (`src/*.spade` -> generated `build/spade.sv`).
+
+This document records a historical selectable-alternative implementation
+experiment: the single-cycle sequential Spade RV64I core (`src/*.spade`,
+generated `build/spade.sv`) was translated 1:1 into hand-written
+SystemVerilog (`rtl/archive/spade_sv/`, top module `archive_spade_sv_core`),
+verified for cycle-equivalent behavior at that revision, and both
+implementations were then compiled through the full DE10-Nano GHRD Quartus
+flow to compare post-fit Fmax for the 40 MHz core clock. The Spade
+implementation remains the baseline; the archived twin is an opt-in
+historical comparison artifact, not a replacement.
 
 Nothing here claims timing closure or hardware validation: the numbers below
-are Quartus Timing Analyzer reports for two fresh compilations. No hardware
-was programmed and no SD card was written for this experiment.
+are single-seed Quartus Timing Analyzer reports for two fresh compilations.
+No hardware was programmed and no SD card was written for this experiment.
+The cycle-by-cycle equivalence claim applies only to the single-cycle Spade
+core revision measured here; a later core with a different cycle model is
+compared architecturally, not cycle by cycle.
 
-## 1. The SystemVerilog twin (rtl/spade_sv/)
+## 1. The ARCHIVED SystemVerilog twin (rtl/archive/spade_sv/)
 
 The translation is literal: it preserves the Spade implementation's
 interfaces, widths, enum encodings, state encodings, reset behavior, decode
@@ -21,15 +33,15 @@ tables, ALU and register-file behavior, memory transactions, stalls, halt
 behavior, and every documented limitation. It is not a redesign or a
 performance pass; no defect was fixed and no feature was added.
 
-| Spade source (src/)                  | Hand-written SystemVerilog (rtl/spade_sv/)   | Module in twin            |
+| Spade source (src/)                  | ARCHIVED SystemVerilog (rtl/archive/spade_sv/) | Module in archived twin   |
 |--------------------------------------|----------------------------------------------|---------------------------|
 | `common.spade` (control enums)       | `ingrid_sv_pkg.sv` (localparams, same indices)| —                         |
 | `decode.spade` (`decode`)            | `ingrid_sv_pkg.sv` (`sv_decode`)             | —                         |
 | `alu.spade` (`ingrid_alu`)           | `ingrid_sv_alu.sv`                           | `ingrid_sv_alu`           |
 | `regfile.spade` (`regfile<64>`)      | `ingrid_sv_regfile.sv`                       | `ingrid_sv_regfile`       |
 | `memory_unit.spade` (`ingrid_spade_memory`) | `ingrid_sv_memory.sv`                | `ingrid_sv_memory`        |
-| `main.spade` (`ingrid_spade_core`)   | `ingrid_sv_core.sv`                          | `ingrid_sv_core`          |
-| flattened `*_dut` cocotb tops        | `ingrid_sv_dut_tops.sv`                      | `ingrid_sv_{alu,regfile,decode,memory}_dut` |
+| `main.spade` (`ingrid_spade_core`)   | `archive_spade_sv_core.sv`                          | `archive_spade_sv_core`   |
+| flattened `*_dut` cocotb tops        | `ingrid_sv_dut_tops.sv`                      | `archive_spade_sv_{alu,regfile,decode,memory}_dut` |
 
 Behavioral details that were carried over verbatim:
 
@@ -52,58 +64,68 @@ Behavioral details that were carried over verbatim:
   and halt status carries the PC *register* (held at the faulting
   instruction).
 
-One structural addition is unavoidable: the hand-written top is named
-`ingrid_sv_core` (so it can coexist with the generated `ingrid_spade_core`
-in one simulation), while the shared Platform Designer wrapper
-(`platform/ghrd/ip/ingrid_spade_core/ingrid_spade_core_wrapper.sv`)
-instantiates the boundary name `ingrid_spade_core`. The twin build therefore
-stages one extra file, `rtl/spade_sv/ingrid_sv_quartus_alias.sv`, which
-defines a logic-free `ingrid_spade_core` module that instantiates
-`ingrid_sv_core`. This alias exists **only** in the twin GHRD build
-(`build/sv_core/spade.quartus.sv`); it is never compiled together with the
-generated Spade HDL, and synthesis keeps it as a hierarchy level with no
-logic between the two levels (visible in the fitter hierarchy and in the
-critical-path endpoint names).
+One structural addition is unavoidable: the archived core top is named
+`archive_spade_sv_core` (so it can coexist with the generated
+`ingrid_spade_core` in one simulation), while the shared Platform Designer
+wrapper (`platform/ghrd/ip/ingrid_spade_core/ingrid_spade_core_wrapper.sv`)
+instantiates the boundary name `ingrid_spade_core`. The archived twin build
+therefore stages one extra file,
+`rtl/archive/spade_sv/ingrid_sv_quartus_alias.sv`, which defines a
+logic-free `ingrid_spade_core` module that instantiates
+`archive_spade_sv_core`. This alias exists **only** in the explicit archived
+GHRD comparison build (`build/archive_sv_core/spade.quartus.sv`); it is
+never compiled together with the generated Spade HDL, and synthesis keeps it
+as a hierarchy level with no logic between the two levels (visible in the
+fitter hierarchy and in the critical-path endpoint names).
 
-Source ordering is explicit: Bender targets `ingrid_sv_core`,
-`ingrid_sv_{alu,regfile,decode,memory}_dut` and `ingrid_spade_sv_diff`
-list the package first, then the modules in dependency order
-(`Bender.yml`), and the Python/Ninja graph consumes those flists exactly
-like the generated Spade ones.
+Source ordering is explicit: Bender targets `archive_spade_sv_core`,
+`archive_spade_sv_{alu,regfile,decode,memory}_dut` and
+`archive_spade_sv_diff` list the package first, then the modules in
+dependency order (`Bender.yml`), and the Python/Ninja graph consumes those
+flists exactly like the generated Spade ones only when the archive comparison
+targets are requested.
 
 ## 2. Verification (simulation only)
 
 All claims below are simulator results; none of them establish hardware
 behavior or timing.
 
-### 2.1 Reused Spade benches against the twin
+### 2.1 Reused Spade benches against the archived twin
 
-The existing Spade cocotb benches run unchanged against the twin tops
-(same port names/widths/encodings), through the new `test-spade-sv-*`
-Ninja aliases (`SimConfig.sv_tests`); `uv run ingrid test spade` now runs
-both suites:
+The existing Spade cocotb benches run unchanged against the archived twin
+tops (same port names/widths/encodings), through the explicit opt-in
+`test-archive-spade-sv-*` Ninja aliases (`SimConfig.archive_sv_tests`) or
+`uv run ingrid test spade-archive-sv --sim verilator|questa`. They are not
+part of `uv run ingrid test spade`, which runs the active generated Spade
+suites only:
 
-| bench (same module as Spade suite) | DUT (twin)              | Verilator | Questa 2025.2 |
+| bench (same module as Spade suite) | DUT (archived twin)     | Verilator | Questa 2025.2 |
 |------------------------------------|-------------------------|-----------|---------------|
-| `test_spade_alu`                   | `ingrid_sv_alu_dut`     | 1 pass    | 1 pass        |
-| `test_spade_regfile`               | `ingrid_sv_regfile_dut` | 1 pass    | 1 pass        |
-| `test_spade_decode`                | `ingrid_sv_decode_dut`  | 7 pass    | 7 pass        |
-| `test_spade_memory`                | `ingrid_sv_memory_dut`  | 3 pass    | 3 pass        |
-| `test_ingrid_spade_core`           | `ingrid_sv_core`        | 31 pass   | 31 pass       |
-| `test_spade_core_reference` (QEMU) | `ingrid_sv_core`        | 1 pass    | 1 pass        |
+| `test_spade_alu`                   | `archive_spade_sv_alu_dut`     | 1 pass    | 1 pass        |
+| `test_spade_regfile`               | `archive_spade_sv_regfile_dut` | 1 pass    | 1 pass        |
+| `test_spade_decode`                | `archive_spade_sv_decode_dut`  | 7 pass    | 7 pass        |
+| `test_spade_memory`                | `archive_spade_sv_memory_dut`  | 3 pass    | 3 pass        |
+| `test_ingrid_spade_core`           | `archive_spade_sv_core` | 31 pass   | 31 pass       |
+| `test_spade_core_reference` (QEMU) | `archive_spade_sv_core` | 1 pass    | 1 pass        |
 
-The Spade baseline suites were re-run against `build/spade.sv` in the same
-session with the same outcome (both simulators), so the baseline is green
-too; Questa's license is available on this host, so the Questa runs are
-real, not skipped. Verilator is 5.054; Questa/ModelSim 2025.2 from the
-pinned Quartus 25.1std install (`toolchain/env-quartus.sh`).
+The active Spade baseline suites run through `uv run ingrid test spade`, not
+through the archive alias; the archived twin has its own explicit alias and
+never joins the default test path. Questa's license is available on this
+host, so the Questa runs are real, not skipped. Verilator is 5.054;
+Questa/ModelSim 2025.2 from the pinned Quartus 25.1std install
+(`toolchain/env-quartus.sh`).
 
-### 2.2 Differential suite (`sim/test/test_spade_sv_differential.py`)
+### 2.2 ARCHIVED differential suite (`sim/test/test_archive_spade_sv_differential.py`)
 
-`sim/diff/ingrid_spade_sv_diff_top.sv` instantiates `ingrid_spade_core`
-(generated Spade) and `ingrid_sv_core` (twin) side by side, driven with
-identical inputs. The bench compares **every** observable output port —
-Avalon `address/read/write/writedata/byteenable`, `halt`, `halt_reason`,
+`sim/diff/archive_spade_sv_diff_top.sv` instantiates `ingrid_spade_core`
+(generated Spade) and `archive_spade_sv_core` (archived twin) side by side,
+driven with identical inputs; the suite is opt-in only (`test-archive-spade-sv-*`
+or `uv run ingrid test spade-archive-sv`). This cycle-by-cycle comparison is
+valid for the single-cycle Spade core revision recorded here; if the Spade
+core gains or loses execute cycles it must be replaced by an architectural
+comparison and the checked scope updated. The bench compares **every**
+observable output port — Avalon
+`address/read/write/writedata/byteenable`, `halt`, `halt_reason`,
 `halt_pc`, `dbg_value` — after every input change and after every clock
 edge, for the whole run. Scenarios:
 
@@ -143,13 +165,23 @@ behavior, so this suite pins the twin *to that baseline*).
 
 ### 2.3 Other checks
 
-* `verilator --lint-only -Wall` over the twin source set (`lint` alias now
-  includes `ingrid_sv_core`): no warnings (unused-bit warnings are waived
-  in-file for the literal struct/function passthroughs).
-* `uv run pytest`: 122 passed, 1 skipped (pre-existing host-environment
-  skip: `test_serial_patch.py` "patch is not installed"; unrelated to this
-  work).
-* `uv run ingrid test` smoke/xfail suites: pass (unchanged).
+* Explicit `verilator --lint-only -Wall` over the archived twin source set:
+  no warnings (unused-bit warnings are waived in-file for the literal
+  struct/function passthroughs). The archived target is **not** in the
+  default `lint_filesets` / `lint` alias; lint is not functional
+  verification.
+* `uv run pytest`: 122 passed, 3 skipped. Two skips are the pre-existing
+  host-environment SD-image tests (`tests/test_ninja.py`, "image not built
+  on this host"); one is `tests/test_serial_patch.py` ("patch is not
+  installed"). The new archive-path/opt-in assertions pass.
+* `uv run ingrid test spade --sim verilator` / `--sim questa`: 47 passed
+  (active generated Spade suites only; includes the 3 bring-up tests).
+* `uv run ingrid test spade-archive-sv --sim verilator` / `--sim questa`:
+  48 passed each (31 core + 1 QEMU reference + 1 ALU + 1 regfile + 7 decode
+  + 3 memory + 4 differential). Both suites report 0 failures and 0 skips;
+  Questa ran under the installed license rather than being skipped.
+* `uv run ingrid test` smoke/xfail suites: pass (unchanged; the archive is
+  excluded).
 
 No mismatch ever required changing the Spade baseline; the two defects
 found while writing the differential bench were errors in the bench's own
@@ -165,9 +197,11 @@ Two freshly staged, otherwise identical GHRD builds:
   → `build/ghrd/` (staged from `platform/ghrd/`, core HDL =
   `build/spade.quartus.sv`, the name-flattened generated Spade file,
   SHA-256 `28fcd55a…81fee6`).
-* **SystemVerilog twin**: `ninja -f build/build.ninja ghrd-bitstream-sv`
-  → `build/ghrd-sv/` (same staged sources; the Platform Designer component
-  picks up the twin bundle `build/sv_core/spade.quartus.sv`,
+* **ARCHIVED SystemVerilog twin**:
+  `ninja -f build/build.ninja ghrd-bitstream-archive-sv`
+  → `build/ghrd-archive-sv/` (same staged sources; the Platform Designer
+  component picks up the archived twin bundle
+  `build/archive_sv_core/spade.quartus.sv`,
   SHA-256 `de85b50c…ed5501`, which the component hw.tcl resolves through
   its existing directory-search order — `build/spade.quartus.sv` is not
   used in this build).
@@ -175,7 +209,11 @@ Two freshly staged, otherwise identical GHRD builds:
 Both variants compile the **same staged** `soc_system.qsys`, `.qsf`,
 `.sdc`, `.qpf`, top-level `.v` and component metadata
 (`ingrid_spade_core_hw.tcl`, `ingrid_spade_core_wrapper.sv`): verified
-byte-identical between `build/ghrd` and `build/ghrd-sv` (`cmp`). The only
+byte-identical between `build/ghrd` and `build/ghrd-archive-sv` (`cmp`).
+(The historical experiment originally wrote the archive directory as
+`build/ghrd-sv/`; after the archival reshape the flow uses
+`build/ghrd-archive-sv/`. The numbers below are the preserved single-seed
+results from that experiment.) The only
 content difference in the whole build tree is the `spade.sv` submodule
 (the core HDL) and the unavoidable generation IDs/sysid timestamp in
 `.sopcinfo`, the generated `.qip` SLD_INFO and the HPS `p0_parameters.tcl`
@@ -196,7 +234,8 @@ directory). Timing models: Final. The core clock is the generated 40.0 MHz
 builds; the following Timing Analyzer metrics are for
 `Slow 1100mV 100C Model` unless noted.
 
-Report sources (same paths under `build/ghrd/` and `build/ghrd-sv/`):
+Report sources (same paths under `build/ghrd/` and
+`build/ghrd-archive-sv/`):
 
 * `output_files/DE10_NANO_SoC_GHRD.sta.rpt` (Fmax summaries, slack
   summaries, unconstrained-path summary),
@@ -213,7 +252,7 @@ Report sources (same paths under `build/ghrd/` and `build/ghrd-sv/`):
 Core clock `u0|core_pll|altera_pll_i|general[0].gpll~PLL_OUTPUT_COUNTER|divclk`
 (40.0 MHz requested period 25.000 ns, same in both builds):
 
-| Metric (core clock, Slow 1100mV 100C)      | Spade baseline (`build/ghrd`) | SV twin (`build/ghrd-sv`) | Difference   |
+| Metric (core clock, Slow 1100mV 100C)      | Spade baseline (`build/ghrd`) | ARCHIVED SV twin (`build/ghrd-archive-sv`) | Difference   |
 |--------------------------------------------|-------------------------------|---------------------------|--------------|
 | Reported Fmax                              | 44.38 MHz                     | 42.13 MHz                 | 2.25 MHz (5.1%) |
 | Restricted Fmax                            | 44.38 MHz                     | 42.13 MHz                 | same gap     |
@@ -221,7 +260,7 @@ Core clock `u0|core_pll|altera_pll_i|general[0].gpll~PLL_OUTPUT_COUNTER|divclk`
 | Worst hold slack (this clock)              | +0.451 ns                     | +0.349 ns                 | −0.102 ns    |
 | Design-wide worst setup slack              | +1.574 ns (HPS DDR write clock) | +1.263 ns (core clock)  | the core clock becomes the critical clock in the twin build |
 | Fmax, Slow 1100mV −40C model (core clock)  | 45.24 MHz                     | 42.67 MHz                 | 2.57 MHz     |
-| Critical setup path                        | `instruction[13]` → Spade regfile `regs[*]` write-data bits: 19 logic levels, 22.007 ns data delay | `instruction[25]` → `ingrid_sv_regfile` `regs[*][*]` write data: 18 logic levels, 23.132 ns data delay | same structure, ~1.1 ns more data delay in the twin despite one fewer level |
+| Critical setup path                        | `instruction[13]` → Spade regfile `regs[*]` write-data bits: 19 logic levels, 22.007 ns data delay | `instruction[25]` → `ingrid_sv_regfile` `regs[*][*]` write data: 18 logic levels, 23.132 ns data delay | same structure, ~1.1 ns more data delay in the archived twin despite one fewer level |
 | Core hierarchy ALMs (by-entity)            | 2815.9                        | 3151.6                    | +335.7       |
 | Core hierarchy combinational ALUTs         | 3643                          | 4106                      | +463         |
 | Core hierarchy registers                   | 2828                          | 2880                      | +52          |
@@ -259,8 +298,8 @@ Observed causes (from the fitter/STA evidence, not speculation-free):
 
 Unavoidable differences recorded for the comparison:
 
-1. The twin build adds the logic-free `ingrid_spade_core` →
-   `ingrid_sv_core` alias hierarchy level (see §1). It adds no logic and
+1. The archived twin build adds the logic-free `ingrid_spade_core` →
+   `archive_spade_sv_core` alias hierarchy level (see §1). It adds no logic and
    no registers; both critical paths start/end inside the core either way.
 2. Generation IDs/sysid timestamps in the generated system differ between
    the two stage directories (build-time stamps only; the same churn
@@ -272,9 +311,12 @@ Unavoidable differences recorded for the comparison:
 ## 5. Limitations and non-claims
 
 * Fmax numbers are Quartus Timing Analyzer estimates for one seed and one
-  compile; they are not hardware measurements. Equivalent behavior (and a
-  similar critical-path structure) demonstrably does **not** imply
-  identical fitted timing.
+  compile of the single-cycle Spade core revision in §6; they are not
+  hardware measurements and are historical evidence, not a claim about later
+  Spade core revisions. Equivalent behavior (and a similar critical-path
+  structure) demonstrably does **not** imply identical fitted timing.
+* The archived twin is opt-in only and excluded from the default build,
+  test, lint and `soc`/GHRD paths.
 * Nothing was programmed, no board was touched, and no SD image was
   written for this experiment. The board results in `docs/14`/`docs/15`
   refer to the *Spade* baseline builds only.
@@ -288,19 +330,24 @@ Unavoidable differences recorded for the comparison:
 ## 6. Reproduction summary
 
 ```bash
-# simulation (both implementations + differential)
+# simulation (active Spade suite; archive excluded)
 uv run ingrid graph soc
-uv run ingrid test spade --sim verilator    # also: --sim questa (licensed)
-uv run ingrid test spade --sim questa
+uv run ingrid test spade --sim verilator             # active generated Spade only
+uv run ingrid test spade --sim questa                # also: --sim questa (licensed)
 uv run pytest
+
+# explicit opt-in archived SV comparison only
+uv run ingrid test spade-archive-sv --sim verilator
+uv run ingrid test spade-archive-sv --sim questa
+# equivalent Ninja alias: test-archive-spade-sv-verilator / -questa
 
 # post-fit timing comparison (no hardware programming)
 source toolchain/env-quartus.sh
-ninja -f build/build.ninja platform-generate platform-generate-sv
-ninja -f build/build.ninja ghrd-bitstream            # build/ghrd
-ninja -f build/build.ninja ghrd-bitstream-sv         # build/ghrd-sv
-cd build/ghrd   && quartus_sta -t ../../experiments/core_paths.tcl DE10_NANO_SoC_GHRD
-cd ../ghrd-sv   && quartus_sta -t ../../experiments/core_paths.tcl DE10_NANO_SoC_GHRD
+ninja -f build/build.ninja platform-generate platform-generate-archive-sv
+ninja -f build/build.ninja ghrd-bitstream                    # build/ghrd
+ninja -f build/build.ninja ghrd-bitstream-archive-sv         # build/ghrd-archive-sv
+cd build/ghrd             && quartus_sta -t ../../experiments/core_paths.tcl DE10_NANO_SoC_GHRD
+cd ../ghrd-archive-sv     && quartus_sta -t ../../experiments/core_paths.tcl DE10_NANO_SoC_GHRD
 ```
 
 Source revision of this work: branch `codex/spade-core-sv-translation`
@@ -308,13 +355,13 @@ from `master` `01bf2cd` ("Constrain bring-up status payload timing").
 Simulation environment: Verilator 5.054, Questa 2025.2 (node-locked
 license present), cocotb 2.0.1, Python 3.12 (`uv` venv).
 
-## 7. Structural comparison: generated Spade HDL vs the hand-written twin
+## 7. Structural comparison: generated Spade HDL vs the ARCHIVED twin
 
 This section compares *how the two HDL sources are written* (the behavioral
 equivalence was already established in §2; nothing here is a substitute
 for those simulator results). Reference sources: the generated output
 `build/spade.sv` (and its Quartus name-flattened copy
-`build/spade.quartus.sv`) versus `rtl/spade_sv/`.
+`build/spade.quartus.sv`) versus `rtl/archive/spade_sv/`.
 
 ### 7.1 What the Spade compiler emits
 
@@ -353,14 +400,16 @@ properties:
   memory adapter 1,073 lines, regfile 1,038 lines, ALU 317 lines —
   10,691 lines total including the five flattened cocotb tops.
 
-### 7.2 How the twin is written
+### 7.2 How the archived twin is written
 
-`rtl/spade_sv/` is author-level SystemVerilog: a package plus five
+`rtl/archive/spade_sv/` is author-level SystemVerilog: a package plus five
 modules (1,237 lines for the implementation proper; the flattened unit
-tops and the Quartus alias live in separate files). The same behaviors
+tops and the Quartus alias live in separate files). It is archived and
+opt-in only; the §4 numbers remain historical evidence from the single-cycle
+baseline. The same behaviors
 are expressed with language constructs instead of generated scaffolding:
 
-| Aspect | Generated Spade HDL | Twin (`ingrid_sv_*`) |
+| Aspect | Generated Spade HDL | ARCHIVED twin (`ingrid_sv_*`) |
 |---|---|---|
 | Module count | 67 (entities + functions + stdlib helpers) | 9 modules + 1 package |
 | Decoder | separate module `impl#51::decode`, 3,241 lines, per-match-arm comparator/mux module trees, immediates assembled through `array::concat` and `conv::sext` modules | `sv_decode` function in the package (~200 lines): one `case`/`if` structure over `opcode`/`funct3`/`funct6`/`funct7` with localparam enum values, native part-selects and replication sign-extends |
@@ -395,7 +444,8 @@ are expressed with language constructs instead of generated scaffolding:
 
 Nothing above rests on inspection alone: each row of the §7.2 table is
 exercised by the shared unit benches (§2.1), the whole-boundary
-cycle-by-cycle differential suite (§2.2) and the QEMU reference run; the
+cycle-by-cycle archived differential suite (§2.2) and the QEMU reference
+run; the
 decode field layout ([114:0], same field boundaries) is additionally
 pinned by `test_spade_decode`, which drives every field and fails loudly
 on packing changes. The generated file remains the behavioral

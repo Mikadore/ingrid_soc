@@ -5,7 +5,7 @@
 // byte-identically by the Spade baseline build and the SystemVerilog-twin
 // build; it instantiates `ingrid_spade_core`. In simulation the generated
 // Spade HDL (build/spade.sv) also defines that module, so the twin keeps its
-// distinct name `ingrid_sv_core`. This file is therefore ONLY used in the
+// distinct name `archive_spade_sv_core`. This file is therefore ONLY used in the
 // SystemVerilog-twin GHRD build, where it supplies the boundary-named module
 // that instantiates the twin. It carries no logic of its own; Quartus
 // flattens the extra level during synthesis.
@@ -29,7 +29,7 @@ module ingrid_spade_core (
     output logic [63:0] halt_pc,
     output logic [63:0] dbg_value
 );
-    ingrid_sv_core u_ingrid_sv_core (
+    archive_spade_sv_core u_archive_spade_sv_core (
         .clk               (clk),
         .rst               (rst),
         .avm_waitrequest   (avm_waitrequest),

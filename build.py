@@ -202,78 +202,77 @@ def project(root: Path) -> ProjectConfig:
             (_P("build/spade.sv"),),
             "ingrid_spade_core",
         ),
-        # Hand-written SystemVerilog twin of the Spade core workspace
-        # (rtl/spade_sv/): a selectable alternative implementation with the
-        # same external contract, used for the post-fit Fmax comparison and
-        # the differential cocotb suite. Package file must come first.
-        "ingrid_sv_core": FileSet(
-            "ingrid_sv_core",
+        # ARCHIVED hand-written SystemVerilog twin of the Spade core
+        # (rtl/archive/spade_sv/): opt-in historical comparison only, never the
+        # active core or a default build/test input. Package file first.
+        "archive_spade_sv_core": FileSet(
+            "archive_spade_sv_core",
             "hand-written SystemVerilog twin of the sequential Spade core",
             (
-                _P("rtl/spade_sv/ingrid_sv_pkg.sv"),
-                _P("rtl/spade_sv/ingrid_sv_alu.sv"),
-                _P("rtl/spade_sv/ingrid_sv_regfile.sv"),
-                _P("rtl/spade_sv/ingrid_sv_memory.sv"),
-                _P("rtl/spade_sv/ingrid_sv_core.sv"),
+                _P("rtl/archive/spade_sv/ingrid_sv_pkg.sv"),
+                _P("rtl/archive/spade_sv/ingrid_sv_alu.sv"),
+                _P("rtl/archive/spade_sv/ingrid_sv_regfile.sv"),
+                _P("rtl/archive/spade_sv/ingrid_sv_memory.sv"),
+                _P("rtl/archive/spade_sv/archive_spade_sv_core.sv"),
             ),
-            "ingrid_sv_core",
+            "archive_spade_sv_core",
         ),
-        "ingrid_sv_alu_dut": FileSet(
-            "ingrid_sv_alu_dut",
+        "archive_spade_sv_alu_dut": FileSet(
+            "archive_spade_sv_alu_dut",
             "hand-written SystemVerilog RV64 ALU Cocotb top (Spade twin)",
             (
-                _P("rtl/spade_sv/ingrid_sv_pkg.sv"),
-                _P("rtl/spade_sv/ingrid_sv_alu.sv"),
-                _P("rtl/spade_sv/ingrid_sv_dut_tops.sv"),
+                _P("rtl/archive/spade_sv/ingrid_sv_pkg.sv"),
+                _P("rtl/archive/spade_sv/ingrid_sv_alu.sv"),
+                _P("rtl/archive/spade_sv/ingrid_sv_dut_tops.sv"),
             ),
-            "ingrid_sv_alu_dut",
+            "archive_spade_sv_alu_dut",
         ),
-        "ingrid_sv_regfile_dut": FileSet(
-            "ingrid_sv_regfile_dut",
+        "archive_spade_sv_regfile_dut": FileSet(
+            "archive_spade_sv_regfile_dut",
             "hand-written SystemVerilog RV64 register-file Cocotb top (Spade twin)",
             (
-                _P("rtl/spade_sv/ingrid_sv_pkg.sv"),
-                _P("rtl/spade_sv/ingrid_sv_regfile.sv"),
-                _P("rtl/spade_sv/ingrid_sv_dut_tops.sv"),
+                _P("rtl/archive/spade_sv/ingrid_sv_pkg.sv"),
+                _P("rtl/archive/spade_sv/ingrid_sv_regfile.sv"),
+                _P("rtl/archive/spade_sv/ingrid_sv_dut_tops.sv"),
             ),
-            "ingrid_sv_regfile_dut",
+            "archive_spade_sv_regfile_dut",
         ),
-        "ingrid_sv_decode_dut": FileSet(
-            "ingrid_sv_decode_dut",
+        "archive_spade_sv_decode_dut": FileSet(
+            "archive_spade_sv_decode_dut",
             "hand-written SystemVerilog RV64 decoder Cocotb top (Spade twin)",
             (
-                _P("rtl/spade_sv/ingrid_sv_pkg.sv"),
-                _P("rtl/spade_sv/ingrid_sv_dut_tops.sv"),
+                _P("rtl/archive/spade_sv/ingrid_sv_pkg.sv"),
+                _P("rtl/archive/spade_sv/ingrid_sv_dut_tops.sv"),
             ),
-            "ingrid_sv_decode_dut",
+            "archive_spade_sv_decode_dut",
         ),
-        "ingrid_sv_memory_dut": FileSet(
-            "ingrid_sv_memory_dut",
+        "archive_spade_sv_memory_dut": FileSet(
+            "archive_spade_sv_memory_dut",
             "hand-written SystemVerilog Avalon memory adapter Cocotb top (Spade twin)",
             (
-                _P("rtl/spade_sv/ingrid_sv_pkg.sv"),
-                _P("rtl/spade_sv/ingrid_sv_memory.sv"),
-                _P("rtl/spade_sv/ingrid_sv_dut_tops.sv"),
+                _P("rtl/archive/spade_sv/ingrid_sv_pkg.sv"),
+                _P("rtl/archive/spade_sv/ingrid_sv_memory.sv"),
+                _P("rtl/archive/spade_sv/ingrid_sv_dut_tops.sv"),
             ),
-            "ingrid_sv_memory_dut",
+            "archive_spade_sv_memory_dut",
         ),
-        # Differential bench top: generated Spade core + hand-written twin in
-        # one simulation, driven with identical inputs (build/spade.sv is a
+        # ARCHIVED differential bench top: generated Spade core + archived
+        # hand-written twin in one opt-in simulation (build/spade.sv is a
         # Swim byproduct; see the ingrid_spade_core fileset). The fileset
         # name is the HDL top the cocotb runner elaborates.
-        "ingrid_spade_sv_diff_top": FileSet(
-            "ingrid_spade_sv_diff_top",
-            "Spade core vs SystemVerilog twin differential Cocotb top",
+        "archive_spade_sv_diff_top": FileSet(
+            "archive_spade_sv_diff_top",
+            "ARCHIVED opt-in Spade core vs SystemVerilog twin differential Cocotb top",
             (
                 _P("build/spade.sv"),
-                _P("rtl/spade_sv/ingrid_sv_pkg.sv"),
-                _P("rtl/spade_sv/ingrid_sv_alu.sv"),
-                _P("rtl/spade_sv/ingrid_sv_regfile.sv"),
-                _P("rtl/spade_sv/ingrid_sv_memory.sv"),
-                _P("rtl/spade_sv/ingrid_sv_core.sv"),
-                _P("sim/diff/ingrid_spade_sv_diff_top.sv"),
+                _P("rtl/archive/spade_sv/ingrid_sv_pkg.sv"),
+                _P("rtl/archive/spade_sv/ingrid_sv_alu.sv"),
+                _P("rtl/archive/spade_sv/ingrid_sv_regfile.sv"),
+                _P("rtl/archive/spade_sv/ingrid_sv_memory.sv"),
+                _P("rtl/archive/spade_sv/archive_spade_sv_core.sv"),
+                _P("sim/diff/archive_spade_sv_diff_top.sv"),
             ),
-            "ingrid_spade_sv_diff",
+            "archive_spade_sv_diff",
         ),
         # Assembled RV64 core (rtl/ingrid/README.md): pkg must come first.
         "ingrid_core": FileSet(
@@ -412,16 +411,17 @@ def project(root: Path) -> ProjectConfig:
             ("test_spade_memory", "ingrid_spade_memory_dut"),
             ("test_ingrid_bringup_core", "ingrid_bringup_core_sim"),
         ),
-        # The same bench modules run against the hand-written SystemVerilog
-        # twins (rtl/spade_sv/), plus the dedicated differential suite.
-        sv_tests=(
-            ("test_ingrid_spade_core", "ingrid_sv_core"),
-            ("test_spade_core_reference", "ingrid_sv_core"),
-            ("test_spade_alu", "ingrid_sv_alu_dut"),
-            ("test_spade_regfile", "ingrid_sv_regfile_dut"),
-            ("test_spade_decode", "ingrid_sv_decode_dut"),
-            ("test_spade_memory", "ingrid_sv_memory_dut"),
-            ("test_spade_sv_differential", "ingrid_spade_sv_diff_top"),
+        # ARCHIVED hand-written SystemVerilog twin suites
+        # (rtl/archive/spade_sv/): explicit opt-in comparison only, never part
+        # of `ingrid test spade` or any default path.
+        archive_sv_tests=(
+            ("test_ingrid_spade_core", "archive_spade_sv_core"),
+            ("test_spade_core_reference", "archive_spade_sv_core"),
+            ("test_spade_alu", "archive_spade_sv_alu_dut"),
+            ("test_spade_regfile", "archive_spade_sv_regfile_dut"),
+            ("test_spade_decode", "archive_spade_sv_decode_dut"),
+            ("test_spade_memory", "archive_spade_sv_memory_dut"),
+            ("test_archive_spade_sv_differential", "archive_spade_sv_diff_top"),
         ),
         test_package="sim.test",
         test_dir=_P("sim/test"),
@@ -471,32 +471,35 @@ def project(root: Path) -> ProjectConfig:
     )
 
     # --------------------------------------------------------------------
-    # Selectable-alternative GHRD build: the hand-written SystemVerilog twin
-    # replaces the generated Spade core HDL. Everything else (device, Qsys
-    # system, wrapper, constraints, settings) is the staged baseline copy,
-    # so post-fit timing differences come from the core implementation only.
-    # The twin fileset above is the single source of the ordered file list;
-    # the Quartus-only alias module (which supplies the component-boundary
-    # module name `ingrid_spade_core` that the shared wrapper instantiates)
-    # is appended here. The build stages it as `spade.quartus.sv`, which the
-    # component hw.tcl picks up ahead of the generated Spade copy.
+    # ARCHIVED opt-in comparison GHRD build: the archived hand-written
+    # SystemVerilog twin replaces the generated Spade core HDL. Everything
+    # else (device, Qsys system, wrapper, constraints, settings) is the
+    # staged baseline copy, so post-fit timing differences come from the core
+    # implementation only. This variant is never part of the default `soc`
+    # build and exists only for the historical Fmax comparison in docs/16.
+    # The archived twin fileset above is the single source of the ordered
+    # file list; the Quartus-only alias module (which supplies the
+    # component-boundary module name `ingrid_spade_core` that the shared
+    # wrapper instantiates) is appended here. The build stages it as
+    # `spade.quartus.sv`, which the component hw.tcl picks up ahead of the
+    # generated Spade copy.
     # --------------------------------------------------------------------
-    sv_core_override_sources = (
-        *(source for source in filesets["ingrid_sv_core"].files),
-        _P("rtl/spade_sv/ingrid_sv_quartus_alias.sv"),
+    archive_sv_core_override_sources = (
+        *(source for source in filesets["archive_spade_sv_core"].files),
+        _P("rtl/archive/spade_sv/ingrid_sv_quartus_alias.sv"),
     )
-    platform_sv = PlatformDesignerConfig(
+    platform_archive_sv = PlatformDesignerConfig(
         script=platform.script,
         system_name=platform.system_name,
         command_dir=platform.command_dir,
-        build_dir=_P("build/ghrd-sv"),
+        build_dir=_P("build/ghrd-archive-sv"),
         baseline_source_dir=platform.baseline_source_dir,
-        baseline_build_dir=_P("build/ghrd-sv"),
+        baseline_build_dir=_P("build/ghrd-archive-sv"),
         baseline_project=platform.baseline_project,
         baseline_system=platform.baseline_system,
         baseline_sources=platform.baseline_sources,
-        core_override_verilog=_P("build/sv_core/spade.quartus.sv"),
-        core_override_sources=sv_core_override_sources,
+        core_override_verilog=_P("build/archive_sv_core/spade.quartus.sv"),
+        core_override_sources=archive_sv_core_override_sources,
     )
 
     # --------------------------------------------------------------------
@@ -725,10 +728,10 @@ def project(root: Path) -> ProjectConfig:
         board=board,
         filesets=filesets,
         maps=maps,
-        lint_filesets=("ingrid_core", "ingrid_memory", "ingrid_sv_core"),
+        lint_filesets=("ingrid_core", "ingrid_memory"),
         quartus=quartus,
         platform=platform,
-        platform_sv=platform_sv,
+        platform_archive_sv=platform_archive_sv,
         sim=sim,
         hello=hello,
         rv64_bringup=rv64_bringup,

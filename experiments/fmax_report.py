@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """Extract core-clock Fmax and fit/timing evidence from two GHRD builds.
 
-Usage:  python experiments/fmax_report.py <spade_build_dir> <sv_build_dir>
+Usage:  python experiments/fmax_report.py <spade_build_dir> <archived_sv_build_dir>
 
 Prints, for the core clock (40 MHz PLL output driving ingrid_spade_core):
   - reported Fmax and restricted Fmax per timing corner (from the
@@ -84,7 +84,7 @@ def main() -> int:
     if len(sys.argv) != 3:
         print(__doc__)
         return 2
-    names = ("SPADE-BASELINE", "SV-TWIN")
+    names = ("SPADE-BASELINE", "ARCHIVED-SV-TWIN")
     for name, arg in zip(names, sys.argv[1:3]):
         build = Path(arg)
         print(f"===== {name}: {build} =====")

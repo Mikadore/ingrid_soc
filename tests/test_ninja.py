@@ -82,6 +82,47 @@ class TestGeneration:
         assert "sim/ref/qemu_reference.py" in content
         assert "sim/ref/rv64_programs.py" in content
 
+    def test_archived_sv_twin_is_opt_in_and_separate_from_default_paths(
+        self, fake_repo: Path, tool_env
+    ) -> None:
+        project = load_project(fake_repo)
+        result = graph_gen.generate(project, _inv(fake_repo, tool_env))
+        c = result.content
+        # The archived twin has its own explicit opt-in alias and Bender
+        # targets under rtl/archive/spade_sv/.
+        assert "build test-archive-spade-sv-verilator: phony" in c
+        assert "build test-archive-spade-sv-questa: phony" in c
+        assert "test-archive-spade-sv-verilator" in result.aliases
+        assert "test-archive-spade-sv-questa" in result.aliases
+        assert (
+            "build build/hdl/archive_spade_sv_core.f: BENDER_FLIST "
+            "Bender.yml Bender.lock"
+        ) in c
+        assert "rtl/archive/spade_sv/archive_spade_sv_core.sv" in c
+        assert "rtl/spade_sv/" not in c
+        # Excluded from default Spade suite and default lint/soc paths.
+        spade_alias = next(
+            ln for ln in c.splitlines() if ln.startswith("build test-spade-verilator: phony")
+        )
+        assert "archived" not in spade_alias and "archive_spade" not in spade_alias
+        assert "build/lint/archive_spade_sv_core.ok" not in c
+        assert "build/lint/archive_spade_sv" not in c
+        # The archived GHRD variant exists as an explicit comparison target
+        # but never joins the default soc alias.
+        for target in ("platform-generate-archive-sv", "ghrd-bitstream-archive-sv", "ghrd-rbf-archive-sv"):
+            assert target in result.targets
+            assert result.targets[target].ready
+            assert not result.targets[target].in_group_alias
+        assert "build/ghrd-archive-sv" in c
+        assert "build/archive_sv_core/spade.quartus.sv" in c
+        assert "build/sv_core/spade.quartus.sv" not in c
+        assert "build/ghrd-sv" not in c
+        assert "ARCHIVE_SV_CORE_BUNDLE" in c
+        soc_alias = next(
+            ln for ln in c.splitlines() if ln.startswith("build soc: phony")
+        )
+        assert "ghrd-archive-sv" not in soc_alias
+
     def test_rv64_bringup_program_edges_and_firmware_alias(
         self, fake_repo: Path, tool_env
     ) -> None:
