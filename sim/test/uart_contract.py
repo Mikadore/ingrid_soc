@@ -1,8 +1,10 @@
 """Confirmed UART contract + explicit assumptions for the cocotb suite.
 
 The contract shape was confirmed by the user; see ``sim/uart/README.md`` for
-the proposal and its provenance.  There is still no UART RTL in the checkout,
-so no item here is a claim about implemented behavior.
+the proposal and its provenance.  The UART RTL is still being brought up in
+``src/uart.spade``; the assumptions below follow the RTL decisions made so
+far (8-entry TX FIFO, fixed divisor 22, byte-lane-0 THR writes).  No item
+here is a claim about implemented behavior.
 
 ``CONTRACT`` holds the confirmed choices.  ``ASSUMPTIONS`` holds the details
 the proposal left to be stated; each is a deliberate test choice that must be
@@ -57,9 +59,11 @@ ASSUMPTIONS = {
     "register_reset_values": "all registers reset to 0x00; LSR resets to 0x20 (THRE set, DR clear)",
     "unsupported_access": "write ignored, read returns 0 for addresses >= 0x08 or byteenable outside the single selected lane",
     "baud_formula": "16x oversampling; one baud tick per `divisor` clock cycles; bit period = 16 * divisor clock cycles",
-    "divisor_example": 13,  # 40 MHz / (16 * 13) = ~192307 baud, integer divisor
-    "fifo_depth": 1,  # no FIFO; THRE clears until the active byte has shifted out
-    "back_to_back_write": "a THR write while THRE is clear is ignored",
+    "divisor_example": 22,  # current RTL reset value: 40 MHz / (16 * 22) = ~113636 baud
+    "fifo_depth": 8,  # TX FIFO depth in src/uart.spade
+    "back_to_back_write": "THR byte writes are queued in the 8-entry TX FIFO while space remains; s_waitrequest holds the write when the FIFO is full",
+    "thr_write_lane": "THR is byte lane 0 at local address 0x00; a core SB store drives s_byteenable == 0x01 and s_writedata[7:0]",
+    "write_handshake": "s_waitrequest is high in the s_write request cycle; the held byte is sampled on the next edge when s_waitrequest is low",
     "irq_pin": "irq_uart",
     "irq_level": "active high, level, asserted while the enabled RX condition is pending",
     "irq_clear": "reading RBR clears the RX interrupt",

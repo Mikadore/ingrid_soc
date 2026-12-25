@@ -1,0 +1,114 @@
+// Small synchronous building blocks for Ingrid peripherals.
+//
+// This module starts with a single-clock, first-word-fall-through FIFO.
+// Unlike std::mem::fifo it has no CDC pointer synchronizers: reset clears
+// read/write pointers and occupancy immediately, empty/full are exact, and
+// the head is visible combinationally as soon as the count is non-zero.
+// Memory contents are not reset; unwritten entries are never exposed because
+// head is gated by !empty.
+
+pub struct SyncFifoPush<D> {
+    push: inv Option<D>,
+    full: bool,
+}
+
+pub struct SyncFifoPop<#uint CW, D> {
+    head: Option<D>,
+    pop: inv bool,
+    empty: bool,
+    count: uint<CW>,
+}
+
+// DEPTH must be a power of two. `push` is accepted when not full; `pop` is
+// accepted when not empty. Simultaneous push/pop on a non-full, non-empty
+// FIFO leave the count unchanged.
+pub entity sync_fifo<D, #uint DEPTH>(clk: clock, rst: bool)
+    -> (SyncFifoPush<D>, SyncFifoPop<{uint::bits_for(DEPTH)}, D>)
+where DEPTH == 1 << uint::bits_for(DEPTH - 1) else "DEPTH must be a power of two"
+{
+    memory: [D; DEPTH] {
+        read_port: std::mem::Ro<_, _, 0>,
+        write_port(clk): std::mem::Wo<_, _, 1>,
+    };
+
+    let push_value = port();
+    let pop_value = port();
+
+    decl next_rd_ptr;
+    decl next_wr_ptr;
+    decl next_count;
+
+    reg(clk) rd_ptr: uint<{uint::bits_for(DEPTH - 1)}> reset(rst: 0) = next_rd_ptr;
+    reg(clk) wr_ptr: uint<{uint::bits_for(DEPTH - 1)}> reset(rst: 0) = next_wr_ptr;
+    reg(clk) count: uint<{uint::bits_for(DEPTH)}> reset(rst: 0) = next_count;
+
+    let empty = count == 0;
+    let full = count == DEPTH;
+
+    let do_push = match push_value.0 {
+        Option::Some(_) => !rst && !full,
+        Option::None => false,
+    };
+    let do_pop = pop_value.0 && !rst && !empty;
+
+    let write_req = match push_value.0 {
+        Option::Some(value) => if !rst && !full {
+            Option::Some((wr_ptr, value))
+        } else {
+            Option::None
+        },
+        Option::None => Option::None,
+    };
+    write_port.write(write_req);
+
+    let head_raw = read_port.read_comb(if !empty {
+        Option::Some(rd_ptr)
+    } else {
+        Option::None
+    });
+    let head = if !empty { head_raw } else { Option::None };
+
+    let next_rd_ptr: uint<{uint::bits_for(DEPTH - 1)}> =
+        if do_pop { rd_ptr +. 1 } else { rd_ptr };
+    let next_wr_ptr: uint<{uint::bits_for(DEPTH - 1)}> =
+        if do_push { wr_ptr +. 1 } else { wr_ptr };
+    let next_count: uint<{uint::bits_for(DEPTH)}> = match (do_push, do_pop) {
+        (true, true) => count,
+        (true, false) => trunc(count + 1),
+        (false, true) => trunc(count - 1),
+        (false, false) => count,
+    };
+
+    (SyncFifoPush { push: push_value.1, full: full },
+     SyncFifoPop { head: head, pop: pop_value.1, empty: empty, count: count })
+}
+
+// Concrete flattened test top for the depth-8, 8-bit FIFO specialization used
+// by ingrid_uart. Option ports are flattened to valid/data signals for Cocotb.
+#[no_mangle(all)]
+entity ingrid_spade_sync_fifo_dut(
+    clk: clock,
+    rst: bool,
+    push_valid: bool,
+    push_data: uint<8>,
+    pop: bool,
+    head_valid: inv bool,
+    head_data: inv uint<8>,
+    empty: inv bool,
+    full: inv bool,
+    count: inv uint<4>,
+) {
+    let push = if push_valid { Option::Some(push_data) } else { Option::None };
+    let (push_port, pop_port) = inst sync_fifo::<uint<8>, 8>(clk: clk, rst: rst);
+    set push_port.push = push;
+    set pop_port.pop = pop;
+    set head_valid = pop_port.head.is_some();
+    let head_value = match pop_port.head {
+        Option::Some(value) => value,
+        Option::None => 0u8,
+    };
+    set head_data = head_value;
+    set empty = pop_port.empty;
+    set full = push_port.full;
+    set count = pop_port.count;
+}
