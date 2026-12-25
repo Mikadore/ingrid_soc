@@ -161,6 +161,7 @@ class BootResponder:
         offset = address - UART_BASE
         assert 0 <= offset < UART_SPAN, f"UART command outside window: {address:#x}"
         assert offset % 8 == 0, f"UART command at unaligned offset {offset:#x}"
+        assert offset < 0x100
         d.uart_s_address.value = offset
         d.uart_s_writedata.value = writedata
         d.uart_s_byteenable.value = byteenable

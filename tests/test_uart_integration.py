@@ -176,6 +176,7 @@ class TestQsysUartIntegration:
         assert "add_interface s0 avalon end" in hw
         assert "set_interface_property s0 addressUnits SYMBOLS" in hw
         assert "set_interface_property s0 explicitAddressSpan 256" in hw
+        assert "add_interface_port s0 s_address address Input 8" in hw
         assert "set_interface_property s0 readLatency 0" in hw
         assert "add_interface_port s0 s_readdatavalid readdatavalid Output 1" in hw
         assert "add_interface irq_sender interrupt end" in hw

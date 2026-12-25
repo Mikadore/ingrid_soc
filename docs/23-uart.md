@@ -71,9 +71,10 @@ The single source of truth is `build.py`'s `PlatformMapConfig`:
   `ingrid_uart` entity supplied by `build/spade.quartus.sv`.
   - `clk`/`reset`: `core_pll.outclk0` (40 MHz) and
     `core_reset_controller.reset_out`.
-  - `s0`: 64-bit byte-addressed Avalon slave, read latency 0,
-    `explicitAddressSpan 256`, mapped at `0x00020100` on
-    `ingrid_spade_core.avm`.
+  - `s0`: 64-bit byte-addressed Avalon slave with an 8-bit local byte
+    address (256-byte span, `explicitAddressSpan 256`), read latency 0,
+    mapped at `0x00020100` on `ingrid_spade_core.avm`; the wrapper
+    zero-extends the local address into the generated `ingrid_uart` entity.
   - `serial` conduit exported from QSys as top-level `uart_tx`/`uart_rx`.
   - `irq_sender`: active-high level interrupt sender in the 40 MHz domain.
 - `ingrid_mailbox.irq` is an Avalon interrupt sender in the 50 MHz `clk_0`
@@ -133,21 +134,27 @@ remains the HPS Linux console.
 
 ## 4. Verification status in this tree
 
-- UART standalone (Verilator cocotb, `test_uart_avmm`): reset/register
-  contract, Avalon handshake and reserved/lane behavior, TX framing, depth-8
-  TX ordering/backpressure/stall/reset, RX FIFO ordering/empty reads/lane
-  gating/overrun, IRQ enable/pending/clear for RX/overrun/frame-error.
+- UART standalone (cocotb `test_uart_avmm`): reset/register contract, Avalon
+  handshake and reserved/lane behavior, TX framing, depth-8 TX
+  ordering/backpressure/stall/reset, RX FIFO ordering/empty reads/lane
+  gating/overrun, and IRQ enable/pending/clear for RX/overrun/frame-error.
+  Verilator 5.55: 6/6 pass; Questa Altera Starter 2025.2: 6/6 pass.
 - Integration simulation (`ingrid_boot_slice_sim`): real UART + mailbox RTL
   with the modeled 50→40 MHz IRQ crosser; `test_ingrid_uart_irq` drives a
   simultaneous mailbox doorbell and UART RX frame, verifies the single
   combined external interrupt observes both pending sources, services both,
-  and drops both levels with no retrigger.
+  and drops both levels with no retrigger. Verilator and Questa: 1/1 pass
+  each.
 - Rust payload (`test_ingrid_boot_slice_rust`): bootloader handoff, polled
   UART banner over the real UART slave, result magic/counter/BSS/stack, and
-  RX-not-empty IRQ echo through the payload-installed handler.
+  RX-not-empty IRQ echo through the payload-installed handler. Verilator and
+  Questa: 1/1 pass each.
+- Host tests: `uv run pytest` collected 180 tests — 179 passed, 1 skipped
+  (`tests/test_serial_patch.py`: optional serial-console patch is not
+  installed); includes the platform-map round-trips, QSys connection/CDC
+  checks, and board pin-constraint checks. Full Verilator Spade suite: 17
+  suites / 110 cocotb cases passed with 0 failures.
 - Platform Designer: `qsys-generate` succeeds for the modified
-  `soc_system.qsys` with the UART component and IRQ crosser. Host tests pin
-  the map, generated constants, QSys connections, single CDC owner, and
-  board pin constraints.
-- Questa remains license-gated/not run here; the full Quartus compile/board
-  procedure is an explicit remaining check documented above.
+  `soc_system.qsys` with the UART component and IRQ crosser. Questa targeted
+  suites above ran with the available local license; full-suite Questa and
+  the board programming/observation step were not run.

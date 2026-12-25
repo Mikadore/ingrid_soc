@@ -57,7 +57,7 @@ module ingrid_boot_slice_sim (
     output logic [31:0] mbox_readdata,
 
     // UART Avalon-MM slave (bench bridges core commands in the UART window).
-    input  logic [31:0] uart_s_address,
+    input  logic [7:0]  uart_s_address,
     input  logic        uart_s_read,
     input  logic        uart_s_write,
     input  logic [63:0] uart_s_writedata,
