@@ -180,12 +180,12 @@ Quartus Prime Lite 25.1std.0, xPack RISC-V GCC 15.2.0, Zig 0.17.1.
 
 | Check | Result |
 |---|---|
-| `uv run pytest -q` | pass (145+ host tests: config, ninja graph, CLI, platform map, Intel HEX) |
+| `uv run pytest` | 143 passed, 1 skipped (144 host tests: config, ninja graph, CLI, platform map, Intel HEX; the skip is the pre-existing host-dependent one) |
 | `ninja … test-spade-verilator` | pass — 12 active suites, 93 cases: core 21, WFI 10, traps 19, interrupts 12, reference 1, CSR 10, ALU 1, regfile 1, decode 8, memory 3, bringup-core 3, boot-slice 4 |
 | `ninja … test-spade-questa` | same 93 cases pass under Questa |
 | `ninja … build/test/ingrid_mailbox-verilator.stamp` / `…-questa.stamp` | 11/11 mailbox protocol tests pass under both simulators |
 | `ninja … bootloader payload` | bootloader 392 B, payload 60 B; HEX round-trip matches the binaries word-for-word |
-| `ninja … test-hps-zig` | 71/71 native Zig tests pass (44 uio + 18 library + 9 CLI) plus the `core release`/`core status` additions |
+| `ninja … test-hps-zig` | 75/75 native Zig tests pass (44 uio + 18 ingrid library + 13 CLI, including `core release`/`core status`) |
 | `ninja … hps` | ARM Cortex-A9 static cross-build succeeds |
 | `ninja … platform-generate` | Qsys generation succeeds with the mailbox; generated sopcinfo shows `ingrid_mailbox.s0` at `0x20000` (core), `ingrid_mailbox.s1` at `0xff208000` span 256, RAM unchanged at `0xff220000` |
 | `ninja … ghrd-bitstream ghrd-rbf` | Quartus compile 0 errors; log confirms the init file was parsed and warning 127005 is gone after padding the HEX to the full memory depth; SOF `ef4f0307…4817` (7,456,773 B), RBF `5eea18a3…ecce` (7,007,204 B) |

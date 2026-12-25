@@ -31,6 +31,17 @@ pub const GHRD_L3_REMAP_ENABLED: u32 = 0x11;
 pub const GHRD_SYSID: u32 = 0x494e4752;
 pub const GHRD_LED_MASK: u32 = 0x7f;
 
+/// Ingrid bring-up control/status block (`ingrid_bringup`, HPS physical
+/// 0xff207000-0xff20701f; docs/15-core-program-bringup.md). CONTROL bit 0 is
+/// the sticky write-one-to-set CORE_RELEASE request; STATUS bit 1 is the
+/// synchronized CORE_RELEASED level and STATUS bit 0 the (inactive under the
+/// trap core) HALTED flag.
+pub const CORE_CONTROL_ADDR: u64 = 0xff207000;
+pub const CORE_STATUS_ADDR: u64 = 0xff207004;
+pub const CORE_RELEASE_BIT: u5 = 0;
+pub const CORE_HALTED_BIT: u5 = 0;
+pub const CORE_RELEASED_BIT: u5 = 1;
+
 /// Reviewed GHRD onchip_memory2_0.s1 map: mm_bridge_0.m0 base 0x20000 within
 /// the 0xff200000 LWHPS2FPGA window, 128 KiB span.
 pub const GHRD_BRAM_UIO_NAME = "ghrd-bram";
@@ -113,6 +124,8 @@ const CliAction = union(enum) {
     ghrd_sysid,
     ghrd_led_get,
     ghrd_led_set: u8,
+    core_release,
+    core_status,
 };
 
 const CliArgs = struct {
@@ -137,6 +150,7 @@ const CliParseError = error{
     MissingBootSubcommand,
     MissingCommand,
     MissingCount,
+    MissingCoreSubcommand,
     MissingDevice,
     MissingMapIndex,
     MissingMboxSubcommand,
@@ -170,6 +184,7 @@ fn parseErrorMessage(err: CliParseError) []const u8 {
         CliParseError.MissingBootSubcommand => "boot requires a subcommand (run)",
         CliParseError.MissingCommand => "provide a command (for example: uio list or bram info)",
         CliParseError.MissingCount => "bram fill requires --count",
+        CliParseError.MissingCoreSubcommand => "core requires a subcommand (release, status)",
         CliParseError.MissingDevice => "this command requires --device NAME",
         CliParseError.MissingMapIndex => "this command requires --map INDEX",
         CliParseError.MissingMboxSubcommand => "mbox requires a subcommand (info, status)",
@@ -521,6 +536,24 @@ fn parseArgs(args: []const []const u8) CliParseError!CliArgs {
         }
         return CliParseError.UnknownCommand;
     }
+    if (std.mem.eql(u8, positionals[0], "core")) {
+        if (sysfs_root != null or dev_root != null or device != null or map_index != null or
+            offset != null or width != null or count != null or value_raw != null or needs_boot_options)
+        {
+            return CliParseError.UnexpectedOption;
+        }
+        if (positional_count < 2) return CliParseError.MissingCoreSubcommand;
+        if (positional_count != 2) return CliParseError.TooManyPositionals;
+
+        const subcommand = positionals[1];
+        if (std.mem.eql(u8, subcommand, "release")) {
+            return .{ .sysfs_root = null, .action = .core_release };
+        }
+        if (std.mem.eql(u8, subcommand, "status")) {
+            return .{ .sysfs_root = null, .action = .core_status };
+        }
+        return CliParseError.UnknownCommand;
+    }
     return CliParseError.UnknownCommand;
 }
 
@@ -564,6 +597,8 @@ pub fn main(init: std.process.Init) !u8 {
         .ghrd_sysid => cmdGhrdSysid(),
         .ghrd_led_get => cmdGhrdLedGet(),
         .ghrd_led_set => |value| cmdGhrdLedSet(value),
+        .core_release => cmdCoreRelease(),
+        .core_status => cmdCoreStatus(),
     };
 }
 
@@ -590,6 +625,8 @@ fn printUsage(io: Io) bool {
         \\  ghrd sysid
         \\  ghrd led get
         \\  ghrd led set --value 0..127
+        \\  core release
+        \\  core status
         \\
         \\Options:
         \\  --sysfs-root PATH     Override sysfs root (default: /sys)
@@ -607,6 +644,12 @@ fn printUsage(io: Io) bool {
         \\  --seq N               Request sequence (default: next doorbell count)
         \\  --timeout MS          Result/handoff budget in ms (default: 2000)
         \\  -h, --help            Show this help and exit
+        \\
+        \\'core' and 'ghrd' access fixed physical registers through /dev/mem
+        \\(root required); load the reviewed GHRD and run 'ghrd bridge enable'
+        \\first. Under the trap core the GHRD HALTED status is an inactive
+        \\compatibility output; bootloader readiness is visible through
+        \\'mbox status' (CORE_STATUS.CORE_READY).
         \\
         \\The INGRID_SYSFS_ROOT and INGRID_DEV_ROOT environment variables
         \\provide the same overrides for fixture-based testing.
@@ -1457,14 +1500,44 @@ pub fn ghrdOtherBridgesAreReset(reset_register: u32) bool {
     return reset_register & GHRD_OTHER_BRIDGES_RESET_MASK == GHRD_OTHER_BRIDGES_RESET_MASK;
 }
 
+/// CONTROL bit 0 readback: the sticky CORE_RELEASE request is latched.
+pub fn coreReleaseRequested(control: u32) bool {
+    return control & (@as(u32, 1) << CORE_RELEASE_BIT) != 0;
+}
+
+/// The value written to CONTROL to request a core release: bit 0 only. The
+/// RTL is write-one-to-set, ignores the other bits, and writing 0 has no
+/// effect, so writing it again when the bit is already latched changes
+/// nothing (idempotent).
+pub fn coreReleaseWriteValue() u32 {
+    return @as(u32, 1) << CORE_RELEASE_BIT;
+}
+
+/// STATUS bit 0: the GHRD HALTED flag (an inactive compatibility output under
+/// the trap core, which never asserts the bring-up halt).
+pub fn coreStatusHalted(status: u32) bool {
+    return status & (@as(u32, 1) << CORE_HALTED_BIT) != 0;
+}
+
+/// STATUS bit 1: the synchronized CORE_RELEASED level.
+pub fn coreStatusReleased(status: u32) bool {
+    return status & (@as(u32, 1) << CORE_RELEASED_BIT) != 0;
+}
+
 const GhrdSysidInfo = struct {
     id: u32,
     timestamp: u32,
 };
 
-/// Reads one aligned 32-bit physical register through /dev/mem. The GHRD
-/// bridge and peripheral addresses are page-aligned or word-aligned, and the
-/// mapped page is always unmapped before returning.
+/// Device node behind the physical-register helpers. Production is always
+/// /dev/mem; the native tests point this at a nonexistent node so the
+/// failure path of the /dev/mem-backed commands is exercised without root.
+var physical_mem_path: []const u8 = "/dev/mem";
+
+/// Reads one aligned 32-bit physical register through `physical_mem_path`
+/// (/dev/mem in production). The GHRD bridge and peripheral addresses are
+/// page-aligned or word-aligned, and the mapped page is always unmapped
+/// before returning.
 fn readPhysical32(address: u64) anyerror!u32 {
     const page_size = std.heap.pageSize();
     const page_mask: u64 = @as(u64, @intCast(page_size)) - 1;
@@ -1472,7 +1545,7 @@ fn readPhysical32(address: u64) anyerror!u32 {
     const page_offset: usize = @intCast(address - page_base);
     const fd = try std.posix.openat(
         std.posix.AT.FDCWD,
-        "/dev/mem",
+        physical_mem_path,
         .{ .ACCMODE = .RDONLY, .SYNC = true },
         0,
     );
@@ -1498,7 +1571,7 @@ fn writePhysical32(address: u64, value: u32) anyerror!void {
     const page_offset: usize = @intCast(address - page_base);
     const fd = try std.posix.openat(
         std.posix.AT.FDCWD,
-        "/dev/mem",
+        physical_mem_path,
         .{ .ACCMODE = .RDWR, .SYNC = true },
         0,
     );
@@ -1645,6 +1718,79 @@ fn cmdGhrdLedSet(value: u8) u8 {
         return 1;
     }
     std.debug.print("LED PIO: 0x{x:0>2}\n", .{readback & GHRD_LED_MASK});
+    return 0;
+}
+
+// ----------------------------------------------------------------------------
+// Ingrid core bring-up commands (`core`) through /dev/mem (temporary)
+// ----------------------------------------------------------------------------
+
+/// Sets the sticky CORE_RELEASE request (write-one-to-set at CONTROL bit 0,
+/// HPS physical 0xff207000) unless it is already latched, then reads CONTROL
+/// and STATUS back and requires both the request bit and the synchronized
+/// CORE_RELEASED status bit (0xff207004 bit 1). Only CONTROL is ever written;
+/// repeated runs are idempotent because the bit is only written when clear
+/// and the hardware keeps it sticky anyway.
+fn cmdCoreRelease() u8 {
+    const control_before = readPhysical32(CORE_CONTROL_ADDR) catch |err| {
+        std.debug.print("Error: cannot read the bring-up CONTROL register: {t}\n", .{err});
+        return 1;
+    };
+    if (!coreReleaseRequested(control_before)) {
+        writePhysical32(CORE_CONTROL_ADDR, coreReleaseWriteValue()) catch |err| {
+            std.debug.print("Error: cannot write the bring-up CONTROL register: {t}\n", .{err});
+            return 1;
+        };
+    }
+
+    const control = readPhysical32(CORE_CONTROL_ADDR) catch |err| {
+        std.debug.print("Error: cannot read back the bring-up CONTROL register: {t}\n", .{err});
+        return 1;
+    };
+    const status = readPhysical32(CORE_STATUS_ADDR) catch |err| {
+        std.debug.print("Error: cannot read the bring-up STATUS register: {t}\n", .{err});
+        return 1;
+    };
+
+    const requested = coreReleaseRequested(control);
+    const released = coreStatusReleased(status);
+    std.debug.print("CONTROL 0x{x:0>8}: CORE_RELEASE {s}\n", .{ control, yesNo(requested) });
+    std.debug.print("STATUS  0x{x:0>8}: HALTED {s}, CORE_RELEASED {s}\n", .{
+        status,
+        yesNo(coreStatusHalted(status)),
+        yesNo(released),
+    });
+    if (!requested or !released) {
+        std.debug.print(
+            "Error: core release did not take effect (CONTROL.CORE_RELEASE {s}, STATUS.CORE_RELEASED {s}); load the reviewed GHRD and run 'ghrd bridge enable' first\n",
+            .{ yesNo(requested), yesNo(released) },
+        );
+        return 1;
+    }
+    return 0;
+}
+
+/// Reads CONTROL and STATUS and prints the decoded CORE_RELEASE, HALTED, and
+/// CORE_RELEASED bits. Read-only; it exits non-zero only when either register
+/// cannot be read.
+fn cmdCoreStatus() u8 {
+    const control = readPhysical32(CORE_CONTROL_ADDR) catch |err| {
+        std.debug.print("Error: cannot read the bring-up CONTROL register: {t}\n", .{err});
+        return 1;
+    };
+    const status = readPhysical32(CORE_STATUS_ADDR) catch |err| {
+        std.debug.print("Error: cannot read the bring-up STATUS register: {t}\n", .{err});
+        return 1;
+    };
+    std.debug.print("CONTROL 0x{x:0>8}: CORE_RELEASE {s}\n", .{
+        control,
+        yesNo(coreReleaseRequested(control)),
+    });
+    std.debug.print("STATUS  0x{x:0>8}: HALTED {s}, CORE_RELEASED {s}\n", .{
+        status,
+        yesNo(coreStatusHalted(status)),
+        yesNo(coreStatusReleased(status)),
+    });
     return 0;
 }
 
@@ -1860,6 +2006,66 @@ test "CLI parses bounded GHRD LED reads and writes" {
         CliParseError.MissingLedValue,
         parseArgs(&.{ "ingrid-hps", "ghrd", "led", "set" }),
     );
+}
+
+test "core bring-up helpers decode the CONTROL and STATUS bits" {
+    // CONTROL bit 0 is the sticky W1S release request; the write value sets
+    // exactly bit 0 and nothing else.
+    try testing.expect(!coreReleaseRequested(0));
+    try testing.expect(!coreReleaseRequested(2));
+    try testing.expect(coreReleaseRequested(1));
+    try testing.expect(coreReleaseRequested(0xffff_ffff));
+    try testing.expectEqual(@as(u32, 1), coreReleaseWriteValue());
+    try testing.expectEqual(@as(u32, 0xffff_fffe), ~coreReleaseWriteValue());
+
+    // STATUS bit 0 HALTED, bit 1 CORE_RELEASED.
+    try testing.expect(!coreStatusHalted(0));
+    try testing.expect(coreStatusHalted(1));
+    try testing.expect(coreStatusHalted(3));
+    try testing.expect(!coreStatusReleased(0));
+    try testing.expect(!coreStatusReleased(1));
+    try testing.expect(coreStatusReleased(2));
+    try testing.expect(coreStatusReleased(3));
+}
+
+test "CLI parses the core release and status commands" {
+    const release = try parseArgs(&.{ "ingrid-hps", "core", "release" });
+    try testing.expect(std.meta.activeTag(release.action) == .core_release);
+
+    const status = try parseArgs(&.{ "ingrid-hps", "core", "status" });
+    try testing.expect(std.meta.activeTag(status.action) == .core_status);
+}
+
+test "CLI rejects invalid core commands and options" {
+    try testing.expectError(CliParseError.MissingCoreSubcommand, parseArgs(&.{ "ingrid-hps", "core" }));
+    try testing.expectError(CliParseError.UnknownCommand, parseArgs(&.{ "ingrid-hps", "core", "halt" }));
+    try testing.expectError(
+        CliParseError.TooManyPositionals,
+        parseArgs(&.{ "ingrid-hps", "core", "release", "extra" }),
+    );
+    try testing.expectError(
+        CliParseError.UnexpectedOption,
+        parseArgs(&.{ "ingrid-hps", "core", "release", "--value", "1" }),
+    );
+    try testing.expectError(
+        CliParseError.UnexpectedOption,
+        parseArgs(&.{ "ingrid-hps", "core", "status", "--sysfs-root", "/tmp/sys" }),
+    );
+    try testing.expectError(
+        CliParseError.UnexpectedOption,
+        parseArgs(&.{ "ingrid-hps", "core", "status", "--payload", "img" }),
+    );
+}
+
+test "core commands fail cleanly when the physical memory node is missing" {
+    const saved = physical_mem_path;
+    physical_mem_path = "/definitely/not/a/physical/memory/node";
+    defer physical_mem_path = saved;
+
+    // Both commands run the real /dev/mem-backed path and must report the
+    // open failure as a non-zero exit instead of trapping.
+    try testing.expectEqual(@as(u8, 1), cmdCoreStatus());
+    try testing.expectEqual(@as(u8, 1), cmdCoreRelease());
 }
 
 test "matchesGhrdBramPlan requires the exact reviewed window" {

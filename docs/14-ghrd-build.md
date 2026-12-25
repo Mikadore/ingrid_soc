@@ -1,5 +1,17 @@
 # Reviewed DE10-Nano GHRD baseline
 
+> **Boot-milestone update.** The saved system in `platform/ghrd/` has since
+> been extended as part of the HPS boot milestone
+> ([docs/19](19-hps-boot-handoff.md), [docs/20](20-hps-boot-evidence.md)):
+> `onchip_memory2_0` now enables `initMemContent` (the build embeds the linked
+> bootloader HEX), the `ingrid_mailbox` doorbell is connected to the core's
+> new `irq` conduit input (`irq_timer` remains unconnected for a future
+> timer), and the core's execution environment is the M-mode trap MVP plus
+> WFI, not halt-on-fault. The historical description below predates those
+> changes; the boot milestone's checks and timing numbers are in docs/20.
+> The `soc_system.qsys` connection/address facts below were re-verified
+> against the regenerated system during that work.
+
 This opt-in build stages the saved GHRD Platform Designer system and Quartus
 project into `build/ghrd/`. It does not program the FPGA or write an SD card.
 It is a reference baseline, not the finished Ingrid shell.

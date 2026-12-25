@@ -682,6 +682,9 @@ def project(root: Path) -> ProjectConfig:
         baseline_project=platform.baseline_project,
         baseline_system=platform.baseline_system,
         baseline_sources=platform.baseline_sources,
+        # Same generated component inputs (mailbox register-map package) as
+        # the baseline: the staged system file is byte-identical.
+        extra_staged=platform.extra_staged,
         core_override_verilog=_P("build/archive_sv_core/spade.quartus.sv"),
         core_override_sources=archive_sv_core_override_sources,
     )
