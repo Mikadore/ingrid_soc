@@ -1,4 +1,4 @@
-"""Differential RV64I verification against the QEMU reference model.
+"""Differential RV64I verification against the QEMU user-mode reference.
 
 Each seeded program from ``sim/ref/rv64_programs.py`` runs on two
 independent executors:
@@ -16,7 +16,11 @@ The bench then compares, per program:
 * the epilogue's memory dump region: 31 ``sd`` stores of x1..x31 written
   by the core, compared word-for-word against the QEMU register state,
   which cross-checks store lanes and the debug read path,
-* the halt contract: reason ``Ecall`` and ``halt_pc`` at the ECALL.
+* completion: the core stops when the slave model accepts the mailbox store
+  at ``0x27F0`` (``sd x0, -16(x30)`` after the exit setup, before the Linux
+  exit ECALL traps); QEMU still runs through to its exit ECALL. The legacy
+  halt outputs must remain inactive (the core never executes that ECALL as a
+  halt convention).
 
 The tests skip themselves (with a logged reason) when the pinned QEMU
 is not available; see ``qemu_reference.qemu_available`` for re-pinning.
@@ -26,10 +30,7 @@ import cocotb
 
 from sim.ref import qemu_reference as qref
 from sim.ref import rv64_programs as programs
-from sim.test.spade_core_harness import (
-    HALT_ECALL,
-    run_core,
-)
+from sim.test.spade_core_harness import run_core
 
 QEMU_USABLE, QEMU_REASON = qref.qemu_available()
 
@@ -49,17 +50,20 @@ async def differential_programs_match_qemu(dut):
         words = program["words"]
         expected = qref.run_reference(words, program["first_dump_pc"])
 
-        result = await run_core(dut, words)
-
-        assert result.halt_reason == HALT_ECALL, (
-            f"seed {seed}: core halted with {result.reason_name()} "
-            f"at pc={result.halt_pc:#x}, expected Ecall at "
-            f"{program['ecall_pc']:#x}"
+        result = await run_core(
+            dut,
+            words,
+            completion_address=program["mailbox_address"],
         )
-        assert result.halt_pc == program["ecall_pc"], (
-            f"seed {seed}: halt_pc {result.halt_pc:#x} != ecall pc "
-            f"{program['ecall_pc']:#x}"
+        result.assert_completed(f"seed {seed}: ")
+        assert program["mailbox_address"] == 0x27F0
+        assert result.completion_write is not None
+        assert result.completion_write[1] == program["mailbox_address"], (
+            f"seed {seed}: completion write {result.completion_write} did not "
+            f"hit mailbox {program['mailbox_address']:#x}"
         )
+        assert result.completion_write[2] == 0xFF  # full sd word
+        assert result.completion_write[3] == 0
 
         # x10/a0 and x17/a7 are set by the exit sequence after the dump
         # stores, so the QEMU body-state dump predates them.
@@ -82,3 +86,6 @@ async def differential_programs_match_qemu(dut):
                 f"seed {seed}: dump of x{reg} at {address:#x} = {value:#x}, "
                 f"reference {expected[reg]:#x}"
             )
+        # Mailbox word itself is inside the reserved data segment and was
+        # written with zero by the mailbox store.
+        assert result.memory.word(program["mailbox_address"], 8) == 0

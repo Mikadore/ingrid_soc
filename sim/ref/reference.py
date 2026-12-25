@@ -446,3 +446,264 @@ EXPECTED_CONTROL: dict[str, Expected] = {
     "csrrci": E("System", u1=False, u2=False, wr=True, imm=zimm,
                 sys="CsrReadClearImmediate"),
 }
+
+
+# --- M-mode trap/CSR contract reference (docs/18) ---------------------------
+#
+# This is an independent Python model of the CSR/exception semantics in
+# docs/18-m-mode-trap-mvp.md §3.1/§5/§6/§7/§8. It is written from the contract
+# tables, not from the Spade implementation, and is used to generate expected
+# state for the standalone CSR DUT and whole-core trap/interrupt benches.
+
+CSR_MSTATUS = 0x300
+CSR_MIE = 0x304
+CSR_MTVEC = 0x305
+CSR_MSCRATCH = 0x340
+CSR_MEPC = 0x341
+CSR_MCAUSE = 0x342
+CSR_MTVAL = 0x343
+CSR_MIP = 0x344
+
+CSR_NAMES = {
+    CSR_MSTATUS: "mstatus",
+    CSR_MIE: "mie",
+    CSR_MTVEC: "mtvec",
+    CSR_MSCRATCH: "mscratch",
+    CSR_MEPC: "mepc",
+    CSR_MCAUSE: "mcause",
+    CSR_MTVAL: "mtval",
+    CSR_MIP: "mip",
+}
+CSR_ADDRESSES = {name: addr for addr, name in CSR_NAMES.items()}
+
+CSR_RESETS = {
+    CSR_MSTATUS: 0x0000000000001800,
+    CSR_MIE: 0,
+    CSR_MTVEC: 0,
+    CSR_MSCRATCH: 0,
+    CSR_MEPC: 0,
+    CSR_MCAUSE: 0,
+    CSR_MTVAL: 0,
+    CSR_MIP: 0,
+}
+
+MSTATUS_MPP_FIXED = 0x1800
+MSTATUS_MIE_BIT = 1 << 3
+MSTATUS_MPIE_BIT = 1 << 7
+MIE_MASK = 0x888
+
+MIE_MSIE = 1 << 3
+MIE_MTIE = 1 << 7
+MIE_MEIE = 1 << 11
+
+CAUSE_INSN_MISALIGNED = 0
+CAUSE_INSN_ACCESS = 1
+CAUSE_ILLEGAL = 2
+CAUSE_BREAKPOINT = 3
+CAUSE_LOAD_MISALIGNED = 4
+CAUSE_LOAD_ACCESS = 5
+CAUSE_STORE_MISALIGNED = 6
+CAUSE_STORE_ACCESS = 7
+CAUSE_ECALL = 11
+
+IRQ_CODE_SOFTWARE = 3
+IRQ_CODE_TIMER = 7
+IRQ_CODE_EXTERNAL = 11
+IRQ_CAUSE_BIT = 1 << 63
+
+SYSTEM_OP_CSR = (4, 5, 6, 7, 8, 9)
+CSRRW = 4
+CSRRS = 5
+CSRRC = 6
+CSRRWI = 7
+CSRRSI = 8
+CSRRCI = 9
+
+
+def csr_mstatus_read(mie: bool, mpie: bool) -> int:
+    return MSTATUS_MPP_FIXED | (MSTATUS_MPIE_BIT if mpie else 0) | (
+        MSTATUS_MIE_BIT if mie else 0
+    )
+
+
+def csr_mtvec_warl(value: int) -> int:
+    value &= MASK64
+    base = value & ~3
+    mode = 1 if (value & 3) == 1 else 0
+    return base | mode
+
+
+def csr_mepc_warl(value: int) -> int:
+    return value & ~3 & MASK64
+
+
+def csr_mie_warl(value: int) -> int:
+    return value & MIE_MASK
+
+
+def csr_mip_read(irq_software: bool, irq_timer: bool, irq_external: bool) -> int:
+    value = 0
+    if irq_software:
+        value |= MIE_MSIE
+    if irq_timer:
+        value |= MIE_MTIE
+    if irq_external:
+        value |= MIE_MEIE
+    return value
+
+
+def csr_interrupt_cause(mie: int, mip: int) -> int:
+    pending = mie & mip
+    if pending & MIE_MEIE:
+        return IRQ_CAUSE_BIT | IRQ_CODE_EXTERNAL
+    if pending & MIE_MSIE:
+        return IRQ_CAUSE_BIT | IRQ_CODE_SOFTWARE
+    if pending & MIE_MTIE:
+        return IRQ_CAUSE_BIT | IRQ_CODE_TIMER
+    return 0
+
+
+def csr_interrupt_pending(mstatus: int, mie: int, mip: int) -> bool:
+    return bool((mstatus & MSTATUS_MIE_BIT) and (mie & mip))
+
+
+def csr_trap_target(mtvec: int, cause: int) -> int:
+    base = mtvec & ~3 & MASK64
+    mode = mtvec & 3
+    if mode == 1 and (cause & IRQ_CAUSE_BIT):
+        code = cause & ~IRQ_CAUSE_BIT & MASK64
+        return (base + 4 * code) & MASK64
+    return base
+
+
+class MachineCsrModel:
+    """Contract-derived M-mode CSR/trap state model (docs/18)."""
+
+    def __init__(self) -> None:
+        self.irq_software = False
+        self.irq_timer = False
+        self.irq_external = False
+        self.reset()
+
+    def reset(self) -> None:
+        self._mie_enabled = False
+        self._mpie = False
+        self.mie = 0
+        self.mtvec = 0
+        self.mscratch = 0
+        self.mepc = 0
+        self.mcause = 0
+        self.mtval = 0
+
+    # -- live views ---------------------------------------------------------
+
+    @property
+    def mstatus(self) -> int:
+        return csr_mstatus_read(self._mie_enabled, self._mpie)
+
+    @property
+    def mip(self) -> int:
+        return csr_mip_read(self.irq_software, self.irq_timer, self.irq_external)
+
+    @property
+    def interrupt_pending(self) -> bool:
+        return csr_interrupt_pending(self.mstatus, self.mie, self.mip)
+
+    @property
+    def interrupt_cause(self) -> int:
+        return csr_interrupt_cause(self.mie, self.mip)
+
+    @property
+    def mret_target(self) -> int:
+        return self.mepc
+
+    def trap_target(self, cause: int) -> int:
+        return csr_trap_target(self.mtvec, cause)
+
+    def read_csr(self, address: int) -> tuple[int, bool]:
+        if address == CSR_MSTATUS:
+            return self.mstatus, False
+        if address == CSR_MIE:
+            return self.mie, False
+        if address == CSR_MTVEC:
+            return self.mtvec, False
+        if address == CSR_MSCRATCH:
+            return self.mscratch, False
+        if address == CSR_MEPC:
+            return self.mepc, False
+        if address == CSR_MCAUSE:
+            return self.mcause, False
+        if address == CSR_MTVAL:
+            return self.mtval, False
+        if address == CSR_MIP:
+            return self.mip, False
+        return 0, True
+
+    # -- CSR operations -----------------------------------------------------
+
+    @staticmethod
+    def _source(op: int, source: int, source_field: int) -> int:
+        if op in (CSRRWI, CSRRSI, CSRRCI):
+            return source_field & 0x1F
+        return source & MASK64
+
+    def csr_query(
+        self, op: int, address: int, rd: int, source: int, source_field: int
+    ) -> tuple[int, bool]:
+        """Return (csr_read_value, csr_illegal) for a csr_check query."""
+        if op not in SYSTEM_OP_CSR or address not in CSR_NAMES:
+            return 0, True
+        old, illegal = self.read_csr(address)
+        assert not illegal
+        if op in (CSRRW, CSRRWI) and rd == 0:
+            return 0, False
+        return old, False
+
+    def csr_commit(
+        self, op: int, address: int, rd: int, source: int, source_field: int
+    ) -> None:
+        """Apply a legal CSR write on a rising edge."""
+        if op not in SYSTEM_OP_CSR or address not in CSR_NAMES:
+            return
+        old, _ = self.read_csr(address)
+        src = self._source(op, source, source_field)
+        if op in (CSRRW, CSRRWI):
+            new = src
+        elif op in (CSRRS, CSRRSI):
+            if source_field == 0:
+                return
+            new = (old | src) & MASK64
+        else:
+            if source_field == 0:
+                return
+            new = old & ~src & MASK64
+        if address == CSR_MSTATUS:
+            self._mie_enabled = bool(new & MSTATUS_MIE_BIT)
+            self._mpie = bool(new & MSTATUS_MPIE_BIT)
+        elif address == CSR_MIE:
+            self.mie = csr_mie_warl(new)
+        elif address == CSR_MTVEC:
+            self.mtvec = csr_mtvec_warl(new)
+        elif address == CSR_MSCRATCH:
+            self.mscratch = new
+        elif address == CSR_MEPC:
+            self.mepc = csr_mepc_warl(new)
+        elif address == CSR_MCAUSE:
+            self.mcause = new
+        elif address == CSR_MTVAL:
+            self.mtval = new
+        elif address == CSR_MIP:
+            pass
+
+    def trap(self, cause: int, pc: int, tval: int) -> None:
+        old_mie = self._mie_enabled
+        self._mie_enabled = False
+        self._mpie = old_mie
+        self.mepc = csr_mepc_warl(pc)
+        self.mcause = cause & MASK64
+        self.mtval = tval & MASK64
+
+    def mret(self) -> None:
+        old_mpie = self._mpie
+        self._mie_enabled = old_mpie
+        self._mpie = True

@@ -1,40 +1,38 @@
-// Sequential RV64I core. Halt-on-fault execution environment: the core never
-// raises architectural traps; a faulting instruction is abandoned with none of
-// its side effects and the core stops with halt/halt_reason/halt_pc set.
+// Sequential RV64I M-mode core with architectural trap/interrupt handling.
+// The contract is docs/18-m-mode-trap-mvp.md. Only M-mode exists from reset;
+// the eight machine CSRs and Zicsr/MRET are implemented in ingrid_machine_csr.
+// There is no halt instruction: EBREAK/ECALL/faults always enter the machine
+// trap handler, and the legacy halt/halt_reason/halt_pc ports are inactive
+// compatibility outputs (false/None/0 every cycle).
 //
-// Completion contract: an instruction commits its register write and its
-// next-PC update together, and only if everything it needs is servable:
+// Completion contract: an instruction commits its register write, memory
+// write, and next-PC update together, only if everything it needs is servable:
 //
-//   * the instruction must decode to an implemented, unprivileged RV64I
-//     operation (no CSRs, no M-extension, no FENCE.I, no privileged code);
-//   * for a taken branch or a jump, the target must be 4-byte aligned and
-//     inside the 32-bit physical address space. A bad target is detected on
-//     the jump/branch itself: the link register is NOT written and the PC is
-//     NOT changed (the old MVP wrote the link first and faulted on the
-//     following fetch);
-//   * the next sequential fetch address (PC + 4) must also be servable, so an
-//     instruction never commits at a PC from which the core could not
-//     continue;
-//   * for loads and stores, the translated data address must be naturally
-//     aligned for its access size and inside the physical address space.
+//   * instruction fetch/PC targets must be aligned and inside the 32-bit
+//     physical fetch space (RV64I has no C extension);
+//   * taken branch/jump targets are checked on the branch/jump itself; a bad
+//     target does not write the link register or move the PC;
+//   * ALU/FENCE/load/store/untaken-branch next sequential PC (PC+4) must be in
+//     the 32-bit physical space; a valid JAL/JALR may write a full 64-bit
+//     link value of 0x1_0000_0000;
+//   * loads/stores with out-of-range effective addresses trap in DataRequest
+//     without issuing a bus command; misaligned in-range accesses are accepted
+//     by the adapter, which returns a local fault and issues no bus command,
+//     consumed in DataResponse.
 //
-// On any violation the core enters Halt with the reason latched and PC held
-// at the faulting instruction. ECALL and EBREAK stop the machine the same way
-// (with their own reasons) so an outer execution environment can inspect
-// HaltReason/HaltPC; they do not trap. MRET, CSR operations, FENCE.I, WFI and
-// any other unsupported encoding stop with IllegalInstruction.
+// Precise traps: a faulting instruction performs no register write, store,
+// link write, or PC sequential update; the trap-entry edge instead updates
+// the machine CSRs and redirects PC to the handler. ECALL/EBREAK/illegal/
+// CSR/MRET resolve in Execute without a Compute cycle. Interrupts are sampled
+// only at the FetchRequest instruction boundary and always lose to a
+// synchronous exception raised by the current instruction.
 //
-// FENCE (funct3=0) completes like a plain instruction with no bus traffic.
-// This core issues at most one Avalon command at a time and waits for its
-// response before anything else, so there is no reordering for FENCE to
-// enforce: command acceptance on the bus is itself the commit point, and
-// reads are only consumed after the bus delivered them. The guarantee is
-// therefore "all commands before the FENCE have been accepted and
-// responded to on the same Avalon interface before any later command".
-// Anything stronger (peripheral FIFO draining, interrupt ordering) depends
-// on the endpoint and is not claimed here.
+// FENCE (funct3=0) is a no-op with no bus traffic. The core issues at most one
+// Avalon command at a time and waits for its response, so all earlier commands
+// are accepted and responded to before later commands. FENCE.I is illegal.
 mod alu;
 mod common;
+mod csr;
 mod decode;
 mod memory_unit;
 mod regfile;
@@ -42,25 +40,22 @@ mod regfile;
 use std::rv::Rv;
 use ingrid_spade::alu::ingrid_alu;
 use ingrid_spade::common::{AluOp, AluASource, AluBSource, BranchOp, HaltReason, SystemOp};
+use ingrid_spade::csr::ingrid_machine_csr;
 use ingrid_spade::decode::{DecodedInstruction, InstructionKind};
 use ingrid_spade::memory_unit::{AvalonMasterMM, FetchRequest, DataRequest, ingrid_spade_memory};
 
 // Only one instruction is in flight: no speculation, pipeline, or caches.
 //
 // Execute is split across two core clocks to shorten the critical path:
-// `Execute` decodes the fetched instruction and captures the ALU operands
-// and the execution context into the `prepared` register; `Compute`
-// evaluates the ALU on the registered operands and commits (register
-// write, next PC) exactly where the single-cycle core committed. Every
-// implemented instruction therefore spends one extra core clock between
-// fetch-response and commit; ECALL, EBREAK and illegal encodings fault in
-// `Execute` without entering `Compute`. Faults stay precise: nothing
-// commits before the fault is detected, and the PC is held at the faulting
-// instruction. The registered operands and context stay stable through the
-// data-request and data-response states, so load/store addresses, store
-// data and access widths remain valid while the Avalon transaction
-// completes.
-enum CoreState { FetchRequest, FetchResponse, Execute, Compute, DataRequest, DataResponse, Halt }
+// `Execute` decodes the fetched instruction and captures the ALU operands and
+// execution context into `prepared`; `Compute` evaluates the ALU on the
+// registered operands and commits ALU/FENCE/branch/jump instructions. Loads
+// and stores enter DataRequest after Compute with PC held at the instruction
+// until DataResponse completes. ECALL/EBREAK/illegal/CSR/MRET resolve directly
+// in Execute. The registered operands and context stay stable through the data
+// transaction so addresses, store data, and access widths remain valid through
+// arbitrary waitrequest stalls and delayed/same-edge read responses.
+enum CoreState { FetchRequest, FetchResponse, Execute, Compute, DataRequest, DataResponse }
 
 // Execution context captured in Execute and consumed in Compute and in the
 // data-request states. `a`/`b` are the ALU operand mux outputs (PC or rs1;
@@ -85,29 +80,37 @@ struct PreparedExec {
 entity ingrid_spade_core(
     clk: clock, rst: bool,
     avm_waitrequest: bool, avm_readdata: uint<64>, avm_readdatavalid: bool,
-    // Reserved for a future interrupt contract; currently ignored.
+    // Synchronous, active-high, level-sensitive pending interrupt inputs in
+    // the core clock domain. Sampled only at the FetchRequest boundary.
     irq_software: bool, irq_timer: bool, irq_external: bool,
     // Debug observation: dbg_value reads the architectural register selected
     // by dbg_addr every cycle (x0 reads as zero).
     dbg_addr: uint<5>,
     avm_address: inv uint<32>, avm_read: inv bool, avm_write: inv bool,
     avm_writedata: inv uint<64>, avm_byteenable: inv uint<8>,
-    // Status: set when the core stopped. See HaltReason in common.spade and
-    // the completion contract in the header comment. halt_pc is the PC of the
-    // instruction that faulted (or, for ECALL/EBREAK, the instruction that
-    // stopped the machine).
+    // Inactive legacy compatibility ports; completion is not reported here.
     halt: inv bool, halt_reason: inv HaltReason, halt_pc: inv uint<64>,
     dbg_value: inv uint<64>,
 ) {
     decl next_state;
     decl next_pc;
     decl next_instruction;
-    decl next_halt_reason;
     decl next_prepared;
+    decl writeback;
+    // Forward-declared trap/commit signals cross the combinational CSR query
+    // and response-dependent trap selection without forming a logic cycle:
+    // the CSR outputs used here (illegal/pending/cause/read/mret_target) do not
+    // depend on these trap inputs, while trap_target only depends on the
+    // resulting cause.
+    decl trap_taken;
+    decl trap_cause_value;
+    decl trap_tval_value;
+    decl mret_valid;
+    decl csr_commit;
+
     reg(clk) state: CoreState reset(rst: CoreState::FetchRequest) = next_state;
-    reg(clk) pc: uint<64> reset(rst: 0) = next_pc;
-    reg(clk) instruction: uint<32> reset(rst: 0) = next_instruction;
-    reg(clk) latched_reason: HaltReason reset(rst: HaltReason::None) = next_halt_reason;
+    reg(clk) pc: uint<64> reset(rst: 0u64) = next_pc;
+    reg(clk) instruction: uint<32> reset(rst: 0u32) = next_instruction;
     reg(clk) prepared: PreparedExec reset(rst: PreparedExec {
         alu_op: AluOp::ADD, a: 0, b: 0, write_data: 0, rd: 0,
         is_alu: false, is_load: false, is_store: false, is_branch: false,
@@ -121,18 +124,15 @@ entity ingrid_spade_core(
         CoreState::Compute => (false, false, false, true, false, false),
         CoreState::DataRequest => (false, false, false, false, true, false),
         CoreState::DataResponse => (false, false, false, false, false, true),
-        CoreState::Halt => (false, false, false, false, false, false),
     };
     // The fetched instruction remains registered until its operation completes.
     let decoded = DecodedInstruction::decode(instruction);
-    decl writeback;
     let (rs1, rs2, dbg_read) = inst regfile::regfile::<64>(clk:, rst:, rs1: decoded.rs1, rs2: decoded.rs2, dbg: dbg_addr, wr: writeback);
     // Operand capture in Execute: the ALU consumes the registered values in
     // Compute (and, for loads/stores, the registered address stays stable
     // through the data transaction).
     let prepare_a = match decoded.alu_a { AluASource::PC => pc, AluASource::RS1 => rs1 };
     let prepare_b = match decoded.alu_b { AluBSource::IMM => decoded.immediate, AluBSource::RS2 => rs2 };
-    let alu = inst ingrid_alu(op: prepared.alu_op, a: prepared.a, b: prepared.b);
     // Branch comparisons use rs1/rs2, whereas the ALU selects PC + immediate.
     // The decision is captured in Execute; no register write happens between
     // the capture and the Compute commit, so the captured decision matches
@@ -144,41 +144,65 @@ entity ingrid_spade_core(
         BranchOp::LessThanUnsigned => rs1 < rs2,
         BranchOp::GreaterOrEqualUnsigned => !(rs1 < rs2), _ => false,
     };
-    let (is_illegal, is_alu, is_load, is_store, is_branch, is_jump, is_jalr, is_fence, is_system) = match decoded.kind {
-        InstructionKind::Illegal => (true, false, false, false, false, false, false, false, false),
-        InstructionKind::Alu => (false, true, false, false, false, false, false, false, false),
-        InstructionKind::Load => (false, false, true, false, false, false, false, false, false),
-        InstructionKind::Store => (false, false, false, true, false, false, false, false, false),
-        InstructionKind::Branch => (false, false, false, false, true, false, false, false, false),
-        InstructionKind::Jump => (false, false, false, false, false, true, false, false, false),
-        InstructionKind::JumpRegister => (false, false, false, false, false, false, true, false, false),
-        InstructionKind::Fence => (false, false, false, false, false, false, false, true, false),
-        InstructionKind::System => (false, false, false, false, false, false, false, false, true),
-        _ => (true, false, false, false, false, false, false, false, false),
+    let (is_illegal, is_alu, is_load, is_store, is_branch, is_jump, is_jalr, is_fence) = match decoded.kind {
+        InstructionKind::Illegal => (true, false, false, false, false, false, false, false),
+        InstructionKind::Alu => (false, true, false, false, false, false, false, false),
+        InstructionKind::Load => (false, false, true, false, false, false, false, false),
+        InstructionKind::Store => (false, false, false, true, false, false, false, false),
+        InstructionKind::Branch => (false, false, false, false, true, false, false, false),
+        InstructionKind::Jump => (false, false, false, false, false, true, false, false),
+        InstructionKind::JumpRegister => (false, false, false, false, false, false, true, false),
+        InstructionKind::Fence => (false, false, false, false, false, false, false, true),
+        InstructionKind::System => (false, false, false, false, false, false, false, false),
+        _ => (true, false, false, false, false, false, false, false),
     };
     let is_jump_or_jalr = is_jump || is_jalr;
-    // Request ready acknowledges capture by the adapter, not bus completion.
-    let (fetch_ready, fetch_ready_inv) = port();
-    let (data_ready, data_ready_inv) = port();
+    let is_csr_op = match decoded.system_op {
+        SystemOp::CsrReadWrite => true,
+        SystemOp::CsrReadSet => true,
+        SystemOp::CsrReadClear => true,
+        SystemOp::CsrReadWriteImmediate => true,
+        SystemOp::CsrReadSetImmediate => true,
+        SystemOp::CsrReadClearImmediate => true,
+        _ => false,
+    };
+    let is_mret_op = match decoded.system_op { SystemOp::Mret => true, _ => false };
+    let is_ecall_op = match decoded.system_op { SystemOp::Ecall => true, _ => false };
+    let is_ebreak_op = match decoded.system_op { SystemOp::Ebreak => true, _ => false };
+
+    // Combinational CSR query in Execute for decoded CSR instructions. It has
+    // no state effect; csr_commit is asserted only for a successful commit.
+    let csr_check = executing && is_csr_op;
+
+    let csr = inst ingrid_machine_csr(
+        clk: clk,
+        rst: rst,
+        csr_check: csr_check,
+        csr_commit: csr_commit,
+        csr_op: decoded.system_op,
+        csr_address: decoded.csr_address,
+        csr_source: rs1,
+        csr_source_field: decoded.rs1,
+        csr_rd: decoded.rd,
+        trap_valid: trap_taken,
+        trap_cause: trap_cause_value,
+        trap_pc: pc,
+        trap_tval: trap_tval_value,
+        mret_valid: mret_valid,
+        irq_software: irq_software,
+        irq_timer: irq_timer,
+        irq_external: irq_external,
+    );
+
+    let alu = inst ingrid_alu(op: prepared.alu_op, a: prepared.a, b: prepared.b);
     // Keep RV64 arithmetic intact; never silently truncate a physical address.
+    let pc_aligned = (pc & 3u64) == 0u64;
     let pc_in_range = (pc >> 32) == 0;
     let data_in_range = (alu.result >> 32) == 0;
-    let fetch_request = Rv { _payload: if fetching && pc_in_range { Some(FetchRequest { address: trunc(pc) }) } else { None }, is_ready: fetch_ready_inv };
-    let data_request = Rv { _payload: if requesting_data && data_in_range { Some(DataRequest { address: trunc(alu.result), write_data: prepared.write_data, access_type: decoded.memory_op }) } else { None }, is_ready: data_ready_inv };
-    let avm = AvalonMasterMM { avm_waitrequest, avm_readdata, avm_readdatavalid, avm_address, avm_read, avm_write, avm_writedata, avm_byteenable };
-    let (fetch_response, data_response) = inst ingrid_spade_memory(clk:, rst:, avm:, fetch_req: fetch_request, data_req: data_request);
-    // The core accepts a response only in the matching wait state.
-    let fetched = fetch_response.with_readiness(awaiting_fetch);
-    let loaded = data_response.with_readiness(awaiting_data);
-    let fetch_done = match fetched { Some(_) => true, None => false };
-    let fetch_fault = match fetched { Some(r) => r.fault, None => false };
-    let data_done = match loaded { Some(_) => true, None => false };
-    let data_fault = match loaded { Some(r) => r.fault, None => false };
-    let load_value = match loaded { Some(r) => r.data, None => 0u64 };
     // Link values stay full 64-bit RV64 values; only fetch/data *addresses*
     // are constrained to the 32-bit physical bus. Spade adds with a carry,
     // so keep the sum wide for the range check and truncate for the register
-    // value (no wrap is possible for pc < 2^32).
+    // value.
     let pc_sum: uint<65> = pc + 4u64;
     let pc_plus_four: uint<64> = trunc(pc_sum);
     // JALR clears bit zero as required by its instruction definition. The
@@ -186,33 +210,172 @@ entity ingrid_spade_core(
     // unchanged until the Compute commit, so PC-relative terms are valid in
     // both execute cycles.
     let target: uint<64> = if prepared.is_jalr { alu.result & 0xfffffffffffffffeu64 } else { alu.result };
-    // A servable instruction address is 4-byte aligned (RV64I has no C
-    // extension) and inside the 32-bit physical address space.
-    let target_ok = ((target >> 32) == 0) && ((target & 3u64) == 0);
-    // The next sequential instruction must be servable too: an instruction
-    // never commits at a PC from which the core could not continue.
+    let target_aligned = (target & 3u64) == 0u64;
+    let target_in_range = (target >> 32) == 0;
+    let target_ok = target_aligned && target_in_range;
+    // The next sequential instruction must be servable for ALU/FENCE/load/
+    // store and untaken branches.
     let seq_ok = (pc_sum >> 32) == 0;
+    // MRET target is current mepc (already masked on writes); keep defensive
+    // alignment/range checks exactly like other fetch addresses.
+    let mret_target = csr.mret_target;
+    let mret_target_aligned = (mret_target & 3u64) == 0u64;
+    let mret_target_in_range = (mret_target >> 32) == 0;
+    let mret_target_ok = mret_target_aligned && mret_target_in_range;
+
+    // Request handshakes are declared before the requests that use them.
+    let (fetch_ready, fetch_ready_inv) = port();
+    let (data_ready, data_ready_inv) = port();
+    // Interrupts are sampled only at FetchRequest and take priority over the
+    // fetch address checks and over issuing a fetch command. A misaligned or
+    // out-of-range fetch address traps before any command is issued.
+    let fetch_allowed = pc_aligned && pc_in_range && !csr.interrupt_pending;
+    let fetch_request = Rv {
+        _payload: if fetching && !rst && fetch_allowed { Some(FetchRequest { address: trunc(pc) }) } else { None },
+        is_ready: fetch_ready_inv,
+    };
+    // Out-of-range data addresses trap in DataRequest before the adapter sees
+    // a request, so no Avalon command is emitted.
+    let data_request = Rv {
+        _payload: if requesting_data && !rst && data_in_range {
+            Some(DataRequest { address: trunc(alu.result), write_data: prepared.write_data, access_type: decoded.memory_op })
+        } else { None },
+        is_ready: data_ready_inv,
+    };
+    let avm = AvalonMasterMM { avm_waitrequest, avm_readdata, avm_readdatavalid, avm_address, avm_read, avm_write, avm_writedata, avm_byteenable };
+    let (fetch_response, data_response) = inst ingrid_spade_memory(clk:, rst:, avm:, fetch_req: fetch_request, data_req: data_request);
+    // The core accepts a response only in the matching wait state. Traps from
+    // these states keep readiness asserted so the buffered response is
+    // consumed and the adapter returns to Idle on the same edge.
+    let fetched = fetch_response.with_readiness(awaiting_fetch);
+    let loaded = data_response.with_readiness(awaiting_data);
+    let fetch_done = match fetched { Some(_) => true, None => false };
+    let fetch_fault = match fetched { Some(r) => r.fault, None => false };
+    let data_done = match loaded { Some(_) => true, None => false };
+    let data_fault = match loaded { Some(r) => r.fault, None => false };
+    let load_value = match loaded { Some(r) => r.data, None => 0u64 };
+    let illegal_tval: uint<64> = zext(instruction);
+
+    // --- Per-state trap detection and selected cause/tval ---
+    // Cause constants (docs/18 section 7): 0 fetch misaligned, 1 fetch access,
+    // 2 illegal, 3 breakpoint, 4/5 load misaligned/access, 6/7 store
+    // misaligned/access, 11 ECALL; interrupts set bit 63.
+
+    // FetchRequest: interrupt > misaligned (cause 0) > out-of-range (cause 1).
+    let fetch_request_misaligned = !pc_aligned;
+    let fetch_request_out_of_range = !pc_in_range;
+    let fetch_request_trap = fetching && !rst
+        && (csr.interrupt_pending || fetch_request_misaligned || fetch_request_out_of_range);
+    let fetch_request_cause: uint<64> = if csr.interrupt_pending {
+        csr.interrupt_cause
+    } else if fetch_request_misaligned {
+        0u64
+    } else {
+        1u64
+    };
+    let fetch_request_tval: uint<64> = if csr.interrupt_pending { 0u64 } else { pc };
+
+    // FetchResponse: adapter fetch fault, consumed here with mepc=pc/mtval=pc.
+    let fetch_response_trap = awaiting_fetch && !rst && fetch_done && fetch_fault;
+
+    // Execute: illegal > ECALL > EBREAK > MRET > CSR (illegal check before the
+    // CSR next-PC check). MRET target alignment precedes range.
+    let mret_trap = executing && !rst && is_mret_op && !mret_target_ok;
+    let csr_illegal = csr.csr_illegal;
+    let csr_trap = executing && !rst && is_csr_op && (csr_illegal || !seq_ok);
+    let execute_trap = executing && !rst
+        && (is_illegal || is_ecall_op || is_ebreak_op || mret_trap || csr_trap);
+    let execute_cause: uint<64> = if is_illegal {
+        2u64
+    } else if is_ecall_op {
+        11u64
+    } else if is_ebreak_op {
+        3u64
+    } else if is_mret_op {
+        if !mret_target_aligned { 0u64 } else { 1u64 }
+    } else if is_csr_op {
+        if csr_illegal { 2u64 } else { 1u64 }
+    } else {
+        0u64
+    };
+    let execute_tval: uint<64> = if is_illegal {
+        illegal_tval
+    } else if is_csr_op && csr_illegal {
+        illegal_tval
+    } else if is_mret_op {
+        mret_target
+    } else if is_csr_op {
+        pc_plus_four
+    } else {
+        0u64
+    };
+
+    // Compute: taken branch/jump targets check alignment (cause 0) then range
+    // (cause 1); untaken branches and ALU/FENCE/load/store check pc+4 (cause 1).
+    let compute_taken_target = (prepared.is_branch && prepared.branch_taken) || prepared.is_jump_or_jalr;
     let needs_seq_next = prepared.is_alu || prepared.is_fence || prepared.is_load
         || prepared.is_store || (prepared.is_branch && !prepared.branch_taken);
-    // Precise faults: unsupported encodings and system instructions are
-    // detected in Execute (they need no ALU result); target and next-PC
-    // faults need the ALU result and are detected in Compute. Nothing
-    // commits before the fault is detected, so the fault stays precise and
-    // the PC is held at the faulting instruction.
-    let execute_faulting = executing && (is_illegal || is_system);
-    let compute_faulting = computing && (
-        ((prepared.is_branch && prepared.branch_taken) || prepared.is_jump_or_jalr) && !target_ok
-        || needs_seq_next && !seq_ok
-    );
-    let execute_reason = if is_illegal || is_system {
-        if is_system { match decoded.system_op {
-            SystemOp::Ecall => HaltReason::Ecall,
-            SystemOp::Ebreak => HaltReason::Ebreak,
-            _ => HaltReason::IllegalInstruction, // MRET and CSRs are unsupported
-        } } else { HaltReason::IllegalInstruction }
-    } else if (prepared.is_branch && prepared.branch_taken) || prepared.is_jump_or_jalr { HaltReason::TargetFault }
-    else { HaltReason::NextPcFault };
-    let next_prepared = if executing {
+    let compute_target_trap = computing && !rst && compute_taken_target && !target_ok;
+    let compute_seq_trap = computing && !rst && !compute_taken_target && needs_seq_next && !seq_ok;
+    let compute_trap = compute_target_trap || compute_seq_trap;
+    let compute_cause: uint<64> = if compute_taken_target {
+        if !target_aligned { 0u64 } else { 1u64 }
+    } else {
+        1u64
+    };
+    let compute_tval: uint<64> = if compute_taken_target { target } else { pc_plus_four };
+
+    // DataRequest: full effective address out of 32-bit physical space traps
+    // before the adapter request (cause 5 load / 7 store).
+    let data_request_trap = requesting_data && !rst && !data_in_range;
+    // DataResponse: adapter local fault for misaligned in-range access (cause
+    // 4 load / 6 store), consuming the fault response.
+    let data_response_trap = awaiting_data && !rst && data_done && data_fault;
+
+    let trap_taken = fetch_request_trap || fetch_response_trap || execute_trap
+        || compute_trap || data_request_trap || data_response_trap;
+    let trap_cause_value: uint<64> = if fetch_request_trap {
+        fetch_request_cause
+    } else if fetch_response_trap {
+        1u64
+    } else if execute_trap {
+        execute_cause
+    } else if compute_trap {
+        compute_cause
+    } else if data_request_trap {
+        if prepared.is_load { 5u64 } else { 7u64 }
+    } else if data_response_trap {
+        if prepared.is_load { 4u64 } else { 6u64 }
+    } else {
+        0u64
+    };
+    let trap_tval_value: uint<64> = if fetch_request_trap {
+        fetch_request_tval
+    } else if fetch_response_trap {
+        pc
+    } else if execute_trap {
+        execute_tval
+    } else if compute_trap {
+        compute_tval
+    } else if data_request_trap {
+        alu.result
+    } else if data_response_trap {
+        alu.result
+    } else {
+        0u64
+    };
+
+    // Successful commit signals: only when the instruction does not trap and
+    // is not suppressed by reset.
+    let mret_valid = executing && !rst && is_mret_op && mret_target_ok;
+    let csr_commit = executing && !rst && is_csr_op && !csr_illegal && seq_ok;
+
+    let next_instruction = match fetched {
+        Some(r) => if r.fault { instruction } else { r.instruction },
+        None => instruction,
+    };
+    let next_prepared = if executing
+        && (is_alu || is_load || is_store || is_branch || is_jump || is_jalr || is_fence) {
         PreparedExec {
             alu_op: decoded.alu_op,
             a: prepare_a,
@@ -224,43 +387,55 @@ entity ingrid_spade_core(
             branch_taken,
         }
     } else { prepared };
-    let next_instruction = match fetched { Some(r) => r.instruction, None => instruction };
-    let next_pc = if executing && execute_faulting { pc }
-        else if computing && compute_faulting { pc }
+    // Trap entry has priority over MRET and CSR PC updates; successful MRET
+    // redirects to mepc; successful CSR advances pc+4; normal jumps/branches/
+    // ALU/FENCE complete in Compute; successful data access advances pc+4.
+    let next_pc = if trap_taken { csr.trap_target }
+        else if mret_valid { mret_target }
+        else if csr_commit { pc_plus_four }
         else if computing && prepared.is_jump_or_jalr { target }
-        else if computing && prepared.is_branch && prepared.branch_taken { alu.result }
-        // Untaken branches and completing ALU/FENCE instructions advance at
-        // the Compute commit; loads and stores advance when their data
-        // completes.
+        else if computing && prepared.is_branch && prepared.branch_taken { target }
         else if computing && (prepared.is_alu || prepared.is_fence || prepared.is_branch) { pc_plus_four }
         else if awaiting_data && data_done && !data_fault { pc_plus_four }
         else { pc };
     // Loads write back only after a successful response; stores never do.
-    let writeback = if executing && execute_faulting { None }
-        else if computing && compute_faulting { None }
+    // CSR writes back the old CSR value (unless rd=x0). No write occurs on
+    // any trap, compute fault, MRET, or illegal/system instruction.
+    let writeback = if trap_taken { None }
+        else if csr_commit && decoded.rd != 0u5 { Some((decoded.rd, csr.csr_read_value)) }
         else if computing && prepared.is_alu { Some((prepared.rd, alu.result)) }
         else if computing && prepared.is_jump_or_jalr { Some((prepared.rd, pc_plus_four)) }
-        else if awaiting_data && data_done && !data_fault && is_load { Some((decoded.rd, load_value)) } else { None };
-    // Unsupported system instructions and local faults halt until reset.
+        else if awaiting_data && data_done && !data_fault && is_load { Some((decoded.rd, load_value)) }
+        else { None };
     let next_state = match state {
-        CoreState::FetchRequest => if !pc_in_range { CoreState::Halt } else if fetch_ready { CoreState::FetchResponse } else { CoreState::FetchRequest },
-        CoreState::FetchResponse => if fetch_done { if fetch_fault { CoreState::Halt } else { CoreState::Execute } } else { CoreState::FetchResponse },
-        CoreState::Execute => if execute_faulting { CoreState::Halt } else { CoreState::Compute },
-        CoreState::Compute => if compute_faulting { CoreState::Halt } else if is_load || is_store { CoreState::DataRequest } else { CoreState::FetchRequest },
-        CoreState::DataRequest => if !data_in_range { CoreState::Halt } else if data_ready { CoreState::DataResponse } else { CoreState::DataRequest },
-        CoreState::DataResponse => if data_done { if data_fault { CoreState::Halt } else { CoreState::FetchRequest } } else { CoreState::DataResponse },
-        CoreState::Halt => CoreState::Halt,
+        CoreState::FetchRequest => if trap_taken {
+            CoreState::FetchRequest
+        } else if !rst && fetch_allowed && fetch_ready {
+            CoreState::FetchResponse
+        } else {
+            CoreState::FetchRequest
+        },
+        CoreState::FetchResponse => if trap_taken { CoreState::FetchRequest }
+            else if fetch_done { CoreState::Execute }
+            else { CoreState::FetchResponse },
+        CoreState::Execute => if trap_taken { CoreState::FetchRequest }
+            else if mret_valid { CoreState::FetchRequest }
+            else if csr_commit { CoreState::FetchRequest }
+            else { CoreState::Compute },
+        CoreState::Compute => if trap_taken { CoreState::FetchRequest }
+            else if prepared.is_load || prepared.is_store { CoreState::DataRequest }
+            else { CoreState::FetchRequest },
+        CoreState::DataRequest => if trap_taken { CoreState::FetchRequest }
+            else if data_ready { CoreState::DataResponse }
+            else { CoreState::DataRequest },
+        CoreState::DataResponse => if trap_taken { CoreState::FetchRequest }
+            else if data_done { CoreState::FetchRequest }
+            else { CoreState::DataResponse },
     };
-    let halted = match state { CoreState::Halt => true, _ => false };
-    let next_state_halts = match next_state { CoreState::Halt => true, _ => false };
-    let next_halt_reason = if !next_state_halts { HaltReason::None }
-        else if halted { latched_reason } // stay latched
-        else if executing || computing { execute_reason }
-        else if awaiting_fetch { HaltReason::FetchFault }
-        else if awaiting_data || requesting_data { HaltReason::AddressFault }
-        else { HaltReason::FetchFault };
-    set halt = halted;
-    set halt_reason = latched_reason;
-    set halt_pc = pc;
+    // Legacy status outputs stay inactive every cycle, including reset and
+    // while handling traps; completion is the testbench mailbox convention.
+    set halt = false;
+    set halt_reason = HaltReason::None;
+    set halt_pc = 0u64;
     set dbg_value = dbg_read;
 }

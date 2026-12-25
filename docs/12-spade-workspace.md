@@ -1,70 +1,76 @@
 # Spade workspace and simulation path
 
 The repository root is the Swim project. `ingrid_spade_core` is a sequential
-RV64I core connecting fetch, decoder, register file, ALU and the Avalon
-memory adapter. It implements the unprivileged RV64I base integer
-instruction set (no M, no CSRs, no FENCE.I, no C; compressed and
-privileged extensions are explicit non-goals) with a halt-on-fault
-execution environment instead of architectural traps. After reset the core
-begins fetching at byte address zero. The three interrupt inputs are
-currently ignored. A first short controlled program run on the DE10-Nano
-through the GHRD bring-up controls is documented in
-[docs/15-core-program-bringup.md](15-core-program-bringup.md); the unit,
-ISA-contract, and differential claims below are checked by simulation only
-and do not constitute general hardware validation.
+RV64I M-mode core connecting fetch, decoder, register file, ALU, machine CSR
+block (`src/csr.spade`) and the Avalon memory adapter. It implements the
+unprivileged RV64I base integer instruction set plus the exploratory
+single-hart M-mode trap/interrupt MVP specified in
+[docs/18-m-mode-trap-mvp.md](18-m-mode-trap-mvp.md): eight machine CSRs,
+the six Zicsr operations, MRET, the documented synchronous trap causes and
+the three level-sensitive interrupt inputs. It does not implement S/U modes,
+delegation, VM, PMP, caches, Linux, M/A/F/D/C extensions or `FENCE.I`. After
+reset the core begins in M-mode fetching at byte address zero. The historical
+board bring-up run in
+[docs/15-core-program-bringup.md](15-core-program-bringup.md) pre-dates the
+M-mode MVP; current unit, ISA-contract and differential claims are checked by
+simulation only and do not constitute general hardware validation.
 
-## Execution-environment contract (halt on fault)
+## M-mode execution-environment contract
 
-There is no privileged mode, no CSRs, and no trap handling in this core.
-Instead of raising exceptions, the core *stops* on any condition it cannot
-complete architecturally, and exposes the reason on its ports:
+The normative contract is [docs/18-m-mode-trap-mvp.md](18-m-mode-trap-mvp.md);
+the summary here is orientation, not a substitute. EBREAK, ECALL and all
+implemented fault conditions enter the machine trap handler instead of
+halting. There is no architectural halt instruction or halt-on-fault state.
+The legacy `halt`, `halt_reason` and `halt_pc` core ports are retained only
+so existing GHRD/archived wrappers elaborate; they are inactive
+(`halt=false`, `halt_reason=None`, `halt_pc=0`) in every cycle. `dbg_addr`/
+`dbg_value` remains an asynchronous register-file read port (x0 reads zero)
+usable in every state.
 
-- `halt`: high while the core is stopped (latched until reset),
-- `halt_reason`: a 3-bit `HaltReason` index (declaration order in
-  `src/common.spade`; `sim/ref/reference.py` documents the mapping):
-  `0` running, `1` illegal/unsupported instruction, `2` ECALL,
-  `3` EBREAK, `4` bad branch/jump target, `5` un-servable next
-  sequential PC, `6` misaligned or out-of-range data access, `7` fetch
-  fault (defensive; unreachable with the checks below),
-- `halt_pc`: the PC of the instruction that faulted or stopped the
-  machine,
-- `dbg_addr`/`dbg_value`: an asynchronous read port of the architectural
-  register file (x0 reads as zero), so a testbench or debugger can
-  observe register state in any state, including after a halt.
+- Synchronous causes: instruction address misaligned (0), instruction
+  access fault (1), illegal instruction (2), breakpoint/EBREAK (3), load
+  address misaligned (4), load access fault (5), store address misaligned
+  (6), store access fault (7), machine ECALL (11); `mcause`, `mepc` and
+  `mtval` follow the table in docs/18 §7.
+- Interrupts: `irq_software` (MSI, code 3), `irq_timer` (MTI, code 7) and
+  `irq_external` (MEI, code 11) are synchronous active-high level pending
+  inputs sampled only at the `FetchRequest` boundary; priority is MEI >
+  MSI > MTI, gated by `mstatus.MIE` and the matching `mie` bit. CDC belongs
+  outside the core. Synchronous exceptions from the current instruction win
+  over a pending interrupt; no transaction is abandoned mid-flight.
+- CSRs: `mstatus` (MPP fixed M, MIE/MPIE only), `mie` (bits 3/7/11), `mtvec`
+  (direct/vectored with mode 2/3 coerced to direct), `mscratch`, `mepc`,
+  `mcause`, `mtval`, and read-only live `mip` (bits 3/7/11). Any other CSR
+  address/op is an illegal-instruction trap. `mret` restores `MIE=MPIE`,
+  sets `MPIE=1`, and resumes from `mepc` after validating its target.
+- Completion for simulation/tests uses the accepted-store mailbox convention
+  in docs/18 §9 (default `sd x0, 0x7F0(x0)` for directed tests; `0x27F0` in
+  the QEMU differential ELF data segment); EBREAK/ECALL are never treated as
+  successful terminal instructions.
 
-ECALL and EBREAK are *stops*, not traps: they terminate execution with
-their own reasons and the faulting PC so an outer environment (testbench,
-later monitor) can inspect the machine. MRET, CSR operations, WFI,
-FENCE.I and every other unimplemented encoding stop with reason
-`IllegalInstruction`.
+### Precise-retirement contract
 
-### Completion contract
+An instruction commits its register write, memory write and PC update
+together, and only if everything it needs is servable:
 
-An instruction commits its register write and its PC update together, and
-only if everything it needs is servable:
-
-1. The instruction must decode to an implemented RV64I operation.
-2. A taken branch or a jump target must be 4-byte aligned (RV64I has no C
-   extension) and inside the 32-bit physical address space. The check
-   happens on the jump/branch itself: **the link register is not written
-   and the PC does not move when the target is bad**. (The earlier MVP
-   wrote the link first and faulted on the following fetch.)
-3. The next sequential fetch address (PC+4) must also be servable, so an
-   instruction never commits at a PC from which the core could not
-   continue. PC+4 is computed as a full 64-bit value — a JAL at
-   `0xFFFFFFFC` writes the link `0x1_0000_0000` — and the *fetch* side is
-   separately constrained to the 32-bit bus; architectural values are
-   never silently truncated.
-4. Loads and stores must be naturally aligned for their access size and
-   inside the physical address space. Misaligned or out-of-range accesses
-   never issue a bus command.
-
-On any violation the core enters `Halt` with the reason latched and the
-PC held at the faulting instruction; no register write, no memory write
-and no PC change has occurred for that instruction. Fault ordering at
-execute time is: decode/system faults, then target faults, then
-next-sequential-PC faults, then (for loads/stores) data-access faults
-detected after the execute-time checks.
+1. It must decode to an implemented RV64I/Zicsr/MRET operation (or raise the
+   documented illegal/ECALL/EBREAK synchronous trap).
+2. A taken branch or jump target must be 4-byte aligned and inside the
+   32-bit physical address space, checked on the branch/jump itself; a bad
+   target writes no link register and moves no PC. JAL/JALR links keep the
+   full 64-bit `pc+4` (including `0x1_0000_0000` at `0xFFFFFFFC`).
+3. ALU/FENCE/CSR/load/store/untaken-branch next sequential PC (`PC+4`) must
+   be servable in the 32-bit physical space; failure traps before any side
+   effect, so an instruction never commits at a PC from which the core
+   cannot continue.
+4. Loads/stores must be naturally aligned and inside the 32-bit physical
+   space. Out-of-range accesses trap in `DataRequest` without a request;
+   misaligned in-range accesses take the adapter's local fault and emit no
+   Avalon command.
+5. On any trap the faulting instruction leaves no register/link/store/PC
+   side effect; the trap edge atomically updates the CSRs and PC and issues
+   no Avalon command. No transaction is lost or duplicated across stalls,
+   delayed/same-edge responses, or trap consumption.
 
 What the core cannot detect: the Avalon-MM interface has no bus-error or
 response-status signal, so a bus master timeout, an unwritable slave, or
@@ -83,7 +89,8 @@ therefore provides is: every command issued before the FENCE has been
 accepted *and responded to* on the same Avalon interface before any later
 command. Anything stronger (draining endpoint FIFOs, interrupt ordering,
 cross-interface ordering) depends on the connected endpoint and is not
-claimed. FENCE.I (Zifencei) is unsupported and halts as illegal.
+claimed. FENCE.I (Zifencei) is unsupported and traps as illegal instruction
+(cause 2).
 
 ### Standalone memory adapter
 
@@ -142,7 +149,13 @@ result-area sentinels, verifies them, and then releases the core. The
 RAM's fabric-side contents are not initialized by the saved system.
 
 The first controlled program run through these controls is documented
-in [docs/15-core-program-bringup.md](15-core-program-bringup.md).
+in [docs/15-core-program-bringup.md](15-core-program-bringup.md). That board
+run and its EBREAK-halt success contract are historical: under the M-mode
+trap MVP the core's legacy halt status stays inactive, so the current
+`sw/rv64-bringup/program.S` signals simulation completion with the mailbox
+store at `0x7F0` and parks in a self-loop (the bring-up integration bench
+observes that mailbox and asserts the legacy status registers stay 0). This
+simulation/toolchain compatibility update has not been re-run on the board.
 
 ### Reset contract
 
@@ -154,8 +167,9 @@ in [docs/15-core-program-bringup.md](15-core-program-bringup.md).
   cancellation, so the memory system must discard or drain any
   outstanding read response across reset; a stale response arriving
   after reset would otherwise be attributed to the wrong transaction.
-- Register file, PC, instruction and halt reason all reset; a committed
-  RAM write from before the reset stays (RAM behavior).
+- Register file, PC, instruction and machine CSRs reset to the values in
+  docs/18 §5 (M-mode, `mstatus=0x1800`, MIE=0); a committed RAM write from
+  before the reset stays (RAM behavior). Legacy halt outputs stay inactive.
 - In the GHRD bring-up path, FPGA configuration holds the core in reset
   through the wrapper's synchronized release input (`CONTROL` reset
   value 0); no Avalon request exists before the first release. The release
@@ -205,6 +219,7 @@ swim.toml          Swim project file + pinned Spade compiler revision
 swim.lock          resolved Spade compiler revision
 src/main.spade     sequential core controller and module connections
 src/alu.spade      combinational RV64 ALU entity
+src/csr.spade      machine CSR block + trap/MRET bookkeeping (M-mode MVP)
 src/regfile.spade  generic synchronous-write, triple-read register file
                    (third port is the debug observation interface)
 src/decode.spade   RV64 decoder (reference-backed Cocotb suite)
@@ -294,55 +309,58 @@ DE10-Nano hardware run is in
 identically under both simulators:
 `uv run ingrid test spade --sim verilator|questa`.
 
-Directed coverage (`sim/test/test_ingrid_spade_core.py`, 31 benches):
+Directed coverage is split across the updated core suite
+(`sim/test/test_ingrid_spade_core.py`, 21 benches using mailbox completion)
+and the M-mode suites (`test_ingrid_spade_traps.py`, 19 benches;
+`test_ingrid_spade_interrupts.py`, 12 benches):
 
-- every RV64I instruction family as small programs, with results observed
-  through the core's debug register port and the memory image: arithmetic,
-  logic, comparison and shift operations on comparison-boundary values
-  (0, ±1, min/max signed, all-ones), immediate boundaries (0, +2047,
-  −2048, shift amounts 0/31/63 and the RV64 word variants), RV64 word
-  operations with their sign extension, LUI/AUIPC (including PC-relative
-  values after a jump), all six branches taken and not taken on signed and
-  unsigned boundary values (and a bounded countdown loop with the maximum
-  forward branch offset), JAL/JALR link values, the JALR bit-zero rule,
-  loads and stores of every width at every byte lane with sign/zero
-  extension, x0 semantics through every writing instruction, and both
-  halves of a 64-bit fetch word;
-- the fault contract: JAL/JALR/branch targets out of range or misaligned
-  (no link write, no PC change, no bus write), next-sequential-PC
-  overflow at the top of the 32-bit space (instruction does not commit),
-  full-64-bit link preservation for a jump at that boundary, misaligned
-  loads/stores of every width (no bus command issued), out-of-range data
-  addresses, ECALL/EBREAK stopping with reason and PC, and 17
-  unsupported/privileged/reserved encodings halting as illegal with no
-  side effects;
-- Avalon timing: the same program converges to the identical architectural
-  state under read latencies 0/1/2/3/5 and several deterministic
-  waitrequest-stall patterns (the model also asserts command stability
-  during stalls and no new command while a read response is pending),
-  plus reset with an outstanding read response and the reset-PC/quiet
-  outputs contract.
+- `test_ingrid_spade_core.py` preserves every RV64I instruction family,
+  operand/writeback alignment across the extra `Compute` cycle, boundary
+  arithmetic/shifts/branches/JAL/JALR/link values, load/store widths and
+  byte lanes, x0 semantics, both fetch halves, FENCE, Avalon latency/stall
+  convergence, reset with an outstanding response and reset trap-loop
+  behavior;
+- `test_ingrid_spade_traps.py` covers every black-box reachable synchronous
+  trap cause (misaligned/out-of-range branch/jump targets, next-PC overflow,
+  illegal encodings/CSRs, ECALL, EBREAK, misaligned/out-of-range load/store)
+  with `mcause`/`mepc`/`mtval`, handler redirect, no forbidden bus command or
+  side effect, `mtvec` direct/vectored synchronous base behavior, MRET
+  restore/return and handler-returning programs; defensive unreachable fetch
+  paths are documented as such;
+- `test_ingrid_spade_interrupts.py` covers all three IRQ sources, global
+  `mstatus.MIE`/per-source `mie` matrices, simultaneous priority (external >
+  software > timer), FetchRequest-only sampling, held vs deasserted levels,
+  arrival across fetch/data wait states and `waitrequest` stalls/delayed/
+  same-edge responses, synchronous-trap priority, no lost/duplicated
+  commands, and MRET/CSR enable transitions;
+- `test_spade_csr.py` (10 benches) is the standalone `ingrid_spade_csr_dut`
+  component suite for resets, all eight CSRs/WARL masks, all six Zicsr ops and
+  x0/zero-source rules, illegal accesses, live RO/WI `mip`, pending priority,
+  direct/vectored/wrap trap targets, trap entry/MRET and request priority.
 
 Differential reference coverage (`sim/test/test_spade_core_reference.py`):
-eight seeded random RV64I programs (~100–150 instructions each; ALU ops,
-loads/stores through pointer registers, forward branches, bounded loops,
-single-level JAL/JALR calls, FENCE) run on the core and on the independent
-QEMU user-mode reference, pinned in `sim/ref/qemu_reference.py` (verified
-builds 11.1.3/11.2.0; re-pinning documented there). Per program the bench
-compares every architectural register after the program body, the full
-register dump the program stores to memory (cross-checking store lanes and
-the debug read path), and the halt reason/PC at the ECALL. The tests skip
-themselves with a logged reason when the pinned emulator is unavailable.
+eight seeded random RV64I programs run on the core and on the independent
+QEMU user-mode reference (pinned builds 11.1.3/11.2.0). Per program the bench
+compares every architectural register, the dump region, and the mailbox
+completion stop at `0x27F0`; QEMU still exits via its process ECALL after the
+store while the core stops at the mailbox. The tests skip with a logged reason
+when the pinned emulator is unavailable. QEMU system-mode is not used as a
+privileged reference; M-mode expectations are independent directed
+expected-state tests.
 
 Unit-level suites back the components: the decoder is checked against the
 vendored, pinned riscv-opcodes excerpt (see `sim/ref/README.md`), and the
-ALU, register file, and Avalon adapter have their own benches
-(`test_spade_alu`, `test_spade_regfile`, `test_spade_memory`).
+ALU, register file, CSR block, and Avalon adapter have their own benches
+(`test_spade_alu`, `test_spade_regfile`, `test_spade_csr`,
+`test_spade_memory`). All active `spade_tests` pass under Verilator 5.054 and
+Questa-Altera Starter 2025.2; `uv run pytest` passes (3 host skips).
 
 Remaining limits: this is not ISA certification (no compliance suite was
-run; the official riscv-tests binaries require CSR instructions this core
-does not implement), no interrupt behavior, no caches, no bus-error
-detection. Hardware validation is limited to the first controlled short
-program run documented in
-[docs/15-core-program-bringup.md](15-core-program-bringup.md); it does not
-establish general RV64I correctness on hardware.
+run), no S/U mode/delegation/VM/PMP/caches/Linux, no bus-error detection,
+only the documented eight-CSR subset and no full interrupt controller or
+NMI. Hardware validation is limited to the historical short program run in
+[docs/15-core-program-bringup.md](15-core-program-bringup.md); the M-mode
+MVP was verified in simulation only, and the board bring-up firmware/test
+completion change was not re-run on hardware. The opt-in archived SV-twin
+comparison remains historical and is not expected behaviorally green under
+the trap MVP.

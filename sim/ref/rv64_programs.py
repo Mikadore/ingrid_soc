@@ -23,14 +23,16 @@ Program shape (everything is bounded and fault-free):
 * control flow is forward branches over side-effect-free filler words,
   bounded countdown loops, and single-level JAL/JALR calls; nothing can
   fault or run away,
-* the epilogue stores x1..x31 into a dump region with ``sd``, then sets
-  a7=93/a0=0 and executes ECALL. On the core this halts with reason
-  ``Ecall``; on QEMU it exits with code 0. Because the dump stores do
-  not change the register file, the QEMU CPU-state log entry taken
-  *before the first dump store* is exactly the architectural state after
-  the program body -- which is what the core still holds at its halt,
-  modulo the two exit-setup ``addi`` (a7/a0), which the bench accounts
-  for.
+* the epilogue stores x1..x31 into a dump region with ``sd``, sets
+  a7=93/a0=0, then performs the completion mailbox store ``sd x0, -16(x30)``
+  at ``0x27F0`` (x30 = 0x2800) before the Linux exit ECALL. The core stops
+  at the mailbox write; QEMU continues to the exit ECALL and exits with
+  code 0. The mailbox is a reserved word in the writable data segment,
+  disjoint from body data and the dump region, and does not change registers.
+  Because the dump stores do not change the register file, the QEMU CPU-state
+  log entry taken *before the first dump store* is exactly the architectural
+  state after the program body; the core stops after the exit-setup
+  ``addi`` pair (a7=93, a0=0), which the bench accounts for explicitly.
 """
 
 from __future__ import annotations
@@ -43,12 +45,13 @@ DATA_BASE = 0x2000
 #: byte size of the RW data segment (must cover data + dump region)
 DATA_SIZE = 0x1000
 DUMP_BASE = 0x2800  # 31 x 8 bytes, inside the data segment, disjoint
+MAILBOX_ADDRESS = 0x27F0  # reserved writable word: sd x0, -16(x30), x30=0x2800
 POINTER_BASES = (0x2000, 0x2100, 0x2200)
 MAX_DATA_OFFSET = 0x500
 
 PROLOGUE_WORDS = 2  # addi x2/x3
 DUMP_WORDS = 31
-EXIT_WORDS = 3  # li a7,93 ; li a0,0 ; ecall
+EXIT_WORDS = 4  # li a7,93 ; li a0,0 ; mailbox sd ; ecall
 
 VALUE_REGS = list(range(4, 27))
 POINTER_REGS = (28, 29, 30)
@@ -260,12 +263,17 @@ def generate(seed: int) -> dict:
         b.store("sd", reg, POINTER_REGS[2], (reg - 1) * 8)
     b.i_op("addi", 17, 0, 93)   # a7 = exit
     b.i_op("addi", 10, 0, 0)    # a0 = 0
+    # Completion mailbox for the Spade core: x30 = 0x2800, so -16(x30) is
+    # 0x27F0, a reserved writable word inside the ELF data segment. QEMU
+    # still executes the exit ECALL below and exits cleanly.
+    b.store("sd", 0, POINTER_REGS[2], -16)
     ecall_pc = b.ecall()
 
     return {
         "words": b.words,
         "first_dump_pc": first_dump_pc,
         "ecall_pc": ecall_pc,
+        "mailbox_address": MAILBOX_ADDRESS,
         "dump_base": DUMP_BASE,
         "seed": seed,
     }

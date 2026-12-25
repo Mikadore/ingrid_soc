@@ -202,6 +202,12 @@ def project(root: Path) -> ProjectConfig:
             (_P("build/spade.sv"),),
             "ingrid_spade_core",
         ),
+        "ingrid_spade_csr_dut": FileSet(
+            "ingrid_spade_csr_dut",
+            "generated Spade RV64 M-mode CSR Cocotb top",
+            (_P("build/spade.sv"),),
+            "ingrid_spade_core",
+        ),
         # ARCHIVED hand-written SystemVerilog twin of the Spade core
         # (rtl/archive/spade_sv/): opt-in historical comparison only, never the
         # active core or a default build/test input. Package file first.
@@ -404,7 +410,10 @@ def project(root: Path) -> ProjectConfig:
         ),
         spade_tests=(
             ("test_ingrid_spade_core", "ingrid_spade_core"),
+            ("test_ingrid_spade_traps", "ingrid_spade_core"),
+            ("test_ingrid_spade_interrupts", "ingrid_spade_core"),
             ("test_spade_core_reference", "ingrid_spade_core"),
+            ("test_spade_csr", "ingrid_spade_csr_dut"),
             ("test_spade_alu", "ingrid_spade_alu_dut"),
             ("test_spade_regfile", "ingrid_spade_regfile_dut"),
             ("test_spade_decode", "ingrid_spade_decode_dut"),
@@ -513,6 +522,7 @@ def project(root: Path) -> ProjectConfig:
             _P("src/main.spade"),
             _P("src/alu.spade"),
             _P("src/common.spade"),
+            _P("src/csr.spade"),
             _P("src/decode.spade"),
             _P("src/memory_unit.spade"),
             _P("src/regfile.spade"),
