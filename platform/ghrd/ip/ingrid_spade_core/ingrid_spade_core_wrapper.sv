@@ -7,15 +7,23 @@
 // core clock edge where halt is observed, so the multi-bit status conduit is
 // stable before it crosses to the 50 MHz HPS domain.  See
 // docs/12-spade-workspace.md for the execution-environment contract.
+//
+// External interrupt sources (mailbox via the Platform Designer IRQ clock
+// crosser, UART directly in the core clock domain) arrive as a 2-bit vector
+// and are reduced to the core's single level-sensitive irq_external input.
+// The single CDC owner for the mailbox is the Platform Designer crosser, not
+// another synchronizer in this wrapper. The machine-timer interrupt stays
+// separate and keeps its wrapper synchronizer.
 module ingrid_spade_core_wrapper (
     input  logic        clk,
     input  logic        rst,
     input  logic        core_release,
 
-    // Level interrupt inputs from the 50 MHz peripheral domain (mailbox
-    // doorbell on irq; irq_timer is reserved for a future timer). They
-    // are synchronized to the core clock here; see docs/19 section 4.4.
-    input  logic        irq,
+    // External-device interrupt vector already synchronized to the core
+    // clock (mailbox through the Platform Designer IRQ clock crosser, UART
+    // in the same 40 MHz domain). Reduced to the core's scalar irq_external.
+    input  logic [1:0]  irq_external,
+    // Reserved machine-timer interrupt, synchronized to the core clock here.
     input  logic        irq_timer,
 
     input  logic        avm_waitrequest,
@@ -47,16 +55,14 @@ module ingrid_spade_core_wrapper (
     logic [2:0]  status_reason_q;
     logic [63:0] status_pc_q;
 
-    // Two-flop synchronizers for the peripheral-domain level IRQs. Quartus
+    // Two-flop synchronizer for the separate machine-timer input. Quartus
     // synchronizer attributes mirror the release synchronizer above.
-    (* altera_attribute = {"-name ADV_NETLIST_OPT_ALLOWED NEVER_ALLOW; -name SYNCHRONIZER_IDENTIFICATION FORCED; -name DONT_MERGE_REGISTER ON; -name PRESERVE_REGISTER ON"} *)
-    logic irq_meta;
-    (* altera_attribute = {"-name DONT_MERGE_REGISTER ON; -name PRESERVE_REGISTER ON"} *)
-    logic irq_sync;
     (* altera_attribute = {"-name ADV_NETLIST_OPT_ALLOWED NEVER_ALLOW; -name SYNCHRONIZER_IDENTIFICATION FORCED; -name DONT_MERGE_REGISTER ON; -name PRESERVE_REGISTER ON"} *)
     logic irq_timer_meta;
     (* altera_attribute = {"-name DONT_MERGE_REGISTER ON; -name PRESERVE_REGISTER ON"} *)
     logic irq_timer_sync;
+
+    wire core_irq_external = |irq_external;
 
     logic        core_halt;
     logic [2:0]  core_halt_reason;
@@ -68,8 +74,6 @@ module ingrid_spade_core_wrapper (
         if (rst) begin
             release_meta   <= 1'b0;
             release_sync   <= 1'b0;
-            irq_meta   <= 1'b0;
-            irq_sync   <= 1'b0;
             irq_timer_meta <= 1'b0;
             irq_timer_sync <= 1'b0;
             status_halt_q  <= 1'b0;
@@ -79,8 +83,6 @@ module ingrid_spade_core_wrapper (
             release_meta <= core_release;
             release_sync <= release_meta;
 
-            irq_meta   <= irq;
-            irq_sync   <= irq_meta;
             irq_timer_meta <= irq_timer;
             irq_timer_sync <= irq_timer_meta;
 
@@ -105,7 +107,7 @@ module ingrid_spade_core_wrapper (
         .avm_readdatavalid (avm_readdatavalid),
         .irq_software      (1'b0),
         .irq_timer         (irq_timer_sync),
-        .irq_external      (irq_sync),
+        .irq_external      (core_irq_external),
         .dbg_addr          (dbg_addr),
         .avm_address       (avm_address),
         .avm_read          (avm_read),

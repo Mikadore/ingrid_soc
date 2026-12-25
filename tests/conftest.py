@@ -99,7 +99,8 @@ def fake_repo(tmp_path: Path) -> Path:
     for name in (
         "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "link.ld",
         "targets/riscv64i-ingrid-none-elf.json",
-        "src/main.rs", "src/startup.rs", "src/panic.rs",
+        "src/main.rs", "src/startup.rs", "src/panic.rs", "src/console.rs",
+        "src/uart_irq.rs",
     ):
         _touch(root / "sw" / "rust-payload" / name)
     _touch(root / "sw" / "tools" / "bin2hex.py", "#!/usr/bin/env python3\n")

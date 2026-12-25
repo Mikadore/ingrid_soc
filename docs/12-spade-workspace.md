@@ -111,13 +111,20 @@ Platform Designer wrapper (`platform/ghrd/ip/ingrid_spade_core/`). The
 component metadata exposes `clk`, active-high `reset`, the `avm`
 Avalon-MM master, the `status` basic conduit (halt, reason, PC, and
 core-released indication), a `control` conduit carrying the sticky
-core-release input, and the `debug` conduit described above; the wrapper
-ties the IRQ inputs low. In the saved system the master connects to
-`onchip_memory2_0.s2` (64-bit data port of the dual-port 128 KiB
-on-chip RAM), the shell is clocked by the 40 MHz `core_pll.outclk0`,
-and the HPS path remains `mm_bridge_0.m0 -> onchip_memory2_0.s1` at
-50 MHz. Platform Designer generates handshake Avalon clock crossings for
-the core's command and response paths.
+core-release input, the `debug` conduit described above, a 2-bit
+`irq_external` interrupt receiver vector, and the separate `irq_timer`
+conduit. The wrapper reduces `irq_external` to the core's scalar input and
+ties `irq_software` low. In the saved system the master connects to
+`onchip_memory2_0.s2` (64-bit data port of the dual-port 128 KiB on-chip
+RAM), `ingrid_mailbox.s0` at `0x20000`, and the Avalon-MM UART `s0` at
+`0x20100`; the shell is clocked by the 40 MHz `core_pll.outclk0`, the
+mailbox is on 50 MHz `clk_0` with its interrupt crossing through the QSys
+IRQ clock crosser, the UART is on the 40 MHz core clock, and the HPS path
+remains `mm_bridge_0.m0 -> onchip_memory2_0.s1` at 50 MHz. Platform Designer
+generates handshake Avalon clock crossings for the core's command and
+response paths. Firmware identifies external IRQ sources from the mailbox
+and UART registers and services all pending sources; see
+[docs/23-uart.md](23-uart.md) for the UART/IRQ contract.
 
 The wrapper holds the core in synchronous reset while its 50 MHz
 `core_release` input is low, synchronizing the sticky release level into

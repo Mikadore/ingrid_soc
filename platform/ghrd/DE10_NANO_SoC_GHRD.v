@@ -81,7 +81,14 @@ module DE10_NANO_SoC_GHRD(
     output   [ 7: 0]    LED,
 
     //////////// SW //////////
-    input    [ 3: 0]    SW
+    input    [ 3: 0]    SW,
+
+    //////////// Fabric UART (external 3.3 V USB-UART adapter) //////////
+    // JP7 GPIO_1 header: pin 1 = GPIO_1[0]/PIN_Y15 (TX), pin 2 =
+    // GPIO_1[1]/PIN_AC24 (RX), pin 12 = GND. The onboard J4 FT232R is
+    // wired only to the HPS UART, not to these fabric pins.
+    output              FABRIC_UART_TX,
+    input               FABRIC_UART_RX
 );
 
 
@@ -195,6 +202,9 @@ soc_system u0(
                .hps_0_f2h_debug_reset_req_reset_n(~hps_debug_reset),        //      hps_0_f2h_debug_reset_req.reset_n
                .hps_0_f2h_stm_hw_events_stm_hwevents(stm_hw_events),        //        hps_0_f2h_stm_hw_events.stm_hwevents
                .hps_0_f2h_warm_reset_req_reset_n(~hps_warm_reset),          //       hps_0_f2h_warm_reset_req.reset_n
+               // Fabric UART to JP7 GPIO_1[0]/[1] (external 3.3 V adapter)
+               .uart_tx(FABRIC_UART_TX),                                    //                               uart.tx
+               .uart_rx(FABRIC_UART_RX)                                     //                               uart.rx
 
            );
 

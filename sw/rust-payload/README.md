@@ -4,11 +4,12 @@ Minimal `no_std` Rust payload loaded by the existing HPS bootloader through
 the `ingrid_mailbox` doorbell. It honors the handoff contract in
 `docs/19-hps-boot-handoff.md`: entry at `ENTRY_PC` (`0x8000` by default),
 `sp = BOOT_STACK_TOP` (`0x4000`), `a0 = HANDOFF_BASE`, `a1 = MAILBOX_BASE`,
-`mstatus.MIE = 0`. The demo writes the example result convention at
-`0x4040`/`0x4048`: `INGRID_RESULT_MAGIC` (`0x494E475249444F4B` "INGRIDOK")
-and an advancing 64-bit counter. It never returns and does not touch the
-mailbox or UART; UART bring-up can be added later without changing the
-bootloader/HPS path.
+`mstatus.MIE = 0`. It prints a short polled fabric-UART boot banner
+(`INGRID\r\n`) using generated platform constants, writes the example
+result convention at `0x4040`/`0x4048` (`INGRID_RESULT_MAGIC`
+`0x494E475249444F4B` "INGRIDOK" and an advancing 64-bit counter), and then
+installs its own M-mode trap handler for a small UART RX-not-empty echo
+demo. It never returns; the bootloader/HPS handoff path is unchanged.
 
 ## Layout
 
@@ -19,7 +20,9 @@ bootloader/HPS path.
 | `targets/riscv64i-ingrid-none-elf.json` | custom RV64I-only target spec |
 | `link.ld` | payload linker script, `INCLUDE`s generated platform constants |
 | `src/startup.rs` | `.text.entry` `_start`, `.bss` clear, panic park loop |
-| `src/main.rs` | `rust_entry`, result convention and `.bss` counter |
+| `src/main.rs` | `rust_entry`, polled boot banner, result convention and `.bss` counter |
+| `src/console.rs` | polled UART init, status wait, byte/string output via generated constants |
+| `src/uart_irq.rs` | payload-installed M-mode handler and UART RX echo IRQ demo |
 | `src/panic.rs` | aborting panic handler + distinct failure magic |
 
 Build outputs (under disposable `build/sw/rust-payload/`):
@@ -97,11 +100,16 @@ in any linked panic/helper path.
   bounded and do not return. The demo currently uses only a small Rust
   prologue when a function call is present; `sp` stays `0x4000` in the
   committed loop.
-- Never return to the bootloader, execute `mret`, or enable interrupts from
-  this demo path: the bootloader's handler has no resume context for an
-  arbitrary payload, and its `mtvec` remains installed. A payload that wants
-  traps/IRQs must install its own handler and take responsibility for
-  `mtvec`/`mepc` interactions.
+- Never return to the bootloader or depend on the bootloader's `mtvec`: the
+  bootloader has no resume context for an arbitrary payload. The committed
+  payload keeps `mstatus.MIE=0` through the boot banner and result magic,
+  then installs its own direct-mode M-mode handler (`src/uart_irq.rs`) for
+  the UART RX echo demo. That handler saves/restores `t0`–`t6` on the
+  inherited boot stack (restoring `sp` to `0x4000` before `mret`), services
+  UART pending conditions and any mailbox pending sequence until clear, and
+  never returns to the bootloader. It hard-codes no register addresses:
+  bases come from the generated `ingrid_platform.rs` constants via a static
+  table.
 - Panics write `INGRIDERR` (`0x494E475249444552`) to the result magic slot
   (so HPS evidence reports a missing/mismatched success magic), then park in
   an RV64I self-branch. They do not format the panic message, touch the
@@ -150,14 +158,27 @@ and host tests were executed. The existing bootloader and HPS loader are
 unchanged, so a matching FPGA image only needs the Rust payload staged like
 any other raw payload.
 
-## Connecting a UART console later
+## Fabric UART console and board wiring
 
-When the UART contract/address is ready, add a small Rust console module
-behind a generated platform constant (no hard-coded authored address), poll
-the TX status register, and write bytes with `volatile` accesses. Keep the
-UART work in the UART owner's files; only consume its published register
-map. Keep `mstatus.MIE=0` (or install a payload trap handler first), avoid
-`core::hint::spin_loop()`/unsupported intrinsics, keep the result convention
-writes so HPS can still observe liveness, and re-run the RV64I audit. The
-existing UART BFM and boot-slice benches can then verify the console path
-without touching the bootloader/handoff.
+`src/console.rs` consumes the generated `UART_BASE`/`UART_DATA`/`UART_STATUS`/
+`UART_IRQ_*` constants (`docs/23-uart.md`): initialization clears
+`IRQ_ENABLE`/sticky errors with 64-bit volatile writes, status/TX-space is
+polled with 64-bit volatile reads, and each byte is a volatile byte write to
+`DATA` lane 0. The module is inline-only so the entry path needs no stack
+frame and the inherited `sp=0x4000` is preserved.
+
+On the DE10-Nano the onboard J4 USB-UART FT232R is connected only to the HPS
+(`HPS_UART_RX`/`HPS_UART_TX`) and is not reachable from the fabric UART. The
+fabric UART is exported on JP7 GPIO_1 header pins: `FABRIC_UART_TX` is
+`GPIO_1[0]`/`PIN_Y15` (JP7 pin 1), `FABRIC_UART_RX` is
+`GPIO_1[1]`/`PIN_AC24` (JP7 pin 2), and JP7 pin 12 is GND. Use an external
+3.3 V USB-UART adapter (adapter RX to pin 1, adapter TX to pin 2, common GND
+to pin 12; do not apply 5 V) and open the port at 115200 8N1. This board
+hookup and a programming/observation run are explicit manual steps; this
+change is verified by host tests and Verilator simulation only, not by a
+DE10-Nano boot.
+
+The boot-slice Rust bench (`sim/test/test_ingrid_boot_slice_rust.py`) checks
+the real generated payload through the bootloader handoff, the polled
+`INGRID\r\n` banner on the fabric UART, BSS clearing, result magic/counter,
+preserved `sp`, and one echoed RX byte through the payload's RX IRQ handler.

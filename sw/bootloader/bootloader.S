@@ -56,20 +56,29 @@ wait_loop:
 //      while handling a request: t0 = mailbox base, a3 = ENTRY_PC,
 //      a4 = IMG_BASE, a5 = IMG_LEN, a6 = REQ_META, t3 = result (1 accepted /
 //      2 rejected), t2 = reason, t1/t4 = scratch. sp is never touched. On an
-//      accepted request this context never returns (docs/19 §6.4). ----
+//      accepted request this context never returns (docs/19 §6.4).
+//
+//      irq_external is the reduced OR of the mailbox doorbell and the UART
+//      level sender (docs/23). Firmware identifies the source(s) from the
+//      mailbox PENDING bit and the UART IRQ_PENDING/IRQ_ENABLE registers and
+//      services pending sources until none remain before returning via MRET.
+//      The bootloader leaves UART IRQ_ENABLE=0, so its UART path normally
+//      finds no active source; it drains RX / clears sticky errors if a
+//      payload/handler enabled them and remains robust if both sources fire
+//      together. ----
     .balign 4
 trap_handler:
     csrr    t0, mcause
     li      t1, 0x800000000000000B  // machine external interrupt (cause 11)
     bne     t0, t1, unexpected_trap
 
-    // Mailbox interrupt: act only while PENDING is set. A second entry before
-    // the ACK crossing has drained observes PENDING clear and simply returns
-    // (docs/19 §4.4); re-processing is never attempted.
+external_irq_start:
+    // Mailbox source: act only while PENDING is set. If it is clear, still
+    // check the UART source (both share irq_external).
     li      t0, INGRID_MAILBOX_BASE
     ld      t1, INGRID_MBOX_IRQ_STATUS(t0)
     andi    t1, t1, (1 << INGRID_MBOX_IRQ_PENDING_BIT)
-    beqz    t1, trap_return
+    beqz    t1, service_uart_irq
 
     // BUSY is set only here, when a real request is being handled (READY
     // stays set); a spurious entry above leaves the published status intact.
@@ -164,15 +173,45 @@ publish_result:
     slli    t4, t4, INGRID_MBOX_CORE_STATUS_SEQ_SHIFT
     sd      t4, INGRID_MBOX_ACK(t0)
 
-    // Accepted -> hand off and never return (docs/19 §6.4); rejected -> mret
-    // back to the instruction after WFI, where the wait loop re-enables MIE.
+    // Accepted -> hand off and never return (docs/19 §6.4); rejected -> service
+    // any other pending external source and return to the caller's loop.
     li      t1, INGRID_MBOX_RESULT_ACCEPTED
-    bne     t3, t1, trap_return
+    bne     t3, t1, service_uart_irq
     mv      a1, t0                              // a1 = mailbox core base
     li      a0, INGRID_HANDOFF_BASE             // a0 = handoff record base
     jr      a3                                  // pc = validated ENTRY_PC
 
-trap_return:
+// ---- UART external source (shared irq_external). Active conditions are
+//      IRQ_PENDING & IRQ_ENABLE. Clear sticky error bits via W1C and drain
+//      RX bytes so the RX-not-empty level clears; then re-check both sources
+//      and only MRET once none remain. ----
+service_uart_irq:
+    li      t0, INGRID_UART_BASE
+    ld      t1, INGRID_UART_IRQ_PENDING(t0)
+    ld      t2, INGRID_UART_IRQ_ENABLE(t0)
+    and     t1, t1, t2
+    beqz    t1, external_check_pending
+
+    // W1C the active sticky error bits (bits 1/2); bit 0 is a FIFO level.
+    andi    t3, t1, (INGRID_UART_IRQ_PENDING_RX_OVERRUN_MASK | INGRID_UART_IRQ_PENDING_FRAME_ERROR_MASK)
+    beqz    t3, uart_drain_rx
+    sd      t3, INGRID_UART_IRQ_CLEAR(t0)
+
+uart_drain_rx:
+    // Drain the RX FIFO while RX_READY is set; reading DATA pops one byte.
+    ld      t4, INGRID_UART_STATUS(t0)
+    andi    t4, t4, (1 << INGRID_UART_STATUS_RX_READY_BIT)
+    beqz    t4, service_uart_irq
+    ld      t5, INGRID_UART_DATA(t0)
+    j       uart_drain_rx
+
+external_check_pending:
+    // Re-check the mailbox PENDING bit in case a new doorbell arrived while
+    // servicing; otherwise no external source remains enabled/pending.
+    li      t0, INGRID_MAILBOX_BASE
+    ld      t1, INGRID_MBOX_IRQ_STATUS(t0)
+    andi    t1, t1, (1 << INGRID_MBOX_IRQ_PENDING_BIT)
+    bnez    t1, external_irq_start
     mret
 
 // ---- any non-mailbox trap: publish rejected/UNEXPECTED with seq 0 (READY

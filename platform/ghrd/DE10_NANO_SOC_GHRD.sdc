@@ -106,9 +106,13 @@ set ingrid_status_capture [get_registers {*ingrid_bringup*|*capture*}]
 set_max_delay -from $ingrid_clk40 -to $ingrid_status_capture 20.000
 set_false_path -hold -from $ingrid_clk40 -to $ingrid_status_capture
 set_false_path -from $ingrid_clk50 -to [get_registers {*ingrid_spade_core_wrapper*release_meta*}]
-# Peripheral level IRQs (mailbox doorbell on the wrapper's `irq` input;
-# irq_timer reserved) originate in the 50 MHz clk_0 domain and pass through
-# two-flop synchronizers in the 40 MHz core wrapper before the core samples
-# them.
-set_false_path -from $ingrid_clk50 -to [get_registers {*ingrid_spade_core_wrapper*irq_meta*}]
+# External-device interrupt sources: the mailbox doorbell (50 MHz clk_0) is
+# the only crossing and is synchronized into the 40 MHz core domain by the
+# Platform Designer altera_irq_clock_crosser instance `mailbox_irq_crosser`
+# (the single CDC owner for external IRQs). The UART interrupt sender is
+# already in the 40 MHz core clock domain. The wrapper reduces the QSys
+# interrupt vector to irq_external without another synchronizer.
+set_false_path -from $ingrid_clk50 -to [get_registers {*mailbox_irq_crosser*}]
+# The separate machine-timer input (unconnected in the current GHRD, no
+# PLIC) keeps its own two-flop wrapper synchronizer from the 50 MHz domain.
 set_false_path -from $ingrid_clk50 -to [get_registers {*ingrid_spade_core_wrapper*irq_timer_meta*}]

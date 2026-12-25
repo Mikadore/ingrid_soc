@@ -4,13 +4,17 @@
 > been extended as part of the HPS boot milestone
 > ([docs/19](19-hps-boot-handoff.md), [docs/20](20-hps-boot-evidence.md)):
 > `onchip_memory2_0` now enables `initMemContent` (the build embeds the linked
-> bootloader HEX), the `ingrid_mailbox` doorbell is connected to the core's
-> new `irq` conduit input (`irq_timer` remains unconnected for a future
-> timer), and the core's execution environment is the M-mode trap MVP plus
-> WFI, not halt-on-fault. The historical description below predates those
-> changes; the boot milestone's checks and timing numbers are in docs/20.
-> The `soc_system.qsys` connection/address facts below were re-verified
-> against the regenerated system during that work.
+> bootloader HEX), the `ingrid_mailbox` doorbell and the new Avalon-MM
+> `ingrid_uart` (at `0x20100`) are interrupt senders feeding the core's
+> 2-bit `irq_external` interrupt receiver vector (mailbox via the single
+> QSys `altera_irq_clock_crosser` 50→40 MHz CDC owner; UART directly on the
+> 40 MHz core clock), and the core's execution environment is the M-mode
+> trap MVP plus WFI, not halt-on-fault. The `irq_timer` conduit remains
+> separate/unconnected for a future machine timer (no PLIC). The historical
+> description below predates those changes; see docs/20 and
+> [docs/23-uart.md](23-uart.md) for the UART/IRQ contract and DE10-Nano JP7
+> fabric-UART wiring. The `soc_system.qsys` connection/address facts below
+> were re-verified against the regenerated system during that work.
 
 This opt-in build stages the saved GHRD Platform Designer system and Quartus
 project into `build/ghrd/`. It does not program the FPGA or write an SD card.
@@ -30,8 +34,11 @@ one-cycle reads, `OLD_DATA`) and the connected Spade core wrapper:
 - Shell path: `ingrid_spade_core.avm -> onchip_memory2_0.s2`; the shell
   runs from `core_pll.outclk0`, generated at 40 MHz from the 50 MHz
   `clk_0` reference. Its reset controller combines the base reset and PLL
-  unlock, with deassertion synchronized to the core clock. The core's unused
-  IRQ inputs are tied low in the wrapper. The core implements the RV64I base
+  unlock, with deassertion synchronized to the core clock. The wrapper ties
+  `irq_software` low, reduces the QSys external interrupt vector to the
+  core's scalar `irq_external`, and keeps the separate timer input
+  synchronized; the mailbox/UART interrupt wiring is described in
+  [docs/23-uart.md](23-uart.md). The core implements the RV64I base
   integer set with a halt-on-fault execution environment (see
   [docs/12-spade-workspace.md](12-spade-workspace.md)) and, after reset,
   fetches from address zero and may write RAM. It is now held in reset by

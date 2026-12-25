@@ -1,22 +1,19 @@
-"""Cocotb suite for the Avalon-MM UART peripheral (GATED, no RTL yet).
+"""Cocotb suite for the final Avalon-MM UART peripheral (``src/uart.spade``).
 
-The register/serial contract is confirmed in ``sim/uart/README.md`` and
-encoded in ``sim/test/uart_contract.py``.  Details the proposal left open are
-listed in ``uart_contract.ASSUMPTIONS`` and must be checked against the RTL.
+The authoritative register/serial contract lives in
+``sim/test/uart_contract.py`` (and ``docs/23-uart.md``): 64-bit byte-lane-0
+DATA/STATUS/IRQ_ENABLE/IRQ_PENDING/IRQ_CLEAR registers on an 8-byte aligned
+grid, depth-8 TX/RX FIFOs, fixed divisor 22 with 16x RX oversampling, and a
+level interrupt ``|(IRQ_ENABLE & IRQ_PENDING)``.
 
-There is no UART RTL in the checkout, so ``UART_RTL_AVAILABLE`` is False and
-every test is skipped.  When the RTL lands: wire a fileset + ``SimConfig``
-entry (as done for the timer), set ``UART_RTL_AVAILABLE = True``, and run
-``uv run ingrid test smoke --sim verilator`` / ``--sim questa``.
-
-All observable checks use the Avalon slave and the serial pins; no internal
-RTL signals are inspected.
+All checks are black-box: transactions go through the Avalon-MM slave and
+serial observations through the ``tx``/``rx``/``irq_uart`` pins.
 """
 
 from __future__ import annotations
 
 import cocotb
-from cocotb.triggers import RisingEdge, Timer
+from cocotb.triggers import FallingEdge, RisingEdge, Timer
 
 from sim.test.uart_avmm_bfm import AvmmMaster
 from sim.test.uart_contract import (
@@ -28,8 +25,22 @@ from sim.test.uart_contract import (
     sample_tx_byte,
 )
 
+DATA = CONTRACT["registers"]["DATA"]
+STATUS = CONTRACT["registers"]["STATUS"]
+IRQ_ENABLE = CONTRACT["registers"]["IRQ_ENABLE"]
+IRQ_PENDING = CONTRACT["registers"]["IRQ_PENDING"]
+IRQ_CLEAR = CONTRACT["registers"]["IRQ_CLEAR"]
+
+SB = CONTRACT["status_bits"]
+IB = CONTRACT["irq_bits"]
+DIVISOR = CONTRACT["divisor"]
+CLK_NS = CONTRACT["clock_period_ns"]
+BIT_NS = bit_period_ns()
+
 
 async def _bench(dut):
+    dut.rx.value = CONTRACT["idle_tx"]
+    dut.clk.value = 0
     m = AvmmMaster(
         dut,
         prefix=CONTRACT["avmm_prefix"],
@@ -37,7 +48,7 @@ async def _bench(dut):
         rst=CONTRACT["reset"],
         data_width=CONTRACT["data_width"],
     )
-    await m.start(CONTRACT["clock_period_ns"])
+    await m.start(CLK_NS)
     await m.assert_reset()
     return m
 
@@ -46,167 +57,311 @@ def _pin(dut, name: str):
     return getattr(dut, name)
 
 
-async def reg_write(m, offset: int, value: int) -> None:
-    """Write one byte register: lane `offset` carries the byte value."""
-    await m.write(offset, (value & 0xFF) << (8 * offset), byteenable=1 << offset)
+async def lane0_write(m, offset: int, value: int, *, timeout: int = 32) -> int:
+    """Write a register through byte lane 0; return stalled-edge count."""
+    return await m.write(offset, value, byteenable=0x01, timeout=timeout)
 
 
-async def reg_read(m, offset: int) -> int:
-    """Read one byte register from its byte lane."""
-    data, _, _ = await m.read(offset, byteenable=1 << offset)
-    return (data >> (8 * offset)) & 0xFF
+async def lane0_read_raw(m, offset: int, *, timeout: int = 32) -> tuple[int, int, int]:
+    """Read through lane 0 and return ``(readdata, latency, stalled)``."""
+    return await m.read(offset, byteenable=0x01, timeout=timeout)
 
 
-async def _program_divisor(m, divisor: int) -> None:
-    """Set the baud divisor through the DLAB alias (assumed formula)."""
-    await reg_write(m, CONTRACT["LCR"], CONTRACT["DLAB_BIT"] | CONTRACT["format_8n1"])
-    await reg_write(m, CONTRACT["DLL"], divisor & 0xFF)
-    await reg_write(m, CONTRACT["DLH"], (divisor >> 8) & 0xFF)
-    await reg_write(m, CONTRACT["LCR"], CONTRACT["format_8n1"])
+async def lane0_read(m, offset: int) -> int:
+    data, latency, stalled = await lane0_read_raw(m, offset)
+    assert latency == CONTRACT["read_latency_cycles"], (
+        f"read at {offset:#x} latency {latency}, expected same-edge response"
+    )
+    assert stalled == 0, f"read at {offset:#x} unexpectedly stalled {stalled} edges"
+    assert data >> 8 == 0, f"upper lanes at {offset:#x} not zero: {data:#x}"
+    return data & 0xFF
+
+
+async def _wait_tx_idle(m, timeout_cycles: int = 8192) -> None:
+    for _ in range(timeout_cycles):
+        if await lane0_read(m, STATUS) & SB["TX_IDLE"]:
+            return
+    raise AssertionError("TX never became idle")
 
 
 @cocotb.test(skip=not UART_RTL_AVAILABLE)
 async def reset_and_idle_line(dut):
-    """Reset returns every register to its reset value and TX to idle."""
+    """Reset returns documented register values, TX idle, and IRQ low."""
     m = await _bench(dut)
     tx = _pin(dut, CONTRACT["tx_pin"])
+    irq = _pin(dut, CONTRACT["irq_pin"])
     assert int(tx.value) == CONTRACT["idle_tx"], "TX must idle high after reset"
-
-    lsr = await reg_read(m, CONTRACT["LSR"])
-    assert lsr & CONTRACT["LSR_THRE"], f"THRE must be set when empty, LSR={lsr:#04x}"
-    assert not (lsr & CONTRACT["LSR_DR"]), f"DR must be clear after reset, LSR={lsr:#04x}"
-    for offset in (CONTRACT["IER"], CONTRACT["LCR"]):
-        assert await reg_read(m, offset) == 0, f"reset value at {offset:#x} is not zero"
+    assert int(irq.value) == 0, "IRQ must be low after reset"
+    assert await lane0_read(m, STATUS) == CONTRACT["status_reset"]
+    assert await lane0_read(m, IRQ_ENABLE) == 0
+    assert await lane0_read(m, IRQ_PENDING) == 0
+    data, latency, stalled = await lane0_read_raw(m, DATA)
+    assert (data, latency, stalled) == (0, 0, 0)
+    assert await lane0_read(m, STATUS) == CONTRACT["status_reset"]
 
 
 @cocotb.test(skip=not UART_RTL_AVAILABLE)
-async def register_access_including_unsupported(dut):
-    """Writable registers hold their values; undefined lanes are ignored."""
+async def avalon_handshake_register_access_and_unsupported(dut):
+    """Avalon handshake, R/W registers, lane gating, and reserved offsets."""
     m = await _bench(dut)
 
-    await reg_write(m, CONTRACT["IER"], 0x81)
-    assert await reg_read(m, CONTRACT["IER"]) == 0x81
-    await reg_write(m, CONTRACT["LCR"], CONTRACT["format_8n1"])
-    assert await reg_read(m, CONTRACT["LCR"]) == CONTRACT["format_8n1"]
+    # IRQ_ENABLE implements bits 0..2 only and is R/W via lane 0.
+    await lane0_write(m, IRQ_ENABLE, 0xFF)
+    assert await lane0_read(m, IRQ_ENABLE) == 0x07
+    await m.write(IRQ_ENABLE, 0xFFFF_FFFF_FFFF_FFF5, byteenable=0xFF)
+    assert await lane0_read(m, IRQ_ENABLE) == 0x05
+    await m.write(IRQ_ENABLE, 0x00, byteenable=0xFE)  # lane 0 disabled
+    assert await lane0_read(m, IRQ_ENABLE) == 0x05
+    await lane0_write(m, IRQ_ENABLE, 0x00)
+    assert await lane0_read(m, IRQ_ENABLE) == 0
 
-    divisor = ASSUMPTIONS["divisor_example"]
-    await _program_divisor(m, divisor)
-    await reg_write(m, CONTRACT["LCR"], CONTRACT["DLAB_BIT"] | CONTRACT["format_8n1"])
-    assert await reg_read(m, CONTRACT["DLL"]) == divisor & 0xFF
-    assert await reg_read(m, CONTRACT["DLH"]) == (divisor >> 8) & 0xFF
-    await reg_write(m, CONTRACT["LCR"], CONTRACT["format_8n1"])
+    # STATUS and IRQ_PENDING are read-only.
+    before = await lane0_read(m, STATUS)
+    await lane0_write(m, STATUS, 0xFF)
+    await lane0_write(m, IRQ_PENDING, 0x07)
+    assert await lane0_read(m, STATUS) == before
+    assert await lane0_read(m, IRQ_PENDING) == 0
 
-    # Undocumented window: write ignored, read returns zero (explicit
-    # assumption, not an invented part of the confirmed contract).
-    await m.write(0x08, 0xFF << (8 * 0), byteenable=1 << 0)
-    data, _, _ = await m.read(0x08, byteenable=1 << 0)
-    assert data == 0, f"unsupported address read {data:#x}, expected 0"
+    # Unsupported register offsets ignore writes and read zero.
+    await lane0_write(m, 0x28, 0xFF)
+    await lane0_write(m, 0x38, 0xFF)
+    assert await lane0_read(m, 0x28) == 0
+    assert await lane0_read(m, 0x38) == 0
+
+    # DATA reads are lane-0 only; wider reads expose zero in upper lanes.
+    data, latency, stalled = await m.read(DATA, byteenable=0xFF)
+    assert (data, latency, stalled) == (0, 0, 0)
+
+    # A DATA write with lane 0 disabled must not enqueue a byte.
+    tx = _pin(dut, CONTRACT["tx_pin"])
+    await m.write(DATA, 0x41, byteenable=0x02)
+    for _ in range(10):
+        await RisingEdge(dut.clk)
+        assert int(tx.value) == CONTRACT["idle_tx"]
+    assert await lane0_read(m, STATUS) == CONTRACT["status_reset"]
 
 
 @cocotb.test(skip=not UART_RTL_AVAILABLE)
-async def transmit_framing(dut):
-    """A THR byte appears on TX as start, LSB-first data and stop bits."""
+async def transmit_framing_and_idle_status(dut):
+    """A DATA lane-0 write appears on TX as 8N1 LSB-first; status tracks it."""
     m = await _bench(dut)
     tx = _pin(dut, CONTRACT["tx_pin"])
-    divisor = ASSUMPTIONS["divisor_example"]
-    await _program_divisor(m, divisor)
 
-    byte = 0xA5  # alternating bits exercise both data polarities
-    await reg_write(m, CONTRACT["THR"], byte)
-    await sample_tx_byte(dut, tx, byte, divisor)
+    # Full-width write with the low byte in lane 0 still enqueues that byte.
+    await m.write(DATA, 0x1234_5678_9ABC_DEA5, byteenable=0xFF)
+    await sample_tx_byte(dut, tx, 0xA5, DIVISOR)
 
+    # After the frame the serializer and FIFO are both empty.
+    await Timer(0.6 * BIT_NS, unit="ns")
+    status = await lane0_read(m, STATUS)
+    assert status & SB["TX_IDLE"] and status & SB["TX_SPACE"]
+    assert status & (SB["RX_OVERRUN"] | SB["FRAME_ERROR"]) == 0
 
-@cocotb.test(skip=not UART_RTL_AVAILABLE)
-async def receive_sampling_and_readback(dut):
-    """A framed byte on RX sets DR and is readable through the RBR alias."""
-    m = await _bench(dut)
-    rx = _pin(dut, CONTRACT["rx_pin"])
-    divisor = ASSUMPTIONS["divisor_example"]
-    await _program_divisor(m, divisor)
-
-    byte = 0xC3
-    await drive_rx_byte(dut, rx, byte, divisor)
-    for _ in range(16 * divisor * 16):
-        await RisingEdge(dut.clk)
-        if await reg_read(m, CONTRACT["LSR"]) & CONTRACT["LSR_DR"]:
-            break
-    else:
-        raise AssertionError("DR never set after a complete RX frame")
-    assert await reg_read(m, CONTRACT["RBR"]) == byte
-    assert not (await reg_read(m, CONTRACT["LSR"]) & CONTRACT["LSR_DR"]), (
-        "DR must clear after reading RBR"
-    )
+    # A second byte with both polarities reversed verifies bit order again.
+    await lane0_write(m, DATA, 0x5A)
+    await sample_tx_byte(dut, tx, 0x5A, DIVISOR)
+    await Timer(0.6 * BIT_NS, unit="ns")
+    assert await lane0_read(m, STATUS) & SB["TX_IDLE"]
 
 
 @cocotb.test(skip=not UART_RTL_AVAILABLE)
-async def status_empty_full_and_ready(dut):
-    """THRE and DR track the observable empty/full conditions."""
-    m = await _bench(dut)
-    tx, rx = _pin(dut, CONTRACT["tx_pin"]), _pin(dut, CONTRACT["rx_pin"])
-    divisor = ASSUMPTIONS["divisor_example"]
-    await _program_divisor(m, divisor)
-
-    assert await reg_read(m, CONTRACT["LSR"]) & CONTRACT["LSR_THRE"]
-    await reg_write(m, CONTRACT["THR"], 0x5A)
-    assert not (await reg_read(m, CONTRACT["LSR"]) & CONTRACT["LSR_THRE"]), (
-        "THRE must clear while the byte is being transmitted"
-    )
-    # Wait one full frame (10 bits) past the current edge.
-    await Timer(10 * bit_period_ns(divisor) + CONTRACT["clock_period_ns"], unit="ns")
-    assert await reg_read(m, CONTRACT["LSR"]) & CONTRACT["LSR_THRE"]
-
-    await drive_rx_byte(dut, rx, 0x3C, divisor)
-    await Timer(11 * bit_period_ns(divisor), unit="ns")
-    assert await reg_read(m, CONTRACT["LSR"]) & CONTRACT["LSR_DR"]
-    await reg_read(m, CONTRACT["RBR"])
-    assert not (await reg_read(m, CONTRACT["LSR"]) & CONTRACT["LSR_DR"])
-
-
-@cocotb.test(skip=True)  # depth-1 contract has no FIFO ordering to check
-async def fifo_ordering_and_boundaries(dut):
-    """N/A under the confirmed depth-1 contract; enable only if FIFOs exist."""
-
-
-@cocotb.test(skip=not UART_RTL_AVAILABLE)
-async def interrupt_assertion_and_clear(dut):
-    """The RX interrupt asserts while pending and clears on the RBR read."""
-    m = await _bench(dut)
-    rx = _pin(dut, CONTRACT["rx_pin"])
-    irq = _pin(dut, ASSUMPTIONS["irq_pin"])
-    divisor = ASSUMPTIONS["divisor_example"]
-    await _program_divisor(m, divisor)
-    await reg_write(m, CONTRACT["IER"], 0x01)
-
-    assert int(irq.value) == 0, "IRQ must be clear with no pending RX data"
-    await drive_rx_byte(dut, rx, 0x7E, divisor)
-    for _ in range(16 * divisor * 16):
-        await RisingEdge(dut.clk)
-        if int(irq.value):
-            break
-    else:
-        raise AssertionError("UART IRQ never asserted for a received byte")
-    await reg_read(m, CONTRACT["RBR"])
-    await Timer(CONTRACT["clock_period_ns"], unit="ns")
-    assert int(irq.value) == 0, "reading RBR must clear the RX interrupt"
-
-
-@cocotb.test(skip=not UART_RTL_AVAILABLE)
-async def back_to_back_and_reset_during_transfer(dut):
-    """Back-to-back THR writes and reset during an active transfer."""
+async def tx_fifo_ordering_backpressure_and_reset(dut):
+    """Depth-8 TX FIFO orders bytes, stalls when full, and resets cleanly."""
     m = await _bench(dut)
     tx = _pin(dut, CONTRACT["tx_pin"])
-    divisor = ASSUMPTIONS["divisor_example"]
-    await _program_divisor(m, divisor)
+    expected = [0x10 + index for index in range(10)]
 
-    await reg_write(m, CONTRACT["THR"], 0x11)
-    await reg_write(m, CONTRACT["THR"], 0x22)  # assumed ignored while busy
-    await sample_tx_byte(dut, tx, 0x11, divisor)
-    await Timer(10 * bit_period_ns(divisor), unit="ns")
-    assert await reg_read(m, CONTRACT["LSR"]) & CONTRACT["LSR_THRE"]
+    received: list[int] = []
 
-    await reg_write(m, CONTRACT["THR"], 0x33)
-    await Timer(bit_period_ns(divisor), unit="ns")
+    async def collect() -> None:
+        for value in expected:
+            await sample_tx_byte(dut, tx, value, DIVISOR)
+            received.append(value)
+
+    sampler = cocotb.start_soon(collect())
+
+    # First byte starts transmitting; the next eight fill the FIFO.
+    stalled = await lane0_write(m, DATA, expected[0])
+    assert stalled == 0
+    for value in expected[1:9]:
+        stalled = await lane0_write(m, DATA, value)
+        assert stalled == 0, "write stalled before the FIFO was full"
+
+    status = await lane0_read(m, STATUS)
+    assert not (status & SB["TX_SPACE"]), f"TX_SPACE must clear when full: {status:#x}"
+    assert not (status & SB["TX_IDLE"]), "TX_IDLE must clear while transmitting"
+
+    # The tenth byte must see waitrequest until one byte drains.
+    before = await lane0_read(m, STATUS)
+    assert not (before & SB["TX_SPACE"])
+    stalled = await lane0_write(m, DATA, expected[9], timeout=8192)
+    assert stalled > 100, f"expected TX backpressure stall, got {stalled} edges"
+
+    await sampler
+    assert received == expected
+
+    await _wait_tx_idle(m)
+    assert await lane0_read(m, STATUS) & SB["TX_SPACE"]
+
+    # Reset during an active transfer returns TX idle and drops queued data.
+    # The all-zero byte keeps TX low through the start and data bits.
+    await lane0_write(m, DATA, 0x00)
+    for _ in range(64):
+        await RisingEdge(dut.clk)
+        if int(tx.value) == CONTRACT["start_bit"]:
+            break
+    else:
+        raise AssertionError("TX start bit never observed before reset")
+    await Timer(2 * BIT_NS, unit="ns")
+    assert int(tx.value) == CONTRACT["start_bit"]
     await m.assert_reset()
-    assert int(tx.value) == CONTRACT["idle_tx"], "TX must return to idle on reset"
-    lsr = await reg_read(m, CONTRACT["LSR"])
-    assert lsr == CONTRACT["LSR_THRE"], f"LSR after reset {lsr:#04x}"
+    assert int(tx.value) == CONTRACT["idle_tx"], "TX must return idle on reset"
+    assert await lane0_read(m, STATUS) == CONTRACT["status_reset"]
+    # No stale frame may emerge after reset.
+    for _ in range(32):
+        await RisingEdge(dut.clk)
+        assert int(tx.value) == CONTRACT["idle_tx"]
+
+
+@cocotb.test(skip=not UART_RTL_AVAILABLE)
+async def receive_fifo_empty_reads_and_overrun(dut):
+    """RX FIFO ordering, empty reads, lane gating, overrun with discard."""
+    m = await _bench(dut)
+    rx = _pin(dut, CONTRACT["rx_pin"])
+
+    # Empty DATA read returns zero and pops nothing.
+    assert await lane0_read(m, DATA) == 0
+    assert await lane0_read(m, STATUS) == CONTRACT["status_reset"]
+
+    # One received byte is readable once; a second read sees empty.
+    await drive_rx_byte(dut, rx, 0xC3, DIVISOR)
+    status = await lane0_read(m, STATUS)
+    assert status & SB["RX_READY"], f"RX_READY not set: {status:#x}"
+    assert await lane0_read(m, IRQ_PENDING) == IB["RX_READY"]
+    assert await lane0_read(m, DATA) == 0xC3
+    assert not (await lane0_read(m, STATUS) & SB["RX_READY"])
+    assert await lane0_read(m, IRQ_PENDING) == 0
+    assert await lane0_read(m, DATA) == 0
+
+    # A read with lane 0 disabled returns zero and does not pop the byte.
+    await drive_rx_byte(dut, rx, 0x5A, DIVISOR)
+    data, latency, stalled = await m.read(DATA, byteenable=0x02)
+    assert (data, latency, stalled) == (0, 0, 0)
+    assert await lane0_read(m, STATUS) & SB["RX_READY"]
+    assert await lane0_read(m, DATA) == 0x5A
+    assert not (await lane0_read(m, STATUS) & SB["RX_READY"])
+
+    # Fill the depth-8 RX FIFO and confirm no overrun until the ninth byte.
+    values = [0x80 + index for index in range(8)]
+    for value in values:
+        await drive_rx_byte(dut, rx, value, DIVISOR)
+    status = await lane0_read(m, STATUS)
+    assert status & SB["RX_READY"]
+    assert not (status & SB["RX_OVERRUN"])
+    assert await lane0_read(m, IRQ_PENDING) == IB["RX_READY"]
+
+    # The ninth byte is discarded and sets sticky RX_OVERRUN.
+    await drive_rx_byte(dut, rx, 0xEE, DIVISOR)
+    status = await lane0_read(m, STATUS)
+    assert status & SB["RX_OVERRUN"], f"RX_OVERRUN not set: {status:#x}"
+    assert await lane0_read(m, IRQ_PENDING) == (
+        IB["RX_READY"] | IB["RX_OVERRUN"]
+    )
+    for value in values:
+        assert await lane0_read(m, DATA) == value
+    assert not (await lane0_read(m, STATUS) & SB["RX_READY"])
+    assert await lane0_read(m, DATA) == 0
+    # Overrun is sticky across draining and ignores IRQ_CLEAR bit 0.
+    assert await lane0_read(m, STATUS) & SB["RX_OVERRUN"]
+    await lane0_write(m, IRQ_CLEAR, IB["RX_READY"])
+    assert await lane0_read(m, IRQ_PENDING) == IB["RX_OVERRUN"]
+    assert await lane0_read(m, STATUS) & SB["RX_OVERRUN"]
+    await lane0_write(m, IRQ_CLEAR, IB["RX_OVERRUN"])
+    assert await lane0_read(m, IRQ_PENDING) == 0
+    assert not (await lane0_read(m, STATUS) & SB["RX_OVERRUN"])
+
+
+@cocotb.test(skip=not UART_RTL_AVAILABLE)
+async def interrupt_enable_pending_and_clear(dut):
+    """IRQ level = |(enable & pending) for RX, overrun, and frame error."""
+    m = await _bench(dut)
+    rx = _pin(dut, CONTRACT["rx_pin"])
+    irq = _pin(dut, CONTRACT["irq_pin"])
+    assert int(irq.value) == 0
+
+    # RX-not-empty: pending is visible when masked, IRQ asserts when enabled,
+    # IRQ_CLEAR bit 0 cannot clear the FIFO-level condition, pop clears it.
+    await lane0_write(m, IRQ_ENABLE, IB["RX_READY"])
+    await drive_rx_byte(dut, rx, 0x7E, DIVISOR)
+    assert int(irq.value) == 1
+    assert await lane0_read(m, IRQ_PENDING) == IB["RX_READY"]
+    await lane0_write(m, IRQ_CLEAR, IB["RX_READY"])
+    assert await lane0_read(m, IRQ_PENDING) == IB["RX_READY"]
+    assert int(irq.value) == 1
+    await lane0_write(m, IRQ_ENABLE, 0)
+    await Timer(CLK_NS, unit="ns")
+    assert int(irq.value) == 0, "mask must deassert IRQ"
+    assert await lane0_read(m, IRQ_PENDING) == IB["RX_READY"]
+    await lane0_write(m, IRQ_ENABLE, IB["RX_READY"])
+    await Timer(CLK_NS, unit="ns")
+    assert int(irq.value) == 1
+    assert await lane0_read(m, DATA) == 0x7E
+    await Timer(CLK_NS, unit="ns")
+    assert int(irq.value) == 0
+    assert await lane0_read(m, IRQ_PENDING) == 0
+
+    # Overrun: enable bit 1 only; IRQ follows the sticky overrun condition.
+    await lane0_write(m, IRQ_ENABLE, IB["RX_OVERRUN"])
+    for index in range(9):
+        await drive_rx_byte(dut, rx, 0x20 + index, DIVISOR)
+    assert int(irq.value) == 1
+    assert await lane0_read(m, IRQ_PENDING) == (
+        IB["RX_READY"] | IB["RX_OVERRUN"]
+    )
+    await lane0_write(m, IRQ_CLEAR, IB["FRAME_ERROR"])
+    assert await lane0_read(m, IRQ_PENDING) & IB["RX_OVERRUN"]
+    assert int(irq.value) == 1
+    await lane0_write(m, IRQ_CLEAR, IB["RX_OVERRUN"])
+    await Timer(CLK_NS, unit="ns")
+    assert int(irq.value) == 0, "cleared overrun must deassert masked IRQ"
+    assert await lane0_read(m, IRQ_PENDING) == IB["RX_READY"]
+    for _ in range(8):
+        await lane0_read(m, DATA)
+    assert await lane0_read(m, IRQ_PENDING) == 0
+
+    # Frame error: malformed stop bit sets status/pending and discards byte.
+    await lane0_write(m, IRQ_ENABLE, IB["FRAME_ERROR"])
+    await drive_rx_byte(
+        dut, rx, 0x55, DIVISOR, stop_bit=CONTRACT["start_bit"], malformed_stop=True
+    )
+    status = await lane0_read(m, STATUS)
+    assert status & SB["FRAME_ERROR"], f"FRAME_ERROR not set: {status:#x}"
+    assert not (status & SB["RX_READY"]), "malformed byte must be discarded"
+    assert await lane0_read(m, IRQ_PENDING) == IB["FRAME_ERROR"]
+    assert int(irq.value) == 1
+    await lane0_write(m, IRQ_CLEAR, IB["RX_OVERRUN"])
+    assert await lane0_read(m, IRQ_PENDING) == IB["FRAME_ERROR"]
+    await lane0_write(m, IRQ_CLEAR, IB["FRAME_ERROR"])
+    await Timer(CLK_NS, unit="ns")
+    assert int(irq.value) == 0
+    assert await lane0_read(m, IRQ_PENDING) == 0
+    assert not (await lane0_read(m, STATUS) & SB["FRAME_ERROR"])
+
+    # Receiver recovers after the malformed frame and accepts a valid byte.
+    await drive_rx_byte(dut, rx, 0x66, DIVISOR)
+    assert await lane0_read(m, DATA) == 0x66
+
+    # Reset clears IRQ_ENABLE and sticky errors.
+    await lane0_write(m, IRQ_ENABLE, 0x07)
+    for index in range(9):
+        await drive_rx_byte(dut, rx, 0x30 + index, DIVISOR)
+    await drive_rx_byte(
+        dut, rx, 0xAA, DIVISOR, stop_bit=CONTRACT["start_bit"], malformed_stop=True
+    )
+    status = await lane0_read(m, STATUS)
+    assert status & (SB["RX_OVERRUN"] | SB["FRAME_ERROR"])
+    await m.assert_reset()
+    assert int(irq.value) == 0
+    assert await lane0_read(m, IRQ_ENABLE) == 0
+    assert await lane0_read(m, IRQ_PENDING) == 0
+    assert await lane0_read(m, STATUS) == CONTRACT["status_reset"]

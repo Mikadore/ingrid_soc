@@ -28,8 +28,11 @@ wired into the Python/Ninja build graph as the `rust-payload` firmware target
   advancing counter, and preserved `sp = 0x4000`).
 - Host tests in `tests/test_rust_payload.py` plus graph/map/fixture updates.
 
-The bootloader, boot handoff, memory map, HPS Zig loader, and UART RTL/tests/
-contract were not changed.
+The original Rust bring-up did not change the bootloader, boot handoff,
+memory map, HPS Zig loader, or UART; the subsequent UART integration adds the
+polled boot console and RX IRQ echo described in
+[docs/23-uart.md](23-uart.md) and the update section at the end of this
+document.
 
 ## 2. Core-fit and toolchain decisions
 
@@ -99,11 +102,13 @@ Compiler-generated runtime helpers were investigated beyond the tiny demo:
 - Panic: writes `INGRIDERR` (`0x494E475249444552`, deliberately not
   `INGRIDOK`) to the result magic slot, then parks in the RV64I self-branch;
   no formatting, heap, unwinding, or interrupts.
-- Restrictions: never return or `mret`, do not enable interrupts (bootloader
-  `mtvec` remains installed with no payload resume context), follow the
-  inherited stack (no relocation, no guard; keep stack shallow), no
-  allocator/libc/atomics, image must fit `[0x8000, 0x20000)`, no UART access
-  in this payload yet, and `FENCE.I`/caches are absent.
+- Restrictions (as of the original bring-up; updated by the UART integration
+  section below): never return or rely on the bootloader `mtvec` resume
+  context, follow the inherited stack (no relocation, no guard; keep stack
+  shallow), no allocator/libc/atomics, image must fit `[0x8000, 0x20000)`,
+  and `FENCE.I`/caches are absent. The committed payload now installs its own
+  M-mode handler for its UART RX echo demo after the polled boot banner and
+  result magic.
 
 ## 4. Commands and observed results
 
@@ -209,15 +214,39 @@ reset, or SD-card write was performed for this change.**
 - No stack guard or heap; the inherited boot stack grows down from `0x4000`.
   A larger Rust application should track stack depth or adopt an agreed
   memory plan before growth beyond the payload contract.
-- No payload return/interrupt handling; `mtvec` still points at the
-  bootloader handler. Any interrupt/console work must install its own trap
-  path first.
-- UART: user UART work is untouched. Once the UART contract/address is
-  published, expose its base/register constants through `build.py`'s
-  platform map (rendered into `ingrid_platform.rs`), add a small polling
-  console module in `sw/rust-payload` (volatile TX/LSR accesses, no
-  interrupts), re-run the audit, and extend the boot-slice/UART simulation
-  and only then do an explicitly authorized board test. The existing
-  `boot run --payload` path needs no HPS loader changes.
+- The committed payload now installs its own M-mode trap handler for the
+  UART RX echo demo; it still never returns to the bootloader and keeps
+  `sp` restored to `0x4000` on the echo path. Any further trap work must
+  keep the handler save/restore discipline and update the ISA audit.
+- UART is now integrated (docs/23): generated constants, polled boot banner
+  (`src/console.rs`), and RX echo IRQ demo (`src/uart_irq.rs`). The existing
+  `boot run --payload` path still needs no HPS loader changes. Board
+  wiring uses the external 3.3 V adapter on JP7 (`FABRIC_UART_TX`/`RX`);
+  the remaining manual step is a hardware programming/observation run.
 - Hardware evidence is still pending; simulation and host tests are not a
   DE10-Nano board run.
+
+## 7. Update: fabric UART console and RX IRQ demo
+
+Subsequent UART integration (docs/23) adds:
+
+- `sw/rust-payload/src/console.rs`: inline polled console consuming the
+  generated `UART_*` constants, 64-bit control/status accesses, volatile
+  byte writes to `DATA` lane 0, and the `INGRID\r\n` boot banner before the
+  result magic/counter loop. Inline-only code keeps the inherited `sp` at
+  `0x4000`.
+- `sw/rust-payload/src/uart_irq.rs`: a payload-installed direct-mode M-mode
+  handler (`mtvec` replaced), UART RX-not-empty IRQ enable, register
+  save/restore on the inherited stack, RX drain/echo, sticky error W1C, and
+  mailbox pending ACK for the shared combined `irq_external` vector.
+- The final linked audit remains green for the expanded payload (all
+  instructions in the RV64I + documented Zicsr/MRET/WFI subset; no
+  compressed/M/A/F/D or unsupported CSR instructions).
+- `sim/test/test_ingrid_boot_slice_rust.py` verifies the real Rust payload
+  through the bootloader handoff: `.bss` clear, result magic/counter, the
+  polled `INGRID\r\n` banner decoded from the real UART TX pin, preserved
+  `sp`, and one echoed RX byte driven through the real UART RX pin via the
+  payload's RX IRQ handler. The combined mailbox+UART IRQ path has a dedicated
+  boot-slice test (`sim/test/test_ingrid_uart_irq.py`).
+- No board programming/observation was performed; JP7 header wiring and the
+  external 3.3 V USB-UART adapter step are documented in docs/23.

@@ -211,6 +211,14 @@
          type = "int";
       }
    }
+   element ingrid_uart
+   {
+      datum _sortIndex
+      {
+         value = "19";
+         type = "int";
+      }
+   }
    element jtag_uart
    {
       datum _sortIndex
@@ -261,6 +269,14 @@
       {
          value = "12288";
          type = "String";
+      }
+   }
+   element mailbox_irq_crosser
+   {
+      datum _sortIndex
+      {
+         value = "20";
+         type = "int";
       }
    }
    element mm_bridge_0
@@ -387,6 +403,7 @@
    dir="end" />
  <interface name="memory" internal="hps_0.memory" type="conduit" dir="end" />
  <interface name="reset" internal="clk_0.clk_in_reset" type="reset" dir="end" />
+ <interface name="uart" internal="ingrid_uart.serial" type="conduit" dir="end" />
  <module
    name="ILC"
    kind="interrupt_latency_counter"
@@ -1247,6 +1264,7 @@
    kind="ingrid_spade_core"
    version="1.0"
    enabled="1" />
+ <module name="ingrid_uart" kind="ingrid_uart" version="1.0" enabled="1" />
  <module
    name="jtag_uart"
    kind="altera_avalon_jtag_uart"
@@ -1280,6 +1298,14 @@
   <parameter name="simDoTestBenchWiring" value="false" />
   <parameter name="simDrivenValue" value="0" />
   <parameter name="width" value="7" />
+ </module>
+ <module
+   name="mailbox_irq_crosser"
+   kind="altera_irq_clock_crosser"
+   version="25.1"
+   enabled="1">
+  <parameter name="AUTO_RECEIVER_INTERRUPTS_USED" value="1" />
+  <parameter name="IRQ_WIDTH" value="1" />
  </module>
  <module
    name="mm_bridge_0"
@@ -1342,18 +1368,27 @@
    kind="avalon"
    version="25.1"
    start="ingrid_spade_core.avm"
-   end="onchip_memory2_0.s2">
+   end="ingrid_mailbox.s0">
   <parameter name="arbitrationPriority" value="1" />
-  <parameter name="baseAddress" value="0x0000" />
+  <parameter name="baseAddress" value="0x00020000" />
   <parameter name="defaultConnection" value="false" />
  </connection>
  <connection
    kind="avalon"
    version="25.1"
    start="ingrid_spade_core.avm"
-   end="ingrid_mailbox.s0">
+   end="ingrid_uart.s0">
   <parameter name="arbitrationPriority" value="1" />
-  <parameter name="baseAddress" value="0x00020000" />
+  <parameter name="baseAddress" value="0x00020100" />
+  <parameter name="defaultConnection" value="false" />
+ </connection>
+ <connection
+   kind="avalon"
+   version="25.1"
+   start="ingrid_spade_core.avm"
+   end="onchip_memory2_0.s2">
+  <parameter name="arbitrationPriority" value="1" />
+  <parameter name="baseAddress" value="0x0000" />
   <parameter name="defaultConnection" value="false" />
  </connection>
  <connection
@@ -1571,6 +1606,11 @@
    version="25.1"
    start="clk_0.clk"
    end="hps_0.h2f_lw_axi_clock" />
+ <connection
+   kind="clock"
+   version="25.1"
+   start="clk_0.clk"
+   end="mailbox_irq_crosser.receiver_clk" />
  <connection kind="clock" version="25.1" start="clk_0.clk" end="core_pll.refclk" />
  <connection
    kind="clock"
@@ -1583,21 +1623,20 @@
    start="core_pll.outclk0"
    end="core_reset_controller.clk" />
  <connection
+   kind="clock"
+   version="25.1"
+   start="core_pll.outclk0"
+   end="ingrid_uart.clk" />
+ <connection
+   kind="clock"
+   version="25.1"
+   start="core_pll.outclk0"
+   end="mailbox_irq_crosser.sender_clk" />
+ <connection
    kind="conduit"
    version="25.1"
    start="ingrid_bringup.control"
    end="ingrid_spade_core.control">
-  <parameter name="endPort" value="" />
-  <parameter name="endPortLSB" value="0" />
-  <parameter name="startPort" value="" />
-  <parameter name="startPortLSB" value="0" />
-  <parameter name="width" value="0" />
- </connection>
- <connection
-   kind="conduit"
-   version="25.1"
-   start="ingrid_mailbox.irq"
-   end="ingrid_spade_core.irq">
   <parameter name="endPort" value="" />
   <parameter name="endPortLSB" value="0" />
   <parameter name="startPort" value="" />
@@ -1657,6 +1696,27 @@
   <parameter name="irqNumber" value="0" />
  </connection>
  <connection
+   kind="interrupt"
+   version="25.1"
+   start="ingrid_spade_core.irq_external"
+   end="ingrid_uart.irq_sender">
+  <parameter name="irqNumber" value="1" />
+ </connection>
+ <connection
+   kind="interrupt"
+   version="25.1"
+   start="ingrid_spade_core.irq_external"
+   end="mailbox_irq_crosser.sender">
+  <parameter name="irqNumber" value="0" />
+ </connection>
+ <connection
+   kind="interrupt"
+   version="25.1"
+   start="mailbox_irq_crosser.receiver"
+   end="ingrid_mailbox.irq">
+  <parameter name="irqNumber" value="0" />
+ </connection>
+ <connection
    kind="reset"
    version="25.1"
    start="clk_0.clk_reset"
@@ -1671,6 +1731,11 @@
    version="25.1"
    start="clk_0.clk_reset"
    end="f2sdram_only_master.clk_reset" />
+ <connection
+   kind="reset"
+   version="25.1"
+   start="clk_0.clk_reset"
+   end="mailbox_irq_crosser.receiver_clk_reset" />
  <connection
    kind="reset"
    version="25.1"
@@ -1732,6 +1797,16 @@
    version="25.1"
    start="core_reset_controller.reset_out"
    end="ingrid_spade_core.reset" />
+ <connection
+   kind="reset"
+   version="25.1"
+   start="core_reset_controller.reset_out"
+   end="ingrid_uart.reset" />
+ <connection
+   kind="reset"
+   version="25.1"
+   start="core_reset_controller.reset_out"
+   end="mailbox_irq_crosser.sender_clk_reset" />
  <connection
    kind="reset"
    version="25.1"

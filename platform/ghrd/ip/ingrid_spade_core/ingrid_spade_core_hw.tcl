@@ -1,7 +1,8 @@
 # Platform Designer component metadata for the Spade core MVP.
 # The top-level module is a wrapper around the Swim-generated
-# ingrid_spade_core (build/spade.sv); the wrapper ties the unused IRQ inputs
-# low and exposes the Avalon-MM master, clock, and active-high reset.
+# ingrid_spade_core (build/spade.sv); the wrapper exposes the Avalon-MM
+# master, clock, active-high reset, and the external-device interrupt
+# receiver vector (reduced to the core's single irq_external level).
 
 package require -exact qsys 13.0
 
@@ -93,14 +94,23 @@ proc elaborate {} {
     set_interface_property control ENABLED true
     add_interface_port control core_release core_release Input 1
 
-    # Level interrupt input from the mailbox doorbell (wired from
-    # ingrid_mailbox.irq by a name-matching conduit connection) and the
-    # reserved future timer input. Both are synchronized into the core clock
-    # domain inside the wrapper (docs/19 sections 4.4 and 11).
-    add_interface irq conduit end
-    set_interface_property irq ENABLED true
-    add_interface_port irq irq irq Input 1
+    # External-device interrupt receiver vector in the 40 MHz core clock
+    # domain. Platform Designer connects the mailbox doorbell (through the
+    # 50 -> 40 MHz IRQ clock crosser, the single CDC owner) and the UART
+    # (already in the 40 MHz core clock domain) as separate sources; the
+    # wrapper reduces this vector to the scalar core irq_external input.
+    # Firmware identifies the source from the mailbox PENDING and UART
+    # IRQ_PENDING/STATUS registers (docs/19 sections 4.4 and 11; docs/23).
+    add_interface irq_external interrupt start
+    set_interface_property irq_external associatedClock clk
+    set_interface_property irq_external associatedReset reset
+    set_interface_property irq_external irqScheme INDIVIDUAL_REQUESTS
+    set_interface_property irq_external ENABLED true
+    add_interface_port irq_external irq_external irq Input 2
 
+    # Machine-timer interrupt stays separate from the external vector. It
+    # is synchronized inside the wrapper; there is no PLIC/interrupt
+    # controller in the system (and no timer is connected in this GHRD).
     add_interface irq_timer conduit end
     set_interface_property irq_timer ENABLED true
     add_interface_port irq_timer irq_timer irq_timer Input 1

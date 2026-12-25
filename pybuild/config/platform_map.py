@@ -34,6 +34,24 @@ class MboxRegister:
 
 
 @dataclass(frozen=True)
+class UartRegister:
+    """One 64-bit UART register, addressed by its 8-byte aligned offset."""
+
+    name: str
+    offset: int
+    access: str = "rw"
+
+
+@dataclass(frozen=True)
+class UartBitfield:
+    """One named bit position inside a UART register."""
+
+    register: str
+    name: str
+    bit: int
+
+
+@dataclass(frozen=True)
 class ReasonCode:
     """A bootloader reject/diagnostic reason shared across all views."""
 
@@ -62,6 +80,11 @@ class PlatformMapConfig:
     handoff_magic: int
     result_magic: int
     reasons: tuple[ReasonCode, ...]
+    #: Avalon-MM UART peripheral (core 64-bit view, byte-addressed).
+    uart_core_base: int
+    uart_core_span: int
+    uart_regs: tuple[UartRegister, ...]
+    uart_bitfields: tuple[UartBitfield, ...]
     #: little-endian u64 field offsets inside the handoff record / result area.
     handoff_fields: tuple[MboxRegister, ...] = ()
     result_fields: tuple[MboxRegister, ...] = ()
@@ -89,6 +112,10 @@ class PlatformMapConfig:
         return self.mailbox_hps_page
 
     @property
+    def uart_end(self) -> int:
+        return self.uart_core_base + self.uart_core_span
+
+    @property
     def mailbox_caps(self) -> int:
         """CAPS read value: version plus the implemented feature bits."""
         return (
@@ -102,6 +129,12 @@ class PlatformMapConfig:
 
     def register(self, name: str) -> MboxRegister:
         for register in self.mailbox_regs:
+            if register.name == name:
+                return register
+        raise KeyError(name)
+
+    def uart_register(self, name: str) -> UartRegister:
+        for register in self.uart_regs:
             if register.name == name:
                 return register
         raise KeyError(name)
@@ -172,6 +205,49 @@ def validate_platform_map(cfg: PlatformMapConfig) -> None:
             raise ValueError(f"mailbox register {register.name} must be 8-byte aligned")
         if register.offset + 8 > cfg.mailbox_core_span:
             raise ValueError(f"mailbox register {register.name} exceeds the core span")
+
+    if not _aligned(cfg.uart_core_base, 8):
+        raise ValueError("UART core view must be 8-byte aligned")
+    if cfg.uart_core_span <= 0 or cfg.uart_core_span & (cfg.uart_core_span - 1):
+        raise ValueError("UART core span must be a positive power of two")
+    for other_name, other_base, other_span in (
+        ("RAM", cfg.ram.base, cfg.ram.size),
+        ("mailbox", cfg.mailbox_core_base, cfg.mailbox_core_span),
+    ):
+        other_range = range(other_base, other_base + other_span)
+        if cfg.uart_core_base < other_base + other_span and other_base < cfg.uart_end:
+            raise ValueError(f"UART core view must not overlap the {other_name} window")
+
+    uart_reg_names = [register.name for register in cfg.uart_regs]
+    uart_reg_offsets = [register.offset for register in cfg.uart_regs]
+    if len(set(uart_reg_names)) != len(uart_reg_names):
+        raise ValueError("UART register names must be unique")
+    if len(set(uart_reg_offsets)) != len(uart_reg_offsets):
+        raise ValueError("UART register offsets must be unique")
+    if not cfg.uart_regs:
+        raise ValueError("UART register map must be non-empty")
+    for register in cfg.uart_regs:
+        if not _aligned(register.offset, 8):
+            raise ValueError(f"UART register {register.name} must be 8-byte aligned")
+        if register.offset + 8 > cfg.uart_core_span:
+            raise ValueError(f"UART register {register.name} exceeds the core span")
+        if register.access not in {"ro", "rw", "wo", "w1c"}:
+            raise ValueError(
+                f"UART register {register.name} has unsupported access {register.access!r}"
+            )
+    uart_reg_by_name = {register.name: register for register in cfg.uart_regs}
+    seen_bitfields: set[tuple[str, str]] = set()
+    for field in cfg.uart_bitfields:
+        if field.register not in uart_reg_by_name:
+            raise ValueError(
+                f"UART bitfield {field.name} refers to unknown register {field.register}"
+            )
+        if not 0 <= field.bit < 64:
+            raise ValueError(f"UART bitfield {field.register}.{field.name} outside 0..63")
+        key = (field.register, field.name)
+        if key in seen_bitfields:
+            raise ValueError(f"duplicate UART bitfield {field.register}.{field.name}")
+        seen_bitfields.add(key)
 
     if not 1 <= cfg.mailbox_version <= 0xFFFF:
         raise ValueError("mailbox version must fit in 16 bits")

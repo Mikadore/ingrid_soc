@@ -19,6 +19,8 @@ from pybuild.config.platform_map import (
     PlatformMapConfig,
     ReasonCode,
     Region,
+    UartBitfield,
+    UartRegister,
 )
 from pybuild.config.project import load_project
 from sw.tools.bin2hex import render_intel_hex, render_readmemh
@@ -45,6 +47,10 @@ def _base_config(**overrides) -> dict:
         handoff_magic=0x100000000,
         result_magic=0x100000001,
         reasons=(ReasonCode("NONE", 0),),
+        uart_core_base=0x20100,
+        uart_core_span=0x100,
+        uart_regs=(UartRegister("DATA", 0x00), UartRegister("STATUS", 0x08, "ro")),
+        uart_bitfields=(UartBitfield("STATUS", "RX_READY", 0),),
     )
     cfg.update(overrides)
     return cfg
@@ -86,6 +92,38 @@ class TestPlatformMapValidation:
                 **_base_config(reasons=(ReasonCode("NONE", 0), ReasonCode("DUP", 0)))
             )
 
+    def test_uart_view_must_not_overlap_ram_or_mailbox(self) -> None:
+        with pytest.raises(ValueError):
+            PlatformMapConfig(**_base_config(uart_core_base=0x10000))
+        with pytest.raises(ValueError):
+            PlatformMapConfig(**_base_config(uart_core_base=0x20080))
+
+    def test_uart_registers_and_bitfields_are_validated(self) -> None:
+        with pytest.raises(ValueError):
+            PlatformMapConfig(**_base_config(uart_core_base=0x20101))
+        with pytest.raises(ValueError):
+            PlatformMapConfig(**_base_config(uart_core_span=0x30))
+        with pytest.raises(ValueError):
+            PlatformMapConfig(
+                **_base_config(uart_regs=(UartRegister("DATA", 0x04),))
+            )
+        with pytest.raises(ValueError):
+            PlatformMapConfig(
+                **_base_config(uart_regs=(UartRegister("DATA", 0x00, "exec"),))
+            )
+        with pytest.raises(ValueError):
+            PlatformMapConfig(
+                **_base_config(
+                    uart_bitfields=(UartBitfield("NOPE", "READY", 0),)
+                )
+            )
+        with pytest.raises(ValueError):
+            PlatformMapConfig(
+                **_base_config(
+                    uart_bitfields=(UartBitfield("STATUS", "RX_READY", 64),)
+                )
+            )
+
 
 @pytest.fixture(scope="module")
 def project():
@@ -123,6 +161,14 @@ class TestRealProjectMap:
             f'<parameter name="baseAddress" value="0x{pm.mailbox_hps_page:08X}" />'
             in qsys
         )
+        assert (
+            f'<parameter name="baseAddress" value="0x{pm.uart_core_base:08X}" />'
+            in qsys
+        )
+        assert 'kind="ingrid_uart"' in qsys
+        assert '<module name="ingrid_uart"' in qsys or (
+            '<module\n   name="ingrid_uart"' in qsys
+        )
 
     def test_mailbox_register_offsets_match_the_hw_contract(self, project) -> None:
         pm = project.platform_map
@@ -133,6 +179,34 @@ class TestRealProjectMap:
             "DOORBELL_COUNT": 0x50,
         }
         assert {r.name: r.offset for r in pm.mailbox_regs} == expected
+
+    def test_uart_register_and_bitfield_map(self, project) -> None:
+        pm = project.platform_map
+        assert pm.uart_core_base == 0x20100
+        assert pm.uart_core_span == 0x100
+        assert {r.name: (r.offset, r.access) for r in pm.uart_regs} == {
+            "DATA": (0x00, "rw"),
+            "STATUS": (0x08, "ro"),
+            "IRQ_ENABLE": (0x10, "rw"),
+            "IRQ_PENDING": (0x18, "ro"),
+            "IRQ_CLEAR": (0x20, "w1c"),
+        }
+        bits = {(f.register, f.name): f.bit for f in pm.uart_bitfields}
+        assert bits[("STATUS", "RX_READY")] == 0
+        assert bits[("STATUS", "TX_SPACE")] == 1
+        assert bits[("STATUS", "TX_IDLE")] == 2
+        assert bits[("STATUS", "RX_OVERRUN")] == 3
+        assert bits[("STATUS", "FRAME_ERROR")] == 4
+        assert bits[("IRQ_ENABLE", "RX_READY")] == 0
+        assert bits[("IRQ_ENABLE", "RX_OVERRUN")] == 1
+        assert bits[("IRQ_ENABLE", "FRAME_ERROR")] == 2
+        assert bits[("IRQ_PENDING", "RX_READY")] == 0
+        assert bits[("IRQ_PENDING", "RX_OVERRUN")] == 1
+        assert bits[("IRQ_PENDING", "FRAME_ERROR")] == 2
+        assert bits[("IRQ_CLEAR", "RX_OVERRUN")] == 1
+        assert bits[("IRQ_CLEAR", "FRAME_ERROR")] == 2
+        assert 0x20000 + pm.mailbox_core_span == pm.uart_core_base
+        assert pm.uart_end <= pm.ram.end + 0x10000
 
     def test_bootloader_and_payload_configs_use_the_generated_fragment(
         self, project
@@ -154,6 +228,7 @@ class TestRealProjectMap:
             render_platform_json,
             render_platform_rust,
             render_platform_zig,
+            render_uart_pkg,
         )
 
         pm = project.platform_map
@@ -164,10 +239,17 @@ class TestRealProjectMap:
             in header
         )
         assert "#define INGRID_BOOT_REASON_BAD_COMMAND 1" in header
+        assert "#define INGRID_UART_BASE 0x00020100" in header
+        assert "#define INGRID_UART_CORE_SPAN 0x00000100" in header
+        assert "#define INGRID_UART_STATUS 0x00000008" in header
+        assert "#define INGRID_UART_IRQ_CLEAR 0x00000020" in header
+        assert "#define INGRID_UART_STATUS_FRAME_ERROR_MASK 0x00000010" in header
+        assert "#define INGRID_UART_IRQ_PENDING_RX_OVERRUN_BIT 1" in header
 
         ld = render_linker_fragment(pm)
         assert "INGRID_BOOT_STACK_TOP = 0x00004000;" in ld
         assert "INGRID_PAYLOAD_BASE = 0x00008000;" in ld
+        assert "INGRID_UART_BASE = 0x00020100;" in ld
 
         rust = render_platform_rust(pm)
         assert "pub const BOOT_STACK_TOP: u64 = 0x4000;" in rust
@@ -177,20 +259,40 @@ class TestRealProjectMap:
         assert "pub const RESULT_COUNTER_OFFSET: u64 = 0x8;" in rust
         assert "pub const MBOX_ID_VALUE: u64 = 0x494e47524d424f58;" in rust
         assert "pub const BOOT_REASON_NONE: u64 = 0;" in rust
+        assert "pub const UART_BASE: u64 = 0x20100;" in rust
+        assert "pub const UART_CORE_SPAN: u64 = 0x100;" in rust
+        assert "pub const UART_STATUS: u64 = 0x8;" in rust
+        assert "pub const UART_IRQ_CLEAR: u64 = 0x20;" in rust
+        assert "pub const UART_STATUS_FRAME_ERROR_MASK: u64 = 0x10;" in rust
+        assert "pub const UART_IRQ_PENDING_RX_OVERRUN_BIT: u32 = 1;" in rust
 
         zig = render_platform_zig(pm)
         assert "pub const base: u64 = 0x20000;" in zig
         assert "pub const bad_command: u32 = 1;" in zig
         assert "pub const magic_offset: u64 = 0x0;" in zig
+        assert "pub const base: u64 = 0x20100;" in zig
+        assert "pub const status_rx_ready_bit: u6 = 0;" in zig
+        assert "pub const irq_clear_frame_error_mask: u64 = 0x4;" in zig
 
         pkg = render_mbox_pkg(pm)
         assert "INGRID_MBOX_DOORBELL_OFFSET = 8'h30;" in pkg
         assert "INGRID_MBOX_ID_VALUE = 64'h494e47524d424f58;" in pkg
 
+        uart_pkg = render_uart_pkg(pm)
+        assert "package ingrid_uart_map_pkg;" in uart_pkg
+        assert "INGRID_UART_BASE = 32'h00020100;" in uart_pkg
+        assert "INGRID_UART_IRQ_CLEAR_OFFSET = 8'h20;" in uart_pkg
+        assert "INGRID_UART_STATUS_FRAME_ERROR_BIT = 6'd4;" in uart_pkg
+        assert "INGRID_UART_STATUS_FRAME_ERROR_MASK = 64'h0000000000000010;" in uart_pkg
+
         data = json.loads(render_platform_json(pm))
         assert data["mailbox"]["core_base"] == pm.mailbox_core_base
         assert data["handoff"]["magic"] == pm.handoff_magic
         assert data["payload"]["base"] == pm.payload.base
+        assert data["uart"]["core_base"] == pm.uart_core_base
+        assert data["uart"]["registers"]["DATA"] == 0x00
+        assert data["uart"]["access"]["IRQ_CLEAR"] == "w1c"
+        assert data["uart"]["bitfields"]["IRQ_PENDING"]["FRAME_ERROR"] == 2
 
     def test_generated_files_match_the_renderers_when_present(self, project) -> None:
         from pybuild.mapgen import (
@@ -199,6 +301,7 @@ class TestRealProjectMap:
             render_platform_json,
             render_platform_rust,
             render_platform_zig,
+            render_uart_pkg,
         )
 
         generated = REPO_ROOT / "build/generated"
@@ -211,6 +314,7 @@ class TestRealProjectMap:
             "ingrid_platform.rs": render_platform_rust(pm),
             "ingrid_platform.zig": render_platform_zig(pm),
             "ingrid_platform.json": render_platform_json(pm),
+            "ingrid_uart_map_pkg.sv": render_uart_pkg(pm),
         }
         for name, text in expected.items():
             assert (generated / name).read_text() == text, name

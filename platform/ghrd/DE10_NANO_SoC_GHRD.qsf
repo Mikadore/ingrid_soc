@@ -203,6 +203,19 @@ set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to HPS_SPIM_MOSI
 set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to HPS_SPIM_SS
 set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to HPS_UART_RX
 set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to HPS_UART_TX
+
+#============================================================
+# FABRIC UART (JP7 GPIO_1 header, external 3.3V USB-UART adapter)
+#============================================================
+# JP7 pin 1 (GPIO_1[0]) is the fabric TX output; connect it to the
+# adapter's RX input. JP7 pin 2 (GPIO_1[1]) is the fabric RX input; connect
+# it to the adapter's TX output. JP7 pin 12 is GND. Both pins are 3.3-V
+# LVTTL on the DE10-Nano (User Manual Table 3-10); the onboard J4 FT232R is
+# connected to HPS_UART_RX/HPS_UART_TX only.
+set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to FABRIC_UART_TX
+set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to FABRIC_UART_RX
+set_location_assignment PIN_Y15 -to FABRIC_UART_TX
+set_location_assignment PIN_AC24 -to FABRIC_UART_RX
 set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to HPS_USB_CLKOUT
 set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to HPS_USB_DATA[0]
 set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to HPS_USB_DATA[1]
