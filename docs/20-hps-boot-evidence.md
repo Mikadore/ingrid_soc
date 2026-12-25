@@ -7,15 +7,18 @@ was built, how to build and run it, the exact checks that were executed, and
 what remains deliberately unverified or deferred.
 
 Base revision: `3ea3e55` (`master`, M-mode trap/interrupt MVP). All checks
-below ran on this tree; board/SD/programming actions were **not** performed.
+below ran on this tree. The SD image was rebuilt and flashed manually, the
+SOF was programmed explicitly over JTAG, and the board trial ran on a
+DE10-Nano on 2026-12-25.
 
 ## 1. What works end to end (and what is an extension point)
 
-End to end in simulation (Verilator and Questa), with the real linked
-bootloader and payload images and the real mailbox RTL:
+End to end in simulation (Verilator and Questa) and on the DE10-Nano, with
+the real linked bootloader and payload images and the real mailbox RTL:
 
 1. Quartus-style image: the linked bootloader is converted to the exact Intel
-   HEX form the on-chip RAM initialization consumes, staged through the Ninja
+   HEX form the on-chip RAM initialization consumes (64-bit words, data bytes
+   most-significant first, word-index addresses), staged through the Ninja
    QSYS edge into `soc_system/synthesis/submodules/soc_system_onchip_memory2_0.hex`,
    and read by Quartus (the compile log confirms it parses the file and pads
    the remaining words with zeros). A firmware change rebuilds firmware → HEX
@@ -132,12 +135,23 @@ does) and must not return.
 ```bash
 scp build/hps/ingrid-hps de10nano:/tmp/ && ssh de10nano chmod 755 /tmp/ingrid-hps
 scp build/sw/payload/payload.bin de10nano:/tmp/payload.bin
-# after an explicit JTAG load of the matching SOF and bridge enable:
-ssh -t de10nano sudo /tmp/ingrid-hps ghrd bridge enable
-ssh -t de10nano sudo /tmp/ingrid-hps core release      # existing sticky CORE_RELEASE
-ssh -t de10nano sudo /tmp/ingrid-hps mbox status       # CORE_STATUS.READY=1
-ssh -t de10nano sudo /tmp/ingrid-hps boot run --payload /tmp/payload.bin --timeout 3000
+# after an explicit JTAG load of the matching SOF and bridge enable
+# (run as root; the image logs in as root and does not install sudo):
+ssh -t de10nano /tmp/ingrid-hps ghrd bridge enable
+ssh -t de10nano /tmp/ingrid-hps core release      # existing sticky CORE_RELEASE
+ssh -t de10nano /tmp/ingrid-hps mbox status       # CORE_STATUS.READY=1
+ssh -t de10nano /tmp/ingrid-hps boot run --payload /tmp/payload.bin --timeout 3000
 ```
+
+The explicit JTAG programming command used for the board trial was:
+
+```bash
+quartus_pgm -c "DE-SoC [3-1]" -m jtag \
+  -o "p;build/ghrd/output_files/DE10_NANO_SoC_GHRD.sof@2"
+```
+
+The DE10-Nano JTAG chain has the HPS at device 1 and the FPGA at device 2;
+the `@2` suffix is required.
 
 `boot run` stages + verifies the image, submits the request, rings the
 doorbell, waits for the result, and on acceptance waits for the handoff
@@ -187,19 +201,24 @@ Quartus Prime Lite 25.1std.0, xPack RISC-V GCC 15.2.0, Zig 0.17.1.
 
 | Check | Result |
 |---|---|
-| `uv run pytest` | 145 passed, 1 skipped (146 host tests: config, ninja graph, CLI, platform map, Intel HEX, UIO DT patches; the skip is the pre-existing host-dependent one) |
+| `uv run pytest` | 146 passed, 1 skipped (147 host tests: config, ninja graph, CLI, platform map, Intel HEX, UIO DT patches; the skip is the pre-existing host-dependent one) |
 | `ninja … test-spade-verilator` | pass — 12 active suites, 93 cases: core 21, WFI 10, traps 19, interrupts 12, reference 1, CSR 10, ALU 1, regfile 1, decode 8, memory 3, bringup-core 3, boot-slice 4 |
 | `ninja … test-spade-questa` | same 93 cases pass under Questa |
 | `ninja … build/test/ingrid_mailbox-verilator.stamp` / `…-questa.stamp` | 11/11 mailbox protocol tests pass under both simulators |
 | `ninja … bootloader payload` | bootloader 392 B, payload 60 B; HEX round-trip matches the binaries word-for-word |
+| Vendor RAM init check (Questa) | `soc_system_onchip_memory2_0` loads bootloader word 0 as `0x0000029700004137` and word 1 as `0x3052907303028293` from the generated Intel HEX |
 | `ninja … test-hps-zig` | 75/75 native Zig tests pass (44 uio + 18 ingrid library + 13 CLI, including `core release`/`core status`) |
 | `ninja … hps` | ARM Cortex-A9 static cross-build succeeds |
 | `ninja … platform-generate` | Qsys generation succeeds with the mailbox; generated sopcinfo shows `ingrid_mailbox.s0` at `0x20000` (core), `ingrid_mailbox.s1` at `0xff208000` span 256, RAM unchanged at `0xff220000` |
-| `ninja … ghrd-bitstream ghrd-rbf` | Quartus compile 0 errors; log confirms the init file was parsed and warning 127005 is gone after padding the HEX to the full memory depth; SOF `796faa98…9940` (7,456,771 B), RBF `979b0b4b…b3a8` (7,007,204 B) |
-| Timing Slow 1100mV 100C | core `divclk` (40 MHz): Fmax 53.78 MHz, setup slack +6.406 ns, hold +0.402 ns; `FPGA_CLK1_50` (50 MHz): Fmax 87.1 MHz, setup +8.519 ns, hold +0.271 ns; all TNS 0.000 |
-| Timing Slow 1100mV −40C | core `divclk` setup +6.536 ns, hold +0.412 ns; `FPGA_CLK1_50` setup +8.705 ns, hold +0.257 ns; all TNS 0.000 |
+| `ninja … ghrd-bitstream ghrd-rbf` | Quartus compile 0 errors; log confirms the init file was parsed and warning 127005 is gone after padding the HEX to the full memory depth; SOF `e461d384…c379` (7,456,768 B), RBF `ececfa67…cdd5` (7,007,204 B) |
+| Timing Slow 1100mV 100C | core `divclk` (40 MHz): Fmax 53.46 MHz, setup slack +6.293 ns, hold +0.401 ns; `FPGA_CLK1_50` (50 MHz): Fmax 86.13 MHz, setup +8.389 ns, hold +0.273 ns; all TNS 0.000 |
+| Timing Slow 1100mV −40C | core `divclk` setup +6.581 ns, hold +0.413 ns; `FPGA_CLK1_50` setup +8.601 ns, hold +0.258 ns; all TNS 0.000 |
 | CDC constraints | the new mailbox IRQ level is false-pathed to the wrapper's `irq_meta` synchronizer, `DE10_NANO_SOC_GHRD.sdc` is read with status OK, and no new timing violations appear |
 | `uv run ingrid test lint` | passes (pre-existing warnings only) |
+| Board JTAG load | `quartus_pgm -c "DE-SoC [3-1]" -m jtag -o "p;build/ghrd/output_files/DE10_NANO_SoC_GHRD.sof@2"` — configuration succeeded, device 2 JTAG ID `0x02D020DD` |
+| Board bridge / core release | `ghrd bridge enable` → SYSID `0x494e4752`; `core release` → `CORE_RELEASED yes`; `mbox status` → `CORE_STATUS 0x0000000000000001`, `CORE_READY yes` |
+| Board boot run | `boot run --payload /tmp/payload.bin --timeout 3000` → `Core result: accepted (seq 1, reason none)`, handoff magic `0x494e47524944484f`, payload evidence magic `0x494e475249444f4b` with advancing counter |
+| Board post-boot status | `CORE_STATUS 0x0000000100000011` (`LAST_RESULT accepted`, `LAST_SEQ 1`), `IRQ_STATUS 0x0000000100000000` (`PENDING clear`, `PENDING_SEQ 1`), `DOORBELL_COUNT 1` |
 
 Quartus critical warnings in the final build: the two pre-existing
 pin-location items (169085, 174073) only; the init-file depth warning was
@@ -209,22 +228,22 @@ compile remained at 0 errors with positive setup/hold slack and TNS 0.
 
 Limitations and explicit non-claims:
 
-- No board run: the SPE (SOF/RBF) was built but not programmed; the SD image
-  was not rebuilt/flashed. The bootloader's interaction with the real
-  40/50 MHz handshake crossings and the real HPS AXI bridge is verified in the
-  boot-slice bench (which models the crossing contract) and by Qsys
-  generation/timing, not silicon.
+- Board bring-up caught and fixed an Intel HEX byte-order bug: the vendor
+  `altsyncram` model expects the first record byte to be the word's
+  most-significant byte, so `sw/tools/bin2hex.py` now emits word bytes
+  most-significant first. The vendor RAM model check above pins the format.
+- The board run used the rebuilt SD image (with both UIO DT nodes), an
+  explicit JTAG SOF load, and the example payload. It verified the real
+  40/50 MHz handshake crossings, the real HPS AXI bridge, the mailbox IRQ
+  path, WFI wake, bootloader validation/handoff, and payload execution.
 - Qsys-generated interconnect behavior is not simulation-tested as a whole
   (the existing project has no merlin-interconnect bench); the pieces are
   covered by the generated sopcinfo/address checks, the focused mailbox
-  bench, and the boot-slice bench that models the crossing.
+  bench, the boot-slice bench that models the crossing, and the board run.
 - HPS-side IRQ notification is not implemented (polling only).
 - The payload cannot return to the bootloader; the bootloader does not
-  preserve a resume context.
+  preserve a resume context. After an accepted boot the core is in the
+  payload loop; retrying requires reloading the FPGA image or power cycling.
 - The `sim/ref` reference tables now list WFI as supported; the opt-in
   archived SystemVerilog twin suites are unaffected by this branch and remain
   historical (documented as not behaviorally current).
-- Board validation steps that remain: rebuild/update the DTB + boot files for
-  the `ingrid-mbox` node, load the new SOF explicitly, run `core release`,
-  `mbox status`, and `boot run` as in section 3, and record the observed
-  evidence. None of that is automated or performed here.

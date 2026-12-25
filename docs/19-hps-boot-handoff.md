@@ -328,11 +328,12 @@ up its own trap path; the demo payload spins after writing its result.
   into `build/sw/bootloader/bootloader.{elf,bin,dis,map}`.
 - `sw/tools/bin2hex.py --format intel-hex --word-bytes 8` converts the raw
   binary into the Intel HEX form the Quartus `altsyncram` initialization
-  consumes for this IP: one record per 64-bit little-endian word, record
-  address = word index, image zero-padded to a whole word. This format was
-  verified against the file `qsys-generate` writes for this exact
-  `initMemContent=true` configuration (`:08<0000>00<16 hex digits>CC`
-  records, word-index addresses, EOF record). The same conversion enforces
+  consumes for this IP: one record per 64-bit word, data bytes
+  most-significant first (the vendor model interprets the first record byte
+  as the word's MSB), record address = word index, image zero-padded to a
+  whole word. This format was verified against the vendor `altsyncram` RAM
+  model (`:08<0000>00<16 hex digits>CC` records, word-index addresses, EOF
+  record). The same conversion enforces
   the linked-image region limit (`--max-bytes`: 0x4000 for the bootloader,
   0x18000 for the payload), so an oversized image fails the build instead of
   silently overwriting adjacent state.
