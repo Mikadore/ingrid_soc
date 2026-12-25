@@ -1,31 +1,34 @@
-// Starting point for the Avalon-MM UART peripheral.
+// Avalon-MM UART peripheral (docs/uart contract).
 //
-// This is a COMPILABLE SKELETON, not an implementation. The port list matches
-// the confirmed contract in sim/uart/README.md and the constants in
-// sim/test/uart_contract.py::CONTRACT. The gated cocotb suite in
-// sim/test/test_uart_avmm.py cannot pass until the TODOs below are resolved.
+// Single 40 MHz fabric clock, synchronous active-high reset.  The register
+// window is byte-addressed on an 8-byte aligned grid and all registers use
+// byte lane 0; wider reads/writes complete normally and ignored lanes read
+// zero.  See platform/ghrd/ip/ingrid_uart/ingrid_uart_hw.tcl and the UART
+// contract documentation for the software-visible map:
 //
-// TODO(before behavior): confirm the assumptions in
-// sim/test/uart_contract.py::ASSUMPTIONS -- register reset values, the
-// unsupported-access response, the 16x baud formula, depth-1 FIFO, the
-// irq_uart clear sequence, target core IRQ, and reset-during-TX behavior.
-
-// Register byte offsets (on a 64-bit word, byte lane `i` is byte address `i`):
-//   0x00 THR (write) / RBR (read) / DLL (DLAB=1)
-//   0x01 IER / DLH (DLAB=1)
-//   0x02 FCR (write)
-//   0x03 LCR, DLAB = bit 7
-//   0x05 LSR, bit 0 = DR, bit 5 = THRE
-
-// TX state machine sketch. Confirmed serial format: 8N1, LSB first, one
-// start bit (0), one stop bit (1), TX idle high. Bit period is 16*divisor
-// clock cycles under the assumed 16x oversampling formula.
+//   0x00 DATA        W: lane-0 write enqueues the low byte in the TX FIFO.
+//                    R: lane-0 read dequeues the RX byte if available;
+//                       an empty read completes normally, returns 0 and
+//                       pops nothing.
+//   0x08 STATUS      RO: bit0 RX_READY (RX FIFO non-empty)
+//                        bit1 TX_SPACE (TX FIFO not full)
+//                        bit2 TX_IDLE  (TX FIFO empty and serializer idle)
+//                        bit3 RX_OVERRUN (sticky)
+//                        bit4 FRAME_ERROR (sticky, invalid stop bit)
+//   0x10 IRQ_ENABLE  R/W: bit0 RX-not-empty, bit1 RX-overrun, bit2 frame-error
+//   0x18 IRQ_PENDING RO:  bit0 RX-not-empty, bit1 RX-overrun, bit2 frame-error
+//   0x20 IRQ_CLEAR   W1C: bits 1/2 clear sticky overrun/frame error; bit0 is
+//                         ignored (RX-not-empty is a FIFO level).
+//
+// irq_uart is the active-high level |(IRQ_ENABLE & IRQ_PENDING).
+//
+// Serial format is fixed 8N1, LSB first, idle high.  The fixed divisor is 22
+// with 16x RX oversampling: bit period = 16 * 22 = 352 clocks of 40 MHz,
+// i.e. 40_000_000 / 352 = 113636.36 baud.
 use ingrid_spade::util::sync_fifo;
 
 enum RxState { RxIdle, RxStart, RxData, RxStop }
-enum RxAVMState { RxAVMIdle, RxAVMWaiting, RxAVMRespond, }
 enum TxState { TxIdle, TxStart, TxData, TxStop }
-enum TxAVMState { TxAVMIdle, TxAVMFull, TxAVMWrite,}
 
 #[no_mangle(all)]
 entity ingrid_uart(
@@ -45,69 +48,86 @@ entity ingrid_uart(
     rx: bool,
     irq_uart: inv bool,
 ) {
-    // TODO: Avalon-MM slave register file
-    // default the divisor to 115200 baud at 40 MHz (40_000_000 / 115_200 / 16 = 21.7013888889)
-    reg(clk) divisor: uint<16> reset(rst: 22) = 22;
-    let clocks_per_bit = divisor * 16u16;
+    // Fixed baud divisor: 16x oversampling at 40 MHz gives ~113636 baud.
+    reg(clk) divisor: uint<16> reset(rst: 22u16) = 22u16;
+    let divisor_wide: uint<32> = zext(divisor);
+    let clocks_per_bit: uint<32> = trunc(divisor_wide * 16u32);
+    let rx_divisor: uint<32> = divisor_wide;
 
-    // --- TODO: RX path --------------------------------------------------
-    // Synchronize `rx`, detect the start bit, sample 8 bits at bit centers,
-    // expose the byte through RBR and set LSR.DR.
+    // Register address decode.  The core emits the containing 8-byte word
+    // address; masking keeps byte addresses on the same word equivalent.
+    let word_offset: uint<32> = s_address & 0xfffffff8u32;
+    let is_data = word_offset == 0x00u32;
+    let is_status = word_offset == 0x08u32;
+    let is_irq_enable = word_offset == 0x10u32;
+    let is_irq_pending = word_offset == 0x18u32;
+    let is_irq_clear = word_offset == 0x20u32;
+    let lane0_enabled = (s_byteenable & 0x01u8) != 0x00u8;
+
+    // --- FIFOs and protocol state --------------------------------------
+    let (tx_push, tx_pop) = inst sync_fifo::<uint<8>, 8>(clk: clk, rst: rst);
+    let (rx_push, rx_pop) = inst sync_fifo::<uint<8>, 8>(clk: clk, rst: rst);
+
+    // --- TX serialiser ------------------------------------------------
+    decl next_tx_state;
+    decl next_tx_shift;
+    decl tx_bit_done;
+
+    reg(clk) tx_state: TxState reset(rst: TxState::TxIdle) = next_tx_state;
+    reg(clk) tx_shift: uint<8> reset(rst: 0u8) = next_tx_shift;
+    reg(clk) tx_count: uint<32> reset(rst: 0u32) = match tx_state {
+        TxState::TxIdle => 0u32,
+        _ => if tx_bit_done { 0u32 } else { trunc(tx_count + 1u32) },
+    };
+    let tx_bit_done = trunc(tx_count + 1u32) >= clocks_per_bit;
+
+    reg(clk) tx_bit: uint<3> reset(rst: 0u3) = match tx_state {
+        TxState::TxData => if tx_bit_done { trunc(tx_bit + 1u3) } else { tx_bit },
+        _ => 0u3,
+    };
+
+    let (next_tx_state, next_tx_shift) = match tx_state {
+        TxState::TxIdle => match tx_pop.head {
+            Option::Some(byte) => (TxState::TxStart, byte),
+            Option::None => (TxState::TxIdle, tx_shift),
+        },
+        TxState::TxStart => (
+            if tx_bit_done { TxState::TxData } else { TxState::TxStart },
+            tx_shift,
+        ),
+        TxState::TxData => (
+            if tx_bit_done && tx_bit == 7u3 { TxState::TxStop } else { TxState::TxData },
+            if tx_bit_done { tx_shift >> 1u8 } else { tx_shift },
+        ),
+        TxState::TxStop => (
+            if tx_bit_done { TxState::TxIdle } else { TxState::TxStop },
+            tx_shift,
+        ),
+    };
+
+    let tx_pop_now = match tx_state {
+        TxState::TxIdle => match tx_pop.head {
+            Option::Some(_) => true,
+            Option::None => false,
+        },
+        _ => false,
+    };
+    set tx_pop.pop = tx_pop_now;
+
+    // The line is driven only from registered state/shift, so it changes on
+    // clock edges; reset forces the idle-high level immediately.
+    let tx_line = match tx_state {
+        TxState::TxStart => false,
+        TxState::TxData => (tx_shift & 1u8) == 1u8,
+        _ => true,
+    };
+    set tx = if rst { true } else { tx_line };
+
+    // --- RX synchroniser and receiver ---------------------------------
     reg(clk) rx_meta: bool reset(rst: true) = rx;
     reg(clk) rx_sync: bool reset(rst: true) = rx_meta;
 
-    let (rx_fifo_tx, rx_fifo_rx) = inst sync_fifo::<uint<8>, 8>(clk: clk, rst: rst);
-
-    let rx_byte_read = !rst && s_read && s_address == 0x00u32 && s_byteenable == 0x01u8;
-
-    decl next_rx_avm_state;
-    decl next_rx_read_data;
-    reg(clk) rx_avm_state: RxAVMState reset(rst: RxAVMState::RxAVMIdle) = next_rx_avm_state;
-    reg(clk) rx_read_data: uint<8> reset(rst: 0u8) = next_rx_read_data;
-
-    // Single-outstanding read response: hold waitrequest high until RBR has
-    // data, pop the FIFO on acceptance, then return readdata with a one-cycle
-    // readdatavalid pulse in RxAVMRespond.
-    let (next_rx_avm_state, next_rx_read_data, rx_read_accept, rx_waitrequest) =
-        match rx_avm_state {
-            RxAVMState::RxAVMIdle => if rx_byte_read {
-                match rx_fifo_rx.head {
-                    Option::Some(byte) => (RxAVMState::RxAVMRespond, byte, true, false),
-                    Option::None => (RxAVMState::RxAVMWaiting, rx_read_data, false, true),
-                }
-            } else {
-                (RxAVMState::RxAVMIdle, rx_read_data, false, false)
-            },
-            RxAVMState::RxAVMWaiting => if !rx_byte_read {
-                (RxAVMState::RxAVMIdle, rx_read_data, false, false)
-            } else {
-                match rx_fifo_rx.head {
-                    Option::Some(byte) => (RxAVMState::RxAVMRespond, byte, true, false),
-                    Option::None => (RxAVMState::RxAVMWaiting, rx_read_data, false, true),
-                }
-            },
-            RxAVMState::RxAVMRespond => (RxAVMState::RxAVMIdle, rx_read_data, false, true),
-        };
-
-    let rx_read_data_valid = match rx_avm_state {
-        RxAVMState::RxAVMRespond => true,
-        _ => false,
-    };
-    let rx_read_data_out: uint<64> = if rx_read_data_valid {
-        zext(rx_read_data)
-    } else {
-        0u64
-    };
-    set s_readdata = rx_read_data_out;
-    set s_readdatavalid = !rst && rx_read_data_valid;
-    set rx_fifo_rx.pop = rx_read_accept;
-
-    // RX receiver: 16x oversampling. One tick every `divisor` clocks means
-    // 16 * divisor clocks per bit; `rx_tick_idx` identifies the tick within
-    // the current bit and all sampling happens on the middle tick (index 7,
-    // the eighth tick of the 16-tick bit).
     decl next_rx_state;
-
     reg(clk) rx_state: RxState reset(rst: RxState::RxIdle) = next_rx_state;
 
     decl rx_tick;
@@ -120,12 +140,9 @@ entity ingrid_uart(
         RxState::RxIdle => 0u4,
         _ => if rx_tick { trunc(rx_tick_idx + 1u4) } else { rx_tick_idx },
     };
-    let rx_divisor: uint<32> = zext(divisor);
     let rx_tick = trunc(rx_baud_count + 1u32) >= rx_divisor;
     let rx_bit_middle = rx_tick && rx_tick_idx == 7u4;
 
-    // Bit index is 0..7; advance it at each data-bit middle sample and reset
-    // it outside RxData.
     reg(clk) rx_bit_idx: uint<3> reset(rst: 0u3) = match rx_state {
         RxState::RxData => if rx_bit_middle {
             trunc(rx_bit_idx + 1u3)
@@ -151,8 +168,8 @@ entity ingrid_uart(
             }
         },
         RxState::RxStart => {
-            // Abort immediately if the line returns high; validate that the
-            // start bit is still low at its middle tick before receiving data.
+            // Abort if the line returns high before the middle of the start
+            // bit; validate the low level at the middle tick before data.
             if rx_sync {
                 (RxState::RxIdle, 0u8, false)
             } else if rx_bit_middle {
@@ -175,151 +192,125 @@ entity ingrid_uart(
         },
         RxState::RxStop => {
             if rx_bit_middle {
-                (RxState::RxIdle, 0u8, true)
+                // A high stop bit commits the byte; a low stop bit is a
+                // frame error and the malformed byte is discarded.
+                (RxState::RxIdle, 0u8, rx_sync)
             } else {
                 (RxState::RxStop, rx_shift, false)
             }
         },
     };
 
-    set rx_fifo_tx.push = if push_byte {
+    let rx_frame_error_event = match rx_state {
+        RxState::RxStop => rx_bit_middle && !rx_sync,
+        _ => false,
+    };
+    let rx_overrun_event = push_byte && rx_push.full;
+
+    set rx_push.push = if push_byte && !rx_push.full {
         Option::Some(rx_shift)
     } else {
         Option::None
     };
 
+    // --- Sticky error state and interrupt control ----------------------
+    let write_lane0 = !rst && s_write && lane0_enabled;
+    let irq_enable_write = write_lane0 && is_irq_enable;
+    let irq_clear_write = write_lane0 && is_irq_clear;
+    let clear_overrun = irq_clear_write && ((s_writedata & 0x02u64) != 0u64);
+    let clear_frame_error = irq_clear_write && ((s_writedata & 0x04u64) != 0u64);
 
-    /* ----- RX end -----
-     *
-     * ----- TX start ------
-     */
+    decl next_irq_enable;
+    reg(clk) irq_enable: uint<3> reset(rst: 0u3) = next_irq_enable;
+    let next_irq_enable = if irq_enable_write { trunc(s_writedata) } else { irq_enable };
 
-
-    // THR is byte lane 0 of the UART register word at local address 0x00.
-    // The core's `sb` store drives `byteenable = 1 << byte_offset` and shifts
-    // the stored byte into that lane, so byte-lane 0 is `s_byteenable == 1`
-    // with the byte in `s_writedata[7:0]`. Control/status registers can later
-    // decode other lanes or wider byteenables (SW = 0x0f, SD = 0xff).
-    let tx_write_byte: uint<8> = trunc(s_writedata);
-    let tx_byte_write = s_write && s_address == 0x00u32 && s_byteenable == 0x01u8;
-
-    // Single-clock, first-word-fall-through TX buffer (8 bytes).
-    let (tx_fifo_tx, tx_fifo_rx) = inst sync_fifo::<uint<8>, 8>(clk: clk, rst: rst);
-
-    decl next_tx_avm_state;
-
-    reg(clk) tx_avm_state: TxAVMState reset(rst: TxAVMState::TxAVMIdle) = next_tx_avm_state;
-
-    let next_tx_avm_state = match tx_avm_state {
-        TxAVMState::TxAVMIdle => {
-            if tx_byte_write {
-                if !tx_fifo_tx.full {
-                    TxAVMState::TxAVMWrite
-                } else {
-                    TxAVMState::TxAVMFull
-                }
-            } else {
-                TxAVMState::TxAVMIdle
-            }
-        },
-        TxAVMState::TxAVMWrite => {
-            TxAVMState::TxAVMIdle
-        },
-        TxAVMState::TxAVMFull => {
-            if !tx_fifo_tx.full {
-                TxAVMState::TxAVMWrite
-            } else {
-                TxAVMState::TxAVMFull
-            }
-        }
+    decl next_rx_overrun;
+    reg(clk) rx_overrun: bool reset(rst: false) = next_rx_overrun;
+    // A simultaneous new error wins over a W1C clear so events are not lost.
+    let next_rx_overrun = if rx_overrun_event {
+        true
+    } else if clear_overrun {
+        false
+    } else {
+        rx_overrun
     };
 
-    // In TxAVMIdle, a valid THR write drives s_waitrequest high in the same
-    // cycle as s_write and moves to TxAVMWrite. In TxAVMWrite, s_waitrequest
-    // is low and the held s_writedata is sampled into the FIFO on the clock
-    // edge where waitrequest drops, then the state returns to Idle.
-    // TxAVMFull keeps waitrequest high until the FIFO has space.
-    let tx_waitrequest = match next_tx_avm_state {
-        TxAVMState::TxAVMIdle => false,
-        TxAVMState::TxAVMWrite => true,
-        TxAVMState::TxAVMFull => true,
+    decl next_frame_error;
+    reg(clk) frame_error: bool reset(rst: false) = next_frame_error;
+    let next_frame_error = if rx_frame_error_event {
+        true
+    } else if clear_frame_error {
+        false
+    } else {
+        frame_error
     };
 
-    set tx_fifo_tx.push = match tx_avm_state {
-        TxAVMState::TxAVMWrite => Option::Some(tx_write_byte),
-        _ => Option::None,
-    };
-
-    // --- TX path --------------------------------------------------
-    // Idle -> start -> 8 data bits (LSB first) -> stop; load THR on an
-    // accepted write to offset 0x00; drive THRE in LSR from the shifter.
-    decl next_tx_state;
-    decl next_tx_shift;
-
-    reg(clk) tx_state: TxState reset(rst: TxState::TxIdle) = next_tx_state;
-    reg(clk) tx_shift: uint<8> reset(rst: 0u8) = next_tx_shift;
-
-    decl tx_bit_done;
-    reg(clk) tx_count: uint<32> reset(rst: 0u32) = match tx_state {
-        TxState::TxIdle => 0u32,
-        _ => if tx_bit_done { 0u32 } else { trunc(tx_count + 1u32) },
-    };
-    let tx_bit_done = trunc(tx_count + 1u32) >= clocks_per_bit;
-
-    reg(clk) tx_bit: uint<3> reset(rst: 0u3) = match tx_state {
-        TxState::TxData => if tx_bit_done { trunc(tx_bit + 1u3) } else { tx_bit },
-        _ => 0u3,
-    };
-
-    let (next_tx_state, next_tx_shift) = match tx_state {
-        TxState::TxIdle => match tx_fifo_rx.head {
-            Option::Some(byte) => (TxState::TxStart, byte),
-            Option::None => (TxState::TxIdle, tx_shift),
-        },
-        TxState::TxStart => (
-            if tx_bit_done { TxState::TxData } else { TxState::TxStart },
-            tx_shift,
-        ),
-        TxState::TxData => (
-            if tx_bit_done && tx_bit == 7u3 { TxState::TxStop } else { TxState::TxData },
-            if tx_bit_done { tx_shift >> 1u8 } else { tx_shift },
-        ),
-        TxState::TxStop => (
-            if tx_bit_done { TxState::TxIdle } else { TxState::TxStop },
-            tx_shift,
-        ),
-    };
-
-    set tx_fifo_rx.pop = match tx_state {
-        TxState::TxIdle => match tx_fifo_rx.head {
-            Option::Some(_) => true,
-            Option::None => false,
-        },
+    // --- Status, pending, and Avalon read/data path --------------------
+    let rx_ready = !rx_pop.empty;
+    let tx_space = !tx_push.full;
+    let tx_serializer_idle = match tx_state {
+        TxState::TxIdle => true,
         _ => false,
     };
+    let tx_idle = tx_pop.empty && tx_serializer_idle;
 
-    // registered, so the pin doesn't glitch
-    reg(clk) tx_out: bool reset(rst: true) = match tx_state {
-        TxState::TxStart => false,
-        TxState::TxData => (tx_shift & 1u8) == 1u8,
-        _ => true,
+    let status_value: uint<64> =
+        (if rx_ready { 0x01u64 } else { 0u64 })
+        | (if tx_space { 0x02u64 } else { 0u64 })
+        | (if tx_idle { 0x04u64 } else { 0u64 })
+        | (if rx_overrun { 0x08u64 } else { 0u64 })
+        | (if frame_error { 0x10u64 } else { 0u64 });
+
+    let irq_pending_value: uint<64> =
+        (if rx_ready { 0x01u64 } else { 0u64 })
+        | (if rx_overrun { 0x02u64 } else { 0u64 })
+        | (if frame_error { 0x04u64 } else { 0u64 });
+
+    let rx_head_byte: uint<8> = match rx_pop.head {
+        Option::Some(byte) => byte,
+        Option::None => 0u8,
+    };
+    let rx_read_mux: uint<64> = if is_data {
+        zext(rx_head_byte)
+    } else if is_status {
+        status_value
+    } else if is_irq_enable {
+        zext(irq_enable)
+    } else if is_irq_pending {
+        irq_pending_value
+    } else {
+        0u64
     };
 
-    set tx = tx_out;
+    // Reads never stall and complete on the acceptance edge: the core
+    // memory adapter accepts latency 0 via readdatavalid on the same edge.
+    let read_now = !rst && s_read;
+    let read_lane0 = read_now && lane0_enabled;
+    set s_readdata = if read_lane0 { rx_read_mux } else { 0u64 };
+    set s_readdatavalid = read_now;
 
-    /*
-    * Our core only does one avalon memory request/operation at a time,
-    * so there won't be simultaneous reads and writes.
-    *
-    * We just OR the waitrequest signals from the RX and TX paths
-    * to set the avalon `s_waitrequest`
-    */
+    // Reading DATA lane 0 pops one RX byte only when the FIFO is non-empty.
+    // An empty read returns zero (rx_head_byte) and leaves the FIFO alone.
+    set rx_pop.pop = read_lane0 && is_data && rx_ready;
 
-    set s_waitrequest = rst || tx_waitrequest || rx_waitrequest;
+    // --- Avalon TX write path ------------------------------------------
+    let tx_write_request = write_lane0 && is_data;
+    // Backpressure only when the TX FIFO is full; all other writes complete
+    // immediately.  During reset no command is accepted.
+    set s_waitrequest = rst || (tx_write_request && tx_push.full);
+    set tx_push.push = if tx_write_request && !tx_push.full {
+        Option::Some(trunc(s_writedata))
+    } else {
+        Option::None
+    };
 
-    // --- TODO: interrupt ------------------------------------------------
-    // irq_uart is an active-high level from the enabled pending condition;
-    // assumed clear is an RBR read.
-
-    set irq_uart = false;
+    // --- Interrupt output ----------------------------------------------
+    let irq_enable_rx = (irq_enable & 0x01u3) != 0u3;
+    let irq_enable_overrun = (irq_enable & 0x02u3) != 0u3;
+    let irq_enable_frame = (irq_enable & 0x04u3) != 0u3;
+    set irq_uart = !rst && (
+        (irq_enable_rx && rx_ready)
+        || (irq_enable_overrun && rx_overrun)
+        || (irq_enable_frame && frame_error)
+    );
 }
