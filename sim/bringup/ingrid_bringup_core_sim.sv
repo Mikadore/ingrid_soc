@@ -45,9 +45,9 @@ module ingrid_bringup_core_sim (
         .clk               (clk40),
         .rst               (base_reset),
         .core_release      (core_release),
-        // No peripheral interrupts in this bring-up-only top; the mailbox is
-        // exercised by the separate boot-slice simulation.
-        .irq               (1'b0),
+        // No peripheral interrupts in this bring-up-only top; the mailbox
+        // and UART vector is exercised by the separate boot-slice simulation.
+        .irq_external      (2'b00),
         .irq_timer         (1'b0),
         .avm_waitrequest   (avm_waitrequest),
         .avm_readdata      (avm_readdata),

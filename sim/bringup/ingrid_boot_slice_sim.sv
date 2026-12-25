@@ -4,11 +4,15 @@
 // mailbox view, and the bring-up slave exported to Cocotb.
 //
 // The Cocotb bench models the shared RAM behind `avm`, decodes the mailbox
-// window at INGRID_MAILBOX_BASE (0x20000), and bridges core-domain commands
-// to the mailbox's 50 MHz s0 port the way Platform Designer's handshake
-// crossing does (waitrequest until the destination-side transaction
-// completes).  The mailbox IRQ crosses to the core through the wrapper's
-// two-flop synchronizer, exactly as on hardware.
+// window at INGRID_MAILBOX_BASE (0x20000), the UART window at
+// INGRID_UART_BASE (0x20100), and bridges core-domain commands to the
+// mailbox's 50 MHz s0 port the way Platform Designer's handshake crossing
+// does (waitrequest until the destination-side transaction completes) and to
+// the real UART Avalon-MM slave.  The mailbox IRQ crosses 50 -> 40 MHz
+// through a simulation model of the Platform Designer IRQ clock crosser (the
+// single CDC owner); the UART IRQ is already in the 40 MHz core clock
+// domain.  Both feed the wrapper's 2-bit external interrupt vector, reduced
+// to the core's scalar irq_external.
 //
 // clk40 and clk50 are independent clocks; base_reset is asserted for both
 // domains and deasserted by the bench.
@@ -52,8 +56,23 @@ module ingrid_boot_slice_sim (
     input  logic [3:0]  mbox_byteenable,
     output logic [31:0] mbox_readdata,
 
-    // Observation: pre-synchronizer mailbox IRQ level.
+    // UART Avalon-MM slave (bench bridges core commands in the UART window).
+    input  logic [31:0] uart_s_address,
+    input  logic        uart_s_read,
+    input  logic        uart_s_write,
+    input  logic [63:0] uart_s_writedata,
+    input  logic [7:0]  uart_s_byteenable,
+    output logic        uart_s_waitrequest,
+    output logic [63:0] uart_s_readdata,
+    output logic        uart_s_readdatavalid,
+    input  logic        uart_rx,
+    output logic        uart_tx,
+    output logic        uart_irq,
+
+    // Observation: pre-synchronizer mailbox IRQ level and the reduced QSys
+    // interrupt vector {UART (bit1), mailbox crosser (bit0)}.
     output logic        mailbox_irq,
+    output logic [1:0]  irq_external_vector,
 
     // Architectural register observation (payload evidence).
     input  logic [4:0]  dbg_addr,
@@ -65,14 +84,29 @@ module ingrid_boot_slice_sim (
     logic [2:0]  core_halt_reason;
     logic [63:0] core_halt_pc;
     logic        mbox_irq;
+    logic [2:0]  mbox_irq_sync_pipe;
+    logic        mbox_irq_sync;
 
     assign mailbox_irq = mbox_irq;
+    assign irq_external_vector = {uart_irq, mbox_irq_sync};
+
+    // Model of the Platform Designer altera_irq_clock_crosser (50 -> 40 MHz)
+    // used only for the mailbox interrupt; the QSys vector maps UART to bit1
+    // and the mailbox crosser output to bit0.
+    always_ff @(posedge clk40) begin
+        if (base_reset) begin
+            mbox_irq_sync_pipe <= 3'b000;
+        end else begin
+            mbox_irq_sync_pipe <= {mbox_irq_sync_pipe[1:0], mbox_irq};
+        end
+    end
+    assign mbox_irq_sync = mbox_irq_sync_pipe[2];
 
     ingrid_spade_core_wrapper u_wrapper (
         .clk               (clk40),
         .rst               (base_reset),
         .core_release      (core_release),
-        .irq               (mbox_irq),
+        .irq_external      (irq_external_vector),
         .irq_timer         (1'b0),
         .avm_waitrequest   (avm_waitrequest),
         .avm_readdata      (avm_readdata),
@@ -104,6 +138,22 @@ module ingrid_boot_slice_sim (
         .s0_writedata  (bu_writedata),
         .s0_byteenable (bu_byteenable),
         .s0_readdata   (bu_readdata)
+    );
+
+    ingrid_uart_wrapper u_uart (
+        .clk             (clk40),
+        .reset           (base_reset),
+        .s_address       (uart_s_address),
+        .s_read          (uart_s_read),
+        .s_write         (uart_s_write),
+        .s_writedata     (uart_s_writedata),
+        .s_byteenable    (uart_s_byteenable),
+        .s_readdata      (uart_s_readdata),
+        .s_waitrequest   (uart_s_waitrequest),
+        .s_readdatavalid (uart_s_readdatavalid),
+        .tx              (uart_tx),
+        .rx              (uart_rx),
+        .irq             (uart_irq)
     );
 
     ingrid_mailbox u_mailbox (

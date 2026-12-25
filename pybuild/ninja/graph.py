@@ -1248,6 +1248,7 @@ def _tests(
         _P("build/generated/ingrid_platform.rs"),
         _P("build/generated/ingrid_platform.zig"),
         _P("build/generated/ingrid_mbox_map_pkg.sv"),
+        _P("build/generated/ingrid_uart_map_pkg.sv"),
         _P("build/generated/ingrid_platform.json"),
     )
     generated_map_outputs = (map_sv, map_header, *platform_outputs)

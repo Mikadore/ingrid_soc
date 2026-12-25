@@ -4,8 +4,10 @@
 # Two Avalon-MM slave views over one 50 MHz register file:
 #   s0 -- core view:   64-bit data, WORDS addressing, 32 words (256 B span)
 #   s1 -- HPS view:    32-bit data, SYMBOLS addressing, 256 B span
-# The level `irq` output is the sticky PENDING flag; the core wrapper
-# synchronizes it into the 40 MHz core clock domain.
+# The level `irq` output is the sticky PENDING flag exposed as an Avalon
+# interrupt sender in the 50 MHz clk_0 domain. Platform Designer's interrupt
+# clock crosser is the single CDC owner into the 40 MHz core clock domain
+# (the core wrapper does not add another synchronizer).
 #
 # The register offsets are imported by the RTL from the generated package
 # `ingrid_mbox_map_pkg.sv` (rendered by pybuild.mapgen from build.py), which
@@ -76,8 +78,10 @@ proc elaborate {} {
     add_interface_port s1 s1_byteenable byteenable Input 4
     add_interface_port s1 s1_readdata readdata Output 32
 
-    # Level IRQ to the core wrapper (synchronized there).
-    add_interface irq conduit end
+    # Active-high level interrupt sender (sticky PENDING) in the clk_0 domain.
+    add_interface irq interrupt end
+    set_interface_property irq associatedClock clk
+    set_interface_property irq associatedReset reset
     set_interface_property irq ENABLED true
     add_interface_port irq irq irq Output 1
 }

@@ -33,7 +33,12 @@ Terasic DE10-Nano (Cyclone V SoC, 5CSEBA6U23I7).
   documents the greenfield `sw/rust-payload/` target/toolchain setup
   (custom RV64I-only target, pinned nightly + `rust-src`, `build-std`,
   final-instruction audit), startup/linker/panic/memory-init behavior,
-  simulation evidence, and UART console next steps.
+  simulation evidence, and UART console integration.
+- [Fabric Avalon-MM UART and combined IRQ contract](docs/23-uart.md)
+  documents the non-16550 register map/FIFOs/fixed baud, the QSys UART
+  component and 50→40 MHz IRQ clock-crosser integration, the combined
+  `irq_external` source handling, and the verified DE10-Nano JP7 header
+  wiring for an external 3.3 V USB-UART adapter.
 - [HPS userspace component](hps/README.md) documents the Zig UIO library/CLI,
   GHRD shared BRAM binding, mailbox/boot commands, and manual board-test
   steps.

@@ -1,99 +1,133 @@
-"""Confirmed UART contract + explicit assumptions for the cocotb suite.
+"""UART register/serial contract and bench helpers (``src/uart.spade``).
 
-The contract shape was confirmed by the user; see ``sim/uart/README.md`` for
-the proposal and its provenance.  The UART RTL is still being brought up in
-``src/uart.spade``; the assumptions below follow the RTL decisions made so
-far (8-entry TX FIFO, fixed divisor 22, byte-lane-0 THR writes).  No item
-here is a claim about implemented behavior.
+The final non-16550 contract is defined in this module and is exercised by
+``sim/test/test_uart_avmm.py`` against the generated ``ingrid_uart`` entity.
 
-``CONTRACT`` holds the confirmed choices.  ``ASSUMPTIONS`` holds the details
-the proposal left to be stated; each is a deliberate test choice that must be
-checked against the RTL when it lands.  Nothing is silently implied.
+Register map (byte-addressed on an 8-byte aligned grid; all registers use
+byte lane 0, wider accesses complete normally with ignored lanes reading 0):
+
+* ``0x00 DATA`` -- write: enqueue lane-0 byte in the 8-entry TX FIFO;
+  read: dequeue one RX byte (empty read returns 0 and pops nothing).
+* ``0x08 STATUS`` -- RO: bit0 RX_READY, bit1 TX_SPACE, bit2 TX_IDLE,
+  bit3 sticky RX_OVERRUN, bit4 sticky FRAME_ERROR.
+* ``0x10 IRQ_ENABLE`` -- R/W bits 0..2 (RX-not-empty, RX-overrun,
+  frame-error).
+* ``0x18 IRQ_PENDING`` -- RO, same conditions as bits 0..2.
+* ``0x20 IRQ_CLEAR`` -- W1C for the sticky error bits 1/2 only; bit0 is
+  ignored (RX-not-empty is a FIFO level).
+
+``irq_uart`` is the active-high level ``|(IRQ_ENABLE & IRQ_PENDING)``.
+Serial format is fixed 8N1, LSB first, idle high, at a fixed divisor of 22
+with 16x RX oversampling (352 clocks per bit at 40 MHz, ~113636 baud).
 """
 
 from __future__ import annotations
 
-from cocotb.triggers import RisingEdge, Timer
-from cocotb.utils import get_sim_time
+from cocotb.triggers import FallingEdge, RisingEdge, Timer
 
 
 CONTRACT = {
-    # Top / clock / reset (confirmed proposal).
     "top": "ingrid_uart",
     "clock_mhz": 40,
     "clock_period_ns": 25,
     "reset": "rst",
     "reset_active_high": True,
-    # Avalon slave signal names and width (confirmed proposal).
     "avmm_prefix": "s",
     "data_width": 64,
     "byte_lanes": 8,
-    "read_latency_cycles": (0, 1),
-    "simultaneous_read_write": "unsupported",
-    # Registers (confirmed 16550-style layout).
-    "THR": 0x00,  # write
-    "RBR": 0x00,  # read
-    "DLL": 0x00,  # DLAB = 1
-    "IER": 0x01,
-    "DLH": 0x01,  # DLAB = 1
-    "FCR": 0x02,  # write
-    "LCR": 0x03,
-    "LSR": 0x05,
-    "DLAB_BIT": 0x80,
-    # Status bits and serial format (confirmed proposal).
-    "LSR_DR": 0x01,
-    "LSR_THRE": 0x20,
-    "format_8n1": 0x03,
+    "read_latency_cycles": 0,
+    "registers": {
+        "DATA": 0x00,
+        "STATUS": 0x08,
+        "IRQ_ENABLE": 0x10,
+        "IRQ_PENDING": 0x18,
+        "IRQ_CLEAR": 0x20,
+    },
+    "status_bits": {
+        "RX_READY": 0x01,
+        "TX_SPACE": 0x02,
+        "TX_IDLE": 0x04,
+        "RX_OVERRUN": 0x08,
+        "FRAME_ERROR": 0x10,
+    },
+    "irq_bits": {
+        "RX_READY": 0x01,
+        "RX_OVERRUN": 0x02,
+        "FRAME_ERROR": 0x04,
+    },
+    "status_reset": 0x06,
+    "divisor": 22,
+    "oversample": 16,
+    "fifo_depth": 8,
+    "format": "8n1",
     "bit_order": "lsb-first",
     "start_bit": 0,
     "stop_bit": 1,
     "idle_tx": 1,
-    # Serial pin names.
     "tx_pin": "tx",
     "rx_pin": "rx",
-}
-
-# Details not fixed by the confirmed proposal.  Every one of these must be
-# verified against the UART RTL before the gated tests are enabled.
-ASSUMPTIONS = {
-    "register_reset_values": "all registers reset to 0x00; LSR resets to 0x20 (THRE set, DR clear)",
-    "unsupported_access": "write ignored, read returns 0 for addresses >= 0x08 or byteenable outside the single selected lane",
-    "baud_formula": "16x oversampling; one baud tick per `divisor` clock cycles; bit period = 16 * divisor clock cycles",
-    "divisor_example": 22,  # current RTL reset value: 40 MHz / (16 * 22) = ~113636 baud
-    "fifo_depth": 8,  # TX FIFO depth in src/uart.spade
-    "back_to_back_write": "THR byte writes are queued in the 8-entry TX FIFO while space remains; s_waitrequest holds the write when the FIFO is full",
-    "thr_write_lane": "THR is byte lane 0 at local address 0x00; a core SB store drives s_byteenable == 0x01 and s_writedata[7:0]",
-    "write_handshake": "s_waitrequest is high in the s_write request cycle; the held byte is sampled on the next edge when s_waitrequest is low",
     "irq_pin": "irq_uart",
-    "irq_level": "active high, level, asserted while the enabled RX condition is pending",
-    "irq_clear": "reading RBR clears the RX interrupt",
-    "irq_to_core": "feeds irq_external",
-    "reset_during_tx": "TX returns to the idle level and LSR returns to its reset value",
 }
 
-UART_RTL_AVAILABLE = False  # flip to True once the UART RTL is wired into a fileset
+# Additional fixed implementation details; these are pinned by explicit
+# assertions rather than left as open assumptions.
+ASSUMPTIONS = {
+    "register_reset_values": (
+        "STATUS resets to 0x06 (TX_SPACE|TX_IDLE); IRQ_ENABLE=0; "
+        "IRQ_PENDING=0; DATA reads 0 when empty"
+    ),
+    "lane_semantics": (
+        "only lane 0 (byteenable bit 0) participates in register reads and "
+        "writes; other lanes read zero and writes with lane 0 disabled are "
+        "ignored"
+    ),
+    "write_handshake": (
+        "s_waitrequest is high while reset is asserted or while a DATA lane-0 "
+        "write targets a full TX FIFO; the bundle is held until accepted"
+    ),
+    "read_handshake": (
+        "reads never stall and complete on the acceptance edge with "
+        "s_readdatavalid; data is valid for that edge"
+    ),
+    "baud_formula": (
+        "16x RX oversampling; bit period = 16 * 22 = 352 clocks at 40 MHz "
+        "(~113636 baud); divisor is fixed and has no software register"
+    ),
+    "fifo_depth": 8,
+    "tx_backpressure": "DATA writes waitrequest-stall only when the TX FIFO is full",
+    "empty_rx_read": "reading DATA with the RX FIFO empty returns 0 and pops nothing",
+    "overrun": "a byte received while the RX FIFO is full sets sticky RX_OVERRUN and is discarded",
+    "frame_error": "a malformed stop bit sets sticky FRAME_ERROR and discards the byte",
+    "irq": "active-high level |(IRQ_ENABLE & IRQ_PENDING); synchronous reset deasserts",
+    "irq_clear": "IRQ_CLEAR clears only sticky error bits 1/2; new error wins over simultaneous clear",
+    "reset_during_tx": "reset returns TX idle high, clears FIFOs and sticky errors, and clears IRQ_ENABLE",
+}
+
+UART_RTL_AVAILABLE = True
 
 
-def bit_period_ns(divisor: int, clock_period_ns: int = 25) -> float:
-    """Bit time from the assumed 16x oversampling formula."""
-    return 16 * int(divisor) * float(clock_period_ns)
+def bit_period_ns(
+    divisor: int = CONTRACT["divisor"],
+    clock_period_ns: float = CONTRACT["clock_period_ns"],
+) -> float:
+    """One 8N1 bit period from the fixed 16x oversampling formula."""
+    return CONTRACT["oversample"] * int(divisor) * float(clock_period_ns)
 
 
-async def sample_at(ns: float) -> None:
-    """Wait until an absolute simulation time (nanoseconds)."""
-    now = float(get_sim_time(units="ns"))
-    if ns > now:
-        await Timer(ns - now, unit="ns")
+async def sample_tx_byte(
+    dut,
+    tx,
+    byte: int,
+    divisor: int = CONTRACT["divisor"],
+    timeout_cycles: int = 8192,
+):
+    """Sample one framed byte on TX at ideal bit centers.
 
-
-async def sample_tx_byte(dut, tx, byte: int, divisor: int, timeout_cycles: int = 4096):
-    """Sample a framed byte on the TX pin at ideal bit centers.
-
-    Returns nothing; raises on a framing error.  The start bit is detected
-    at a rising clock edge, then centers are computed from the baud divisor,
-    so no fixed wall-clock delay is assumed.
+    Waits for the start bit (a low level at a rising clock edge), then
+    samples the eight LSB-first data bits and the stop bit at bit centers.
+    Returns nothing; raises AssertionError on a framing error.
     """
-    period = bit_period_ns(divisor)
+    period_ns = int(round(bit_period_ns(divisor)))
     for _ in range(timeout_cycles):
         await RisingEdge(dut.clk)
         if int(tx.value) == CONTRACT["start_bit"]:
@@ -101,11 +135,12 @@ async def sample_tx_byte(dut, tx, byte: int, divisor: int, timeout_cycles: int =
     else:
         raise AssertionError("TX start bit was never observed")
 
-    t_start = float(get_sim_time(units="ns"))
-    samples = []
-    # 8 data bits, LSB first, then the stop bit.
-    for index in range(9):
-        await sample_at(t_start + (index + 0.5) * period)
+    # The detection edge lies within one clock of the start-bit transition;
+    # the first data bit center is 1.5 bit periods after that transition.
+    await Timer((3 * period_ns) // 2, unit="ns")
+    samples = [int(tx.value)]
+    for _ in range(8):
+        await Timer(period_ns, unit="ns")
         samples.append(int(tx.value))
     expected = [(byte >> i) & 1 for i in range(8)] + [CONTRACT["stop_bit"]]
     assert samples == expected, (
@@ -113,19 +148,37 @@ async def sample_tx_byte(dut, tx, byte: int, divisor: int, timeout_cycles: int =
     )
 
 
-async def drive_rx_byte(dut, rx, byte: int, divisor: int) -> None:
-    """Drive one 8N1 frame on the RX pin at the configured baud.
+async def drive_rx_byte(
+    dut,
+    rx,
+    byte: int,
+    divisor: int = CONTRACT["divisor"],
+    *,
+    stop_bit: int = CONTRACT["stop_bit"],
+    malformed_stop: bool = False,
+) -> None:
+    """Drive one 8N1 frame on RX at the fixed baud rate.
 
-    Transitions are placed on falling clock edges with a small offset so the
-    UART samples each bit at a stable level.
+    ``malformed_stop=True`` drives a low stop bit just past the receiver's
+    stop-bit sample point and then returns the line high before the next bit
+    boundary, so a frame error is recorded without forging a new start bit.
     """
     period = bit_period_ns(divisor)
-    bits = [CONTRACT["start_bit"]] + [(byte >> i) & 1 for i in range(8)] + [CONTRACT["stop_bit"]]
-    from cocotb.triggers import FallingEdge
-
+    data_bits = [(byte >> i) & 1 for i in range(8)]
     await FallingEdge(dut.clk)
     await Timer(1, unit="ns")
-    for bit in bits:
+    rx.value = CONTRACT["start_bit"]
+    await Timer(period, unit="ns")
+    for bit in data_bits:
         rx.value = bit
         await Timer(period, unit="ns")
-    rx.value = CONTRACT["idle_tx"]
+    rx.value = stop_bit
+    period_ns = int(round(period))
+    if malformed_stop:
+        # Stop sample is at the bit middle; release shortly after it.
+        await Timer((3 * period_ns) // 4, unit="ns")
+        rx.value = CONTRACT["idle_tx"]
+        await Timer(period_ns // 4, unit="ns")
+    else:
+        await Timer(period_ns, unit="ns")
+        rx.value = CONTRACT["idle_tx"] if stop_bit == CONTRACT["stop_bit"] else stop_bit

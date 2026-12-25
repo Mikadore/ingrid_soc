@@ -1,0 +1,50 @@
+// Platform Designer wrapper for the generated Spade UART entity.
+//
+// The generated entity `ingrid_uart` is emitted by Swim into the shared
+// Spade HDL compiled in the Platform Designer system.  This wrapper only
+// adapts Platform Designer's port names (`reset`, `irq_sender` -> RTL
+// `rst`, `irq_uart`) and keeps the RTL unchanged.
+`default_nettype none
+
+module ingrid_uart_wrapper (
+    input  wire logic        clk,
+    input  wire logic        reset,
+
+    // Core-side Avalon-MM slave: 64-bit data, byte address, 8 byte lanes.
+    input  wire logic [31:0] s_address,
+    input  wire logic        s_read,
+    input  wire logic        s_write,
+    input  wire logic [63:0] s_writedata,
+    input  wire logic [7:0]  s_byteenable,
+    output logic [63:0]      s_readdata,
+    output logic             s_waitrequest,
+    output logic             s_readdatavalid,
+
+    // Serial pins.
+    output logic             tx,
+    input  wire logic        rx,
+
+    // Active-high level interrupt to the core interrupt receiver vector.
+    output logic             irq
+);
+
+    ingrid_uart u_ingrid_uart (
+        .clk             (clk),
+        .rst             (reset),
+        .s_address       (s_address),
+        .s_read          (s_read),
+        .s_write         (s_write),
+        .s_writedata     (s_writedata),
+        .s_byteenable    (s_byteenable),
+        .s_waitrequest   (s_waitrequest),
+        .s_readdata      (s_readdata),
+        .s_readdatavalid (s_readdatavalid),
+        .tx              (tx),
+        .rx              (rx),
+        .irq_uart        (irq)
+    );
+endmodule
+
+// The Swim-generated spade.sv ends with an active `default_nettype none;
+// reset it after this component wrapper as well (see the core wrapper).
+`default_nettype wire

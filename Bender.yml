@@ -113,6 +113,8 @@ sources:
       - platform/ghrd/ip/ingrid_bringup/ingrid_bringup.sv
       - build/generated/ingrid_mbox_map_pkg.sv
       - platform/ghrd/ip/ingrid_mailbox/ingrid_mailbox.sv
+      - build/generated/ingrid_uart_map_pkg.sv
+      - platform/ghrd/ip/ingrid_uart/ingrid_uart_wrapper.sv
       - sim/bringup/ingrid_boot_slice_sim.sv
 
   - target: rv64_core

@@ -59,6 +59,9 @@ HANDOFF = PLATFORM["handoff"]
 RESULT = PLATFORM["result"]
 MAILBOX_BASE = PLATFORM["mailbox"]["core_base"]
 MBOX = PLATFORM["mailbox"]["registers"]
+UART_BASE = PLATFORM["uart"]["core_base"]
+UART_SPAN = PLATFORM["uart"]["core_span"]
+UART_REGS = PLATFORM["uart"]["registers"]
 REASONS = PLATFORM["reasons"]
 
 RESULT_NONE = 0
@@ -117,7 +120,7 @@ class ByteMemory:
 
 
 class BootResponder:
-    """Core-domain Avalon model: RAM at 0, mailbox bridge at 0x20000."""
+    """Core-domain Avalon model: RAM at 0, mailbox at 0x20000, UART at 0x20100."""
 
     def __init__(self, dut):
         self.dut = dut
@@ -126,6 +129,9 @@ class BootResponder:
         self.writes = []
         self.pending_read = None
         self.mbox_commands = []
+        self.uart_commands = []
+        self._mbox_idle()
+        self._uart_idle()
         cocotb.start_soon(self.run())
 
     def _mbox_idle(self) -> None:
@@ -135,6 +141,45 @@ class BootResponder:
         d.mbox_s0_write.value = 0
         d.mbox_s0_writedata.value = 0
         d.mbox_s0_byteenable.value = 0
+
+    def _uart_idle(self) -> None:
+        d = self.dut
+        d.uart_s_address.value = 0
+        d.uart_s_read.value = 0
+        d.uart_s_write.value = 0
+        d.uart_s_writedata.value = 0
+        d.uart_s_byteenable.value = 0
+
+    async def _uart_transaction(self, address, is_read, is_write, byteenable, writedata):
+        """Bridge one core command to the real 40 MHz UART Avalon slave.
+
+        Waitrequest stalls the core while the UART TX FIFO is full; reads are
+        captured at the acceptance edge and returned on the following cycle,
+        matching the core's response contract.
+        """
+        d = self.dut
+        offset = address - UART_BASE
+        assert 0 <= offset < UART_SPAN, f"UART command outside window: {address:#x}"
+        assert offset % 8 == 0, f"UART command at unaligned offset {offset:#x}"
+        d.uart_s_address.value = offset
+        d.uart_s_writedata.value = writedata
+        d.uart_s_byteenable.value = byteenable
+        d.uart_s_read.value = 1 if is_read else 0
+        d.uart_s_write.value = 1 if is_write else 0
+        await Timer(1, unit="ns")
+        d.avm_waitrequest.value = int(d.uart_s_waitrequest.value)
+        while int(d.uart_s_waitrequest.value):
+            await RisingEdge(d.clk40)
+            await Timer(1, unit="ns")
+            d.avm_waitrequest.value = int(d.uart_s_waitrequest.value)
+        read_data = int(d.uart_s_readdata.value) if is_read else 0
+        await RisingEdge(d.clk40)
+        await FallingEdge(d.clk40)
+        self._uart_idle()
+        d.avm_waitrequest.value = 0
+        self.uart_commands.append((offset, is_read, is_write, byteenable, writedata))
+        if is_read:
+            self.pending_read = read_data
 
     async def _mbox_transaction(self, address, is_read, is_write, byteenable, writedata):
         """One core-visible command bridged to the mailbox's 50 MHz s0 port.
@@ -190,8 +235,13 @@ class BootResponder:
             assert address is not None and byteenable is not None and writedata is not None
             self.commands.append((address, read, write, byteenable, writedata))
             assert address % 8 == 0, f"core issued unaligned word address {address:#x}"
-            if address >= MAILBOX_BASE:
+            if MAILBOX_BASE <= address < MAILBOX_BASE + PLATFORM["mailbox"]["core_span"]:
                 await self._mbox_transaction(
+                    address, read, write, byteenable, writedata
+                )
+                continue
+            if UART_BASE <= address < UART_BASE + UART_SPAN:
+                await self._uart_transaction(
                     address, read, write, byteenable, writedata
                 )
                 continue
@@ -260,6 +310,7 @@ class BootSliceBench:
         dut.clk40.value = 0
         dut.base_reset.value = 1
         dut.dbg_addr.value = 0
+        dut.uart_rx.value = 1
         self.responder = BootResponder(dut)
         self.bringup = RegisterBus(dut, "bu")
         self.mbox = RegisterBus(dut, "mbox")

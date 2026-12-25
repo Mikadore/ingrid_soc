@@ -3,9 +3,10 @@
 // Handoff (docs/19 section 6.4): pc = validated ENTRY_PC (0x8000 here),
 // sp = BOOT_STACK_TOP (0x4000), a0 = HANDOFF_BASE, a1 = MAILBOX_BASE,
 // mstatus.MIE = 0. The Rust entry receives a0/a1 as its first two C-ABI
-// arguments; this demo ignores the mailbox and writes liveness evidence in
-// the example RESULT area convention: INGRID_RESULT_MAGIC at +0 and an
-// advancing 64-bit counter at +8.
+// arguments; this demo ignores the mailbox, initializes the fabric UART via
+// the generated map constants, prints a short boot message over the polled
+// console, and writes liveness evidence in the example RESULT area
+// convention: INGRID_RESULT_MAGIC at +0 and an advancing 64-bit counter at +8.
 //
 // Hard rules (docs/19): never return, never enable interrupts or enter the
 // bootloader trap path, and never exceed the payload region.
@@ -13,10 +14,12 @@
 #![no_std]
 #![no_main]
 
+mod console;
 #[path = "../../../build/generated/ingrid_platform.rs"]
 mod platform;
 mod panic;
 mod startup;
+mod uart_irq;
 
 use core::ptr::{addr_of_mut, read_volatile, write_volatile};
 
@@ -37,9 +40,19 @@ pub unsafe extern "C" fn rust_entry(
         (platform::RESULT_BASE + platform::RESULT_COUNTER_OFFSET) as *mut u64;
     let bss_counter = addr_of_mut!(COUNTER);
 
+    // Polled fabric-UART boot console (fixed 8N1, register map from the
+    // generated platform view). Keep interrupts disabled in this demo.
+    console::init();
+    console::write_str("INGRID\r\n");
+
     unsafe {
         write_volatile(result_magic, platform::RESULT_MAGIC);
+    }
+    // RX-not-empty echo demo runs under a payload-installed M-mode handler
+    // after the polled boot message and result magic are published.
+    uart_irq::enable_rx_irq();
 
+    unsafe {
         let mut counter = read_volatile(bss_counter);
         loop {
             counter = counter.wrapping_add(1);

@@ -33,8 +33,9 @@
 //     when it does, writedata[1] clears OVERRUN and writedata[2] clears
 //     ACK_ERROR.  A write with byteenable == 0 is ignored everywhere.
 //
-// `irq` is the level PENDING flag (combinational, not a pulse); the core
-// wrapper synchronizes it into the core clock domain.
+// `irq` is the level PENDING flag (combinational, not a pulse), exposed as
+// an Avalon interrupt sender in the 50 MHz clk_0 domain; the Platform
+// Designer interrupt clock crosser moves it into the 40 MHz core domain.
 //
 // Register offsets are imported from the generated package
 // `ingrid_mbox_map_pkg.sv` (rendered by pybuild.mapgen from build.py) --

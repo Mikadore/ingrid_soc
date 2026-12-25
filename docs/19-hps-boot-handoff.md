@@ -122,7 +122,7 @@ HANDOFF record (little-endian u64 fields, at `HANDOFF_BASE`, 64 bytes):
 | Component clock/reset | `clk_0` 50 MHz / `clk_0.clk_reset` (single domain) |
 | Core view `s0` | 64-bit data, word-addressed, 16 words, base `0x20000` in the core byte space, shared with `onchip_memory2_0.s2` on the core's single Avalon master |
 | HPS view `s1` | 32-bit data, byte-addressed (`SYMBOLS`), span 0x100, lightweight bridge offset `0x8000` → HPS physical `0xFF208000` |
-| IRQ | level output `irq` = pending, wired by a name-matching conduit to the core component's `irq` input (the `irq_timer` input is present on the component and reserved for a future timer; it is unconnected), synchronized (2FF) into the core clock domain inside the wrapper; delivered as `irq_external` (machine external, cause 11) |
+| IRQ | level output `irq` = pending, exposed as an Avalon interrupt sender in `clk_0` and connected to the core component's 2-bit `irq_external` receiver vector through `mailbox_irq_crosser` (`altera_irq_clock_crosser`, the single 50→40 MHz CDC owner; bit 0). The UART sender shares this vector on bit 1 in the 40 MHz core domain; the wrapper reduces the vector to scalar `irq_external` (machine external, cause 11). The separate `irq_timer` conduit is unconnected (no PLIC) |
 | HPS IRQ | **not implemented**: no `f2h_irq` connection; polling is the contract. Extension point in §11 |
 
 The core's 64-bit view crosses the existing 40 MHz→50 MHz handshake crossing
@@ -174,15 +174,23 @@ edge. Unmapped offsets read 0 and ignore writes.
 
 ### 4.4 IRQ behavior
 
-`irq = PENDING` level in the 50 MHz domain. The wrapper synchronizes it with
-a two-flop chain into the 40 MHz core domain and holds it stable; the core
-samples it only at `FetchRequest`. The core acks by writing `ACK`; the write
-crosses to the mailbox, `PENDING` drops, and the synchronized level drops a
-few core cycles later. Software must tolerate a second, no-op trap entry if
-it re-enables interrupts (MIE via MRET) before the synchronized level has
+`irq = PENDING` level in the 50 MHz domain. It is an Avalon interrupt sender
+feeding the Platform Designer `altera_irq_clock_crosser` instance
+`mailbox_irq_crosser` (the single CDC owner into the 40 MHz core domain, so
+the core wrapper has no second mailbox synchronizer). The crosser output and
+the 40 MHz UART interrupt sender share the core component's 2-bit
+`irq_external` receiver vector, which the wrapper reduces to the core's level
+`irq_external` input; the core samples it only at `FetchRequest`. Firmware
+identifies the source(s) from mailbox `IRQ_STATUS.PENDING` and UART
+`IRQ_PENDING`/`IRQ_ENABLE` and services pending sources until none remain
+(docs/23). The core acks the mailbox by writing `ACK`; the write crosses to
+the mailbox and `PENDING` drops, while the crosser output level drops a few
+core cycles later. Software must tolerate a spurious/second entry if it
+re-enables interrupts (MIE via MRET) before the synchronized level has
 dropped; because the handler's subsequent register read is ordered after its
 own ACK write through the same crossing, the read observes `PENDING == 0` and
-the handler simply returns without re-processing. This is tested (§10).
+the handler returns without re-processing. This is tested (§10 and
+`sim/test/test_ingrid_uart_irq.py`).
 
 ## 5. Core WFI behavior (implemented contract)
 
@@ -388,9 +396,10 @@ Levels are reported separately, never conflated:
    change; the doc lists the exact steps and expected observations.
 
 The GHRD clock-crossing and mailbox CDC constraints are added to the staged
-SDC exactly like the existing bring-up paths (false-path from the mailbox
-clk_0 domain to the wrapper's first synchronizer flop; the synchronized level
-is the only crossing). Nothing relies on an unconstrained CDC.
+SDC: a false path from the 50 MHz `clk_0` domain to the Platform Designer
+`mailbox_irq_crosser` synchronizer registers (the single mailbox CDC owner;
+the old wrapper `irq_meta` path is gone), plus the separate `irq_timer`
+wrapper synchronizer path. Nothing relies on an unconstrained CDC.
 
 ## 9. HPS Zig library contract
 
@@ -437,16 +446,19 @@ is not changed until the contract is updated.
   interfaces.
 - **Timer**: add a separate Avalon-MM component (e.g. `ingrid_timer`) on
   `clk_0` with an HPS view behind `mm_bridge_0` (new connection, new LW
-  offset) and a level `irq` output wired by conduit to the core component's
-  `irq_timer` input (already present in the wrapper, synchronized like the
-  mailbox; currently unused/0). The core supports machine timer interrupts
-  (cause 7, `mie.MTIE`); the bootloader handler must treat non-external
-  interrupts per §6.2. Clock/reset/address/CDC: same pattern as the
-  mailbox; do not share state with the mailbox.
-- **HPS IRQ**: connect `ingrid_mailbox.irq` (interrupt sender) to
-  `hps_0.f2h_irq0` with a free `irqNumber`, then add the `interrupts`
-  property to the DT node using the number verified in the generated
-  `soc_system.sopcinfo`/handoff files. Not done here; polling is verified.
+  offset) and a level `irq` output wired to the core component's separate
+  `irq_timer` conduit (already present in the wrapper with its own
+  synchronizer; currently unconnected/0; the machine timer stays separate
+  from the combined external interrupt vector, no PLIC). The core supports
+  machine timer interrupts (cause 7, `mie.MTIE`); the bootloader handler must
+  treat non-external interrupts per §6.2. Clock/reset/address/CDC: same
+  pattern as the mailbox; do not share state with the mailbox.
+- **HPS IRQ**: connect an interrupt sender (e.g. the mailbox's `irq` or a
+  dedicated HPS sender) to `hps_0.f2h_irq0` with a free `irqNumber`, then add
+  the `interrupts` property to the DT node using the number verified in the
+  generated `soc_system.sopcinfo`/handoff files. The core-side mailbox/UART
+  `irq_external` vector is not an HPS IRQ; HPS notification remains polling
+  only. Not done here; polling is verified.
 
 ## 12. Evidence and status (filled in after implementation)
 

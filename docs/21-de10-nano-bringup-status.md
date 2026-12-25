@@ -3,6 +3,14 @@
 Status date: 2026-12-25. Tree: `master` at
 `19ec5551dce35418ee6b4a72232634c9e91cbb3a`.
 
+> **Later tree note.** The tree also now contains the fabric Avalon-MM
+> UART, combined mailbox+UART external IRQ integration, Rust UART console,
+> and DE10-Nano JP7 header pin constraints documented in
+> [docs/23-uart.md](23-uart.md). Those changes are verified by host tests and
+> Verilator simulation only; no new DE10-Nano programming or board UART
+> observation was performed, and the board results below remain the earlier
+> boot-milestone evidence.
+
 This is the status report for the first DE10-Nano board bring-up of the
 HPS-controlled boot milestone. It includes the earlier delivery evidence in
 [docs/20-hps-boot-evidence.md](20-hps-boot-evidence.md), the board bring-up

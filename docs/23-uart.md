@@ -1,0 +1,153 @@
+# 23 — Fabric Avalon-MM UART, combined IRQ, and DE10-Nano console wiring
+
+This document is the software/hardware contract for the non-16550 fabric
+UART implemented in `src/uart.spade` and integrated into the DE10-Nano
+Platform Designer system (`platform/ghrd/soc_system.qsys`).
+
+## 1. Register map and software contract
+
+The UART is an Avalon-MM slave on the 40 MHz core clock/reset with 64-bit
+data and 8 byte enables, byte-addressed on an 8-byte-aligned grid. All
+registers use byte lane 0; wider accesses complete normally, other lanes
+read zero, and writes with lane 0 disabled are ignored.
+
+| Offset | Register | Access | Reset | Description |
+|---|---|---|---|---|
+| `0x00` | `DATA` | R/W | `0` | Write lane 0: enqueue one TX byte in the depth-8 FIFO. Read lane 0: pop one RX byte; if the RX FIFO is empty the read completes normally, returns `0`, and pops nothing. |
+| `0x08` | `STATUS` | RO | `0x06` | bit0 `RX_READY`, bit1 `TX_SPACE`, bit2 `TX_IDLE`, bit3 sticky `RX_OVERRUN`, bit4 sticky `FRAME_ERROR` |
+| `0x10` | `IRQ_ENABLE` | R/W | `0` | bits 0–2: enable RX-not-empty, RX-overrun, frame-error interrupts |
+| `0x18` | `IRQ_PENDING` | RO | `0` | bits 0–2: same conditions, independent of the enable mask |
+| `0x20` | `IRQ_CLEAR` | W1C | — | bits 1/2 clear sticky RX overrun/frame error; bit 0 is ignored because RX-not-empty is a FIFO level |
+
+`STATUS.TX_SPACE` is `!TX FIFO full`; `TX_IDLE` is `TX FIFO empty &&
+serializer idle`. `RX_OVERRUN` is set and the new byte discarded when a
+byte completes while the depth-8 RX FIFO is full. A low stop bit sets
+`FRAME_ERROR` and discards the malformed byte. `IRQ_CLEAR` clears only the
+sticky error bits; a simultaneous new error wins over the clear so events
+are not lost.
+
+`irq_uart = |(IRQ_ENABLE & IRQ_PENDING)` is an active-high level, deasserted
+by reset. Pending bits are:
+
+| Bit | `IRQ_PENDING` / `IRQ_ENABLE` source | Clear |
+|---|---|---|
+| 0 | RX FIFO non-empty (`STATUS.RX_READY`) | Pop all RX bytes by reading `DATA` lane 0 |
+| 1 | sticky RX overrun (`STATUS.RX_OVERRUN`) | Write `IRQ_CLEAR[1] = 1` |
+| 2 | sticky frame error (`STATUS.FRAME_ERROR`) | Write `IRQ_CLEAR[2] = 1` |
+
+Serial format is fixed 8N1, LSB first, idle high, with no 16550/DLAB
+registers and no software baud divisor. The fixed divisor is 22 with 16× RX
+oversampling: 352 clocks per bit at 40 MHz, i.e. 40,000,000 / 352 ≈ 113636
+baud (115200 nominal within clock tolerance).
+
+### Avalon-MM handshake
+
+- `s_waitrequest` is asserted while reset is active and while a `DATA` lane-0
+  write targets a full TX FIFO; all other writes complete immediately. The
+  request bundle must be held while stalled.
+- Reads never stall and complete on the acceptance edge with
+  `s_readdatavalid` (same-edge read data).
+- Simultaneous `s_read` and `s_write` is unsupported by the core profile.
+- Reset clears both FIFOs, sticky errors, `IRQ_ENABLE`, and returns TX idle
+  high; a reset during an active frame drops queued bytes.
+
+### Address map and generated constants
+
+The single source of truth is `build.py`'s `PlatformMapConfig`:
+
+- UART core window: base `0x00020100`, span `0x100` (next free 256-byte
+  8-byte-aligned window after the mailbox at `0x20000..0x20100`; it does not
+  overlap the 128 KiB core RAM at `0x00000..0x20000`).
+- `pybuild.mapgen` renders the base/span/register/bitfield constants into
+  `build/generated/ingrid_platform.h`, `ingrid_platform.ld`,
+  `ingrid_platform.rs`, `ingrid_platform.zig`, `ingrid_uart_map_pkg.sv`, and
+  `ingrid_platform.json`; `tests/test_platform_map.py` and
+  `tests/test_uart_integration.py` cross-check them against the QSys map.
+
+## 2. Core and Platform Designer integration
+
+- `platform/ghrd/ip/ingrid_uart/` provides the QSys component
+  (`ingrid_uart_hw.tcl` + `ingrid_uart_wrapper.sv`) around the Swim-generated
+  `ingrid_uart` entity supplied by `build/spade.quartus.sv`.
+  - `clk`/`reset`: `core_pll.outclk0` (40 MHz) and
+    `core_reset_controller.reset_out`.
+  - `s0`: 64-bit byte-addressed Avalon slave, read latency 0,
+    `explicitAddressSpan 256`, mapped at `0x00020100` on
+    `ingrid_spade_core.avm`.
+  - `serial` conduit exported from QSys as top-level `uart_tx`/`uart_rx`.
+  - `irq_sender`: active-high level interrupt sender in the 40 MHz domain.
+- `ingrid_mailbox.irq` is an Avalon interrupt sender in the 50 MHz `clk_0`
+  domain.
+- `ingrid_spade_core` exposes a 2-bit interrupt receiver
+  `irq_external`, fed in QSys by:
+  - bit 1: `ingrid_uart.irq_sender` (already 40 MHz);
+  - bit 0: `mailbox_irq_crosser.sender`, where `mailbox_irq_crosser`
+    (`altera_irq_clock_crosser`, `IRQ_WIDTH=1`) receives
+    `ingrid_mailbox.irq` on clk_0 and outputs into the 40 MHz core clock.
+- The mailbox clock crosser is the **single CDC owner** for the mailbox
+  external IRQ. The wrapper does not also synchronize the external vector;
+  it reduces `irq_external[1:0]` to the core's scalar `irq_external` input.
+  The SDC false-paths clk_0 to `*mailbox_irq_crosser*` and has no stale
+  wrapper `irq_meta` constraint.
+- The machine timer remains a separate `irq_timer` path (no PLIC, no
+  combined timer vector); its wrapper synchronizer and `irq_timer` conduit
+  are unchanged and currently unconnected in the GHRD.
+- Firmware identifies external sources from mailbox `IRQ_STATUS.PENDING` and
+  UART `IRQ_PENDING & IRQ_ENABLE`, services all active sources (mailbox ACK;
+  UART RX drain, sticky-error W1C), and loops until none remain before MRET.
+  The bootloader trap handler implements this combined-source loop; the Rust
+  payload installs its own M-mode handler for its RX/IRQ echo demo.
+- Existing HPS IRQ assignments (`dipsw_pio=0`, `button_pio=1`,
+  `jtag_uart=2` on `f2h_irq0`/`ILC.irq`) are unchanged; the new UART/core
+  external vector is core-only and does not add an HPS IRQ.
+
+## 3. DE10-Nano board wiring (fabric UART)
+
+The onboard USB Mini-B J4 FT232R is connected **only to the HPS UART**
+(`HPS_UART_RX=PIN_A22`, `HPS_UART_TX=PIN_B21`); it is not reachable from the
+fabric UART, and those pins must not be reassigned to the fabric.
+
+The fabric UART is exported from QSys as `uart` and wired in
+`platform/ghrd/DE10_NANO_SoC_GHRD.v` / `.qsf` to verified 3.3 V header pins
+on JP7 (2×20 GPIO 1):
+
+| Signal | Top-level port | DE10-Nano pin | Header | Adapter connection |
+|---|---|---|---|---|
+| Fabric TX | `FABRIC_UART_TX` | `PIN_Y15` (`GPIO_1[0]`) | JP7 pin 1 | adapter RX input |
+| Fabric RX | `FABRIC_UART_RX` | `PIN_AC24` (`GPIO_1[1]`) | JP7 pin 2 | adapter TX output |
+| Ground | — | board GND | JP7 pin 12 (or 30) | adapter GND |
+
+Both FPGA pins use `3.3-V LVTTL` in the QSF (verified against the DE10-Nano
+User Manual Table 3-10 and the Terasic golden QSF). An external **3.3 V**
+USB-UART adapter is required; connect adapter RX/TX/GND as above and do not
+apply 5 V to the header pins. No onboard wire or header rework connects JP7
+to J4.
+
+**Remaining hardware step (not performed here):** build/program a fresh SOF
+containing this system, attach the external 3.3 V USB-UART adapter to JP7
+pins 1/2/12, open the adapter's serial port at 115200 8N1, and observe the
+Rust payload banner `INGRID\r\n` after `boot run`. The board run is explicit
+and manual; no DE10-Nano programming or observation was performed for this
+change, so no board-boot claim is made. The onboard J4 interface only
+remains the HPS Linux console.
+
+## 4. Verification status in this tree
+
+- UART standalone (Verilator cocotb, `test_uart_avmm`): reset/register
+  contract, Avalon handshake and reserved/lane behavior, TX framing, depth-8
+  TX ordering/backpressure/stall/reset, RX FIFO ordering/empty reads/lane
+  gating/overrun, IRQ enable/pending/clear for RX/overrun/frame-error.
+- Integration simulation (`ingrid_boot_slice_sim`): real UART + mailbox RTL
+  with the modeled 50→40 MHz IRQ crosser; `test_ingrid_uart_irq` drives a
+  simultaneous mailbox doorbell and UART RX frame, verifies the single
+  combined external interrupt observes both pending sources, services both,
+  and drops both levels with no retrigger.
+- Rust payload (`test_ingrid_boot_slice_rust`): bootloader handoff, polled
+  UART banner over the real UART slave, result magic/counter/BSS/stack, and
+  RX-not-empty IRQ echo through the payload-installed handler.
+- Platform Designer: `qsys-generate` succeeds for the modified
+  `soc_system.qsys` with the UART component and IRQ crosser. Host tests pin
+  the map, generated constants, QSys connections, single CDC owner, and
+  board pin constraints.
+- Questa remains license-gated/not run here; the full Quartus compile/board
+  procedure is an explicit remaining check documented above.

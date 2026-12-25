@@ -48,6 +48,8 @@ from pybuild.config.platform_map import (
     PlatformMapConfig,
     ReasonCode,
     Region,
+    UartBitfield,
+    UartRegister,
 )
 from pybuild.config.project import (
     HelloConfig,
@@ -194,6 +196,8 @@ def project(root: Path) -> ProjectConfig:
                 _P("platform/ghrd/ip/ingrid_bringup/ingrid_bringup.sv"),
                 _P("build/generated/ingrid_mbox_map_pkg.sv"),
                 _P("platform/ghrd/ip/ingrid_mailbox/ingrid_mailbox.sv"),
+                _P("build/generated/ingrid_uart_map_pkg.sv"),
+                _P("platform/ghrd/ip/ingrid_uart/ingrid_uart_wrapper.sv"),
                 _P("sim/bringup/ingrid_boot_slice_sim.sv"),
             ),
             "ingrid_boot_slice_sim",
@@ -250,6 +254,12 @@ def project(root: Path) -> ProjectConfig:
         "ingrid_spade_sync_fifo_dut": FileSet(
             "ingrid_spade_sync_fifo_dut",
             "generated Spade single-clock FIFO Cocotb top",
+            (_P("build/spade.sv"),),
+            "ingrid_spade_core",
+        ),
+        "ingrid_uart": FileSet(
+            "ingrid_uart",
+            "generated Spade Avalon-MM UART Cocotb top",
             (_P("build/spade.sv"),),
             "ingrid_spade_core",
         ),
@@ -455,6 +465,32 @@ def project(root: Path) -> ProjectConfig:
             MboxRegister("MAGIC", 0x00),
             MboxRegister("COUNTER", 0x08),
         ),
+        # Avalon-MM UART at the next free 8-byte aligned core address after
+        # the 256-byte mailbox window (0x20000..0x20100).
+        uart_core_base=0x20100,
+        uart_core_span=0x100,
+        uart_regs=(
+            UartRegister("DATA", 0x00, "rw"),
+            UartRegister("STATUS", 0x08, "ro"),
+            UartRegister("IRQ_ENABLE", 0x10, "rw"),
+            UartRegister("IRQ_PENDING", 0x18, "ro"),
+            UartRegister("IRQ_CLEAR", 0x20, "w1c"),
+        ),
+        uart_bitfields=(
+            UartBitfield("STATUS", "RX_READY", 0),
+            UartBitfield("STATUS", "TX_SPACE", 1),
+            UartBitfield("STATUS", "TX_IDLE", 2),
+            UartBitfield("STATUS", "RX_OVERRUN", 3),
+            UartBitfield("STATUS", "FRAME_ERROR", 4),
+            UartBitfield("IRQ_ENABLE", "RX_READY", 0),
+            UartBitfield("IRQ_ENABLE", "RX_OVERRUN", 1),
+            UartBitfield("IRQ_ENABLE", "FRAME_ERROR", 2),
+            UartBitfield("IRQ_PENDING", "RX_READY", 0),
+            UartBitfield("IRQ_PENDING", "RX_OVERRUN", 1),
+            UartBitfield("IRQ_PENDING", "FRAME_ERROR", 2),
+            UartBitfield("IRQ_CLEAR", "RX_OVERRUN", 1),
+            UartBitfield("IRQ_CLEAR", "FRAME_ERROR", 2),
+        ),
     )
 
     # --------------------------------------------------------------------
@@ -534,6 +570,8 @@ def project(root: Path) -> ProjectConfig:
             _P("sw/rust-payload/src/main.rs"),
             _P("sw/rust-payload/src/startup.rs"),
             _P("sw/rust-payload/src/panic.rs"),
+            _P("sw/rust-payload/src/console.rs"),
+            _P("sw/rust-payload/src/uart_irq.rs"),
         ),
         generated_inputs=(
             _P("build/generated/ingrid_platform.rs"),
@@ -578,13 +616,17 @@ def project(root: Path) -> ProjectConfig:
             "ip/ingrid_bringup/ingrid_bringup.sv",
             "ip/ingrid_mailbox/ingrid_mailbox_hw.tcl",
             "ip/ingrid_mailbox/ingrid_mailbox.sv",
+            "ip/ingrid_uart/ingrid_uart_hw.tcl",
+            "ip/ingrid_uart/ingrid_uart_wrapper.sv",
         )),
-        # Generated component input: the mailbox register-map package is
-        # rendered from the platform map (build.py) and staged next to the
-        # mailbox module before qsys-generate.
+        # Generated component inputs: the mailbox and UART register-map
+        # packages are rendered from the platform map (build.py) and staged
+        # next to their components before qsys-generate.
         extra_staged=(
             (_P("build/generated/ingrid_mbox_map_pkg.sv"),
              _P("ip/ingrid_mailbox/ingrid_mbox_map_pkg.sv")),
+            (_P("build/generated/ingrid_uart_map_pkg.sv"),
+             _P("ip/ingrid_uart/ingrid_uart_map_pkg.sv")),
         ),
     )
 
@@ -624,9 +666,11 @@ def project(root: Path) -> ProjectConfig:
             ("test_spade_memory", "ingrid_spade_memory_dut"),
             ("test_spade_timer", "ingrid_spade_timer"),
             ("test_spade_sync_fifo", "ingrid_spade_sync_fifo_dut"),
+            ("test_uart_avmm", "ingrid_uart"),
             ("test_ingrid_bringup_core", "ingrid_bringup_core_sim"),
             ("test_ingrid_boot_slice", "ingrid_boot_slice_sim"),
             ("test_ingrid_boot_slice_rust", "ingrid_boot_slice_sim"),
+            ("test_ingrid_uart_irq", "ingrid_boot_slice_sim"),
         ),
         # ARCHIVED hand-written SystemVerilog twin suites
         # (rtl/archive/spade_sv/): explicit opt-in comparison only, never part
@@ -647,6 +691,8 @@ def project(root: Path) -> ProjectConfig:
             _P("sim/ref/qemu_reference.py"),
             _P("sim/ref/rv64_programs.py"),
             _P("sim/test/spade_core_harness.py"),
+            _P("sim/test/uart_contract.py"),
+            _P("sim/test/uart_avmm_bfm.py"),
         ),
         # Per-test build inputs (Ninja inputs to the matching cocotb edge).
         # The boot-slice integration bench loads the real linked images and
@@ -660,6 +706,10 @@ def project(root: Path) -> ProjectConfig:
             ("test_ingrid_boot_slice_rust", (
                 _P("build/sw/bootloader/bootloader.bin"),
                 _P("build/sw/rust-payload/ingrid-payload.bin"),
+                _P("build/generated/ingrid_platform.json"),
+            )),
+            ("test_ingrid_uart_irq", (
+                _P("build/sw/bootloader/bootloader.bin"),
                 _P("build/generated/ingrid_platform.json"),
             )),
         ),
