@@ -111,37 +111,37 @@ The onboard USB Mini-B J4 FT232R is connected **only to the HPS UART**
 fabric UART, and those pins must not be reassigned to the fabric.
 
 The fabric UART is exported from QSys as `uart` and wired in
-`platform/ghrd/DE10_NANO_SoC_GHRD.v` / `.qsf` to verified 3.3 V header pins
-on JP7 (2×20 GPIO 1):
+`platform/ghrd/DE10_NANO_SoC_GHRD.v` / `.qsf` to the DE10-Nano Arduino Uno
+expansion header. The signal names and FPGA package pins below are from the
+DE10-Nano User Manual Table 3-11:
 
-| Signal | Top-level port | DE10-Nano pin | Header | Adapter connection |
+| Signal | Top-level port | FPGA package pin | Arduino header signal | Adapter/Pi connection |
 |---|---|---|---|---|
-| Fabric TX | `FABRIC_UART_TX` | `PIN_Y15` (`GPIO_1[0]`) | JP7 pin 1 | adapter RX input |
-| Fabric RX | `FABRIC_UART_RX` | `PIN_AC24` (`GPIO_1[1]`) | JP7 pin 2 | adapter TX output |
-| Ground | — | board GND | JP7 pin 12 (or 30) | adapter GND |
+| Fabric TX | `FABRIC_UART_TX` | `PIN_AG13` | D0/RX (`Arduino_IO0`) | Pi physical pin 10, GPIO15/RXD0 |
+| Fabric RX | `FABRIC_UART_RX` | `PIN_AF13` | D1/TX (`Arduino_IO1`) | Pi physical pin 8, GPIO14/TXD0 |
+| Ground | — | board GND | Arduino header GND | Pi physical pin 6, GND |
 
-Both FPGA pins use `3.3-V LVTTL` in the QSF (verified against the DE10-Nano
-User Manual Table 3-10 and the Terasic golden QSF). An external **3.3 V**
-USB-UART adapter is required; connect adapter RX/TX/GND as above and do not
-apply 5 V to the header pins. No onboard wire or header rework connects JP7
-to J4.
+Both FPGA pins use `3.3-V LVTTL` in the QSF. D0/RX is the FPGA TX output in
+this design; D1/TX is the FPGA RX input. The Arduino labels describe the
+usual Arduino-side direction. Do not apply 5 V to these signals or connect
+either board's power pin. The onboard J4 FT232R is HPS-only.
 
 ### Raspberry Pi Zero 2 W wiring
 
 The Pi Zero 2 W can act as the 3.3 V UART receiver using its primary UART on
-the 40-pin header. Cross TX and RX, and connect ground:
+the 40-pin header. Your female-to-male Dupont leads fit the Pi's male header
+at their female ends and the DE10-Nano Arduino female header at their male
+ends. Cross TX and RX, and connect ground:
 
-| DE10-Nano JP7 | FPGA signal | Raspberry Pi Zero 2 W header | Pi signal |
-|---:|---|---:|---|
-| pin 1 | `FABRIC_UART_TX` / `GPIO_1[0]` | physical pin 10 | GPIO15 / RXD0 (`/dev/serial0` receive) |
-| pin 2 | `FABRIC_UART_RX` / `GPIO_1[1]` | physical pin 8 | GPIO14 / TXD0 (`/dev/serial0` transmit) |
-| pin 12 | GND | physical pin 6 | GND |
+| DE10-Nano Arduino header | FPGA signal | Raspberry Pi Zero 2 W header | Pi signal |
+|---|---|---:|---|
+| D0/RX (`Arduino_IO0`) | FPGA TX (`FABRIC_UART_TX`, `PIN_AG13`) | physical pin 10 | GPIO15 / RXD0 (`/dev/serial0` receive) |
+| D1/TX (`Arduino_IO1`) | FPGA RX (`FABRIC_UART_RX`, `PIN_AF13`) | physical pin 8 | GPIO14 / TXD0 (`/dev/serial0` transmit) |
+| GND | common ground | physical pin 6 | GND |
 
-Use female-to-female Dupont leads at the Pi's male header and the DE10-Nano
-Arduino-style female header. Do not connect either board's 5 V or 3.3 V power
-pin; the UART signals are already 3.3 V and the two boards only need the
-shared ground. The Pi TX connection is included for a later bidirectional
-console, though this milestone only prints from the FPGA.
+The UART signals are already 3.3 V; connect only TX, RX, and ground. The Pi
+TX connection is included for a later bidirectional console, though this
+milestone only prints from the FPGA.
 
 On the Pi, enable the hardware serial port and disable the serial login
 console so `/dev/serial0` is available to the reader. Open it at 115200 baud,
@@ -149,12 +149,12 @@ console so `/dev/serial0` is available to the reader. Open it at 115200 baud,
 `picocom -b 115200 /dev/serial0`. Start the reader before issuing `boot run`
 so the one-time `INGRID\r\n` banner is not missed.
 
-**Remaining hardware step (not performed here):** build/program a fresh SOF
-containing this system, connect the Pi Zero 2 W as above, open `/dev/serial0`
-at 115200 8N1, and observe the Rust payload banner `INGRID\r\n` after
-`boot run`. The board run is explicit and manual; no DE10-Nano programming
-or observation was performed for this change, so no board-boot claim is
-made. The onboard J4 interface remains the HPS Linux console.
+**Remaining hardware step (not performed here):** program the freshly built
+SOF, connect the Pi Zero 2 W as above, open `/dev/serial0` at 115200 8N1,
+and observe the Rust payload banner `INGRID\r\n` after `boot run`. The full
+Quartus build succeeded and its fitted pin report confirms this mapping, but
+the DE10-Nano was not programmed and no board UART output was observed. The
+onboard J4 interface remains the HPS Linux console.
 
 ## 4. Verification status in this tree
 
@@ -183,13 +183,9 @@ made. The onboard J4 interface remains the HPS Linux console.
   platform-map and QSys/pin checks passed. The earlier full Verilator Spade
   run recorded 17 suites / 110 cocotb cases; the new mailbox rejection path
   was revalidated under Questa.
-- Platform Designer / Quartus: `qsys-generate` succeeds for the modified
-  `soc_system.qsys` with the UART component and IRQ crosser, and
-  `ninja -f build/build.ninja ghrd-bitstream` completes with 0 compile
-  errors (fitter 0 errors / 135 warnings, timing analyzer 0 errors / 138
-  warnings; core `divclk` 40 MHz Slow 1100mV 100C setup slack +5.530 ns,
-  hold +0.382 ns, TNS 0.000; fitted pin report confirms `FABRIC_UART_TX` at
-  `PIN_Y15` and `FABRIC_UART_RX` at `PIN_AC24`, both 3.3-V LVTTL). The only
-  critical warnings are the pre-existing unassigned-pin warnings 169085 /
-  174073. Questa targeted suites above ran with the available local license;
-  full-suite Questa and the board programming/observation step were not run.
+- Platform Designer / Quartus: `ninja -f build/build.ninja ghrd-bitstream`
+  completed successfully with Quartus Prime 25.1 Standard Lite for
+  `5CSEBA6U23I7`. The fitter and Timing Analyzer completed; the fitted pin
+  report confirms `FABRIC_UART_TX` on `AG13` (Arduino D0/RX) and
+  `FABRIC_UART_RX` on `AF13` (Arduino D1/TX), both 3.3-V LVTTL. The board
+  programming/observation step remains manual.

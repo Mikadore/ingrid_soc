@@ -12,8 +12,8 @@
 > trap MVP plus WFI, not halt-on-fault. The `irq_timer` conduit remains
 > separate/unconnected for a future machine timer (no PLIC). The historical
 > description below predates those changes; see docs/20 and
-> [docs/23-uart.md](23-uart.md) for the UART/IRQ contract and DE10-Nano JP7
-> fabric-UART wiring. The `soc_system.qsys` connection/address facts below
+> [docs/23-uart.md](23-uart.md) for the UART/IRQ contract and DE10-Nano
+> Arduino D0/D1 fabric-UART wiring. The `soc_system.qsys` connection/address facts below
 > were re-verified against the regenerated system during that work.
 
 This opt-in build stages the saved GHRD Platform Designer system and Quartus

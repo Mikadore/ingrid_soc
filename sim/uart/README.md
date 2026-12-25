@@ -34,5 +34,4 @@ uv run python -m pybuild.sim.runner --root . --sim verilator \
 ```
 
 No hardware board validation is claimed; see docs/23-uart.md for the
-verified DE10-Nano JP7 header pins and the remaining external 3.3 V
-USB-UART adapter step.
+DE10-Nano Arduino D0/RX and D1/TX header pins and the Pi Zero 2 W wiring.
