@@ -19,7 +19,7 @@ and a separate, explicit programming session.
 - The existing [SystemVerilog RV64 work](07-rv64-architecture.md) is reference
   material and supplies smoke targets; it is not the core to extend. The
   inactive `src/main.spade` shell is an interface stub, not a core.
-- The HPS Zig CLI has a GHRD-specific `/dev/mem` smoke path. UIO support exists
+- The Rust HPS CLI has a GHRD-specific `/dev/mem` smoke path. UIO support exists
   in the kernel, but no UIO device is currently bound on the board.
 - The GHRD remains the stable HPS baseline. New Ingrid address and IRQ
   assignments must come from the generated Platform Designer map; do not
@@ -33,7 +33,7 @@ and a separate, explicit programming session.
 ## System boundaries
 
 ```text
- ARM Linux / Zig
+ ARM Linux / Rust HPS library + CLI
    |  UIO-backed access to declared FPGA regions
  DE10-Nano HPS + Platform Designer interconnect
    |  Avalon-MM slave regions, clocks/resets, confirmed IRQ wiring
@@ -134,11 +134,11 @@ correct arbitration, response routing, stalls, and the selected memory
 latency; simultaneous instruction/data requests must be serialized or the
 interface must be expanded deliberately.
 
-### D. Zig deployment and board access
+### D. HPS deployment and board access (Rust CLI; Zig firmware)
 
 **Status and next step.** The kernel includes UIO and `uio_pdrv_genirq`, but
 the currently booted board image has no bound UIO devices. The first-pass
-`hps/uio.zig` library and `ingrid-hps bram` playground now implement bounded
+Rust `hps/ingrid-hps` library and `ingrid-hps bram` playground now implement bounded
 `/dev/uioN` mapping and MMIO access; the GHRD BRAM DT node and bootarg
 (`uio_pdrv_genirq.of_id=uio_pdrv_genirq`) are tracked in
 `image/kernel-de10-nano-uio-bram.patch` and `build.py`, but still need a
@@ -177,7 +177,7 @@ separately.
    Record a license blocker if applicable. Give each simulator and target its
    own result and artifact path.
 3. Agree one declaration for logical addresses, offsets, masks, and other
-   constants needed across SV, Zig, Spade, and cocotb. Generate only the
+   constants needed across SV, Zig firmware, Rust HPS, Spade, and cocotb. Generate only the
    consumers a target uses. Check confirmed HPS physical mappings and IRQs
    against Platform Designer output so DT and host constants cannot silently
    drift. Keep Bender's ordering explicit for generated SV packages.
@@ -199,7 +199,7 @@ actually exercised.
 | --- | --- | --- |
 | 1. Establish interfaces | The HPS/GHRD baseline is already verified. C defines the one-master Avalon-MM profile; E prepares a slave model; D confirms the UIO binding path. | Review arbitration and response semantics, verify the existing GHRD map, and identify any new address/IRQ assignments from generated Platform Designer output. |
 | 2. Verify the new core boundary | C and E implement the new core/test target and memory model. D adds a UIO-backed host test once a DT node is bound. | Cocotb covers fetch/data arbitration and the selected memory timing. The build flow emits the declared core and register map. |
-| 3. Integrate and demonstrate | The new core and memory target are wired to the verified HPS/GHRD platform. UIO and the Zig tool use generated map data. | Linux reads the design ID, exchanges control/status data, and tests only confirmed IRQ paths. Repeat after an explicit fabric load and record recovery. |
+| 3. Integrate and demonstrate | The new core and memory target are wired to the verified HPS/GHRD platform. UIO and the Rust HPS library/CLI use generated map data. | Linux reads the design ID, exchanges control/status data, and tests only confirmed IRQ paths. Repeat after an explicit fabric load and record recovery. |
 
 With the HPS shell milestone complete, secondary tasks can be delegated while
 the core design and Avalon-MM contract stay under Mikadore's ownership.

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# toolchain/install-zig.sh -- vendor Zig into toolchain/ for hps builds.
+# toolchain/install-zig.sh -- vendor Zig into toolchain/ for FPGA soft-core firmware builds.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ZIG_VER="${ZIG_VER:-0.17.1}"

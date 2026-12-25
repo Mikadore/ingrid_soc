@@ -17,7 +17,7 @@ the single source of truth for the project description:
 - board facts, RTL filesets (Bender targets + ordered sources),
 - the local register map (generated to SystemVerilog + C by ``pybuild.mapgen``),
 - the cocotb DUT/test mapping (including the expected-failure boundary case),
-- the root Swim/Spade project, RV32 firmware, Zig HPS tool,
+- the root Swim/Spade project, Zig soft-core firmware, Rust HPS workspace,
 - Quartus/Platform Designer flows, Linux/U-Boot pins, the SD-image layout,
 - the pinned source checkouts (U-Boot, Linux) and open build decisions.
 
@@ -410,8 +410,8 @@ def project(root: Path) -> ProjectConfig:
     # --------------------------------------------------------------------
     # HPS boot platform map (docs/19): the single authoritative description
     # of the BRAM layout, the mailbox register map, and the boot protocol
-    # constants. pybuild.mapgen renders it into the firmware header, linker
-    # fragment, HPS Zig module, mailbox SystemVerilog package, and JSON view.
+    # constants. pybuild.mapgen renders it into the firmware views, HPS Rust
+    # module, Zig firmware constants, mailbox SystemVerilog package, and JSON.
     # --------------------------------------------------------------------
     platform_map = PlatformMapConfig(
         ram=Region("ram", 0x00000, 131072),
@@ -859,23 +859,37 @@ def project(root: Path) -> ProjectConfig:
     )
 
     # --------------------------------------------------------------------
-    # Zig HPS userspace tool (hps/, cross-built for the Cortex-A9).
+    # Rust HPS workspace library/CLI (root Cargo workspace, ARM Cortex-A9).
     # --------------------------------------------------------------------
     hps = HpsToolConfig(
-        source=_P("hps/main.zig"),
-        extra_sources=(
-            _P("hps/uio.zig"),
-            _P("hps/ingrid.zig"),
+        manifest=_P("Cargo.toml"),
+        lockfile=_P("Cargo.lock"),
+        target="armv7-unknown-linux-musleabihf",
+        sources=(
+            _P("hps/ingrid-hps/Cargo.toml"),
+            _P("hps/ingrid-hps/src/config.rs"),
+            _P("hps/ingrid-hps/src/error.rs"),
+            _P("hps/ingrid-hps/src/ghrd.rs"),
+            _P("hps/ingrid-hps/src/hps.rs"),
+            _P("hps/ingrid-hps/src/lib.rs"),
+            _P("hps/ingrid-hps/src/linux/dev_mem.rs"),
+            _P("hps/ingrid-hps/src/linux/fpga_manager.rs"),
+            _P("hps/ingrid-hps/src/linux/mod.rs"),
+            _P("hps/ingrid-hps/src/linux/uio.rs"),
+            _P("hps/ingrid-hps/src/mapping.rs"),
+            _P("hps/ingrid-hps/src/mmio.rs"),
+            _P("hps/ingrid-hps/src/protocol/boot.rs"),
+            _P("hps/ingrid-hps/src/protocol/bram.rs"),
+            _P("hps/ingrid-hps/src/protocol/mailbox.rs"),
+            _P("hps/ingrid-hps/src/protocol/mod.rs"),
+            _P("hps/cli/Cargo.toml"),
+            _P("hps/cli/src/main.rs"),
+            _P(".cargo/config.toml"),
         ),
-        # The generated platform constants arrive as a named module (Zig's
-        # `--dep`/`-M` wiring in the graph); hps/main.zig does
-        # `@import("platform")`.
-        modules=(("platform", _P("build/generated/ingrid_platform.zig")),),
-        target="arm-linux-gnueabihf",
-        mcpu="cortex_a9",
-        optimize="ReleaseSmall",
+        generated_inputs=(_P("build/generated/ingrid_platform.rs"),),
         out=_P("build/hps/ingrid-hps"),
-        test_stamp=_P("build/test/hps-zig.stamp"),
+        cargo_dir=_P("build/hps/cargo"),
+        test_stamp=_P("build/test/hps-rust.stamp"),
     )
 
     # --------------------------------------------------------------------

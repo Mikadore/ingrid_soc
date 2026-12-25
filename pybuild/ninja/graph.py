@@ -59,7 +59,7 @@ ALIAS_HELLO = "hello"
 ALIAS_RV64_BRINGUP = "rv64-bringup"
 ALIAS_RUST_PAYLOAD = "rust-payload"
 ALIAS_HPS = "hps"
-ALIAS_TEST_HPS = "test-hps-zig"
+ALIAS_TEST_HPS = "test-hps-rust"
 ALIAS_TEST_SMOKE_VERILATOR = "test-smoke-verilator"
 ALIAS_TEST_SMOKE_QUESTA = "test-smoke-questa"
 ALIAS_TEST_SW = "test-sw"
@@ -593,7 +593,7 @@ def _firmware(
 
 
 # ---------------------------------------------------------------------------
-# HPS userspace: standalone Zig CLI cross-build
+# HPS userspace: Rust boundary library/CLI cross-build
 # ---------------------------------------------------------------------------
 
 
@@ -603,61 +603,64 @@ def _hps(
     edges: list[NinjaEdge] = []
     aliases: list[NinjaAlias] = []
     results: list[TargetResult] = []
-    zig = inv.resolve(ToolId.ZIG)
+    cargo = inv.resolve(ToolId.CARGO)
     cfg = project.hps
 
-    if zig.found:
-        # Named module wiring: the generated platform constants module is
-        # imported as `platform` (see the `modules` field in build.py).
-        module_args: list[str] = []
-        if cfg.modules:
-            for import_name, _ in cfg.modules:
-                module_args += ["--dep", import_name]
-            module_args.append(f"-Mroot={cfg.source}")
-            for import_name, module_path in cfg.modules:
-                module_args.append(f"-M{import_name}={module_path}")
-        else:
-            module_args.append(str(cfg.source))
+    if cargo.found:
+        build_cmd = shjoin(
+            [
+                str(cargo.path),
+                "build",
+                "--release",
+                "--locked",
+                "--manifest-path",
+                str(cfg.manifest),
+                "--target",
+                cfg.target,
+                "--target-dir",
+                str(cfg.cargo_dir),
+                "--bin",
+                "ingrid-hps",
+            ]
+        )
+        command = (
+            f"rm -f {shq(str(cfg.out))} && {build_cmd} && "
+            f"cp {shq(str(cfg.cargo_out))} {shq(str(cfg.out))}"
+        )
         edges.append(
             NinjaEdge(
-                rule="ZIG_BUILD_EXE",
+                rule="CARGO_BUILD",
                 outputs=(cfg.out,),
-                inputs=(cfg.source, *cfg.extra_sources, *(path for _, path in cfg.modules)),
-                command=shjoin(
-                    [
-                        str(zig.path),
-                        "build-exe",
-                        "-target",
-                        cfg.target,
-                        "-mcpu",
-                        cfg.mcpu,
-                        "-O",
-                        cfg.optimize,
-                        f"-femit-bin={cfg.out}",
-                        *module_args,
-                    ]
+                inputs=(
+                    cfg.manifest,
+                    cfg.lockfile,
+                    *cfg.sources,
+                    *cfg.generated_inputs,
                 ),
-                description=f"zig cross-build {cfg.out} ({cfg.target}, {cfg.mcpu})",
+                command=command,
+                description=f"cargo cross-build {cfg.out} ({cfg.target})",
             )
         )
         results.append(
             TargetResult(
                 name=ALIAS_HPS,
                 group=TargetId.HPS,
-                description=f"HPS userspace CLI cross-build ({cfg.target}, {cfg.mcpu})",
+                description=f"HPS Rust library/CLI cross-build ({cfg.target})",
                 ready=True,
                 outputs=(str(cfg.out),),
                 ninja_target=ALIAS_HPS,
             )
         )
     else:
-        blocker = _missing_tool_blocker(inv, ToolId.ZIG, "required to cross-build the HPS userspace CLI")
+        blocker = _missing_tool_blocker(
+            inv, ToolId.CARGO, "required to cross-build the Rust HPS library/CLI"
+        )
         assert blocker is not None
         results.append(
             TargetResult(
                 name=ALIAS_HPS,
                 group=TargetId.HPS,
-                description=f"HPS userspace CLI cross-build ({cfg.target}, {cfg.mcpu})",
+                description=f"HPS Rust library/CLI cross-build ({cfg.target})",
                 ready=False,
                 outputs=(str(cfg.out),),
                 blockers=(blocker,),
@@ -1227,7 +1230,7 @@ def _tests(
     edges: list[NinjaEdge] = []
     aliases: list[NinjaAlias] = []
     results: list[TargetResult] = []
-    zig = inv.resolve(ToolId.ZIG)
+    cargo = inv.resolve(ToolId.CARGO)
     python = inv.resolve(ToolId.PYTHON)
     bender = inv.resolve(ToolId.BENDER)
     swim = inv.resolve(ToolId.SWIM)
@@ -1239,9 +1242,8 @@ def _tests(
     map_sv = _P("build/generated/smoke_axil_regs_pkg.sv")
     map_header = _P("build/generated/ingrid_smoke_axil_regs.h")
     # Platform views rendered from ProjectConfig.platform_map (docs/19): the
-    # firmware C header + linker fragment + Rust module, the HPS Zig
-    # constants module, the mailbox SystemVerilog package, and a JSON view
-    # for host tests.
+    # firmware C header + linker fragment + Zig constants, the HPS Rust module,
+    # the mailbox SystemVerilog package, and a JSON view for host tests.
     platform_outputs = (
         _P("build/generated/ingrid_platform.h"),
         _P("build/generated/ingrid_platform.ld"),
@@ -1281,31 +1283,34 @@ def _tests(
         )
     )
 
-    # Keep Zig's native fixture tests inside the same generated Ninja graph.
+    # Keep the Rust HPS workspace compile check inside the same Ninja graph.
     hps = project.hps
-    if zig.found:
-        test_args: list[str] = []
-        if hps.modules:
-            for import_name, _ in hps.modules:
-                test_args += ["--dep", import_name]
-            test_args.append(f"-Mroot={hps.source}")
-            for import_name, module_path in hps.modules:
-                test_args.append(f"-M{import_name}={module_path}")
-        else:
-            test_args.append(str(hps.source))
+    if cargo.found:
+        check_cmd = shjoin(
+            [
+                str(cargo.path),
+                "check",
+                "--workspace",
+                "--locked",
+                "--manifest-path",
+                str(hps.manifest),
+                "--target-dir",
+                str(hps.cargo_dir),
+            ]
+        )
         edges.append(
             NinjaEdge(
-                rule="ZIG_TEST",
+                rule="CARGO_CHECK",
                 outputs=(hps.test_stamp,),
                 inputs=(
-                    hps.source,
-                    *hps.extra_sources,
-                    *(path for _, path in hps.modules),
+                    hps.manifest,
+                    hps.lockfile,
+                    *hps.sources,
+                    *hps.generated_inputs,
                 ),
-                command=f"mkdir -p build/test && "
-                + shjoin([str(zig.path), "test", *test_args])
+                command=f"mkdir -p build/test && " + check_cmd
                 + f" && touch {shq(str(hps.test_stamp))}",
-                description="zig native HPS CLI tests",
+                description="cargo compile check for the HPS Rust workspace",
             )
         )
         aliases.append(NinjaAlias(ALIAS_TEST_HPS, (str(hps.test_stamp),)))
@@ -1313,20 +1318,22 @@ def _tests(
             TargetResult(
                 name=ALIAS_TEST_HPS,
                 group=None,
-                description="native Zig tests for the HPS CLI",
+                description="compile check for the HPS Rust workspace",
                 ready=True,
                 outputs=(str(hps.test_stamp),),
                 ninja_target=ALIAS_TEST_HPS,
             )
         )
     else:
-        blocker = _missing_tool_blocker(inv, ToolId.ZIG, "required to run native HPS CLI tests")
+        blocker = _missing_tool_blocker(
+            inv, ToolId.CARGO, "required to check the HPS Rust workspace"
+        )
         if blocker is not None:
             results.append(
                 TargetResult(
                     name=ALIAS_TEST_HPS,
                     group=None,
-                    description="native Zig tests for the HPS CLI",
+                    description="compile check for the HPS Rust workspace",
                     ready=False,
                     outputs=(str(hps.test_stamp),),
                     blockers=(blocker,),
@@ -2441,8 +2448,10 @@ _RULES: tuple[NinjaRule, ...] = (
     NinjaRule("RUST_BUILD", "Rust RV64I build-std payload $out"),
     NinjaRule("RV64_AUDIT", "RV64I instruction audit $out"),
     NinjaRule("BIN2HEX", "$$readmemh image $out"),
+    NinjaRule("CARGO_BUILD", "cargo cross-build $out"),
+    NinjaRule("CARGO_CHECK", "cargo compile check $out"),
     NinjaRule("ZIG_BUILD_EXE", "zig cross-build $out"),
-    NinjaRule("ZIG_TEST", "zig native HPS tests $out"),
+    NinjaRule("ZIG_TEST", "zig firmware compile check $out"),
     NinjaRule("VERILATOR_LINT", "verilator lint $out"),
     NinjaRule("QUARTUS_PROJECT", "quartus_sh project $out"),
     NinjaRule("QUARTUS_COMPILE", "quartus_sh --flow compile [pool: quartus]"),

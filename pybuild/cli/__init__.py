@@ -370,11 +370,11 @@ def test(
     elif suite is TestSuite.SW:
         aliases = ["test-sw"]
     elif suite is TestSuite.HPS:
-        aliases = ["test-hps-zig"]
+        aliases = ["test-hps-rust"]
     elif suite is TestSuite.LINT:
         aliases = ["lint"]
     else:
-        aliases = [f"test-smoke-{sim.value}", "test-sw", "test-hps-zig", "lint"]
+        aliases = [f"test-smoke-{sim.value}", "test-sw", "test-hps-rust", "lint"]
 
     if sim is SimChoice.QUESTA and any(
         a.startswith(("test-smoke-questa", "test-spade-questa", "test-archive-spade-sv-questa"))

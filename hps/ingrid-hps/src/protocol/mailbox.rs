@@ -1,0 +1,426 @@
+//! Modular Ingrid mailbox protocol (docs/19 §4).
+//!
+//! The implementation is deliberately isolated in this module so the mailbox
+//! state-machine/protocol contract can be revisited without changing the
+//! hardware primitives or the CLI. Register offsets come from the generated
+//! platform constants (`build.py`/`pybuild.mapgen`), never copied by hand.
+//!
+//! Behaviour preserved during migration:
+//! - devices are discovered by sysfs name (`ingrid-mbox`), never a hard-coded
+//!   `/dev/uioN` index;
+//! - the map must be the mailbox HPS window published by the generated map;
+//! - 64-bit fields are two ordered 32-bit accesses through explicit `Mmio`;
+//! - staging write/readback (`write_staging`) and the doorbell last;
+//! - sequence is limited to the 32-bit REQ_META field;
+//! - polled result waits use a real deadline, always perform at least one poll,
+//!   and distinguish stale results from sticky OVERRUN/ACK_ERROR diagnostics.
+
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::config::BoundaryConfig;
+use crate::error::{AccessError, MailboxError, WaitError};
+use crate::linux::uio::{self, MappedMap};
+use crate::mapping::{find_map_by_index, plan_map, MapPlan};
+use crate::mmio::Mmio;
+use crate::platform;
+
+pub const DEVICE_NAME: &str = "ingrid-mbox";
+pub const MAP_INDEX: usize = 0;
+pub const DEFAULT_TIMEOUT_MS: u64 = 2000;
+pub const POLL_INTERVAL_MS: u64 = 1;
+
+pub const HANDOFF_STATE_ACCEPTED: u64 = 1;
+pub const HANDOFF_STATE_REJECTED: u64 = 2;
+
+pub fn handoff_state_name(state: u64) -> &'static str {
+    match state {
+        HANDOFF_STATE_ACCEPTED => "accepted",
+        HANDOFF_STATE_REJECTED => "rejected",
+        _ => "unknown",
+    }
+}
+
+pub fn boot_reason_name(reason: u64) -> &'static str {
+    match reason {
+        platform::BOOT_REASON_NONE => "none",
+        platform::BOOT_REASON_BAD_COMMAND => "bad_command",
+        platform::BOOT_REASON_BAD_IMAGE => "bad_image",
+        platform::BOOT_REASON_BAD_ENTRY => "bad_entry",
+        platform::BOOT_REASON_UNEXPECTED => "unexpected",
+        platform::BOOT_REASON_ACK_MISMATCH => "ack_mismatch",
+        platform::BOOT_REASON_PAYLOAD_ACTIVE => "payload_active",
+        platform::BOOT_REASON_INTERNAL => "internal",
+        _ => "unknown",
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoreResult {
+    None,
+    Accepted,
+    Rejected,
+    Unknown(u64),
+}
+
+impl CoreResult {
+    pub fn decode(raw: u64) -> Self {
+        match raw & platform::MBOX_CORE_STATUS_RESULT_MASK {
+            platform::MBOX_RESULT_NONE => CoreResult::None,
+            platform::MBOX_RESULT_ACCEPTED => CoreResult::Accepted,
+            platform::MBOX_RESULT_REJECTED => CoreResult::Rejected,
+            other => CoreResult::Unknown(other),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            CoreResult::None => "none",
+            CoreResult::Accepted => "accepted",
+            CoreResult::Rejected => "rejected",
+            CoreResult::Unknown(_) => "unknown",
+        }
+    }
+
+    pub fn code(self) -> u64 {
+        match self {
+            CoreResult::None => 0,
+            CoreResult::Accepted => 1,
+            CoreResult::Rejected => 2,
+            CoreResult::Unknown(value) => value,
+        }
+    }
+}
+
+/// Decoded IRQ_STATUS (docs/19 §4.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IrqStatus {
+    pub raw: u64,
+    pub pending: bool,
+    pub overrun: bool,
+    pub ack_error: bool,
+    pub pending_seq: u64,
+}
+
+impl IrqStatus {
+    pub fn decode(raw: u64) -> Self {
+        Self {
+            raw,
+            pending: (raw & (1u64 << platform::MBOX_IRQ_PENDING_BIT)) != 0,
+            overrun: (raw & (1u64 << platform::MBOX_IRQ_OVERRUN_BIT)) != 0,
+            ack_error: (raw & (1u64 << platform::MBOX_IRQ_ACK_ERROR_BIT)) != 0,
+            pending_seq: raw >> platform::MBOX_IRQ_PENDING_SEQ_SHIFT,
+        }
+    }
+}
+
+/// Decoded CORE_STATUS (docs/19 §4.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoreStatus {
+    pub raw: u64,
+    pub ready: bool,
+    pub busy: bool,
+    pub result: CoreResult,
+    pub reason: u64,
+    pub seq: u64,
+}
+
+impl CoreStatus {
+    pub fn decode(raw: u64) -> Self {
+        Self {
+            raw,
+            ready: (raw & (1u64 << platform::MBOX_CORE_STATUS_READY_BIT)) != 0,
+            busy: (raw & (1u64 << platform::MBOX_CORE_STATUS_BUSY_BIT)) != 0,
+            result: CoreResult::decode(
+                (raw >> platform::MBOX_CORE_STATUS_RESULT_SHIFT)
+                    & platform::MBOX_CORE_STATUS_RESULT_MASK,
+            ),
+            reason: (raw >> platform::MBOX_CORE_STATUS_REASON_SHIFT)
+                & platform::MBOX_CORE_STATUS_REASON_MASK,
+            seq: raw >> platform::MBOX_CORE_STATUS_SEQ_SHIFT,
+        }
+    }
+
+    pub fn result_name(&self) -> &'static str {
+        self.result.name()
+    }
+
+    pub fn reason_name(&self) -> &'static str {
+        boot_reason_name(self.reason)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Caps {
+    pub raw: u64,
+    pub version: u16,
+    pub stage_shadow: bool,
+    pub seq_ack: bool,
+    pub overrun_flag: bool,
+    pub ack_error_flag: bool,
+    pub doorbell_count: bool,
+}
+
+impl Caps {
+    pub fn decode(raw: u64) -> Self {
+        Self {
+            raw,
+            version: (raw & 0xFFFF) as u16,
+            stage_shadow: (raw & (1u64 << 16)) != 0,
+            seq_ack: (raw & (1u64 << 17)) != 0,
+            overrun_flag: (raw & (1u64 << 18)) != 0,
+            ack_error_flag: (raw & (1u64 << 19)) != 0,
+            doorbell_count: (raw & (1u64 << 20)) != 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Staging {
+    pub entry_pc: u64,
+    pub img_base: u64,
+    pub img_len: u64,
+    pub cmd: u64,
+    pub seq: u64,
+}
+
+#[derive(Debug)]
+pub struct Mailbox {
+    _mapped: Option<MappedMap>,
+    pub mmio: Mmio,
+    pub index: usize,
+    pub plan: Option<MapPlan>,
+    pub device_name: String,
+}
+
+impl Mailbox {
+    /// Opens `ingrid-mbox` by sysfs name, map 0, with the generated
+    /// `MAILBOX_CORE_SPAN` resource length and verifies the HPS window.
+    pub fn open(config: &BoundaryConfig, device_name: &str) -> Result<Self, MailboxError> {
+        tracing::debug!(device_name, sysfs_root = %config.sysfs_root, dev_root = %config.dev_root, "opening mailbox device");
+        let devices = uio::discover_io_devices(&config.sysfs_root)?;
+        let idx = uio::find_device_by_name(&devices, device_name)?;
+        let device = &devices[idx];
+        let map = find_map_by_index(device, MAP_INDEX)?;
+        let page_size = uio::page_size();
+        let plan = plan_map(map, page_size)?;
+        if plan.physical_start != platform::MAILBOX_HPS_PHYS_BASE {
+            return Err(MailboxError::MapWindowMismatch);
+        }
+        let mapped = uio::open_map_in(
+            &config.dev_root,
+            device,
+            MAP_INDEX,
+            page_size,
+            platform::MAILBOX_CORE_SPAN,
+        )?;
+        let mmio = mapped.mmio();
+        Ok(Self {
+            _mapped: Some(mapped),
+            mmio,
+            index: device.index,
+            plan: Some(plan),
+            device_name: device_name.to_string(),
+        })
+    }
+
+    /// Wraps an existing MMIO window over the register file (advanced/test
+    /// instantiation). The window must cover `MAILBOX_CORE_SPAN` bytes.
+    pub fn from_mmio(mmio: Mmio) -> Self {
+        Self {
+            _mapped: None,
+            mmio,
+            index: 0,
+            plan: None,
+            device_name: DEVICE_NAME.to_string(),
+        }
+    }
+
+    pub fn read_id_raw(&self) -> Result<u64, AccessError> {
+        self.mmio.read64(platform::MBOX_ID as usize)
+    }
+
+    pub fn read_caps_raw(&self) -> Result<u64, AccessError> {
+        self.mmio.read64(platform::MBOX_CAPS as usize)
+    }
+
+    /// Reads ID and refuses anything that is not the Ingrid mailbox.
+    pub fn id(&self) -> Result<u64, MailboxError> {
+        let value = self
+            .mmio
+            .read64(platform::MBOX_ID as usize)
+            .map_err(MailboxError::Access)?;
+        if value != platform::MBOX_ID_VALUE {
+            return Err(MailboxError::NotIngridMbox);
+        }
+        Ok(value)
+    }
+
+    /// Verifies ID and CAPS version, returning decoded CAPS. Feature bits are
+    /// decoded, not required to equal the generated golden value.
+    pub fn caps(&self) -> Result<Caps, MailboxError> {
+        self.id()?;
+        let raw = self
+            .mmio
+            .read64(platform::MBOX_CAPS as usize)
+            .map_err(MailboxError::Access)?;
+        let decoded = Caps::decode(raw);
+        let expected_version: u16 = (platform::MBOX_CAPS_VALUE & 0xFFFF) as u16;
+        if decoded.version != expected_version {
+            return Err(MailboxError::NotIngridMbox);
+        }
+        Ok(decoded)
+    }
+
+    pub fn irq_status(&self) -> Result<IrqStatus, AccessError> {
+        Ok(IrqStatus::decode(
+            self.mmio.read64(platform::MBOX_IRQ_STATUS as usize)?,
+        ))
+    }
+
+    pub fn core_status(&self) -> Result<CoreStatus, AccessError> {
+        Ok(CoreStatus::decode(
+            self.mmio.read64(platform::MBOX_CORE_STATUS as usize)?,
+        ))
+    }
+
+    pub fn doorbell_count(&self) -> Result<u64, AccessError> {
+        self.mmio.read64(platform::MBOX_DOORBELL_COUNT as usize)
+    }
+
+    pub fn read_staging(&self) -> Result<Staging, AccessError> {
+        let entry_pc = self.mmio.read64(platform::MBOX_ENTRY_PC as usize)?;
+        let img_base = self.mmio.read64(platform::MBOX_IMG_BASE as usize)?;
+        let img_len = self.mmio.read64(platform::MBOX_IMG_LEN as usize)?;
+        let req_meta = self.mmio.read64(platform::MBOX_REQ_META as usize)?;
+        Ok(Staging {
+            entry_pc,
+            img_base,
+            img_len,
+            cmd: req_meta & platform::MBOX_REQ_META_CMD_MASK,
+            seq: req_meta >> platform::MBOX_REQ_META_SEQ_SHIFT,
+        })
+    }
+
+    fn check_sequence(seq: u64) -> Result<(), MailboxError> {
+        if seq > u32::MAX as u64 {
+            return Err(MailboxError::SequenceOutOfRange);
+        }
+        Ok(())
+    }
+
+    /// Writes the four staging fields only (no readback). The sequence is the
+    /// REQ_META[63:32] field, so a seq wider than 32 bits is refused before any
+    /// write instead of silently truncated.
+    pub fn stage_request(
+        &self,
+        entry_pc: u64,
+        img_base: u64,
+        img_len: u64,
+        cmd: u64,
+        seq: u64,
+    ) -> Result<(), MailboxError> {
+        Self::check_sequence(seq)?;
+        let req_meta = (seq << platform::MBOX_REQ_META_SEQ_SHIFT)
+            | (cmd & platform::MBOX_REQ_META_CMD_MASK);
+        self.mmio
+            .write64(platform::MBOX_ENTRY_PC as usize, entry_pc)
+            .map_err(MailboxError::Access)?;
+        self.mmio
+            .write64(platform::MBOX_IMG_BASE as usize, img_base)
+            .map_err(MailboxError::Access)?;
+        self.mmio
+            .write64(platform::MBOX_IMG_LEN as usize, img_len)
+            .map_err(MailboxError::Access)?;
+        self.mmio
+            .write64(platform::MBOX_REQ_META as usize, req_meta)
+            .map_err(MailboxError::Access)?;
+        Ok(())
+    }
+
+    /// Reads staging fields back and compares; refusal is `StagingMismatch`.
+    pub fn verify_staging(
+        &self,
+        entry_pc: u64,
+        img_base: u64,
+        img_len: u64,
+        cmd: u64,
+        seq: u64,
+    ) -> Result<(), MailboxError> {
+        Self::check_sequence(seq)?;
+        let staged = self
+            .read_staging()
+            .map_err(MailboxError::Access)?;
+        let expected_meta = (seq << platform::MBOX_REQ_META_SEQ_SHIFT)
+            | (cmd & platform::MBOX_REQ_META_CMD_MASK);
+        let staged_meta = (staged.seq << platform::MBOX_REQ_META_SEQ_SHIFT)
+            | (staged.cmd & platform::MBOX_REQ_META_CMD_MASK);
+        if staged.entry_pc != entry_pc
+            || staged.img_base != img_base
+            || staged.img_len != img_len
+            || staged_meta != expected_meta
+        {
+            return Err(MailboxError::StagingMismatch);
+        }
+        Ok(())
+    }
+
+    /// Writes staging fields (two ordered 32-bit stores each) and verifies the
+    /// readback. Call `ring_doorbell` only after separately verifying the
+    /// payload image is committed (docs/19 §6.5).
+    pub fn write_staging(
+        &self,
+        entry_pc: u64,
+        img_base: u64,
+        img_len: u64,
+        cmd: u64,
+        seq: u64,
+    ) -> Result<(), MailboxError> {
+        tracing::debug!(entry_pc, img_base, img_len, cmd, seq, "staging and verifying mailbox request fields");
+        self.stage_request(entry_pc, img_base, img_len, cmd, seq)?;
+        self.verify_staging(entry_pc, img_base, img_len, cmd, seq)
+    }
+
+    /// Rings the doorbell: one 32-bit store. Hardware latches the four staging
+    /// fields into shadow when PENDING is clear (OVERRUN otherwise).
+    pub fn ring_doorbell(&self) -> Result<(), MailboxError> {
+        self.mmio
+            .write32(platform::MBOX_DOORBELL as usize, 1)
+            .map_err(MailboxError::Access)
+    }
+
+    /// Polls CORE_STATUS and IRQ_STATUS until the core publishes a matching
+    /// result, with a real deadline and at least one poll. Sticky OVERRUN /
+    /// ACK_ERROR diagnostics are surfaced as errors; an expired deadline is
+    /// Timeout; a result for another sequence is StaleResult only when no
+    /// matching request remains pending.
+    pub fn wait_result(&self, seq: u64, timeout_ms: u64) -> Result<CoreStatus, WaitError> {
+        if seq > u32::MAX as u64 {
+            return Err(WaitError::SequenceOutOfRange);
+        }
+        let deadline = Instant::now()
+            .checked_add(Duration::from_millis(timeout_ms))
+            .ok_or(WaitError::Timeout)?;
+        loop {
+            let status = self.core_status().map_err(WaitError::Access)?;
+            if status.result != CoreResult::None && status.seq == seq {
+                return Ok(status);
+            }
+            let irq = self.irq_status().map_err(WaitError::Access)?;
+            if irq.overrun {
+                return Err(WaitError::DoorbellOverrun);
+            }
+            if irq.ack_error {
+                return Err(WaitError::AckError);
+            }
+            if status.result != CoreResult::None && irq.pending_seq != seq {
+                return Err(WaitError::StaleResult);
+            }
+            if Instant::now() >= deadline {
+                return Err(WaitError::Timeout);
+            }
+            thread::sleep(Duration::from_millis(POLL_INTERVAL_MS));
+        }
+    }
+}
+

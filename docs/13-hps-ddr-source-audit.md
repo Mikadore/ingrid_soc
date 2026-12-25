@@ -268,7 +268,7 @@ guessed or allocated here**):
 ```
 
 **UIO vs dedicated driver.** For revision one, `uio_pdrv_genirq` is
-recommended: the Zig `ingrid-hps` tool is already built around UIO discovery
+recommended: the Rust `ingrid-hps` tool is already built around UIO discovery
 and dry-run mmap plans (docs/05), the kernel fragment already ships the
 driver, and no kernel rebuild is needed for address/size changes. A dedicated
 platform driver becomes worthwhile only when the mailbox/contract grows

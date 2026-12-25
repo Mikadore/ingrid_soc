@@ -1,17 +1,19 @@
 #!/usr/bin/env bash
-# toolchain/install-rust.sh -- install the pinned Rust toolchain for the Rust
-# RV64I payload. Uses rustup so `cargo +<toolchain>` and -Z build-std resolve
-# the matching rust-src component; nothing is stored in the repository.
+# toolchain/install-rust.sh -- install Rust and the ARM Cortex-A9 target for
+# the Rust HPS boundary library/CLI workspace. Nothing is stored in the
+# repository; rustup manages the toolchain and target components.
 set -euo pipefail
 
-TOOLCHAIN="${INGRID_RUST_TOOLCHAIN:-nightly-2026-12-24}"
+TOOLCHAIN="${INGRID_RUST_TOOLCHAIN:-stable}"
+ARM_TARGET="${INGRID_HPS_TARGET:-armv7-unknown-linux-musleabihf}"
 
 if ! command -v rustup >/dev/null 2>&1; then
-  echo "rustup is required (install it from https://rustup.rs/)" >&2
+  echo "rustup is required (install it from https://rustup.rs)" >&2
   exit 1
 fi
 
-rustup toolchain install "$TOOLCHAIN" --profile minimal --component rust-src
+rustup toolchain install "$TOOLCHAIN" --profile minimal
+rustup target add --toolchain "$TOOLCHAIN" "$ARM_TARGET"
 rustc "+$TOOLCHAIN" --version
 cargo "+$TOOLCHAIN" --version
-echo "pinned Rust toolchain $TOOLCHAIN with rust-src ready"
+echo "Rust $TOOLCHAIN with $ARM_TARGET ready for the HPS workspace"

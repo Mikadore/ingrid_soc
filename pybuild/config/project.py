@@ -363,21 +363,22 @@ class RustPayloadConfig:
 
 @dataclass(frozen=True)
 class HpsToolConfig:
-    """Standalone HPS userspace CLI and its cross-build outputs."""
+    """Rust HPS workspace library/CLI and its cross-build outputs."""
 
-    source: PurePosixPath
+    manifest: PurePosixPath
+    lockfile: PurePosixPath
     target: str
-    mcpu: str
-    optimize: str
+    #: Explicit Rust source/manifest inputs tracked by the Ninja graph.
+    sources: tuple[PurePosixPath, ...]
     out: PurePosixPath
+    cargo_dir: PurePosixPath
     test_stamp: PurePosixPath
-    #: Imported Zig modules tracked as build/test inputs (the entry source is
-    #: listed separately in `source` and still the root passed to `zig`).
-    extra_sources: tuple[PurePosixPath, ...] = ()
-    #: (import name, source path) modules wired with `--dep`/`-M` for both the
-    #: cross-build and the native tests (for example the generated platform
-    #: constants module).
-    modules: tuple[tuple[str, PurePosixPath], ...] = ()
+    #: Generated files consumed via include!/compile-time constants.
+    generated_inputs: tuple[PurePosixPath, ...] = ()
+
+    @property
+    def cargo_out(self) -> PurePosixPath:
+        return self.cargo_dir / self.target / "release" / "ingrid-hps"
 
 
 @dataclass(frozen=True)
@@ -470,7 +471,7 @@ class ProjectConfig:
     filesets: dict[str, FileSet]
     maps: MapsConfig
     #: authoritative platform map (BRAM layout, mailbox, boot protocol);
-    #: rendered into firmware/Zig/SystemVerilog views by pybuild.mapgen.
+    #: rendered into firmware/Zig/Rust/SystemVerilog views by pybuild.mapgen.
     platform_map: PlatformMapConfig
     #: freestanding RV64 images for the HPS boot milestone.
     bootloader: Rv64BootImageConfig

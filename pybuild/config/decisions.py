@@ -114,7 +114,7 @@ ALL_DECISIONS: tuple[Decision, ...] = (
         candidates=(
             "Debian armhf rootfs (pinned snapshot)",
             "Arch Linux ARM rootfs",
-            "minimal custom rootfs (busybox/musl + the Zig tooling)",
+            "minimal custom rootfs (busybox/musl + the Rust HPS CLI)",
         ),
         recommendation="Debian armhf per the guide for the first image.",
         blocks=(),

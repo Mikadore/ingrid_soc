@@ -3,9 +3,12 @@
 Status: **implementation contract, written before coding**. This is the single
 agreed interface between the Quartus-initialized RISC-V bootloader, the
 HPS-to-core mailbox/doorbell peripheral, the bootloader-to-payload handoff,
-the BRAM layout, and the HPS Zig library. Every dependent workstream
-(firmware, RTL, Zig, simulation) consumes the constants generated from
-`build.py`; this document explains the rules those constants implement.
+the BRAM layout, and the HPS Rust boundary library. Every dependent workstream
+(soft-core firmware in Zig, RTL, HPS Rust library/CLI, simulation) consumes
+the constants generated from `build.py`; this document explains the rules
+those constants implement. The HPS library migration is recorded in
+`docs/25-hps-firmware-migration-baseline.md`; the register/mailbox/boot
+contract below is unchanged.
 
 Base revision: `3ea3e55` (`master`, M-mode trap/interrupt MVP). All statements
 about the existing system were re-verified against that revision, the staged
@@ -27,9 +30,9 @@ In scope: first HPS-controlled boot milestone.
 4. A freestanding RV64 bootloader that publishes READY, waits in WFI, traps
    on the doorbell, validates a BOOT request, publishes an accepted/rejected
    result, writes a handoff record, and jumps to the payload entry.
-5. A reusable HPS Zig library plus CLI examples that stage a raw payload,
-   submit BOOT, and read results. Polling only; HPS-side IRQ notification is
-   a documented extension point.
+5. A reusable HPS Rust boundary library plus thin CLI examples that stage a
+   raw payload, submit BOOT, and read results. Polling only; HPS-side IRQ
+   notification is a documented extension point.
 6. Payload and result conventions that make execution observable from HPS.
 
 Out of scope (must stay explicit): caches, FENCE.I, S/U modes, DMA, a
@@ -46,9 +49,10 @@ window, and the protocol constants. `pybuild.mapgen` renders it into:
 
 | Generated file | Consumed by |
 |---|---|
-| `build/generated/ingrid_platform.h` | bootloader assembly/C, payload example |
-| `build/generated/ingrid_platform.ld` | bootloader and payload linker scripts (`INCLUDE`) |
-| `build/generated/ingrid_platform.zig` | HPS Zig library (module import) |
+| `build/generated/ingrid_platform.h` | bootloader firmware constants |
+| `build/generated/ingrid_platform.ld` | bootloader/payload linker scripts (`INCLUDE`) |
+| `build/generated/ingrid_platform.rs` | HPS Rust boundary library constants |
+| `build/generated/ingrid_platform.zig` | Zig soft-core firmware constants module |
 | `build/generated/ingrid_mbox_map_pkg.sv` | `ingrid_mailbox.sv` register offsets |
 | `build/generated/ingrid_platform.json` | host tests / tooling that prefer data over parsing |
 
@@ -95,7 +99,7 @@ Rules:
   the example payload writes its magic/counter there and the HPS library can
   read it back; nothing enforces payloads to use it.
 - HPS software must not write outside `[PAYLOAD_BASE, PAYLOAD_END)`; the
-  Zig library enforces this and the bootloader independently rejects images
+  Rust library enforces this and the bootloader independently rejects images
   that are not fully inside the payload region. The mailbox itself is not in
   BRAM.
 
@@ -375,7 +379,7 @@ disabled.
 - The HPS `ingrid-mbox` UIO binding is added to the pinned kernel DT patch
   (`image/kernel-*.patch` + `docs/05`): node at lightweight offset
   `0x8000`, span `0x1000`, `linux,uio-name = "ingrid-mbox"`, no interrupts.
-  On a board whose image lacks the node the Zig library reports the missing
+  On a board whose image lacks the node the Rust library reports the missing
   device explicitly; it never falls back to guessing `/dev/uioN`.
 
 ## 8. Verification contract
@@ -409,27 +413,35 @@ SDC: a false path from the 50 MHz `clk_0` domain to the Platform Designer
 the old wrapper `irq_meta` path is gone), plus the separate `irq_timer`
 wrapper synchronizer path. Nothing relies on an unconstrained CDC.
 
-## 9. HPS Zig library contract
+## 9. HPS Rust boundary library contract
 
-Module layout (all under `hps/`, built for `arm-linux-gnueabihf`,
-`cortex_a9`, Zig 0.17.1 pinned under `toolchain/`):
+Module layout (all under `hps/`, root Cargo workspace, built for
+`armv7-unknown-linux-musleabihf`, Cortex-A9; repository evidence is in
+`docs/25-hps-firmware-migration-baseline.md`, Rust + musl pinned through
+`toolchain/install-rust.sh`):
 
-- `uio.zig` — existing discovery/map/MMIO library (unchanged public API).
-- `ingrid.zig` — new reusable library: platform constants (imported from
-  `build/generated/ingrid_platform.zig` via `-Mplatform=...`), UIO device
-  discovery by name (`ghrd-bram`, `ingrid-mbox`), bounds-checked BRAM
-  read/write/verify, mailbox register access, request submission with
-  readback, `wait_result(seq, timeout)`, handoff/result readers, and clear
-  error values. Both low-level (`Mmio`) and high-level (`BootImage`,
-  `submitBoot`, `waitResult`) entry points stay public.
-- `main.zig` — CLI gains `mbox info`, `mbox status`, `boot run --payload
-  FILE [--base BASE] [--entry ENTRY] [--timeout MS]`, exercising the
-  library; existing commands stay.
+- `hps/ingrid-hps` — reusable library with one public boundary API: generated
+  platform constants (`build/generated/ingrid_platform.rs` via path module),
+  UIO device discovery by name (`ghrd-bram`, `ingrid-mbox`), map planning
+  metadata, bounds-checked volatile MMIO, GHRD bridge/reset primitives,
+  bounds-checked BRAM read/write/verify, modular mailbox behavior (request
+  submission with readback, `wait_result(seq, timeout)`, sticky diagnostics),
+  ordered boot sequencing (docs/19 §6.5), handoff/result readers, FPGA-manager
+  overlay inspection and typed errors. Low-level primitives (`Mmio`, map
+  plans, `GhrdHardware`) and composable protocols (`Mailbox`, `Bram`,
+  `boot::execute`) stay public. Linux mechanisms (UIO, `/dev/mem`, FPGA
+  manager/configfs, bridge controls/resets) remain behind the API.
+- `hps/cli` — thin CLI using `clap` for arguments and `tracing` for
+  diagnostics. It carries `mbox info`, `mbox status`, `boot run --payload
+  FILE [--base BASE] [--entry ENTRY] [--timeout MS]`, existing UIO/BRAM/GHRD/
+  core commands, and prints returned data from the library rather than
+  implementing Linux mechanisms itself.
 
 Timeouts are mandatory for every poll (no unbounded spin). No hard-coded
 `/dev/uio0`: devices are found by sysfs name. 64-bit register fields are two
 ordered 32-bit accesses; image writes are read back and verified before the
-doorbell.
+doorbell. Mailbox behavior is preserved while its implementation is isolated
+in `protocol/mailbox.rs` so it can be revisited later.
 
 ## 10. File ownership (parallel workstreams)
 
@@ -439,7 +451,7 @@ doorbell.
 | WFI (core) | `src/common.spade`, `src/decode.spade`, `src/main.spade`, `sim/test/test_ingrid_spade_wfi.py`, plus the WFI regression updates in `sim/test/test_ingrid_spade_traps.py` and `sim/test/test_spade_decode.py` |
 | Mailbox | `platform/ghrd/ip/ingrid_mailbox/ingrid_mailbox.sv`, `platform/ghrd/ip/ingrid_mailbox/README.md`, `sim/test/test_ingrid_mailbox.py` |
 | Firmware | `sw/bootloader/*`, `sw/payload/*` |
-| Zig | `hps/ingrid.zig`, `hps/main.zig` |
+| HPS library/CLI | `hps/ingrid-hps/**`, `hps/cli/**`, root Cargo workspace, HPS tool/build integration |
 
 Interface changes are negotiated through this document first; dependent code
 is not changed until the contract is updated.

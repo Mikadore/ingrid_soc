@@ -38,9 +38,12 @@
   primarily in the `src/` core workspace and may be written in Spade or in
   SystemVerilog with a Spade wrapper. Preserve Swim's module layout and route
   source ordering through Bender and the existing Ninja graph.
-- Keep HPS userspace tooling in Zig under `hps`, built through the existing
-  Python/Ninja graph. Do not replace its cross-build with the RISC-V GCC or
-  the Linux image cross compiler.
+- Keep Rust HPS userspace library/CLI code under `hps` in the root Cargo
+  workspace, built through the existing Python/Ninja graph. Do not replace
+  its ARM Cortex-A9 cross-build with the RISC-V GCC or the Linux image cross
+  compiler. Zig is reserved for software that runs on the FPGA soft core
+  (`sw`), kept in the repository without forcing Zig into Cargo. See
+  `docs/25-hps-firmware-migration-baseline.md` for the agreed baseline.
 - Keep the reusable build-system implementation in `pybuild` (CLI under
   `pybuild/cli/`) and the project-specific description in the root
   `build.py`; pybuild loads the description from `build.py`, so values
@@ -80,7 +83,8 @@
 - Keep cocotb tests runnable under Verilator and Questa. Questa remains
   license-gated; report that blocker instead of silently substituting another
   simulator.
-- Keep the Zig HPS CLI cross-build and native fixture-test path.
+- Keep the Rust HPS library/CLI ARM Cortex-A9 cross-build and compile-check
+  path, and the Zig soft-core firmware build path.
 - Keep RTL source ordering explicit through Bender targets; package files
   must precede modules that import them.
 - A lint result is not functional verification. A built SD image and static

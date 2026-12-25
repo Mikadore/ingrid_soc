@@ -3,6 +3,11 @@
 Date: 2026-12-18. Primary sources: altera.com download pages (fetched live),
 the old projects' transcripts, and empirical runs on this machine.
 
+Migration note (docs/25): the repository baseline now uses Rust for HPS
+userspace tooling (root Cargo workspace under `hps/`) and Zig for FPGA
+soft-core firmware (`sw/`). Statements below about Zig building HPS userspace
+describe the pre-migration toolchain evaluation.
+
 ## The landscape has changed (important findings)
 
 1. **Intel FPGA tooling moved to altera.com.** `fpgasoftware.intel.com` is dead
@@ -53,7 +58,7 @@ Legend: ✅ tested working · 🟡 partially tested · 📄 documented, untested
 | xPack riscv-none-elf-gcc 15.2.0-1, `-march=rv32i_zicsr -mabi=ilp32` | ✅ | ELF + dis + bin + hex; ELF runs under QEMU |
 | QEMU riscv32 (10.2.2) `-M virt -bios none` | ✅ | bare-metal hello executes and prints |
 | Podman container `ingrid-oss` (fedora 44: dnf verilator 5.046 + gcc-c++ + ninja + uv + xpack gcc + qemu) | ✅ | full `uv run ingrid test` passes in-container; native↔container alternation now works (container venv lives at `/opt/venv` via `UV_PROJECT_ENVIRONMENT`, and the runner wipes stale build dirs) |
-| Zig 0.17.1 cross → `arm-linux-gnueabihf -mcpu cortex_a9` (static musl) | ✅ | built `build/hps/ingrid-hps`; the same source builds and runs natively |
+| Zig 0.17.1 cross → `arm-linux-gnueabihf -mcpu cortex_a9` (static musl) | ✅ legacy | built the pre-migration Zig HPS CLI; superseded by Rust stable `armv7-unknown-linux-musleabihf` cross-build of `build/hps/ingrid-hps` |
 | cocotb 2.0.1 on Python ≥3.14 | ❌ | hard version cap (`requires-python >=3.12,<3.14` now pinned in pyproject.toml) |
 | Reusing host-generated `sim_build/` inside a container | ❌ | baked absolute paths; wipe `sim_build/` when switching host↔container |
 | Quartus Prime Lite 25.1std Linux install on Bazzite (Fedora 44) | ✅ | installed via SFX .run installers at `~/altera_lite/25.1std`; `quartus_sh --version` = 25.1std.0 Build 1129 |
@@ -73,7 +78,9 @@ Legend: ✅ tested working · 🟡 partially tested · 📄 documented, untested
   - Verilator and QEMU installed via **linuxbrew** (`~/.linuxbrew`), already
     present on the host — no rpm-ostree layering, no host mutation.
   - xPack RISC-V toolchain and Zig 0.17.1 extracted into `toolchain/`
-    (self-contained; `toolchain/install-zig.sh` re-fetches Zig).
+    (self-contained; `toolchain/install-zig.sh` re-fetches Zig for firmware);
+    Rust HPS cross-build uses rustup stable + `armv7-unknown-linux-musleabihf`
+    (`toolchain/install-rust.sh`).
   - Quartus (when installed) goes to `/var/data/ingrid-tools/quartus-lite-25.1std`
     (outside the repo so installers/licenses never enter git).
 - Fully containerized alternative validated: `toolchain/Containerfile.oss`

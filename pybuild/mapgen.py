@@ -10,8 +10,8 @@ Rendered views (all under ``build/generated/``):
 * ``smoke_axil_regs_pkg.sv`` / ``ingrid_smoke_axil_regs.h`` -- smoke map;
 * ``ingrid_platform.h``   -- bootloader/payload firmware constants;
 * ``ingrid_platform.ld``  -- linker-script fragment (``INCLUDE``d);
-* ``ingrid_platform.rs``  -- Rust payload constants module;
-* ``ingrid_platform.zig`` -- HPS Zig constants module;
+* ``ingrid_platform.rs``  -- HPS Rust boundary constants module;
+* ``ingrid_platform.zig`` -- Zig soft-core firmware constants module;
 * ``ingrid_mbox_map_pkg.sv`` -- mailbox register offsets for the RTL;
 * ``ingrid_uart_map_pkg.sv`` -- UART register/bitfield constants for the RTL;
 * ``ingrid_platform.json`` -- machine-readable view for host tests.

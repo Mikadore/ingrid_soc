@@ -27,8 +27,8 @@ Terasic DE10-Nano (Cyclone V SoC, 5CSEBA6U23I7).
   [DE10-Nano bring-up status report](docs/21-de10-nano-bringup-status.md)
   document the HPS-controlled boot milestone: the Quartus-initialized RV64
   bootloader, genuine WFI, the shadow-latching `ingrid_mailbox` doorbell
-  peripheral, the bootloader/handoff contract, the reusable Zig boot
-  library/playground, and the first board bring-up results.
+  peripheral, the bootloader/handoff contract, the reusable Rust HPS boundary
+  library/CLI, and the first board bring-up results.
 - [Bare-metal Rust payload bring-up](docs/22-rust-payload-bringup.md)
   documents the greenfield `sw/rust-payload/` target/toolchain setup
   (custom RV64I-only target, pinned nightly + `rust-src`, `build-std`,
@@ -42,9 +42,10 @@ Terasic DE10-Nano (Cyclone V SoC, 5CSEBA6U23I7).
 - [M-mode Fmax analysis](docs/24-m-mode-fmax.md) records the historical
   post-fit comparison of the M-mode trap/interrupt MVP, the critical-path
   change into CSR trap capture, and the separate 50 MHz-constrained build.
-- [HPS userspace component](hps/README.md) documents the Zig UIO library/CLI,
-  GHRD shared BRAM binding, mailbox/boot commands, and manual board-test
-  steps.
+- [HPS userspace component](hps/README.md) documents the Rust boundary
+  library/CLI, modular mailbox/boot protocols, GHRD shared BRAM binding, and
+  manual board-test steps; Zig soft-core firmware lives under `sw/` and is
+  not part of Cargo.
 - The previous iterations were audited in `docs/01`; the local archive
   (`old-stuff/`) was removed in the 2026-12 repository-layout refactor and
   the audit stands as the record.
@@ -55,19 +56,20 @@ Terasic DE10-Nano (Cyclone V SoC, 5CSEBA6U23I7).
 uv sync                                # python env (uv): cocotb 2.0.1, typer, rich
 toolchain/install-bender.sh           # pinned HDL dependency/source-set manager (cargo)
 toolchain/install-swim.sh             # pinned Spade project/build tool (cargo)
-toolchain/install-zig.sh              # pinned Zig HPS toolchain
-toolchain/install-rust.sh             # pinned Rust nightly + rust-src for the RV64I payload
+toolchain/install-zig.sh              # pinned Zig firmware toolchain (soft core)
+toolchain/install-rust.sh             # Rust + ARM Cortex-A9 musl target for HPS library/CLI
 uv run ingrid doctor                   # tool/dependency report (required vs optional)
 uv run ingrid test                     # lint + cocotb + QEMU + HPS CLI tests
 uv run ingrid build spade              # Swim -> generated SystemVerilog under build/spade.sv
 uv run ingrid test spade --sim verilator  # Cocotb against the generated inactive slot shell
 uv run ingrid test smoke --sim questa  # cocotb tests under Questa (license-gated)
-uv run ingrid test hps                 # Zig CLI's native fixture tests
+uv run ingrid test hps                 # Rust HPS workspace compile check
 uv run ingrid build firmware           # RV32 bare-metal hello
-uv run ingrid build hps                # standalone Zig HPS CLI for ARM Cortex-A9
+uv run ingrid build hps                # Rust HPS library/CLI cross-build (ARM Cortex-A9)
 ```
 Requirements: `uv`, `ninja`, `verilator`, `qemu-system-riscv32`, and Rust
-`cargo` for the one-time Bender/Swim installs; the xPack RISC-V GCC and Zig
+`cargo` for the one-time Bender/Swim installs and HPS workspace; the Zig
+firmware toolchain and legacy xPack RISC-V GCC
 are vendored under `toolchain/`. Bender 0.31.0 and Swim 0.21.0 install into
 ignored `build/tools/`. Python remains the typed build configuration — the
 root `build.py` is the authoritative project description, `pybuild/` holds
@@ -85,9 +87,10 @@ Zicsr/MRET M-mode traps and interrupts (docs/18), and genuine `WFI`
 (docs/19 section 5). The HPS boot milestone boots a Quartus-initialized
 bootloader from the shared BRAM, waits in WFI, validates an HPS-submitted
 BOOT request through the `ingrid_mailbox` doorbell, and transfers to the
-payload (docs/19/20). The RV32 firmware smoke program and Zig HPS userspace
-build remain separate workflows; see
-[the RV64 architecture notes](docs/07-rv64-architecture.md).
+payload (docs/19/20). The Zig soft-core firmware and Rust HPS boundary library/CLI
+build remain separate workflows (Zig stays outside Cargo); see
+[the RV64 architecture notes](docs/07-rv64-architecture.md) and
+[the migration baseline](docs/25-hps-firmware-migration-baseline.md).
 
 ## Vendor flow (one manual download required)
 
