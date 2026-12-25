@@ -9,8 +9,13 @@ Files:
 
 - `hps/uio.zig` — reusable Linux UIO discovery, map planning, `/dev/uioN`
   mapping, bounds/alignment checking, and explicit MMIO access.
+- `hps/ingrid.zig` — reusable HPS-side boot library on top of `uio.zig`:
+  `ghrd-bram` image staging with readback verification, the `ingrid-mbox`
+  doorbell/status protocol (request publication, ring, bounded result wait),
+  and handoff/result readers. Public types and raw register offsets stay
+  exposed for experimentation.
 - `hps/main.zig` — the `ingrid-hps` command-line tool, including the GHRD
-  BRAM playground commands.
+  BRAM playground, mailbox status, and `boot run` commands.
 - Built executable: `build/hps/ingrid-hps` (ARM Cortex-A9).
 
 ## UIO library API (`hps/uio.zig`)
@@ -85,11 +90,16 @@ ingrid-hps [--sysfs-root PATH] [--dev-root PATH] bram info [--device NAME] [--ma
 ingrid-hps ... bram read --offset OFFSET [--width 8|16|32|64] [--count N]
 ingrid-hps ... bram write --offset OFFSET --value VALUE [--width 8|16|32|64]
 ingrid-hps ... bram fill --offset OFFSET --count N --value VALUE [--width 8|16|32|64]
+ingrid-hps ... mbox info [--device NAME]
+ingrid-hps ... mbox status [--device NAME]
+ingrid-hps ... boot run --payload FILE [--base BASE] [--entry ENTRY] [--seq N] [--timeout MS]
 ingrid-hps ghrd status
 ingrid-hps ghrd bridge enable
 ingrid-hps ghrd sysid
 ingrid-hps ghrd led get
 ingrid-hps ghrd led set --value 0..127
+ingrid-hps core release
+ingrid-hps core status
 ```
 
 `uio list/show/plan` remain discovery/inspection commands; `plan` is still a
@@ -98,6 +108,33 @@ that the map is exactly the reviewed GHRD BRAM window before mapping, and uses
 the library's explicit MMIO accessors. `bram write` and `bram fill` read back
 and verify each write. `--offset` and `--value` accept decimal or `0x` hex;
 `--width` defaults to 32 bits.
+
+## Ingrid boot library and commands (`hps/ingrid.zig`)
+
+The HPS boot milestone (docs/19-hps-boot-handoff.md) adds a second UIO device,
+`ingrid-mbox`, and the library/commands that drive it:
+
+- `mbox info` — device mapping plus ID/CAPS sanity (version and feature bits).
+- `mbox status` — decoded `IRQ_STATUS` (pending/overrun/ack_error/pending_seq),
+  `CORE_STATUS` (ready/busy/result/reason/seq), and `DOORBELL_COUNT`.
+- `boot run --payload FILE` — the complete ordered sequence:
+  1. `Bram.loadImage` stages the file inside the payload region
+     (`0x8000..0x20000` by default) with 32-bit stores, then reads every staged
+     word back and compares (`ImageVerifyMismatch` on mismatch);
+  2. `Mbox.writeStaging` writes ENTRY_PC / IMG_BASE / IMG_LEN / REQ_META (two
+     ordered 32-bit stores each) and reads them back (`StagingMismatch`);
+  3. `Mbox.ringDoorbell` writes the doorbell last;
+  4. `Mbox.waitResult(seq, timeout)` polls with a real deadline and rejects a
+     stale seq; on acceptance `Bram.waitHandoff(seq)` polls the handoff record
+     until magic+seq match, then prints the payload's result magic/counter as
+     execution evidence.
+
+The two readbacks are the ordering mechanism (docs/19 section 6.5): an
+ordinary compiler barrier, or assuming the AXI/Avalon bridges post and retire
+writes in issue order, is not enough. 64-bit registers are always two ordered
+32-bit accesses; every access goes through the bounded, volatile `Mmio`
+accessors with `dmb sy`. All polls are bounded; no `/dev/uioN` index is
+assumed (devices are discovered by sysfs name).
 
 ## GHRD shared BRAM binding
 
@@ -127,6 +164,21 @@ Device-tree and boot configuration (tracked, but not yet board-tested):
 
   It has no `interrupts` property; the pinned kernel's
   `platform_get_irq_optional()` path maps the missing IRQ to `UIO_IRQ_NONE`.
+- The same patch adds the mailbox node behind the same bridge:
+
+  ```dts
+  mbox@8000 {
+      compatible = "uio_pdrv_genirq";
+      linux,uio-name = "ingrid-mbox";
+      reg = <0x00008000 0x00001000>;
+  };
+  ```
+
+  The mailbox register file occupies 256 bytes at bridge offset `0x8000`
+  (HPS physical `0xff208000`); the node claims one page so the UIO mmap has a
+  page-sized resource. It also has no `interrupts` property: HPS-side
+  interrupt notification is a documented extension point (docs/19 section 11),
+  and this milestone polls.
 - The built-in `uio_pdrv_genirq` driver has an empty compatible match table by
   default; its `of_id` module parameter must be set at boot. `build.py`
   `BootConfig.extra_bootargs` therefore contains
@@ -230,6 +282,15 @@ it if either other HPS/FPGA bridge is already out of reset. `sysid` checks the
 loaded design ID; LED commands verify that ID before reading/writing the
 seven-bit LED PIO. These commands do not load an FPGA image; the bridge state
 is volatile across reset or power cycle.
+
+`core release`/`core status` drive the `ingrid_bringup` CONTROL/STATUS
+registers (`0xff207000`/`0xff207004`, docs/15-core-program-bringup.md):
+`release` sets the sticky write-one-to-set `CORE_RELEASE` bit (idempotent; it
+writes only when the bit is clear) and verifies the synchronized
+`STATUS.CORE_RELEASED` bit, while `status` decodes `CORE_RELEASE`, `HALTED`,
+and `CORE_RELEASED`. Under the trap core `HALTED` is an inactive compatibility
+output; bootloader readiness is visible through `mbox status`
+(`CORE_STATUS.CORE_READY`).
 
 ## Verification limits and scope
 

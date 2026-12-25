@@ -343,8 +343,10 @@ up its own trap path; the demo payload spins after writing its result.
   overwrites that file with the converted bootloader image; the edge depends
   on the bootloader binary and the converter. A firmware change therefore
   rebuilds: firmware → hex → Qsys regeneration → Quartus compile, as one
-  dependency chain. `ghrd-verify-init` is a separate inspection target
-  (renders the conversion and checks the resulting file against the ELF).
+  dependency chain. Host tests (`tests/test_platform_map.py`) pin the
+  conversion format and the linked-image size limit; the Quartus compile log
+  is the vendor-side confirmation that the file is parsed as the memory
+  initialization content.
 - Quartus resolves the init file relative to the generated module's
   directory for this flow (the qip adds the `.hex` as a HEX file); the final
   check for this claim is the full Quartus compile + timing run recorded in
