@@ -10,8 +10,9 @@ module ingrid_uart_wrapper (
     input  wire logic        clk,
     input  wire logic        reset,
 
-    // Core-side Avalon-MM slave: 64-bit data, byte address, 8 byte lanes.
-    input  wire logic [31:0] s_address,
+    // Core-side Avalon-MM slave: 64-bit data, 8-bit byte address within the
+    // 256-byte window (QSys addressUnits SYMBOLS, span 0x100), 8 byte lanes.
+    input  wire logic [7:0]  s_address,
     input  wire logic        s_read,
     input  wire logic        s_write,
     input  wire logic [63:0] s_writedata,
@@ -31,7 +32,7 @@ module ingrid_uart_wrapper (
     ingrid_uart u_ingrid_uart (
         .clk             (clk),
         .rst             (reset),
-        .s_address       (s_address),
+        .s_address       ({24'b0, s_address}),
         .s_read          (s_read),
         .s_write         (s_write),
         .s_writedata     (s_writedata),

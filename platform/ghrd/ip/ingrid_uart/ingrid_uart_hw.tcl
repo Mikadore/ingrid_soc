@@ -46,7 +46,7 @@ proc elaborate {} {
     set_interface_property s0 maximumPendingReadTransactions 1
     set_interface_property s0 maximumPendingWriteTransactions 0
     set_interface_property s0 ENABLED true
-    add_interface_port s0 s_address address Input 32
+    add_interface_port s0 s_address address Input 8
     add_interface_port s0 s_read read Input 1
     add_interface_port s0 s_write write Input 1
     add_interface_port s0 s_writedata writedata Input 64
