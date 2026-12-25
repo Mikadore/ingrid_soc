@@ -193,15 +193,25 @@ class TestRealProjectMap:
 
 class TestIntelHex:
     def test_word_index_records_and_checksums(self) -> None:
-        # 12 bytes -> two 8-byte words, little-endian record data, word-index
-        # addresses; the format was verified against a qsys-generate run.
+        # 12 bytes -> two 8-byte words, data bytes most-significant first,
+        # word-index addresses; verified against the vendor altsyncram model.
         text = render_intel_hex(bytes(range(12)), 8)
         lines = text.strip().splitlines()
         assert lines == [
-            ":080000000001020304050607DC",
-            ":0800010008090A0B00000000D1",
+            ":080000000706050403020100DC",
+            ":08000100000000000B0A0908D1",
             ":00000001FF",
         ]
+
+    def test_record_data_is_big_endian_word_order(self) -> None:
+        # The first bootloader word is 0x0000029700004137 (little-endian
+        # bytes 37 41 00 00 97 02 00 00); altsyncram expects the record data
+        # most-significant byte first, so the record bytes are reversed.
+        raw_word = bytes.fromhex("3741000097020000")
+        text = render_intel_hex(raw_word, 8)
+        record = bytes.fromhex(text.splitlines()[0][1:])
+        assert record[4:12] == raw_word[::-1]
+        assert int.from_bytes(record[4:12], "big") == int.from_bytes(raw_word, "little")
 
     def test_extended_linear_address_records(self) -> None:
         data = b"\x11" * (8 * 0x10001)
@@ -211,7 +221,7 @@ class TestIntelHex:
     def test_pad_words_extends_to_the_full_depth(self) -> None:
         text = render_intel_hex(b"\x6f\x00\x00\x00", 8, pad_words=4)
         lines = text.splitlines()
-        assert lines[0] == ":080000006F0000000000000089"
+        assert lines[0] == ":08000000000000000000006F89"
         assert lines[1] == ":080001000000000000000000F7"
         assert lines[2] == ":080002000000000000000000F6"
         assert lines[3] == ":080003000000000000000000F5"
@@ -246,7 +256,7 @@ class TestBin2HexCli:
             check=True,
         )
         assert out.read_text().splitlines() == [
-            ":080000006F0000000000000089",
+            ":08000000000000000000006F89",
             ":00000001FF",
         ]
 

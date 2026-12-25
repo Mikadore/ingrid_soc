@@ -10,8 +10,8 @@ the bootloader, `sw/payload/` the example raw payload.
 
 Outputs `build/sw/bootloader/bootloader.{elf,dis,bin,map,hex}` and
 `build/sw/payload/payload.{elf,dis,bin,map,hex}`. `build.py` owns the flags
-and the Intel HEX view (`sw/tools/bin2hex.py`, one record per 64-bit
-little-endian word); the 16 KiB boot-region limit is enforced at conversion
+and the Intel HEX view (`sw/tools/bin2hex.py`, one record per 64-bit word,
+data bytes most-significant first); the 16 KiB boot-region limit is enforced at conversion
 time with `--max-bytes 0x4000`.
 
 ## Memory layout (core byte addresses)

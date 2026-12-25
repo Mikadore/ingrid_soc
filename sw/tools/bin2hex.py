@@ -13,12 +13,12 @@ Formats:
   quirk where addresses are emitted multiplied by the data width.
 
 * ``intel-hex``: Intel HEX records the Quartus ``altsyncram`` initialization
-  consumes for the GHRD on-chip RAM.  Verified against a ``qsys-generate``
-  run of the exact ``initMemContent=true`` configuration: one record per
-  ``--word-bytes``-wide word, little-endian data bytes, and the record
-  address is the **word index** (not a byte address).  Extended linear
-  address records (type 04) are emitted when the word index exceeds 16 bits.
-  Unaligned tails are zero-padded.
+  consumes for the GHRD on-chip RAM.  Verified against the vendor RAM model:
+  one record per ``--word-bytes``-wide word, data bytes most-significant
+  first (the first record byte is the most-significant byte of the word),
+  and the record address is the **word index** (not a byte address).
+  Extended linear address records (type 04) are emitted when the word index
+  exceeds 16 bits.  Unaligned tails are zero-padded.
 """
 
 import argparse
@@ -74,7 +74,9 @@ def render_intel_hex(data: bytes, word_bytes: int, pad_words: int | None = None)
         if high != upper:
             upper = high
             lines.append(intel_hex_record(0, 0x04, bytes([(high >> 8) & 0xFF, high & 0xFF])))
-        lines.append(intel_hex_record(index & 0xFFFF, 0x00, word))
+        # altsyncram interprets the first record byte as the most-significant
+        # byte of the word; the raw binary is little-endian, so reverse it.
+        lines.append(intel_hex_record(index & 0xFFFF, 0x00, word[::-1]))
     lines.append(intel_hex_record(0, 0x01, b""))
     return "\n".join(lines) + "\n"
 
