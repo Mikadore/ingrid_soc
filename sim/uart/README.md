@@ -1,9 +1,14 @@
-# UART verification scaffold — contract required before tests
+# UART verification scaffold — contract adapted to the in-progress RTL
 
-This directory holds the **test side only** for a future Avalon-MM UART
-peripheral. No UART RTL exists in this checkout, so no UART behavior is
-claimed or tested here. Nothing in this directory is wired into `build.py`,
-`Bender.yml`, or the normal `ingrid test` targets.
+This directory holds the **test side** for a future Avalon-MM UART
+peripheral. A partial UART RTL now exists in `src/uart.spade`: 8-entry TX/RX
+FIFOs, fixed divisor 22, byte-lane-0 THR writes and RBR reads with a one-cycle
+`readdatavalid`, 16x RX sampling, and the two-cycle waitrequest write
+handshake; control/status registers and IRQs are not implemented yet. The
+contract/tests below are being adapted to that RTL as its control map is
+introduced. Nothing in this directory is wired into `build.py`, `Bender.yml`,
+or the normal `ingrid test` targets, and no UART behavior is claimed or
+tested here.
 
 ## What was inspected
 
