@@ -1,26 +1,63 @@
-/* Bootloader link script: freestanding RV64 image in the 16 KiB boot region.
+/* Bootloader link script: freestanding RV64 Zig image in the 16 KiB boot
+ * region.
  *
- * INCLUDE pulls in the generated INGRID_* constants (build/generated/
+ * INCLUDE pulls in generated INGRID_* constants (build/generated/
  * ingrid_platform.ld, rendered from build.py by pybuild.mapgen).
- *
- * Layout: .text starts at INGRID_BOOT_BASE (byte address 0) with the reset
- * vector (.text.entry) first, so the raw objcopy binary starts with _start at
- * offset 0. .rodata, .data and .bss stay inside [INGRID_BOOT_BASE,
- * INGRID_BOOT_END); the 16 KiB limit is enforced by bin2hex.py --max-bytes
- * 0x4000 at conversion time.
+ * The Ninja link command runs from the repository root, so the INCLUDE path is
+ * repo-relative. The image is linked at INGRID_BOOT_BASE (core byte address 0)
+ * with _start in .text.entry first, so the raw objcopy binary starts at _start
+ * offset 0. The direct-mode trap handler stays in its own 4-byte-aligned
+ * .text.handler section; Zig helpers/constants follow in .text/.rodata/.data.
+ * The 16 KiB limit is enforced by both bin2hex.py --max-bytes and the ELF map
+ * limit in sw/tools/elf_views.py / check_rv64i.py.
  */
 ENTRY(_start)
 INCLUDE build/generated/ingrid_platform.ld
 
 SECTIONS
 {
-  .text INGRID_BOOT_BASE :
+  .text.entry INGRID_BOOT_BASE :
   {
-    *(.text.entry)          /* reset entry first: byte 0 is _start */
-    *(.text*)
-    *(.rodata*)
+    KEEP(*(.text.entry))
   }
-  .data : { *(.data*) }
-  .bss : { *(.bss*) *(COMMON) }
+  .text.handler :
+  {
+    KEEP(*(.text.handler))
+  }
+  .text :
+  {
+    *(.text)
+    *(.text.*)
+  }
+  .rodata :
+  {
+    *(.rodata)
+    *(.rodata.*)
+    *(.srodata)
+    *(.srodata.*)
+  }
+  .data :
+  {
+    *(.data)
+    *(.data.*)
+    *(.sdata)
+    *(.sdata.*)
+  }
+  .bss (NOLOAD) :
+  {
+    *(.bss)
+    *(.bss.*)
+    *(.sbss)
+    *(.sbss.*)
+    *(COMMON)
+  }
   _bootloader_end = .;
+  ASSERT(_bootloader_end <= INGRID_BOOT_END,
+         "Zig bootloader exceeds INGRID_BOOT_END")
+  /DISCARD/ :
+  {
+    *(.eh_frame*)
+    *(.comment*)
+    *(.note*)
+  }
 }

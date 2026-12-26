@@ -1,18 +1,24 @@
 #!/usr/bin/env python3
-"""check_rv64i.py -- audit a linked Ingrid payload ELF against the core ISA.
+"""check_rv64i.py -- audit a linked Ingrid firmware ELF against the core ISA.
 
 The Ingrid core implements RV64I with 32-bit instruction encodings plus the
 documented M-mode Zicsr/MRET/WFI subset (docs/18, docs/19 section 5). It does
-not implement M, A, F, D, C or FENCE.I. This tool decodes every 32-bit word in
-the linked .text section with the same opcode/funct rules as src/decode.spade
-and fails on any instruction outside that subset, on compressed/unknown
-encodings, on undefined symbols, or on any allocatable section outside the
-payload region. It also checks the raw objcopy binary matches the ELF's
-file-backed segments and stays inside [PAYLOAD_BASE, PAYLOAD_END).
+not implement M, A, F, D, C or FENCE.I. RV32 smoke firmware must likewise stay
+in the 32-bit base subset (no compressed instructions).
+
+This checker decodes every 4-byte instruction word in every executable ELF
+section with the same opcode/funct rules as src/decode.spade, rejects
+compressed/unknown/unsupported encodings, undefined symbols and region
+violations, verifies the raw objcopy binary matches the ELF's file-backed
+allocatable sections, and checks startup/linker-symbol placement. Kinds:
+  * payload    -- linked at PAYLOAD_BASE with stack top/bss/payload end;
+  * bootloader -- linked at BOOT_BASE within the boot region (_bootloader_end);
+  * bringup    -- linked at RAM base within RAM, RV64I Zicsr subset;
+  * hello      -- RV32I QEMU smoke image at 0x80000000 (no compressed C).
 
 Usage:
     check_rv64i.py --elf FILE.elf --platform-json ingrid_platform.json
-                   [--bin FILE.bin]
+                   [--bin FILE.bin] [--kind payload|bootloader|bringup|hello]
 
 Exit status 0 means every linked instruction is supported by the core; a
 report is printed to stdout. On failure diagnostics go to stderr and exit 1.
@@ -27,13 +33,14 @@ import struct
 import sys
 from pathlib import Path
 
-# ELF constants (ELF64 little-endian RISC-V).
 ELF_MAGIC = b"\x7fELF"
+ELFCLASS32 = 1
 ELFCLASS64 = 2
 ELFDATA2LSB = 1
 EM_RISCV = 243
-SHT_NOBITS = 8
+SHT_PROGBITS = 1
 SHT_SYMTAB = 2
+SHT_NOBITS = 8
 SHF_ALLOC = 0x2
 SHF_EXECINSTR = 0x4
 SHF_WRITE = 0x1
@@ -44,15 +51,20 @@ SUPPORTED_CSRS = frozenset(
     {0x300, 0x304, 0x305, 0x340, 0x341, 0x342, 0x343, 0x344}
 )
 
-# Mapping symbols lld emits for the RV64I-only target feature set.
-RV64I_MAPPING_SYMBOL = re.compile(r"^\$xrv64i[0-9]+p[0-9]+$")
+# Rust lld emitted explicit `$xrv64i...` mapping symbols; Zig emits plain `$x`.
+# Accept plain `$x` and the documented RV64I/RV32I mapping symbol names only.
+RV64I_MAPPING_SYMBOL = re.compile(r"^\$xrv(?:32|64)i[0-9]+p[0-9]+$")
+
+HELLO_BASE = 0x80000000
+HELLO_RAM_SIZE = 0x4000000
+HELLO_STACK_TOP = 0x84000000
 
 
 class UnsupportedInstruction(ValueError):
     """The instruction is outside the Ingrid core's implemented subset."""
 
 
-def _op(word: int, name: str) -> str:
+def _op(word: int) -> str:
     opcode = word & 0x7F
     funct3 = (word >> 12) & 0x7
     funct7 = (word >> 25) & 0x7F
@@ -167,37 +179,56 @@ def _op(word: int, name: str) -> str:
     raise UnsupportedInstruction(f"unsupported opcode {opcode:#x}")
 
 
-def decode_instruction(word: int) -> str:
+def decode_instruction(word: int, ignored: str = "instruction") -> str:
     """Return the mnemonic for an Ingrid-supported 32-bit instruction."""
-    return _op(word, "instruction")
+    del ignored
+    return _op(word)
 
 
 class _Elf:
+    """Minimal ELF32/ELF64 little-endian RISC-V parser for auditing/views."""
+
     def __init__(self, data: bytes):
         if len(data) < 64 or data[:4] != ELF_MAGIC:
             raise ValueError("not an ELF file (bad magic)")
-        if data[4] != ELFCLASS64 or data[5] != ELFDATA2LSB:
-            raise ValueError("expected a 64-bit little-endian ELF")
+        self.data = data
+        self.elf_class = data[4]
+        if self.elf_class not in (ELFCLASS32, ELFCLASS64) or data[5] != ELFDATA2LSB:
+            raise ValueError("expected little-endian 32/64-bit ELF")
         machine = struct.unpack_from("<H", data, 18)[0]
         if machine != EM_RISCV:
             raise ValueError(f"expected e_machine=EM_RISCV, got {machine}")
-        self.data = data
-        self.entry = struct.unpack_from("<Q", data, 24)[0]
-        e_shoff = struct.unpack_from("<Q", data, 40)[0]
-        e_shentsize = struct.unpack_from("<H", data, 58)[0]
-        e_shnum = struct.unpack_from("<H", data, 60)[0]
-        e_shstrndx = struct.unpack_from("<H", data, 62)[0]
-        if e_shoff == 0 or e_shentsize < 64 or e_shnum == 0:
+        if self.elf_class == ELFCLASS64:
+            self.entry = struct.unpack_from("<Q", data, 24)[0]
+            e_shoff = struct.unpack_from("<Q", data, 40)[0]
+            e_shentsize = struct.unpack_from("<H", data, 58)[0]
+            e_shnum = struct.unpack_from("<H", data, 60)[0]
+            e_shstrndx = struct.unpack_from("<H", data, 62)[0]
+            min_shdr = 64
+        else:
+            self.entry = struct.unpack_from("<I", data, 24)[0]
+            e_shoff = struct.unpack_from("<I", data, 32)[0]
+            e_shentsize = struct.unpack_from("<H", data, 46)[0]
+            e_shnum = struct.unpack_from("<H", data, 48)[0]
+            e_shstrndx = struct.unpack_from("<H", data, 50)[0]
+            min_shdr = 40
+        if e_shoff == 0 or e_shentsize < min_shdr or e_shnum == 0:
             raise ValueError("ELF has no usable section table")
         self.raw_sections = []
         for i in range(e_shnum):
             off = e_shoff + i * e_shentsize
-            if off + 64 > len(data):
+            if off + min_shdr > len(data):
                 raise ValueError("truncated section header table")
-            (
-                sh_name, sh_type, sh_flags, sh_addr, sh_offset, sh_size,
-                sh_link, sh_info, sh_addralign, sh_entsize,
-            ) = struct.unpack_from("<IIQQQQIIQQ", data, off)
+            if self.elf_class == ELFCLASS64:
+                (
+                    sh_name, sh_type, sh_flags, sh_addr, sh_offset, sh_size,
+                    sh_link, sh_info, sh_addralign, sh_entsize,
+                ) = struct.unpack_from("<IIQQQQIIQQ", data, off)
+            else:
+                (
+                    sh_name, sh_type, sh_flags, sh_addr, sh_offset, sh_size,
+                    sh_link, sh_info, sh_addralign, sh_entsize,
+                ) = struct.unpack_from("<IIIIIIIIII", data, off)
             self.raw_sections.append({
                 "index": i, "name_off": sh_name, "type": sh_type,
                 "flags": sh_flags, "addr": sh_addr, "offset": sh_offset,
@@ -208,15 +239,16 @@ class _Elf:
             raise ValueError("bad e_shstrndx")
         strsec = self.raw_sections[e_shstrndx]
         strtab = data[strsec["offset"]:strsec["offset"] + strsec["size"]]
-        self.sections: dict[str, dict] = {}
+        self.sections = {}
         for sec in self.raw_sections:
             name_off = sec["name_off"]
             end = strtab.find(b"\x00", name_off)
             if end < 0:
                 end = len(strtab)
-            name = strtab[name_off:end].decode("ascii", "replace")
-            sec["name"] = name
-            self.sections[name] = sec
+            sec["name"] = strtab[name_off:end].decode("ascii", "replace")
+            # Preserve first occurrence for section lookups; keep raw list too.
+            self.sections.setdefault(sec["name"], sec)
+        self.raw_section_list = self.raw_sections
 
     def bytes_of(self, sec: dict) -> bytes:
         if sec["type"] == SHT_NOBITS:
@@ -225,26 +257,29 @@ class _Elf:
 
     def symbols(self) -> tuple[dict[str, dict], list[tuple[str, int]]]:
         symtab = next(
-            (s for s in self.sections.values() if s["type"] == SHT_SYMTAB),
+            (s for s in self.raw_section_list if s["type"] == SHT_SYMTAB),
             None,
         )
         if symtab is None:
-            raise ValueError("ELF has no .symtab")
+            raise ValueError("ELF has no .symtab (build with -fno-strip)")
         strsec = self.raw_sections[symtab["link"]]
         strtab = self.data[strsec["offset"]:strsec["offset"] + strsec["size"]]
-        entsize = symtab["entsize"] or 24
+        entsize = symtab["entsize"] or (24 if self.elf_class == ELFCLASS64 else 16)
         named: dict[str, dict] = {}
         undefined: list[tuple[str, int]] = []
         for off in range(
-            symtab["offset"],
-            symtab["offset"] + symtab["size"],
-            entsize,
+            symtab["offset"], symtab["offset"] + symtab["size"], entsize
         ):
-            if off + 24 > len(self.data):
+            if off + entsize > len(self.data):
                 raise ValueError("truncated symbol table")
-            st_name, st_info, st_other, st_shndx, st_value, st_size = struct.unpack_from(
-                "<IBBHQQ", self.data, off
-            )
+            if self.elf_class == ELFCLASS64:
+                st_name, st_info, st_other, st_shndx, st_value, st_size = (
+                    struct.unpack_from("<IBBHQQ", self.data, off)
+                )
+            else:
+                st_name, st_value, st_size, st_info, st_other, st_shndx = (
+                    struct.unpack_from("<IIIBBH", self.data, off)
+                )
             end = strtab.find(b"\x00", st_name)
             if end < 0:
                 end = len(strtab)
@@ -261,60 +296,101 @@ class _Elf:
         return named, undefined
 
 
+class _ElfParser:
+    def __init__(self, data: bytes):
+        self.data = data
+
+    def bytes_of(self, sec: dict) -> bytes:
+        if sec["type"] == SHT_NOBITS:
+            return b""
+        return self.data[sec["offset"]:sec["offset"] + sec["size"]]
+
+
+def _audit_regions(platform: dict, kind: str) -> tuple[int, int, str]:
+    if kind == "payload":
+        base = int(platform["payload"]["base"])
+        size = int(platform["payload"]["size"])
+        return base, size, "payload"
+    if kind == "bootloader":
+        base = int(platform["boot"]["base"])
+        size = int(platform["boot"]["size"])
+        return base, size, "boot"
+    if kind == "bringup":
+        base = int(platform["ram"]["base"])
+        size = int(platform["ram"]["size"])
+        return base, size, "ram"
+    if kind == "hello":
+        return HELLO_BASE, HELLO_RAM_SIZE, "qemu-ram"
+    raise ValueError(f"unknown audit kind '{kind}'")
+
+
 def audit_elf(
     elf_path: Path,
     platform: dict,
     bin_path: Path | None = None,
+    kind: str = "payload",
 ) -> str:
     data = elf_path.read_bytes()
     elf = _Elf(data)
-    payload_base = int(platform["payload"]["base"])
-    payload_size = int(platform["payload"]["size"])
-    payload_end = payload_base + payload_size
-    result_magic = int(platform["result"]["magic"])
-    result_base = int(platform["result"]["base"])
-    boot_stack_top = int(platform["boot_stack_top"])
+    base, size, region_name = _audit_regions(platform, kind)
+    limit_end = base + size
 
     errors: list[str] = []
-
-    if elf.entry != payload_base:
+    if elf.entry != base:
         errors.append(
-            f"ELF entry {elf.entry:#x} != payload base {payload_base:#x}"
+            f"ELF entry {elf.entry:#x} != expected base {base:#x}"
         )
 
-    text = elf.sections.get(".text")
-    if text is None:
-        errors.append("ELF has no .text section")
-        text_bytes = b""
-    else:
-        text_bytes = elf.bytes_of(text)
-        if text["addr"] != payload_base:
+    # Executable sections: decode every instruction word (32-bit encodings).
+    exec_sections = sorted(
+        (
+            s for s in elf.raw_section_list
+            if (s["flags"] & SHF_ALLOC)
+            and (s["flags"] & SHF_EXECINSTR)
+            and s["type"] == SHT_PROGBITS
+        ),
+        key=lambda s: s["addr"],
+    )
+    mnemonics: dict[str, int] = {}
+    instruction_count = 0
+    exec_summaries = []
+    for sec in exec_sections:
+        bytes_text = elf.bytes_of(sec)
+        if len(bytes_text) % 4 != 0:
             errors.append(
-                f".text address {text['addr']:#x} != payload base {payload_base:#x}"
+                f"executable section {sec['name']} length {len(bytes_text)} "
+                "is not a multiple of 4 (compressed/misaligned stream)"
             )
-        if not (text["flags"] & SHF_EXECINSTR):
-            errors.append(".text is not marked executable")
-        if len(text_bytes) % 4 != 0:
-            errors.append(
-                f".text length {len(text_bytes)} is not a multiple of 4 "
-                "(compressed/misaligned instruction stream)"
-            )
+        for off in range(0, len(bytes_text) - (len(bytes_text) % 4), 4):
+            word = struct.unpack_from("<I", bytes_text, off)[0]
+            addr = sec["addr"] + off
+            try:
+                mnemonic = decode_instruction(word)
+            except UnsupportedInstruction as exc:
+                errors.append(
+                    f"unsupported instruction at {addr:#x}: "
+                    f"{word:#010x} ({exc})"
+                )
+                continue
+            instruction_count += 1
+            mnemonics[mnemonic] = mnemonics.get(mnemonic, 0) + 1
+        exec_summaries.append(f"{sec['name']} [{sec['addr']:#x}, "
+                              f"{sec['addr'] + sec['size']:#x})")
 
-    # All allocatable sections must be inside the payload region and ordered
-    # without overlapping.
-    alloc = sorted(
-        (s for s in elf.sections.values() if s["flags"] & SHF_ALLOC),
+    # Allocatable sections must stay inside the image region and not overlap.
+    alloc_sections = sorted(
+        (s for s in elf.raw_section_list if s["flags"] & SHF_ALLOC),
         key=lambda s: s["addr"],
     )
     spans = []
-    for sec in alloc:
+    for sec in alloc_sections:
         start, end = sec["addr"], sec["addr"] + sec["size"]
         if sec["size"] == 0:
             continue
-        if not (payload_base <= start and end <= payload_end):
+        if not (base <= start and end <= limit_end):
             errors.append(
                 f"section {sec['name']} [{start:#x}, {end:#x}) is outside "
-                f"payload region [{payload_base:#x}, {payload_end:#x})"
+                f"{region_name} region [{base:#x}, {limit_end:#x})"
             )
         for prev_name, prev_start, prev_end in spans:
             if start < prev_end:
@@ -330,106 +406,124 @@ def audit_elf(
     start_sym = symbols.get("_start")
     if start_sym is None:
         errors.append("missing _start symbol")
-    elif start_sym["value"] != payload_base:
+    elif start_sym["value"] != base:
         errors.append(
-            f"_start at {start_sym['value']:#x} != payload base {payload_base:#x}"
+            f"_start at {start_sym['value']:#x} != image base {base:#x}"
         )
 
-    stack_sym = symbols.get("_stack_top")
-    if stack_sym is None:
-        errors.append("missing _stack_top symbol")
-    elif stack_sym["value"] != boot_stack_top:
-        errors.append(
-            f"_stack_top {stack_sym['value']:#x} != boot stack top {boot_stack_top:#x}"
-        )
-
-    bss = elf.sections.get(".bss")
-    bss_start_sym = symbols.get("__bss_start")
-    bss_end_sym = symbols.get("__bss_end")
-    if bss_start_sym is None or bss_end_sym is None:
-        errors.append("missing __bss_start/__bss_end symbols")
-    else:
-        bss_start = bss_start_sym["value"]
-        bss_end = bss_end_sym["value"]
-        if bss_start % 8 != 0 or bss_end % 8 != 0:
-            errors.append("__bss_start/__bss_end are not 8-byte aligned")
-        if bss_start > bss_end:
-            errors.append("__bss_start is after __bss_end")
-        if not (payload_base <= bss_start <= bss_end <= payload_end):
+    # Startup/linker symbols by image kind.
+    if kind == "payload":
+        boot_stack_top = int(platform["boot_stack_top"])
+        stack_sym = symbols.get("_stack_top")
+        if stack_sym is None:
+            errors.append("missing _stack_top symbol")
+        elif stack_sym["value"] != boot_stack_top:
             errors.append(
-                f".bss [{bss_start:#x}, {bss_end:#x}) is outside payload region"
+                f"_stack_top {stack_sym['value']:#x} != boot stack top "
+                f"{boot_stack_top:#x}"
             )
-        if bss is not None:
-            if bss["addr"] != bss_start:
-                errors.append(
-                    f".bss address {bss['addr']:#x} != __bss_start {bss_start:#x}"
-                )
-            if bss["addr"] + bss["size"] != bss_end:
-                errors.append(
-                    f".bss end {bss['addr'] + bss['size']:#x} "
-                    f"!= __bss_end {bss_end:#x}"
-                )
+        payload_end_sym = symbols.get("_payload_end")
+        if payload_end_sym is None:
+            errors.append("missing _payload_end symbol")
+        elif payload_end_sym["value"] > limit_end:
+            errors.append(
+                f"_payload_end {payload_end_sym['value']:#x} exceeds "
+                f"payload end {limit_end:#x}"
+            )
 
-    payload_end_sym = symbols.get("_payload_end")
-    if payload_end_sym is None:
-        errors.append("missing _payload_end symbol")
-    elif payload_end_sym["value"] > payload_end:
-        errors.append(
-            f"_payload_end {payload_end_sym['value']:#x} exceeds "
-            f"payload end {payload_end:#x}"
-        )
+        bss_start_sym = symbols.get("__bss_start")
+        bss_end_sym = symbols.get("__bss_end")
+        if bss_start_sym is None or bss_end_sym is None:
+            errors.append("missing __bss_start/__bss_end symbols")
+        else:
+            bss_start = bss_start_sym["value"]
+            bss_end = bss_end_sym["value"]
+            if bss_start % 8 != 0 or bss_end % 8 != 0:
+                errors.append("__bss_start/__bss_end are not 8-byte aligned")
+            if bss_start > bss_end:
+                errors.append("__bss_start is after __bss_end")
+            if not (base <= bss_start <= bss_end <= limit_end):
+                errors.append(
+                    f".bss [{bss_start:#x}, {bss_end:#x}) outside payload region"
+                )
+            bss = elf.sections.get(".bss")
+            if bss is not None:
+                if bss["addr"] != bss_start:
+                    errors.append(
+                        f".bss address {bss['addr']:#x} != __bss_start {bss_start:#x}"
+                    )
+                if bss["addr"] + bss["size"] != bss_end:
+                    errors.append(
+                        f".bss end {bss['addr'] + bss['size']:#x} "
+                        f"!= __bss_end {bss_end:#x}"
+                    )
+    elif kind == "bootloader":
+        end_sym = symbols.get("_bootloader_end")
+        if end_sym is None:
+            errors.append("missing _bootloader_end symbol")
+        elif not (base <= end_sym["value"] <= limit_end):
+            errors.append(
+                f"_bootloader_end {end_sym['value']:#x} outside boot region "
+                f"[{base:#x}, {limit_end:#x})"
+            )
+    elif kind == "bringup":
+        if not (base <= elf.entry <= limit_end):
+            errors.append(f"bringup entry outside ram region")
+    elif kind == "hello":
+        stack_sym = symbols.get("_stack_top")
+        if stack_sym is None:
+            errors.append("missing _stack_top symbol")
+        elif stack_sym["value"] != HELLO_STACK_TOP:
+            errors.append(
+                f"_stack_top {stack_sym['value']:#x} != QEMU stack top "
+                f"{HELLO_STACK_TOP:#x}"
+            )
 
-    for name, sym in sorted(symbols.items()):
+    mapping_errors = []
+    for name in sorted(symbols):
         if not name.startswith("$x"):
             continue
+        if name == "$x":
+            continue  # Zig default x mapping symbol (no extension suffix)
         if not RV64I_MAPPING_SYMBOL.match(name):
-            errors.append(
-                f"mapping symbol {name} indicates a non-RV64I ISA region"
+            mapping_errors.append(
+                f"mapping symbol {name} indicates a non-base ISA region"
             )
+    errors.extend(mapping_errors)
 
-    # Decode every instruction in .text against the core-supported subset.
-    mnemonics: dict[str, int] = {}
-    instruction_count = 0
-    if text is not None:
-        for off in range(0, len(text_bytes) - (len(text_bytes) % 4), 4):
-            word = struct.unpack_from("<I", text_bytes, off)[0]
-            addr = text["addr"] + off
-            try:
-                mnemonic = decode_instruction(word)
-            except UnsupportedInstruction as exc:
-                errors.append(
-                    f"unsupported instruction at {addr:#x}: "
-                    f"{word:#010x} ({exc})"
-                )
-                continue
-            instruction_count += 1
-            mnemonics[mnemonic] = mnemonics.get(mnemonic, 0) + 1
-
+    # Raw objcopy binary must match ELF file-backed alloc sections exactly.
     expected_bin = bytearray()
-    for sec in alloc:
-        if sec["type"] == SHT_NOBITS or sec["size"] == 0:
-            continue
-        start = sec["addr"] - payload_base
-        if start < 0:
-            continue
-        if start > len(expected_bin):
-            expected_bin.extend(b"\x00" * (start - len(expected_bin)))
-        content = elf.bytes_of(sec)
-        if start < len(expected_bin):
-            errors.append(f"file-backed section {sec['name']} overlaps another")
-            continue
-        expected_bin.extend(content)
-    if len(expected_bin) > payload_size:
+    file_backed = sorted(
+        (
+            s for s in alloc_sections
+            if s["type"] == SHT_PROGBITS and s["size"] > 0
+        ),
+        key=lambda s: s["addr"],
+    )
+    if file_backed:
+        max_end = max(s["addr"] + s["size"] for s in file_backed)
+        expected_len = max_end - base
+        expected_bin = bytearray(expected_len)
+        for sec in file_backed:
+            off = sec["addr"] - base
+            if off < 0:
+                errors.append(f"section {sec['name']} below image base")
+                continue
+            content = elf.bytes_of(sec)
+            if off + len(content) > len(expected_bin):
+                # alloc region error already recorded; preserve diagnostics.
+                expected_bin.extend(b"\x00" * (off + len(content) - len(expected_bin)))
+            expected_bin[off:off + len(content)] = content
+    if len(expected_bin) > size:
         errors.append(
-            f"raw image {len(expected_bin)} bytes exceeds payload size "
-            f"{payload_size} bytes"
+            f"raw image {len(expected_bin)} bytes exceeds region size {size} bytes"
         )
     if bin_path is not None:
         bin_bytes = bin_path.read_bytes()
-        if len(bin_bytes) > payload_size:
+        if len(bin_bytes) > size:
             errors.append(
-                f"{bin_path} is {len(bin_bytes)} bytes, exceeding payload "
-                f"size {payload_size} bytes"
+                f"{bin_path} is {len(bin_bytes)} bytes, exceeding region "
+                f"size {size} bytes"
             )
         if bin_bytes != bytes(expected_bin):
             errors.append(
@@ -440,14 +534,6 @@ def audit_elf(
     if errors:
         raise ValueError("\n".join(errors))
 
-    assert text is not None
-    helper_names = [
-        name for name in sorted(symbols)
-        if symbols[name]["shndx"] == text["index"]
-        and not name.startswith("$")
-        and not name.startswith(".")
-    ]
-
     def _section_summary(name: str) -> str:
         sec = elf.sections.get(name)
         if sec is None:
@@ -456,27 +542,70 @@ def audit_elf(
 
     lines = [
         f"ELF: {elf_path}",
-        f"entry: {elf.entry:#x} (_start at payload base)",
-        f".text: {text['addr']:#x}..{text['addr'] + text['size']:#x} "
-        f"({len(text_bytes)} bytes, {instruction_count} instructions)",
-        _section_summary(".rodata"),
-        _section_summary(".data"),
-        f".bss: {(bss_start_sym['value'] if bss_start_sym else 0):#x}.."
-        f"{(bss_end_sym['value'] if bss_end_sym else 0):#x} "
-        f"({elf.sections.get('.bss', {}).get('size', 0)} bytes, zeroed by startup)",
-        f"_stack_top: {stack_sym['value']:#x}" if stack_sym else "_stack_top: missing",
-        f"_payload_end: {payload_end_sym['value']:#x}" if payload_end_sym else "_payload_end: missing",
-        f"result area: magic {result_magic:#018x} at {result_base:#x}",
-        f"raw image: {len(expected_bin)} bytes "
-        f"(limit {payload_size} bytes, payload end {payload_end:#x})",
+        f"kind: {kind} ({region_name} region [{base:#x}, {limit_end:#x}))",
+        f"entry: {elf.entry:#x}",
+        "executable sections: " + ", ".join(exec_summaries),
+        f"instructions audited: {instruction_count}",
+        f"_start: {start_sym['value']:#x}" if start_sym else "_start: missing",
+    ]
+    if kind == "payload":
+        lines += [
+            _section_summary(".text"),
+            _section_summary(".rodata"),
+            _section_summary(".data"),
+            _section_summary(".bss"),
+            f"_stack_top: {symbols.get('_stack_top', {}).get('value', 0):#x}",
+            f"__bss_start: {symbols.get('__bss_start', {}).get('value', 0):#x}",
+            f"__bss_end: {symbols.get('__bss_end', {}).get('value', 0):#x}",
+            f"_payload_end: {symbols.get('_payload_end', {}).get('value', 0):#x}",
+            f"result area: magic {int(platform['result']['magic']):#018x} "
+            f"at {int(platform['result']['base']):#x}",
+            f"raw image: {len(expected_bin)} bytes (region limit {size} bytes, "
+            f"end {limit_end:#x})",
+        ]
+    elif kind == "bootloader":
+        lines += [
+            _section_summary(".text.entry"),
+            _section_summary(".text.handler"),
+            _section_summary(".text"),
+            _section_summary(".rodata"),
+            f"_bootloader_end: {symbols.get('_bootloader_end', {}).get('value', 0):#x}",
+            f"raw image: {len(expected_bin)} bytes (region limit {size} bytes, "
+            f"end {limit_end:#x})",
+        ]
+    elif kind == "bringup":
+        lines += [
+            _section_summary(".text.entry"),
+            _section_summary(".text"),
+            f"raw image: {len(expected_bin)} bytes (region limit {size} bytes, "
+            f"end {limit_end:#x})",
+        ]
+    elif kind == "hello":
+        lines += [
+            _section_summary(".text.entry"),
+            _section_summary(".text"),
+            _section_summary(".rodata"),
+            f"_stack_top: {symbols.get('_stack_top', {}).get('value', 0):#x}",
+            f"raw image: {len(expected_bin)} bytes (region limit {size} bytes, "
+            f"end {limit_end:#x})",
+        ]
+    lines += [
         "instruction histogram: "
         + ", ".join(f"{k}={v}" for k, v in sorted(mnemonics.items())),
-        "ISA audit: PASS (all instructions in the RV64I + documented "
+        "ISA audit: PASS (all instructions in the RV32/RV64 base + documented "
         "Zicsr/MRET/WFI subset)",
+    ]
+    helper_names = [
+        name for name in sorted(symbols)
+        if symbols[name]["shndx"] != SHN_UNDEF
+        and not name.startswith("$")
+        and not name.startswith(".")
+        and symbols[name]["info"] & 0xF == 2  # STT_FUNC
+        and symbols[name]["value"] >= base
     ]
     if helper_names:
         lines.append(
-            "linked functions/symbols in .text: " + ", ".join(helper_names)
+            "linked functions/symbols in image: " + ", ".join(helper_names)
         )
     return "\n".join(lines) + "\n"
 
@@ -484,21 +613,26 @@ def audit_elf(
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         prog="check_rv64i.py",
-        description="Audit a linked Ingrid payload ELF against the core ISA.",
+        description="Audit a linked Ingrid firmware ELF against the core ISA.",
     )
     ap.add_argument("--elf", required=True, type=Path)
     ap.add_argument("--platform-json", required=True, type=Path)
     ap.add_argument("--bin", type=Path, default=None)
+    ap.add_argument(
+        "--kind",
+        default="payload",
+        choices=("payload", "bootloader", "bringup", "hello"),
+    )
     args = ap.parse_args(argv)
     platform = json.loads(args.platform_json.read_text())
     try:
-        report = audit_elf(args.elf, platform, args.bin)
+        report = audit_elf(args.elf, platform, args.bin, kind=args.kind)
     except (OSError, ValueError) as exc:
-        print(f"{args.elf}: RV64I audit FAILED:\n{exc}", file=sys.stderr)
+        print(f"{args.elf}: ISA audit FAILED:\n{exc}", file=sys.stderr)
         return 1
     sys.stdout.write(report)
     return 0
 
 
-if __name__ == "__main__":
+if __name__ == "__main__":  # pragma: no cover
     sys.exit(main())

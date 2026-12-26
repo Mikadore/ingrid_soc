@@ -1,18 +1,36 @@
-# RV64 bootloader and example payload
+# RV64 bootloader and example payload (Zig)
 
-Freestanding images for the HPS-controlled boot milestone. The interface
+Freestanding Zig images for the HPS-controlled boot milestone. The interface
 contract is `docs/19-hps-boot-handoff.md` §3, §6 and §7; this directory owns
-the bootloader, `sw/payload/` the example raw payload.
+the bootloader, `sw/payload/` the example raw payload, and `sw/zig/` the
+reusable firmware library both apps link against.
 
 ## Build
 
-    ninja -f build/build.ninja bootloader payload
+```bash
+uv run ingrid build firmware
+# or individually:
+ninja -f build/build.ninja bootloader payload uart-payload
+```
 
-Outputs `build/sw/bootloader/bootloader.{elf,dis,bin,map,hex}` and
-`build/sw/payload/payload.{elf,dis,bin,map,hex}`. `build.py` owns the flags
-and the Intel HEX view (`sw/tools/bin2hex.py`, one record per 64-bit word,
-data bytes most-significant first); the 16 KiB boot-region limit is enforced at conversion
-time with `--max-bytes 0x4000`.
+The Zig Ninja edges build from the repository root with the pinned Zig 0.17.1
+flags owned by `build.py` (`zig build-exe -fno-entry -fno-compiler-rt
+-fno-unwind-tables -fno-strip -ffunction-sections -T link.ld ...`), wiring
+`sw/zig/firmware.zig` as the `firmware` module and
+`build/generated/ingrid_platform.zig` as the `platform` module. Outputs under
+`build/sw/bootloader/` and `build/sw/payload/`:
+
+- `bootloader.{elf,dis,bin,map,audit.txt,hex}`
+- `payload.{elf,dis,bin,map,audit.txt,hex}`
+- `uart-payload.{elf,dis,bin,map,audit.txt}` under `build/sw/uart-payload/`
+
+`sw/tools/elf_views.py` generates the deterministic `.dis`/`.map` views and
+fails on a region overflow; `sw/tools/check_rv64i.py` decodes every linked
+instruction against the core's RV32/RV64 base + documented Zicsr/MRET/WFI
+subset and checks startup/linker/raw-binary consistency; `sw/tools/bin2hex.py`
+produces the Intel HEX view (one record per 64-bit word, data bytes
+most-significant first). The 16 KiB boot-region limit is enforced by link
+assert, ELF map/audit checks and `--max-bytes`.
 
 ## Memory layout (core byte addresses)
 
@@ -25,12 +43,13 @@ time with `--max-bytes 0x4000`.
 | `0x20000` | mailbox, core 64-bit view |
 
 All constants come from the generated
-`build/generated/ingrid_platform.h` / `.ld` (rendered from `build.py`).
+`build/generated/ingrid_platform.ld` / `.zig` views (rendered from `build.py`).
 
 ## Handoff contract (summary)
 
-1. `_start` sets `sp`/`mtvec`, publishes `CORE_STATUS = CORE_READY`, enables
-   `mie.MEIE`, then sleeps in `wfi`, re-enabling `mstatus.MIE` each pass.
+1. `_start` in `.text.entry` sets `sp`/`mtvec`, publishes
+   `CORE_STATUS = CORE_READY`, enables `mie.MEIE`, then sleeps in `wfi`,
+   re-enabling `mstatus.MIE` each pass.
 2. A machine external interrupt (`mcause = 0x8000...0B`) reads `IRQ_STATUS`;
    clear PENDING (stale level) returns immediately without re-processing.
 3. Otherwise the handler latches the shadow request and validates it in the
@@ -48,6 +67,9 @@ All constants come from the generated
 ## No-return rule
 
 The bootloader keeps no resume context: a payload that returns, executes
-`mret`, or reuses the boot stack corrupts the machine. The example payload
-never returns — it writes the RESULT magic and then spins writing an
-incrementing counter (`1, 2, 3, ...`) as liveness evidence.
+`mret`, or reuses the boot stack corrupts the machine. The example Zig
+payload never returns — it writes the RESULT magic and then spins writing an
+incrementing counter (`1, 2, 3, ...`) as liveness evidence. The Zig UART demo
+payload (`sw/uart-payload/`) keeps that rule and additionally installs its own
+direct-mode trap handler for the fabric-UART RX IRQ echo and `PAYLOAD_ACTIVE`
+rejection.
