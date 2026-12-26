@@ -4,9 +4,8 @@ The Spade decoder recognizes the RV64I `M` register-register encodings and
 selects one of two execution units. The multiplier implements `MUL`, `MULH`,
 `MULHU`, and `MULHSU` with one explicit 64-by-64 unsigned multiply whose
 complete 128-bit product is registered. Signed high-half forms use two's
-complement corrections to that product. The divider accepts `DIV`, `DIVU`,
-`REM`, and `REMU`, but its arithmetic remains an intentional zero-result stub
-marked `UNIMPLEMENTED` in `src/divider.spade`.
+complement corrections to that product. The divider implements `DIV`, `DIVU`,
+`REM`, and `REMU` with a 64-step restoring algorithm.
 
 ## Unit protocol
 
@@ -28,8 +27,10 @@ request slot and holds `response_valid` and `response_result` until
 full 128-bit product on acceptance, raises `response_valid` in the following
 cycle, retains the source operands for signed high-half correction, and can
 accept a replacement request in the same cycle its current response is
-consumed. Its `request_ready` is low while a response is stalled.
-The divider can use variable latency while keeping the same interface.
+consumed. Its `request_ready` is low while a response is stalled. The divider
+returns a divide-by-zero result in the cycle after acceptance; other requests
+run 64 restoring steps before the response. It holds the response under
+backpressure and accepts no second request until that response is consumed.
 Synchronous reset discards an outstanding request or response and returns a
 unit to idle.
 
@@ -102,9 +103,7 @@ ninja -f build/build.ninja platform-generate ghrd-bitstream
 The unit interface benches cover request capture, one outstanding request,
 response backpressure, and reset. The separate arithmetic benches compare
 operations against Python reference arithmetic with directed and seeded
-random operands. The multiplier arithmetic bench passes with this
-implementation. The divider arithmetic bench remains expected to fail until
-its `UNIMPLEMENTED` arithmetic body is filled in.
+random operands. Both arithmetic benches pass with these implementations.
 
 Run the unit-level interface benches individually:
 

@@ -1,5 +1,5 @@
-// Sequential RV64I M-mode core with RV64M execution-unit request shells and
-// architectural trap/interrupt handling. M-unit arithmetic remains TODO.
+// Sequential RV64I M-mode core with RV64M execution units and architectural
+// trap/interrupt handling.
 // The contract is docs/18-m-mode-trap-mvp.md. Only M-mode exists from reset;
 // the eight machine CSRs and Zicsr/MRET are implemented in ingrid_machine_csr.
 // There is no halt instruction: EBREAK/ECALL/faults always enter the machine

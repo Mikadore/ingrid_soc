@@ -177,6 +177,33 @@ async def rv64_multiply_results_commit_through_core(dut):
 
 
 @cocotb.test()
+async def rv64_divide_and_remainder_commit_through_core(dut):
+    # -17 / 5 checks signed truncation toward zero and signed remainder sign;
+    # the unsigned forms use the same all-ones register bit pattern as a large
+    # unsigned dividend.
+    unsigned_dividend = MASK64 - 16
+    program = [
+        addi(-17, 0, 1),
+        addi(5, 0, 2),
+        r_type(1, 2, 1, 4, 3, OP),  # DIV
+        r_type(1, 2, 1, 5, 4, OP),  # DIVU
+        r_type(1, 2, 1, 6, 5, OP),  # REM
+        r_type(1, 2, 1, 7, 6, OP),  # REMU
+        mailbox_store(),
+    ]
+    result = await run_core(dut, program)
+    result.assert_completed()
+    expect_regs(result, {
+        1: unsigned_dividend,
+        2: 5,
+        3: MASK64 - 2,
+        4: unsigned_dividend // 5,
+        5: MASK64 - 1,
+        6: unsigned_dividend % 5,
+    })
+
+
+@cocotb.test()
 async def rv64_word_operations_sign_extend(dut):
     program = [
         addi(-1, 0, 1),

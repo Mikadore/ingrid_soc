@@ -8,11 +8,29 @@ pub struct DividerResponse {
     response_result: uint<64>,
 }
 
-// Single-outstanding request/response interface. A request is accepted on
-// request_valid && request_ready; the operation and both operands are then
-// captured internally. response_valid/result remain stable until
-// response_valid && response_ready. The response latency is intentionally not
-// part of the interface contract.
+fn magnitude(op: DivOp, value: uint<64>) -> uint<64> {
+    let signed_op = match op {
+        DivOp::DIV => true,
+        DivOp::REM => true,
+        _ => false,
+    };
+    let negative = (value & 0x8000000000000000u64) != 0u64;
+    if signed_op && negative { trunc(0u64 - value) } else { value }
+}
+
+fn is_zero_divisor_result(op: DivOp, dividend: uint<64>) -> uint<64> {
+    match op {
+        DivOp::DIV => 0xFFFFFFFFFFFFFFFFu64,
+        DivOp::DIVU => 0xFFFFFFFFFFFFFFFFu64,
+        DivOp::REM => dividend,
+        DivOp::REMU => dividend,
+        DivOp::None => 0u64,
+    }
+}
+
+// Single-outstanding restoring divider. A request is accepted on
+// request_valid && request_ready. It spends 64 Calculate cycles producing one
+// quotient/remainder bit per cycle, then holds the result through backpressure.
 pub entity ingrid_divider(
     clk: clock,
     rst: bool,
@@ -24,44 +42,120 @@ pub entity ingrid_divider(
 ) -> DividerResponse {
     decl next_state;
     decl next_op;
-    decl next_a;
-    decl next_b;
+    decl next_dividend;
+    decl next_divisor;
+    decl next_remainder;
+    decl next_quotient;
+    decl next_count;
+    decl next_dividend_negative;
+    decl next_quotient_negative;
     decl next_result;
 
     reg(clk) state: DividerState reset(rst: DividerState::Idle) = next_state;
     reg(clk) op: DivOp reset(rst: DivOp::None) = next_op;
-    reg(clk) a: uint<64> reset(rst: 0u64) = next_a;
-    reg(clk) b: uint<64> reset(rst: 0u64) = next_b;
+    reg(clk) dividend: uint<64> reset(rst: 0u64) = next_dividend;
+    reg(clk) divisor: uint<64> reset(rst: 0u64) = next_divisor;
+    reg(clk) remainder: uint<65> reset(rst: 0u65) = next_remainder;
+    reg(clk) quotient: uint<64> reset(rst: 0u64) = next_quotient;
+    reg(clk) count: uint<7> reset(rst: 0u7) = next_count;
+    reg(clk) dividend_negative: bool reset(rst: false) = next_dividend_negative;
+    reg(clk) quotient_negative: bool reset(rst: false) = next_quotient_negative;
     reg(clk) result: uint<64> reset(rst: 0u64) = next_result;
 
     let request_ready = match state { DividerState::Idle => !rst, _ => false };
     let response_valid = match state { DividerState::Response => !rst, _ => false };
     let request_accepted = request_valid && request_ready;
     let calculating = match state { DividerState::Calculate => true, _ => false };
+    let last_iteration = count == 63u7;
+    let request_divide_by_zero = request_b == 0u64;
 
-    // TODO(M-extension): implement all four RV64 division/remainder
-    // operations, including divide-by-zero and signed overflow semantics.
-    // This constant result is only a compileable integration stub; it is not
-    // arithmetic behavior and must be replaced by the user implementation.
-    let arithmetic_result = divider_arithmetic(op, a, b);
-    let next_result = if calculating { arithmetic_result } else { result };
+    // Restoring long division. The 65-bit remainder can hold the shifted
+    // partial remainder before a conditional divisor subtraction.
+    let remainder_low: uint<64> = trunc(remainder);
+    let dividend_top_bit: uint<1> = trunc(dividend >> 63);
+    let shifted_remainder: uint<65> = concat(remainder_low, dividend_top_bit);
+    let wide_divisor: uint<65> = zext(divisor);
+    let subtract_divisor = shifted_remainder >= wide_divisor;
+    let step_remainder: uint<65> = if subtract_divisor {
+        trunc(shifted_remainder - wide_divisor)
+    } else {
+        shifted_remainder
+    };
+    let shifted_quotient: uint<64> = trunc(quotient << 1);
+    let step_quotient = if subtract_divisor { shifted_quotient | 1u64 } else { shifted_quotient };
+    let step_magnitude = match op {
+        DivOp::DIV => step_quotient,
+        DivOp::DIVU => step_quotient,
+        DivOp::REM => trunc(step_remainder),
+        DivOp::REMU => trunc(step_remainder),
+        DivOp::None => 0u64,
+    };
+    let step_negative = match op {
+        DivOp::DIV => quotient_negative,
+        DivOp::REM => dividend_negative,
+        _ => false,
+    };
+    let step_result = if step_negative { trunc(0u64 - step_magnitude) } else { step_magnitude };
+
+    let request_sign_a = (request_a & 0x8000000000000000u64) != 0u64;
+    let request_sign_b = (request_b & 0x8000000000000000u64) != 0u64;
+    let request_signed_op = match request_op {
+        DivOp::DIV => true,
+        DivOp::REM => true,
+        _ => false,
+    };
     let next_op = if request_accepted { request_op } else { op };
-    let next_a = if request_accepted { request_a } else { a };
-    let next_b = if request_accepted { request_b } else { b };
+    let next_dividend = if request_accepted {
+        magnitude(request_op, request_a)
+    } else if calculating {
+        trunc(dividend << 1)
+    } else {
+        dividend
+    };
+    let next_divisor = if request_accepted { magnitude(request_op, request_b) } else { divisor };
+    let next_remainder = if request_accepted {
+        0u65
+    } else if calculating {
+        step_remainder
+    } else {
+        remainder
+    };
+    let next_quotient = if request_accepted {
+        0u64
+    } else if calculating {
+        step_quotient
+    } else {
+        quotient
+    };
+    let next_count = if request_accepted {
+        0u7
+    } else if calculating && !last_iteration {
+        trunc(count + 1u7)
+    } else {
+        count
+    };
+    let next_dividend_negative = if request_accepted { request_signed_op && request_sign_a } else { dividend_negative };
+    let next_quotient_negative = if request_accepted {
+        request_signed_op && (request_sign_a != request_sign_b)
+    } else {
+        quotient_negative
+    };
+    let next_result = if request_accepted && request_divide_by_zero {
+        is_zero_divisor_result(request_op, request_a)
+    } else if calculating && last_iteration {
+        step_result
+    } else {
+        result
+    };
     let next_state = match state {
-        DividerState::Idle => if request_accepted { DividerState::Calculate } else { DividerState::Idle },
-        DividerState::Calculate => DividerState::Response,
+        DividerState::Idle => if request_accepted {
+            if request_divide_by_zero { DividerState::Response } else { DividerState::Calculate }
+        } else { DividerState::Idle },
+        DividerState::Calculate => if last_iteration { DividerState::Response } else { DividerState::Calculate },
         DividerState::Response => if response_ready { DividerState::Idle } else { DividerState::Response },
     };
 
     DividerResponse { request_ready, response_valid, response_result: result }
-}
-
-// Arithmetic placeholder kept isolated so the protocol registers above stay
-// intact when the implementation is filled in.
-fn divider_arithmetic(_op: DivOp, _a: uint<64>, _b: uint<64>) -> uint<64> {
-    // UNIMPLEMENTED: replace this return with DIV/DIVU/REM/REMU logic.
-    0u64
 }
 
 // Stable scalar-port top for the independent Cocotb interface bench.
