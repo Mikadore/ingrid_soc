@@ -59,3 +59,13 @@ independently changes the shared register/mailbox contract.
 Do not add or run test suites. Use existing non-test build or compile checks
 where available and report exactly what was run. Never write an SD card or
 program hardware; hardware boot evidence remains explicitly manual.
+
+## Post-review follow-up (supersedes the validation rule above)
+
+Review of PR #52 required restoring meaningful behavioral tests for the Rust
+HPS library and a clean-checkout Cargo build. The migrated library now has
+hardware-independent fixture/mock-MMIO tests (run by `cargo test` and the
+`test-hps-rust` Ninja target), its Cargo `build.rs` renders the authoritative
+platform constants from `build.py` into `OUT_DIR`, and MMIO views share
+ownership of live mappings. The frozen hardware/register/mailbox contract in
+`docs/19` and the generated numeric views are unchanged.

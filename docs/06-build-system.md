@@ -77,7 +77,7 @@ uv run ingrid test-hardware   # planned; reports blockers, does nothing
     standard Cocotb runner. This checks the Spade-to-Verilog-to-Cocotb path
     and the Avalon-MM host ports on the idle shell. It stays separate from
     `smoke` until there is a real core.
-  - `hps` — Rust HPS workspace compile check (`test-hps-rust`).
+  - `hps` — Rust HPS workspace `cargo check --all-targets` + `cargo test` (`test-hps-rust`).
   - `all` (default) — lint + smoke + sw + hps.
 - `sources fetch` is the **only** place sources are downloaded, always as
   pinned immutable refs (tags/commits; branch refs are refused by the

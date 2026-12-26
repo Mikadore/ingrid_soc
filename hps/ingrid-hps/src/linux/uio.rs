@@ -1,14 +1,14 @@
 //! Linux UIO adapter: sysfs discovery, map planning, and `/dev/uioN` mapping.
 //! Kept behind the public library API; the CLI never talks to sysfs directly.
 
-use std::ffi::c_void;
 use std::fs::{self, File};
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::error::UioError;
 use crate::mapping::{find_map_by_index, plan_map, UioDevice, UioMap};
-use crate::mmio::Mmio;
+use crate::mmio::{MappingBacking, Mmio};
 
 pub const MAX_MAPS: usize = 64;
 
@@ -170,12 +170,14 @@ pub fn format_device_path(dev_root: &str, index: usize) -> Result<String, UioErr
 }
 
 /// An open `/dev/uioN` file and its mapped region.
-/// `Drop` unmaps and closes it automatically.
+///
+/// The mapping is owned through `Arc<MappingBacking>`; every `Mmio` view
+/// returned by `mmio()` shares that owner, so dropping `MappedMap` while a
+/// cloned view is still used keeps the mapping alive and unmap happens only
+/// when the last owner is dropped.
 #[derive(Debug)]
 pub struct MappedMap {
-    _file: File,
-    mapping_ptr: *mut u8,
-    mapping_len: usize,
+    _backing: Arc<MappingBacking>,
     mmio: Mmio,
 }
 
@@ -217,26 +219,19 @@ impl MappedMap {
             return Err(UioError::Io(std::io::Error::last_os_error()));
         }
         let base = mapping as *mut u8;
+        let backing = Arc::new(MappingBacking::new(file, base, mapping_len));
         let mmio_base = unsafe { base.add(device_offset) };
-        let mmio = unsafe { Mmio::from_raw(mmio_base, resource_len) };
+        let mmio = unsafe {
+            Mmio::from_backed(mmio_base, resource_len, Arc::clone(&backing))
+        };
         Ok(Self {
-            _file: file,
-            mapping_ptr: base,
-            mapping_len,
+            _backing: backing,
             mmio,
         })
     }
 
     pub fn mmio(&self) -> Mmio {
-        self.mmio
-    }
-}
-
-impl Drop for MappedMap {
-    fn drop(&mut self) {
-        unsafe {
-            libc::munmap(self.mapping_ptr as *mut c_void, self.mapping_len);
-        }
+        self.mmio.clone()
     }
 }
 

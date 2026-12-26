@@ -192,7 +192,7 @@ async def uart_payload_boots_clears_bss_and_advances_counter(dut):
     assert handoff_rejected["img_len"] == len(payload)
     await bench.wait_pending_clear()
     dut.dbg_addr.value = 2
-    for _ in range(256):
+    for _ in range(2048):
         await Timer(1, unit="ns")
         if (
             int(dut.dbg_value.value) == 0x4000

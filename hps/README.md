@@ -36,7 +36,11 @@ The library owns the Ingrid HPS/FPGA boundary API:
   register offsets or region limits;
 - `Mmio` explicit volatile 8/16/32/64-bit accesses with bounds/alignment
   checks and `dmb sy`/compiler barriers; 64-bit helpers are two ordered 32-bit
-  transactions (little-endian low/high), never assumed atomic;
+  transactions (little-endian low/high), never assumed atomic. Views obtained
+  from a library mapping share ownership of the live mapping, so cloning one
+  (including moving it out of `Bram`/`Mailbox`) cannot outlive the mapping;
+  the only raw-pointer constructor (`Mmio::from_raw`) is `unsafe` and
+  documents its caller-owned-lifetime invariant;
 - `UioDevice`/`UioMap`/`MapPlan` metadata and planning primitives;
 - `GhrdHardware` bridge/reset/core-control primitives (GHRD-only bring-up
   facts from repository evidence);
@@ -94,7 +98,9 @@ Install Rust + ARM Cortex-A9 musl target once:
 ```bash
 toolchain/install-rust.sh   # rustup + armv7-unknown-linux-musleabihf target
 uv run ingrid build hps     # Cargo cross-build -> build/hps/ingrid-hps
-uv run ingrid test hps      # Rust workspace compile check (test-hps-rust)
+uv run ingrid test hps      # cargo check --all-targets + cargo test (test-hps-rust)
+cargo check --workspace --locked   # native clean-checkout check (no pre-build)
+cargo test --workspace --locked    # native library behavioral tests
 ```
 
 `toolchain/install-zig.sh` remains the Zig firmware toolchain. Cargo build
@@ -103,6 +109,14 @@ outputs stay under `build/` (`.cargo/config.toml`; the Ninja HPS edge writes
 target uses the Rust toolchain's self-contained static musl CRT/libc and
 `rust-lld`; the target CPU is Cortex-A9 armv7-A. No RISC-V GCC or Linux-image
 cross compiler is used for HPS userspace.
+
+The library's `build.rs` renders the authoritative `build.py` platform map
+through `pybuild.mapgen --rust-out` into Cargo's `OUT_DIR`; thus a clean
+checkout needs no pre-generated `build/generated/ingrid_platform.rs`, while
+the Python/Ninja `register-map` edge still emits the same view under
+`build/generated/`. Python 3 (`INGRID_PYTHON`/`PYTHON` may override the
+interpreter) is required for that build-script step, matching the repository's
+Python-first build policy.
 
 ## Board installation and verification steps (explicit, manual)
 
@@ -147,10 +161,11 @@ command, SSH, networking, or hardware load is added in this migration.
 
 ## Verification limits and scope
 
-- Actually checked by this migration: native Rust workspace compile/release
-  build and fixture CLI checks (`uio list/show/plan`, BRAM read/write/fill,
-  mailbox info/status fixture, boot staging/doorbell readback/timeout fixture)
-  and ARMv7 Cortex-A9 static cross-build. Fixture checks are not hardware.
+- Automated coverage: `cargo test --workspace --locked` runs the library's
+  hardware-independent behavioral tests (UIO fixtures, temp-file mmap, MMIO
+  bounds/ordering, BRAM staging/handoff/result, mailbox sequencing/errors,
+  boot ordering, GHRD helpers, FPGA-manager reporting). Fixture tests are not
+  hardware.
 - Not verified: live `/sys/class/uio` bindings, real `/dev/mem` bridge/LED
   transactions, mailbox doorbell IRQ delivery, core boot/result/handoff on
   the DE10-Nano. Those remain explicit manual board steps.

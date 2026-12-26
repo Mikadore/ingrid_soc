@@ -198,20 +198,26 @@ Behavior:
   (default `/sys`). The tool never assumes a physical address, IRQ number, or
   board-specific device name; everything shown is read from sysfs.
 
-Build and compile checks (`toolchain/install-rust.sh` installs Rust and the
+Build and test commands (`toolchain/install-rust.sh` installs Rust and the
 ARM musl target first):
 
 ```console
-$ uv run ingrid test hps               # Rust workspace compile check
+$ uv run ingrid test hps               # Rust workspace check + behavioral tests
 $ uv run ingrid build hps              # ARM Cortex-A9 static cross-build
 $ build/hps/ingrid-hps --help
+$ cargo check --workspace --locked     # native clean-checkout check
+$ cargo test --workspace --locked      # native behavioral tests
 ```
 
-The tests build sysfs-shaped fixture trees (including missing `name` files,
-malformed hex, ambiguous duplicate names, and non-`uioN` noise entries) in
-temporary directories and exercise discovery, map planning, bounds/alignment
-errors, and a temp-file mmap path for the BRAM commands. The same source
-builds both natively and for the ARM HPS target.
+The Rust tests build sysfs-shaped fixture trees (including missing `name`
+files, malformed hex, ambiguous duplicate names, and non-`uioN` noise entries)
+in temporary directories and exercise discovery, map planning, MMIO
+bounds/alignment/ordering, a temp-file mmap path, BRAM staging/handoff/result,
+mailbox sequencing/errors, boot ordering, and GHRD helpers. The library
+`build.rs` renders the authoritative platform constants from `build.py` into
+Cargo's `OUT_DIR`, so native Cargo works from a clean checkout; the
+Python/Ninja flow still generates the same view under `build/generated/`. The
+same source builds both natively and for the ARM HPS target.
 
 Remaining work: hardware verification of the UIO DT binding and BRAM
 read/write values, interrupt wait/source-clear/rearm (`read()`/epoll on the

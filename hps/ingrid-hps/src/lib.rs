@@ -13,9 +13,14 @@ pub mod hps;
 mod linux;
 pub mod mapping;
 pub mod mmio;
-#[path = "../../../build/generated/ingrid_platform.rs"]
-pub mod platform;
+#[allow(dead_code)]
+pub mod platform {
+    include!(concat!(env!("OUT_DIR"), "/ingrid_platform.rs"));
+}
 pub mod protocol;
+
+#[cfg(test)]
+mod tests;
 
 pub use config::{
     BoundaryConfig, DEFAULT_DEV_MEM, DEFAULT_DEV_ROOT, DEFAULT_SYSFS_ROOT, ENV_DEV_MEM,

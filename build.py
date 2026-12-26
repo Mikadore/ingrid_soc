@@ -897,6 +897,7 @@ def project(root: Path) -> ProjectConfig:
         target="armv7-unknown-linux-musleabihf",
         sources=(
             _P("hps/ingrid-hps/Cargo.toml"),
+            _P("hps/ingrid-hps/build.rs"),
             _P("hps/ingrid-hps/src/config.rs"),
             _P("hps/ingrid-hps/src/error.rs"),
             _P("hps/ingrid-hps/src/ghrd.rs"),
@@ -912,6 +913,7 @@ def project(root: Path) -> ProjectConfig:
             _P("hps/ingrid-hps/src/protocol/bram.rs"),
             _P("hps/ingrid-hps/src/protocol/mailbox.rs"),
             _P("hps/ingrid-hps/src/protocol/mod.rs"),
+            _P("hps/ingrid-hps/src/tests.rs"),
             _P("hps/cli/Cargo.toml"),
             _P("hps/cli/src/main.rs"),
             _P(".cargo/config.toml"),

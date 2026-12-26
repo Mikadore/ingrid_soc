@@ -1045,13 +1045,28 @@ def _tests(
         )
     )
 
-    # Keep the Rust HPS workspace compile check inside the same Ninja graph.
+    # Keep the Rust HPS workspace compile check and behavioral tests inside
+    # the same Ninja graph. `cargo check --all-targets` retains a clean compile
+    # diagnostic; `cargo test` executes the hardware-independent library tests.
     hps = project.hps
     if cargo.found:
         check_cmd = shjoin(
             [
                 str(cargo.path),
                 "check",
+                "--workspace",
+                "--locked",
+                "--all-targets",
+                "--manifest-path",
+                str(hps.manifest),
+                "--target-dir",
+                str(hps.cargo_dir),
+            ]
+        )
+        test_cmd = shjoin(
+            [
+                str(cargo.path),
+                "test",
                 "--workspace",
                 "--locked",
                 "--manifest-path",
@@ -1062,7 +1077,7 @@ def _tests(
         )
         edges.append(
             NinjaEdge(
-                rule="CARGO_CHECK",
+                rule="CARGO_TEST",
                 outputs=(hps.test_stamp,),
                 inputs=(
                     hps.manifest,
@@ -1070,9 +1085,9 @@ def _tests(
                     *hps.sources,
                     *hps.generated_inputs,
                 ),
-                command=f"mkdir -p build/test && " + check_cmd
+                command=f"mkdir -p build/test && " + check_cmd + " && " + test_cmd
                 + f" && touch {shq(str(hps.test_stamp))}",
-                description="cargo compile check for the HPS Rust workspace",
+                description="cargo check and tests for the HPS Rust workspace",
             )
         )
         aliases.append(NinjaAlias(ALIAS_TEST_HPS, (str(hps.test_stamp),)))
@@ -1080,7 +1095,7 @@ def _tests(
             TargetResult(
                 name=ALIAS_TEST_HPS,
                 group=None,
-                description="compile check for the HPS Rust workspace",
+                description="compile check and behavioral tests for the HPS Rust workspace",
                 ready=True,
                 outputs=(str(hps.test_stamp),),
                 ninja_target=ALIAS_TEST_HPS,
@@ -1088,14 +1103,14 @@ def _tests(
         )
     else:
         blocker = _missing_tool_blocker(
-            inv, ToolId.CARGO, "required to check the HPS Rust workspace"
+            inv, ToolId.CARGO, "required to check and test the HPS Rust workspace"
         )
         if blocker is not None:
             results.append(
                 TargetResult(
                     name=ALIAS_TEST_HPS,
                     group=None,
-                    description="compile check for the HPS Rust workspace",
+                    description="compile check and behavioral tests for the HPS Rust workspace",
                     ready=False,
                     outputs=(str(hps.test_stamp),),
                     blockers=(blocker,),
@@ -2206,6 +2221,7 @@ _RULES: tuple[NinjaRule, ...] = (
     NinjaRule("BIN2HEX", "$$readmemh image $out"),
     NinjaRule("CARGO_BUILD", "cargo cross-build $out"),
     NinjaRule("CARGO_CHECK", "cargo compile check $out"),
+    NinjaRule("CARGO_TEST", "cargo check/test HPS workspace $out"),
     NinjaRule("VERILATOR_LINT", "verilator lint $out"),
     NinjaRule("QUARTUS_PROJECT", "quartus_sh project $out"),
     NinjaRule("QUARTUS_COMPILE", "quartus_sh --flow compile [pool: quartus]"),

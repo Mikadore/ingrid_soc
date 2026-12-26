@@ -402,9 +402,16 @@ impl Mailbox {
             .checked_add(Duration::from_millis(timeout_ms))
             .ok_or(WaitError::Timeout)?;
         loop {
-            let status = self.core_status().map_err(WaitError::Access)?;
+            let mut status = self.core_status().map_err(WaitError::Access)?;
             if status.result != CoreResult::None && status.seq == seq {
-                return Ok(status);
+                // The HPS view reads the 64-bit register as two ordered
+                // 32-bit halves. Confirm that a matching result was not a
+                // torn old-low/new-high sample across a core status update.
+                let confirm = self.core_status().map_err(WaitError::Access)?;
+                if confirm.raw == status.raw {
+                    return Ok(confirm);
+                }
+                status = confirm;
             }
             let irq = self.irq_status().map_err(WaitError::Access)?;
             if irq.overrun {
@@ -413,7 +420,10 @@ impl Mailbox {
             if irq.ack_error {
                 return Err(WaitError::AckError);
             }
-            if status.result != CoreResult::None && irq.pending_seq != seq {
+            if status.result != CoreResult::None
+                && status.seq != seq
+                && irq.pending_seq != seq
+            {
                 return Err(WaitError::StaleResult);
             }
             if Instant::now() >= deadline {
