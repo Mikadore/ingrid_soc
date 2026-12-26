@@ -67,12 +67,15 @@ pub entity ingrid_multiplier(
     };
 
     let product_high: uint<64> = trunc(product >> 64);
+    let product_word: uint<32> = trunc(product);
+    let result_word: uint<64> = sext(product_word.as_int()).as_uint();
     let signed_high = corrected_high(op, product_high, a, b);
     let result = match op {
         MulOp::MUL => trunc(product),
         MulOp::MULH => signed_high,
         MulOp::MULHU => product_high,
         MulOp::MULHSU => signed_high,
+        MulOp::MULW => result_word,
         MulOp::None => 0u64,
     };
 

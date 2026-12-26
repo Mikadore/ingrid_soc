@@ -10,14 +10,21 @@ from cocotb.clock import Clock
 from cocotb.triggers import RisingEdge, Timer
 
 
-MUL, MULH, MULHU, MULHSU = 1, 2, 3, 4
+MUL, MULH, MULHU, MULHSU, MULW = 1, 2, 3, 4, 5
+MASK32 = (1 << 32) - 1
 MASK64 = (1 << 64) - 1
+SIGN32 = 1 << 31
 SIGN64 = 1 << 63
 
 
 def signed64(value: int) -> int:
     value &= MASK64
     return value - (1 << 64) if value & SIGN64 else value
+
+
+def sext32(value: int) -> int:
+    low = value & MASK32
+    return (low | (MASK64 & ~MASK32)) if (low & SIGN32) else low
 
 
 def reference(op: int, a: int, b: int) -> int:
@@ -31,6 +38,8 @@ def reference(op: int, a: int, b: int) -> int:
         value = a * b >> 64
     elif op == MULHSU:
         value = signed64(a) * b >> 64
+    elif op == MULW:
+        return sext32((a & MASK32) * (b & MASK32))
     else:
         raise AssertionError(f"unknown MulOp {op}")
     return value & MASK64
@@ -93,13 +102,13 @@ async def rv64_multiply_operations_match_python_reference(dut):
     await initialize(dut)
     edge_values = (
         0, 1, 2, MASK64, MASK64 - 1, SIGN64, SIGN64 - 1, SIGN64 + 1,
-        0x00000000FFFFFFFF, 0xFFFFFFFF00000000, 0x7FFFFFFFFFFFFFFF,
-        0x0123456789ABCDEF,
+        0x00000000FFFFFFFF, 0xFFFFFFFF00000000, 0x0000000080000000,
+        0x0000000180000000, 0x7FFFFFFFFFFFFFFF, 0x0123456789ABCDEF,
     )
     cases = [(a, b) for a in edge_values for b in edge_values]
     rng = random.Random(0x4D554C)
     cases.extend((rng.getrandbits(64), rng.getrandbits(64)) for _ in range(96))
-    for op in (MUL, MULH, MULHU, MULHSU):
+    for op in (MUL, MULH, MULHU, MULHSU, MULW):
         for a, b in cases:
             actual = await submit_and_collect(dut, op, a, b)
             expected = reference(op, a, b)

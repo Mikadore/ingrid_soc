@@ -54,6 +54,7 @@ from sim.test.spade_core_harness import (
     li_words,
     mailbox_store,
     mtvec_setup_words,
+    r_type,
     read_trap_log,
     run_core,
     s_type,
@@ -192,14 +193,14 @@ async def ecall_and_ebreak_enter_handler_never_halt(dut):
 
 @cocotb.test()
 async def illegal_encodings_trap_with_zero_extended_instruction_mtval(dut):
-    # WFI (0x10500073) is implemented (System/Wfi, docs/19 section 5) and is
-    # covered by test_ingrid_spade_wfi.py; SFENCE.VMA replaces it here as a
-    # still-illegal SYSTEM encoding.
+    # WFI (0x10500073) and RV64M (OP + OP-32 with funct7=0000001) are
+    # implemented; reserved funct7/funct3 patterns in OP and OP-32 remain
+    # illegal alongside SFENCE.VMA, SRET, and FENCE.I.
     illegal_words = [
         0x8000000B,                                  # custom-0 (bit 31 set)
         0x0000007B,                                  # custom-3
-        0x02A00033,                                  # mul (M extension)
-        0x023302B3,                                  # div (M extension)
+        0x04A00033,                                  # OP with reserved funct7=0000010
+        0x023312BB,                                  # OP-32 M-space reserved funct3=001
         fence_i(),                                   # FENCE.I
         0x12000073,                                  # SFENCE.VMA
         0x10200073,                                  # SRET
@@ -629,6 +630,10 @@ async def next_pc_overflow_traps_cause1_before_commit(dut):
     ]
     cases = [
         ("alu", addi(55, 0, 8)),
+        ("mul", r_type(1, 5, 5, 0, 8, 0x33)),
+        ("div", r_type(1, 5, 5, 4, 8, 0x33)),
+        ("mulw", r_type(1, 5, 5, 0, 8, 0x3B)),
+        ("divw", r_type(1, 5, 5, 4, 8, 0x3B)),
         ("fence", fence()),
         ("load", i_type(0x300, 0, 3, 10, LOAD)),
         ("store", s_type(0x300, 5, 0, 3)),

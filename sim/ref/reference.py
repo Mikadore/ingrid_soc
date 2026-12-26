@@ -111,12 +111,14 @@ _RV64_I = _parse_extension("rv64_i")
 _RV_ZICSR = _parse_extension("rv_zicsr")
 _RV_SYSTEM = _parse_extension("rv_system")
 _RV_M = _parse_extension("rv_m")
+_RV64_M = _parse_extension("rv64_m")
 _RV_ZIFENCEI = _parse_extension("rv_zifencei")
 
-#: The decoder's implemented set: RV64I base (rv_i + rv64_i), RV64 M,
-#: the six Zicsr instructions, MRET, and WFI (docs/19 section 5).
+#: The decoder's implemented set: RV64I base (rv_i + rv64_i), RV64M
+#: (rv_m + rv64_m), the six Zicsr instructions, MRET, and WFI
+#: (docs/19 section 5, docs/27-rv64-m-extension.md).
 SUPPORTED: dict[str, Instruction] = {
-    **_RV_I, **_RV64_I, **_RV_M, **_RV_ZICSR,
+    **_RV_I, **_RV64_I, **_RV_M, **_RV64_M, **_RV_ZICSR,
     "mret": _RV_SYSTEM["mret"], "wfi": _RV_SYSTEM["wfi"],
 }
 
@@ -153,8 +155,13 @@ ALU_OP = {
     "SRLW": 13, "SRAW": 14,
 }
 
-MUL_OP = {"None": 0, "MUL": 1, "MULH": 2, "MULHU": 3, "MULHSU": 4}
-DIV_OP = {"None": 0, "DIV": 1, "DIVU": 2, "REM": 3, "REMU": 4}
+MUL_OP = {
+    "None": 0, "MUL": 1, "MULH": 2, "MULHU": 3, "MULHSU": 4, "MULW": 5,
+}
+DIV_OP = {
+    "None": 0, "DIV": 1, "DIVU": 2, "REM": 3, "REMU": 4,
+    "DIVW": 5, "DIVUW": 6, "REMW": 7, "REMUW": 8,
+}
 
 ALU_A = {"RS1": 0, "PC": 1}
 ALU_B = {"RS2": 0, "IMM": 1}
@@ -385,6 +392,12 @@ EXPECTED_CONTROL: dict[str, Expected] = {
     "sllw":  E("Alu", **_RTYPE, op="SLLW"),
     "srlw":  E("Alu", **_RTYPE, op="SRLW"),
     "sraw":  E("Alu", **_RTYPE, op="SRAW"),
+    # RV64M word operations (OP-32 with funct7=0000001).
+    "mulw":  E("Multiply", **_RTYPE, mul="MULW"),
+    "divw":  E("Divide", **_RTYPE, div="DIVW"),
+    "divuw": E("Divide", **_RTYPE, div="DIVUW"),
+    "remw":  E("Divide", **_RTYPE, div="REMW"),
+    "remuw": E("Divide", **_RTYPE, div="REMUW"),
     # OP-IMM
     "addi":  E("Alu", **_ITYPE, op="ADD"),
     "slti":  E("Alu", **_ITYPE, op="SLT"),

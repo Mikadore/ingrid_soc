@@ -20,8 +20,8 @@ in `sim/ref/qemu_reference.py`.
 - Vendored files (verbatim, unmodified):
   - `extensions/rv_i` → `rv_i` (RV32I base + FENCE + ECALL/EBREAK)
   - `extensions/rv64_i` → `rv64_i` (RV64 additions)
-  - `extensions/rv_m` → `rv_m` (RV32M/RV64M; RV64 register-register
-    operations are used by the decoder oracle)
+  - `extensions/rv_m` → `rv_m` (RV32M/RV64M `OP` multiply/divide operations)
+  - `extensions/rv64_m` → `rv64_m` (RV64M `OP-32` word multiply/divide operations)
   - `extensions/rv_zicsr` → `rv_zicsr` (Zicsr CSR instructions)
   - `extensions/rv_system` → `rv_system` (MRET, WFI)
   - `extensions/rv_zifencei` → `rv_zifencei` (FENCE.I)
@@ -53,6 +53,6 @@ Each instruction line is `<mnemonic> <operands...> <field=value...>` where
 To re-pin: check out the desired upstream revision, copy the same files
 here, update the pin above, and re-run the decoder tests. The tests
 cross-check the decoder's supported set against `rv_i ∪ rv64_i ∪ rv_m ∪
-rv_zicsr ∪ {mret, wfi}` and use `fence.i` as an unsupported-extension
+rv64_m ∪ rv_zicsr ∪ {mret, wfi}` and use `fence.i` as an unsupported-extension
 exemplar, so a re-pin that changes those sets surfaces as test failures with
 the reference names attached.

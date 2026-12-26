@@ -17,13 +17,15 @@ pub enum AluOp {
 }
 
 // RV64 M-extension operation selects. `None` is used by decoded instructions
-// outside the corresponding execution unit.
+// outside the corresponding execution unit. Existing variant indices are kept
+// stable by appending word operations after the 64-bit variants.
 pub enum MulOp {
     None,
     MUL,
     MULH,
     MULHU,
     MULHSU,
+    MULW,
 }
 
 pub enum DivOp {
@@ -32,6 +34,10 @@ pub enum DivOp {
     DIVU,
     REM,
     REMU,
+    DIVW,
+    DIVUW,
+    REMW,
+    REMUW,
 }
 
 pub enum AluASource {
