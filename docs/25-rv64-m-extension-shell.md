@@ -26,8 +26,9 @@ A request transfers on `request_valid && request_ready`. Each unit has one
 request slot and holds `response_valid` and `response_result` until
 `response_valid && response_ready`. The multiplier captures the operation and
 full 128-bit product on acceptance, raises `response_valid` in the following
-cycle, and can accept a replacement request in the same cycle its current
-response is consumed. Its `request_ready` is low while a response is stalled.
+cycle, retains the source operands for signed high-half correction, and can
+accept a replacement request in the same cycle its current response is
+consumed. Its `request_ready` is low while a response is stalled.
 The divider can use variable latency while keeping the same interface.
 Synchronous reset discards an outstanding request or response and returns a
 unit to idle.
@@ -53,6 +54,48 @@ External reset clears both core state and unit state.
 No M-operation interrupt sampling is added: as in the current core, maskable
 interrupts are sampled at the next `FetchRequest` boundary after the M
 instruction has committed.
+
+## Full-GHRD timing snapshot
+
+I synthesized the M-unit shell before and after the registered multiplier
+change in separate fresh worktrees. Both used the same DE10-Nano GHRD,
+Quartus Prime Lite 25.1std.0 Build 1129, Cyclone V `5CSEBA6U23I7`, 40 MHz
+core-clock constraint, byte-identical SDC, and fitter seed 1. The baseline is
+`e1a3529` with the zero-result multiplier shell; the candidate is `296f152`
+with the registered 64-by-64 multiplier.
+
+| Core-clock metric | Stub baseline | Registered multiplier | Change |
+| --- | ---: | ---: | ---: |
+| Reported Fmax | 52.17 MHz | 52.69 MHz | +0.52 MHz (+1.0%) |
+| Worst core setup slack | 5.831 ns | 6.021 ns | +0.190 ns |
+| Critical path data delay | 18.581 ns | 18.368 ns | -0.213 ns |
+| Full GHRD ALMs | 7,081 | 7,312 | +231 |
+| Full GHRD registers | 9,365 | 9,653 | +288 |
+| Full GHRD DSP blocks | 0 | 9 | +9 |
+
+The top core-clock path remains in instruction decode and `prepared` capture:
+`instruction[31] -> prepared[0]` in the baseline and
+`instruction[28] -> prepared[0]` with the multiplier. It does not enter the
+multiplier product register. The measured Fmax rise is about the same size as
+the placement variation seen in earlier one-seed project measurements, so
+this result shows no measurable core-clock regression at 40 MHz and does not
+establish a multiplier-driven Fmax gain. The extra 9 DSP blocks are the
+inferred multiply implementation on this device. Both full compiles completed
+with zero errors; their warning totals differ because the multiplier changes
+the generated netlist. This was synthesis and timing analysis only; no board
+was programmed.
+
+The post-fit reports and hash provenance are preserved under
+`build/mul-fmax/{baseline,registered-multiplier}/`.
+
+The project flow used for each revision was:
+
+```sh
+uv run ingrid graph soc
+ninja -f build/build.ninja platform-generate ghrd-bitstream
+(cd build/ghrd && quartus_sta -t ../../experiments/core_paths.tcl \
+  DE10_NANO_SoC_GHRD)
+```
 
 ## Cocotb benches
 

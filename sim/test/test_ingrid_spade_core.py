@@ -158,6 +158,25 @@ async def register_alu_operations_with_edges(dut):
 
 
 @cocotb.test()
+async def rv64_multiply_results_commit_through_core(dut):
+    # -1 * 2 distinguishes low, signed-high, unsigned-high, and signed x
+    # unsigned high-half results while exercising the core's MDU wait/commit.
+    program = [
+        addi(-1, 0, 1),
+        addi(2, 0, 2),
+        r_type(1, 2, 1, 0, 3, OP),  # MUL
+        r_type(1, 2, 1, 1, 4, OP),  # MULH
+        r_type(1, 2, 1, 3, 5, OP),  # MULHU
+        r_type(1, 2, 1, 2, 6, OP),  # MULHSU
+        mailbox_store(),
+    ]
+    result = await run_core(dut, program)
+    result.assert_completed()
+    expect_regs(result, {1: MASK64, 2: 2, 3: MASK64 - 1, 4: MASK64,
+                         5: 1, 6: MASK64})
+
+
+@cocotb.test()
 async def rv64_word_operations_sign_extend(dut):
     program = [
         addi(-1, 0, 1),
