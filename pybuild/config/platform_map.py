@@ -53,6 +53,24 @@ class UartBitfield:
 
 
 @dataclass(frozen=True)
+class ClintRegister:
+    """One 64-bit CLINT register, addressed by its 8-byte aligned offset."""
+
+    name: str
+    offset: int
+    access: str = "rw"
+
+
+@dataclass(frozen=True)
+class ClintBitfield:
+    """One named bit position inside a CLINT register."""
+
+    register: str
+    name: str
+    bit: int
+
+
+@dataclass(frozen=True)
 class ReasonCode:
     """A boot-request reject/diagnostic reason shared across firmware views."""
 
@@ -86,6 +104,18 @@ class PlatformMapConfig:
     uart_core_span: int
     uart_regs: tuple[UartRegister, ...]
     uart_bitfields: tuple[UartBitfield, ...]
+    #: Avalon-MM CLINT peripheral (core 64-bit view: MSIP, MTIME, MTIMECMP).
+    clint_core_base: int = 0x20200
+    clint_core_span: int = 0x100
+    clint_tick_hz: int = 40_000_000
+    clint_regs: tuple[ClintRegister, ...] = (
+        ClintRegister("MSIP", 0x00, "rw"),
+        ClintRegister("MTIME", 0x08, "rw"),
+        ClintRegister("MTIMECMP", 0x10, "rw"),
+    )
+    clint_bitfields: tuple[ClintBitfield, ...] = (
+        ClintBitfield("MSIP", "PENDING", 0),
+    )
     #: little-endian u64 field offsets inside the handoff record / result area.
     handoff_fields: tuple[MboxRegister, ...] = ()
     result_fields: tuple[MboxRegister, ...] = ()
@@ -117,6 +147,10 @@ class PlatformMapConfig:
         return self.uart_core_base + self.uart_core_span
 
     @property
+    def clint_end(self) -> int:
+        return self.clint_core_base + self.clint_core_span
+
+    @property
     def mailbox_caps(self) -> int:
         """CAPS read value: version plus the implemented feature bits."""
         return (
@@ -136,6 +170,12 @@ class PlatformMapConfig:
 
     def uart_register(self, name: str) -> UartRegister:
         for register in self.uart_regs:
+            if register.name == name:
+                return register
+        raise KeyError(name)
+
+    def clint_register(self, name: str) -> ClintRegister:
+        for register in self.clint_regs:
             if register.name == name:
                 return register
         raise KeyError(name)
@@ -249,6 +289,51 @@ def validate_platform_map(cfg: PlatformMapConfig) -> None:
         if key in seen_bitfields:
             raise ValueError(f"duplicate UART bitfield {field.register}.{field.name}")
         seen_bitfields.add(key)
+
+    if not _aligned(cfg.clint_core_base, 8):
+        raise ValueError("CLINT core view must be 8-byte aligned")
+    if cfg.clint_core_span <= 0 or cfg.clint_core_span & (cfg.clint_core_span - 1):
+        raise ValueError("CLINT core span must be a positive power of two")
+    if cfg.clint_tick_hz <= 0:
+        raise ValueError("CLINT tick frequency must be positive")
+    for other_name, other_base, other_span in (
+        ("RAM", cfg.ram.base, cfg.ram.size),
+        ("mailbox", cfg.mailbox_core_base, cfg.mailbox_core_span),
+        ("UART", cfg.uart_core_base, cfg.uart_core_span),
+    ):
+        if cfg.clint_core_base < other_base + other_span and other_base < cfg.clint_end:
+            raise ValueError(f"CLINT core view must not overlap the {other_name} window")
+
+    clint_reg_names = [register.name for register in cfg.clint_regs]
+    clint_reg_offsets = [register.offset for register in cfg.clint_regs]
+    if len(set(clint_reg_names)) != len(clint_reg_names):
+        raise ValueError("CLINT register names must be unique")
+    if len(set(clint_reg_offsets)) != len(clint_reg_offsets):
+        raise ValueError("CLINT register offsets must be unique")
+    if not cfg.clint_regs:
+        raise ValueError("CLINT register map must be non-empty")
+    for register in cfg.clint_regs:
+        if not _aligned(register.offset, 8):
+            raise ValueError(f"CLINT register {register.name} must be 8-byte aligned")
+        if register.offset + 8 > cfg.clint_core_span:
+            raise ValueError(f"CLINT register {register.name} exceeds the core span")
+        if register.access not in {"ro", "rw", "wo", "w1c"}:
+            raise ValueError(
+                f"CLINT register {register.name} has unsupported access {register.access!r}"
+            )
+    clint_reg_by_name = {register.name: register for register in cfg.clint_regs}
+    seen_clint_bitfields: set[tuple[str, str]] = set()
+    for field in cfg.clint_bitfields:
+        if field.register not in clint_reg_by_name:
+            raise ValueError(
+                f"CLINT bitfield {field.name} refers to unknown register {field.register}"
+            )
+        if not 0 <= field.bit < 64:
+            raise ValueError(f"CLINT bitfield {field.register}.{field.name} outside 0..63")
+        key = (field.register, field.name)
+        if key in seen_clint_bitfields:
+            raise ValueError(f"duplicate CLINT bitfield {field.register}.{field.name}")
+        seen_clint_bitfields.add(key)
 
     if not 1 <= cfg.mailbox_version <= 0xFFFF:
         raise ValueError("mailbox version must fit in 16 bits")

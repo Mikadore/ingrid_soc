@@ -7,10 +7,14 @@
 const std = @import("std");
 const platform = @import("platform");
 
-/// `mcause` value for a machine external interrupt (cause 11).
+/// `mcause` values for machine interrupts (software=3, timer=7, external=11).
+pub const machine_software_cause: u64 = 0x8000000000000003;
+pub const machine_timer_cause: u64 = 0x8000000000000007;
 pub const machine_external_cause: u64 = 0x800000000000000B;
 
-/// Bit mask for `mie.MEIE` (machine external interrupt enable).
+/// Bit masks for `mie` / `mip` machine interrupt sources.
+pub const mie_msie_mask: u64 = 1 << 3;
+pub const mie_mtie_mask: u64 = 1 << 7;
 pub const mie_meie_mask: u64 = 1 << 11;
 
 /// Handoff jump assembled from generated map constants so both sides agree.
@@ -37,8 +41,34 @@ pub inline fn readMcause() u64 {
     return out;
 }
 
+pub inline fn readMip() u64 {
+    var out: u64 = undefined;
+    asm volatile ("csrr %[out], mip" : [out] "=r" (out));
+    return out;
+}
+
 pub inline fn setTrapVector(address: u64) void {
     asm volatile ("csrw mtvec, %[addr]" : : [addr] "r" (address));
+}
+
+pub inline fn enableMieMsie() void {
+    const mask: u64 = mie_msie_mask;
+    asm volatile ("csrs mie, %[mask]" : : [mask] "r" (mask));
+}
+
+pub inline fn disableMieMsie() void {
+    const mask: u64 = mie_msie_mask;
+    asm volatile ("csrc mie, %[mask]" : : [mask] "r" (mask));
+}
+
+pub inline fn enableMieMtie() void {
+    const mask: u64 = mie_mtie_mask;
+    asm volatile ("csrs mie, %[mask]" : : [mask] "r" (mask));
+}
+
+pub inline fn disableMieMtie() void {
+    const mask: u64 = mie_mtie_mask;
+    asm volatile ("csrc mie, %[mask]" : : [mask] "r" (mask));
 }
 
 pub inline fn enableMieMeie() void {

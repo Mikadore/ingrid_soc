@@ -163,13 +163,16 @@ class TestQsysUartIntegration:
         assert ".irq_external      (core_irq_external)," in wrapper
         assert "irq_meta" not in wrapper
         assert "irq_sync" not in wrapper
-        # Timer path stays separate with its own synchronizer.
-        assert "irq_timer_meta" in wrapper and "irq_timer_sync" in wrapper
+        # Timer and software interrupts arrive synchronously from ingrid_clint
+        # in the same 40 MHz core domain (no wrapper CDC flops).
+        assert "irq_timer_meta" not in wrapper
+        assert ".irq_timer         (irq_timer)," in wrapper
+        assert ".irq_software      (irq_software)," in wrapper
 
         sdc = GHRD_SDC.read_text()
         assert "set_false_path -from $ingrid_clk50 -to [get_registers {*mailbox_irq_crosser*}]" in sdc
         assert "ingrid_spade_core_wrapper*irq_meta*" not in sdc
-        assert "ingrid_spade_core_wrapper*irq_timer_meta*" in sdc
+        assert "ingrid_spade_core_wrapper*irq_timer_meta*" not in sdc
 
     def test_uart_component_metadata_and_wrapper(self) -> None:
         hw = UART_HW.read_text()

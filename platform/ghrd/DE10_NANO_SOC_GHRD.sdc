@@ -113,6 +113,5 @@ set_false_path -from $ingrid_clk50 -to [get_registers {*ingrid_spade_core_wrappe
 # already in the 40 MHz core clock domain. The wrapper reduces the QSys
 # interrupt vector to irq_external without another synchronizer.
 set_false_path -from $ingrid_clk50 -to [get_registers {*mailbox_irq_crosser*}]
-# The separate machine-timer input (unconnected in the current GHRD, no
-# PLIC) keeps its own two-flop wrapper synchronizer from the 50 MHz domain.
-set_false_path -from $ingrid_clk50 -to [get_registers {*ingrid_spade_core_wrapper*irq_timer_meta*}]
+# Machine software (msip) and timer (mtime >= mtimecmp) interrupts originate
+# in ingrid_clint on the same 40 MHz core clock domain (no CDC path).

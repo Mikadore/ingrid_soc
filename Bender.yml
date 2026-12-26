@@ -115,6 +115,8 @@ sources:
       - platform/ghrd/ip/ingrid_mailbox/ingrid_mailbox.sv
       - build/generated/ingrid_uart_map_pkg.sv
       - platform/ghrd/ip/ingrid_uart/ingrid_uart_wrapper.sv
+      - build/generated/ingrid_clint_map_pkg.sv
+      - platform/ghrd/ip/ingrid_clint/ingrid_clint_wrapper.sv
       - sim/bringup/ingrid_boot_slice_sim.sv
 
   - target: rv64_core

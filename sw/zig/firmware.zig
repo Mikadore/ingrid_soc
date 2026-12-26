@@ -14,6 +14,7 @@
 pub const platform = @import("platform");
 pub const arch = @import("arch.zig");
 pub const mmio = @import("mmio.zig");
+pub const clint = @import("clint.zig");
 pub const mailbox = @import("mailbox.zig");
 pub const uart = @import("uart.zig");
 pub const evidence = @import("evidence.zig");

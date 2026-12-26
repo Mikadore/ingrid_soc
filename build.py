@@ -44,6 +44,8 @@ from pybuild.config.image import (
 from pybuild.config.image import PartitionType
 from pybuild.config.maps import MapsConfig, MemoryRegionSpec, RegisterSpec
 from pybuild.config.platform_map import (
+    ClintBitfield,
+    ClintRegister,
     MboxRegister,
     PlatformMapConfig,
     ReasonCode,
@@ -195,6 +197,8 @@ def project(root: Path) -> ProjectConfig:
                 _P("platform/ghrd/ip/ingrid_mailbox/ingrid_mailbox.sv"),
                 _P("build/generated/ingrid_uart_map_pkg.sv"),
                 _P("platform/ghrd/ip/ingrid_uart/ingrid_uart_wrapper.sv"),
+                _P("build/generated/ingrid_clint_map_pkg.sv"),
+                _P("platform/ghrd/ip/ingrid_clint/ingrid_clint_wrapper.sv"),
                 _P("sim/bringup/ingrid_boot_slice_sim.sv"),
             ),
             "ingrid_boot_slice_sim",
@@ -269,6 +273,12 @@ def project(root: Path) -> ProjectConfig:
         "ingrid_uart": FileSet(
             "ingrid_uart",
             "generated Spade Avalon-MM UART Cocotb top",
+            (_P("build/spade.sv"),),
+            "ingrid_spade_core",
+        ),
+        "ingrid_clint": FileSet(
+            "ingrid_clint",
+            "generated Spade Avalon-MM CLINT (mtime/msip) Cocotb top",
             (_P("build/spade.sv"),),
             "ingrid_spade_core",
         ),
@@ -501,6 +511,19 @@ def project(root: Path) -> ProjectConfig:
             UartBitfield("IRQ_CLEAR", "RX_OVERRUN", 1),
             UartBitfield("IRQ_CLEAR", "FRAME_ERROR", 2),
         ),
+        # Avalon-MM CLINT (mtime, mtimecmp, msip) at the next free 8-byte
+        # aligned core address after the 256-byte UART window (0x20100..0x20200).
+        clint_core_base=0x20200,
+        clint_core_span=0x100,
+        clint_tick_hz=40_000_000,
+        clint_regs=(
+            ClintRegister("MSIP", 0x00, "rw"),
+            ClintRegister("MTIME", 0x08, "rw"),
+            ClintRegister("MTIMECMP", 0x10, "rw"),
+        ),
+        clint_bitfields=(
+            ClintBitfield("MSIP", "PENDING", 0),
+        ),
     )
 
     # --------------------------------------------------------------------
@@ -517,6 +540,7 @@ def project(root: Path) -> ProjectConfig:
             "sw/zig/firmware.zig",
             "sw/zig/arch.zig",
             "sw/zig/mmio.zig",
+            "sw/zig/clint.zig",
             "sw/zig/mailbox.zig",
             "sw/zig/uart.zig",
             "sw/zig/evidence.zig",
@@ -631,8 +655,10 @@ def project(root: Path) -> ProjectConfig:
             "ip/ingrid_mailbox/ingrid_mailbox.sv",
             "ip/ingrid_uart/ingrid_uart_hw.tcl",
             "ip/ingrid_uart/ingrid_uart_wrapper.sv",
+            "ip/ingrid_clint/ingrid_clint_hw.tcl",
+            "ip/ingrid_clint/ingrid_clint_wrapper.sv",
         )),
-        # Generated component inputs: the mailbox and UART register-map
+        # Generated component inputs: the mailbox, UART, and CLINT register-map
         # packages are rendered from the platform map (build.py) and staged
         # next to their components before qsys-generate.
         extra_staged=(
@@ -640,6 +666,8 @@ def project(root: Path) -> ProjectConfig:
              _P("ip/ingrid_mailbox/ingrid_mbox_map_pkg.sv")),
             (_P("build/generated/ingrid_uart_map_pkg.sv"),
              _P("ip/ingrid_uart/ingrid_uart_map_pkg.sv")),
+            (_P("build/generated/ingrid_clint_map_pkg.sv"),
+             _P("ip/ingrid_clint/ingrid_clint_map_pkg.sv")),
         ),
     )
 
@@ -682,12 +710,14 @@ def project(root: Path) -> ProjectConfig:
             ("test_spade_divider_arithmetic", "ingrid_spade_divider_dut"),
             ("test_spade_memory", "ingrid_spade_memory_dut"),
             ("test_spade_timer", "ingrid_spade_timer"),
+            ("test_spade_clint", "ingrid_clint"),
             ("test_spade_sync_fifo", "ingrid_spade_sync_fifo_dut"),
             ("test_uart_avmm", "ingrid_uart"),
             ("test_ingrid_bringup_core", "ingrid_bringup_core_sim"),
             ("test_ingrid_boot_slice", "ingrid_boot_slice_sim"),
             ("test_ingrid_boot_slice_zig_uart", "ingrid_boot_slice_sim"),
             ("test_ingrid_uart_irq", "ingrid_boot_slice_sim"),
+            ("test_ingrid_clint_irq", "ingrid_boot_slice_sim"),
         ),
         # ARCHIVED hand-written SystemVerilog twin suites
         # (rtl/archive/spade_sv/): explicit opt-in comparison only, never part
@@ -726,6 +756,10 @@ def project(root: Path) -> ProjectConfig:
                 _P("build/generated/ingrid_platform.json"),
             )),
             ("test_ingrid_uart_irq", (
+                _P("build/sw/bootloader/bootloader.bin"),
+                _P("build/generated/ingrid_platform.json"),
+            )),
+            ("test_ingrid_clint_irq", (
                 _P("build/sw/bootloader/bootloader.bin"),
                 _P("build/generated/ingrid_platform.json"),
             )),
@@ -814,6 +848,7 @@ def project(root: Path) -> ProjectConfig:
         sources=(
             _P("src/main.spade"),
             _P("src/alu.spade"),
+            _P("src/clint.spade"),
             _P("src/common.spade"),
             _P("src/csr.spade"),
             _P("src/decode.spade"),

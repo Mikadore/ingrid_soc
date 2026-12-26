@@ -69,6 +69,18 @@ module ingrid_boot_slice_sim (
     output logic        uart_tx,
     output logic        uart_irq,
 
+    // CLINT Avalon-MM slave (bench bridges core commands in the CLINT window).
+    input  logic [7:0]  clint_s_address,
+    input  logic        clint_s_read,
+    input  logic        clint_s_write,
+    input  logic [63:0] clint_s_writedata,
+    input  logic [7:0]  clint_s_byteenable,
+    output logic        clint_s_waitrequest,
+    output logic [63:0] clint_s_readdata,
+    output logic        clint_s_readdatavalid,
+    output logic        clint_irq_software,
+    output logic        clint_irq_timer,
+
     // Observation: pre-synchronizer mailbox IRQ level and the reduced QSys
     // interrupt vector {UART (bit1), mailbox crosser (bit0)}.
     output logic        mailbox_irq,
@@ -107,7 +119,8 @@ module ingrid_boot_slice_sim (
         .rst               (base_reset),
         .core_release      (core_release),
         .irq_external      (irq_external_vector),
-        .irq_timer         (1'b0),
+        .irq_software      (clint_irq_software),
+        .irq_timer         (clint_irq_timer),
         .avm_waitrequest   (avm_waitrequest),
         .avm_readdata      (avm_readdata),
         .avm_readdatavalid (avm_readdatavalid),
@@ -154,6 +167,21 @@ module ingrid_boot_slice_sim (
         .tx              (uart_tx),
         .rx              (uart_rx),
         .irq             (uart_irq)
+    );
+
+    ingrid_clint_wrapper u_clint (
+        .clk             (clk40),
+        .reset           (base_reset),
+        .s_address       (clint_s_address),
+        .s_read          (clint_s_read),
+        .s_write         (clint_s_write),
+        .s_writedata     (clint_s_writedata),
+        .s_byteenable    (clint_s_byteenable),
+        .s_readdata      (clint_s_readdata),
+        .s_waitrequest   (clint_s_waitrequest),
+        .s_readdatavalid (clint_s_readdatavalid),
+        .irq_software    (clint_irq_software),
+        .irq_timer       (clint_irq_timer)
     );
 
     ingrid_mailbox u_mailbox (

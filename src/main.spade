@@ -47,6 +47,7 @@
 // clock gating or power management), and mip has no edge captures, so
 // integration must hold interrupt levels (docs/18 section 6).
 mod alu;
+mod clint;
 mod common;
 mod csr;
 mod decode;

@@ -108,10 +108,17 @@ proc elaborate {} {
     set_interface_property irq_external ENABLED true
     add_interface_port irq_external irq_external irq Input 2
 
-    # Machine-timer interrupt stays separate from the external vector. It
-    # is synchronized inside the wrapper; there is no PLIC/interrupt
-    # controller in the system (and no timer is connected in this GHRD).
+    # Machine software (msip) and timer (mtime >= mtimecmp) interrupts arrive
+    # synchronously from ingrid_clint in the 40 MHz core clock domain.
+    add_interface irq_software conduit end
+    set_interface_property irq_software associatedClock clk
+    set_interface_property irq_software associatedReset reset
+    set_interface_property irq_software ENABLED true
+    add_interface_port irq_software irq_software irq_software Input 1
+
     add_interface irq_timer conduit end
+    set_interface_property irq_timer associatedClock clk
+    set_interface_property irq_timer associatedReset reset
     set_interface_property irq_timer ENABLED true
     add_interface_port irq_timer irq_timer irq_timer Input 1
 

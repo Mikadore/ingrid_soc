@@ -62,6 +62,9 @@ MBOX = PLATFORM["mailbox"]["registers"]
 UART_BASE = PLATFORM["uart"]["core_base"]
 UART_SPAN = PLATFORM["uart"]["core_span"]
 UART_REGS = PLATFORM["uart"]["registers"]
+CLINT_BASE = PLATFORM["clint"]["core_base"]
+CLINT_SPAN = PLATFORM["clint"]["core_span"]
+CLINT_REGS = PLATFORM["clint"]["registers"]
 REASONS = PLATFORM["reasons"]
 
 RESULT_NONE = 0
@@ -120,7 +123,7 @@ class ByteMemory:
 
 
 class BootResponder:
-    """Core-domain Avalon model: RAM at 0, mailbox at 0x20000, UART at 0x20100."""
+    """Core-domain Avalon model: RAM at 0, mailbox at 0x20000, UART at 0x20100, CLINT at 0x20200."""
 
     def __init__(self, dut):
         self.dut = dut
@@ -130,8 +133,10 @@ class BootResponder:
         self.pending_read = None
         self.mbox_commands = []
         self.uart_commands = []
+        self.clint_commands = []
         self._mbox_idle()
         self._uart_idle()
+        self._clint_idle()
         cocotb.start_soon(self.run())
 
     def _mbox_idle(self) -> None:
@@ -149,6 +154,41 @@ class BootResponder:
         d.uart_s_write.value = 0
         d.uart_s_writedata.value = 0
         d.uart_s_byteenable.value = 0
+
+    def _clint_idle(self) -> None:
+        d = self.dut
+        d.clint_s_address.value = 0
+        d.clint_s_read.value = 0
+        d.clint_s_write.value = 0
+        d.clint_s_writedata.value = 0
+        d.clint_s_byteenable.value = 0
+
+    async def _clint_transaction(self, address, is_read, is_write, byteenable, writedata):
+        """Bridge one core command to the real 40 MHz CLINT Avalon slave."""
+        d = self.dut
+        offset = address - CLINT_BASE
+        assert 0 <= offset < CLINT_SPAN, f"CLINT command outside window: {address:#x}"
+        assert offset % 8 == 0, f"CLINT command at unaligned offset {offset:#x}"
+        assert offset < 0x100
+        d.clint_s_address.value = offset
+        d.clint_s_writedata.value = writedata
+        d.clint_s_byteenable.value = byteenable
+        d.clint_s_read.value = 1 if is_read else 0
+        d.clint_s_write.value = 1 if is_write else 0
+        await Timer(1, unit="ns")
+        d.avm_waitrequest.value = int(d.clint_s_waitrequest.value)
+        while int(d.clint_s_waitrequest.value):
+            await RisingEdge(d.clk40)
+            await Timer(1, unit="ns")
+            d.avm_waitrequest.value = int(d.clint_s_waitrequest.value)
+        read_data = int(d.clint_s_readdata.value) if is_read else 0
+        await RisingEdge(d.clk40)
+        await FallingEdge(d.clk40)
+        self._clint_idle()
+        d.avm_waitrequest.value = 0
+        self.clint_commands.append((offset, is_read, is_write, byteenable, writedata))
+        if is_read:
+            self.pending_read = read_data
 
     async def _uart_transaction(self, address, is_read, is_write, byteenable, writedata):
         """Bridge one core command to the real 40 MHz UART Avalon slave.
@@ -243,6 +283,11 @@ class BootResponder:
                 continue
             if UART_BASE <= address < UART_BASE + UART_SPAN:
                 await self._uart_transaction(
+                    address, read, write, byteenable, writedata
+                )
+                continue
+            if CLINT_BASE <= address < CLINT_BASE + CLINT_SPAN:
+                await self._clint_transaction(
                     address, read, write, byteenable, writedata
                 )
                 continue
