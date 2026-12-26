@@ -1,7 +1,6 @@
 """Python-reference arithmetic checks for the Spade RV64 multiplier.
 
-This bench is expected to fail until multiplier_arithmetic is implemented in
-src/multiplier.spade. Handshake-only coverage lives in test_spade_multiplier.py.
+Handshake-only coverage lives in test_spade_multiplier.py.
 """
 
 import random
