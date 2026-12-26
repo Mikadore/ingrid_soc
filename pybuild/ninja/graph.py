@@ -57,7 +57,9 @@ ALIAS_BITSTREAM = "bitstream"
 ALIAS_RBF = "rbf"
 ALIAS_HELLO = "hello"
 ALIAS_RV64_BRINGUP = "rv64-bringup"
-ALIAS_RUST_PAYLOAD = "rust-payload"
+ALIAS_BOOTLOADER = "bootloader"
+ALIAS_PAYLOAD = "payload"
+ALIAS_UART_PAYLOAD = "uart-payload"
 ALIAS_HPS = "hps"
 ALIAS_TEST_HPS = "test-hps-rust"
 ALIAS_TEST_SMOKE_VERILATOR = "test-smoke-verilator"
@@ -101,7 +103,7 @@ def _toolchain_sibling(inv, tool_id: ToolId, exe: str) -> Path | None:
 
 
 # ---------------------------------------------------------------------------
-# firmware: RV32 bare-metal hello
+# firmware: freestanding Zig images (RV32 hello + RV64 bring-up/boot/payload)
 # ---------------------------------------------------------------------------
 
 
@@ -111,484 +113,242 @@ def _firmware(
     edges: list[NinjaEdge] = []
     aliases: list[NinjaAlias] = []
     results: list[TargetResult] = []
-    gcc = inv.resolve(ToolId.RISCV_NONE_ELF_GCC)
-    cargo = inv.resolve(ToolId.CARGO)
+    zig = inv.resolve(ToolId.ZIG)
     python = inv.resolve(ToolId.PYTHON)
     assert python.path is not None  # we are running in it
     py = str(python.path)
+    blocker = _missing_tool_blocker(
+        inv, ToolId.ZIG,
+        "required to build and link the freestanding Zig firmware images",
+    )
+    zig_ready = zig.found
 
-    cfg = project.hello
-    objcopy = _toolchain_sibling(inv, ToolId.RISCV_NONE_ELF_GCC, "riscv-none-elf-objcopy")
-    objdump = _toolchain_sibling(inv, ToolId.RISCV_NONE_ELF_GCC, "riscv-none-elf-objdump")
+    platform_zig = _P("build/generated/ingrid_platform.zig")
+    platform_json = _P("build/generated/ingrid_platform.json")
+    check_script = _P("sw/tools/check_rv64i.py")
+    views_script = _P("sw/tools/elf_views.py")
 
-    hello_blockers: list[Blocker] = []
-    if not gcc.found:
-        b = _missing_tool_blocker(inv, ToolId.RISCV_NONE_ELF_GCC, "required to build the RV32 bare-metal firmware")
-        assert b is not None
-        hello_blockers.append(b)
-    for sibling, name in ((objcopy, "riscv-none-elf-objcopy"), (objdump, "riscv-none-elf-objdump")):
-        if gcc.found and sibling is None:
-            hello_blockers.append(
-                Blocker(
-                    kind=BlockerKind.MISSING_TOOL,
-                    message=f"{name} not found next to {gcc.path} (incomplete toolchain)",
-                    remedy="Re-extract the pinned xPack toolchain into toolchain/ (docs/03).",
-                )
-            )
-
-    if gcc.found and objcopy is not None and objdump is not None and not hello_blockers:
-        cc = [str(gcc.path), *cfg.cc_args()]
-        start_o = cfg.build_dir / "start.o"
-        main_o = cfg.build_dir / "main.o"
-        edges.append(
-            NinjaEdge(
-                rule="RV32_COMPILE",
-                outputs=(start_o,),
-                inputs=(cfg.sources[0],),
-                command=shjoin([*cc, "-c", str(cfg.sources[0]), "-o", str(start_o)]),
-                description=f"RV32 compile {cfg.sources[0]}",
-            )
-        )
-        edges.append(
-            NinjaEdge(
-                rule="RV32_COMPILE",
-                outputs=(main_o,),
-                inputs=(cfg.sources[1],),
-                command=shjoin([*cc, "-c", str(cfg.sources[1]), "-o", str(main_o)]),
-                description=f"RV32 compile {cfg.sources[1]}",
-            )
-        )
-        edges.append(
-            NinjaEdge(
-                rule="RV32_LINK",
-                outputs=(cfg.elf,),
-                inputs=(start_o, main_o, cfg.linker_script),
-                command=shjoin([*cc, "-T", str(cfg.linker_script), *cfg.ldflags, str(start_o), str(main_o), "-o", str(cfg.elf)]),
-                description=f"RV32 link {cfg.elf}",
-            )
-        )
-        edges.append(
-            NinjaEdge(
-                rule="RV32_OBJDUMP",
-                outputs=(cfg.dis,),
-                inputs=(cfg.elf,),
-                command=f"{shjoin([str(objdump), '-d', str(cfg.elf)])} > {shq(str(cfg.dis))}",
-                description=f"RV32 disassemble {cfg.dis}",
-            )
-        )
-        edges.append(
-            NinjaEdge(
-                rule="RV32_OBJCOPY",
-                outputs=(cfg.bin,),
-                inputs=(cfg.elf,),
-                command=shjoin([str(objcopy), "-O", "binary", str(cfg.elf), str(cfg.bin)]),
-                description=f"RV32 raw image {cfg.bin}",
-            )
-        )
-        edges.append(
-            NinjaEdge(
-                rule="BIN2HEX",
-                outputs=(cfg.hex,),
-                inputs=(cfg.bin,),
-                implicit=(cfg.bin2hex,),
-                command=shjoin([py, str(cfg.bin2hex), str(cfg.bin), str(cfg.hex), "--base", cfg.hex_base]),
-                description=f"$readmemh image {cfg.hex}",
-            )
-        )
-        aliases.append(NinjaAlias(ALIAS_HELLO, (str(cfg.elf), str(cfg.dis), str(cfg.bin), str(cfg.hex))))
-        results.append(
-            TargetResult(
-                name=ALIAS_HELLO,
-                group=TargetId.FIRMWARE,
-                description="RV32I bare-metal hello (elf/dis/bin/hex)",
-                ready=True,
-                outputs=(str(cfg.elf), str(cfg.dis), str(cfg.bin), str(cfg.hex)),
-                ninja_target=ALIAS_HELLO,
-            )
-        )
-    else:
-        results.append(
-            TargetResult(
-                name=ALIAS_HELLO,
-                group=TargetId.FIRMWARE,
-                description="RV32I bare-metal hello (elf/dis/bin/hex)",
-                ready=False,
-                outputs=tuple(str(p) for p in (cfg.elf, cfg.dis, cfg.bin, cfg.hex)),
-                blockers=tuple(hello_blockers),
-            )
-        )
-
-    # RV64I bring-up program linked at byte address 0 (same pinned toolchain).
-    rv_cfg = project.rv64_bringup
-    if gcc.found and objcopy is not None and objdump is not None and not hello_blockers:
-        cc = [
-            str(gcc.path),
-            f"-march={rv_cfg.march}",
-            f"-mabi={rv_cfg.mabi}",
-            *rv_cfg.cflags,
+    def emit_image(cfg, alias: str, description: str) -> None:
+        """Emit the Zig -> ELF/views -> objcopy -> audit -> HEX edge chain."""
+        outputs: list[str] = [
+            str(cfg.elf), str(cfg.dis), str(cfg.bin),
+            str(cfg.map), str(cfg.audit),
         ]
-        edges.append(
-            NinjaEdge(
-                rule="RV64_LINK",
-                outputs=(rv_cfg.elf, rv_cfg.map),
-                inputs=(rv_cfg.source, rv_cfg.linker_script),
-                command=shjoin(
-                    [
-                        *cc,
-                        "-T",
-                        str(rv_cfg.linker_script),
-                        *rv_cfg.ldflags,
-                        f"-Wl,-Map={rv_cfg.map}",
-                        str(rv_cfg.source),
-                        "-o",
-                        str(rv_cfg.elf),
-                    ]
-                ),
-                description=f"RV64I link {rv_cfg.elf} (linked at 0)",
-            )
-        )
-        edges.append(
-            NinjaEdge(
-                rule="RV64_OBJDUMP",
-                outputs=(rv_cfg.dis,),
-                inputs=(rv_cfg.elf,),
-                command=(
-                    f"{shjoin([str(objdump), '-d', '-M', 'no-aliases', str(rv_cfg.elf)])} "
-                    f"> {shq(str(rv_cfg.dis))}"
-                ),
-                description=f"RV64I disassemble {rv_cfg.dis}",
-            )
-        )
-        edges.append(
-            NinjaEdge(
-                rule="RV64_OBJCOPY",
-                outputs=(rv_cfg.bin,),
-                inputs=(rv_cfg.elf,),
-                command=shjoin(
-                    [str(objcopy), "-O", "binary", str(rv_cfg.elf), str(rv_cfg.bin)]
-                ),
-                description=f"RV64I raw image {rv_cfg.bin}",
-            )
-        )
-        aliases.append(
-            NinjaAlias(
-                ALIAS_RV64_BRINGUP,
-                (str(rv_cfg.elf), str(rv_cfg.dis), str(rv_cfg.bin), str(rv_cfg.map)),
-            )
-        )
-        results.append(
-            TargetResult(
-                name=ALIAS_RV64_BRINGUP,
-                group=TargetId.FIRMWARE,
-                description="RV64I bare-metal bring-up program (ELF/dis/binary/map at address 0)",
-                ready=True,
-                outputs=(str(rv_cfg.elf), str(rv_cfg.dis), str(rv_cfg.bin), str(rv_cfg.map)),
-                ninja_target=ALIAS_RV64_BRINGUP,
-            )
-        )
-    else:
-        results.append(
-            TargetResult(
-                name=ALIAS_RV64_BRINGUP,
-                group=TargetId.FIRMWARE,
-                description="RV64I bare-metal bring-up program (ELF/dis/binary/map at address 0)",
-                ready=False,
-                outputs=(
-                    str(rv_cfg.elf),
-                    str(rv_cfg.dis),
-                    str(rv_cfg.bin),
-                    str(rv_cfg.map),
-                ),
-                blockers=tuple(hello_blockers),
-            )
-        )
-
-    # Freestanding RV64 boot images (docs/19): the Quartus-initialized
-    # bootloader and the example raw payload. Both link against the generated
-    # platform fragment (an explicit input, so a layout change relinks) and
-    # emit the ELF/dis/bin/map views; the bootloader additionally emits the
-    # Intel HEX initialization view the GHRD QSYS edge consumes.
-    def emit_boot_image(rv, alias: str, description: str) -> None:
-        outputs = (str(rv.elf), str(rv.dis), str(rv.bin), str(rv.map), str(rv.hex))
-        ready = gcc.found and objcopy is not None and objdump is not None and not hello_blockers
-        if ready:
-            cc = [str(gcc.path), *rv.cc_args()]
-            edges.append(
-                NinjaEdge(
-                    rule="RV64_LINK",
-                    outputs=(rv.elf, rv.map),
-                    inputs=(rv.source, rv.linker_script, *rv.generated_inputs),
-                    command=shjoin(
-                        [
-                            *cc,
-                            "-T",
-                            str(rv.linker_script),
-                            *rv.ldflags,
-                            f"-Wl,-Map={rv.map}",
-                            str(rv.source),
-                            "-o",
-                            str(rv.elf),
-                        ]
-                    ),
-                    description=f"RV64I link {rv.elf} ({rv.name})",
-                )
-            )
-            edges.append(
-                NinjaEdge(
-                    rule="RV64_OBJDUMP",
-                    outputs=(rv.dis,),
-                    inputs=(rv.elf,),
-                    command=(
-                        f"{shjoin([str(objdump), '-d', '-M', 'no-aliases', str(rv.elf)])} "
-                        f"> {shq(str(rv.dis))}"
-                    ),
-                    description=f"RV64I disassemble {rv.dis}",
-                )
-            )
-            edges.append(
-                NinjaEdge(
-                    rule="RV64_OBJCOPY",
-                    outputs=(rv.bin,),
-                    inputs=(rv.elf,),
-                    command=shjoin(
-                        [str(objcopy), "-O", "binary", str(rv.elf), str(rv.bin)]
-                    ),
-                    description=f"RV64I raw image {rv.bin}",
-                )
-            )
-            edges.append(
-                NinjaEdge(
-                    rule="BIN2HEX",
-                    outputs=(rv.hex,),
-                    inputs=(rv.bin,),
-                    implicit=(rv.bin2hex,),
-                    command=shjoin(
-                        [
-                            py,
-                            str(rv.bin2hex),
-                            str(rv.bin),
-                            str(rv.hex),
-                            "--word-bytes",
-                            str(rv.hex_word_bytes),
-                            "--format",
-                            rv.hex_format,
-                            "--base",
-                            rv.hex_base,
-                            *(
-                                ["--max-bytes", str(rv.hex_max_bytes)]
-                                if rv.hex_max_bytes is not None
-                                else []
-                            ),
-                            *(
-                                ["--pad-words", str(rv.hex_pad_words)]
-                                if rv.hex_pad_words is not None
-                                else []
-                            ),
-                        ]
-                    ),
-                    description=f"{rv.hex_format} initialization image {rv.hex}",
-                )
-            )
-            aliases.append(NinjaAlias(alias, outputs))
-            results.append(
-                TargetResult(
-                    name=alias,
-                    group=TargetId.FIRMWARE,
-                    description=description,
-                    ready=True,
-                    outputs=outputs,
-                    ninja_target=alias,
-                )
-            )
-        else:
+        if cfg.emit_hex:
+            outputs.append(str(cfg.hex))
+        output_tuple = tuple(outputs)
+        if not zig_ready:
             results.append(
                 TargetResult(
                     name=alias,
                     group=TargetId.FIRMWARE,
                     description=description,
                     ready=False,
-                    outputs=outputs,
-                    blockers=tuple(hello_blockers),
+                    outputs=output_tuple,
+                    blockers=(blocker,) if blocker is not None else (),
                 )
             )
+            return
 
-    emit_boot_image(
-        project.bootloader,
-        "bootloader",
-        "RV64I HPS bootloader (ELF/dis/binary/map + Quartus init HEX)",
-    )
-    emit_boot_image(
-        project.payload,
-        "payload",
-        "RV64I example payload (ELF/dis/binary/map + HEX)",
-    )
-
-    # Bare-metal Rust payload: custom RV64I-only target, pinned nightly
-    # toolchain + rust-src, build-std core/compiler_builtins from source, and
-    # a final linked-instruction audit against the core's decode subset.
-    rust_cfg = project.rust_payload
-    rust_outputs = (
-        str(rust_cfg.elf), str(rust_cfg.dis), str(rust_cfg.bin),
-        str(rust_cfg.map), str(rust_cfg.audit),
-    )
-    rust_blockers: list[Blocker] = []
-    if not cargo.found:
-        b = _missing_tool_blocker(
-            inv, ToolId.CARGO,
-            "required to build the Rust RV64I payload (pinned nightly + rust-src)",
-        )
-        if b is not None:
-            rust_blockers.append(b)
-    if not gcc.found:
-        b = _missing_tool_blocker(
-            inv, ToolId.RISCV_NONE_ELF_GCC,
-            "required (objcopy/objdump) to produce the Rust payload views",
-        )
-        if b is not None:
-            rust_blockers.append(b)
-    else:
-        for sibling, name in (
-            (objcopy, "riscv-none-elf-objcopy"),
-            (objdump, "riscv-none-elf-objdump"),
-        ):
-            if sibling is None:
-                rust_blockers.append(
-                    Blocker(
-                        kind=BlockerKind.MISSING_TOOL,
-                        message=(
-                            f"{name} not found next to {gcc.path} "
-                            "(incomplete toolchain for Rust payload views)"
-                        ),
-                        remedy="Re-extract the pinned xPack toolchain into toolchain/ (docs/03).",
-                    )
-                )
-    if cargo.found and gcc.found and objcopy is not None and objdump is not None and not rust_blockers:
-        assert cargo.path is not None and objcopy is not None and objdump is not None
-        assert python.path is not None
-        # rustc/the linker run with the crate directory as the working
-        # directory, so linker-script and map paths passed in RUSTFLAGS are
-        # relative to sw/rust-payload/. The generated platform fragment is
-        # INCLUDE'd by the link script with the same crate-relative base.
-        rel_linker = os.path.relpath(str(rust_cfg.linker_script), str(rust_cfg.crate_dir))
-        rel_map = os.path.relpath(str(rust_cfg.map), str(rust_cfg.crate_dir))
-        rustflags = " ".join([
-            "-C", f"link-arg=-T{rel_linker}",
-            "-C", "link-arg=--no-relax",
-            "-C", f"link-arg=-Map={rel_map}",
-        ])
-        cargo_cmd = [
-            str(cargo.path),
-            f"+{rust_cfg.toolchain}",
-            "build",
-            "--release",
-            "--locked",
-            "--offline",
-            "--manifest-path", str(rust_cfg.manifest),
-            "--target", str(rust_cfg.target_spec),
-            "--target-dir", str(rust_cfg.cargo_target_dir),
-            "-Zjson-target-spec",
-            "-Z", "build-std=core",
-            "-Z", "build-std-features=compiler-builtins-mem",
+        # Zig compiles and links the whole freestanding image from the source
+        # root module. The reusable firmware library is wired as a named
+        # module (`--dep firmware`/`-Mfirmware=...`), and the generated
+        # platform constants module as `platform` (`--dep platform`).
+        # Per-module compile settings reset after every -M, so target/cpu/
+        # optimization are repeated for each module. Global flags run from
+        # the repository root; the linker script INCLUDEs the generated
+        # platform fragment and places .text.entry/.text.handler first.
+        global_flags = [
+            "-fno-entry",
+            "-fno-compiler-rt",
+            "-fno-unwind-tables",
+            "-fno-strip",
+            "-ffunction-sections",
+            "-T", str(cfg.linker_script),
+            f"-femit-bin={cfg.elf}",
         ]
-        build_cmd = (
-            f"rm -f {shq(str(rust_cfg.elf))} {shq(str(rust_cfg.map))} && "
-            f"env -u CARGO_ENCODED_RUSTFLAGS RUSTFLAGS={shq(rustflags)} "
-            f"{shjoin(cargo_cmd)} && "
-            f"cp {shq(str(rust_cfg.cargo_elf))} {shq(str(rust_cfg.elf))}"
-        )
+        per_module = [
+            "-target", cfg.target,
+            "-mcpu", cfg.cpu,
+            "-O", cfg.optimize,
+        ]
+        if cfg.library_root is not None:
+            module_args = [
+                *global_flags,
+                *per_module,
+                "--dep", "firmware",
+                f"-Mroot={cfg.source}",
+                *per_module,
+                "--dep", "platform",
+                f"-Mfirmware={cfg.library_root}",
+                *per_module,
+                f"-Mplatform={platform_zig}",
+            ]
+            inputs_for_zig = [
+                cfg.source, cfg.linker_script,
+                cfg.library_root, *cfg.library_sources, *cfg.generated_inputs,
+            ]
+        else:
+            module_args = [
+                *global_flags,
+                *per_module,
+                f"-Mroot={cfg.source}",
+            ]
+            inputs_for_zig = [
+                cfg.source, cfg.linker_script, *cfg.generated_inputs,
+            ]
+        # Keep deterministic, duplicate-free explicit Ninja inputs.
+        zig_inputs = tuple(dict.fromkeys(
+            item for item in inputs_for_zig if item is not None
+        ))
         edges.append(
             NinjaEdge(
-                rule="RUST_BUILD",
-                outputs=(rust_cfg.elf, rust_cfg.map),
-                inputs=(
-                    rust_cfg.manifest,
-                    rust_cfg.lockfile,
-                    rust_cfg.toolchain_file,
-                    rust_cfg.target_spec,
-                    rust_cfg.linker_script,
-                    *rust_cfg.sources,
-                    *rust_cfg.generated_inputs,
-                ),
-                command=build_cmd,
-                description=(
-                    f"Rust RV64I build-std payload {rust_cfg.elf} "
-                    f"({rust_cfg.toolchain})"
-                ),
-            )
-        )
-        edges.append(
-            NinjaEdge(
-                rule="RV64_OBJDUMP",
-                outputs=(rust_cfg.dis,),
-                inputs=(rust_cfg.elf,),
+                rule="ZIG_IMAGE",
+                outputs=(cfg.elf,),
+                inputs=zig_inputs,
                 command=(
-                    f"{shjoin([str(objdump), '-d', '-M', 'no-aliases', str(rust_cfg.elf)])} "
-                    f"> {shq(str(rust_cfg.dis))}"
+                    f"mkdir -p {shq(str(cfg.build_dir))} && "
+                    + shjoin([str(zig.path), "build-exe", *module_args])
                 ),
-                description=f"RV64I disassemble {rust_cfg.dis}",
+                description=(
+                    f"zig link {cfg.name} ({cfg.target}, {cfg.cpu}, "
+                    f"ReleaseSmall) -> {cfg.elf}"
+                ),
             )
         )
+
+        # Deterministic disassembly/map views plus a strict region check.
+        # Both files come from one Python invocation and stay independent of
+        # xPack GCC/Rust objdump/map tools.
+        end_symbols = {
+            "payload": "_payload_end",
+            "bootloader": "_bootloader_end",
+            "bringup": None,
+            "hello": "_stack_top",
+        }
+        end_symbol = end_symbols.get(cfg.audit_kind)
+        views_args = [
+            "--elf", str(cfg.elf),
+            "--dis", str(cfg.dis),
+            "--map", str(cfg.map),
+            "--region-name", cfg.region_name,
+            "--region-base", hex(cfg.region_base) if cfg.region_base is not None else "0x0",
+            "--region-size", hex(cfg.region_size) if cfg.region_size is not None else "0x0",
+        ]
+        if end_symbol is not None:
+            views_args += ["--end-symbol", end_symbol]
         edges.append(
             NinjaEdge(
-                rule="RV64_OBJCOPY",
-                outputs=(rust_cfg.bin,),
-                inputs=(rust_cfg.elf,),
-                command=shjoin(
-                    [str(objcopy), "-O", "binary", str(rust_cfg.elf), str(rust_cfg.bin)]
-                ),
-                description=f"RV64I raw image {rust_cfg.bin}",
+                rule="ELF_VIEWS",
+                outputs=(cfg.dis, cfg.map),
+                inputs=(cfg.elf,),
+                implicit=(views_script, check_script),
+                command=shjoin([py, str(views_script), *views_args]),
+                description=f"ELF dis/map views + region check for {cfg.name}",
             )
         )
-        audit_tmp = str(rust_cfg.audit) + ".tmp"
-        audit_cmd = shjoin([
-            py, str(rust_cfg.checker),
-            "--elf", str(rust_cfg.elf),
-            "--bin", str(rust_cfg.bin),
-            "--platform-json", str(rust_cfg.platform_json),
-        ])
+
+        # Raw image via Zig's own objcopy (no GCC/binutils sibling needed).
+        edges.append(
+            NinjaEdge(
+                rule="ZIG_OBJCOPY",
+                outputs=(cfg.bin,),
+                inputs=(cfg.elf,),
+                command=shjoin(
+                    [str(zig.path), "objcopy", "-O", "binary", str(cfg.elf), str(cfg.bin)]
+                ),
+                description=f"zig objcopy binary image {cfg.bin}",
+            )
+        )
+
+        # Final instruction audit: linked ELF + raw binary against the core's
+        # implemented RV32/RV64 base + documented Zicsr/MRET/WFI subset, plus
+        # startup/linker/region checks.
+        audit_tmp = str(cfg.audit) + ".tmp"
+        audit_args = [
+            py, str(check_script),
+            "--elf", str(cfg.elf),
+            "--bin", str(cfg.bin),
+            "--platform-json", str(platform_json),
+        ]
+        if cfg.audit_kind:
+            audit_args += ["--kind", cfg.audit_kind]
         edges.append(
             NinjaEdge(
                 rule="RV64_AUDIT",
-                outputs=(rust_cfg.audit,),
-                inputs=(rust_cfg.elf, rust_cfg.bin, rust_cfg.platform_json),
-                implicit=(rust_cfg.checker,),
+                outputs=(cfg.audit,),
+                inputs=(cfg.elf, cfg.bin, platform_json),
+                implicit=(check_script,),
                 command=(
-                    f"rm -f {shq(str(rust_cfg.audit))} {shq(audit_tmp)} && "
-                    f"{audit_cmd} > {shq(audit_tmp)} && "
-                    f"mv {shq(audit_tmp)} {shq(str(rust_cfg.audit))}"
+                    f"rm -f {shq(str(cfg.audit))} {shq(audit_tmp)} && "
+                    f"{shjoin(audit_args)} > {shq(audit_tmp)} && "
+                    f"mv {shq(audit_tmp)} {shq(str(cfg.audit))}"
                 ),
-                description=f"RV64I instruction audit {rust_cfg.audit}",
-            )
-        )
-        aliases.append(NinjaAlias(ALIAS_RUST_PAYLOAD, rust_outputs))
-        results.append(
-            TargetResult(
-                name=ALIAS_RUST_PAYLOAD,
-                group=TargetId.FIRMWARE,
-                description=(
-                    "RV64I bare-metal Rust payload (custom target, pinned "
-                    "nightly, build-std, ISA audit)"
-                ),
-                ready=True,
-                outputs=rust_outputs,
-                ninja_target=ALIAS_RUST_PAYLOAD,
-            )
-        )
-    else:
-        results.append(
-            TargetResult(
-                name=ALIAS_RUST_PAYLOAD,
-                group=TargetId.FIRMWARE,
-                description=(
-                    "RV64I bare-metal Rust payload (custom target, pinned "
-                    "nightly, build-std, ISA audit)"
-                ),
-                ready=False,
-                outputs=rust_outputs,
-                blockers=tuple(rust_blockers),
+                description=f"ISA audit {cfg.audit}",
             )
         )
 
+        # Optional Intel HEX / readmemh initialization view.
+        if cfg.emit_hex:
+            hex_args = [
+                py, str(cfg.bin2hex),
+                str(cfg.bin), str(cfg.hex),
+                "--word-bytes", str(cfg.hex_word_bytes),
+                "--format", cfg.hex_format,
+                "--base", cfg.hex_base,
+            ]
+            if cfg.hex_max_bytes is not None:
+                hex_args += ["--max-bytes", str(cfg.hex_max_bytes)]
+            if cfg.hex_pad_words is not None:
+                hex_args += ["--pad-words", str(cfg.hex_pad_words)]
+            edges.append(
+                NinjaEdge(
+                    rule="BIN2HEX",
+                    outputs=(cfg.hex,),
+                    inputs=(cfg.bin,),
+                    implicit=(cfg.bin2hex,),
+                    command=shjoin(hex_args),
+                    description=f"{cfg.hex_format} initialization image {cfg.hex}",
+                )
+            )
+
+        aliases.append(NinjaAlias(alias, output_tuple))
+        results.append(
+            TargetResult(
+                name=alias,
+                group=TargetId.FIRMWARE,
+                description=description,
+                ready=True,
+                outputs=output_tuple,
+                ninja_target=alias,
+            )
+        )
+
+    emit_image(
+        project.hello,
+        ALIAS_HELLO,
+        "RV32I bare-metal Zig hello (ELF/dis/binary/map/audit + readmemh HEX)",
+    )
+    emit_image(
+        project.rv64_bringup,
+        ALIAS_RV64_BRINGUP,
+        "RV64I bare-metal Zig bring-up program (ELF/dis/binary/map/audit)",
+    )
+    emit_image(
+        project.bootloader,
+        "bootloader",
+        "RV64I Zig HPS bootloader (ELF/dis/binary/map/audit + Quartus init HEX)",
+    )
+    emit_image(
+        project.payload,
+        "payload",
+        "RV64I Zig example payload (ELF/dis/binary/map/audit + HEX)",
+    )
+    emit_image(
+        project.uart_payload,
+        "uart-payload",
+        "Zig fabric-UART demo payload (ELF/dis/binary/map/audit)",
+    )
     return edges, aliases, results
 
 
@@ -800,11 +560,11 @@ def _soc(
     swim = inv.resolve(ToolId.SWIM)
     python = inv.resolve(ToolId.PYTHON)
     # The GHRD image embeds the linked bootloader through the on-chip RAM
-    # initialization file (docs/19 section 7), so the RISC-V toolchain is a
-    # hard prerequisite of the QSys/Quartus GHRD variant edges.
-    riscv_gcc = inv.resolve(ToolId.RISCV_NONE_ELF_GCC)
-    riscv_objcopy = _toolchain_sibling(inv, ToolId.RISCV_NONE_ELF_GCC, "riscv-none-elf-objcopy")
-    bootloader_ready = riscv_gcc.found and riscv_objcopy is not None
+    # initialization file (docs/19 section 7), so Zig (which builds and links
+    # the freestanding bootloader image) is the hard prerequisite of the
+    # QSys/Quartus GHRD variant edges.
+    zig = inv.resolve(ToolId.ZIG)
+    bootloader_ready = zig.found
 
     # --- lint (Verilator) ------------------------------------------------
     lint_stamps = {name: _P(f"build/lint/{name}.ok") for name in project.lint_filesets}
@@ -1120,8 +880,8 @@ def _soc(
                 _missing_tool_blocker(inv, ToolId.QSYS_GENERATE, "needed to generate the GHRD baseline"),
                 _missing_tool_blocker(inv, ToolId.SWIM, "needed to generate the Spade shell component"),
                 _missing_tool_blocker(inv, ToolId.PYTHON, "needed to flatten Spade names for Quartus"),
-                _missing_tool_blocker(inv, ToolId.RISCV_NONE_ELF_GCC,
-                                      "needed to link the bootloader embedded in the GHRD image"),
+                _missing_tool_blocker(inv, ToolId.ZIG,
+                                      "needed to build/link the Zig bootloader embedded in the GHRD image"),
             ) if b is not None)
             gen_target = f"platform-generate{suffix}"
             results.append(TargetResult(name=gen_target, group=TargetId.SOC,
@@ -1153,8 +913,8 @@ def _soc(
                 _missing_tool_blocker(inv, ToolId.QUARTUS_SH, "needed to compile the GHRD baseline"),
                 _missing_tool_blocker(inv, ToolId.SWIM, "needed to generate the Spade shell component"),
                 _missing_tool_blocker(inv, ToolId.PYTHON, "needed to flatten Spade names for Quartus"),
-                _missing_tool_blocker(inv, ToolId.RISCV_NONE_ELF_GCC,
-                                      "needed to link the bootloader embedded in the GHRD image"),
+                _missing_tool_blocker(inv, ToolId.ZIG,
+                                      "needed to build/link the Zig bootloader embedded in the GHRD image"),
             ) if b is not None)
             results.append(TargetResult(name=compile_target, group=TargetId.SOC,
                 description=("Compile the reviewed DE10-Nano GHRD baseline"
@@ -1182,8 +942,8 @@ def _soc(
                 _missing_tool_blocker(inv, ToolId.QUARTUS_CPF, "needed to convert the GHRD bitstream"),
                 _missing_tool_blocker(inv, ToolId.SWIM, "needed to generate the Spade shell component"),
                 _missing_tool_blocker(inv, ToolId.PYTHON, "needed to flatten Spade names for Quartus"),
-                _missing_tool_blocker(inv, ToolId.RISCV_NONE_ELF_GCC,
-                                      "needed to link the bootloader embedded in the GHRD image"),
+                _missing_tool_blocker(inv, ToolId.ZIG,
+                                      "needed to build/link the Zig bootloader embedded in the GHRD image"),
             ) if b is not None)
             results.append(TargetResult(name=rbf_target, group=TargetId.SOC,
                 description=("Convert the GHRD baseline to RBF"
@@ -1242,8 +1002,9 @@ def _tests(
     map_sv = _P("build/generated/smoke_axil_regs_pkg.sv")
     map_header = _P("build/generated/ingrid_smoke_axil_regs.h")
     # Platform views rendered from ProjectConfig.platform_map (docs/19): the
-    # firmware C header + linker fragment + Zig constants, the HPS Rust module,
-    # the mailbox SystemVerilog package, and a JSON view for host tests.
+    # firmware C header + linker fragment + Zig firmware constants, the additive
+    # HPS Rust constants module, the mailbox SystemVerilog package, and a JSON
+    # view for host tests.
     platform_outputs = (
         _P("build/generated/ingrid_platform.h"),
         _P("build/generated/ingrid_platform.ld"),
@@ -1786,13 +1547,12 @@ def _tests(
 
     # QEMU smoke run of the built hello (exits 0 via the sifive-test finisher)
     hello = project.hello
-    gcc = inv.resolve(ToolId.RISCV_NONE_ELF_GCC)
     qemu = inv.resolve(ToolId.QEMU_SYSTEM_RISCV32)
     sw_stamp = _P("build/test/sw-hello.stamp")
     sw_log = _P("build/test/sw-hello.log")
     sw_blockers: list[Blocker] = []
-    if not gcc.found:
-        b = _missing_tool_blocker(inv, ToolId.RISCV_NONE_ELF_GCC, "required to build hello.elf for the QEMU run")
+    if not zig.found:
+        b = _missing_tool_blocker(inv, ToolId.ZIG, "required to build hello.elf for the QEMU run")
         assert b is not None
         sw_blockers.append(b)
     if not qemu.found:
@@ -2438,15 +2198,10 @@ _RULES: tuple[NinjaRule, ...] = (
     NinjaRule("REGENERATE", "regenerating build.ninja", generator=True, restat=True),
     NinjaRule("BENDER_FLIST", "bender source list $out"),
     NinjaRule("MAP_GENERATE", "generate declarative register map"),
-    NinjaRule("RV32_COMPILE", "RV32 compile $out"),
-    NinjaRule("RV32_LINK", "RV32 link $out"),
-    NinjaRule("RV32_OBJDUMP", "RV32 disassemble $out"),
-    NinjaRule("RV32_OBJCOPY", "RV32 raw image $out"),
-    NinjaRule("RV64_LINK", "RV64I link $out"),
-    NinjaRule("RV64_OBJDUMP", "RV64I disassemble $out"),
-    NinjaRule("RV64_OBJCOPY", "RV64I raw image $out"),
-    NinjaRule("RUST_BUILD", "Rust RV64I build-std payload $out"),
-    NinjaRule("RV64_AUDIT", "RV64I instruction audit $out"),
+    NinjaRule("ZIG_IMAGE", "zig build/link freestanding firmware $out"),
+    NinjaRule("ELF_VIEWS", "ELF dis/map views + region check $out"),
+    NinjaRule("ZIG_OBJCOPY", "zig objcopy raw firmware image $out"),
+    NinjaRule("RV64_AUDIT", "ISA + ELF/raw image audit $out"),
     NinjaRule("BIN2HEX", "$$readmemh image $out"),
     NinjaRule("CARGO_BUILD", "cargo cross-build $out"),
     NinjaRule("CARGO_CHECK", "cargo compile check $out"),
