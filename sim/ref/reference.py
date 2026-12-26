@@ -113,18 +113,16 @@ _RV_SYSTEM = _parse_extension("rv_system")
 _RV_M = _parse_extension("rv_m")
 _RV_ZIFENCEI = _parse_extension("rv_zifencei")
 
-#: The decoder's implemented set: RV64I base (rv_i + rv64_i), the six Zicsr
-#: instructions, MRET, and WFI (docs/19 section 5).
+#: The decoder's implemented set: RV64I base (rv_i + rv64_i), RV64 M,
+#: the six Zicsr instructions, MRET, and WFI (docs/19 section 5).
 SUPPORTED: dict[str, Instruction] = {
-    **_RV_I, **_RV64_I, **_RV_ZICSR,
+    **_RV_I, **_RV64_I, **_RV_M, **_RV_ZICSR,
     "mret": _RV_SYSTEM["mret"], "wfi": _RV_SYSTEM["wfi"],
 }
 
 #: Reference-backed instructions the decoder deliberately does not support
 #: (project policy: whitelist decode; these are ISA-valid but unimplemented).
-UNSUPPORTED: dict[str, Instruction] = {
-    **_RV_M, "fence.i": _RV_ZIFENCEI["fence.i"],
-}
+UNSUPPORTED: dict[str, Instruction] = {"fence.i": _RV_ZIFENCEI["fence.i"]}
 
 # --- Ingrid control-signal encodings ---------------------------------------
 #
@@ -145,6 +143,8 @@ KIND = {
     "JumpRegister": 7,
     "Fence": 8,
     "System": 9,
+    "Multiply": 10,
+    "Divide": 11,
 }
 
 ALU_OP = {
@@ -152,6 +152,9 @@ ALU_OP = {
     "SRA": 7, "OR": 8, "AND": 9, "ADDW": 10, "SUBW": 11, "SLLW": 12,
     "SRLW": 13, "SRAW": 14,
 }
+
+MUL_OP = {"None": 0, "MUL": 1, "MULH": 2, "MULHU": 3, "MULHSU": 4}
+DIV_OP = {"None": 0, "DIV": 1, "DIVU": 2, "REM": 3, "REMU": 4}
 
 ALU_A = {"RS1": 0, "PC": 1}
 ALU_B = {"RS2": 0, "IMM": 1}
@@ -331,13 +334,16 @@ class Expected:
     memory_op: str = "None"
     branch_op: str = "None"
     system_op: str = "None"
+    mul_op: str = "None"
+    div_op: str = "None"
 
 
 def E(kind: str, *, u1: bool, u2: bool, wr: bool, imm: object,
       op: str | None = None, a: str | None = None, b: str | None = None,
-      mem: str = "None", br: str = "None", sys: str = "None") -> Expected:
+      mem: str = "None", br: str = "None", sys: str = "None",
+      mul: str = "None", div: str = "None") -> Expected:
     """Build an :class:`Expected` row (short keyword names for the table)."""
-    return Expected(kind, u1, u2, wr, imm, op, a, b, mem, br, sys)
+    return Expected(kind, u1, u2, wr, imm, op, a, b, mem, br, sys, mul, div)
 
 
 # Class templates (format-level flags; merged with per-mnemonic specifics).
@@ -364,6 +370,15 @@ EXPECTED_CONTROL: dict[str, Expected] = {
     "sra":   E("Alu", **_RTYPE, op="SRA"),
     "or":    E("Alu", **_RTYPE, op="OR"),
     "and":   E("Alu", **_RTYPE, op="AND"),
+    # RV64 M-extension (OP with funct7=0000001).
+    "mul":   E("Multiply", **_RTYPE, mul="MUL"),
+    "mulh":  E("Multiply", **_RTYPE, mul="MULH"),
+    "mulhsu": E("Multiply", **_RTYPE, mul="MULHSU"),
+    "mulhu": E("Multiply", **_RTYPE, mul="MULHU"),
+    "div":   E("Divide", **_RTYPE, div="DIV"),
+    "divu":  E("Divide", **_RTYPE, div="DIVU"),
+    "rem":   E("Divide", **_RTYPE, div="REM"),
+    "remu":  E("Divide", **_RTYPE, div="REMU"),
     # OP-32 (RV64 word operations)
     "addw":  E("Alu", **_RTYPE, op="ADDW"),
     "subw":  E("Alu", **_RTYPE, op="SUBW"),

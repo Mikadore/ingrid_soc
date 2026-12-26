@@ -71,6 +71,8 @@ def _ports(dut) -> dict[str, int]:
         "memory_op": int(dut.memory_op.value),
         "branch_op": int(dut.branch_op.value),
         "system_op": int(dut.system_op.value),
+        "mul_op": int(dut.mul_op.value),
+        "div_op": int(dut.div_op.value),
         "csr_address": int(dut.csr_address.value),
     }
 
@@ -136,6 +138,8 @@ def _expected_signals(name: str, semantic: dict) -> dict[str, int]:
         "memory_op": ref.MEMORY_OP[e.memory_op],
         "branch_op": ref.BRANCH_OP[e.branch_op],
         "system_op": ref.SYSTEM_OP[e.system_op],
+        "mul_op": ref.MUL_OP[e.mul_op],
+        "div_op": ref.DIV_OP[e.div_op],
     }
     is_csr = e.system_op.startswith("Csr")
     out["csr_address"] = semantic["csr"] if is_csr else 0
@@ -182,6 +186,8 @@ def _illegal_expected() -> dict[str, int]:
         "memory_op": ref.MEMORY_OP["None"],
         "branch_op": ref.BRANCH_OP["None"],
         "system_op": ref.SYSTEM_OP["None"],
+        "mul_op": ref.MUL_OP["None"],
+        "div_op": ref.DIV_OP["None"],
         "csr_address": 0,
     }
 
@@ -397,6 +403,8 @@ async def wfi_decodes_as_system_wfi(dut):
         "memory_op": ref.MEMORY_OP["None"],
         "branch_op": ref.BRANCH_OP["None"],
         "system_op": 10,          # SystemOp::Wfi, appended after indices 0..9
+        "mul_op": ref.MUL_OP["None"],
+        "div_op": ref.DIV_OP["None"],
         "csr_address": 0,
     }
     await _check(dut, "wfi", raw, expected)
@@ -427,11 +435,12 @@ async def unsupported_extensions_and_reserved_encodings_are_illegal(dut):
         raw = ins.encoding({op: 0 for op in ins.operands})
         await _check(dut, name, raw, neutral)
 
-    # M-extension with varied fields (still unsupported)
-    mul = ref.UNSUPPORTED["mul"]
+    # M-extension operations are supported only at funct7=0000001. Other
+    # funct7 values in the OP space remain illegal unless they are one of the
+    # explicitly decoded RV64I base operations.
     for funct3 in range(8):
-        raw = mul.encoding({"rd": 5, "rs1": 6, "rs2": 7}) | (funct3 << 12)
-        await _check(dut, f"mul f3={funct3}", raw, neutral)
+        raw = (0b0000010 << 25) | (7 << 20) | (6 << 15) | (funct3 << 12) | (5 << 7) | 0b0110011
+        await _check(dut, f"reserved M-like funct7 f3={funct3}", raw, neutral)
 
     # extension opcode families: any funct pattern is unsupported here
     families = {
@@ -460,7 +469,7 @@ async def unsupported_extensions_and_reserved_encodings_are_illegal(dut):
         await _check(dut, f"jalr f3={funct3}",
                      0b000000000000_00001_000_00001_1100111 | (funct3 << 12),
                      neutral)
-    for funct7 in (0b0000001, 0b1111111, 0b0000010):  # OP funct7 space
+    for funct7 in (0b1111111, 0b0000010):  # OP funct7 space outside RV64I/M
         for funct3 in range(8):
             await _check(dut, f"op f7={funct7:07b} f3={funct3}",
                          (funct7 << 25) | (6 << 15) | (7 << 20) | (1 << 7)

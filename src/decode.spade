@@ -1,4 +1,4 @@
-use ingrid_spade::common::{AluOp, AluASource, AluBSource, MemoryOp, BranchOp, SystemOp};
+use ingrid_spade::common::{AluOp, AluASource, AluBSource, MulOp, DivOp, MemoryOp, BranchOp, SystemOp};
 
 pub enum InstructionKind {
     InstructionKind,
@@ -11,6 +11,9 @@ pub enum InstructionKind {
     JumpRegister,
     Fence,
     System,
+    // Appended so the pre-existing variant indices stay stable for probes.
+    Multiply,
+    Divide,
 }
 
 pub struct DecodedInstruction {
@@ -34,6 +37,8 @@ pub struct DecodedInstruction {
     memory_op:      MemoryOp,
     branch_op:      BranchOp,
     system_op:      SystemOp,
+    mul_op:         MulOp,
+    div_op:         DivOp,
 
     // CSR immediate forms put the zero-extended zimm in `immediate`.
     // CSRRW[I] skips the CSR read when rd is zero; CSRRS/CSRRC[I] skip
@@ -125,6 +130,28 @@ impl DecodedInstruction {
         let funct3 = raw.funct3();
         let funct7 = raw.funct7();
         let funct6: uint<6> = trunc(raw >> 26);
+        // M-extension encodings share OP with the base register ALU and are
+        // distinguished by funct7=0000001.
+        let mul_op = if opcode == 0b0110011 && funct7 == 0b0000001 {
+            match funct3 {
+                0b000 => MulOp::MUL,
+                0b001 => MulOp::MULH,
+                0b010 => MulOp::MULHSU,
+                0b011 => MulOp::MULHU,
+                _ => MulOp::None,
+            }
+        } else { MulOp::None };
+        let div_op = if opcode == 0b0110011 && funct7 == 0b0000001 {
+            match funct3 {
+                0b100 => DivOp::DIV,
+                0b101 => DivOp::DIVU,
+                0b110 => DivOp::REM,
+                0b111 => DivOp::REMU,
+                _ => DivOp::None,
+            }
+        } else { DivOp::None };
+        let is_mul_op = match mul_op { MulOp::None => false, _ => true };
+        let is_div_op = match div_op { DivOp::None => false, _ => true };
         let (kind, alu_op, memory_op, branch_op, system_op) = match opcode {
             0b0110011 => {
                 let op = match (funct7, funct3) {
@@ -140,10 +167,14 @@ impl DecodedInstruction {
                     (0b0000000, 0b111) => Some(AluOp::AND),
                     _ => None,
                 };
-                match op {
+                if is_mul_op {
+                    (InstructionKind::Multiply, AluOp::ADD, MemoryOp::None, BranchOp::None, SystemOp::None)
+                } else if is_div_op {
+                    (InstructionKind::Divide, AluOp::ADD, MemoryOp::None, BranchOp::None, SystemOp::None)
+                } else { match op {
                     Some(op) => (InstructionKind::Alu, op, MemoryOp::None, BranchOp::None, SystemOp::None),
                     None => (InstructionKind::Illegal, AluOp::ADD, MemoryOp::None, BranchOp::None, SystemOp::None),
-                }
+                }}
             },
             0b0111011 => {
                 let op = match (funct7, funct3) {
@@ -310,7 +341,7 @@ impl DecodedInstruction {
             kind, rs1: if valid && opcode == 0b0110111 { 0 } else { raw.rs1_addr() },
             rs2: raw.rs2_addr(), rd: raw.rd_addr(),
             uses_rs1, uses_rs2, writes_rd, immediate, alu_op, alu_a, alu_b,
-            memory_op, branch_op, system_op, csr_address,
+            memory_op, branch_op, system_op, mul_op, div_op, csr_address,
         }
     }
 }
@@ -345,6 +376,8 @@ entity ingrid_spade_decode_dut(
     memory_op: inv MemoryOp,
     branch_op: inv BranchOp,
     system_op: inv SystemOp,
+    mul_op: inv MulOp,
+    div_op: inv DivOp,
     csr_address: inv uint<12>,
 ) {
     let d = DecodedInstruction::decode(instr);
@@ -362,5 +395,7 @@ entity ingrid_spade_decode_dut(
     set memory_op = d.memory_op;
     set branch_op = d.branch_op;
     set system_op = d.system_op;
+    set mul_op = d.mul_op;
+    set div_op = d.div_op;
     set csr_address = d.csr_address;
 }
