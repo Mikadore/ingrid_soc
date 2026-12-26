@@ -49,6 +49,14 @@ Terasic DE10-Nano (Cyclone V SoC, 5CSEBA6U23I7).
 - [Zig soft-core firmware tree](docs/26-zig-firmware-tree.md) documents the
   migrated Zig firmware library/apps, Ninja build path, ISA audits, and
   validation scope.
+- [RV64M multiply and divide extension](docs/27-rv64-m-extension.md)
+  documents all 13 RV64M instructions (`OP` and `OP-32`), the registered
+  multiplier and 64-step restoring divider, unit/core verification, and
+  single-seed Quartus timing snapshots.
+- [DE10-Nano Rust HPS, Zig UART payload, and Pi Zero board evidence](docs/28-hps-uart-board-evidence.md)
+  records live DE10-Nano + Raspberry Pi Zero 2 W hardware verification of the
+  Rust `ingrid-hps` CLI, Zig `uart-payload.bin`, fabric UART `INGRID\r\n` TX
+  banner, and `PAYLOAD_ACTIVE` rejection across a cold power cycle.
 - [HPS userspace component](hps/README.md) documents the Rust boundary
   library/CLI, modular mailbox/boot protocols, GHRD shared BRAM binding, and
   manual board-test steps; Zig soft-core firmware lives under `sw/` and is

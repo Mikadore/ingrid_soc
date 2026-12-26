@@ -3,13 +3,17 @@
 Status date: 2026-12-25. Tree: `master` at
 `19ec5551dce35418ee6b4a72232634c9e91cbb3a`.
 
-> **Later tree note.** The tree also now contains the fabric Avalon-MM
-> UART, combined mailbox+UART external IRQ integration, Rust UART console,
-> and DE10-Nano Arduino D0/D1 header pin constraints documented in
-> [docs/23-uart.md](23-uart.md). Those changes are verified by host tests and
-> Verilator simulation only; no new DE10-Nano programming or board UART
-> observation was performed, and the board results below remain the earlier
-> boot-milestone evidence.
+> **Later tree note.** The tree now also contains the fabric Avalon-MM UART
+> and combined IRQ integration ([docs/23-uart.md](23-uart.md)), the Rust HPS
+> workspace + Zig soft-core firmware migration
+> ([docs/25-hps-firmware-migration-baseline.md](25-hps-firmware-migration-baseline.md),
+> [docs/26-zig-firmware-tree.md](26-zig-firmware-tree.md)), and the RV64M
+> extension ([docs/27-rv64-m-extension.md](27-rv64-m-extension.md)). For the
+> subsequent DE10-Nano + Pi Zero 2 W hardware run verifying the Rust
+> `ingrid-hps` CLI, Zig `uart-payload.bin`, live fabric UART `INGRID\r\n` TX
+> banner, and `PAYLOAD_ACTIVE` rejection, see
+> [docs/28-hps-uart-board-evidence.md](28-hps-uart-board-evidence.md). The
+> sections below remain the earlier boot-milestone evidence.
 
 This is the status report for the first DE10-Nano board bring-up of the
 HPS-controlled boot milestone. It includes the earlier delivery evidence in
