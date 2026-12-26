@@ -52,19 +52,16 @@ from pybuild.config.platform_map import (
     UartRegister,
 )
 from pybuild.config.project import (
-    HelloConfig,
     HpsToolConfig,
     IpTestConfig,
     LinuxFlowConfig,
     PlatformDesignerConfig,
     ProjectConfig,
     QuartusFlowConfig,
-    RustPayloadConfig,
-    Rv64BootImageConfig,
-    Rv64BringupProgramConfig,
     SimConfig,
     SpadeConfig,
     SdImageConfig,
+    ZigImageConfig,
 )
 from pybuild.config.sources import SourceCheckout, commit_ref
 
@@ -495,15 +492,53 @@ def project(root: Path) -> ProjectConfig:
     )
 
     # --------------------------------------------------------------------
-    # Freestanding RV64 images for the HPS boot milestone (docs/19): the
-    # Quartus-initialized bootloader and the example raw payload. Both link
-    # against the generated platform constants/fragment.
+    # Zig soft-core firmware tree (RV32 + RV64; independent of Cargo).
+    #
+    # One reusable Zig library (sw/zig/firmware.zig + its sources) feeds every
+    # app; build policy and tool flags stay here and are executed by Ninja. All
+    # RV64 apps are audited against the core's implemented RV32I/RV64I/Zicsr
+    # decode subset by sw/tools/check_rv64i.py. Bootloader/payload link against
+    # the generated platform constants/fragment.
     # --------------------------------------------------------------------
-    bootloader = Rv64BootImageConfig(
+    zig_library_sources = tuple(
+        _P(path) for path in (
+            "sw/zig/firmware.zig",
+            "sw/zig/arch.zig",
+            "sw/zig/mmio.zig",
+            "sw/zig/mailbox.zig",
+            "sw/zig/uart.zig",
+            "sw/zig/evidence.zig",
+        )
+    )
+    zig_generated = (
+        _P("build/generated/ingrid_platform.zig"),
+        _P("build/generated/ingrid_platform.ld"),
+        _P("build/generated/ingrid_platform.json"),
+    )
+    zig_rv64 = ZigImageConfig(
         name="bootloader",
-        source=_P("sw/bootloader/bootloader.S"),
+        artifact="bootloader",
+        source=_P("sw/bootloader/bootloader.zig"),
         linker_script=_P("sw/bootloader/link.ld"),
         build_dir=_P("build/sw/bootloader"),
+        target="riscv64-freestanding",
+        cpu="baseline_rv64-c-m-a-f-d-zaamo-zalrsc-zca-zmmul",
+        optimize="ReleaseSmall",
+        bin2hex=_P("sw/tools/bin2hex.py"),
+        library_root=_P("sw/zig/firmware.zig"),
+        library_sources=zig_library_sources,
+        generated_inputs=zig_generated,
+        linker_fragment=_P("build/generated/ingrid_platform.ld"),
+        audit_kind="bootloader",
+        region_name="boot",
+        region_base=platform_map.boot.base,
+        region_size=platform_map.boot.size,
+        hex_format="intel-hex",
+        hex_word_bytes=8,
+        hex_base="0x0",
+        hex_max_bytes=platform_map.boot.size,
+        hex_pad_words=platform_map.ram.size // 8,
+        emit_hex=True,
         march="rv64i_zicsr",
         mabi="lp64",
         cflags=(
@@ -515,73 +550,38 @@ def project(root: Path) -> ProjectConfig:
             "-Ibuild/generated",
         ),
         ldflags=("-Wl,--no-relax", "-Wl,--no-warn-rwx-segments"),
-        bin2hex=_P("sw/tools/bin2hex.py"),
-        generated_inputs=(
-            _P("build/generated/ingrid_platform.h"),
-            _P("build/generated/ingrid_platform.ld"),
-        ),
-        linker_fragment=_P("build/generated/ingrid_platform.ld"),
-        hex_format="intel-hex",
-        hex_word_bytes=8,
-        hex_base="0x0",
-        hex_max_bytes=0x4000,
-        hex_pad_words=131072 // 8,
     )
-    payload = Rv64BootImageConfig(
+    bootloader = zig_rv64.replace(
+        name="bootloader",
+        artifact="bootloader",
+        source=_P("sw/bootloader/bootloader.zig"),
+        linker_script=_P("sw/bootloader/link.ld"),
+        build_dir=_P("build/sw/bootloader"),
+    )
+    payload = zig_rv64.replace(
         name="payload",
-        source=_P("sw/payload/payload.S"),
+        artifact="payload",
+        source=_P("sw/payload/payload.zig"),
         linker_script=_P("sw/payload/link.ld"),
         build_dir=_P("build/sw/payload"),
-        march="rv64i_zicsr",
-        mabi="lp64",
-        cflags=(
-            "-nostdlib",
-            "-nostartfiles",
-            "-ffreestanding",
-            "-Wall",
-            "-Wextra",
-            "-Ibuild/generated",
-        ),
-        ldflags=("-Wl,--no-relax", "-Wl,--no-warn-rwx-segments"),
-        bin2hex=_P("sw/tools/bin2hex.py"),
-        generated_inputs=(
-            _P("build/generated/ingrid_platform.h"),
-            _P("build/generated/ingrid_platform.ld"),
-        ),
-        linker_fragment=_P("build/generated/ingrid_platform.ld"),
-        hex_format="intel-hex",
-        hex_word_bytes=8,
-        hex_base="0x0",
-        hex_max_bytes=0x18000,
+        audit_kind="payload",
+        region_name="payload",
+        region_base=platform_map.payload.base,
+        region_size=platform_map.payload.size,
+        hex_max_bytes=platform_map.payload.size,
+        hex_pad_words=None,
     )
-
-    # --------------------------------------------------------------------
-    # Greenfield bare-metal Rust payload (RV64I-only custom target, pinned
-    # nightly + build-std core/compiler_builtins, final-instruction audit).
-    # --------------------------------------------------------------------
-    rust_payload = RustPayloadConfig(
-        crate_dir=_P("sw/rust-payload"),
-        manifest=_P("sw/rust-payload/Cargo.toml"),
-        lockfile=_P("sw/rust-payload/Cargo.lock"),
-        toolchain_file=_P("sw/rust-payload/rust-toolchain.toml"),
-        target_spec=_P("sw/rust-payload/targets/riscv64i-ingrid-none-elf.json"),
-        linker_script=_P("sw/rust-payload/link.ld"),
-        build_dir=_P("build/sw/rust-payload"),
-        sources=(
-            _P("sw/rust-payload/src/main.rs"),
-            _P("sw/rust-payload/src/startup.rs"),
-            _P("sw/rust-payload/src/panic.rs"),
-            _P("sw/rust-payload/src/console.rs"),
-            _P("sw/rust-payload/src/uart_irq.rs"),
-        ),
-        generated_inputs=(
-            _P("build/generated/ingrid_platform.rs"),
-            _P("build/generated/ingrid_platform.ld"),
-        ),
-        checker=_P("sw/tools/check_rv64i.py"),
-        platform_json=_P("build/generated/ingrid_platform.json"),
-        toolchain="nightly-2026-12-24",
-        package="ingrid-rust-payload",
+    uart_payload = zig_rv64.replace(
+        name="uart-payload",
+        artifact="uart-payload",
+        source=_P("sw/uart-payload/uart-payload.zig"),
+        linker_script=_P("sw/uart-payload/link.ld"),
+        build_dir=_P("build/sw/uart-payload"),
+        audit_kind="payload",
+        region_name="payload",
+        region_base=platform_map.payload.base,
+        region_size=platform_map.payload.size,
+        emit_hex=False,
     )
 
     # --------------------------------------------------------------------
@@ -670,7 +670,7 @@ def project(root: Path) -> ProjectConfig:
             ("test_uart_avmm", "ingrid_uart"),
             ("test_ingrid_bringup_core", "ingrid_bringup_core_sim"),
             ("test_ingrid_boot_slice", "ingrid_boot_slice_sim"),
-            ("test_ingrid_boot_slice_rust", "ingrid_boot_slice_sim"),
+            ("test_ingrid_boot_slice_zig_uart", "ingrid_boot_slice_sim"),
             ("test_ingrid_uart_irq", "ingrid_boot_slice_sim"),
         ),
         # ARCHIVED hand-written SystemVerilog twin suites
@@ -704,9 +704,9 @@ def project(root: Path) -> ProjectConfig:
                 _P("build/sw/payload/payload.bin"),
                 _P("build/generated/ingrid_platform.json"),
             )),
-            ("test_ingrid_boot_slice_rust", (
+            ("test_ingrid_boot_slice_zig_uart", (
                 _P("build/sw/bootloader/bootloader.bin"),
-                _P("build/sw/rust-payload/ingrid-payload.bin"),
+                _P("build/sw/uart-payload/uart-payload.bin"),
                 _P("build/generated/ingrid_platform.json"),
             )),
             ("test_ingrid_uart_irq", (
@@ -819,13 +819,28 @@ def project(root: Path) -> ProjectConfig:
     )
 
     # --------------------------------------------------------------------
-    # RV32 bare-metal firmware (sw/hello; flags preserved from build.sh).
+    # RV32I bare-metal Zig hello firmware (QEMU virt smoke; ELF/dis/bin/hex).
+    # The legacy C-toolchain labels are retained as descriptive values in the
+    # project description; compilation policy is zig target/cpu/optimize.
     # --------------------------------------------------------------------
-    hello = HelloConfig(
-        src_dir=_P("sw/hello"),
-        sources=(_P("sw/hello/start.S"), _P("sw/hello/main.c")),
+    hello = ZigImageConfig(
+        name="hello",
+        artifact="hello",
+        source=_P("sw/hello/hello.zig"),
         linker_script=_P("sw/hello/link.ld"),
         build_dir=_P("sw/hello/build"),
+        target="riscv32-freestanding",
+        cpu="baseline_rv32-c-m-a-f-d-zaamo-zalrsc-zca-zmmul",
+        optimize="ReleaseSmall",
+        bin2hex=_P("sw/tools/bin2hex.py"),
+        audit_kind="hello",
+        region_name="ram",
+        region_base=0x80000000,
+        region_size=0x4000000,
+        hex_format="readmemh",
+        hex_word_bytes=4,
+        hex_base="0x80000000",
+        emit_hex=True,
         march="rv32i_zicsr",
         mabi="ilp32",
         cflags=(
@@ -841,17 +856,32 @@ def project(root: Path) -> ProjectConfig:
             "-fdata-sections",
         ),
         ldflags=("-Wl,--gc-sections,--no-warn-rwx-segments",),
-        hex_base="0x80000000",  # sw/tools/bin2hex.py --base
-        bin2hex=_P("sw/tools/bin2hex.py"),
     )
 
     # --------------------------------------------------------------------
-    # RV64I bare-metal bring-up program linked at byte address 0.
+    # RV64I bare-metal Zig bring-up program linked at byte address 0.
     # --------------------------------------------------------------------
-    rv64_bringup = Rv64BringupProgramConfig(
-        source=_P("sw/rv64-bringup/program.S"),
+    rv64_bringup = ZigImageConfig(
+        name="rv64-bringup",
+        artifact="program",
+        source=_P("sw/rv64-bringup/bringup.zig"),
         linker_script=_P("sw/rv64-bringup/link.ld"),
         build_dir=_P("build/sw/rv64-bringup"),
+        target="riscv64-freestanding",
+        cpu="baseline_rv64-c-m-a-f-d-zaamo-zalrsc-zca-zmmul",
+        optimize="ReleaseSmall",
+        bin2hex=_P("sw/tools/bin2hex.py"),
+        library_root=_P("sw/zig/firmware.zig"),
+        library_sources=zig_library_sources,
+        generated_inputs=(
+            _P("build/generated/ingrid_platform.zig"),
+            _P("build/generated/ingrid_platform.json"),
+        ),
+        audit_kind="bringup",
+        region_name="ram",
+        region_base=platform_map.ram.base,
+        region_size=platform_map.ram.size,
+        emit_hex=False,
         march="rv64i",
         mabi="lp64",
         cflags=("-nostdlib", "-nostartfiles", "-ffreestanding", "-Wall", "-Wextra"),
@@ -1043,7 +1073,7 @@ def project(root: Path) -> ProjectConfig:
         platform_map=platform_map,
         bootloader=bootloader,
         payload=payload,
-        rust_payload=rust_payload,
+        uart_payload=uart_payload,
         lint_filesets=("ingrid_core", "ingrid_memory"),
         quartus=quartus,
         platform=platform,

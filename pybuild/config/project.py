@@ -179,186 +179,77 @@ class SimConfig:
 
 
 @dataclass(frozen=True)
-class HelloConfig:
-    """Bare-metal RV32I hello schema (flags are the project description)."""
+class ZigImageConfig:
+    """Declarative bare-metal Zig firmware image build description.
 
-    src_dir: PurePosixPath
-    sources: tuple[PurePosixPath, ...]
-    linker_script: PurePosixPath
-    build_dir: PurePosixPath
-    march: str
-    mabi: str
-    cflags: tuple[str, ...]
-    ldflags: tuple[str, ...]
-    hex_base: str  # sw/tools/bin2hex.py --base
-    bin2hex: PurePosixPath
-
-    def cc_args(self) -> tuple[str, ...]:
-        return (f"-march={self.march}", f"-mabi={self.mabi}", *self.cflags)
-
-    @property
-    def elf(self) -> PurePosixPath:
-        return self.build_dir / "hello.elf"
-
-    @property
-    def dis(self) -> PurePosixPath:
-        return self.build_dir / "hello.dis"
-
-    @property
-    def bin(self) -> PurePosixPath:
-        return self.build_dir / "hello.bin"
-
-    @property
-    def hex(self) -> PurePosixPath:
-        return self.build_dir / "hello.hex"
-
-
-@dataclass(frozen=True)
-class Rv64BringupProgramConfig:
-    """Bare-metal RV64I bring-up program schema (linked at address 0)."""
-
-    source: PurePosixPath
-    linker_script: PurePosixPath
-    build_dir: PurePosixPath
-    march: str
-    mabi: str
-    cflags: tuple[str, ...]
-    ldflags: tuple[str, ...]
-
-    @property
-    def elf(self) -> PurePosixPath:
-        return self.build_dir / "program.elf"
-
-    @property
-    def dis(self) -> PurePosixPath:
-        return self.build_dir / "program.dis"
-
-    @property
-    def bin(self) -> PurePosixPath:
-        return self.build_dir / "program.bin"
-
-    @property
-    def map(self) -> PurePosixPath:
-        return self.build_dir / "program.map"
-
-
-@dataclass(frozen=True)
-class Rv64BootImageConfig:
-    """Freestanding RV64 image (bootloader or payload) with output views.
-
-    Used for images linked at a fixed address with the generated
-    `ingrid_platform.ld` fragment; `hex` conversion targets the Intel HEX
-    form the Quartus on-chip RAM initialization consumes.
+    One schema covers every soft-core app (RV32 hello, RV64 bring-up, bootloader,
+    example payload and UART demo): source/linker script, Zig target/CPU/optimize
+    settings, library module inputs, generated platform views and output views
+    (ELF/dis/map/bin/audit + optional HEX). Build policy stays in build.py;
+    pybuild/ninja/graph.py emits the Zig/Ninja edges, never a second build system.
     """
 
     name: str
+    artifact: str
     source: PurePosixPath
     linker_script: PurePosixPath
     build_dir: PurePosixPath
-    march: str
-    mabi: str
-    cflags: tuple[str, ...]
-    ldflags: tuple[str, ...]
+    target: str
+    cpu: str
+    optimize: str
     bin2hex: PurePosixPath
-    #: generated files (register map views / linker fragment) the image
-    #: depends on; Ninja inputs, in addition to source + linker script.
+    library_root: PurePosixPath | None = None
+    library_sources: tuple[PurePosixPath, ...] = ()
     generated_inputs: tuple[PurePosixPath, ...] = ()
     linker_fragment: PurePosixPath | None = None
-    #: `bin2hex.py` arguments for the initialization-file view.
+    audit_kind: str | None = "payload"
+    region_name: str = ""
+    region_base: int | None = None
+    region_size: int | None = None
     hex_format: str = "intel-hex"
     hex_word_bytes: int = 8
     hex_base: str = "0x0"
-    #: linked-image region limit; the conversion fails when exceeded.
     hex_max_bytes: int | None = None
-    #: intel-hex only: pad the image with zero words up to this word count so
-    #: the file spans the full memory depth (matches the vendor-generated
-    #: file and avoids Quartus warning 127005 about a partial depth).
     hex_pad_words: int | None = None
+    emit_hex: bool = True
+    # Legacy descriptive labels retained for existing docs/build-contract tests;
+    # compilation policy is the Zig target/cpu/optimize fields above.
+    march: str = ""
+    mabi: str = ""
+    cflags: tuple[str, ...] = ()
+    ldflags: tuple[str, ...] = ()
+
+    def replace(self, **changes) -> "ZigImageConfig":
+        """Return a modified copy (mirrors the convenience API old configs had)."""
+        return replace(self, **changes)
 
     def cc_args(self) -> tuple[str, ...]:
+        """Legacy C-toolchain argv labels (kept for docs-contract tests only)."""
         return (f"-march={self.march}", f"-mabi={self.mabi}", *self.cflags)
 
     @property
     def elf(self) -> PurePosixPath:
-        return self.build_dir / f"{self.name}.elf"
+        return self.build_dir / f"{self.artifact}.elf"
 
     @property
     def dis(self) -> PurePosixPath:
-        return self.build_dir / f"{self.name}.dis"
+        return self.build_dir / f"{self.artifact}.dis"
 
     @property
     def bin(self) -> PurePosixPath:
-        return self.build_dir / f"{self.name}.bin"
+        return self.build_dir / f"{self.artifact}.bin"
 
     @property
     def map(self) -> PurePosixPath:
-        return self.build_dir / f"{self.name}.map"
-
-    @property
-    def hex(self) -> PurePosixPath:
-        return self.build_dir / f"{self.name}.hex"
-
-
-@dataclass(frozen=True)
-class RustPayloadConfig:
-    """Bare-metal RV64I Rust payload built with a pinned nightly toolchain.
-
-    The custom target JSON disables M/A/F/D/C/relax; core and
-    compiler_builtins are rebuilt from rust-src via -Z build-std. The final
-    linked ELF is audited against the core's implemented instruction subset
-    by `checker` before it is usable as a staged raw payload.
-    """
-
-    crate_dir: PurePosixPath
-    manifest: PurePosixPath
-    lockfile: PurePosixPath
-    toolchain_file: PurePosixPath
-    target_spec: PurePosixPath
-    linker_script: PurePosixPath
-    build_dir: PurePosixPath
-    sources: tuple[PurePosixPath, ...]
-    generated_inputs: tuple[PurePosixPath, ...]
-    checker: PurePosixPath
-    platform_json: PurePosixPath
-    toolchain: str
-    package: str
-    profile: str = "release"
-
-    @property
-    def target_name(self) -> str:
-        """Cargo's per-target output directory uses the target JSON stem."""
-        return self.target_spec.stem
-
-    @property
-    def cargo_target_dir(self) -> PurePosixPath:
-        return self.build_dir / "cargo"
-
-    @property
-    def cargo_elf(self) -> PurePosixPath:
-        return (
-            self.cargo_target_dir / self.target_name / self.profile
-            / self.package
-        )
-
-    @property
-    def elf(self) -> PurePosixPath:
-        return self.build_dir / "ingrid-payload.elf"
-
-    @property
-    def dis(self) -> PurePosixPath:
-        return self.build_dir / "ingrid-payload.dis"
-
-    @property
-    def bin(self) -> PurePosixPath:
-        return self.build_dir / "ingrid-payload.bin"
-
-    @property
-    def map(self) -> PurePosixPath:
-        return self.build_dir / "ingrid-payload.map"
+        return self.build_dir / f"{self.artifact}.map"
 
     @property
     def audit(self) -> PurePosixPath:
-        return self.build_dir / "ingrid-payload.audit.txt"
+        return self.build_dir / f"{self.artifact}.audit.txt"
+
+    @property
+    def hex(self) -> PurePosixPath:
+        return self.build_dir / f"{self.artifact}.hex"
 
 
 @dataclass(frozen=True)
@@ -474,17 +365,17 @@ class ProjectConfig:
     #: rendered into firmware/Zig/Rust/SystemVerilog views by pybuild.mapgen.
     platform_map: PlatformMapConfig
     #: freestanding RV64 images for the HPS boot milestone.
-    bootloader: Rv64BootImageConfig
-    payload: Rv64BootImageConfig
-    #: bare-metal Rust payload (custom RV64I target, build-std, ISA audit).
-    rust_payload: RustPayloadConfig
+    bootloader: ZigImageConfig
+    payload: ZigImageConfig
+    #: Zig UART demo payload migrated from the former Rust payload.
+    uart_payload: ZigImageConfig
     #: bender targets linted by the `lint` alias, in project.filesets
     lint_filesets: tuple[str, ...]
     quartus: QuartusFlowConfig
     platform: PlatformDesignerConfig
     sim: SimConfig
-    hello: HelloConfig
-    rv64_bringup: Rv64BringupProgramConfig
+    hello: ZigImageConfig
+    rv64_bringup: ZigImageConfig
     hps: HpsToolConfig
     spade: SpadeConfig
     linux: LinuxFlowConfig
