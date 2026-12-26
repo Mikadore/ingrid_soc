@@ -95,7 +95,7 @@ The single source of truth is `build.py`'s `PlatformMapConfig`:
   are unchanged and currently unconnected in the GHRD.
 - Firmware identifies external sources from mailbox `IRQ_STATUS.PENDING` and
   UART `IRQ_PENDING & IRQ_ENABLE`. The bootloader services valid boot
-  requests. After the Rust demo replaces `mtvec`, its handler drains UART RX,
+  requests. After the UART demo payload replaces `mtvec`, its handler drains UART RX,
   clears sticky errors, and rejects any later mailbox request with
   `PAYLOAD_ACTIVE`, publishing the handoff and `CORE_STATUS` before ACK.
   This keeps the combined level IRQ from retriggering while making the
@@ -151,7 +151,7 @@ so the one-time `INGRID\r\n` banner is not missed.
 
 **Remaining hardware step (not performed here):** program the freshly built
 SOF, connect the Pi Zero 2 W as above, open `/dev/serial0` at 115200 8N1,
-and observe the Rust payload banner `INGRID\r\n` after `boot run`. The full
+and observe the migrated Zig UART payload banner `INGRID\r\n` after `boot run`. The full
 Quartus build succeeded and its fitted pin report confirms this mapping, but
 the DE10-Nano was not programmed and no board UART output was observed. The
 onboard J4 interface remains the HPS Linux console.
@@ -169,13 +169,15 @@ onboard J4 interface remains the HPS Linux console.
   combined external interrupt observes both pending sources, services both,
   and drops both levels with no retrigger. Verilator and Questa: 1/1 pass
   each.
-- Rust payload (`test_ingrid_boot_slice_rust`): bootloader handoff, polled
-  UART banner over the real UART slave, result magic/counter/BSS/stack,
+- UART demo payload (formerly Rust `test_ingrid_boot_slice_rust`; migrated
+  to Zig `sw/uart-payload` as `test_ingrid_boot_slice_zig_uart`, see
+  docs/26): the historical validation covered bootloader handoff, polled UART
+  banner over the real UART slave, result magic/counter/BSS/stack,
   RX-not-empty IRQ echo through the payload-installed handler, plus a second
   mailbox request rejected with `PAYLOAD_ACTIVE`, published to the handoff
-  and `CORE_STATUS`, and ACKed. Questa Altera Starter 2025.2: 1/1 pass,
-  including the follow-up rejection path. Verilator is not installed in the
-  current environment, so that updated test was not rerun under Verilator.
+  and `CORE_STATUS`, and ACKed. Questa Altera Starter 2025.2: 1/1 pass for the
+  historical Rust payload. The migrated Zig payload has build/compile checks
+  only in this migration; no simulation or hardware run was performed.
 - Host tests: the latest `uv run python -m pytest` run collected 180 tests;
   178 passed, 1 skipped (`tests/test_serial_patch.py`: optional serial-console
   patch is not installed), and 1 failed in setup because the host Podman
