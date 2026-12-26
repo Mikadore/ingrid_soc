@@ -149,12 +149,16 @@ console so `/dev/serial0` is available to the reader. Open it at 115200 baud,
 `picocom -b 115200 /dev/serial0`. Start the reader before issuing `boot run`
 so the one-time `INGRID\r\n` banner is not missed.
 
-**Remaining hardware step (not performed here):** program the freshly built
-SOF, connect the Pi Zero 2 W as above, open `/dev/serial0` at 115200 8N1,
-and observe the migrated Zig UART payload banner `INGRID\r\n` after `boot run`. The full
-Quartus build succeeded and its fitted pin report confirms this mapping, but
-the DE10-Nano was not programmed and no board UART output was observed. The
-onboard J4 interface remains the HPS Linux console.
+**Hardware status (updated 2026-12-26; see [docs/28-hps-uart-board-evidence.md](28-hps-uart-board-evidence.md)):**
+the Dec 25 UART GHRD SOF (`e15fd98`) was programmed over JTAG on the
+DE10-Nano and booted with the migrated Rust `ingrid-hps` CLI and Zig
+`uart-payload.bin`. `pi-zero` captured `INGRID\r\n` cleanly on `/dev/serial0`
+at 115200 8N1 across both an initial run and a post-power-cycle cold-boot
+rerun, and a second doorbell was rejected with `PAYLOAD_ACTIVE` (`0x6`) while
+the payload counter kept advancing. Bidirectional RX echo (`pi-zero ->
+DE10-Nano` on `PIN_AF13`) returned no bytes and remains open to check on the
+physical RX jumper/path. The onboard J4 interface remains the HPS Linux
+console.
 
 ## 4. Verification status in this tree
 
@@ -176,8 +180,11 @@ onboard J4 interface remains the HPS Linux console.
   RX-not-empty IRQ echo through the payload-installed handler, plus a second
   mailbox request rejected with `PAYLOAD_ACTIVE`, published to the handoff
   and `CORE_STATUS`, and ACKed. Questa Altera Starter 2025.2: 1/1 pass for the
-  historical Rust payload. The migrated Zig payload has build/compile checks
-  only in this migration; no simulation or hardware run was performed.
+  historical Rust payload. The migrated Zig payload now passes
+  `test_ingrid_boot_slice_zig_uart` under Verilator (including banner, `.bss`
+  clear, RX-IRQ echo, and `PAYLOAD_ACTIVE` rejection) and was exercised on
+  DE10-Nano hardware (TX banner and `PAYLOAD_ACTIVE` confirmed; see
+  [docs/28-hps-uart-board-evidence.md](28-hps-uart-board-evidence.md)).
 - Host tests: the latest `uv run python -m pytest` run collected 180 tests;
   178 passed, 1 skipped (`tests/test_serial_patch.py`: optional serial-console
   patch is not installed), and 1 failed in setup because the host Podman
