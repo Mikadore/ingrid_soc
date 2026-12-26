@@ -1,7 +1,6 @@
 """Python-reference arithmetic checks for the Spade RV64 divider.
 
-This bench is expected to fail until divider_arithmetic is implemented in
-src/divider.spade. Handshake-only coverage lives in test_spade_divider.py.
+Handshake-only coverage lives in test_spade_divider.py.
 """
 
 import random

@@ -45,7 +45,8 @@ async def request_capture_backpressure_and_reset(dut):
     dut.request_op.value = REMU
     dut.request_a.value = 0x1234
     dut.request_b.value = 0x5678
-    for _ in range(64):
+    # The restoring divider produces one quotient bit per clock (64 steps).
+    for _ in range(128):
         await Timer(1, unit="ns")
         if int(dut.response_valid.value):
             break
