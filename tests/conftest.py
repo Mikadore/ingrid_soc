@@ -120,6 +120,7 @@ def fake_repo(tmp_path: Path) -> Path:
         "hps/ingrid-hps/src/error.rs",
         "hps/ingrid-hps/src/ghrd.rs",
         "hps/ingrid-hps/src/hps.rs",
+        "hps/ingrid-hps/src/irq.rs",
         "hps/ingrid-hps/src/lib.rs",
         "hps/ingrid-hps/src/linux/dev_mem.rs",
         "hps/ingrid-hps/src/linux/fpga_manager.rs",

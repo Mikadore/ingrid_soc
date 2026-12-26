@@ -6,6 +6,7 @@
 //! typed results returned by `IngridHps`.
 
 use clap::{Parser, Subcommand};
+use std::time::Duration;
 
 use ingrid_hps::error::{
     BootError, BramError, GhrdError, HpsError, MailboxError, UioError, WaitError,
@@ -13,6 +14,7 @@ use ingrid_hps::error::{
 use ingrid_hps::platform;
 use ingrid_hps::{
     AccessWidth, BootRunOptions, BoundaryConfig, BramSelector, CoreResult, IngridHps, MboxInfo,
+    UioIrqControlResult,
 };
 
 #[derive(Parser, Debug)]
@@ -74,6 +76,32 @@ enum UioCommand {
         device: String,
         #[arg(long = "map")]
         map_index: usize,
+    },
+    /// Show optional sysfs IRQ metadata (event count, DT `interrupts` hint).
+    IrqInfo {
+        #[arg(long)]
+        device: String,
+    },
+    /// Wait for a UIO interrupt and print the cumulative event count.
+    IrqWait {
+        #[arg(long)]
+        device: String,
+        /// Timeout in milliseconds (0 = non-blocking check; omit to wait indefinitely).
+        #[arg(long, value_name = "MS", value_parser = parse_u64_auto)]
+        timeout: Option<u64>,
+        /// Enable (re-arm) the interrupt on the same file before waiting.
+        #[arg(long)]
+        rearm: bool,
+    },
+    /// Enable (re-arm) a UIO interrupt (writes 1u32 to /dev/uioN).
+    IrqEnable {
+        #[arg(long)]
+        device: String,
+    },
+    /// Disable (mask) a UIO interrupt (writes 0u32 to /dev/uioN).
+    IrqDisable {
+        #[arg(long)]
+        device: String,
     },
 }
 
@@ -294,6 +322,14 @@ fn report_error(err: &HpsError, device_name: Option<&str>) {
         HpsError::Mailbox(MailboxError::MalformedData) => {
             eprintln!("Error: malformed UIO metadata under {name}");
         }
+        HpsError::Uio(UioError::IrqTimeout) => {
+            eprintln!("Error: timed out waiting for an interrupt on '{name}'");
+        }
+        HpsError::Uio(UioError::IrqNotAvailable) => {
+            eprintln!(
+                "Error: UIO device '{name}' has no interrupt attached (UIO_IRQ_NONE); no HPS IRQ is wired in QSys/DTB for it"
+            );
+        }
         HpsError::Wait(WaitError::Timeout) => {
             eprintln!("Error: timed out waiting for the core result");
         }
@@ -472,6 +508,65 @@ fn run_uio(hps: &IngridHps, cmd: UioCommand) -> i32 {
                 1
             }
         },
+        UioCommand::IrqInfo { device } => match hps.uio_irq_info(&device) {
+            Ok(info) => {
+                println!("Device: {} (uio{})", info.device_name, info.index);
+                println!("  DevPath:      {}", info.dev_path);
+                match info.event_count {
+                    Some(count) => println!("  Event count:  {count}"),
+                    None => println!("  Event count:  unavailable (no sysfs event attribute)"),
+                }
+                match info.irq_declared {
+                    Some(true) => println!("  DT interrupt: declared"),
+                    Some(false) => println!("  DT interrupt: none (UIO_IRQ_NONE expected)"),
+                    None => println!("  DT interrupt: unknown (no device/of_node in sysfs)"),
+                }
+                0
+            }
+            Err(err) => {
+                report_error(&err, Some(&device));
+                1
+            }
+        },
+        UioCommand::IrqWait { device, timeout, rearm } => {
+            let timeout = timeout.map(Duration::from_millis);
+            tracing::debug!(device = %device, ?timeout, rearm, "uio irq-wait");
+            match hps.uio_irq_wait(&device, timeout, rearm) {
+                Ok(result) => {
+                    println!("Device: {} (uio{})", result.device_name, result.index);
+                    println!("  DevPath:     {}", result.dev_path);
+                    println!("  Rearmed:     {}", yes_no(result.rearmed));
+                    println!("  IRQ count:   {}", result.count);
+                    0
+                }
+                Err(err) => {
+                    report_error(&err, Some(&device));
+                    if matches!(err, HpsError::Uio(UioError::IrqTimeout)) { 2 } else { 1 }
+                }
+            }
+        }
+        UioCommand::IrqEnable { device } => print_irq_control(hps.uio_irq_enable(&device), &device),
+        UioCommand::IrqDisable { device } => {
+            print_irq_control(hps.uio_irq_disable(&device), &device)
+        }
+    }
+}
+
+fn print_irq_control(result: Result<UioIrqControlResult, HpsError>, device: &str) -> i32 {
+    match result {
+        Ok(result) => {
+            println!("Device: {} (uio{})", result.device_name, result.index);
+            println!("  DevPath:     {}", result.dev_path);
+            println!(
+                "  IRQ:         {}",
+                if result.enabled { "enabled (wrote 1)" } else { "disabled (wrote 0)" }
+            );
+            0
+        }
+        Err(err) => {
+            report_error(&err, Some(device));
+            1
+        }
     }
 }
 

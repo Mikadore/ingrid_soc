@@ -920,6 +920,7 @@ def project(root: Path) -> ProjectConfig:
             _P("hps/ingrid-hps/src/error.rs"),
             _P("hps/ingrid-hps/src/ghrd.rs"),
             _P("hps/ingrid-hps/src/hps.rs"),
+            _P("hps/ingrid-hps/src/irq.rs"),
             _P("hps/ingrid-hps/src/lib.rs"),
             _P("hps/ingrid-hps/src/linux/dev_mem.rs"),
             _P("hps/ingrid-hps/src/linux/fpga_manager.rs"),

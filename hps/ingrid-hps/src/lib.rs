@@ -3,13 +3,15 @@
 //! One coherent public API spans hardware primitives (`Mmio`, map planning,
 //! GHRD bridge/reset primitives) and composable protocols (`Mailbox`, `Bram`,
 //! boot sequencing). Linux mechanisms (UIO discovery/mmap, `/dev/mem`,
-//! FPGA-manager/overlay detection, bridge controls/resets) stay behind this API.
+//! FPGA-manager/overlay detection, bridge controls/resets, UIO interrupt
+//! control/wait) stay behind this API.
 //! The CLI is a thin first client of the facade and protocol types.
 
 pub mod config;
 pub mod error;
 pub mod ghrd;
 pub mod hps;
+pub mod irq;
 mod linux;
 pub mod mapping;
 pub mod mmio;
@@ -35,6 +37,9 @@ pub use hps::{
     BramWriteResult, FpgaManagerInfo, GhrdStatusOutcome, IngridHps, MboxInfo, MboxStatus,
     ResultEvidence, SysIdOutcome, UioPlanInfo,
 };
+pub use irq::{IrqWaiter, UioIrqControlResult, UioIrqInfo, UioIrqWaitResult};
+/// Opaque UIO interrupt handle; its file descriptor never leaves the library.
+pub use linux::uio::UioIrq;
 pub use mapping::{mmap_file_offset_for_map, plan_map, MapPlan, UioDevice, UioMap};
 pub use mmio::{AccessWidth, Mmio};
 pub use protocol::{

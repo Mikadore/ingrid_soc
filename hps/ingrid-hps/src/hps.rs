@@ -13,7 +13,9 @@ use crate::ghrd::{
     BridgeEnableOutcome, BridgeStatus, CoreControlState, GhrdHardware, LedReadback, SysIdInfo,
     GHRD_BRAM_ADDR, GHRD_BRAM_END, GHRD_SYSID,
 };
+use crate::irq::{IrqWaiter, UioIrqControlResult, UioIrqInfo, UioIrqWaitResult};
 use crate::linux::{fpga_manager, uio};
+use crate::linux::uio::UioIrq;
 use crate::mapping::{find_map_by_index, plan_map, MapPlan, UioDevice, UioMap};
 use crate::mmio::AccessWidth;
 use crate::platform;
@@ -209,6 +211,90 @@ impl IngridHps {
         let map = find_map_by_index(&device, map_index)?.clone();
         let plan = plan_map(&map, uio::page_size())?;
         Ok(UioPlanInfo { device, map, plan })
+    }
+
+    // ---------------------------------------------------------------------
+    // UIO interrupt primitives (device discovered by sysfs name).
+    // ---------------------------------------------------------------------
+
+    fn uio_irq_target(&self, name: &str) -> Result<(UioDevice, String), HpsError> {
+        let device = self.find_uio_device(name)?;
+        let dev_path = uio::format_device_path(&self.config.dev_root, device.index)?;
+        Ok((device, dev_path))
+    }
+
+    /// Opens the interrupt event source of a named UIO device. The handle is
+    /// an [`IrqWaiter`] that protocol layers can hold across waits.
+    pub fn open_uio_irq(&self, device: &str) -> Result<UioIrq, HpsError> {
+        let found = self.find_uio_device(device)?;
+        Ok(uio::open_irq_in(&self.config.dev_root, &found)?)
+    }
+
+    /// Optional sysfs IRQ metadata (event count, device-tree `interrupts`
+    /// hint). Never fails merely because a device has no interrupt.
+    pub fn uio_irq_info(&self, device: &str) -> Result<UioIrqInfo, HpsError> {
+        let (found, dev_path) = self.uio_irq_target(device)?;
+        let info = uio::irq_sysfs_info(&self.config.sysfs_root, &found)?;
+        Ok(UioIrqInfo {
+            device_name: found.name,
+            index: found.index,
+            dev_path,
+            event_count: info.event_count,
+            irq_declared: info.irq_declared,
+        })
+    }
+
+    fn uio_irq_control(&self, device: &str, enable: bool) -> Result<UioIrqControlResult, HpsError> {
+        let (found, dev_path) = self.uio_irq_target(device)?;
+        let irq = UioIrq::open_path(&dev_path)?;
+        tracing::debug!(device = %found.name, path = %dev_path, enable, "UIO irqcontrol");
+        if enable {
+            irq.enable_irq()?;
+        } else {
+            irq.disable_irq()?;
+        }
+        Ok(UioIrqControlResult {
+            device_name: found.name,
+            index: found.index,
+            dev_path,
+            enabled: enable,
+        })
+    }
+
+    /// Enables (re-arms) the UIO interrupt: writes `1u32` to `/dev/uioN`.
+    pub fn uio_irq_enable(&self, device: &str) -> Result<UioIrqControlResult, HpsError> {
+        self.uio_irq_control(device, true)
+    }
+
+    /// Disables (masks) the UIO interrupt: writes `0u32` to `/dev/uioN`.
+    pub fn uio_irq_disable(&self, device: &str) -> Result<UioIrqControlResult, HpsError> {
+        self.uio_irq_control(device, false)
+    }
+
+    /// Waits for a UIO interrupt on a named device.
+    ///
+    /// A fresh `/dev/uioN` open only reports events that occur after the open,
+    /// so `rearm_before_wait` enables the line on the same file before waiting.
+    pub fn uio_irq_wait(
+        &self,
+        device: &str,
+        timeout: Option<Duration>,
+        rearm_before_wait: bool,
+    ) -> Result<UioIrqWaitResult, HpsError> {
+        let (found, dev_path) = self.uio_irq_target(device)?;
+        let irq = UioIrq::open_path(&dev_path)?;
+        if rearm_before_wait {
+            irq.enable_irq()?;
+        }
+        tracing::debug!(device = %found.name, path = %dev_path, ?timeout, rearm_before_wait, "UIO irq wait");
+        let count = irq.wait_irq(timeout)?;
+        Ok(UioIrqWaitResult {
+            device_name: found.name,
+            index: found.index,
+            dev_path,
+            count,
+            rearmed: rearm_before_wait,
+        })
     }
 
     // ---------------------------------------------------------------------
