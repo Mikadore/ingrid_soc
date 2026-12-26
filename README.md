@@ -57,6 +57,10 @@ Terasic DE10-Nano (Cyclone V SoC, 5CSEBA6U23I7).
   records live DE10-Nano + Raspberry Pi Zero 2 W hardware verification of the
   Rust `ingrid-hps` CLI, Zig `uart-payload.bin`, fabric UART `INGRID\r\n` TX
   banner, and `PAYLOAD_ACTIVE` rejection across a cold power cycle.
+- [Core-local interruptor (CLINT: mtime/mtimecmp/msip)](docs/29-clint-mtime-msip.md)
+  documents the 40 MHz core-domain Avalon-MM CLINT at `0x20200` (`MSIP`,
+  `MTIME`, `MTIMECMP`), direct `irq_software`/`irq_timer` wiring into the
+  Spade core, Zig firmware helpers, and unit/vertical-slice verification.
 - [HPS userspace component](hps/README.md) documents the Rust boundary
   library/CLI, modular mailbox/boot protocols, GHRD shared BRAM binding, and
   manual board-test steps; Zig soft-core firmware lives under `sw/` and is

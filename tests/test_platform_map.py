@@ -15,6 +15,8 @@ from pathlib import Path
 import pytest
 
 from pybuild.config.platform_map import (
+    ClintBitfield,
+    ClintRegister,
     MboxRegister,
     PlatformMapConfig,
     ReasonCode,
@@ -124,6 +126,38 @@ class TestPlatformMapValidation:
                 )
             )
 
+    def test_clint_view_and_registers_are_validated(self) -> None:
+        # Must not overlap RAM, mailbox, or UART windows.
+        for bad_base in (0x10000, 0x20080, 0x20180):
+            with pytest.raises(ValueError):
+                PlatformMapConfig(**_base_config(clint_core_base=bad_base))
+        with pytest.raises(ValueError):
+            PlatformMapConfig(**_base_config(clint_core_base=0x20201))
+        with pytest.raises(ValueError):
+            PlatformMapConfig(**_base_config(clint_core_span=0x30))
+        with pytest.raises(ValueError):
+            PlatformMapConfig(**_base_config(clint_tick_hz=0))
+        with pytest.raises(ValueError):
+            PlatformMapConfig(
+                **_base_config(clint_regs=(ClintRegister("MSIP", 0x04),))
+            )
+        with pytest.raises(ValueError):
+            PlatformMapConfig(
+                **_base_config(clint_regs=(ClintRegister("MSIP", 0x00, "exec"),))
+            )
+        with pytest.raises(ValueError):
+            PlatformMapConfig(
+                **_base_config(
+                    clint_bitfields=(ClintBitfield("NOPE", "PENDING", 0),)
+                )
+            )
+        with pytest.raises(ValueError):
+            PlatformMapConfig(
+                **_base_config(
+                    clint_bitfields=(ClintBitfield("MSIP", "PENDING", 64),)
+                )
+            )
+
 
 @pytest.fixture(scope="module")
 def project():
@@ -168,6 +202,14 @@ class TestRealProjectMap:
         assert 'kind="ingrid_uart"' in qsys
         assert '<module name="ingrid_uart"' in qsys or (
             '<module\n   name="ingrid_uart"' in qsys
+        )
+        assert (
+            f'<parameter name="baseAddress" value="0x{pm.clint_core_base:08X}" />'
+            in qsys
+        )
+        assert 'kind="ingrid_clint"' in qsys
+        assert '<module name="ingrid_clint"' in qsys or (
+            '<module\n   name="ingrid_clint"' in qsys
         )
 
     def test_mailbox_register_offsets_match_the_hw_contract(self, project) -> None:
@@ -222,6 +264,7 @@ class TestRealProjectMap:
     def test_rendered_views_agree_with_the_map(self, project) -> None:
         """Rendering is pure; compare against the checked-in generated files."""
         from pybuild.mapgen import (
+            render_clint_pkg,
             render_linker_fragment,
             render_mbox_pkg,
             render_platform_header,
@@ -267,6 +310,13 @@ class TestRealProjectMap:
         assert "pub const UART_IRQ_CLEAR: u64 = 0x20;" in rust
         assert "pub const UART_STATUS_FRAME_ERROR_MASK: u64 = 0x10;" in rust
         assert "pub const UART_IRQ_PENDING_RX_OVERRUN_BIT: u32 = 1;" in rust
+        assert "pub const CLINT_BASE: u64 = 0x20200;" in rust
+        assert "pub const CLINT_CORE_SPAN: u64 = 0x100;" in rust
+        assert "pub const CLINT_TICK_HZ: u64 = 40000000;" in rust
+        assert "pub const CLINT_MSIP: u64 = 0x0;" in rust
+        assert "pub const CLINT_MTIME: u64 = 0x8;" in rust
+        assert "pub const CLINT_MTIMECMP: u64 = 0x10;" in rust
+        assert "pub const CLINT_MSIP_PENDING_MASK: u64 = 0x1;" in rust
 
         zig = render_platform_zig(pm)
         assert "pub const base: u64 = 0x20000;" in zig
@@ -274,6 +324,10 @@ class TestRealProjectMap:
         assert "pub const payload_active: u32 = 6;" in zig
         assert "pub const magic_offset: u64 = 0x0;" in zig
         assert "pub const base: u64 = 0x20100;" in zig
+        assert "pub const base: u64 = 0x20200;" in zig
+        assert "pub const tick_hz: u64 = 40000000;" in zig
+        assert "pub const mtimecmp: u64 = 0x10;" in zig
+        assert "pub const msip_pending_mask: u64 = 0x1;" in zig
         assert "pub const status_rx_ready_bit: u6 = 0;" in zig
         assert "pub const irq_clear_frame_error_mask: u64 = 0x4;" in zig
 
@@ -288,6 +342,15 @@ class TestRealProjectMap:
         assert "INGRID_UART_STATUS_FRAME_ERROR_BIT = 6'd4;" in uart_pkg
         assert "INGRID_UART_STATUS_FRAME_ERROR_MASK = 64'h0000000000000010;" in uart_pkg
 
+        clint_pkg = render_clint_pkg(pm)
+        assert "package ingrid_clint_map_pkg;" in clint_pkg
+        assert "INGRID_CLINT_BASE = 32'h00020200;" in clint_pkg
+        assert "INGRID_CLINT_TICK_HZ = 40000000;" in clint_pkg
+        assert "INGRID_CLINT_MSIP_OFFSET = 8'h00;" in clint_pkg
+        assert "INGRID_CLINT_MTIME_OFFSET = 8'h08;" in clint_pkg
+        assert "INGRID_CLINT_MTIMECMP_OFFSET = 8'h10;" in clint_pkg
+        assert "INGRID_CLINT_MSIP_PENDING_BIT = 6'd0;" in clint_pkg
+
         data = json.loads(render_platform_json(pm))
         assert data["mailbox"]["core_base"] == pm.mailbox_core_base
         assert data["handoff"]["magic"] == pm.handoff_magic
@@ -296,6 +359,12 @@ class TestRealProjectMap:
         assert data["uart"]["registers"]["DATA"] == 0x00
         assert data["uart"]["access"]["IRQ_CLEAR"] == "w1c"
         assert data["uart"]["bitfields"]["IRQ_PENDING"]["FRAME_ERROR"] == 2
+        assert data["clint"]["core_base"] == pm.clint_core_base
+        assert data["clint"]["tick_hz"] == 40_000_000
+        assert data["clint"]["registers"] == {
+            "MSIP": 0x00, "MTIME": 0x08, "MTIMECMP": 0x10,
+        }
+        assert data["clint"]["bitfields"]["MSIP"]["PENDING"] == 0
 
     def test_rust_out_renders_the_authoritative_module_without_build_writes(
         self, project, tmp_path: Path
@@ -310,6 +379,7 @@ class TestRealProjectMap:
 
     def test_generated_files_match_the_renderers_when_present(self, project) -> None:
         from pybuild.mapgen import (
+            render_clint_pkg,
             render_linker_fragment,
             render_platform_header,
             render_platform_json,
@@ -329,6 +399,7 @@ class TestRealProjectMap:
             "ingrid_platform.zig": render_platform_zig(pm),
             "ingrid_platform.json": render_platform_json(pm),
             "ingrid_uart_map_pkg.sv": render_uart_pkg(pm),
+            "ingrid_clint_map_pkg.sv": render_clint_pkg(pm),
         }
         for name, text in expected.items():
             assert (generated / name).read_text() == text, name

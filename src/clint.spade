@@ -1,0 +1,96 @@
+// Core-local interruptor (CLINT): mtime, mtimecmp, and machine software
+// interrupt (msip) in the 40 MHz core clock domain (docs/29-clint-mtime-msip.md).
+//
+// Avalon-MM slave: 64-bit data, 8 byte lanes, 256-byte byte-addressed window
+// on an 8-byte aligned grid, read latency 0 (same-edge readdatavalid, no
+// stalls after reset):
+//
+//   0x00 MSIP      R/W: bit 0 drives irq_software (mip.MSIP, cause 3);
+//                       bits 63:1 read 0 and ignore writes; reset 0.
+//   0x08 MTIME     R/W: 64-bit free-running counter (+1 per 40 MHz clock);
+//                       reset 0; byte-enabled writes update written lanes
+//                       and take priority over +1 on the write edge.
+//   0x10 MTIMECMP  R/W: 64-bit compare register; reset 0xFFFFFFFFFFFFFFFF
+//                       so irq_timer is deasserted out of reset; byte-enabled
+//                       writes update written lanes.
+//
+// Reserved offsets read 0 and ignore writes. irq_timer is the unsigned
+// comparison (mtime >= mtimecmp) && !rst; irq_software is msip && !rst.
+
+fn merge_bytes(old: uint<64>, new: uint<64>, be: uint<8>) -> uint<64> {
+    let mask: uint<64> =
+        (if (be & 0x01u8) != 0u8 { 0x00000000000000FFu64 } else { 0u64 })
+        | (if (be & 0x02u8) != 0u8 { 0x000000000000FF00u64 } else { 0u64 })
+        | (if (be & 0x04u8) != 0u8 { 0x0000000000FF0000u64 } else { 0u64 })
+        | (if (be & 0x08u8) != 0u8 { 0x00000000FF000000u64 } else { 0u64 })
+        | (if (be & 0x10u8) != 0u8 { 0x000000FF00000000u64 } else { 0u64 })
+        | (if (be & 0x20u8) != 0u8 { 0x0000FF0000000000u64 } else { 0u64 })
+        | (if (be & 0x40u8) != 0u8 { 0x00FF000000000000u64 } else { 0u64 })
+        | (if (be & 0x80u8) != 0u8 { 0xFF00000000000000u64 } else { 0u64 });
+    (old & (mask ^ 0xFFFFFFFFFFFFFFFFu64)) | (new & mask)
+}
+
+#[no_mangle(all)]
+entity ingrid_clint(
+    clk: clock,
+    rst: bool,
+    // Avalon-MM slave: byte address, 64-bit data, 8 byte lanes, single beat.
+    s_address: uint<32>,
+    s_read: bool,
+    s_write: bool,
+    s_writedata: uint<64>,
+    s_byteenable: uint<8>,
+    s_waitrequest: inv bool,
+    s_readdata: inv uint<64>,
+    s_readdatavalid: inv bool,
+    // Synchronous active-high level interrupts in the 40 MHz core domain.
+    irq_software: inv bool,
+    irq_timer: inv bool,
+) {
+    let word_offset: uint<32> = s_address & 0xfffffff8u32;
+    let is_msip = word_offset == 0x00u32;
+    let is_mtime = word_offset == 0x08u32;
+    let is_mtimecmp = word_offset == 0x10u32;
+    let lane0_enabled = (s_byteenable & 0x01u8) != 0x00u8;
+    let any_lane_enabled = s_byteenable != 0x00u8;
+
+    let write_valid = s_write && !rst;
+    let read_valid = s_read && !rst;
+
+    reg(clk) msip_reg: bool reset(rst: false) =
+        if write_valid && is_msip && lane0_enabled {
+            (s_writedata & 1u64) != 0u64
+        } else {
+            msip_reg
+        };
+
+    reg(clk) mtime_reg: uint<64> reset(rst: 0u64) =
+        if write_valid && is_mtime && any_lane_enabled {
+            merge_bytes(mtime_reg, s_writedata, s_byteenable)
+        } else {
+            trunc(mtime_reg + 1u64)
+        };
+
+    reg(clk) mtimecmp_reg: uint<64> reset(rst: 0xFFFFFFFFFFFFFFFFu64) =
+        if write_valid && is_mtimecmp && any_lane_enabled {
+            merge_bytes(mtimecmp_reg, s_writedata, s_byteenable)
+        } else {
+            mtimecmp_reg
+        };
+
+    let read_value: uint<64> = if is_msip {
+        if msip_reg { 1u64 } else { 0u64 }
+    } else if is_mtime {
+        mtime_reg
+    } else if is_mtimecmp {
+        mtimecmp_reg
+    } else {
+        0u64
+    };
+
+    set s_waitrequest = rst;
+    set s_readdatavalid = read_valid;
+    set s_readdata = if read_valid { read_value } else { 0u64 };
+    set irq_software = msip_reg && !rst;
+    set irq_timer = (mtime_reg >= mtimecmp_reg) && !rst;
+}

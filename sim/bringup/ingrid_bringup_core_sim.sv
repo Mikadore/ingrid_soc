@@ -48,6 +48,7 @@ module ingrid_bringup_core_sim (
         // No peripheral interrupts in this bring-up-only top; the mailbox
         // and UART vector is exercised by the separate boot-slice simulation.
         .irq_external      (2'b00),
+        .irq_software      (1'b0),
         .irq_timer         (1'b0),
         .avm_waitrequest   (avm_waitrequest),
         .avm_readdata      (avm_readdata),

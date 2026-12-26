@@ -1,0 +1,83 @@
+# 29 — Core-local interruptor (CLINT): `mtime`, `mtimecmp`, and `msip`
+
+This document defines the hardware/software contract for the core-domain
+Avalon-MM CLINT peripheral (`src/clint.spade`), its Platform Designer
+integration (`platform/ghrd/ip/ingrid_clint/`), and the Zig firmware helpers
+(`sw/zig/clint.zig`).
+
+## 1. Address map and registers
+
+The CLINT lives in the 40 MHz core clock domain (`core_pll.outclk0`,
+`core_reset_controller.reset_out`) as a core-only Avalon-MM slave on
+`ingrid_spade_core.avm`. Its authoritative address and register definitions
+live in `build.py`'s `PlatformMapConfig`:
+
+- Base address: `0x00020200` (next free 256-byte 8-byte-aligned window after
+  `ingrid_mailbox` at `0x20000..0x20100` and `ingrid_uart` at
+  `0x20100..0x20200`).
+- Span: `0x100` (256 bytes, 64-bit data, 8 byte lanes, read latency 0).
+- Tick frequency: `40_000_000` Hz (1 tick = 25 ns raw 40 MHz core clock).
+
+| Offset | Register | Access | Reset | Description |
+|---|---|---|---|---|
+| `0x00` | `MSIP` | R/W | `0` | Bit 0 (`PENDING`) drives `irq_software` (`mip.MSIP`, cause `0x8000000000000003`). Bits `63:1` read `0` and ignore writes; writes with lane 0 disabled are ignored. |
+| `0x08` | `MTIME` | R/W | `0` | 64-bit free-running counter incrementing `+1` per 40 MHz clock. Byte-enabled writes update the addressed lanes and take priority over `+1` on the write edge. |
+| `0x10` | `MTIMECMP` | R/W | `0xFFFFFFFFFFFFFFFF` | 64-bit unsigned compare threshold. Byte-enabled writes update the addressed lanes. Reset value ensures `irq_timer` stays deasserted out of reset. |
+
+Reserved offsets (`0x18..0xF8`) read `0`, ignore writes, and complete
+normally without stalling.
+
+### Interrupt levels and core wiring
+
+- `irq_software = msip && !rst` → `ingrid_spade_core.irq_software` →
+  `mip.MSIP` (bit 3), gated by `mie.MSIE` (bit 3) and `mstatus.MIE` (cause 3).
+- `irq_timer = (mtime >= mtimecmp) && !rst` (unsigned 64-bit compare) →
+  `ingrid_spade_core.irq_timer` → `mip.MTIP` (bit 7), gated by `mie.MTIE`
+  (bit 7) and `mstatus.MIE` (cause 7).
+- Both interrupt lines originate in the 40 MHz core clock domain, so they wire
+  directly into `ingrid_spade_core_wrapper` without a CDC synchronizer (the
+  earlier unused 50→40 MHz `irq_timer_meta` synchronizer and SDC false-path
+  were removed).
+- Interrupt priority inside the core remains `external (11) > software (3) >
+  timer (7)` (`docs/18-m-mode-trap-mvp.md`). Both `irq_software` and
+  `irq_timer` wake `WFI` when locally enabled in `mie`.
+- No HPS bridge slave, HPS IRQ (`f2h_irq0`), or FPGA pin is added;
+  `qsys-hps-revision-1` remains unchanged.
+
+## 2. Generated views and firmware helpers
+
+`pybuild.mapgen` renders CLINT constants into all declarative platform views:
+
+- `build/generated/ingrid_platform.h` (`INGRID_CLINT_*`)
+- `build/generated/ingrid_platform.ld` (`INGRID_CLINT_BASE`, `INGRID_CLINT_CORE_SPAN`)
+- `build/generated/ingrid_platform.rs` (`CLINT_*`)
+- `build/generated/ingrid_platform.zig` (`platform.clint.*`)
+- `build/generated/ingrid_clint_map_pkg.sv` (`package ingrid_clint_map_pkg`)
+- `build/generated/ingrid_platform.json` (`"clint": { ... }`)
+
+Soft-core Zig firmware accesses the CLINT through `sw/zig/clint.zig`
+(exported as `firmware.clint`: `readMsip`, `writeMsip`,
+`raiseSoftwareInterrupt`, `clearSoftwareInterrupt`, `readMtime`, `writeMtime`,
+`readMtimecmp`, `writeMtimecmp`, `scheduleAfter`, `disarmTimer`) and the
+machine interrupt CSR helpers in `sw/zig/arch.zig` (`enableMieMsie`,
+`disableMieMsie`, `enableMieMtie`, `disableMieMtie`, `readMip`,
+`machine_software_cause`, `machine_timer_cause`).
+
+## 3. Verification
+
+- Standalone CLINT Cocotb bench (`sim/test/test_spade_clint.py`, DUT
+  `ingrid_clint`): reset defaults, free-running `MTIME`, `MTIME`/`MTIMECMP`
+  full and partial byte-enabled writes, unsigned 64-bit comparison across bit
+  63, `MSIP` bit-0 masking and lane-0 gating, reserved offsets, and reset
+  while IRQs are active.
+- Vertical-slice integration Cocotb bench (`sim/test/test_ingrid_clint_irq.py`,
+  DUT `ingrid_boot_slice_sim`): boots a real RV64 payload through the
+  bootloader and verifies `MTIME` progression, `WFI` wake on `MTIMECMP`
+  (cause 7), `WFI` wake on `MSIP` (cause 3), handler clear/disarm dropping
+  `mip`, and simultaneous `MSIP + MTIP` priority (`cause 3` before `cause 7`).
+- Host tests (`tests/test_platform_map.py`, `tests/test_clint_integration.py`,
+  `tests/test_uart_integration.py`): validate non-overlap, rendered map views,
+  QSys connections, wrapper/TCL metadata, and Ninja staging.
+- Note: standalone `src/timer.spade` (`ingrid_spade_timer` / `test_spade_timer`)
+  remains intact alongside `src/clint.spade`. Hardware Quartus synthesis and
+  DE10-Nano JTAG programming were not run as part of this change.
