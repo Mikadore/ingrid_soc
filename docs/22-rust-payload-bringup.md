@@ -1,11 +1,15 @@
 # 22 — Bare-metal Rust payload bring-up for the Ingrid RV64 core
 
-> Migration note (docs/25): the agreed repository baseline now runs Ingrid
-> soft-core firmware in Zig under `sw/` and HPS userspace tooling as a Rust
-> library/CLI under `hps/`. This document records the pre-migration Rust
-> payload implementation; its `sw/rust-payload/` target is superseded by the
-> Zig firmware flow. The hardware/register-map/handoff contract in docs/19 is
-> unchanged.
+> **Migration status (2026-12-26).** This document remains the historical
+> record of the Rust payload bring-up. The Rust project under `sw/rust-payload/`
+> was migrated into the Zig firmware tree under `sw/uart-payload/` and
+> `sw/zig/` (see [docs/26-zig-firmware-tree.md](26-zig-firmware-tree.md)).
+> The agreed baseline uses Zig for soft-core firmware and a Rust boundary
+> library/CLI for HPS tooling under `hps/` (docs/25); the historical commands/
+> results below describe the pre-migration tree. Current build targets are
+> `uart-payload` (formerly `rust-payload`) and
+> `test_ingrid_boot_slice_zig_uart` (formerly `test_ingrid_boot_slice_rust`).
+> The hardware/register-map/handoff contract in docs/19 is unchanged.
 
 Status: implemented and verified in host tests + Verilator simulation on
 2026-12-25; **no board run was performed** (no FPGA programming, reset, or
