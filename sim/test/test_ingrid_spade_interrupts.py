@@ -51,6 +51,7 @@ from sim.test.spade_core_harness import (
     li_words,
     mailbox_store,
     mtvec_setup_words,
+    r_type,
     read_trap_log,
     run_core,
     s_type,
@@ -773,3 +774,32 @@ async def mret_reenters_while_irq_held_then_handler_disables_source(dut):
         LOG_BASE, LOG_BASE + 8, 0x720, DEFAULT_MAILBOX
     }
     assert {address for _, address, _, _ in result.writes} <= allowed
+
+
+@cocotb.test()
+async def held_irq_during_mdu_mul_and_div_traps_after_retirement(dut):
+    # Interrupts are sampled only at FetchRequest, so an IRQ arriving during
+    # MduRequest or the 64-cycle MduResponse wait must let MUL/DIV commit its
+    # result intact and then trap at pc+4.
+    cases = (
+        ("mul", r_type(1, 2, 1, 0, 5, 0x33), 0, (-17 * 5) & MASK64),
+        ("div-immediate", r_type(1, 2, 1, 4, 5, 0x33), 0, (-3) & MASK64),
+        ("div-mid-calc", r_type(1, 2, 1, 4, 5, 0x33), 16, (-3) & MASK64),
+    )
+    for label, instr, delay_cycles, expected_x5 in cases:
+        words, body_pc = enable_program(
+            MIE_MSIE,
+            [instr],
+            pre_body=[addi(-17, 0, 1), addi(5, 0, 2), addi(0, 0, 5)],
+        )
+        bench = await _init_bench(dut, words, read_latency=1)
+        await _advance_to_body_fetch(bench, body_pc)
+        for _ in range(delay_cycles):
+            await bench.step()
+        bench.set_irqs(software=1)
+        result = await bench.run_until_completion()
+        log = assert_irq_trap(result, cause=IRQ_SW_CAUSE, mepc=body_pc + 4)
+        assert log["mstatus"] == 0x1880
+        assert result.reg(5) == expected_x5, (
+            f"{label}: x5={result.reg(5):#018x}, expected {expected_x5:#018x}"
+        )

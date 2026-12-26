@@ -130,14 +130,19 @@ impl DecodedInstruction {
         let funct3 = raw.funct3();
         let funct7 = raw.funct7();
         let funct6: uint<6> = trunc(raw >> 26);
-        // M-extension encodings share OP with the base register ALU and are
-        // distinguished by funct7=0000001.
+        // M-extension encodings share OP (64-bit) and OP-32 (word) with the
+        // base register ALU and are distinguished by funct7=0000001.
         let mul_op = if opcode == 0b0110011 && funct7 == 0b0000001 {
             match funct3 {
                 0b000 => MulOp::MUL,
                 0b001 => MulOp::MULH,
                 0b010 => MulOp::MULHSU,
                 0b011 => MulOp::MULHU,
+                _ => MulOp::None,
+            }
+        } else if opcode == 0b0111011 && funct7 == 0b0000001 {
+            match funct3 {
+                0b000 => MulOp::MULW,
                 _ => MulOp::None,
             }
         } else { MulOp::None };
@@ -147,6 +152,14 @@ impl DecodedInstruction {
                 0b101 => DivOp::DIVU,
                 0b110 => DivOp::REM,
                 0b111 => DivOp::REMU,
+                _ => DivOp::None,
+            }
+        } else if opcode == 0b0111011 && funct7 == 0b0000001 {
+            match funct3 {
+                0b100 => DivOp::DIVW,
+                0b101 => DivOp::DIVUW,
+                0b110 => DivOp::REMW,
+                0b111 => DivOp::REMUW,
                 _ => DivOp::None,
             }
         } else { DivOp::None };
@@ -185,10 +198,14 @@ impl DecodedInstruction {
                     (0b0100000, 0b101) => Some(AluOp::SRAW),
                     _ => None,
                 };
-                match op {
+                if is_mul_op {
+                    (InstructionKind::Multiply, AluOp::ADD, MemoryOp::None, BranchOp::None, SystemOp::None)
+                } else if is_div_op {
+                    (InstructionKind::Divide, AluOp::ADD, MemoryOp::None, BranchOp::None, SystemOp::None)
+                } else { match op {
                     Some(op) => (InstructionKind::Alu, op, MemoryOp::None, BranchOp::None, SystemOp::None),
                     None => (InstructionKind::Illegal, AluOp::ADD, MemoryOp::None, BranchOp::None, SystemOp::None),
-                }
+                }}
             },
             0b0010011 => {
                 let op = match (funct3, funct6) {

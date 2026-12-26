@@ -474,8 +474,13 @@ async def unsupported_extensions_and_reserved_encodings_are_illegal(dut):
             await _check(dut, f"op f7={funct7:07b} f3={funct3}",
                          (funct7 << 25) | (6 << 15) | (7 << 20) | (1 << 7)
                          | (funct3 << 12) | 0b0110011, neutral)
-    # OP-32 reserved funct7s
-    for funct7 in (0b0000001, 0b0000010, 0b1111111):
+    # OP-32 reserved funct7s (funct7=0000001 is RV64M for funct3 in
+    # {0, 4, 5, 6, 7}; funct3 in {1, 2, 3} remain reserved/illegal).
+    for funct3 in (0b001, 0b010, 0b011):
+        await _check(dut, f"op-32 m-space reserved f3={funct3}",
+                     (0b0000001 << 25) | (6 << 15) | (7 << 20) | (1 << 7)
+                     | (funct3 << 12) | 0b0111011, neutral)
+    for funct7 in (0b0000010, 0b1111111):
         for funct3 in range(8):
             await _check(dut, f"op-32 f7={funct7:07b} f3={funct3}",
                          (funct7 << 25) | (6 << 15) | (7 << 20) | (1 << 7)

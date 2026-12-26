@@ -10,15 +10,28 @@ from cocotb.clock import Clock
 from cocotb.triggers import RisingEdge, Timer
 
 
-DIV, DIVU, REM, REMU = 1, 2, 3, 4
+DIV, DIVU, REM, REMU, DIVW, DIVUW, REMW, REMUW = 1, 2, 3, 4, 5, 6, 7, 8
+MASK32 = (1 << 32) - 1
 MASK64 = (1 << 64) - 1
+SIGN32 = 1 << 31
 SIGN64 = 1 << 63
+INT32_MIN = -(1 << 31)
 INT64_MIN = -(1 << 63)
+
+
+def signed32(value: int) -> int:
+    value &= MASK32
+    return value - (1 << 32) if value & SIGN32 else value
 
 
 def signed64(value: int) -> int:
     value &= MASK64
     return value - (1 << 64) if value & SIGN64 else value
+
+
+def sext32(value: int) -> int:
+    low = value & MASK32
+    return (low | (MASK64 & ~MASK32)) if (low & SIGN32) else low
 
 
 def truncating_division(a: int, b: int) -> tuple[int, int]:
@@ -44,6 +57,22 @@ def reference(op: int, a: int, b: int) -> int:
         if b == 0:
             return MASK64 if op == DIVU else a
         return (a // b if op == DIVU else a % b) & MASK64
+    if op in (DIVW, REMW):
+        signed_a = signed32(a)
+        signed_b = signed32(b)
+        if signed_b == 0:
+            return MASK64 if op == DIVW else sext32(a)
+        if signed_a == INT32_MIN and signed_b == -1:
+            quotient, remainder = INT32_MIN, 0
+        else:
+            quotient, remainder = truncating_division(signed_a, signed_b)
+        return sext32(quotient if op == DIVW else remainder)
+    if op in (DIVUW, REMUW):
+        ua = a & MASK32
+        ub = b & MASK32
+        if ub == 0:
+            return MASK64 if op == DIVUW else sext32(ua)
+        return sext32(ua // ub if op == DIVUW else ua % ub)
     raise AssertionError(f"unknown DivOp {op}")
 
 
@@ -104,6 +133,7 @@ async def rv64_divide_and_remainder_match_python_reference(dut):
     await initialize(dut)
     edge_values = (
         0, 1, 2, 3, MASK64, MASK64 - 1, SIGN64, SIGN64 - 1, SIGN64 + 1,
+        0x0000000080000000, 0x0000000180000000, 0x0000000100000000,
         0x00000000FFFFFFFF, 0x7FFFFFFFFFFFFFFF, 0x0123456789ABCDEF,
     )
     cases = [(a, b) for a in edge_values for b in edge_values]
@@ -113,11 +143,14 @@ async def rv64_divide_and_remainder_match_python_reference(dut):
             (SIGN64, 0),
             (MASK64, 0),
             (MASK64, 1),
+            (0x0000000080000000, 0x00000000FFFFFFFF),
+            (0x1234567880000000, 0xABCDEF01FFFFFFFF),
+            (0x1234567880000005, 0xABCDEF0100000000),
         )
     )
     rng = random.Random(0x444956)
     cases.extend((rng.getrandbits(64), rng.getrandbits(64)) for _ in range(96))
-    for op in (DIV, DIVU, REM, REMU):
+    for op in (DIV, DIVU, REM, REMU, DIVW, DIVUW, REMW, REMUW):
         for a, b in cases:
             actual = await submit_and_collect(dut, op, a, b)
             expected = reference(op, a, b)

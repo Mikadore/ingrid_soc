@@ -8,22 +8,62 @@ pub struct DividerResponse {
     response_result: uint<64>,
 }
 
-fn magnitude(op: DivOp, value: uint<64>) -> uint<64> {
-    let signed_op = match op {
+fn sext32(value: uint<64>) -> uint<64> {
+    let low32: uint<32> = trunc(value);
+    sext(low32.as_int()).as_uint()
+}
+
+fn is_word_op(op: DivOp) -> bool {
+    match op {
+        DivOp::DIVW => true,
+        DivOp::DIVUW => true,
+        DivOp::REMW => true,
+        DivOp::REMUW => true,
+        _ => false,
+    }
+}
+
+fn is_signed_op(op: DivOp) -> bool {
+    match op {
         DivOp::DIV => true,
         DivOp::REM => true,
+        DivOp::DIVW => true,
+        DivOp::REMW => true,
         _ => false,
-    };
+    }
+}
+
+fn normalize_operand(op: DivOp, value: uint<64>) -> uint<64> {
+    match op {
+        DivOp::DIVW => sext32(value),
+        DivOp::REMW => sext32(value),
+        DivOp::DIVUW => {
+            let low32: uint<32> = trunc(value);
+            zext(low32)
+        },
+        DivOp::REMUW => {
+            let low32: uint<32> = trunc(value);
+            zext(low32)
+        },
+        _ => value,
+    }
+}
+
+fn magnitude(op: DivOp, value: uint<64>) -> uint<64> {
     let negative = (value & 0x8000000000000000u64) != 0u64;
-    if signed_op && negative { trunc(0u64 - value) } else { value }
+    if is_signed_op(op) && negative { trunc(0u64 - value) } else { value }
 }
 
 fn is_zero_divisor_result(op: DivOp, dividend: uint<64>) -> uint<64> {
     match op {
         DivOp::DIV => 0xFFFFFFFFFFFFFFFFu64,
         DivOp::DIVU => 0xFFFFFFFFFFFFFFFFu64,
+        DivOp::DIVW => 0xFFFFFFFFFFFFFFFFu64,
+        DivOp::DIVUW => 0xFFFFFFFFFFFFFFFFu64,
         DivOp::REM => dividend,
         DivOp::REMU => dividend,
+        DivOp::REMW => sext32(dividend),
+        DivOp::REMUW => sext32(dividend),
         DivOp::None => 0u64,
     }
 }
@@ -67,7 +107,9 @@ pub entity ingrid_divider(
     let request_accepted = request_valid && request_ready;
     let calculating = match state { DividerState::Calculate => true, _ => false };
     let last_iteration = count == 63u7;
-    let request_divide_by_zero = request_b == 0u64;
+    let eff_a = normalize_operand(request_op, request_a);
+    let eff_b = normalize_operand(request_op, request_b);
+    let request_divide_by_zero = eff_b == 0u64;
 
     // Restoring long division. The 65-bit remainder can hold the shifted
     // partial remainder before a conditional divisor subtraction.
@@ -86,33 +128,36 @@ pub entity ingrid_divider(
     let step_magnitude = match op {
         DivOp::DIV => step_quotient,
         DivOp::DIVU => step_quotient,
+        DivOp::DIVW => step_quotient,
+        DivOp::DIVUW => step_quotient,
         DivOp::REM => trunc(step_remainder),
         DivOp::REMU => trunc(step_remainder),
+        DivOp::REMW => trunc(step_remainder),
+        DivOp::REMUW => trunc(step_remainder),
         DivOp::None => 0u64,
     };
     let step_negative = match op {
         DivOp::DIV => quotient_negative,
+        DivOp::DIVW => quotient_negative,
         DivOp::REM => dividend_negative,
+        DivOp::REMW => dividend_negative,
         _ => false,
     };
-    let step_result = if step_negative { trunc(0u64 - step_magnitude) } else { step_magnitude };
+    let signed_step_result = if step_negative { trunc(0u64 - step_magnitude) } else { step_magnitude };
+    let step_result = if is_word_op(op) { sext32(signed_step_result) } else { signed_step_result };
 
-    let request_sign_a = (request_a & 0x8000000000000000u64) != 0u64;
-    let request_sign_b = (request_b & 0x8000000000000000u64) != 0u64;
-    let request_signed_op = match request_op {
-        DivOp::DIV => true,
-        DivOp::REM => true,
-        _ => false,
-    };
+    let request_sign_a = (eff_a & 0x8000000000000000u64) != 0u64;
+    let request_sign_b = (eff_b & 0x8000000000000000u64) != 0u64;
+    let request_signed_op = is_signed_op(request_op);
     let next_op = if request_accepted { request_op } else { op };
     let next_dividend = if request_accepted {
-        magnitude(request_op, request_a)
+        magnitude(request_op, eff_a)
     } else if calculating {
         trunc(dividend << 1)
     } else {
         dividend
     };
-    let next_divisor = if request_accepted { magnitude(request_op, request_b) } else { divisor };
+    let next_divisor = if request_accepted { magnitude(request_op, eff_b) } else { divisor };
     let next_remainder = if request_accepted {
         0u65
     } else if calculating {

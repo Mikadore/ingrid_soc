@@ -1,11 +1,22 @@
-# RV64 M-extension integration shell
+# RV64M multiply and divide extension
 
-The Spade decoder recognizes the RV64I `M` register-register encodings and
-selects one of two execution units. The multiplier implements `MUL`, `MULH`,
-`MULHU`, and `MULHSU` with one explicit 64-by-64 unsigned multiply whose
-complete 128-bit product is registered. Signed high-half forms use two's
-complement corrections to that product. The divider implements `DIV`, `DIVU`,
-`REM`, and `REMU` with a 64-step restoring algorithm.
+The Spade decoder recognizes all 13 RV64M register-register encodings —
+the 8 `OP` (`0b0110011`, `funct7=0000001`) instructions (`MUL`, `MULH`,
+`MULHU`, `MULHSU`, `DIV`, `DIVU`, `REM`, `REMU`) and the 5 `OP-32`
+(`0b0111011`, `funct7=0000001`) word instructions (`MULW`, `DIVW`, `DIVUW`,
+`REMW`, `REMUW`) — and routes them to two dedicated execution units.
+Reserved `funct3` patterns in `OP-32` with `funct7=0000001` (`001`, `010`,
+`011`) remain illegal.
+
+The multiplier implements `MUL`, `MULH`, `MULHU`, `MULHSU`, and `MULW`
+with one explicit 64-by-64 unsigned multiply whose complete 128-bit product
+is registered. Signed high-half forms use two's complement corrections to
+that product, and `MULW` sign-extends bits `[31:0]` of the product to 64
+bits. The divider implements `DIV`, `DIVU`, `REM`, `REMU`, `DIVW`, `DIVUW`,
+`REMW`, and `REMUW` with a 64-step restoring algorithm. Word divide/remainder
+operations ignore upper operand bits `[63:32]`, treat `rs2[31:0] == 0` as
+divide-by-zero, handle `INT32_MIN / -1` (`-2^31` / `0`), and sign-extend the
+32-bit result to 64 bits.
 
 ## Unit protocol
 
@@ -86,8 +97,11 @@ with zero errors; their warning totals differ because the multiplier changes
 the generated netlist. This was synthesis and timing analysis only; no board
 was programmed.
 
-The post-fit reports and hash provenance are preserved under
-`build/mul-fmax/{baseline,registered-multiplier}/`.
+The post-fit reports and hash provenance from that measurement run were kept
+locally under `build/mul-fmax/{baseline,registered-multiplier}/` (disposable
+`build/` outputs, not tracked in git). These snapshots measured the 64-bit
+`OP`-only revisions prior to adding the `OP-32` word decode and 32-bit
+sign-extension paths.
 
 ## Divider timing comparison
 
@@ -111,8 +125,11 @@ The top core-clock path remains instruction decode into `prepared` capture
 top-ten core-clock path, and the added divider logic uses no extra DSP blocks.
 The measured Fmax rise comes with the expected netlist placement changes and
 is only one seed, so it does not establish that the divider improves Fmax.
-Both full compiles completed with zero errors. Reports and hash provenance are
-preserved under `build/div-fmax/{multiplier-only,iterative-divider}/`.
+Both full compiles completed with zero errors. Reports and hash provenance
+from that measurement run were kept locally under
+`build/div-fmax/{multiplier-only,iterative-divider}/` (disposable `build/`
+outputs, not tracked in git). As above, this comparison reflects the 64-bit
+`OP`-only revision `208b30b` prior to adding `OP-32` word M operations.
 
 The project flow used for each revision was:
 

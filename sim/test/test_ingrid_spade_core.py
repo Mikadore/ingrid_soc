@@ -159,47 +159,89 @@ async def register_alu_operations_with_edges(dut):
 
 @cocotb.test()
 async def rv64_multiply_results_commit_through_core(dut):
-    # -1 * 2 distinguishes low, signed-high, unsigned-high, and signed x
-    # unsigned high-half results while exercising the core's MDU wait/commit.
+    # (2, -1) produces distinct values for MUL (-2), MULH (-1), MULHSU (1),
+    # and MULHU (1) while (-1, 2) checks negative rs1 on MULHSU. MULW checks
+    # 32-bit truncation and sign extension with nonzero upper 32 bits, and
+    # mul x0 confirms x0 stays zero.
     program = [
-        addi(-1, 0, 1),
-        addi(2, 0, 2),
-        r_type(1, 2, 1, 0, 3, OP),  # MUL
-        r_type(1, 2, 1, 1, 4, OP),  # MULH
-        r_type(1, 2, 1, 3, 5, OP),  # MULHU
-        r_type(1, 2, 1, 2, 6, OP),  # MULHSU
-        mailbox_store(),
-    ]
-    result = await run_core(dut, program)
-    result.assert_completed()
-    expect_regs(result, {1: MASK64, 2: 2, 3: MASK64 - 1, 4: MASK64,
-                         5: 1, 6: MASK64})
-
-
-@cocotb.test()
-async def rv64_divide_and_remainder_commit_through_core(dut):
-    # -17 / 5 checks signed truncation toward zero and signed remainder sign;
-    # the unsigned forms use the same all-ones register bit pattern as a large
-    # unsigned dividend.
-    unsigned_dividend = MASK64 - 16
-    program = [
-        addi(-17, 0, 1),
-        addi(5, 0, 2),
-        r_type(1, 2, 1, 4, 3, OP),  # DIV
-        r_type(1, 2, 1, 5, 4, OP),  # DIVU
-        r_type(1, 2, 1, 6, 5, OP),  # REM
-        r_type(1, 2, 1, 7, 6, OP),  # REMU
+        addi(2, 0, 1),
+        addi(-1, 0, 2),
+        r_type(1, 2, 1, 0, 3, OP),   # MUL(2, -1) = -2
+        r_type(1, 2, 1, 1, 4, OP),   # MULH(2, -1) = -1
+        r_type(1, 2, 1, 2, 5, OP),   # MULHSU(2, -1) = 1
+        r_type(1, 2, 1, 3, 6, OP),   # MULHU(2, -1) = 1
+        r_type(1, 1, 2, 2, 7, OP),   # MULHSU(-1, 2) = -1
+        u_type(0x80000, 8, LUI),     # x8 = 0xFFFF_FFFF_8000_0000
+        i_type(32, 1, 1, 9, OPIMM),  # x9 = 0x0000_0002_0000_0000
+        r_type(0, 9, 8, 6, 8, OP),   # x8 = 0xFFFF_FFFF_8000_0000 (upper bits set)
+        addi(1, 0, 10),
+        r_type(1, 10, 8, 0, 11, OP32),  # MULW(x8, 1) -> sext32(0x80000000)
+        r_type(1, 1, 8, 0, 12, OP32),   # MULW(x8, 2) -> 0 (32-bit wrap)
+        r_type(1, 2, 1, 0, 0, OP),      # MUL x0, x1, x2 (ignored)
         mailbox_store(),
     ]
     result = await run_core(dut, program)
     result.assert_completed()
     expect_regs(result, {
+        0: 0,
+        1: 2,
+        2: MASK64,
+        3: MASK64 - 1,
+        4: MASK64,
+        5: 1,
+        6: 1,
+        7: MASK64,
+        11: sext64_of32(0x80000000),
+        12: 0,
+    })
+
+
+@cocotb.test()
+async def rv64_divide_and_remainder_commit_through_core(dut):
+    # -17 / 5 checks signed truncation toward zero and signed remainder sign;
+    # unsigned forms use the all-ones pattern as a large unsigned dividend.
+    # Word forms exercise 32-bit operands (ignoring upper bits), INT32_MIN/-1,
+    # divide-by-zero, and 32-bit sign extension.
+    unsigned_dividend = MASK64 - 16
+    program = [
+        addi(-17, 0, 1),
+        addi(5, 0, 2),
+        r_type(1, 2, 1, 4, 3, OP),   # DIV(-17, 5) = -3
+        r_type(1, 2, 1, 5, 4, OP),   # DIVU
+        r_type(1, 2, 1, 6, 5, OP),   # REM(-17, 5) = -2
+        r_type(1, 2, 1, 7, 6, OP),   # REMU
+        # Word ops: x7 = 0x0000_0001_8000_0000 (low32 = INT32_MIN = 0x80000000)
+        u_type(0x80000, 7, LUI),
+        i_type(32, 7, 1, 7, OPIMM),
+        i_type(32, 7, 5, 7, OPIMM),  # x7 = 0x0000_0000_8000_0000
+        addi(1, 0, 8),
+        i_type(32, 8, 1, 8, OPIMM),  # x8 = 0x0000_0001_0000_0000 (low32 = 0)
+        r_type(0, 8, 7, 6, 7, OP),   # x7 = 0x0000_0001_8000_0000
+        addi(-1, 0, 9),              # x9 = -1
+        r_type(1, 9, 7, 4, 10, OP32),  # DIVW(INT32_MIN, -1) = sext32(0x80000000)
+        r_type(1, 9, 7, 6, 11, OP32),  # REMW(INT32_MIN, -1) = 0
+        addi(1, 0, 12),
+        r_type(1, 12, 7, 5, 13, OP32),  # DIVUW(0x80000000, 1) = sext32(0x80000000)
+        r_type(1, 8, 7, 7, 14, OP32),   # REMUW(x7, low32==0) = sext32(0x80000000)
+        r_type(1, 8, 7, 5, 15, OP32),   # DIVUW(x7, low32==0) = -1
+        r_type(1, 2, 1, 4, 0, OP),      # DIV x0, x1, x2 (ignored)
+        mailbox_store(),
+    ]
+    result = await run_core(dut, program)
+    result.assert_completed()
+    expect_regs(result, {
+        0: 0,
         1: unsigned_dividend,
         2: 5,
         3: MASK64 - 2,
         4: unsigned_dividend // 5,
         5: MASK64 - 1,
         6: unsigned_dividend % 5,
+        10: sext64_of32(0x80000000),
+        11: 0,
+        13: sext64_of32(0x80000000),
+        14: sext64_of32(0x80000000),
+        15: MASK64,
     })
 
 

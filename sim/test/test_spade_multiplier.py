@@ -1,4 +1,4 @@
-"""Handshake, backpressure, and reset checks for the RV64 multiplier shell."""
+"""Handshake, backpressure, and reset checks for the RV64M multiplier."""
 
 import cocotb
 from cocotb.clock import Clock
