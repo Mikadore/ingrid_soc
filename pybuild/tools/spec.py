@@ -324,12 +324,12 @@ SPECS: dict[ToolId, ToolSpec] = {
         ToolSpec(
             id=ToolId.RISCV_NONE_ELF_GCC,
             exe="riscv-none-elf-gcc",
-            description="xPack RISC-V GCC -- legacy RV32/RV64 C/assembly firmware toolchain",
+            description="xPack RISC-V GCC -- legacy C/assembly firmware toolchain (historical)",
             version_args=("--version",),
-            required_by=_reqs(((TargetId.FIRMWARE, _O),)),
+            required_by=_reqs(()),
             repo_globs=("toolchain/riscv-none-elf-gcc-*/bin/riscv-none-elf-gcc",),
             missing_hint=(
-                "Install the pinned xPack toolchain into toolchain/ "
+                "Optional historical toolchain; install into toolchain/ "
                 "(toolchain/dl/riscv-gcc.tar.gz; see docs/03)."
             ),
         ),
@@ -346,7 +346,7 @@ SPECS: dict[ToolId, ToolSpec] = {
             exe="zig",
             description="Zig -- FPGA soft-core firmware toolchain",
             version_args=("version",),
-            required_by=_reqs(((TargetId.FIRMWARE, _R),)),
+            required_by=_reqs(((TargetId.FIRMWARE, _R), (TargetId.SOC, _R))),
             repo_globs=("toolchain/zig-*/zig",),
             missing_hint="Run toolchain/install-zig.sh (pinned Zig 0.17.1).",
         ),

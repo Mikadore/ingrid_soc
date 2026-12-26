@@ -86,25 +86,29 @@ def fake_repo(tmp_path: Path) -> Path:
         "test_ingrid_dpram",
         "test_ingrid_dpram_collision",
         "test_ingrid_core_slot",
+        "test_ingrid_boot_slice",
+        "test_ingrid_boot_slice_zig_uart",
+        "test_ingrid_uart_irq",
     ):
         _touch(root / "sim" / "test" / f"{name}.py", "# cocotb test module placeholder\n")
-    for name in ("start.S", "main.c", "link.ld"):
+    for name in ("hello.zig", "link.ld"):
         _touch(root / "sw" / "hello" / name)
-    for name in ("program.S", "link.ld"):
+    for name in ("bringup.zig", "link.ld"):
         _touch(root / "sw" / "rv64-bringup" / name)
-    for name in ("bootloader.S", "link.ld"):
+    for name in ("bootloader.zig", "link.ld"):
         _touch(root / "sw" / "bootloader" / name)
-    for name in ("payload.S", "link.ld"):
+    for name in ("payload.zig", "link.ld"):
         _touch(root / "sw" / "payload" / name)
+    for name in ("uart-payload.zig", "link.ld"):
+        _touch(root / "sw" / "uart-payload" / name)
     for name in (
-        "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "link.ld",
-        "targets/riscv64i-ingrid-none-elf.json",
-        "src/main.rs", "src/startup.rs", "src/panic.rs", "src/console.rs",
-        "src/uart_irq.rs",
+        "firmware.zig", "arch.zig", "mmio.zig", "mailbox.zig", "uart.zig",
+        "evidence.zig",
     ):
-        _touch(root / "sw" / "rust-payload" / name)
+        _touch(root / "sw" / "zig" / name)
     _touch(root / "sw" / "tools" / "bin2hex.py", "#!/usr/bin/env python3\n")
     _touch(root / "sw" / "tools" / "check_rv64i.py", "#!/usr/bin/env python3\n")
+    _touch(root / "sw" / "tools" / "elf_views.py", "#!/usr/bin/env python3\n")
     # Rust HPS workspace (root manifest/lock + explicit library/CLI sources).
     for path in (
         "Cargo.toml",

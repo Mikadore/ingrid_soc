@@ -138,6 +138,8 @@ class TestRequirements:
         assert inv.requirement(ToolId.VSIM, TargetId.SOC).value == "optional"
         assert inv.requirement(ToolId.VERILATOR, TargetId.SOC).value == "required"
         assert inv.requirement(ToolId.ZIG, TargetId.FIRMWARE).value == "required"
+        assert inv.requirement(ToolId.ZIG, TargetId.SOC).value == "required"
+        assert inv.requirement(ToolId.RISCV_NONE_ELF_GCC, TargetId.FIRMWARE) is None
         # Arm DS / bare-metal cross compilers stay optional everywhere;
         # the arm-linux-gnueabihf GCC is the REQUIRED container toolchain.
         for tool in (ToolId.ARMCLANG, ToolId.ARM_NONE_EABI_GCC):
@@ -148,6 +150,7 @@ class TestRequirements:
             assert inv.requirement(ToolId.ARM_LINUX_GNUEABIHF_GCC, target).value == "required"
             assert inv.requirement(ToolId.ARM_LINUX_GNUEABIHF_GCC, TargetId.SOC) is None
         assert inv.requirement(ToolId.CARGO, TargetId.HPS).value == "required"
+        assert inv.requirement(ToolId.CARGO, TargetId.FIRMWARE) is None
         assert inv.resolve(ToolId.CARGO).found
 
     def test_missing_required_for_target(self, inventory_factory, tool_env, fake_bin) -> None:

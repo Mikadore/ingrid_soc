@@ -64,9 +64,10 @@ uv run ingrid test-hardware   # planned; reports blockers, does nothing
     `test-xfail-verilator` / `test-xfail-questa` Ninja aliases: each edge
     stamps only when the run failed with the boundary message in the sim
     log (docs/11-dpram.md).
-  - `sw` — builds `sw/hello` and runs it in `qemu-system-riscv32 -M virt`
-    (the program exits through the sifive-test finisher, so the edge
-    succeeds cleanly).
+  - `sw` — builds the Zig `sw/hello` image and runs it in
+    `qemu-system-riscv32 -M virt` (the program exits through the sifive-test
+    finisher, so the edge succeeds cleanly). `build firmware` builds all five
+    Zig images (`hello`, `rv64-bringup`, `bootloader`, `payload`, `uart-payload`).
   - `lint` — Verilator `-Wall -Wno-fatal --lint-only` of the RV64 core and
     memory tops using Bender-generated, package-first source lists.
   - `spade` — opt-in Cocotb test of the generated inactive Spade core shell.
@@ -178,9 +179,10 @@ optional for every target** — the documented flow does not require them.
   `ingrid graph` / the build commands.
 - Default Ninja targets: the ready group aliases (`soc`, `firmware`, `hps`).
 
-Aliases: `soc`, `firmware`, `hps`, `hello`, `test-hps-rust`, `lint`,
-`quartus-project`, `bitstream`, `rbf`, `test-smoke-verilator`,
-`test-smoke-questa`, `test-sw`, `register-map`.
+Aliases: `soc`, `firmware`, `hps`, `hello`, `rv64-bringup`, `bootloader`,
+`payload`, `uart-payload`, `test-hps-rust`, `lint`, `quartus-project`,
+`bitstream`, `rbf`, `test-smoke-verilator`, `test-smoke-questa`, `test-sw`,
+`register-map`.
 
 ## Source-built SD-card image: implemented
 

@@ -1,6 +1,7 @@
 # 26 — Zig soft-core firmware tree and build path
 
-Status: migrated on branch `codex/ingrid-firmware-zig` (2026-12-26).
+Status: migrated on `codex/ingrid-firmware-zig` and integrated onto the
+coordinator branch `codex/ingrid-hps-rust-migration` (2026-12-26).
 This document supersedes the Rust-payload build path used in docs/22 and the
 C/assembly firmware build path used in older docs. The frozen boot/handoff/
 mailbox/UART contract in docs/19 and `build.py`'s `PlatformMapConfig` is
@@ -99,24 +100,21 @@ and `PAYLOAD_ACTIVE` rejection of a later mailbox request). `build.py`'s
 during this migration; the test artifact is wired as Ninja input/build path
 only.
 
-## 4. Interface needs outside firmware ownership
+## 4. Interface needs resolved during coordinator integration
 
-- `pybuild/tools/spec.py` is owned by the coordinator flow. `ToolId.ZIG` is
-  currently `required_by` only `TargetId.HPS`; `ToolId.CARGO` and
-  `ToolId.RISCV_NONE_ELF_GCC` remain required by `TargetId.FIRMWARE`.
-  Firmware graph edges resolve `ToolId.ZIG` directly and block when Zig is
-  absent, but `ingrid doctor --target firmware` still reports the old GCC/
-  Cargo requirements until the coordinator updates the tool declaration (Zig
-  for firmware/HPS, no Cargo requirement for firmware). `toolchain/install-zig.sh`
-  installs the pinned Zig 0.17.1 into `toolchain/`.
-- Old test fixtures and contract assertions in `tests/` (`test_ninja.py`,
-  `test_rust_payload.py`, `conftest.py` cargo/xPack fixture setup) still assert
-  the pre-migration Rust/GCC firmware schema and files. The coordinator/test
-  owner should update those tests to the Zig schema; this migration did not
-  edit or run tests per the migration validation rule.
-- `pybuild/mapgen.py` keeps rendering the legacy `ingrid_platform.rs` view
-  alongside the additive Zig view and existing C/ld/SV/JSON views; no
-  register-map constant changed.
+- `pybuild/tools/spec.py` is owned by the coordinator flow and was updated on
+  integration: `ToolId.ZIG` is required by `TargetId.FIRMWARE` and
+  `TargetId.SOC`; `ToolId.CARGO` is required only by `TargetId.HPS` (HPS Rust
+  workspace); `ToolId.RISCV_NONE_ELF_GCC` has no target requirement (kept as
+  optional historical toolchain). `toolchain/install-zig.sh` installs the
+  pinned Zig 0.17.1 into `toolchain/`.
+- Existing test fixtures and expectations in `tests/` (`test_ninja.py`,
+  `test_zig_firmware.py`, `test_config.py`, `test_tools.py`, `conftest.py`)
+  were updated to the Zig firmware schema and Rust HPS schema during
+  integration; no test suite was run per the migration validation rule.
+- `pybuild/mapgen.py` keeps rendering the additive HPS Rust
+  `ingrid_platform.rs` view alongside the Zig firmware view and existing
+  C/ld/SV/JSON views; no register-map constant changed.
 
 ## 5. Validation performed (non-test build/compile checks only)
 
@@ -150,3 +148,11 @@ Results:
   check FAILED` (rc=1), confirming overflow enforcement is active.
 - No pytest, cocotb, `ingrid test` or hardware run was executed. Hardware boot
   remains manual/unverified; no SD card or board was touched.
+
+Coordinator integration checks (non-test build/compile commands only) confirmed
+the same results on `codex/ingrid-hps-rust-migration`: `uv run ingrid doctor
+--target firmware --tool zig=<pinned>` now reports all required dependencies
+present, `uv run ingrid graph all --tool zig=<pinned> --list` lists every
+firmware target ready, `uv run ingrid build firmware --tool zig=<pinned>`
+finished all 24 Ninja edges with all five `ISA audit: PASS`, and
+`uv run ingrid build hps` rebuilt the static ARM Cortex-A9 CLI.

@@ -1,9 +1,8 @@
-"""Host tests for the greenfield Rust RV64I payload configuration and audit."""
+"""Host tests for the migrated Zig soft-core firmware configuration and audit."""
 
 from __future__ import annotations
 
 import json
-import tomllib
 from pathlib import Path
 
 import pytest
@@ -14,56 +13,36 @@ from sw.tools.check_rv64i import UnsupportedInstruction, audit_elf, decode_instr
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-class TestRustTargetConfig:
-    def test_custom_target_is_rv64i_only(self) -> None:
+class TestZigFirmwareConfig:
+    def test_rv64_images_target_only_rv64i_base_policies(self) -> None:
         project = load_project(REPO_ROOT)
-        spec = json.loads(
-            (REPO_ROOT / str(project.rust_payload.target_spec)).read_text()
-        )
-        assert spec["llvm-target"] == "riscv64"
-        assert spec["llvm-abiname"] == "lp64"
-        assert spec["arch"] == "riscv64"
-        assert spec["features"] == ""
-        assert spec["atomic-cas"] is False
-        assert spec["max-atomic-width"] == 0
-        assert spec["relocation-model"] == "static"
-        assert spec["panic-strategy"] == "abort"
-        assert spec["target-pointer-width"] == 64
+        for cfg in (project.rv64_bringup, project.bootloader, project.payload, project.uart_payload):
+            assert cfg.target == "riscv64-freestanding"
+            assert cfg.cpu == "baseline_rv64-c-m-a-f-d-zaamo-zalrsc-zca-zmmul"
+            assert cfg.optimize == "ReleaseSmall"
 
-    def test_toolchain_pin_is_consistent(self) -> None:
-        project = load_project(REPO_ROOT)
-        cfg = project.rust_payload
-        toolchain = tomllib.loads(
-            (REPO_ROOT / str(cfg.toolchain_file)).read_text()
-        )["toolchain"]
-        assert toolchain["channel"] == cfg.toolchain
-        assert "rust-src" in toolchain["components"]
-        assert cfg.toolchain in (REPO_ROOT / "toolchain/install-rust.sh").read_text()
-        # The lockfile keeps the no-external-crate build reproducible/offline.
-        assert (REPO_ROOT / str(cfg.lockfile)).is_file()
+    def test_firmware_toolchain_policy(self) -> None:
+        installer = (REPO_ROOT / "toolchain/install-zig.sh").read_text()
+        assert "0.17.1" in installer
+        rust_installer = (REPO_ROOT / "toolchain/install-rust.sh").read_text()
+        assert "armv7-unknown-linux-musleabihf" in rust_installer
 
-    def test_rust_project_and_sim_test_inputs_exist(self) -> None:
+    def test_zig_project_and_sim_test_inputs_exist(self) -> None:
         project = load_project(REPO_ROOT)
-        cfg = project.rust_payload
+        cfg = project.uart_payload
         for path in (
-            cfg.manifest, cfg.linker_script, cfg.target_spec,
-            cfg.checker, *cfg.sources,
+            cfg.source, cfg.linker_script, cfg.bin2hex, cfg.library_root,
+            *cfg.library_sources, *cfg.generated_inputs,
         ):
             assert (REPO_ROOT / str(path)).is_file(), path
-        assert "test_ingrid_boot_slice_rust" in {
+        assert project.hello.source == Path("sw/hello/hello.zig")
+        assert (REPO_ROOT / str(project.hello.source)).is_file()
+        assert "test_ingrid_boot_slice_zig_uart" in {
             name for name, _ in project.sim.spade_tests
         }
         assert (
-            REPO_ROOT / "sim/test/test_ingrid_boot_slice_rust.py"
+            REPO_ROOT / "sim/test/test_ingrid_boot_slice_zig_uart.py"
         ).is_file()
-        # The panic park must not use core::hint::spin_loop(), which emits the
-        # unsupported Zihintpause `pause` instruction on RV64.
-        panic_src = (REPO_ROOT / "sw/rust-payload/src/panic.rs").read_text()
-        assert "spin_loop" not in panic_src
-        assert "ingrid_panic_park" in panic_src
-        assert "ingrid_panic_park" in (
-            REPO_ROOT / "sw/rust-payload/src/startup.rs"
-        ).read_text()
 
 
 class TestIngridIsaWhitelist:
@@ -112,11 +91,13 @@ class TestIngridIsaWhitelist:
 
     def test_built_payload_passes_full_elf_audit_if_present(self) -> None:
         project = load_project(REPO_ROOT)
-        cfg = project.rust_payload
+        cfg = project.uart_payload
         elf = REPO_ROOT / str(cfg.elf)
         if not elf.is_file():
-            pytest.skip("run `ninja -f build/build.ninja rust-payload` first")
-        platform = json.loads((REPO_ROOT / str(cfg.platform_json)).read_text())
-        report = audit_elf(elf, platform, REPO_ROOT / str(cfg.bin))
+            pytest.skip("run `uv run ingrid build firmware` first")
+        platform = json.loads(
+            (REPO_ROOT / "build/generated/ingrid_platform.json").read_text()
+        )
+        report = audit_elf(elf, platform, REPO_ROOT / str(cfg.bin), kind="payload")
         assert "ISA audit: PASS" in report
         assert "_start" in report
