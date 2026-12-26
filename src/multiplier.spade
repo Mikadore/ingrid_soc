@@ -1,6 +1,20 @@
 use ingrid_spade::common::MulOp;
 
-enum MultiplierState { Idle, Calculate, Response }
+fn corrected_high(op: MulOp, unsigned_high: uint<64>, a: uint<64>, b: uint<64>) -> uint<64> {
+    let sign_a = (a & 0x8000000000000000u64) != 0u64;
+    let sign_b = (b & 0x8000000000000000u64) != 0u64;
+    let signed_a_correction = match op {
+        MulOp::MULH => if sign_a { b } else { 0u64 },
+        MulOp::MULHSU => if sign_a { b } else { 0u64 },
+        _ => 0u64,
+    };
+    let signed_b_correction = match op {
+        MulOp::MULH => if sign_b { a } else { 0u64 },
+        _ => 0u64,
+    };
+    let corrected_once: uint<64> = trunc(unsigned_high - signed_a_correction);
+    trunc(corrected_once - signed_b_correction)
+}
 
 pub struct MultiplierResponse {
     request_ready: bool,
@@ -8,11 +22,10 @@ pub struct MultiplierResponse {
     response_result: uint<64>,
 }
 
-// Single-outstanding request/response interface. A request is accepted on
-// request_valid && request_ready; the operation and both operands are then
-// captured internally. response_valid/result remain stable until
-// response_valid && response_ready. The response latency is intentionally not
-// part of the interface contract.
+// One-entry request/response interface. A request is accepted on
+// request_valid && request_ready. The complete unsigned 64x64 product and the
+// operation select are captured in registers on that edge. The resulting
+// response is valid in the following cycle and remains stable until consumed.
 pub entity ingrid_multiplier(
     clk: clock,
     rst: bool,
@@ -22,45 +35,48 @@ pub entity ingrid_multiplier(
     request_b: uint<64>,
     response_ready: bool,
 ) -> MultiplierResponse {
-    decl next_state;
+    decl next_valid;
     decl next_op;
+    decl next_product;
     decl next_a;
     decl next_b;
-    decl next_result;
 
-    reg(clk) state: MultiplierState reset(rst: MultiplierState::Idle) = next_state;
+    reg(clk) valid: bool reset(rst: false) = next_valid;
     reg(clk) op: MulOp reset(rst: MulOp::None) = next_op;
+    reg(clk) product: uint<128> reset(rst: 0u128) = next_product;
     reg(clk) a: uint<64> reset(rst: 0u64) = next_a;
     reg(clk) b: uint<64> reset(rst: 0u64) = next_b;
-    reg(clk) result: uint<64> reset(rst: 0u64) = next_result;
 
-    let request_ready = match state { MultiplierState::Idle => !rst, _ => false };
-    let response_valid = match state { MultiplierState::Response => !rst, _ => false };
+    let request_ready = !rst && (!valid || response_ready);
+    let response_valid = valid && !rst;
     let request_accepted = request_valid && request_ready;
-    let calculating = match state { MultiplierState::Calculate => true, _ => false };
 
-    // TODO(M-extension): implement all four RV64 multiplication operations.
-    // This constant result is only a compileable integration stub; it is not
-    // arithmetic behavior and must be replaced by the user implementation.
-    let arithmetic_result = multiplier_arithmetic(op, a, b);
-    let next_result = if calculating { arithmetic_result } else { result };
+    // Spade's uint<64> multiply returns a full uint<128> result. Capture this
+    // raw product directly so the combinational multiply ends at a register.
+    let request_product: uint<128> = request_a * request_b;
+    let next_product = if request_accepted { request_product } else { product };
     let next_op = if request_accepted { request_op } else { op };
     let next_a = if request_accepted { request_a } else { a };
     let next_b = if request_accepted { request_b } else { b };
-    let next_state = match state {
-        MultiplierState::Idle => if request_accepted { MultiplierState::Calculate } else { MultiplierState::Idle },
-        MultiplierState::Calculate => MultiplierState::Response,
-        MultiplierState::Response => if response_ready { MultiplierState::Idle } else { MultiplierState::Response },
+    let next_valid = if request_accepted {
+        true
+    } else if response_valid && response_ready {
+        false
+    } else {
+        valid
+    };
+
+    let product_high: uint<64> = trunc(product >> 64);
+    let signed_high = corrected_high(op, product_high, a, b);
+    let result = match op {
+        MulOp::MUL => trunc(product),
+        MulOp::MULH => signed_high,
+        MulOp::MULHU => product_high,
+        MulOp::MULHSU => signed_high,
+        MulOp::None => 0u64,
     };
 
     MultiplierResponse { request_ready, response_valid, response_result: result }
-}
-
-// Arithmetic placeholder kept isolated so the protocol registers above stay
-// intact when the implementation is filled in.
-fn multiplier_arithmetic(_op: MulOp, _a: uint<64>, _b: uint<64>) -> uint<64> {
-    // UNIMPLEMENTED: replace this return with MUL/MULH/MULHU/MULHSU logic.
-    0u64
 }
 
 // Stable scalar-port top for the independent Cocotb interface bench.

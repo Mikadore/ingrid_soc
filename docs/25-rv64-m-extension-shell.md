@@ -1,12 +1,12 @@
 # RV64 M-extension integration shell
 
 The Spade decoder recognizes the RV64I `M` register-register encodings and
-selects one of two execution units. The multiplier accepts `MUL`, `MULH`,
-`MULHU`, and `MULHSU`; the divider accepts `DIV`, `DIVU`, `REM`, and `REMU`.
-The multiply and divide arithmetic functions are intentional compileable
-stubs returning zero. They are marked `UNIMPLEMENTED` in
-`src/multiplier.spade` and `src/divider.spade`; this is not a functional M
-implementation.
+selects one of two execution units. The multiplier implements `MUL`, `MULH`,
+`MULHU`, and `MULHSU` with one explicit 64-by-64 unsigned multiply whose
+complete 128-bit product is registered. Signed high-half forms use two's
+complement corrections to that product. The divider accepts `DIV`, `DIVU`,
+`REM`, and `REMU`, but its arithmetic remains an intentional zero-result stub
+marked `UNIMPLEMENTED` in `src/divider.spade`.
 
 ## Unit protocol
 
@@ -22,13 +22,15 @@ Each unit has a 64-bit request operand pair and these control/data fields:
 | `response_ready` | core to unit | Core consumes the result |
 | `response_result` | unit to core | RV64 result |
 
-A request transfers on `request_valid && request_ready`. Each unit captures
-the operation and both operands on that edge. It has one request slot, keeps
-`request_ready` low while processing or holding a response, and holds
-`response_valid` and `response_result` until `response_valid &&
-response_ready`. Response latency is not fixed by this contract, so an
-iterative divider can use the same interface. Synchronous reset discards an
-outstanding request or response and returns the unit to idle.
+A request transfers on `request_valid && request_ready`. Each unit has one
+request slot and holds `response_valid` and `response_result` until
+`response_valid && response_ready`. The multiplier captures the operation and
+full 128-bit product on acceptance, raises `response_valid` in the following
+cycle, and can accept a replacement request in the same cycle its current
+response is consumed. Its `request_ready` is low while a response is stalled.
+The divider can use variable latency while keeping the same interface.
+Synchronous reset discards an outstanding request or response and returns a
+unit to idle.
 
 `MulOp::None` and `DivOp::None` are decoder defaults, not legal requests. A
 unit must only receive its corresponding operation variants. Arithmetic
@@ -56,9 +58,10 @@ instruction has committed.
 
 The unit interface benches cover request capture, one outstanding request,
 response backpressure, and reset. The separate arithmetic benches compare
-all operations against Python reference arithmetic with directed and seeded
-random operands. The arithmetic benches are expected to fail until the two
-Spade arithmetic placeholders are implemented.
+operations against Python reference arithmetic with directed and seeded
+random operands. The multiplier arithmetic bench passes with this
+implementation. The divider arithmetic bench remains expected to fail until
+its `UNIMPLEMENTED` arithmetic body is filled in.
 
 Run the unit-level interface benches individually:
 
@@ -67,7 +70,7 @@ uv run python -m pybuild.sim.runner --dut ingrid_spade_multiplier_dut --test-mod
 uv run python -m pybuild.sim.runner --dut ingrid_spade_divider_dut --test-module test_spade_divider --sim verilator
 ```
 
-Run the arithmetic benches after filling in the arithmetic functions:
+Run the arithmetic benches:
 
 ```sh
 uv run python -m pybuild.sim.runner --dut ingrid_spade_multiplier_dut --test-module test_spade_multiplier_arithmetic --sim verilator

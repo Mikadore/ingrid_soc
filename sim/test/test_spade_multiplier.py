@@ -78,3 +78,43 @@ async def request_capture_backpressure_and_reset(dut):
     dut.rst.value = 0
     await Timer(1, unit="ns")
     assert int(dut.request_ready.value) == 1
+
+
+@cocotb.test()
+async def accepts_replacement_on_response_consumption(dut):
+    await initialize(dut)
+
+    dut.request_valid.value = 1
+    dut.request_op.value = MUL
+    dut.request_a.value = 2
+    dut.request_b.value = 3
+    await Timer(1, unit="ns")
+    assert int(dut.request_ready.value) == 1
+    await tick(dut)
+    dut.request_valid.value = 0
+
+    for _ in range(8):
+        await Timer(1, unit="ns")
+        if int(dut.response_valid.value):
+            break
+        await tick(dut)
+    else:
+        raise AssertionError("first multiplier response did not become valid")
+    assert int(dut.response_result.value) == 6
+
+    # A full response slot can be popped and replaced on the same edge.
+    dut.response_ready.value = 1
+    dut.request_valid.value = 1
+    dut.request_op.value = MULH
+    dut.request_a.value = SIGN64
+    dut.request_b.value = 1
+    await Timer(1, unit="ns")
+    assert int(dut.request_ready.value) == 1
+    await tick(dut)
+    dut.response_ready.value = 0
+    dut.request_valid.value = 0
+    await Timer(1, unit="ns")
+    assert int(dut.response_valid.value) == 1
+    assert int(dut.response_result.value) == MASK64, (
+        "replacement request payload was not captured on the response edge"
+    )
