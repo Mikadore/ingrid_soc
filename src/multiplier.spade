@@ -1,0 +1,87 @@
+use ingrid_spade::common::MulOp;
+
+enum MultiplierState { Idle, Calculate, Response }
+
+pub struct MultiplierResponse {
+    request_ready: bool,
+    response_valid: bool,
+    response_result: uint<64>,
+}
+
+// Single-outstanding request/response interface. A request is accepted on
+// request_valid && request_ready; the operation and both operands are then
+// captured internally. response_valid/result remain stable until
+// response_valid && response_ready. The response latency is intentionally not
+// part of the interface contract.
+pub entity ingrid_multiplier(
+    clk: clock,
+    rst: bool,
+    request_valid: bool,
+    request_op: MulOp,
+    request_a: uint<64>,
+    request_b: uint<64>,
+    response_ready: bool,
+) -> MultiplierResponse {
+    decl next_state;
+    decl next_op;
+    decl next_a;
+    decl next_b;
+    decl next_result;
+
+    reg(clk) state: MultiplierState reset(rst: MultiplierState::Idle) = next_state;
+    reg(clk) op: MulOp reset(rst: MulOp::None) = next_op;
+    reg(clk) a: uint<64> reset(rst: 0u64) = next_a;
+    reg(clk) b: uint<64> reset(rst: 0u64) = next_b;
+    reg(clk) result: uint<64> reset(rst: 0u64) = next_result;
+
+    let request_ready = match state { MultiplierState::Idle => !rst, _ => false };
+    let response_valid = match state { MultiplierState::Response => !rst, _ => false };
+    let request_accepted = request_valid && request_ready;
+    let calculating = match state { MultiplierState::Calculate => true, _ => false };
+
+    // TODO(M-extension): implement all four RV64 multiplication operations.
+    // This constant result is only a compileable integration stub; it is not
+    // arithmetic behavior and must be replaced by the user implementation.
+    let arithmetic_result = multiplier_arithmetic(op, a, b);
+    let next_result = if calculating { arithmetic_result } else { result };
+    let next_op = if request_accepted { request_op } else { op };
+    let next_a = if request_accepted { request_a } else { a };
+    let next_b = if request_accepted { request_b } else { b };
+    let next_state = match state {
+        MultiplierState::Idle => if request_accepted { MultiplierState::Calculate } else { MultiplierState::Idle },
+        MultiplierState::Calculate => MultiplierState::Response,
+        MultiplierState::Response => if response_ready { MultiplierState::Idle } else { MultiplierState::Response },
+    };
+
+    MultiplierResponse { request_ready, response_valid, response_result: result }
+}
+
+// Arithmetic placeholder kept isolated so the protocol registers above stay
+// intact when the implementation is filled in.
+fn multiplier_arithmetic(_op: MulOp, _a: uint<64>, _b: uint<64>) -> uint<64> {
+    // UNIMPLEMENTED: replace this return with MUL/MULH/MULHU/MULHSU logic.
+    0u64
+}
+
+// Stable scalar-port top for the independent Cocotb interface bench.
+#[no_mangle(all)]
+entity ingrid_spade_multiplier_dut(
+    clk: clock,
+    rst: bool,
+    request_valid: bool,
+    request_op: MulOp,
+    request_a: uint<64>,
+    request_b: uint<64>,
+    response_ready: bool,
+    request_ready: inv bool,
+    response_valid: inv bool,
+    response_result: inv uint<64>,
+) {
+    let response = inst ingrid_multiplier(
+        clk:, rst:, request_valid:, request_op:, request_a:, request_b:,
+        response_ready:,
+    );
+    set request_ready = response.request_ready;
+    set response_valid = response.response_valid;
+    set response_result = response.response_result;
+}

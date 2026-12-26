@@ -16,6 +16,24 @@ pub enum AluOp {
     SRAW,
 }
 
+// RV64 M-extension operation selects. `None` is used by decoded instructions
+// outside the corresponding execution unit.
+pub enum MulOp {
+    None,
+    MUL,
+    MULH,
+    MULHU,
+    MULHSU,
+}
+
+pub enum DivOp {
+    None,
+    DIV,
+    DIVU,
+    REM,
+    REMU,
+}
+
 pub enum AluASource {
     RS1,
     PC,

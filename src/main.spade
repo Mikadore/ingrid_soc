@@ -1,4 +1,5 @@
-// Sequential RV64I M-mode core with architectural trap/interrupt handling.
+// Sequential RV64I M-mode core with RV64M execution-unit request shells and
+// architectural trap/interrupt handling. M-unit arithmetic remains TODO.
 // The contract is docs/18-m-mode-trap-mvp.md. Only M-mode exists from reset;
 // the eight machine CSRs and Zicsr/MRET are implemented in ingrid_machine_csr.
 // There is no halt instruction: EBREAK/ECALL/faults always enter the machine
@@ -12,7 +13,7 @@
 //     physical fetch space (RV64I has no C extension);
 //   * taken branch/jump targets are checked on the branch/jump itself; a bad
 //     target does not write the link register or move the PC;
-//   * ALU/FENCE/load/store/untaken-branch next sequential PC (PC+4) must be in
+//   * ALU/M/FENCE/load/store/untaken-branch next sequential PC (PC+4) must be in
 //     the 32-bit physical space; a valid JAL/JALR may write a full 64-bit
 //     link value of 0x1_0000_0000;
 //   * loads/stores with out-of-range effective addresses trap in DataRequest
@@ -49,7 +50,9 @@ mod alu;
 mod common;
 mod csr;
 mod decode;
+mod divider;
 mod memory_unit;
+mod multiplier;
 mod regfile;
 mod timer;
 mod uart;
@@ -57,10 +60,12 @@ mod util;
 
 use std::rv::Rv;
 use ingrid_spade::alu::ingrid_alu;
-use ingrid_spade::common::{AluOp, AluASource, AluBSource, BranchOp, HaltReason, SystemOp};
+use ingrid_spade::common::{AluOp, AluASource, AluBSource, MulOp, DivOp, BranchOp, HaltReason, SystemOp};
 use ingrid_spade::csr::ingrid_machine_csr;
 use ingrid_spade::decode::{DecodedInstruction, InstructionKind};
+use ingrid_spade::divider::ingrid_divider;
 use ingrid_spade::memory_unit::{AvalonMasterMM, FetchRequest, DataRequest, ingrid_spade_memory};
+use ingrid_spade::multiplier::ingrid_multiplier;
 
 // Only one instruction is in flight: no speculation, pipeline, or caches.
 //
@@ -77,7 +82,10 @@ use ingrid_spade::memory_unit::{AvalonMasterMM, FetchRequest, DataRequest, ingri
 // the core with no bus activity until (mie & mip) != 0, independent of
 // mstatus.MIE; see the WFI paragraph at the top. Existing variant indices are
 // kept (Wait is appended) because debug/probe tooling reads the state index.
-enum CoreState { FetchRequest, FetchResponse, Execute, Compute, DataRequest, DataResponse, Wait }
+// The shared MduRequest/MduResponse pair serializes M operations: request
+// valid is held through request acceptance, then only the selected unit's
+// response is readied. Unit responses may take any number of cycles.
+enum CoreState { FetchRequest, FetchResponse, Execute, Compute, DataRequest, DataResponse, Wait, MduRequest, MduResponse }
 
 // Execution context captured in Execute and consumed in Compute and in the
 // data-request states. `a`/`b` are the ALU operand mux outputs (PC or rs1;
@@ -89,6 +97,10 @@ struct PreparedExec {
     write_data: uint<64>,
     rd: uint<5>,
     is_alu: bool,
+    is_multiply: bool,
+    is_divide: bool,
+    mul_op: MulOp,
+    div_op: DivOp,
     is_load: bool,
     is_store: bool,
     is_branch: bool,
@@ -137,6 +149,8 @@ entity ingrid_spade_core(
     reg(clk) instruction: uint<32> reset(rst: 0u32) = next_instruction;
     reg(clk) prepared: PreparedExec reset(rst: PreparedExec {
         alu_op: AluOp::ADD, a: 0, b: 0, write_data: 0, rd: 0,
+        is_multiply: false, is_divide: false,
+        mul_op: MulOp::None, div_op: DivOp::None,
         is_alu: false, is_load: false, is_store: false, is_branch: false,
         is_jump_or_jalr: false, is_jalr: false, is_fence: false,
         branch_taken: false,
@@ -151,7 +165,11 @@ entity ingrid_spade_core(
         // WFI wait: no bus/compute activity in any cycle; the wake condition
         // is evaluated separately below.
         CoreState::Wait => (false, false, false, false, false, false),
+        CoreState::MduRequest => (false, false, false, false, false, false),
+        CoreState::MduResponse => (false, false, false, false, false, false),
     };
+    let requesting_mdu = match state { CoreState::MduRequest => true, _ => false };
+    let awaiting_mdu = match state { CoreState::MduResponse => true, _ => false };
     // Wait is the WFI hold state; its wake rule is evaluated every cycle.
     let waiting = match state { CoreState::Wait => true, _ => false };
     // The fetched instruction remains registered until its operation completes.
@@ -183,8 +201,12 @@ entity ingrid_spade_core(
         InstructionKind::JumpRegister => (false, false, false, false, false, false, true, false),
         InstructionKind::Fence => (false, false, false, false, false, false, false, true),
         InstructionKind::System => (false, false, false, false, false, false, false, false),
+        InstructionKind::Multiply => (false, false, false, false, false, false, false, false),
+        InstructionKind::Divide => (false, false, false, false, false, false, false, false),
         _ => (true, false, false, false, false, false, false, false),
     };
+    let is_multiply = match decoded.kind { InstructionKind::Multiply => true, _ => false };
+    let is_divide = match decoded.kind { InstructionKind::Divide => true, _ => false };
     let is_jump_or_jalr = is_jump || is_jalr;
     let is_csr_op = match decoded.system_op {
         SystemOp::CsrReadWrite => true,
@@ -245,8 +267,41 @@ entity ingrid_spade_core(
     let target_in_range = (target >> 32) == 0;
     let target_ok = target_aligned && target_in_range;
     // The next sequential instruction must be servable for ALU/FENCE/load/
-    // store and untaken branches.
+    // store and untaken branches, and for M-extension operations before a
+    // request is launched.
     let seq_ok = (pc_sum >> 32) == 0;
+    // M operations use independent unit interfaces but share the core's one
+    // outstanding instruction slot. Their inputs come only from `prepared`,
+    // which was captured at Execute; request_valid is asserted only in the
+    // request state and drops as soon as the selected unit accepts it.
+    let mul_request_valid = requesting_mdu && prepared.is_multiply && seq_ok && !rst;
+    let div_request_valid = requesting_mdu && prepared.is_divide && seq_ok && !rst;
+    let multiplier = inst ingrid_multiplier(
+        clk:, rst:, request_valid: mul_request_valid, request_op: prepared.mul_op,
+        request_a: prepared.a, request_b: prepared.b,
+        response_ready: awaiting_mdu && prepared.is_multiply,
+    );
+    let divider = inst ingrid_divider(
+        clk:, rst:, request_valid: div_request_valid, request_op: prepared.div_op,
+        request_a: prepared.a, request_b: prepared.b,
+        response_ready: awaiting_mdu && prepared.is_divide,
+    );
+    let mdu_request_accepted = if prepared.is_multiply {
+        mul_request_valid && multiplier.request_ready
+    } else {
+        div_request_valid && divider.request_ready
+    };
+    let mdu_response_valid = if prepared.is_multiply {
+        multiplier.response_valid
+    } else {
+        divider.response_valid
+    };
+    let mdu_response_result = if prepared.is_multiply {
+        multiplier.response_result
+    } else {
+        divider.response_result
+    };
+    let mdu_response_consumed = awaiting_mdu && mdu_response_valid;
     // MRET target is current mepc (already masked on writes); keep defensive
     // alignment/range checks exactly like other fetch addresses.
     let mret_target = csr.mret_target;
@@ -362,6 +417,11 @@ entity ingrid_spade_core(
     };
     let compute_tval: uint<64> = if compute_taken_target { target } else { pc_plus_four };
 
+    // MduRequest checks the same sequential PC boundary as ordinary ALU
+    // instructions before asserting request_valid, so a next-PC fault never
+    // starts arithmetic that cannot commit.
+    let mdu_request_trap = requesting_mdu && !rst && !seq_ok;
+
     // DataRequest: full effective address out of 32-bit physical space traps
     // before the adapter request (cause 5 load / 7 store).
     let data_request_trap = requesting_data && !rst && !data_in_range;
@@ -381,7 +441,7 @@ entity ingrid_spade_core(
     let wait_wake_trap = wait_wake && csr.interrupt_pending;
 
     let trap_taken = fetch_request_trap || fetch_response_trap || execute_trap
-        || compute_trap || data_request_trap || data_response_trap
+        || compute_trap || mdu_request_trap || data_request_trap || data_response_trap
         || wait_wake_trap;
     let trap_cause_value: uint<64> = if fetch_request_trap {
         fetch_request_cause
@@ -391,6 +451,8 @@ entity ingrid_spade_core(
         execute_cause
     } else if compute_trap {
         compute_cause
+    } else if mdu_request_trap {
+        1u64
     } else if data_request_trap {
         if prepared.is_load { 5u64 } else { 7u64 }
     } else if data_response_trap {
@@ -408,6 +470,8 @@ entity ingrid_spade_core(
         execute_tval
     } else if compute_trap {
         compute_tval
+    } else if mdu_request_trap {
+        pc_plus_four
     } else if data_request_trap {
         alu.result
     } else if data_response_trap {
@@ -432,13 +496,15 @@ entity ingrid_spade_core(
         None => instruction,
     };
     let next_prepared = if executing
-        && (is_alu || is_load || is_store || is_branch || is_jump || is_jalr || is_fence) {
+        && (is_alu || is_multiply || is_divide || is_load || is_store || is_branch || is_jump || is_jalr || is_fence) {
         PreparedExec {
             alu_op: decoded.alu_op,
             a: prepare_a,
             b: prepare_b,
             write_data: rs2,
             rd: decoded.rd,
+            is_multiply, is_divide,
+            mul_op: decoded.mul_op, div_op: decoded.div_op,
             is_alu, is_load, is_store, is_branch,
             is_jump_or_jalr, is_jalr, is_fence,
             branch_taken,
@@ -456,6 +522,7 @@ entity ingrid_spade_core(
         else if computing && prepared.is_jump_or_jalr { target }
         else if computing && prepared.is_branch && prepared.branch_taken { target }
         else if computing && (prepared.is_alu || prepared.is_fence || prepared.is_branch) { pc_plus_four }
+        else if mdu_response_consumed { pc_plus_four }
         else if awaiting_data && data_done && !data_fault { pc_plus_four }
         else { pc };
     // Loads write back only after a successful response; stores never do.
@@ -464,6 +531,7 @@ entity ingrid_spade_core(
     let writeback = if trap_taken { None }
         else if csr_commit && decoded.rd != 0u5 { Some((decoded.rd, csr.csr_read_value)) }
         else if computing && prepared.is_alu { Some((prepared.rd, alu.result)) }
+        else if mdu_response_consumed { Some((prepared.rd, mdu_response_result)) }
         else if computing && prepared.is_jump_or_jalr { Some((prepared.rd, pc_plus_four)) }
         else if awaiting_data && data_done && !data_fault && is_load { Some((decoded.rd, load_value)) }
         else { None };
@@ -484,6 +552,7 @@ entity ingrid_spade_core(
             // WFI commits nothing in Execute: hold PC and wait. A pc+4 range
             // fault was selected above (trap_taken) instead of Wait.
             else if is_wfi_op { CoreState::Wait }
+            else if is_multiply || is_divide { CoreState::MduRequest }
             else { CoreState::Compute },
         CoreState::Compute => if trap_taken { CoreState::FetchRequest }
             else if prepared.is_load || prepared.is_store { CoreState::DataRequest }
@@ -498,6 +567,12 @@ entity ingrid_spade_core(
         // case (mstatus.MIE set) is selected through wait_wake_trap above and
         // uses the same FetchRequest destination, with no fetch in this cycle.
         CoreState::Wait => if wait_wake { CoreState::FetchRequest } else { CoreState::Wait },
+        CoreState::MduRequest => if trap_taken { CoreState::FetchRequest }
+            else if mdu_request_accepted { CoreState::MduResponse }
+            else { CoreState::MduRequest },
+        CoreState::MduResponse => if trap_taken { CoreState::FetchRequest }
+            else if mdu_response_consumed { CoreState::FetchRequest }
+            else { CoreState::MduResponse },
     };
     // Legacy status outputs stay inactive every cycle, including reset and
     // while handling traps; completion is the testbench mailbox convention.
