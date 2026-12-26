@@ -1,12 +1,17 @@
-//! Linux UIO adapter: sysfs discovery, map planning, and `/dev/uioN` mapping.
-//! Kept behind the public library API; the CLI never talks to sysfs directly.
+//! Linux UIO adapter: sysfs discovery, map planning, `/dev/uioN` mapping, and
+//! `/dev/uioN` interrupt control/wait. Kept behind the public library API; the
+//! CLI never talks to sysfs or device nodes directly and no raw file
+//! descriptor leaves this module.
 
 use std::fs::{self, File};
+use std::io::{self, Read, Write};
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::error::UioError;
+use crate::irq::IrqWaiter;
 use crate::mapping::{find_map_by_index, plan_map, UioDevice, UioMap};
 use crate::mmio::{MappingBacking, Mmio};
 
@@ -250,5 +255,229 @@ pub fn open_map_in(
 /// Resolves the host page size used for UIO mmap offsets.
 pub fn page_size() -> u64 {
     host_page_size()
+}
+
+// -------------------------------------------------------------------------
+// UIO interrupt control and wait (`uio_pdrv_genirq` userspace contract).
+// -------------------------------------------------------------------------
+
+/// Value written to `/dev/uioN` to enable (re-arm) the interrupt line.
+const IRQ_ENABLE: u32 = 1;
+/// Value written to `/dev/uioN` to disable (mask) the interrupt line.
+const IRQ_DISABLE: u32 = 0;
+
+/// Maps an OS error from an IRQ read/write on `/dev/uioN` to a typed error.
+///
+/// The UIO core returns `EIO` from `read()`/`write()`/`poll()` when the device
+/// has no interrupt (`UIO_IRQ_NONE`, i.e. no `interrupts` property for a
+/// `uio_pdrv_genirq` node) and `ENOSYS` from `write()` when the driver has no
+/// `irqcontrol` hook. Other errors are preserved verbatim.
+pub(crate) fn map_irq_io_error(err: io::Error) -> UioError {
+    match err.raw_os_error() {
+        Some(libc::EIO) => UioError::IrqNotAvailable,
+        Some(libc::ENOSYS) => UioError::IrqControlUnsupported,
+        _ => match err.kind() {
+            io::ErrorKind::UnexpectedEof => UioError::IrqShortRead,
+            io::ErrorKind::WriteZero => UioError::IrqShortWrite,
+            _ => UioError::Io(err),
+        },
+    }
+}
+
+/// Remaining poll timeout in whole milliseconds, rounded up so a sub-ms
+/// remainder never becomes a busy zero-timeout poll; `-1` waits forever.
+fn poll_timeout_ms(deadline: Option<Instant>) -> libc::c_int {
+    match deadline {
+        None => -1,
+        Some(deadline) => {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let mut ms = remaining.as_millis();
+            if Duration::from_millis(ms as u64) < remaining {
+                ms += 1;
+            }
+            ms.min(libc::c_int::MAX as u128) as libc::c_int
+        }
+    }
+}
+
+/// An open UIO interrupt event source (`/dev/uioN` opened read/write).
+///
+/// Wraps a [`File`]; the file descriptor is never exposed. Operations follow
+/// the Linux UIO userspace contract:
+/// - writing a host-endian `u32` `1`/`0` enables/disables the line through
+///   the driver's `irqcontrol` hook (`uio_pdrv_genirq` masks the line in its
+///   handler, so userspace must re-enable after each event);
+/// - `poll(POLLIN)` reports a new event since this file was opened or last
+///   read, and `read()` of exactly 4 bytes returns the host-endian cumulative
+///   interrupt count.
+///
+/// [`UioIrq::from_file`] accepts any file-like stream (pipe, socketpair,
+/// FIFO) so protocol layers and tests can compose with interrupt waits without
+/// depending on `/dev/uioN` paths.
+#[derive(Debug)]
+pub struct UioIrq {
+    file: File,
+}
+
+impl UioIrq {
+    /// Wraps an already-open UIO device (or stand-in stream).
+    pub fn from_file(file: File) -> Self {
+        Self { file }
+    }
+
+    /// Opens a UIO device node read/write for interrupt control and waits.
+    pub(crate) fn open_path(path: &str) -> Result<Self, UioError> {
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(UioError::Io)?;
+        Ok(Self { file })
+    }
+
+    fn write_control(&self, value: u32) -> Result<(), UioError> {
+        let bytes = value.to_ne_bytes();
+        (&self.file).write_all(&bytes).map_err(map_irq_io_error)
+    }
+
+    /// Enables (re-arms) the interrupt: writes host-endian `1u32`.
+    pub fn enable(&self) -> Result<(), UioError> {
+        tracing::debug!("UIO irqcontrol: enable");
+        self.write_control(IRQ_ENABLE)
+    }
+
+    /// Disables (masks) the interrupt: writes host-endian `0u32`.
+    pub fn disable(&self) -> Result<(), UioError> {
+        tracing::debug!("UIO irqcontrol: disable");
+        self.write_control(IRQ_DISABLE)
+    }
+
+    /// Waits for an interrupt event and returns the cumulative event count.
+    ///
+    /// `None` waits indefinitely; `Some(Duration::ZERO)` is a non-blocking
+    /// check. The deadline is monotonic (`Instant`), so `EINTR` retries do not
+    /// extend the total wait. Expiry yields [`UioError::IrqTimeout`];
+    /// `POLLERR`/`POLLHUP`/`POLLNVAL` without readable data yield
+    /// [`UioError::IrqPollEvent`]; EOF before 4 bytes yields
+    /// [`UioError::IrqShortRead`].
+    pub fn wait(&self, timeout: Option<Duration>) -> Result<u32, UioError> {
+        // An unrepresentable deadline is treated as an unbounded wait.
+        let deadline = timeout.and_then(|t| Instant::now().checked_add(t));
+        let fd = self.file.as_raw_fd();
+        loop {
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let timeout_ms = poll_timeout_ms(deadline);
+            // SAFETY: `pfd` is a valid single-element array for the call and
+            // `fd` stays open for the lifetime of `self.file`.
+            let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(map_irq_io_error(err));
+            }
+            if rc == 0 {
+                match deadline {
+                    Some(deadline) if Instant::now() >= deadline => {
+                        return Err(UioError::IrqTimeout);
+                    }
+                    _ => continue,
+                }
+            }
+            let revents = pfd.revents;
+            if revents & libc::POLLNVAL != 0 {
+                return Err(UioError::IrqPollEvent { revents });
+            }
+            if revents & libc::POLLIN != 0 {
+                return self.read_count();
+            }
+            if revents & (libc::POLLERR | libc::POLLHUP) != 0 {
+                return Err(UioError::IrqPollEvent { revents });
+            }
+            // Spurious wakeup without a relevant event: re-check the deadline.
+            if let Some(deadline) = deadline {
+                if Instant::now() >= deadline {
+                    return Err(UioError::IrqTimeout);
+                }
+            }
+        }
+    }
+
+    /// Reads exactly one 4-byte host-endian event count. `read_exact` retries
+    /// `EINTR` and short reads; EOF before 4 bytes is `IrqShortRead`.
+    fn read_count(&self) -> Result<u32, UioError> {
+        let mut buf = [0u8; 4];
+        (&self.file).read_exact(&mut buf).map_err(map_irq_io_error)?;
+        let count = u32::from_ne_bytes(buf);
+        tracing::debug!(count, "UIO interrupt event");
+        Ok(count)
+    }
+}
+
+impl IrqWaiter for UioIrq {
+    fn enable_irq(&self) -> Result<(), UioError> {
+        self.enable()
+    }
+
+    fn disable_irq(&self) -> Result<(), UioError> {
+        self.disable()
+    }
+
+    fn wait_irq(&self, timeout: Option<Duration>) -> Result<u32, UioError> {
+        self.wait(timeout)
+    }
+}
+
+/// Opens the interrupt event source for a discovered device (by sysfs index,
+/// never a guessed `/dev/uioN`).
+pub fn open_irq_in(dev_root: &str, device: &UioDevice) -> Result<UioIrq, UioError> {
+    let path = format_device_path(dev_root, device.index)?;
+    UioIrq::open_path(&path)
+}
+
+/// Optional sysfs interrupt metadata for a UIO device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IrqSysfsInfo {
+    /// `/sys/class/uio/uioN/event` cumulative count, if the attribute exists.
+    pub event_count: Option<u32>,
+    /// Whether the bound device-tree node declares `interrupts` or
+    /// `interrupts-extended`; `None` when no `device/of_node` is visible.
+    pub irq_declared: Option<bool>,
+}
+
+/// Reads optional IRQ metadata without failing on IRQ-less devices.
+///
+/// The UIO class exposes `event` for every device (it stays `0` for
+/// `UIO_IRQ_NONE`), so the device-tree `interrupts` property, when visible
+/// through `device/of_node`, is used as a hint only. Missing attributes are
+/// reported as `None`, never as errors.
+pub fn irq_sysfs_info(sysfs_root: &str, device: &UioDevice) -> Result<IrqSysfsInfo, UioError> {
+    let dev_dir = Path::new(sysfs_root)
+        .join("class/uio")
+        .join(format!("uio{}", device.index));
+    let event_count = match fs::read_to_string(dev_dir.join("event")) {
+        Ok(text) => Some(
+            trim_sysfs(&text)
+                .parse::<u32>()
+                .map_err(|_| UioError::MalformedData)?,
+        ),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(_) => return Err(UioError::FileAccessError),
+    };
+    let of_node = dev_dir.join("device/of_node");
+    let irq_declared = if of_node.is_dir() {
+        Some(of_node.join("interrupts").exists() || of_node.join("interrupts-extended").exists())
+    } else {
+        None
+    };
+    Ok(IrqSysfsInfo {
+        event_count,
+        irq_declared,
+    })
 }
 

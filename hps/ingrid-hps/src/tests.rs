@@ -1998,3 +1998,315 @@ fn fixture_slice(words: &[u32], start_word: usize, len: usize) -> Vec<u8> {
     }
     bytes
 }
+
+// ---------------------------------------------------------------------------
+// UIO interrupt control/wait (pipe/socketpair/FIFO stand-ins for /dev/uioN)
+// ---------------------------------------------------------------------------
+
+mod uio_irq {
+    use std::ffi::CString;
+    use std::fs::{self, File, OpenOptions};
+    use std::io::{Read, Write};
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::FromRawFd;
+    use std::path::Path;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use super::Fixture;
+    use crate::error::{HpsError, UioError};
+    use crate::hps::IngridHps;
+    use crate::irq::IrqWaiter;
+    use crate::linux::uio::{map_irq_io_error, UioIrq};
+
+    /// Bidirectional stream: (library side, test "kernel" side).
+    fn socketpair() -> (File, File) {
+        let mut fds = [0 as libc::c_int; 2];
+        let rc = unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+                0,
+                fds.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc, 0, "socketpair failed: {}", std::io::Error::last_os_error());
+        unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) }
+    }
+
+    /// Unidirectional pipe: (read end, write end).
+    fn pipe() -> (File, File) {
+        let mut fds = [0 as libc::c_int; 2];
+        let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+        assert_eq!(rc, 0, "pipe failed: {}", std::io::Error::last_os_error());
+        unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) }
+    }
+
+    fn set_nonblocking(file: &File) {
+        use std::os::unix::io::AsRawFd;
+        let fd = file.as_raw_fd();
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            assert!(flags >= 0);
+            assert_eq!(libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK), 0);
+        }
+    }
+
+    fn read_word(peer: &mut File) -> [u8; 4] {
+        let mut buf = [0u8; 4];
+        peer.read_exact(&mut buf).unwrap();
+        buf
+    }
+
+    fn assert_nothing_pending(peer: &mut File) {
+        set_nonblocking(peer);
+        let mut buf = [0u8; 1];
+        let err = peer.read(&mut buf).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    fn mkfifo(path: &Path) {
+        let c_path = CString::new(path.to_str().unwrap()).unwrap();
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+    }
+
+    /// Adds a sysfs UIO device whose `/dev/uioN` is a FIFO, and returns a
+    /// non-blocking read/write "kernel side" handle that keeps it alive.
+    fn add_fifo_device(fixture: &Fixture, index: usize, name: &str, event: Option<&str>) -> File {
+        let dev_dir = fixture.sysfs_root.join(format!("class/uio/uio{index}"));
+        fs::create_dir_all(&dev_dir).unwrap();
+        fs::write(dev_dir.join("name"), format!("{name}\n")).unwrap();
+        fs::write(dev_dir.join("dev"), format!("253:{index}\n")).unwrap();
+        if let Some(event) = event {
+            fs::write(dev_dir.join("event"), event).unwrap();
+        }
+        let path = fixture.dev_file(index);
+        mkfifo(&path);
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&path)
+            .unwrap()
+    }
+
+    #[test]
+    fn enable_and_disable_write_exact_native_endian_words() {
+        let (lib, mut peer) = socketpair();
+        let irq = UioIrq::from_file(lib);
+        irq.enable().unwrap();
+        assert_eq!(read_word(&mut peer), 1u32.to_ne_bytes());
+        irq.disable().unwrap();
+        assert_eq!(read_word(&mut peer), 0u32.to_ne_bytes());
+        // The trait forwards to the same writes.
+        irq.enable_irq().unwrap();
+        irq.disable_irq().unwrap();
+        assert_eq!(read_word(&mut peer), 1u32.to_ne_bytes());
+        assert_eq!(read_word(&mut peer), 0u32.to_ne_bytes());
+        assert_nothing_pending(&mut peer);
+    }
+
+    #[test]
+    fn wait_returns_native_endian_count_when_ready() {
+        let (lib, mut peer) = socketpair();
+        let irq = UioIrq::from_file(lib);
+        peer.write_all(&0x0102_0304u32.to_ne_bytes()).unwrap();
+        assert_eq!(irq.wait(Some(Duration::from_millis(500))).unwrap(), 0x0102_0304);
+        // A zero timeout is a non-blocking check that still sees ready data.
+        peer.write_all(&7u32.to_ne_bytes()).unwrap();
+        assert_eq!(irq.wait_irq(Some(Duration::ZERO)).unwrap(), 7);
+        // Unbounded wait with data already present.
+        peer.write_all(&u32::MAX.to_ne_bytes()).unwrap();
+        assert_eq!(irq.wait(None).unwrap(), u32::MAX);
+    }
+
+    #[test]
+    fn wait_times_out_without_events() {
+        let (lib, _peer) = socketpair();
+        let irq = UioIrq::from_file(lib);
+        let start = Instant::now();
+        assert!(matches!(irq.wait(Some(Duration::ZERO)), Err(UioError::IrqTimeout)));
+        assert!(start.elapsed() < Duration::from_millis(200));
+
+        let start = Instant::now();
+        assert!(matches!(
+            irq.wait(Some(Duration::from_millis(20))),
+            Err(UioError::IrqTimeout)
+        ));
+        let elapsed = start.elapsed();
+        assert!(elapsed >= Duration::from_millis(20), "returned early: {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2), "deadline overrun: {elapsed:?}");
+    }
+
+    #[test]
+    fn wait_receives_delayed_interrupt_before_deadline() {
+        let (lib, mut peer) = socketpair();
+        let irq = UioIrq::from_file(lib);
+        let sender = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(30));
+            peer.write_all(&42u32.to_ne_bytes()).unwrap();
+            peer
+        });
+        let start = Instant::now();
+        let count = irq.wait(Some(Duration::from_secs(5))).unwrap();
+        assert_eq!(count, 42);
+        assert!(start.elapsed() >= Duration::from_millis(25));
+        drop(sender.join().unwrap());
+    }
+
+    #[test]
+    fn wait_reports_hangup_and_short_reads() {
+        // Pipe read end with the writer closed and no data: POLLHUP only.
+        let (read_end, write_end) = pipe();
+        drop(write_end);
+        let irq = UioIrq::from_file(read_end);
+        match irq.wait(Some(Duration::from_millis(500))) {
+            Err(UioError::IrqPollEvent { revents }) => {
+                assert_ne!(revents & libc::POLLHUP, 0);
+                let message = UioError::IrqPollEvent { revents }.to_string();
+                assert!(message.contains("POLLHUP"), "{message}");
+            }
+            other => panic!("expected POLLHUP, got {other:?}"),
+        }
+
+        // Peer writes half a count then closes: EOF before 4 bytes.
+        let (lib, mut peer) = socketpair();
+        peer.write_all(&[0xAA, 0xBB]).unwrap();
+        drop(peer);
+        let irq = UioIrq::from_file(lib);
+        assert!(matches!(
+            irq.wait(Some(Duration::from_millis(500))),
+            Err(UioError::IrqShortRead)
+        ));
+
+        // Peer closed with nothing written: EOF is an error, not a count.
+        let (lib, peer) = socketpair();
+        drop(peer);
+        let irq = UioIrq::from_file(lib);
+        assert!(matches!(
+            irq.wait(Some(Duration::from_millis(500))),
+            Err(UioError::IrqShortRead | UioError::IrqPollEvent { .. })
+        ));
+    }
+
+    #[test]
+    fn irq_none_and_missing_irqcontrol_errors_map_to_typed_errors() {
+        let eio = std::io::Error::from_raw_os_error(libc::EIO);
+        assert!(matches!(map_irq_io_error(eio), UioError::IrqNotAvailable));
+        let enosys = std::io::Error::from_raw_os_error(libc::ENOSYS);
+        assert!(matches!(map_irq_io_error(enosys), UioError::IrqControlUnsupported));
+        let eof = std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
+        assert!(matches!(map_irq_io_error(eof), UioError::IrqShortRead));
+        let other = std::io::Error::from_raw_os_error(libc::EACCES);
+        match map_irq_io_error(other) {
+            UioError::Io(err) => assert_eq!(err.raw_os_error(), Some(libc::EACCES)),
+            err => panic!("expected preserved OS error, got {err:?}"),
+        }
+        assert!(UioError::IrqNotAvailable.to_string().contains("UIO_IRQ_NONE"));
+    }
+
+    #[test]
+    fn writing_to_a_closed_peer_is_an_error_not_a_panic() {
+        let (read_end, write_end) = pipe();
+        drop(read_end);
+        // Rust ignores SIGPIPE in test binaries, so the write returns EPIPE.
+        let irq = UioIrq::from_file(write_end);
+        match irq.enable() {
+            Err(UioError::Io(err)) => assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe),
+            other => panic!("expected EPIPE, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn facade_discovers_irq_device_by_name_and_rearms_before_wait() {
+        let fixture = Fixture::new("uio-irq-facade");
+        // Index 5 is deliberately not 0: the device is found by sysfs name.
+        let mut kernel = add_fifo_device(&fixture, 5, "irq-test", Some("3\n"));
+        super::Fixture::add_device(&fixture, 1, "other-device", &[], 0);
+        let hps = IngridHps::new(fixture.config());
+
+        // Pending event count queued before the wait; rearm writes after it.
+        kernel.write_all(&9u32.to_ne_bytes()).unwrap();
+        let result = hps
+            .uio_irq_wait("irq-test", Some(Duration::from_millis(500)), true)
+            .unwrap();
+        assert_eq!(result.device_name, "irq-test");
+        assert_eq!(result.index, 5);
+        assert_eq!(result.dev_path, fixture.dev_file(5).to_str().unwrap());
+        assert_eq!(result.count, 9);
+        assert!(result.rearmed);
+        assert_eq!(read_word(&mut kernel), 1u32.to_ne_bytes());
+        assert_nothing_pending(&mut kernel);
+
+        // Without rearm nothing is written; a timeout is a typed error.
+        kernel.write_all(&10u32.to_ne_bytes()).unwrap();
+        let result = hps
+            .uio_irq_wait("irq-test", Some(Duration::ZERO), false)
+            .unwrap();
+        assert_eq!(result.count, 10);
+        assert!(!result.rearmed);
+        assert_nothing_pending(&mut kernel);
+        assert!(matches!(
+            hps.uio_irq_wait("irq-test", Some(Duration::from_millis(20)), false),
+            Err(HpsError::Uio(UioError::IrqTimeout))
+        ));
+
+        let enabled = hps.uio_irq_enable("irq-test").unwrap();
+        assert!(enabled.enabled);
+        assert_eq!(read_word(&mut kernel), 1u32.to_ne_bytes());
+        let disabled = hps.uio_irq_disable("irq-test").unwrap();
+        assert!(!disabled.enabled);
+        assert_eq!(disabled.index, 5);
+        assert_eq!(read_word(&mut kernel), 0u32.to_ne_bytes());
+
+        // Handle-based composition through the IrqWaiter trait.
+        let waiter = hps.open_uio_irq("irq-test").unwrap();
+        fn wait_once(w: &impl IrqWaiter) -> u32 {
+            w.enable_irq().unwrap();
+            w.wait_irq(Some(Duration::from_millis(500))).unwrap()
+        }
+        kernel.write_all(&11u32.to_ne_bytes()).unwrap();
+        assert_eq!(wait_once(&waiter), 11);
+        assert_eq!(read_word(&mut kernel), 1u32.to_ne_bytes());
+
+        let info = hps.uio_irq_info("irq-test").unwrap();
+        assert_eq!(info.event_count, Some(3));
+        assert_eq!(info.irq_declared, None);
+        assert!(matches!(
+            hps.uio_irq_wait("missing", Some(Duration::ZERO), true),
+            Err(HpsError::Uio(UioError::DeviceNotFound))
+        ));
+    }
+
+    #[test]
+    fn irq_info_never_fails_discovery_on_irq_less_devices() {
+        let fixture = Fixture::new("uio-irq-info");
+        super::Fixture::add_device(&fixture, 0, "ghrd-bram", &[], 0);
+        super::Fixture::add_device(&fixture, 2, "ingrid-mbox", &[], 0);
+        let hps = IngridHps::new(fixture.config());
+
+        // No event attribute, no of_node: all metadata optional.
+        let info = hps.uio_irq_info("ghrd-bram").unwrap();
+        assert_eq!(info.event_count, None);
+        assert_eq!(info.irq_declared, None);
+
+        // An of_node without `interrupts` reports "not declared".
+        let dev_dir = fixture.sysfs_root.join("class/uio/uio2");
+        fs::write(dev_dir.join("event"), "0\n").unwrap();
+        fs::create_dir_all(dev_dir.join("device/of_node")).unwrap();
+        let info = hps.uio_irq_info("ingrid-mbox").unwrap();
+        assert_eq!(info.event_count, Some(0));
+        assert_eq!(info.irq_declared, Some(false));
+        fs::write(dev_dir.join("device/of_node/interrupts"), [0u8; 12]).unwrap();
+        assert_eq!(hps.uio_irq_info("ingrid-mbox").unwrap().irq_declared, Some(true));
+
+        fs::write(dev_dir.join("event"), "garbage\n").unwrap();
+        assert!(matches!(
+            hps.uio_irq_info("ingrid-mbox"),
+            Err(HpsError::Uio(UioError::MalformedData))
+        ));
+        // Existing discovery is unaffected.
+        assert_eq!(hps.uio_devices().unwrap().len(), 2);
+    }
+}

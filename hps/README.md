@@ -22,9 +22,11 @@ Files:
     record, RESULT evidence area, bounded handoff wait. Composable with the
     mailbox but not coupled to it.
   - `src/protocol/boot.rs` — docs/19 §6.5 ordering as one reusable call.
-  - `src/linux/` — private Linux adapters: UIO discovery/mmap, temporary
+  - `src/linux/` — private Linux adapters: UIO discovery/mmap and interrupt
+    control/wait, temporary
     `/dev/mem` GHRD bridge/reset primitives, and read-only FPGA manager/configfs
     overlay detection. They are not exposed directly to CLI callers.
+  - `src/irq.rs` — `IrqWaiter` event-source trait and typed UIO IRQ results.
 - `hps/cli/src/main.rs` — thin `ingrid-hps` client using `clap` for arguments
   and `tracing` for diagnostics.
 - Built executable: `build/hps/ingrid-hps` (ARM Cortex-A9, static ARM EABI5).
@@ -46,8 +48,8 @@ The library owns the Ingrid HPS/FPGA boundary API:
   facts from repository evidence);
 - composable protocols `Mailbox`, `Bram`, `BootOptions`, `boot_execute`;
 - `IngridHps` facade returning typed results for UIO, BRAM playground,
-  mailbox status/info, boot run, GHRD bridge/LED/core controls, and FPGA
-  manager/overlay inspection.
+  mailbox status/info, boot run, GHRD bridge/LED/core controls, FPGA
+  manager/overlay inspection, and UIO interrupt control/wait.
 
 Linux UIO, `/dev/mem`, FPGA manager/configfs overlay, bridge controls and
 resets are implemented behind these APIs. The CLI is the first thin client:
@@ -59,6 +61,10 @@ it parses options, calls the library and prints typed results.
 ingrid-hps [--sysfs-root PATH] [--dev-root PATH] uio list
 ingrid-hps ... uio show --device NAME
 ingrid-hps ... uio plan --device NAME --map INDEX
+ingrid-hps ... uio irq-info --device NAME
+ingrid-hps ... uio irq-wait --device NAME [--timeout MS] [--rearm]
+ingrid-hps ... uio irq-enable --device NAME
+ingrid-hps ... uio irq-disable --device NAME
 ingrid-hps ... bram info [--device NAME] [--map INDEX]
 ingrid-hps ... bram read --offset OFFSET [--width 8|16|32|64] [--count N]
 ingrid-hps ... bram write --offset OFFSET --value VALUE [--width 8|16|32|64]
@@ -90,6 +96,46 @@ real mandatory deadline and sequence match; surface sticky OVERRUN/ACK_ERROR.
 All accesses go through bounded volatile MMIO; mapping is `MAP_SHARED`,
 device memory is non-cached via the kernel UIO `pgprot_noncached` path, and
 the library adds explicit memory barriers.
+
+## UIO interrupts behind the API
+
+The library implements the Linux UIO (`uio_pdrv_genirq`) userspace interrupt
+contract privately in `src/linux/uio.rs`:
+
+- `IngridHps::uio_irq_enable(device)` / `uio_irq_disable(device)` write a
+  host-endian 4-byte `1u32` / `0u32` to `/dev/uioN` (`irqcontrol`).
+  `uio_pdrv_genirq` masks the line in its handler, so userspace re-enables
+  it after each event.
+- `IngridHps::uio_irq_wait(device, timeout, rearm_before_wait)` opens the
+  node, optionally re-arms on the same file, then `poll(POLLIN)`s with a
+  monotonic deadline (`EINTR` does not extend it; `Some(Duration::ZERO)` is a
+  non-blocking check; `None` waits indefinitely) and reads exactly 4 bytes:
+  the native-endian cumulative interrupt count. It returns
+  `UioIrqWaitResult { device_name, index, dev_path, count, rearmed }`. A
+  freshly opened node only reports events after the open, so use
+  `--rearm` (or a held handle) for one-shot waits.
+- `IngridHps::uio_irq_info(device)` reports optional sysfs metadata
+  (`/sys/class/uio/uioN/event`, and whether `device/of_node` declares
+  `interrupts`), never failing on IRQ-less devices.
+- `IngridHps::open_uio_irq(device)` returns an opaque `UioIrq` handle
+  implementing the `IrqWaiter` trait; `UioIrq::from_file(File)` wraps any
+  stream for tests/composition. No raw file descriptor leaves the library.
+
+Typed errors: `UioError::IrqTimeout` (CLI exit code 2), `IrqNotAvailable`
+(kernel `EIO`: node has `UIO_IRQ_NONE`), `IrqControlUnsupported` (`ENOSYS`),
+`IrqPollEvent { revents }` (`POLLERR`/`POLLHUP`/`POLLNVAL`), `IrqShortRead`
+(EOF before 4 bytes), and preserved OS errors in `UioError::Io`.
+
+Hardware status: neither `ghrd-bram` nor `ingrid-mbox` has an HPS interrupt
+(`f2h_irq0`) wired in `soc_system.qsys` or an `interrupts` property in the
+DTB, so on the current board image IRQ commands are expected to report
+`IrqNotAvailable`. `qsys-hps-revision-1` stays blocked; no IRQ number, DT
+property, or kernel patch is invented. `Mailbox::wait_result` keeps polling
+as the only wait mode; once an HPS IRQ is confirmed and wired, an IRQ-assisted
+wait can block on an `IrqWaiter` with the remaining deadline and then run the
+same status/sequence checks (see its doc comment). Real DE10-Nano interrupt
+delivery is **unverified**: coverage is pipe/socketpair/FIFO fixture tests
+only.
 
 ## Build and verification
 
@@ -164,11 +210,13 @@ command, SSH, networking, or hardware load is added in this migration.
 - Automated coverage: `cargo test --workspace --locked` runs the library's
   hardware-independent behavioral tests (UIO fixtures, temp-file mmap, MMIO
   bounds/ordering, BRAM staging/handoff/result, mailbox sequencing/errors,
-  boot ordering, GHRD helpers, FPGA-manager reporting). Fixture tests are not
-  hardware.
+  boot ordering, GHRD helpers, FPGA-manager reporting, UIO interrupt
+  enable/disable/wait/timeout/hangup via pipe, socketpair and FIFO stand-ins).
+  Fixture tests are not hardware.
 - Not verified: live `/sys/class/uio` bindings, real `/dev/mem` bridge/LED
   transactions, mailbox doorbell IRQ delivery, core boot/result/handoff on
   the DE10-Nano. Those remain explicit manual board steps.
-- Interrupt waits/source rearm (F2H IRQ + DT) remain extension points; the
-  mailbox polling contract and protocol are preserved.
+- Interrupt waits/source rearm are implemented as UIO library primitives and
+  CLI commands (fixture-tested only); F2H IRQ + DT wiring remains blocked and
+  the mailbox polling contract and protocol are preserved.
 - No SD-card writes, FPGA programming, SSH, or networking were added.

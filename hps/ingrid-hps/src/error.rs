@@ -43,7 +43,37 @@ pub enum UioError {
     PathTooLong,
     MapWindowMismatch,
     GhrdBramRangeMismatch,
+    /// The interrupt wait deadline expired before an event arrived.
+    IrqTimeout,
+    /// The UIO node has no interrupt (`UIO_IRQ_NONE`): the kernel returned
+    /// `EIO` from an IRQ read/write/poll.
+    IrqNotAvailable,
+    /// The UIO driver has no `irqcontrol` hook (`ENOSYS` on write).
+    IrqControlUnsupported,
+    /// `poll()` reported `POLLERR`/`POLLHUP`/`POLLNVAL` without readable data.
+    IrqPollEvent { revents: i16 },
+    /// EOF before the 4-byte interrupt count was read.
+    IrqShortRead,
+    /// The 4-byte irqcontrol value could not be written completely.
+    IrqShortWrite,
     Io(io::Error),
+}
+
+fn poll_event_names(revents: i16) -> String {
+    let mut names = Vec::new();
+    if revents & libc::POLLERR != 0 {
+        names.push("POLLERR");
+    }
+    if revents & libc::POLLHUP != 0 {
+        names.push("POLLHUP");
+    }
+    if revents & libc::POLLNVAL != 0 {
+        names.push("POLLNVAL");
+    }
+    if names.is_empty() {
+        names.push("none");
+    }
+    names.join("|")
 }
 
 impl fmt::Display for UioError {
@@ -72,6 +102,25 @@ impl fmt::Display for UioError {
             UioError::GhrdBramRangeMismatch => f.write_str(
                 "map does not match the reviewed GHRD BRAM window 0xff220000..0xff23ffff (131072 bytes)",
             ),
+            UioError::IrqTimeout => f.write_str("timed out waiting for a UIO interrupt"),
+            UioError::IrqNotAvailable => f.write_str(
+                "UIO device has no interrupt attached (UIO_IRQ_NONE; kernel returned EIO)",
+            ),
+            UioError::IrqControlUnsupported => {
+                f.write_str("UIO driver does not support irqcontrol writes (ENOSYS)")
+            }
+            UioError::IrqPollEvent { revents } => write!(
+                f,
+                "UIO interrupt poll reported {} (revents 0x{:x})",
+                poll_event_names(*revents),
+                revents
+            ),
+            UioError::IrqShortRead => {
+                f.write_str("UIO interrupt read ended before the 4-byte event count")
+            }
+            UioError::IrqShortWrite => {
+                f.write_str("UIO irqcontrol write did not accept all 4 bytes")
+            }
             UioError::Io(err) => write!(f, "{err}"),
         }
     }
@@ -173,6 +222,14 @@ impl From<UioError> for MailboxError {
             UioError::MapWindowMismatch => MailboxError::MapWindowMismatch,
             UioError::GhrdBramRangeMismatch => MailboxError::GhrdBramRangeMismatch,
             UioError::Io(err) => MailboxError::Io(err),
+            // Interrupt errors are not produced by mailbox open/mapping; keep
+            // their message if one is ever routed here.
+            irq @ (UioError::IrqTimeout
+            | UioError::IrqNotAvailable
+            | UioError::IrqControlUnsupported
+            | UioError::IrqPollEvent { .. }
+            | UioError::IrqShortRead
+            | UioError::IrqShortWrite) => MailboxError::Io(io::Error::other(irq.to_string())),
         }
     }
 }

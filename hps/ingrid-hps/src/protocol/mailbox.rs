@@ -394,6 +394,15 @@ impl Mailbox {
     /// ACK_ERROR diagnostics are surfaced as errors; an expired deadline is
     /// Timeout; a result for another sequence is StaleResult only when no
     /// matching request remains pending.
+    ///
+    /// Polling is the default and only wait mode: no HPS interrupt
+    /// (`f2h_irq0`) is wired for `ingrid-mbox` in QSys or the DTB yet. Once
+    /// one is confirmed, an IRQ-assisted wait can take a
+    /// [`crate::irq::IrqWaiter`] (e.g. from `IngridHps::open_uio_irq`), re-arm
+    /// it, block in `wait_irq` with the remaining deadline instead of
+    /// sleeping, and then run the same status/sequence checks below, so the
+    /// register protocol stays authoritative and IRQ-less devices keep
+    /// polling.
     pub fn wait_result(&self, seq: u64, timeout_ms: u64) -> Result<CoreStatus, WaitError> {
         if seq > u32::MAX as u64 {
             return Err(WaitError::SequenceOutOfRange);
