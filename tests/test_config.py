@@ -273,7 +273,8 @@ class TestProject:
         cfg = load_project(REPO_ROOT).rv64_bringup
         assert cfg.march == "rv64i"
         assert cfg.mabi == "lp64"
-        assert cfg.source == Path("sw/rv64-bringup/program.S")
+        assert cfg.target == "riscv64-freestanding"
+        assert cfg.source == Path("sw/rv64-bringup/bringup.zig")
         assert (REPO_ROOT / str(cfg.source)).is_file()
         assert (REPO_ROOT / str(cfg.linker_script)).is_file()
         assert cfg.elf == Path("build/sw/rv64-bringup/program.elf")

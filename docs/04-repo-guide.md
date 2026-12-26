@@ -38,8 +38,8 @@ build/                   generated build.ninja + stamps/logs + build/spade.sv
 Bender.yml               ordered HDL source sets; Bender.lock pins HDL dependencies
 quartus/                 headless Quartus project scripts + ported SDC/pins
 platform/                Platform Designer (Qsys) HPS Tcl skeleton
-sw/                      bare-metal RISC-V software (hello) + bin2hex tool
-toolchain/               vendored xPack RISC-V gcc; downloads dir; container recipes
+sw/                      Zig soft-core firmware tree (library + apps) + tools
+toolchain/               Zig firmware + legacy xPack RISC-V GCC; Rust HPS install scripts; container recipes
 docs/                    this documentation set (docs/01 records the removed
                          old-project archive as an audit)
 ```

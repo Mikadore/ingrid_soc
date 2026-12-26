@@ -336,17 +336,17 @@ def _firmware(
     )
     emit_image(
         project.bootloader,
-        "bootloader",
+        ALIAS_BOOTLOADER,
         "RV64I Zig HPS bootloader (ELF/dis/binary/map/audit + Quartus init HEX)",
     )
     emit_image(
         project.payload,
-        "payload",
+        ALIAS_PAYLOAD,
         "RV64I Zig example payload (ELF/dis/binary/map/audit + HEX)",
     )
     emit_image(
         project.uart_payload,
-        "uart-payload",
+        ALIAS_UART_PAYLOAD,
         "Zig fabric-UART demo payload (ELF/dis/binary/map/audit)",
     )
     return edges, aliases, results
@@ -994,6 +994,7 @@ def _tests(
     python = inv.resolve(ToolId.PYTHON)
     bender = inv.resolve(ToolId.BENDER)
     swim = inv.resolve(ToolId.SWIM)
+    zig = inv.resolve(ToolId.ZIG)
     assert python.path is not None
     py = str(python.path)
     runner_src = project.root / "pybuild" / "sim" / "runner.py"
@@ -2205,8 +2206,6 @@ _RULES: tuple[NinjaRule, ...] = (
     NinjaRule("BIN2HEX", "$$readmemh image $out"),
     NinjaRule("CARGO_BUILD", "cargo cross-build $out"),
     NinjaRule("CARGO_CHECK", "cargo compile check $out"),
-    NinjaRule("ZIG_BUILD_EXE", "zig cross-build $out"),
-    NinjaRule("ZIG_TEST", "zig firmware compile check $out"),
     NinjaRule("VERILATOR_LINT", "verilator lint $out"),
     NinjaRule("QUARTUS_PROJECT", "quartus_sh project $out"),
     NinjaRule("QUARTUS_COMPILE", "quartus_sh --flow compile [pool: quartus]"),

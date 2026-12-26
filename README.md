@@ -30,10 +30,11 @@ Terasic DE10-Nano (Cyclone V SoC, 5CSEBA6U23I7).
   peripheral, the bootloader/handoff contract, the reusable Rust HPS boundary
   library/CLI, and the first board bring-up results.
 - [Bare-metal Rust payload bring-up](docs/22-rust-payload-bringup.md)
-  documents the greenfield `sw/rust-payload/` target/toolchain setup
+  records the pre-migration `sw/rust-payload/` target/toolchain setup
   (custom RV64I-only target, pinned nightly + `rust-src`, `build-std`,
   final-instruction audit), startup/linker/panic/memory-init behavior,
-  simulation evidence, and UART console integration.
+  simulation evidence, and UART console integration; the current Zig firmware
+  tree supersedes it (docs/26).
 - [Fabric Avalon-MM UART and combined IRQ contract](docs/23-uart.md)
   documents the non-16550 register map/FIFOs/fixed baud, the QSys UART
   component and 50→40 MHz IRQ clock-crosser integration, the combined
@@ -42,6 +43,12 @@ Terasic DE10-Nano (Cyclone V SoC, 5CSEBA6U23I7).
 - [M-mode Fmax analysis](docs/24-m-mode-fmax.md) records the historical
   post-fit comparison of the M-mode trap/interrupt MVP, the critical-path
   change into CSR trap capture, and the separate 50 MHz-constrained build.
+- [HPS/firmware migration baseline](docs/25-hps-firmware-migration-baseline.md)
+  records the agreed repository conflict resolution, frozen hardware contract,
+  and ownership boundaries.
+- [Zig soft-core firmware tree](docs/26-zig-firmware-tree.md) documents the
+  migrated Zig firmware library/apps, Ninja build path, ISA audits, and
+  validation scope.
 - [HPS userspace component](hps/README.md) documents the Rust boundary
   library/CLI, modular mailbox/boot protocols, GHRD shared BRAM binding, and
   manual board-test steps; Zig soft-core firmware lives under `sw/` and is
@@ -64,7 +71,7 @@ uv run ingrid build spade              # Swim -> generated SystemVerilog under b
 uv run ingrid test spade --sim verilator  # Cocotb against the generated inactive slot shell
 uv run ingrid test smoke --sim questa  # cocotb tests under Questa (license-gated)
 uv run ingrid test hps                 # Rust HPS workspace compile check
-uv run ingrid build firmware           # RV32 bare-metal hello
+uv run ingrid build firmware           # Zig soft-core firmware images
 uv run ingrid build hps                # Rust HPS library/CLI cross-build (ARM Cortex-A9)
 ```
 Requirements: `uv`, `ninja`, `verilator`, `qemu-system-riscv32`, and Rust
@@ -89,8 +96,9 @@ bootloader from the shared BRAM, waits in WFI, validates an HPS-submitted
 BOOT request through the `ingrid_mailbox` doorbell, and transfers to the
 payload (docs/19/20). The Zig soft-core firmware and Rust HPS boundary library/CLI
 build remain separate workflows (Zig stays outside Cargo); see
-[the RV64 architecture notes](docs/07-rv64-architecture.md) and
-[the migration baseline](docs/25-hps-firmware-migration-baseline.md).
+[the RV64 architecture notes](docs/07-rv64-architecture.md),
+[the migration baseline](docs/25-hps-firmware-migration-baseline.md), and
+[the Zig firmware tree](docs/26-zig-firmware-tree.md).
 
 ## Vendor flow (one manual download required)
 

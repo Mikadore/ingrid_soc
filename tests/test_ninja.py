@@ -123,65 +123,59 @@ class TestGeneration:
         )
         assert "ghrd-archive-sv" not in soc_alias
 
-    def test_rv64_bringup_program_edges_and_firmware_alias(
+    def test_rv64_bringup_zig_edges_and_firmware_alias(
         self, fake_repo: Path, tool_env
     ) -> None:
         project = load_project(fake_repo)
         result = graph_gen.generate(project, _inv(fake_repo, tool_env))
         content = result.content
-        assert (
-            "build build/sw/rv64-bringup/program.elf build/sw/rv64-bringup/program.map: RV64_LINK"
-            in content
-        )
-        assert "-march=rv64i -mabi=lp64" in content
-        assert "-Wl,--no-relax" in content
-        assert "build/sw/rv64-bringup/program.dis: RV64_OBJDUMP" in content
-        assert "build/sw/rv64-bringup/program.bin: RV64_OBJCOPY" in content
+        assert "build build/sw/rv64-bringup/program.elf: ZIG_IMAGE" in content
+        assert "riscv64-freestanding" in content
+        assert "baseline_rv64-c-m-a-f-d-zaamo-zalrsc-zca-zmmul" in content
+        assert "build build/sw/rv64-bringup/program.dis build/sw/rv64-bringup/program.map: ELF_VIEWS build/sw/rv64-bringup/program.elf" in content
+        assert "build build/sw/rv64-bringup/program.bin: ZIG_OBJCOPY build/sw/rv64-bringup/program.elf" in content
+        assert "build build/sw/rv64-bringup/program.audit.txt: RV64_AUDIT" in content
         fw_line = next(
             ln for ln in content.splitlines() if ln.startswith("build firmware: phony")
         )
         assert "build/sw/rv64-bringup/program.bin" in fw_line
         assert result.targets["rv64-bringup"].ready
 
-    def test_rust_payload_edges_and_firmware_alias(
+    def test_uart_payload_zig_edges_and_firmware_alias(
         self, fake_repo: Path, tool_env
     ) -> None:
         project = load_project(fake_repo)
         result = graph_gen.generate(project, _inv(fake_repo, tool_env))
         content = result.content
-        assert (
-            "build build/sw/rust-payload/ingrid-payload.elf "
-            "build/sw/rust-payload/ingrid-payload.map: RUST_BUILD"
-            in content
-        )
-        assert "cargo +nightly-2026-12-24 build --release --locked --offline" in content
-        assert "-Zjson-target-spec" in content
-        assert "-Z build-std=core" in content
-        assert "-Z build-std-features=compiler-builtins-mem" in content
-        assert "--no-relax" in content
-        assert "sw/rust-payload/targets/riscv64i-ingrid-none-elf.json" in content
-        assert "build/sw/rust-payload/ingrid-payload.dis: RV64_OBJDUMP" in content
-        assert "build/sw/rust-payload/ingrid-payload.bin: RV64_OBJCOPY" in content
-        assert "build/sw/rust-payload/ingrid-payload.audit.txt: RV64_AUDIT" in content
-        assert result.targets["rust-payload"].ready
+        assert "build build/sw/uart-payload/uart-payload.elf: ZIG_IMAGE" in content
+        assert "riscv64-freestanding" in content
+        assert "--dep firmware" in content
+        assert "-Mroot=sw/uart-payload/uart-payload.zig" in content
+        assert "-Mfirmware=sw/zig/firmware.zig" in content
+        assert "-Mplatform=build/generated/ingrid_platform.zig" in content
+        assert "build build/sw/uart-payload/uart-payload.audit.txt: RV64_AUDIT" in content
+        assert "build/sw/uart-payload/uart-payload.hex" not in content
+        assert "RUST_BUILD" not in content
+        assert result.targets["uart-payload"].ready
         fw_line = next(
             ln for ln in content.splitlines() if ln.startswith("build firmware: phony")
         )
-        assert "build/sw/rust-payload/ingrid-payload.audit.txt" in fw_line
-        assert "build/sw/rust-payload/ingrid-payload.bin" in fw_line
+        assert "build/sw/uart-payload/uart-payload.bin" in fw_line
+        assert "build/sw/uart-payload/uart-payload.audit.txt" in fw_line
 
-    def test_missing_cargo_blocks_rust_payload_target(
-        self, fake_repo: Path, tool_env, fake_bin
+    def test_missing_zig_blocks_firmware_targets(
+        self, fake_repo: Path, tool_env
     ) -> None:
-        (fake_bin / "cargo").unlink()
+        (fake_repo / "toolchain" / "zig-0.17.1" / "zig").unlink()
         project = load_project(fake_repo)
         result = graph_gen.generate(project, _inv(fake_repo, tool_env))
-        target = result.targets["rust-payload"]
+        target = result.targets["uart-payload"]
         assert not target.ready
-        assert any(b.kind is BlockerKind.MISSING_TOOL and "Cargo" in b.message
+        assert any(b.kind is BlockerKind.MISSING_TOOL and "Zig" in b.message
                    for b in target.blockers)
-        assert "build/sw/rust-payload/ingrid-payload.elf" not in result.content
-        assert "rust-payload: phony" not in result.content
+        assert "build build/sw/uart-payload/uart-payload.elf: ZIG_IMAGE" not in result.content
+        assert "uart-payload: phony" not in result.content
+        assert "firmware: phony" not in result.content
 
     def test_quartus_uses_a_generated_flattened_spade_copy(
         self, fake_repo: Path, tool_env
@@ -560,7 +554,8 @@ class TestRealNinjaParsesIt:
             env={**env},
         )
         assert proc.returncode == 0, proc.stderr
-        assert "riscv-none-elf-gcc" in proc.stdout
+        assert "zig build-exe" in proc.stdout
+        assert "riscv64-freestanding" in proc.stdout
 
     def test_hps_build_and_test_track_rust_sources(self, fake_repo: Path, tool_env) -> None:
         project = load_project(fake_repo)

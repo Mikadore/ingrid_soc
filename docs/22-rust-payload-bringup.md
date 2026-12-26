@@ -37,7 +37,8 @@ wired into the Python/Ninja build graph as the `rust-payload` firmware target
   real bootloader and the staged Rust binary (prefills non-image payload RAM
   with `0xAA` to prove startup clears `.bss`, checks handoff/result evidence,
   advancing counter, and preserved `sp = 0x4000`).
-- Host tests in `tests/test_rust_payload.py` plus graph/map/fixture updates.
+- Host tests in the pre-migration `tests/test_rust_payload.py` plus graph/map/
+  fixture updates (the test module now lives as `tests/test_zig_firmware.py`).
 
 The original Rust bring-up did not change the bootloader, boot handoff,
 memory map, HPS Zig loader, or UART; the subsequent UART integration adds the
