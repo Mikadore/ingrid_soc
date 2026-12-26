@@ -1,14 +1,14 @@
-"""Vertical-slice simulation of the committed Rust RV64I payload.
+"""Vertical-slice simulation of the committed Zig UART demo payload.
 
 DUT: ``ingrid_boot_slice_sim`` (bootloader is embedded as usual; the HPS
-stages the linked Rust payload ``build/sw/rust-payload/ingrid-payload.bin``).
+stages the linked Zig UART payload ``build/sw/uart-payload/uart-payload.bin``).
 Reuses the boot-slice bench/responder from ``test_ingrid_boot_slice.py`` so
 the modeled RAM/mailbox/crossing contract is identical; only the staged
 payload image differs.
 
 The bench prefills payload memory after the staged image (including the
 payload's .bss range) with 0xAA before releasing the core. A successful run
-proves the Rust startup cleared .bss (the counter must start near zero, not
+proves the Zig startup cleared .bss (the counter must start near zero, not
 at the prefilled sentinel), preserved the handoff stack pointer, published
 the RESULT magic, and keeps advancing the counter.
 """
@@ -55,8 +55,8 @@ async def _capture_uart_bytes(dut, count: int) -> bytes:
     return bytes(received)
 
 
-def _rust_payload_bytes() -> bytes:
-    return (REPO_ROOT / "build/sw/rust-payload/ingrid-payload.bin").read_bytes()
+def _uart_payload_bytes() -> bytes:
+    return (REPO_ROOT / "build/sw/uart-payload/uart-payload.bin").read_bytes()
 
 
 async def _drive_uart_rx(dut, byte: int) -> None:
@@ -71,13 +71,13 @@ async def _drive_uart_rx(dut, byte: int) -> None:
     await Timer(BIT_PERIOD_NS, unit="ns")
 
 
-async def _rust_boot_slice(dut) -> tuple[BootSliceBench, bytes]:
-    payload = _rust_payload_bytes()
+async def _uart_boot_slice(dut) -> tuple[BootSliceBench, bytes]:
+    payload = _uart_payload_bytes()
     bench = BootSliceBench(dut)
     bench.load_images(payload_bytes=payload)
     await bench.reset()
     # Stale non-zero RAM after the staged image must be cleared by startup's
-    # .bss loop; this includes the Rust payload's BSS counter.
+    # .bss loop; this includes the UART payload's .bss counter.
     bench.responder.mem.data[PAYLOAD_BASE + len(payload):PAYLOAD_END] = b"\xaa" * (
         PAYLOAD_END - PAYLOAD_BASE - len(payload)
     )
@@ -85,8 +85,8 @@ async def _rust_boot_slice(dut) -> tuple[BootSliceBench, bytes]:
 
 
 @cocotb.test()
-async def rust_payload_boots_clears_bss_and_advances_counter(dut):
-    bench, payload = await _rust_boot_slice(dut)
+async def uart_payload_boots_clears_bss_and_advances_counter(dut):
+    bench, payload = await _uart_boot_slice(dut)
     banner_task = cocotb.start_soon(
         _capture_uart_bytes(dut, len(EXPECTED_UART_BANNER))
     )
@@ -135,7 +135,7 @@ async def rust_payload_boots_clears_bss_and_advances_counter(dut):
             break
         await RisingEdge(dut.clk50)
     assert 0 < counter_1 < 0x10000, (
-        "Rust payload counter started at an uninitialized .bss value: "
+        "UART payload counter started at an uninitialized .bss value: "
         f"{counter_1:#x}"
     )
     for _ in range(400):
@@ -144,10 +144,10 @@ async def rust_payload_boots_clears_bss_and_advances_counter(dut):
         RESULT["base"] + RESULT["fields"]["COUNTER"]
     )
     assert counter_2 > counter_1, (
-        f"Rust payload counter did not advance ({counter_1:#x} -> {counter_2:#x})"
+        f"UART payload counter did not advance ({counter_1:#x} -> {counter_2:#x})"
     )
     assert counter_2 < 0x10000, (
-        f"Rust payload counter left the cleared range: {counter_2:#x}"
+        f"UART payload counter left the cleared range: {counter_2:#x}"
     )
 
     # The inherited handoff stack pointer is still BOOT_STACK_TOP.
@@ -168,8 +168,8 @@ async def rust_payload_boots_clears_bss_and_advances_counter(dut):
     try:
         echo = await with_timeout(echo_task, 2_000_000, "ns")
     except TimeoutError:
-        raise AssertionError("Rust RX IRQ handler did not echo the received byte")
-    assert echo == bytes([rx_byte]), f"Rust RX echo mismatch: {echo!r}"
+        raise AssertionError("Zig UART RX IRQ handler did not echo the received byte")
+    assert echo == bytes([rx_byte]), f"Zig UART RX echo mismatch: {echo!r}"
 
     # A payload cannot jump back into the bootloader after replacing mtvec.
     # A new HPS boot doorbell must therefore publish an explicit rejection

@@ -1,30 +1,25 @@
-/* sw/hello/link.ld -- RAM at 0x80000000 (QEMU virt DRAM; also the canonical
- * start for FPGA BRAM images loaded by the HPS). */
+/* sw/hello/link.ld -- Zig RV32I smoke image at 0x80000000 (QEMU virt RAM).
+ *
+ * _start is in .text.entry at 0x80000000 (byte 0 of the raw image); the
+ * 64 MiB RAM stack top is 0x84000000. QEMU loads this ELF directly with
+ * `-kernel`, while sw/tools/bin2hex.py renders the readmemh view at base
+ * 0x80000000.
+ */
 OUTPUT_ARCH(riscv)
 ENTRY(_start)
 
-MEMORY
-{
-    RAM (rwx) : ORIGIN = 0x80000000, LENGTH = 64M
-}
-
 SECTIONS
 {
-    .text : {
-        KEEP(*(.text.start))
-        *(.text*)
-    } > RAM
+    .text.entry 0x80000000 : { KEEP(*(.text.entry)) }
+    .text : { *(.text) *(.text.*) }
+    .rodata : { *(.rodata) *(.rodata.*) *(.srodata) *(.srodata.*) }
+    .data : { *(.data) *(.data.*) *(.sdata) *(.sdata.*) }
+    .bss (NOLOAD) : { *(.bss) *(.bss.*) *(.sbss) *(.sbss.*) *(COMMON) }
+    _stack_top = 0x84000000;
 
-    .rodata : { *(.rodata*) *(.srodata*) } > RAM
-
-    .data : { *(.data*) *(.sdata*) } > RAM
-
-    .bss (NOLOAD) : {
-        __bss_start = .;
-        *(.bss*) *(.sbss*) *(COMMON)
-        __bss_end = .;
-    } > RAM
-
-    . = ALIGN(16);
-    __stack_top = ORIGIN(RAM) + LENGTH(RAM);
+    /DISCARD/ : {
+        *(.eh_frame*)
+        *(.comment*)
+        *(.note*)
+    }
 }
