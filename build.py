@@ -759,6 +759,9 @@ def project(root: Path) -> ProjectConfig:
                 _P("build/sw/bootloader/bootloader.bin"),
                 _P("build/generated/ingrid_platform.json"),
             )),
+            ("test_spade_clint", (
+                _P("build/generated/ingrid_platform.json"),
+            )),
             ("test_ingrid_clint_irq", (
                 _P("build/sw/bootloader/bootloader.bin"),
                 _P("build/generated/ingrid_platform.json"),

@@ -7,13 +7,19 @@ MSIP bit-0 masking, reserved offsets, and synchronous level interrupts.
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import cocotb
 from cocotb.clock import Clock
 from cocotb.triggers import RisingEdge, Timer
 
-REG_MSIP = 0x00
-REG_MTIME = 0x08
-REG_MTIMECMP = 0x10
+REPO_ROOT = Path(__file__).resolve().parents[2]
+PLATFORM = json.loads((REPO_ROOT / "build/generated/ingrid_platform.json").read_text())
+CLINT_REGS = PLATFORM["clint"]["registers"]
+REG_MSIP = CLINT_REGS["MSIP"]
+REG_MTIME = CLINT_REGS["MTIME"]
+REG_MTIMECMP = CLINT_REGS["MTIMECMP"]
 MAX_U64 = (1 << 64) - 1
 
 
@@ -31,17 +37,20 @@ async def step(dut, cycles: int = 1) -> None:
 async def reset_dut(dut) -> None:
     dut.clk.value = 0
     dut.rst.value = 1
-    dut.s_address.value = 0
-    dut.s_read.value = 0
+    dut.s_address.value = REG_MTIME
+    dut.s_read.value = 1
     dut.s_write.value = 0
     dut.s_writedata.value = 0
-    dut.s_byteenable.value = 0
+    dut.s_byteenable.value = 0xFF
     start_clock(dut)
     await step(dut, 2)
+    # Reads during reset must stall (waitrequest=1) and never assert readdatavalid.
     assert int(dut.s_waitrequest.value) == 1
     assert int(dut.s_readdatavalid.value) == 0
     assert int(dut.irq_software.value) == 0
     assert int(dut.irq_timer.value) == 0
+    dut.s_read.value = 0
+    dut.s_byteenable.value = 0
     dut.rst.value = 0
     await Timer(1, unit="ns")
     assert int(dut.s_waitrequest.value) == 0
@@ -164,6 +173,24 @@ async def mtime_mtimecmp_byte_enables_unsigned_compare_and_reset(dut):
     await avm_write(dut, REG_MTIMECMP, 0x000000007FFFFFFF, byteenable=0x0F)
     await avm_write(dut, REG_MTIMECMP, 0x8000000000000000, byteenable=0xF0)
     assert await avm_read(dut, REG_MTIMECMP) == 0x800000007FFFFFFF
+
+    # Zero-byteenable writes leave MTIMECMP unchanged and let MTIME keep counting.
+    await avm_write(dut, REG_MTIMECMP, 0, byteenable=0x00)
+    assert await avm_read(dut, REG_MTIMECMP) == 0x800000007FFFFFFF
+    await avm_write(dut, REG_MTIME, 500)
+    await avm_write(dut, REG_MTIME, 0, byteenable=0x00)
+    assert await avm_read(dut, REG_MTIME) == 501
+
+    # Partial byte-enabled write to MTIME preserves unwritten lanes (and takes
+    # priority over +1 on that write edge).
+    await avm_write(dut, REG_MTIME, 0x1122334455667788)
+    await avm_write(dut, REG_MTIME, 0x00000000AABBCCDD, byteenable=0x0F)
+    assert await avm_read(dut, REG_MTIME) == 0x11223344AABBCCDD
+
+    # MTIME wraps cleanly from 2^64-1 to 0.
+    await avm_write(dut, REG_MTIME, MAX_U64)
+    assert await avm_read(dut, REG_MTIME) == MAX_U64
+    assert await avm_read(dut, REG_MTIME) == 0
 
     # Unsigned comparison: 0x7FFF_FFFF_FFFF_FFFF < 0x8000_0000_7FFF_FFFF (no IRQ),
     # while 0x8000_0000_7FFF_FFFF >= 0x8000_0000_7FFF_FFFF (IRQ asserts).

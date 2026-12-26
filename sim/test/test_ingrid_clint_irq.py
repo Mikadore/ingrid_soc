@@ -85,6 +85,9 @@ def _build_program() -> bytes:
       +0x30: cause[3] (expected CAUSE_MTIP -- timer delivered second)
       +0x38: post-service mip snapshot after final trap (expected 0)
       +0x40: DONE_MAGIC
+      +0x48: t_before_wfi (MTIME captured before scheduling timer + WFI)
+      +0x50: scheduled_mtimecmp (t_before_wfi + 200)
+      +0x58: t_in_timer_handler (MTIME read inside the first timer trap handler)
     """
     main: list[int] = []
     # x5 = CLINT_BASE (0x20200), x15 = LOG_BASE (0x4100), x16 = trap_count (0)
@@ -109,9 +112,12 @@ def _build_program() -> bytes:
     main.append(_addi(0x88, 0, 9))
     main.append(csrrs(0, 0x304, 9))
 
-    # 2. Schedule MTIMECMP = mtime + 40, enable mstatus.MIE, WFI for timer IRQ.
+    # 2. Schedule MTIMECMP = mtime + 200 (large enough that WFI genuinely waits
+    #    for MTIME to advance), enable mstatus.MIE, and execute WFI.
     main.append(_ld(0x08, 5, 7))
-    main.append(_addi(40, 7, 7))
+    main.append(_sd(0x48, 7, 15))     # log t_before_wfi
+    main.append(_addi(200, 7, 7))
+    main.append(_sd(0x50, 7, 15))     # log scheduled_mtimecmp
     main.append(_sd(0x10, 7, 5))
     main.append(_addi(8, 0, 9))
     main.append(csrrs(0, 0x300, 9))
@@ -142,8 +148,7 @@ def _build_program() -> bytes:
     main.append(_sd(0x10, 16, 15))
     main.append(csrrs(11, 0x344, 0))  # mip
     main.append(_sd(0x38, 11, 15))
-    # Load DONE_MAGIC = 0x434C494E544F4B21 using 32-bit halves (or simple sentinel).
-    # Keep it compact: write 0x00000000434C494E in low 32 bits? Better: load exact 64-bit.
+    # Load exact 64-bit DONE_MAGIC (0x434C494E544F4B21) and store at +0x40.
     main.append(lui(12, 0x434C5))     # 0x434C5000
     main.append(_addi(-0x6B2, 12, 12))  # 0x434C494E
     main.append(i_type(32, 12, 1, 12, 0x13))  # slli x12, x12, 32 -> 0x434C494E_00000000
@@ -176,8 +181,13 @@ def _build_program() -> bytes:
     # Software interrupt path: clear MSIP = 0
     h.append(_sd(0x00, 0, 5))
     h.append(mret())
-    # Timer interrupt path: disarm MTIMECMP = -1
+    # Timer interrupt path: capture MTIME on the first trap (x16 == 1), then
+    # disarm MTIMECMP = -1 and return via MRET.
     assert len(h) - branch_to_timer == 3
+    h.append(_addi(1, 0, 25))
+    h.append(b_type(12, 25, 16, 1))           # bne x16, 1, +12 (skip log on 2nd timer IRQ)
+    h.append(_ld(0x08, 5, 24))                # x24 = current MTIME
+    h.append(_sd(0x58, 24, 15))               # log t_in_timer_handler
     h.append(_addi(-1, 0, 24))
     h.append(_sd(0x10, 24, 5))
     h.append(mret())
@@ -224,8 +234,16 @@ async def clint_timer_software_wfi_and_priority(dut):
         for i in range(4)
     ]
     final_mip = bench.responder.mem.read_word64(LOG_BASE + 0x38)
+    t_before_wfi = bench.responder.mem.read_word64(LOG_BASE + 0x48)
+    scheduled_mtimecmp = bench.responder.mem.read_word64(LOG_BASE + 0x50)
+    t_in_timer_handler = bench.responder.mem.read_word64(LOG_BASE + 0x58)
 
     assert t1 > t0, f"MTIME did not advance across consecutive reads: t0={t0}, t1={t1}"
+    assert scheduled_mtimecmp == t_before_wfi + 200
+    assert t_in_timer_handler >= scheduled_mtimecmp, (
+        f"timer handler ran before scheduled MTIMECMP: "
+        f"t_in_handler={t_in_timer_handler}, scheduled={scheduled_mtimecmp}"
+    )
     assert trap_count == 4, f"expected 4 traps, got {trap_count}"
     assert causes == [CAUSE_MTIP, CAUSE_MSIP, CAUSE_MSIP, CAUSE_MTIP], (
         f"unexpected interrupt order: {[hex(c) for c in causes]}"
