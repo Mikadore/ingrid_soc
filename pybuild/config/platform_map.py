@@ -105,17 +105,11 @@ class PlatformMapConfig:
     uart_regs: tuple[UartRegister, ...]
     uart_bitfields: tuple[UartBitfield, ...]
     #: Avalon-MM CLINT peripheral (core 64-bit view: MSIP, MTIME, MTIMECMP).
-    clint_core_base: int = 0x20200
-    clint_core_span: int = 0x100
-    clint_tick_hz: int = 40_000_000
-    clint_regs: tuple[ClintRegister, ...] = (
-        ClintRegister("MSIP", 0x00, "rw"),
-        ClintRegister("MTIME", 0x08, "rw"),
-        ClintRegister("MTIMECMP", 0x10, "rw"),
-    )
-    clint_bitfields: tuple[ClintBitfield, ...] = (
-        ClintBitfield("MSIP", "PENDING", 0),
-    )
+    clint_core_base: int
+    clint_core_span: int
+    clint_tick_hz: int
+    clint_regs: tuple[ClintRegister, ...]
+    clint_bitfields: tuple[ClintBitfield, ...]
     #: little-endian u64 field offsets inside the handoff record / result area.
     handoff_fields: tuple[MboxRegister, ...] = ()
     result_fields: tuple[MboxRegister, ...] = ()

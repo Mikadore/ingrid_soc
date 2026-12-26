@@ -53,6 +53,15 @@ def _base_config(**overrides) -> dict:
         uart_core_span=0x100,
         uart_regs=(UartRegister("DATA", 0x00), UartRegister("STATUS", 0x08, "ro")),
         uart_bitfields=(UartBitfield("STATUS", "RX_READY", 0),),
+        clint_core_base=0x20200,
+        clint_core_span=0x100,
+        clint_tick_hz=40_000_000,
+        clint_regs=(
+            ClintRegister("MSIP", 0x00, "rw"),
+            ClintRegister("MTIME", 0x08, "rw"),
+            ClintRegister("MTIMECMP", 0x10, "rw"),
+        ),
+        clint_bitfields=(ClintBitfield("MSIP", "PENDING", 0),),
     )
     cfg.update(overrides)
     return cfg

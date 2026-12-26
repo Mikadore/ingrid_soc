@@ -94,3 +94,17 @@ class TestQsysClintIntegration:
         assert ("test_spade_clint", "ingrid_clint") in project.sim.spade_tests
         assert ("test_ingrid_clint_irq", "ingrid_boot_slice_sim") in project.sim.spade_tests
         assert (REPO_ROOT / "sw/zig/clint.zig").is_file()
+
+    def test_clint_rtl_offsets_and_pll_tick_rate_match_platform_map(self, project) -> None:
+        pm = project.platform_map
+        rtl = (REPO_ROOT / "src/clint.spade").read_text()
+        assert f"word_offset == 0x{pm.clint_register('MSIP').offset:02x}u32" in rtl
+        assert f"word_offset == 0x{pm.clint_register('MTIME').offset:02x}u32" in rtl
+        assert f"word_offset == 0x{pm.clint_register('MTIMECMP').offset:02x}u32" in rtl
+
+        qsys = QSYS.read_text()
+        expected_mhz = pm.clint_tick_hz / 1_000_000
+        assert (
+            f'<parameter name="gui_output_clock_frequency0" value="{expected_mhz:.1f}" />'
+            in qsys
+        )

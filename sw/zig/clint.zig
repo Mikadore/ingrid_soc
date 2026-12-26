@@ -44,9 +44,10 @@ pub inline fn writeMtimecmp(value: u64) void {
     mmio.write64(clint_base + @as(u64, platform.clint.mtimecmp), value);
 }
 
-/// Schedule a machine timer interrupt `ticks` cycles after the current `mtime`.
+/// Schedule a machine timer interrupt `ticks` cycles after the current `mtime`
+/// (saturating at `u64::MAX` so near-overflow schedules never wrap to a past time).
 pub inline fn scheduleAfter(ticks: u64) void {
-    writeMtimecmp(readMtime() +% ticks);
+    writeMtimecmp(readMtime() +| ticks);
 }
 
 /// Disarm the machine timer interrupt by setting `mtimecmp` to `u64::MAX`.

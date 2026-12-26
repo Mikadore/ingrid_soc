@@ -21,7 +21,7 @@ live in `build.py`'s `PlatformMapConfig`:
 | Offset | Register | Access | Reset | Description |
 |---|---|---|---|---|
 | `0x00` | `MSIP` | R/W | `0` | Bit 0 (`PENDING`) drives `irq_software` (`mip.MSIP`, cause `0x8000000000000003`). Bits `63:1` read `0` and ignore writes; writes with lane 0 disabled are ignored. |
-| `0x08` | `MTIME` | R/W | `0` | 64-bit free-running counter incrementing `+1` per 40 MHz clock. Byte-enabled writes update the addressed lanes and take priority over `+1` on the write edge. |
+| `0x08` | `MTIME` | R/W | `0` | 64-bit free-running counter incrementing `+1` per 40 MHz clock. Byte-enabled writes update the addressed lanes and take priority over `+1` on the write edge (on a partial-lane write, unwritten lanes hold their previous value for that cycle rather than incrementing). |
 | `0x10` | `MTIMECMP` | R/W | `0xFFFFFFFFFFFFFFFF` | 64-bit unsigned compare threshold. Byte-enabled writes update the addressed lanes. Reset value ensures `irq_timer` stays deasserted out of reset. |
 
 Reserved offsets (`0x18..0xF8`) read `0`, ignore writes, and complete

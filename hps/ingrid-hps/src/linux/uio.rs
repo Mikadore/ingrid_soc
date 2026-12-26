@@ -5,6 +5,7 @@
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::sync::Arc;
@@ -325,11 +326,13 @@ impl UioIrq {
         Self { file }
     }
 
-    /// Opens a UIO device node read/write for interrupt control and waits.
+    /// Opens a UIO device node read/write in non-blocking mode for interrupt
+    /// control and deadline-bounded waits.
     pub(crate) fn open_path(path: &str) -> Result<Self, UioError> {
         let file = File::options()
             .read(true)
             .write(true)
+            .custom_flags(libc::O_NONBLOCK)
             .open(path)
             .map_err(UioError::Io)?;
         Ok(Self { file })
@@ -394,7 +397,15 @@ impl UioIrq {
                 return Err(UioError::IrqPollEvent { revents });
             }
             if revents & libc::POLLIN != 0 {
-                return self.read_count();
+                if let Some(count) = self.read_count()? {
+                    return Ok(count);
+                }
+                if let Some(deadline) = deadline {
+                    if Instant::now() >= deadline {
+                        return Err(UioError::IrqTimeout);
+                    }
+                }
+                continue;
             }
             if revents & (libc::POLLERR | libc::POLLHUP) != 0 {
                 return Err(UioError::IrqPollEvent { revents });
@@ -408,14 +419,27 @@ impl UioIrq {
         }
     }
 
-    /// Reads exactly one 4-byte host-endian event count. `read_exact` retries
-    /// `EINTR` and short reads; EOF before 4 bytes is `IrqShortRead`.
-    fn read_count(&self) -> Result<u32, UioError> {
+    /// Reads exactly one 4-byte host-endian event count. Retries `EINTR` and
+    /// short reads; returns `Ok(None)` if a non-blocking read yields
+    /// `WouldBlock` before any byte is read so `wait()` can re-poll within its
+    /// deadline; EOF before 4 bytes yields `IrqShortRead`.
+    fn read_count(&self) -> Result<Option<u32>, UioError> {
         let mut buf = [0u8; 4];
-        (&self.file).read_exact(&mut buf).map_err(map_irq_io_error)?;
+        let mut filled = 0usize;
+        while filled < buf.len() {
+            match (&self.file).read(&mut buf[filled..]) {
+                Ok(0) => return Err(UioError::IrqShortRead),
+                Ok(n) => filled += n,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock && filled == 0 => {
+                    return Ok(None);
+                }
+                Err(err) => return Err(map_irq_io_error(err)),
+            }
+        }
         let count = u32::from_ne_bytes(buf);
         tracing::debug!(count, "UIO interrupt event");
-        Ok(count)
+        Ok(Some(count))
     }
 }
 
