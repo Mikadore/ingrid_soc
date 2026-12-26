@@ -70,7 +70,7 @@ uv run ingrid test                     # lint + cocotb + QEMU + HPS CLI tests
 uv run ingrid build spade              # Swim -> generated SystemVerilog under build/spade.sv
 uv run ingrid test spade --sim verilator  # Cocotb against the generated inactive slot shell
 uv run ingrid test smoke --sim questa  # cocotb tests under Questa (license-gated)
-uv run ingrid test hps                 # Rust HPS workspace compile check
+uv run ingrid test hps                 # Rust HPS workspace check + behavioral tests
 uv run ingrid build firmware           # Zig soft-core firmware images
 uv run ingrid build hps                # Rust HPS library/CLI cross-build (ARM Cortex-A9)
 ```

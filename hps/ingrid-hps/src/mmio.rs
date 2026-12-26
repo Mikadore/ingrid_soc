@@ -1,9 +1,12 @@
 //! Reusable explicit MMIO hardware primitives.
 
 use core::ptr;
+use std::fmt;
+use std::fs::File;
+use std::sync::Arc;
 
 #[cfg(not(any(target_arch = "arm", target_arch = "aarch64")))]
-use std::sync::atomic::{compiler_fence, Ordering};
+use std::sync::atomic::{Ordering, compiler_fence};
 
 use crate::error::AccessError;
 
@@ -78,6 +81,75 @@ pub fn io_barrier() {
     }
 }
 
+/// Owns a live mmap-backed device region. Shared by `MappedMap` and every
+/// `Mmio` view cloned from it, so an `Mmio` copy can never outlive the
+/// mapping that backs it. `Drop` unmaps only when the last owner disappears.
+pub(crate) struct MappingBacking {
+    _file: File,
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl MappingBacking {
+    pub(crate) fn new(file: File, ptr: *mut u8, len: usize) -> Self {
+        Self {
+            _file: file,
+            ptr,
+            len,
+        }
+    }
+}
+
+impl fmt::Debug for MappingBacking {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MappingBacking")
+            .field("ptr", &self.ptr)
+            .field("len", &self.len)
+            .finish()
+    }
+}
+
+impl Drop for MappingBacking {
+    fn drop(&mut self) {
+        if self.len != 0 {
+            unsafe {
+                libc::munmap(self.ptr as *mut libc::c_void, self.len);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AccessEvent {
+    pub base: usize,
+    pub write: bool,
+    pub offset: usize,
+    pub width: usize,
+    pub value: u64,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AccessLog {
+    events: Arc<std::sync::Mutex<Vec<AccessEvent>>>,
+}
+
+#[cfg(test)]
+impl AccessLog {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn push(&self, event: AccessEvent) {
+        self.events.lock().unwrap().push(event);
+    }
+
+    pub(crate) fn events(&self) -> Vec<AccessEvent> {
+        self.events.lock().unwrap().clone()
+    }
+}
+
 /// Explicit MMIO window over a mapped device region.
 ///
 /// Accessors issue volatile loads/stores directly at the requested offset;
@@ -85,21 +157,81 @@ pub fn io_barrier() {
 /// against the caller-declared resource length and every access must satisfy
 /// its natural alignment relative to the mapped device base.
 ///
+/// Views created by the library's UIO mapping path carry shared ownership of
+/// the live mapping, so cloning an `Mmio` view (including moving it out of a
+/// `Bram`/`Mailbox`) keeps the mapping alive until the last view is dropped.
+/// Views constructed with the unsafe `from_raw` constructor instead borrow a
+/// caller-managed mapping; its safety contract requires that backing to
+/// outlive the view and all its clones.
+///
 /// 64-bit helpers are deliberately **not atomic**: they issue two ordered
 /// 32-bit accesses little-endian (low word at offset, high at offset + 4).
 /// Do not use them as a lock-free primitive.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone)]
 pub struct Mmio {
     base: *mut u8,
     len: usize,
+    backing: Option<Arc<MappingBacking>>,
+    #[cfg(test)]
+    access_log: Option<AccessLog>,
+}
+
+impl fmt::Debug for Mmio {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Mmio")
+            .field("base", &self.base)
+            .field("len", &self.len)
+            .field("mapped", &self.backing.is_some())
+            .finish()
+    }
 }
 
 impl Mmio {
-    /// Constructs an MMIO view over a caller-owned/mapped region. The caller
-    /// must keep the backing mapping alive for as long as copies of this view
-    /// are used; the mapped owner (for example UIO `MappedMap`) enforces that.
+    /// Constructs an MMIO view over a caller-owned/mapped region.
+    ///
+    /// # Safety
+    ///
+    /// `base` must point to a region that stays live and valid for volatile
+    /// reads and writes over `len` bytes for as long as this value or any of
+    /// its clones is used. The caller must also ensure `base` has at least
+    /// the alignment required by each accessor (4 bytes for 32/64-bit
+    /// accesses). Prefer `Bram::open`/`Mailbox::open` or a cloned view from a
+    /// `MappedMap`, which keep the mapping alive automatically.
     pub unsafe fn from_raw(base: *mut u8, len: usize) -> Self {
-        Self { base, len }
+        Self {
+            base,
+            len,
+            backing: None,
+            #[cfg(test)]
+            access_log: None,
+        }
+    }
+
+    /// Constructs a view backed by a shared mapping owner.
+    ///
+    /// # Safety
+    ///
+    /// `base..base+len` must lie within the mapping owned by `backing` and
+    /// satisfy the accessor alignment requirements relative to `base`.
+    pub(crate) unsafe fn from_backed(
+        base: *mut u8,
+        len: usize,
+        backing: Arc<MappingBacking>,
+    ) -> Self {
+        Self {
+            base,
+            len,
+            backing: Some(backing),
+            #[cfg(test)]
+            access_log: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_raw_logged(base: *mut u8, len: usize, access_log: AccessLog) -> Self {
+        let mut mmio = unsafe { Self::from_raw(base, len) };
+        mmio.access_log = Some(access_log);
+        mmio
     }
 
     pub fn len(&self) -> usize {
@@ -145,62 +277,101 @@ impl Mmio {
         self.validate_range(offset, width, alignment)
     }
 
-    pub fn read8(&self, offset: usize) -> Result<u8, AccessError> {
-        self.check_access(offset, 1, 1)?;
+    #[cfg(test)]
+    fn record(&self, write: bool, offset: usize, width: usize, value: u64) {
+        if let Some(log) = &self.access_log {
+            log.push(AccessEvent {
+                base: self.base as usize,
+                write,
+                offset,
+                width,
+                value,
+            });
+        }
+    }
+
+    #[cfg(not(test))]
+    #[inline(always)]
+    fn record(&self, _write: bool, _offset: usize, _width: usize, _value: u64) {}
+
+    fn read8_raw(&self, offset: usize) -> u8 {
         let value = unsafe { ptr::read_volatile(self.base.add(offset)) };
         io_barrier();
-        Ok(value)
+        self.record(false, offset, 1, u64::from(value));
+        value
+    }
+
+    fn read16_raw(&self, offset: usize) -> u16 {
+        let value = unsafe { ptr::read_volatile(self.base.add(offset).cast::<u16>()) };
+        io_barrier();
+        self.record(false, offset, 2, u64::from(value));
+        value
+    }
+
+    fn read32_raw(&self, offset: usize) -> u32 {
+        let value = unsafe { ptr::read_volatile(self.base.add(offset).cast::<u32>()) };
+        io_barrier();
+        self.record(false, offset, 4, u64::from(value));
+        value
+    }
+
+    fn write8_raw(&self, offset: usize, value: u8) {
+        unsafe { ptr::write_volatile(self.base.add(offset).cast::<u8>(), value) };
+        io_barrier();
+        self.record(true, offset, 1, u64::from(value));
+    }
+
+    fn write16_raw(&self, offset: usize, value: u16) {
+        unsafe { ptr::write_volatile(self.base.add(offset).cast::<u16>(), value) };
+        io_barrier();
+        self.record(true, offset, 2, u64::from(value));
+    }
+
+    fn write32_raw(&self, offset: usize, value: u32) {
+        unsafe { ptr::write_volatile(self.base.add(offset).cast::<u32>(), value) };
+        io_barrier();
+        self.record(true, offset, 4, u64::from(value));
+    }
+
+    pub fn read8(&self, offset: usize) -> Result<u8, AccessError> {
+        self.check_access(offset, 1, 1)?;
+        Ok(self.read8_raw(offset))
     }
 
     pub fn read16(&self, offset: usize) -> Result<u16, AccessError> {
         self.check_access(offset, 2, 2)?;
-        let value = unsafe {
-            ptr::read_volatile(self.base.add(offset).cast::<u16>())
-        };
-        io_barrier();
-        Ok(value)
+        Ok(self.read16_raw(offset))
     }
 
     pub fn read32(&self, offset: usize) -> Result<u32, AccessError> {
         self.check_access(offset, 4, 4)?;
-        let value = unsafe {
-            ptr::read_volatile(self.base.add(offset).cast::<u32>())
-        };
-        io_barrier();
-        Ok(value)
+        Ok(self.read32_raw(offset))
     }
 
     pub fn read64(&self, offset: usize) -> Result<u64, AccessError> {
         // Two ordered 32-bit transactions: the lightweight HPS bridge is
         // 32-bit and a 64-bit register is not guaranteed atomic.
         self.check_access(offset, 8, 4)?;
-        let lo = unsafe { ptr::read_volatile(self.base.add(offset).cast::<u32>()) };
-        io_barrier();
-        let hi = unsafe {
-            ptr::read_volatile(self.base.add(offset + 4).cast::<u32>())
-        };
-        io_barrier();
+        let lo = self.read32_raw(offset);
+        let hi = self.read32_raw(offset + 4);
         Ok((lo as u64) | ((hi as u64) << 32))
     }
 
     pub fn write8(&self, offset: usize, value: u8) -> Result<(), AccessError> {
         self.check_access(offset, 1, 1)?;
-        unsafe { ptr::write_volatile(self.base.add(offset).cast::<u8>(), value) };
-        io_barrier();
+        self.write8_raw(offset, value);
         Ok(())
     }
 
     pub fn write16(&self, offset: usize, value: u16) -> Result<(), AccessError> {
         self.check_access(offset, 2, 2)?;
-        unsafe { ptr::write_volatile(self.base.add(offset).cast::<u16>(), value) };
-        io_barrier();
+        self.write16_raw(offset, value);
         Ok(())
     }
 
     pub fn write32(&self, offset: usize, value: u32) -> Result<(), AccessError> {
         self.check_access(offset, 4, 4)?;
-        unsafe { ptr::write_volatile(self.base.add(offset).cast::<u32>(), value) };
-        io_barrier();
+        self.write32_raw(offset, value);
         Ok(())
     }
 
@@ -209,12 +380,8 @@ impl Mmio {
         self.check_access(offset, 8, 4)?;
         let lo = value as u32;
         let hi = (value >> 32) as u32;
-        unsafe { ptr::write_volatile(self.base.add(offset).cast::<u32>(), lo) };
-        io_barrier();
-        unsafe {
-            ptr::write_volatile(self.base.add(offset + 4).cast::<u32>(), hi)
-        };
-        io_barrier();
+        self.write32_raw(offset, lo);
+        self.write32_raw(offset + 4, hi);
         Ok(())
     }
 

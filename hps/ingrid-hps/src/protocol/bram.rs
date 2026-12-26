@@ -155,15 +155,15 @@ impl Bram {
     pub fn load_image(&self, bytes: &[u8], base: u64) -> Result<(), BramError> {
         Self::validate_payload_range(base, bytes.len() as u64)?;
         let offset = Self::ram_offset(base)?;
-        write_image_bytes(self.mmio, offset, bytes)?;
-        verify_image_bytes(self.mmio, offset, bytes)
+        write_image_bytes(&self.mmio, offset, bytes)?;
+        verify_image_bytes(&self.mmio, offset, bytes)
     }
 
     /// Verifies an already staged image without writing.
     pub fn verify_image(&self, bytes: &[u8], base: u64) -> Result<(), BramError> {
         Self::validate_payload_range(base, bytes.len() as u64)?;
         let offset = Self::ram_offset(base)?;
-        verify_image_bytes(self.mmio, offset, bytes)
+        verify_image_bytes(&self.mmio, offset, bytes)
     }
 
     /// Reads `buf.len()` bytes at payload-relative offset, bounded by payload
@@ -259,7 +259,7 @@ impl Bram {
     }
 }
 
-fn write_image_bytes(mmio: Mmio, offset: usize, bytes: &[u8]) -> Result<(), AccessError> {
+fn write_image_bytes(mmio: &Mmio, offset: usize, bytes: &[u8]) -> Result<(), AccessError> {
     let mut i = 0usize;
     if mmio.validate_range(offset, bytes.len(), 4).is_ok() {
         while i + 4 <= bytes.len() {
@@ -283,7 +283,7 @@ fn write_image_bytes(mmio: Mmio, offset: usize, bytes: &[u8]) -> Result<(), Acce
 }
 
 fn verify_image_bytes(
-    mmio: Mmio,
+    mmio: &Mmio,
     offset: usize,
     bytes: &[u8],
 ) -> Result<(), BramError> {

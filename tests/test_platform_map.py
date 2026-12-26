@@ -297,6 +297,17 @@ class TestRealProjectMap:
         assert data["uart"]["access"]["IRQ_CLEAR"] == "w1c"
         assert data["uart"]["bitfields"]["IRQ_PENDING"]["FRAME_ERROR"] == 2
 
+    def test_rust_out_renders_the_authoritative_module_without_build_writes(
+        self, project, tmp_path: Path
+    ) -> None:
+        from pybuild.mapgen import main, render_platform_rust
+
+        out = tmp_path / "nested" / "ingrid_platform.rs"
+        assert main(["--root", str(REPO_ROOT), "--rust-out", str(out)]) == 0
+        assert out.read_text() == render_platform_rust(project.platform_map)
+        assert "pub const PAYLOAD_BASE: u64 = 0x8000;" in out.read_text()
+        assert "#![allow(dead_code)]" not in out.read_text()
+
     def test_generated_files_match_the_renderers_when_present(self, project) -> None:
         from pybuild.mapgen import (
             render_linker_fragment,

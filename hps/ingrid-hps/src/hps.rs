@@ -256,7 +256,7 @@ impl IngridHps {
         count: usize,
     ) -> Result<Vec<BramSample>, HpsError> {
         let bram = self.open_bram(selector)?;
-        let mmio = bram.mmio;
+        let mmio = &bram.mmio;
         let stride = width.bytes() as u64;
         let mut samples = Vec::with_capacity(count);
         for i in 0..count {
@@ -291,7 +291,7 @@ impl IngridHps {
             )));
         }
         let bram = self.open_bram(selector)?;
-        let mmio = bram.mmio;
+        let mmio = &bram.mmio;
         let offset_usize = usize::try_from(offset)
             .map_err(|_| AccessError::AccessOutOfBounds)?;
         mmio.write(offset_usize, width, value)?;
@@ -325,7 +325,7 @@ impl IngridHps {
             )));
         }
         let bram = self.open_bram(selector)?;
-        let mmio = bram.mmio;
+        let mmio = &bram.mmio;
         let start = usize::try_from(offset).map_err(|_| AccessError::AccessOutOfBounds)?;
         let total_bytes = count
             .checked_mul(width.bytes())

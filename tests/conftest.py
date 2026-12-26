@@ -115,6 +115,7 @@ def fake_repo(tmp_path: Path) -> Path:
         "Cargo.lock",
         ".cargo/config.toml",
         "hps/ingrid-hps/Cargo.toml",
+        "hps/ingrid-hps/build.rs",
         "hps/ingrid-hps/src/config.rs",
         "hps/ingrid-hps/src/error.rs",
         "hps/ingrid-hps/src/ghrd.rs",
@@ -130,6 +131,7 @@ def fake_repo(tmp_path: Path) -> Path:
         "hps/ingrid-hps/src/protocol/bram.rs",
         "hps/ingrid-hps/src/protocol/mailbox.rs",
         "hps/ingrid-hps/src/protocol/mod.rs",
+        "hps/ingrid-hps/src/tests.rs",
         "hps/cli/Cargo.toml",
         "hps/cli/src/main.rs",
     ):

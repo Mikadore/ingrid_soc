@@ -430,14 +430,29 @@ class BootSliceBench:
             got_seq = (status >> 32) & 0xFFFFFFFF
             return result != RESULT_NONE and got_seq == seq
 
-        status = await self.wait_core_status(predicate, max_clk50_cycles)
-        return {
-            "ready": status & 1,
-            "busy": (status >> 1) & 1,
-            "result": (status >> 4) & 0x3,
-            "reason": (status >> 8) & 0xFF,
-            "seq": (status >> 32) & 0xFFFFFFFF,
-        }
+        # The HPS view reads each 64-bit register as two ordered 32-bit
+        # accesses, so a core update between the low and high words can tear
+        # an old result word onto a new sequence. Confirm a matching snapshot
+        # with a second read before accepting it.
+        for _ in range(max_clk50_cycles):
+            status = await self.mbox.read64(MBOX["CORE_STATUS"])
+            if predicate(status):
+                confirm = await self.mbox.read64(MBOX["CORE_STATUS"])
+                if confirm == status:
+                    return {
+                        "ready": status & 1,
+                        "busy": (status >> 1) & 1,
+                        "result": (status >> 4) & 0x3,
+                        "reason": (status >> 8) & 0xFF,
+                        "seq": (status >> 32) & 0xFFFFFFFF,
+                    }
+            await Timer(20, unit="ns")
+        raise AssertionError(
+            f"bounded CORE_STATUS wait timed out; "
+            f"status={await self.mbox.read64(MBOX['CORE_STATUS']):#x} "
+            f"irq={_known_int(self.dut.mailbox_irq.value)} "
+            f"pending={await self.mbox.read64(MBOX['IRQ_STATUS']):#x}"
+        )
 
 
 def _decode_reason(reason: int) -> str:

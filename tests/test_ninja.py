@@ -569,7 +569,9 @@ class TestRealNinjaParsesIt:
             "Cargo.toml",
             "Cargo.lock",
             "hps/ingrid-hps/Cargo.toml",
+            "hps/ingrid-hps/build.rs",
             "hps/ingrid-hps/src/lib.rs",
+            "hps/ingrid-hps/src/tests.rs",
             "hps/cli/Cargo.toml",
             "hps/cli/src/main.rs",
             ".cargo/config.toml",
@@ -578,14 +580,23 @@ class TestRealNinjaParsesIt:
             assert source in build_line, source
         test_line = next(
             ln for ln in content.splitlines()
-            if ln.startswith("build build/test/hps-rust.stamp: CARGO_CHECK")
+            if ln.startswith("build build/test/hps-rust.stamp: CARGO_TEST")
         )
         for source in (
             "Cargo.toml",
+            "hps/ingrid-hps/build.rs",
             "hps/ingrid-hps/src/lib.rs",
+            "hps/ingrid-hps/src/tests.rs",
             "build/generated/ingrid_platform.rs",
         ):
             assert source in test_line, source
+        test_rule = next(
+            ln for ln in content.splitlines()
+            if ln.startswith("rule CARGO_TEST")
+        )
+        assert test_rule
+        assert "cargo check --workspace --locked --all-targets" in content
+        assert "cargo test --workspace --locked" in content
 
     def test_ninja_dry_run_of_hps_cli(self, fake_repo: Path, fake_bin: Path, fake_home: Path) -> None:
         """The HPS tool is a standalone Ninja build target."""

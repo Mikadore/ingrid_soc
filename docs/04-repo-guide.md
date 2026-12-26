@@ -57,12 +57,12 @@ toolchain/install-swim.sh        # pinned Swim in ignored build/tools/
 toolchain/install-zig.sh         # pinned Zig firmware toolchain (soft core)
 toolchain/install-rust.sh        # Rust + ARM Cortex-A9 musl target for HPS library/CLI
 uv run ingrid doctor             # per-target dependency report (versions, paths, blockers)
-uv run ingrid test               # lint + cocotb + QEMU + HPS compile check
+uv run ingrid test               # lint + cocotb + QEMU + HPS check/tests
 uv run ingrid test spade         # Cocotb smoke of the generated Spade shell
 uv run ingrid test smoke --sim questa   # cocotb tests under licensed Questa-Altera Starter
 uv run ingrid build firmware     # Zig soft-core firmware build
 uv run ingrid build hps          # Rust HPS library/CLI ARM Cortex-A9 cross-build
-uv run ingrid test hps           # Rust HPS workspace compile check
+uv run ingrid test hps           # Rust HPS workspace check + behavioral tests
 uv run ingrid build soc          # headless Quartus compile -> SOF -> RBF
 ```
 
