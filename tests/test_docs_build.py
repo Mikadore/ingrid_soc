@@ -53,3 +53,8 @@ class TestPureMarkdownDocs:
         staged_hist = (out_dir / "history/decisions/01-audit-old-work.md").read_text(encoding="utf-8")
         assert ":::{note}" in staged_hist
         assert "Historical record" in staged_hist
+
+        # Re-staging with identical inputs preserves stamp mtime (for Ninja restat)
+        mtime_before = stamp.stat().st_mtime_ns
+        stage_docs(REPO_ROOT, NAV_PATH, out_dir, stamp_path=stamp)
+        assert stamp.stat().st_mtime_ns == mtime_before

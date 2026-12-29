@@ -20,6 +20,7 @@ so no page can silently become orphaned.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import re
 import sys
@@ -95,12 +96,14 @@ def _rewrite_links(
     dest_rel: PurePosixPath,
     repo_root: Path,
     source_to_dest: dict[Path, PurePosixPath],
-    staged_dests: set[PurePosixPath],
+    generated_dests: set[PurePosixPath],
 ) -> str:
     """Rewrite markdown links cleanly for the staged Sphinx source tree.
 
-    - Links to another staged doc (including external READMEs) are rewritten to
+    - Links resolving to another tracked doc or staged README are rewritten to
       the exact relative path inside ``build/docs/src/``.
+    - Links targeting generated staged pages (e.g. ``generated-platform-map.md``)
+      are preserved as-is.
     - Links to tracked repo files outside the staged docs (e.g. ``AGENTS.md``
       or ``src/main.spade``) are rendered as inline code spans so Sphinx ``-W``
       never emits broken-link warnings.
@@ -120,19 +123,21 @@ def _rewrite_links(
         if not path_part:
             return match.group(0)
 
-        # Already resolves to a staged destination relative to dest_rel
-        cand_staged = PurePosixPath(
-            os.path.normpath(str(dest_rel.parent / path_part)).replace(os.sep, "/")
-        )
-        if not str(cand_staged).startswith("..") and cand_staged in staged_dests:
-            return match.group(0)
-
-        # Resolve against original source_path in the repository
+        # Resolve against original source_path in the repository first so
+        # external READMEs (e.g. hps/README.md) never collide with unrelated
+        # files in their staged destination directory.
         resolved = (source_path.parent / path_part).resolve()
         if resolved in source_to_dest:
             target_dest = source_to_dest[resolved]
             rel = os.path.relpath(str(target_dest), str(dest_rel.parent)).replace(os.sep, "/")
             return f"[{label}]({rel}{sep}{frag})"
+
+        # Allow explicit links to generated pages in the staged tree
+        cand_staged = PurePosixPath(
+            os.path.normpath(str(dest_rel.parent / path_part)).replace(os.sep, "/")
+        )
+        if not str(cand_staged).startswith("..") and cand_staged in generated_dests:
+            return match.group(0)
 
         # Escapes the docs tree into the repository (e.g. source code or config file)
         try:
@@ -265,7 +270,7 @@ def stage_docs(
             nav_pages.add(p)
 
     orphans = sorted(
-        str(p) for p in dest_to_source if p not in nav_pages
+        str(p) for p in staged_dests if p not in nav_pages
     )
     if orphans:
         raise ValueError(
@@ -275,10 +280,11 @@ def stage_docs(
 
     out_dir.mkdir(parents=True, exist_ok=True)
     expected_files: set[Path] = set()
+    staged_hashes: list[str] = []
 
     # Render generated pages from build.py
     project = load_project(repo_root)
-    for dest, kind in generated_dests.items():
+    for dest, kind in sorted(generated_dests.items()):
         if kind == "platform_map":
             raw = render_platform_markdown(project.platform_map)
         else:
@@ -287,6 +293,8 @@ def stage_docs(
         target = out_dir / dest.as_posix()
         write_if_changed(target, rendered)
         expected_files.add(target.resolve())
+        digest = hashlib.sha256(rendered.encode("utf-8")).hexdigest()
+        staged_hashes.append(f"{digest}  {dest.as_posix()}")
 
     # Stage tracked Markdown files & external READMEs
     for dest, src in sorted(dest_to_source.items()):
@@ -297,7 +305,7 @@ def stage_docs(
             dest_rel=dest,
             repo_root=repo_root,
             source_to_dest=source_to_dest,
-            staged_dests=staged_dests,
+            generated_dests=set(generated_dests),
         )
         text = _convert_gfm_alerts(text)
         if history_banner and dest.as_posix().startswith(history_prefix):
@@ -307,6 +315,8 @@ def stage_docs(
         target = out_dir / dest.as_posix()
         write_if_changed(target, text)
         expected_files.add(target.resolve())
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        staged_hashes.append(f"{digest}  {dest.as_posix()}")
 
     # Prune stale staged files removed from docs/ or nav.toml
     for existing in list(out_dir.rglob("*.md")):
@@ -314,11 +324,8 @@ def stage_docs(
             existing.unlink()
 
     if stamp_path is not None:
-        stamp_path.parent.mkdir(parents=True, exist_ok=True)
-        stamp_path.write_text(
-            f"staged {len(expected_files)} markdown pages\n",
-            encoding="utf-8",
-        )
+        stamp_body = "\n".join(sorted(staged_hashes)) + "\n"
+        write_if_changed(stamp_path, stamp_body)
 
     return sorted(expected_files)
 

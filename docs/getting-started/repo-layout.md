@@ -67,6 +67,7 @@ uv run ingrid build firmware     # Zig soft-core firmware build
 uv run ingrid build hps          # Rust HPS library/CLI ARM Cortex-A9 cross-build
 uv run ingrid test hps           # Rust HPS workspace check + behavioral tests
 uv run ingrid build soc          # headless Quartus compile -> SOF -> RBF
+uv sync --group docs             # one-time optional Sphinx RTD docs dependencies
 uv run ingrid build docs         # build standalone Sphinx HTML docs under build/docs/html/
 ```
 
@@ -106,26 +107,15 @@ uv run ingrid graph soc           # shows the QSys/HPS platform target and its b
   works on non-clock signals; polling after `RisingEdge(clk)` races with
   one-cycle-long valid pulses).
 
-## Porting the old work (recommended order)
+## Historical porting order & current roadmap
 
-1. **RV64 conversion** — the core, architectural PC/registers, ALU,
-   immediates, and RAM datapath use XLEN; instruction encoding and external
-   address widths are separate. Directed cocotb ALU/decoder checks cover RV64
-   shifts, word sign extension, loads, and stores. The core is still not
-   integrated with the synchronous RAM; see `docs/07`.
-2. **Close the core/memory latency contract** with a small controller or
-   pipeline stage and add architectural execution tests. Do not insert a cache
-   as a shortcut for the one-cycle RAM read.
-3. **Add privilege behavior only after its contract is agreed:** traps, CSRs,
-   misalignment exceptions, and interrupts remain absent. The local register
-   map generator does not decide the HPS/global memory map.
-4. **Verify synthesis and hardware in stages:** Quartus RAM inference and
-   read-during-write, then a confirmed Platform Designer revision, then FPGA
-   programming and a real board boot. Static image and RTL checks do not
-   establish hardware behavior.
-5. Keep caches and RISC-V Linux execution in the documented roadmap; the
-   current Debian image is for the HPS ARM cores. Do **not** port edalize,
-   `pybuild`, `modelsim.ini`, `verilog_libs/`, or build artifacts.
+The initial RV64 porting sequence (RV64 core, memory latency contract, M-mode
+traps/interrupts, GHRD/DE10-Nano bring-up) has been completed and is preserved
+in [history/decisions/08-next-stage-sprint.md](../history/decisions/08-next-stage-sprint.md)
+and [history/changelog.md](../history/changelog.md). For what is implemented
+today versus deferred roadmap items (caches, S/U modes, RISC-V Linux), see
+[System Overview](../architecture/system-overview.md). Do **not** port legacy
+`edalize`, `modelsim.ini`, `verilog_libs/`, or generated build artifacts.
 
 ## HPS Linux integration notes (from zangman guide, verified current 2026)
 
