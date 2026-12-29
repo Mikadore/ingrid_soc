@@ -1381,16 +1381,21 @@ def _tests(
                         flist_inputs = [
                             _P("Bender.yml"), _P("Bender.lock"),
                         ]
-                        # Generated map views listed by the source set depend
-                        # on the register-map edge; the generated Spade file on
-                        # the Swim edge.
-                        flist_inputs.extend(
+                        # Generated files listed by the source set depend on
+                        # their producers: map views on the register-map edge,
+                        # build/spade.sv on the Swim edge, and SV-core variant
+                        # bundles (build/sv_core/spade.sim.sv) on the bundle edge.
+                        generated_deps = [
                             f for f in dut_fs.files
-                            if str(f).startswith("build/generated/")
-                        )
+                            if str(f).startswith("build/")
+                        ]
+                        for dep in generated_deps:
+                            if dep not in flist_inputs:
+                                flist_inputs.append(dep)
                         if any(str(f) == str(project.spade.generated_verilog)
                                for f in dut_fs.files):
-                            flist_inputs.append(project.spade.generated_verilog)
+                            if project.spade.generated_verilog not in flist_inputs:
+                                flist_inputs.append(project.spade.generated_verilog)
                         if target not in flist_registry:
                             flist_cmd = shjoin([str(bender.path), "script", "flist", "-t", target])
                             edges.append(

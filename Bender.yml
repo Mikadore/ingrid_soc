@@ -68,6 +68,45 @@ sources:
       - rtl/sv_core/ingrid_svc_core.sv
       - sim/sv_core/ingrid_svc_core_probe.sv
 
+  # Opt-in SV-core differential top: generated Spade core + ingrid_svc_core.
+  # The boundary alias is omitted (it would collide with the generated
+  # ingrid_spade_core module); build/spade.sv already supplies the generated
+  # module, so no renaming is needed here.
+  - target: sv_core_diff
+    files:
+      - build/spade.sv
+      - rtl/sv_core/ingrid_svc_pkg.sv
+      - rtl/sv_core/ingrid_svc_decode.sv
+      - rtl/sv_core/ingrid_svc_regfile.sv
+      - rtl/sv_core/ingrid_svc_alu.sv
+      - rtl/sv_core/ingrid_svc_mul.sv
+      - rtl/sv_core/ingrid_svc_div.sv
+      - rtl/sv_core/ingrid_svc_csr.sv
+      - rtl/sv_core/ingrid_svc_core.sv
+      - sim/diff/sv_core_diff_top.sv
+
+  # System-level SV-core variants: replace build/spade.sv with the bundled
+  # build/sv_core/spade.sim.sv; the existing system-level benches run unchanged.
+  - target: sv_core_bringup_core_sim
+    files:
+      - build/sv_core/spade.sim.sv
+      - platform/ghrd/ip/ingrid_spade_core/ingrid_spade_core_wrapper.sv
+      - platform/ghrd/ip/ingrid_bringup/ingrid_bringup.sv
+      - sim/bringup/ingrid_bringup_core_sim.sv
+
+  - target: sv_core_boot_slice_sim
+    files:
+      - build/sv_core/spade.sim.sv
+      - platform/ghrd/ip/ingrid_spade_core/ingrid_spade_core_wrapper.sv
+      - platform/ghrd/ip/ingrid_bringup/ingrid_bringup.sv
+      - build/generated/ingrid_mbox_map_pkg.sv
+      - platform/ghrd/ip/ingrid_mailbox/ingrid_mailbox.sv
+      - build/generated/ingrid_uart_map_pkg.sv
+      - platform/ghrd/ip/ingrid_uart/ingrid_uart_wrapper.sv
+      - build/generated/ingrid_clint_map_pkg.sv
+      - platform/ghrd/ip/ingrid_clint/ingrid_clint_wrapper.sv
+      - sim/bringup/ingrid_boot_slice_sim.sv
+
   # Memory: the shared dual-port RAM lives under rtl/ingrid/ with the rest
   # of the project RTL; module names are unchanged.
   - target: ingrid_dpram

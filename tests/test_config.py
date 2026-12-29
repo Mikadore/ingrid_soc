@@ -20,11 +20,17 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 class TestFilesetsAgainstRealRepo:
     def test_every_declared_file_exists_in_the_repo(self) -> None:
-        for fs in load_project(REPO_ROOT).filesets.values():
+        project = load_project(REPO_ROOT)
+        bundle_outputs = {
+            output for variant in project.core_variants
+            for output in variant.bundle.outputs
+        }
+        for fs in project.filesets.values():
             for f in fs.files:
-                # The Swim build produces this file under the root build/
-                # output directory; a fresh checkout need not contain it.
-                if str(f) == "build/spade.sv":
+                # Generated build outputs (Swim HDL, register-map views, core
+                # variant bundles) are disposable producers, not checkout
+                # inputs; a fresh checkout need not contain them until built.
+                if str(f).startswith("build/") or f in bundle_outputs:
                     continue
                 assert (REPO_ROOT / str(f)).is_file(), f
 
@@ -100,6 +106,49 @@ class TestFilesetsAgainstRealRepo:
         assert fixture.as_paths() == ("rtl/avalon_mm_fixture.sv",)
         assert (REPO_ROOT / str(fixture.files[0])).is_file()
         assert project.sim.dut_for("test_avalon_mm_fixture") == fixture.name
+
+    def test_core_variants_are_a_generalized_tuple_with_sv_core(self) -> None:
+        project = load_project(REPO_ROOT)
+        by_suffix = {variant.suffix: variant for variant in project.core_variants}
+        assert set(by_suffix) == {"-archive-sv", "-sv-core"}
+        # Archive variant keeps its legacy build dir/artifact/target suffix.
+        archive = by_suffix["-archive-sv"]
+        assert archive.build_dir == Path("build/ghrd-archive-sv")
+        assert archive.bundle.outputs == (
+            Path("build/archive_sv_core/spade.quartus.sv"),
+        )
+        assert archive.bundle.mechanism.value == "concatenation"
+        # SV-core variant: deterministic Python bundle producing both the
+        # Quartus GHRD input and the system-level simulation input.
+        variant = by_suffix["-sv-core"]
+        assert variant.build_dir == Path("build/ghrd-sv-core")
+        assert variant.bundle.rule == "SV_CORE_BUNDLE"
+        assert variant.bundle.mechanism.value == "python"
+        assert variant.bundle.python_module == "pybuild.sv_core_bundle"
+        assert variant.bundle.outputs == (
+            Path("build/sv_core/spade.quartus.sv"),
+            Path("build/sv_core/spade.sim.sv"),
+        )
+        assert variant.bundle.inputs[0] == Path("build/spade.quartus.sv")
+        assert variant.bundle.inputs[1] == Path("build/spade.sv")
+        sv_sources = project.filesets["ingrid_svc_core"].files
+        for source in sv_sources:
+            assert source in variant.bundle.inputs
+            assert str(source) in variant.bundle.python_args
+        assert project.filesets["sv_core_diff_top"].files[0] == Path("build/spade.sv")
+        assert "sim/diff/sv_core_diff_top.sv" in project.filesets["sv_core_diff_top"].as_paths()
+        assert project.filesets["sv_core_bringup_core_sim"].files[0] == Path(
+            "build/sv_core/spade.sim.sv"
+        )
+        assert project.filesets["sv_core_boot_slice_sim"].files[0] == Path(
+            "build/sv_core/spade.sim.sv"
+        )
+        sv_mappings = dict(project.sim.sv_core_tests)
+        assert sv_mappings["test_sv_core_differential"] == "sv_core_diff_top"
+        assert sv_mappings["test_ingrid_bringup_core"] == "sv_core_bringup_core_sim"
+        assert sv_mappings["test_ingrid_boot_slice"] == "sv_core_boot_slice_sim"
+        assert sv_mappings["test_ingrid_uart_irq"] == "sv_core_boot_slice_sim"
+        assert sv_mappings["test_ingrid_clint_irq"] == "sv_core_boot_slice_sim"
 
     def test_unknown_fileset_raises(self) -> None:
         with pytest.raises(KeyError):

@@ -115,13 +115,58 @@ class TestGeneration:
             assert not result.targets[target].in_group_alias
         assert "build/ghrd-archive-sv" in c
         assert "build/archive_sv_core/spade.quartus.sv" in c
-        assert "build/sv_core/spade.quartus.sv" not in c
-        assert "build/ghrd-sv" not in c
+        assert "build/ghrd-sv/" not in c
         assert "ARCHIVE_SV_CORE_BUNDLE" in c
         soc_alias = next(
             ln for ln in c.splitlines() if ln.startswith("build soc: phony")
         )
         assert "ghrd-archive-sv" not in soc_alias
+
+    def test_sv_core_variant_is_opt_in_with_deterministic_bundle(
+        self, fake_repo: Path, tool_env
+    ) -> None:
+        project = load_project(fake_repo)
+        result = graph_gen.generate(project, _inv(fake_repo, tool_env))
+        c = result.content
+        # Both alternative variants are opt-in targets, never in soc alias.
+        for target in (
+            "platform-generate-sv-core",
+            "ghrd-bitstream-sv-core",
+            "ghrd-rbf-sv-core",
+        ):
+            assert target in result.targets
+            assert result.targets[target].ready
+            assert not result.targets[target].in_group_alias
+        soc_alias = next(
+            ln for ln in c.splitlines() if ln.startswith("build soc: phony")
+        )
+        assert "ghrd-sv-core" not in soc_alias
+        assert "build/ghrd-sv-core" in c
+        # Deterministic bundle producer edge emits both outputs and preserves
+        # the generated core module/peripherals through pybuild.sv_core_bundle.
+        bundle_line = next(
+            ln for ln in c.splitlines()
+            if ln.startswith(
+                "build build/sv_core/spade.quartus.sv build/sv_core/spade.sim.sv: "
+                "SV_CORE_BUNDLE"
+            )
+        )
+        assert "build/spade.quartus.sv" in bundle_line
+        assert "build/spade.sv" in bundle_line
+        assert "rtl/sv_core/ingrid_svc_spade_alias.sv" in bundle_line
+        assert "--quartus-source build/spade.quartus.sv" in c
+        assert "--sim-source build/spade.sv" in c
+        assert "--output-quartus build/sv_core/spade.quartus.sv" in c
+        assert "--output-sim build/sv_core/spade.sim.sv" in c
+        assert "-m pybuild.sv_core_bundle" in c
+        # Staged override is only ip/ingrid_spade_core/spade.quartus.sv; other
+        # baseline files stay byte-identical copies (assert staging commands).
+        assert "build/ghrd-sv-core/ip/ingrid_spade_core/spade.quartus.sv" in c
+        # Opt-in test aliases exist (separate from smoke/spade/archive).
+        assert "test-sv-core-verilator" in result.aliases
+        assert "test-sv-core-questa" in result.aliases
+        assert "build test-sv-core-verilator: phony" in c
+        assert "build test-sv-core-questa: phony" in c
 
     def test_rv64_bringup_zig_edges_and_firmware_alias(
         self, fake_repo: Path, tool_env

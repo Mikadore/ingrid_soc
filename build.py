@@ -451,6 +451,59 @@ def project(root: Path) -> ProjectConfig:
             ),
             "ingrid_svc_core_probe",
         ),
+
+        # Opt-in SV-core differential top: generated Spade core (build/spade.sv)
+        # and ingrid_svc_core side by side; the boundary alias is omitted so the
+        # generated ingrid_spade_core module and ingrid_svc_core do not collide.
+        "sv_core_diff_top": FileSet(
+            "sv_core_diff_top",
+            "SV-core differential Cocotb top (generated Spade core vs ingrid_svc_core)",
+            (
+                _P("build/spade.sv"),
+                _P("rtl/sv_core/ingrid_svc_pkg.sv"),
+                _P("rtl/sv_core/ingrid_svc_decode.sv"),
+                _P("rtl/sv_core/ingrid_svc_regfile.sv"),
+                _P("rtl/sv_core/ingrid_svc_alu.sv"),
+                _P("rtl/sv_core/ingrid_svc_mul.sv"),
+                _P("rtl/sv_core/ingrid_svc_div.sv"),
+                _P("rtl/sv_core/ingrid_svc_csr.sv"),
+                _P("rtl/sv_core/ingrid_svc_core.sv"),
+                _P("sim/diff/sv_core_diff_top.sv"),
+            ),
+            "sv_core_diff",
+        ),
+        # System-level SV-core variants of the existing bring-up/boot-slice
+        # filesets: the only HDL difference is the bundled generated+SV HDL
+        # (build/sv_core/spade.sim.sv) replacing build/spade.sv. The existing
+        # benches run unchanged against these tops.
+        "sv_core_bringup_core_sim": FileSet(
+            "sv_core_bringup_core_sim",
+            "two-clock simulation top for bring-up controls + SV-core wrapper",
+            (
+                _P("build/sv_core/spade.sim.sv"),
+                _P("platform/ghrd/ip/ingrid_spade_core/ingrid_spade_core_wrapper.sv"),
+                _P("platform/ghrd/ip/ingrid_bringup/ingrid_bringup.sv"),
+                _P("sim/bringup/ingrid_bringup_core_sim.sv"),
+            ),
+            "sv_core_bringup_core_sim",
+        ),
+        "sv_core_boot_slice_sim": FileSet(
+            "sv_core_boot_slice_sim",
+            "two-clock HPS boot vertical slice with SV-core wrapper (opt-in variant)",
+            (
+                _P("build/sv_core/spade.sim.sv"),
+                _P("platform/ghrd/ip/ingrid_spade_core/ingrid_spade_core_wrapper.sv"),
+                _P("platform/ghrd/ip/ingrid_bringup/ingrid_bringup.sv"),
+                _P("build/generated/ingrid_mbox_map_pkg.sv"),
+                _P("platform/ghrd/ip/ingrid_mailbox/ingrid_mailbox.sv"),
+                _P("build/generated/ingrid_uart_map_pkg.sv"),
+                _P("platform/ghrd/ip/ingrid_uart/ingrid_uart_wrapper.sv"),
+                _P("build/generated/ingrid_clint_map_pkg.sv"),
+                _P("platform/ghrd/ip/ingrid_clint/ingrid_clint_wrapper.sv"),
+                _P("sim/bringup/ingrid_boot_slice_sim.sv"),
+            ),
+            "sv_core_boot_slice_sim",
+        ),
         # Assembled RV64 core (rtl/ingrid/README.md): pkg must come first.
         "ingrid_core": FileSet(
             "ingrid_core",
@@ -844,6 +897,12 @@ def project(root: Path) -> ProjectConfig:
             ("test_ingrid_spade_interrupts", "ingrid_svc_core"),
             ("test_ingrid_spade_wfi", "ingrid_svc_core"),
             ("test_spade_core_reference", "ingrid_svc_core"),
+            ("test_sv_core_differential", "sv_core_diff_top"),
+            ("test_ingrid_bringup_core", "sv_core_bringup_core_sim"),
+            ("test_ingrid_boot_slice", "sv_core_boot_slice_sim"),
+            ("test_ingrid_boot_slice_zig_uart", "sv_core_boot_slice_sim"),
+            ("test_ingrid_uart_irq", "sv_core_boot_slice_sim"),
+            ("test_ingrid_clint_irq", "sv_core_boot_slice_sim"),
         ),
         test_package="sim.test",
         test_dir=_P("sim/test"),
@@ -956,9 +1015,40 @@ def project(root: Path) -> ProjectConfig:
 
     # Opt-in SV-core variant: same GHRD staging with the generated core
     # boundary renamed/bundled with the from-scratch SystemVerilog sources.
-    # (The bundle producer uses pybuild.sv_core_bundle; SV source list will
-    # be added when Subagent A lands the SV core fileset.)
-    core_variants = (archive_variant,)
+    # pybuild.sv_core_bundle renames only the generated ingrid_spade_core
+    # module (preserving ingrid_uart/ingrid_clint for the saved GHRD) and
+    # appends the ordered SV sources + alias; outputs are consumed by the
+    # SV-core GHRD staging and the SV-core system-level simulation filesets.
+    sv_core_sources = filesets["ingrid_svc_core"].files
+    sv_core_variant_inputs = (
+        _P("build/spade.quartus.sv"), _P("build/spade.sv"), *sv_core_sources,
+        _P("pybuild/sv_core_bundle.py"),
+    )
+    sv_core_variant_args = (
+        "--quartus-source", "build/spade.quartus.sv",
+        "--sim-source", "build/spade.sv",
+        "--output-quartus", "build/sv_core/spade.quartus.sv",
+        "--output-sim", "build/sv_core/spade.sim.sv",
+        *(str(path) for path in sv_core_sources),
+    )
+    sv_core_variant = GhrdCoreVariantConfig(
+        suffix="-sv-core",
+        description="opt-in from-scratch SystemVerilog core",
+        build_dir=_P("build/ghrd-sv-core"),
+        bundle=CoreBundleProducer(
+            rule="SV_CORE_BUNDLE",
+            outputs=(
+                _P("build/sv_core/spade.quartus.sv"),
+                _P("build/sv_core/spade.sim.sv"),
+            ),
+            inputs=sv_core_variant_inputs,
+            description="produce opt-in SV-core HDL bundles for Platform Designer and system simulation",
+            mechanism=BundleMechanism.PYTHON,
+            python_module="pybuild.sv_core_bundle",
+            python_args=sv_core_variant_args,
+        ),
+    )
+    core_variants = (archive_variant, sv_core_variant)
 
     # --------------------------------------------------------------------
     # Root Swim/Spade project (spade sources under src/, output build/spade.sv).
