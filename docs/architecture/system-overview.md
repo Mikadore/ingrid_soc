@@ -1,0 +1,99 @@
+# System Architecture Overview
+
+This page describes the **current** Ingrid SoC architecture on the Terasic
+DE10-Nano (`5CSEBA6U23I7`). For the historical pre-core roadmap that preceded
+the Spade core implementation, see
+[history/decisions/07-rv64-architecture.md](../history/decisions/07-rv64-architecture.md).
+
+## High-Level Topology
+
+```mermaid
+flowchart LR
+    subgraph HPS["ARM Cortex-A9 HPS (Linux / Rust ingrid-hps)"]
+        CLI["ingrid-hps CLI & UIO"]
+        LWHPS["h2f_lw_axi_master (0xFF20_0000)"]
+        CLI --> LWHPS
+    end
+
+    subgraph CLK50["FPGA Fabric — 50 MHz Domain (clk_0)"]
+        MMB["mm_bridge_0"]
+        BRINGUP["ingrid_bringup (0x7000)"]
+        MBOX["ingrid_mailbox (HPS 0x8000 / Core 0x20000)"]
+        BRAM["onchip_memory2_0 (128 KiB single-clock dual-port BRAM)"]
+        CDC["altera_irq_clock_crosser (50 -> 40 MHz)"]
+        LWHPS --> MMB
+        MMB --> BRINGUP
+        MMB --> MBOX
+        MMB -- "s1 (HPS 0x20000..0x3FFFF)" --> BRAM
+        MBOX -- "mbox_irq" --> CDC
+    end
+
+    subgraph CLK40["FPGA Fabric — 40 MHz Domain (core_pll)"]
+        CORE["ingrid_spade_core (RV64IM + M-mode)"]
+        UART["ingrid_uart (0x20100)"]
+        CLINT["ingrid_clint (0x20200)"]
+
+        CORE -- "avm (QSys 40<->50 MHz crossing)" --> BRAM
+        CORE -- "avm (QSys 40<->50 MHz crossing)" --> MBOX
+        CORE --> UART
+        CORE --> CLINT
+        CDC -- "irq_external[0]" --> CORE
+        UART -- "irq_external[1]" --> CORE
+        CLINT -- "irq_software / irq_timer" --> CORE
+        BRINGUP -- "core_release / status" --> CORE
+    end
+```
+
+For detailed signaling diagrams and per-module internals of the core itself,
+continue to the [Ingrid Core Overview](../core-overview/index.md).
+
+## Architectural Parameters
+
+| Parameter | Value | Notes |
+|---|---|---|
+| `XLEN` | 64 bits | Architectural registers, PC, immediates, ALU, multiplier/divider, CSRs, and Avalon-MM data path |
+| `INSTR_WIDTH` | 32 bits | Fixed RV32/RV64 base instruction encoding width (separate from `XLEN`) |
+| `ADDR_WIDTH` | 32 bits | External byte-address interface width (separate from `XLEN`) |
+| Implemented ISA | RV64IM + Zicsr + MRET + WFI + FENCE (no-op) | Machine-mode only; see [M-mode Traps](../subsystems/spade-core/m-mode-traps.md) and [RV64M](../subsystems/spade-core/rv64m-extension.md) |
+| Core Bus | Single 64-bit Avalon-MM master | Serializes instruction fetch and data load/store; byte enables select sub-word lanes |
+| Shared Memory | 128 KiB true dual-port `onchip_memory2_0` | Port `s1` on HPS lightweight bridge; port `s2` on core Avalon-MM master; initialized with the Zig bootloader Intel HEX |
+| Core Clock | 40 MHz (`core_pll.outclk0`) | Derived from 50 MHz `clk_0`; reset release controlled by `ingrid_bringup` |
+
+## Subsystem Ownership Boundaries
+
+| Layer | Location | Language / Tooling | Role |
+|---|---|---|---|
+| **Spade core & core peripherals** | `src/` | Spade (`swim.toml` → `build/spade.sv`) | `ingrid_spade_core`, `ingrid_uart`, `ingrid_clint`, ALU/mul/div/CSR/memory units |
+| **Reusable & reference RTL** | `rtl/` | SystemVerilog (ordered via `Bender.yml`) | Portable `ingrid_dpram`, Avalon fixtures, AXI/blinky smoke RTL, archived comparisons |
+| **Platform Designer / IP** | `platform/ghrd/` | QSys Tcl + Quartus Prime Lite 25.1std | Reviewed DE10-Nano GHRD system, custom QSys wrappers (`ingrid_spade_core`, `ingrid_mailbox`, `ingrid_uart`, `ingrid_clint`, `ingrid_bringup`), pin/SDC constraints |
+| **Soft-core firmware** | `sw/` | Freestanding Zig 0.17.1 (outside Cargo) | Shared `sw/zig/` library, bootloader (`sw/bootloader/`), bring-up and UART payloads, ISA audit scripts (`sw/tools/`) |
+| **HPS userspace** | `hps/` | Rust (root Cargo workspace, `armv7-unknown-linux-musleabihf`) | `ingrid-hps` UIO boundary library and CLI (`bram`, `mbox`, `boot`, `uio`) |
+| **Build & map generation** | `build.py`, `pybuild/` | Python (`uv`) → Ninja | Single source of truth for platform memory/register maps (`pybuild/mapgen.py`), tool discovery, simulation, Quartus, SD image, and docs |
+
+## Verification Boundaries
+
+- **Simulation (Verilator & licensed Questa):** Unit and program-level cocotb
+  suites verify the Spade core (`RV64I`, `RV64M`, M-mode traps/interrupts,
+  `WFI`, QEMU differential runs), `ingrid_uart`, `ingrid_clint`,
+  `ingrid_mailbox`, `ingrid_dpram`, and the GHRD on-chip RAM IP.
+- **Hardware (DE10-Nano):** Live board verification has confirmed JTAG fabric
+  programming, Rust `ingrid-hps` UIO BRAM and mailbox access, bootloader WFI
+  handoff, Zig `uart-payload.bin` execution, fabric UART `INGRID\r\n` TX on
+  Arduino D0/D1, and `PAYLOAD_ACTIVE` rejection across a cold power cycle
+  ([2026-12-26 board evidence](../history/bringup-log/28-hps-uart-board-evidence.md)).
+- **Explicit non-claims:** A passing lint check or static SD-image build is
+  never evidence of hardware boot. Each milestone records the exact level
+  verified.
+
+## Roadmap (Explicitly Deferred)
+
+The following items remain out of scope until their architecture and
+verification contracts are agreed:
+- Supervisor/User modes (`S`/`U`), trap delegation, virtual memory (`Sv39`),
+  PMP, and RISC-V Linux execution on the soft core.
+- Instruction/data caches and `FENCE.I`.
+- `A`, `F`, `D`, and `C` RISC-V extensions.
+- PLIC (current external interrupts use a 2-bit wired vector reduced into
+  `mip.MEIP`) and fabric-to-HPS UIO interrupt delivery (`f2h_irq0`).
+- Automated board flashing or SD-card writing (both remain explicit manual
+  steps).

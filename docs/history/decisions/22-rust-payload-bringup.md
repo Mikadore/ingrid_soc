@@ -3,7 +3,7 @@
 > **Migration status (2026-12-26).** This document remains the historical
 > record of the Rust payload bring-up. The Rust project under `sw/rust-payload/`
 > was migrated into the Zig firmware tree under `sw/uart-payload/` and
-> `sw/zig/` (see [docs/26-zig-firmware-tree.md](26-zig-firmware-tree.md)).
+> `sw/zig/` (see [docs/26-zig-firmware-tree.md](../../subsystems/firmware/zig-firmware.md)).
 > The agreed baseline uses Zig for soft-core firmware and a Rust boundary
 > library/CLI for HPS tooling under `hps/` (docs/25); the historical commands/
 > results below describe the pre-migration tree. Current build targets are
@@ -43,7 +43,7 @@ wired into the Python/Ninja build graph as the `rust-payload` firmware target
 The original Rust bring-up did not change the bootloader, boot handoff,
 memory map, HPS Zig loader, or UART; the subsequent UART integration adds the
 polled boot console and RX IRQ echo described in
-[docs/23-uart.md](23-uart.md) and the update section at the end of this
+[docs/23-uart.md](../../features/fabric-uart.md) and the update section at the end of this
 document.
 
 ## 2. Core-fit and toolchain decisions

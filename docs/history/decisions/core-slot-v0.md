@@ -3,7 +3,7 @@
 This document records the historical `rtl/ingrid/ingrid_core_slot` reference
 contract. It is not the active core interface. The new core has no existing
 implementation to plug into this slot; its intended boundary is one Avalon-MM
-master as described in [docs/12-spade-workspace.md](12-spade-workspace.md).
+master as described in [docs/12-spade-workspace.md](../../subsystems/spade-core/workspace-and-sim.md).
 
 `ingrid_core_slot` (`rtl/ingrid/ingrid_core_slot.sv`) is a historical
 valid/ready boundary around a reference endpoint. Its v0 instance uses a 2 KiB

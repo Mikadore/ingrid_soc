@@ -3,7 +3,7 @@
 > **Historical pre-M-mode report.** This document records the board run at
 > commit `b481f897c3d25bc15c47ec1b7adfa48f979dcaca` and its EBREAK-halt
 > success contract. The M-mode trap/interrupt MVP in
-> [docs/18-m-mode-trap-mvp.md](18-m-mode-trap-mvp.md) supersedes that
+> [docs/18-m-mode-trap-mvp.md](../../subsystems/spade-core/m-mode-traps.md) supersedes that
 > execution environment: EBREAK/ECALL trap, the core's legacy halt outputs
 > stay inactive, and `sw/rv64-bringup/program.S` now signals simulation
 > completion with a mailbox store at `0x7F0` followed by a self-loop (see the

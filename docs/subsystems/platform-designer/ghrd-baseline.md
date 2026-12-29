@@ -1,20 +1,20 @@
-# Reviewed DE10-Nano GHRD baseline
+# Reviewed DE10-Nano GHRD Baseline
 
-> **Boot-milestone update.** The saved system in `platform/ghrd/` has since
-> been extended as part of the HPS boot milestone
-> ([docs/19](19-hps-boot-handoff.md), [docs/20](20-hps-boot-evidence.md)):
-> `onchip_memory2_0` now enables `initMemContent` (the build embeds the linked
-> bootloader HEX), the `ingrid_mailbox` doorbell and the new Avalon-MM
-> `ingrid_uart` (at `0x20100`) are interrupt senders feeding the core's
-> 2-bit `irq_external` interrupt receiver vector (mailbox via the single
-> QSys `altera_irq_clock_crosser` 50→40 MHz CDC owner; UART directly on the
-> 40 MHz core clock), and the core's execution environment is the M-mode
-> trap MVP plus WFI, not halt-on-fault. The `irq_timer` conduit remains
-> separate/unconnected for a future machine timer (no PLIC). The historical
-> description below predates those changes; see docs/20 and
-> [docs/23-uart.md](23-uart.md) for the UART/IRQ contract and DE10-Nano
-> Arduino D0/D1 fabric-UART wiring. The `soc_system.qsys` connection/address facts below
-> were re-verified against the regenerated system during that work.
+> [!NOTE]
+> **Current system state:** The saved system in `platform/ghrd/soc_system.qsys`
+> includes the 128 KiB Quartus-initialized `onchip_memory2_0` (carrying the
+> linked Zig bootloader HEX), the 40 MHz RV64IM `ingrid_spade_core`, the
+> 50 MHz `ingrid_mailbox` doorbell (`0x20000` core / `0xFF20_8000` HPS), the
+> 40 MHz `ingrid_uart` (`0x20100`, wired to Arduino D0/D1), and the 40 MHz
+> `ingrid_clint` (`0x20200`, driving `irq_software` and `irq_timer`). Mailbox
+> and UART external interrupts feed the core's 2-bit `irq_external` vector
+> (mailbox via the single 50→40 MHz `altera_irq_clock_crosser`). See
+> [HPS Boot Handoff](../../features/hps-boot-handoff.md),
+> [Fabric UART](../../features/fabric-uart.md),
+> [CLINT](../../features/clint.md), and
+> [Memory & IRQ Map](../../architecture/memory-and-irq-map.md) for current
+> contracts. Earlier historical bring-up sections below are retained for
+> provenance.
 
 This opt-in build stages the saved GHRD Platform Designer system and Quartus
 project into `build/ghrd/`. It does not program the FPGA or write an SD card.
@@ -38,13 +38,13 @@ one-cycle reads, `OLD_DATA`) and the connected Spade core wrapper:
   `irq_software` low, reduces the QSys external interrupt vector to the
   core's scalar `irq_external`, and keeps the separate timer input
   synchronized; the mailbox/UART interrupt wiring is described in
-  [docs/23-uart.md](23-uart.md). The core implements the RV64I base
+  [docs/23-uart.md](../../features/fabric-uart.md). The core implements the RV64I base
   integer set with a halt-on-fault execution environment (see
-  [docs/12-spade-workspace.md](12-spade-workspace.md)) and, after reset,
+  [docs/12-spade-workspace.md](../spade-core/workspace-and-sim.md)) and, after reset,
   fetches from address zero and may write RAM. It is now held in reset by
   default and released by HPS control; the first controlled program-level
   run on the board is documented in
-  [docs/15-core-program-bringup.md](15-core-program-bringup.md). The
+  [docs/15-core-program-bringup.md](../../history/bringup-log/15-core-program-bringup.md). The
   component also exposes
   `status` (halt/halt_reason/halt_pc/core_released) and `debug`
   (dbg_addr/dbg_value) conduits. The `status` conduit and the new `control`
@@ -53,7 +53,7 @@ one-cycle reads, `OLD_DATA`) and the connected Spade core wrapper:
   `0xff207000–0xff20701f`); `debug` remains unconnected. The wrapper holds
   the core in reset until the HPS writes the sticky release bit, and
   synchronizes the stable halt snapshot to the HPS-facing clock; see
-  [docs/15-core-program-bringup.md](15-core-program-bringup.md).
+  [docs/15-core-program-bringup.md](../../history/bringup-log/15-core-program-bringup.md).
 - `mm_bridge_0.m0 -> ILC.avalon_slave` (and the JTAG debug master mapping)
   is at `0x00006000–0x000060ff`, resolving the old `0x30000` mapping.
 
@@ -322,7 +322,7 @@ payload's arrival time. Register
 behavior, reset/transaction analysis (including the generated crosser's
 partial-reset hazards measured in Questa), the test program/disassembly,
 timing, and both fresh-configuration board runs are in
-[docs/15-core-program-bringup.md](15-core-program-bringup.md).
+[docs/15-core-program-bringup.md](../../history/bringup-log/15-core-program-bringup.md).
 
 The review build (SOF BLAKE3
 `672c7988200abf7d479cd6258441b7a58f4304923c0252fcfe17b37c905a6175`)

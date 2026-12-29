@@ -200,6 +200,6 @@ and [pipelined reads](https://docs.altera.com/r/docs/683091/22.3/avalon-interfac
   covers collision priority, concurrent access, read timing after stalls,
   and HPS loading during core reset.
 - These tests cover the reference RTL interfaces. The DE10-Nano GHRD HPS
-  smoke is recorded in [docs/14-ghrd-build.md](14-ghrd-build.md); it does not
+  smoke is recorded in [docs/14-ghrd-build.md](../platform-designer/ghrd-baseline.md); it does not
   verify a new core or either candidate RAM implementation in a new core
   platform.

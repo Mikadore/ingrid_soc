@@ -356,7 +356,7 @@ Nothing is flashed to any physical card by the build.
 
 The opt-in `platform-generate` and `ghrd-bitstream` Ninja targets build the
 reviewed GHRD baseline from `platform/ghrd/`. See
-[the baseline guide](14-ghrd-build.md) for commands, provenance, report
+[the baseline guide](../subsystems/platform-designer/ghrd-baseline.md) for commands, provenance, report
 interpretation, and hardware limitations. The existing `soc` group remains
 the independent blinky smoke flow.
 

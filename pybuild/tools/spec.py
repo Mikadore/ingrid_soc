@@ -57,6 +57,7 @@ class ToolId(enum.StrEnum):
     QEMU_ARM_BINFMT = "qemu-arm-binfmt"
     PROOT = "proot"
     SOC_EDS = "soc-eds"
+    SPHINX_BUILD = "sphinx-build"
 
 
 class TargetId(enum.StrEnum):
@@ -68,6 +69,7 @@ class TargetId(enum.StrEnum):
     HPS = "hps"
     LINUX = "linux"
     SD_IMAGE = "sd-image"
+    DOCS = "docs"
 
 
 class RequirementKind(enum.StrEnum):
@@ -139,7 +141,7 @@ def _reqs(pairs: tuple[tuple[TargetId, RequirementKind], ...]) -> Mapping[Target
 
 # Requirement abbreviations for readability below.
 _R, _O = RequirementKind.REQUIRED, RequirementKind.OPTIONAL
-_ALL_TARGETS = (TargetId.SOC, TargetId.SPADE, TargetId.FIRMWARE, TargetId.HPS, TargetId.LINUX, TargetId.SD_IMAGE)
+_ALL_TARGETS = (TargetId.SOC, TargetId.SPADE, TargetId.FIRMWARE, TargetId.HPS, TargetId.LINUX, TargetId.SD_IMAGE, TargetId.DOCS)
 
 
 ALL_TARGETS: tuple[TargetId, ...] = _ALL_TARGETS
@@ -528,6 +530,16 @@ SPECS: dict[ToolId, ToolSpec] = {
                 "build: toolchain/dl/proot-5.5.0-x86_64 (sha256 "
                 "db185300a9daabbce86aca7632d8c7fdc4249f6f153171954013b70c5f491ec0)."
             ),
+        ),
+        # --- documentation ----------------------------------------------------
+        ToolSpec(
+            id=ToolId.SPHINX_BUILD,
+            exe="sphinx-build",
+            description="Sphinx -- builds standalone HTML docs from staged pure Markdown",
+            version_args=("--version",),
+            required_by=_reqs(((TargetId.DOCS, _R),)),
+            repo_globs=(".venv/bin/sphinx-build",),
+            missing_hint="Install optional docs dependencies: uv sync --group docs",
         ),
         # --- informational ----------------------------------------------------
         ToolSpec(

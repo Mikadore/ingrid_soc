@@ -100,13 +100,13 @@ it is a test component, not a pre-existing core.
 **Status: established.** Python and Ninja own the build graph, Bender orders
 the HDL source sets, and the repository root is the Swim project. Spade
 modules live under `src/`; reusable RTL components live under `rtl/`. No
-mechanical layout move is needed for the new core. See [project guidance](../AGENTS.md).
+mechanical layout move is needed for the new core. See [project guidance](../../../AGENTS.md).
 
 ### B. HPS and Platform Designer baseline
 
 **Status: established for the reference GHRD.** Its checked-in Platform
 Designer source, Quartus build, generated handoff/map, and board HPS-to-fabric
-smoke are recorded in [docs/14-ghrd-build.md](14-ghrd-build.md). Keep that
+smoke are recorded in [docs/14-ghrd-build.md](../../subsystems/platform-designer/ghrd-baseline.md). Keep that
 reviewed HPS/DDR setup unchanged while adding new Ingrid fabric endpoints.
 Assign their addresses and IRQs from generated Platform Designer output.
 
@@ -206,7 +206,7 @@ the core design and Avalon-MM contract stay under Mikadore's ownership.
 Bounded tasks include UIO device-tree plumbing, Quartus memory-IP experiments,
 and independent verification. Give each PR one reviewable scope, use `codex/`
 branches for new work, and rebase onto the latest base per
-[project guidance](../AGENTS.md).
+[project guidance](../../../AGENTS.md).
 
 The integration report should include the source commit, artifact identity,
 board/kernel/DT identity, tested addresses and IRQ routes, SSH availability, and

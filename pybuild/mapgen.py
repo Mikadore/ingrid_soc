@@ -541,6 +541,106 @@ def render_platform_json(cfg: PlatformMapConfig) -> str:
     return json.dumps(data, indent=2, sort_keys=True) + "\n"
 
 
+def render_platform_markdown(cfg: PlatformMapConfig) -> str:
+    """Render the declarative platform memory and register map as pure GFM Markdown."""
+    lines = [
+        "# Generated Platform Map Reference",
+        "",
+        "> [!NOTE]",
+        "> Generated automatically by `pybuild.mapgen` from `PlatformMapConfig` in `build.py`.",
+        "> Do not edit generated output by hand; edit `build.py` and rebuild.",
+        "",
+        "## Shared BRAM Regions (Core Byte Addresses)",
+        "",
+        "| Region | Base | End (excl.) | Size (bytes) |",
+        "|---|---|---|---|",
+    ]
+    for region in (cfg.ram, cfg.boot, cfg.reserved, cfg.payload, cfg.handoff, cfg.result):
+        lines.append(
+            f"| `{region.name}` | `{_h(region.base)}` | `{_h(region.end)}` | `{region.size}` (`{_h(region.size)}`) |"
+        )
+    lines += [
+        "",
+        f"- Boot stack top: `{_h(cfg.boot_stack_top)}`",
+        f"- Handoff magic: `{_h(cfg.handoff_magic, 16)}`",
+        f"- Result magic: `{_h(cfg.result_magic, 16)}`",
+        "",
+        "### Handoff & Result Record Offsets",
+        "",
+        "| Record | Field | Offset |",
+        "|---|---|---|",
+    ]
+    for field in cfg.handoff_fields:
+        lines.append(f"| `handoff` (`{_h(cfg.handoff.base)}`) | `{field.name}` | `{_h(field.offset, 2)}` |")
+    for field in cfg.result_fields:
+        lines.append(f"| `result` (`{_h(cfg.result.base)}`) | `{field.name}` | `{_h(field.offset, 2)}` |")
+
+    lines += [
+        "",
+        "## Mailbox (`ingrid_mailbox`)",
+        "",
+        f"- Core Avalon-MM base: `{_h(cfg.mailbox_core_base)}` (span `{_h(cfg.mailbox_core_span, 3)}`)",
+        f"- HPS physical base: `{_h(cfg.mailbox_hps_phys_base)}` (lightweight bridge offset `{_h(cfg.mailbox_hps_page, 4)}`, span `{_h(cfg.mailbox_hps_span, 4)}`)",
+        f"- `ID` value: `{_h(cfg.mailbox_id, 16)}` · `CAPS` value: `{_h(cfg.mailbox_caps, 16)}` · version `{cfg.mailbox_version}`",
+        "",
+        "| Register | Offset |",
+        "|---|---|",
+    ]
+    for reg in cfg.mailbox_regs:
+        lines.append(f"| `{reg.name}` | `{_h(reg.offset, 2)}` |")
+
+    lines += [
+        "",
+        "### Boot Status Reason Codes",
+        "",
+        "| Reason | Value |",
+        "|---|---|",
+    ]
+    for reason in cfg.reasons:
+        lines.append(f"| `{reason.name}` | `{reason.value}` |")
+
+    lines += [
+        "",
+        "## Fabric UART (`ingrid_uart`)",
+        "",
+        f"- Core Avalon-MM base: `{_h(cfg.uart_core_base)}` (span `{_h(cfg.uart_core_span, 3)}`)",
+        "",
+        "| Register | Offset | Access |",
+        "|---|---|---|",
+    ]
+    for reg in cfg.uart_regs:
+        lines.append(f"| `{reg.name}` | `{_h(reg.offset, 2)}` | `{reg.access}` |")
+    lines += [
+        "",
+        "| Register | Bitfield | Bit | Mask |",
+        "|---|---|---|---|",
+    ]
+    for bf in cfg.uart_bitfields:
+        lines.append(f"| `{bf.register}` | `{bf.name}` | `{bf.bit}` | `{_h(1 << bf.bit, 2)}` |")
+
+    lines += [
+        "",
+        "## CLINT (`ingrid_clint`)",
+        "",
+        f"- Core Avalon-MM base: `{_h(cfg.clint_core_base)}` (span `{_h(cfg.clint_core_span, 3)}`)",
+        f"- Tick frequency: `{cfg.clint_tick_hz:,}` Hz",
+        "",
+        "| Register | Offset | Access |",
+        "|---|---|---|",
+    ]
+    for reg in cfg.clint_regs:
+        lines.append(f"| `{reg.name}` | `{_h(reg.offset, 2)}` | `{reg.access}` |")
+    lines += [
+        "",
+        "| Register | Bitfield | Bit | Mask |",
+        "|---|---|---|---|",
+    ]
+    for bf in cfg.clint_bitfields:
+        lines.append(f"| `{bf.register}` | `{bf.name}` | `{bf.bit}` | `{_h(1 << bf.bit, 2)}` |")
+    lines.append("")
+    return "\n".join(lines)
+
+
 def write_views(project: ProjectConfig) -> tuple[Path, ...]:
     sv_path = project.abs(f"{GENERATED_DIR}/smoke_axil_regs_pkg.sv")
     h_path = project.abs(f"{GENERATED_DIR}/ingrid_smoke_axil_regs.h")

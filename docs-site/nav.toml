@@ -1,0 +1,146 @@
+# Declarative navigation and staging manifest for the standalone Sphinx site.
+#
+# All authored documentation under `docs/` remains pure GitHub-Flavored
+# Markdown. `pybuild.docs_stage` reads this file to stage `docs/`, selected
+# component READMEs, and generated platform maps into `build/docs/src/` and
+# inject hidden Sphinx toctrees only into the staged copies.
+
+[site]
+root = "index.md"
+history_prefix = "history/"
+history_banner = "Historical record — preserved as a point-in-time artifact for provenance. See the living Architecture, Core Overview, Subsystems, and Features sections for current behavior."
+
+# Component READMEs pulled into the site directly from their source directories
+# so documentation stays next to code without duplication.
+[[external_pages]]
+source = "hps/README.md"
+dest = "subsystems/hps/ingrid-hps-cli.md"
+
+[[external_pages]]
+source = "sw/zig/README.md"
+dest = "subsystems/firmware/zig-library.md"
+
+[[external_pages]]
+source = "sw/bootloader/README.md"
+dest = "subsystems/firmware/bootloader.md"
+
+[[external_pages]]
+source = "rtl/ingrid/README.md"
+dest = "subsystems/rtl/reference-components.md"
+
+[[external_pages]]
+source = "platform/ghrd/ip/ingrid_mailbox/README.md"
+dest = "subsystems/platform-designer/mailbox-ip.md"
+
+# Generated pages rendered from build.py during staging.
+[[generated_pages]]
+generator = "platform_map"
+dest = "architecture/generated-platform-map.md"
+
+# Left-sidebar navigation sections (rendered as Sphinx toctree captions).
+[[sections]]
+caption = "Getting Started"
+pages = [
+    "getting-started/repo-layout.md",
+    "getting-started/toolchain-setup.md",
+    "getting-started/build-system.md",
+]
+
+[[sections]]
+caption = "Architecture"
+pages = [
+    "architecture/system-overview.md",
+    "architecture/memory-and-irq-map.md",
+    "architecture/generated-platform-map.md",
+]
+
+[[sections]]
+caption = "Ingrid Core Overview"
+pages = [
+    "core-overview/index.md",
+    "core-overview/control-and-fsm.md",
+    "core-overview/decode-and-regfile.md",
+    "core-overview/alu-and-rv64m.md",
+    "core-overview/csr-and-traps.md",
+    "core-overview/avalon-memory-unit.md",
+    "core-overview/platform-wrapper-and-bus.md",
+]
+
+[[sections]]
+caption = "Features"
+pages = [
+    "features/hps-boot-handoff.md",
+    "features/fabric-uart.md",
+    "features/clint.md",
+]
+
+[[sections]]
+caption = "Subsystems — Spade Core"
+pages = [
+    "subsystems/spade-core/workspace-and-sim.md",
+    "subsystems/spade-core/m-mode-traps.md",
+    "subsystems/spade-core/rv64m-extension.md",
+]
+
+[[sections]]
+caption = "Subsystems — RTL & Verification"
+pages = [
+    "subsystems/rtl/dpram.md",
+    "subsystems/rtl/avalon-verification.md",
+    "subsystems/rtl/reference-components.md",
+]
+
+[[sections]]
+caption = "Subsystems — Platform Designer & IP"
+pages = [
+    "subsystems/platform-designer/ghrd-baseline.md",
+    "subsystems/platform-designer/hps-platform-baseline.md",
+    "subsystems/platform-designer/mailbox-ip.md",
+]
+
+[[sections]]
+caption = "Subsystems — HPS (ARM Linux & Rust)"
+pages = [
+    "subsystems/hps/linux-and-sd-image.md",
+    "subsystems/hps/ingrid-hps-cli.md",
+]
+
+[[sections]]
+caption = "Subsystems — Soft-Core Firmware (Zig)"
+pages = [
+    "subsystems/firmware/zig-firmware.md",
+    "subsystems/firmware/zig-library.md",
+    "subsystems/firmware/bootloader.md",
+]
+
+[[sections]]
+caption = "History — Evolution & Decisions"
+pages = [
+    "history/changelog.md",
+    "history/decisions/01-audit-old-work.md",
+    "history/decisions/02-toolchain-research.md",
+    "history/decisions/07-rv64-architecture.md",
+    "history/decisions/08-next-stage-sprint.md",
+    "history/decisions/12-qsys-hps-evidence-ledger.md",
+    "history/decisions/13-hps-ddr-source-audit.md",
+    "history/decisions/22-rust-payload-bringup.md",
+    "history/decisions/25-hps-firmware-migration-baseline.md",
+    "history/decisions/core-slot-v0.md",
+]
+
+[[sections]]
+caption = "History — Experiments"
+pages = [
+    "history/experiments/16-spade-core-sv-fmax.md",
+    "history/experiments/17-registered-alu-inputs.md",
+    "history/experiments/24-m-mode-fmax.md",
+]
+
+[[sections]]
+caption = "History — Bring-Up Log"
+pages = [
+    "history/bringup-log/15-core-program-bringup.md",
+    "history/bringup-log/20-hps-boot-evidence.md",
+    "history/bringup-log/21-de10-nano-bringup-status.md",
+    "history/bringup-log/28-hps-uart-board-evidence.md",
+]

@@ -149,7 +149,7 @@ console so `/dev/serial0` is available to the reader. Open it at 115200 baud,
 `picocom -b 115200 /dev/serial0`. Start the reader before issuing `boot run`
 so the one-time `INGRID\r\n` banner is not missed.
 
-**Hardware status (updated 2026-12-26; see [docs/28-hps-uart-board-evidence.md](28-hps-uart-board-evidence.md)):**
+**Hardware status (updated 2026-12-26; see [docs/28-hps-uart-board-evidence.md](../history/bringup-log/28-hps-uart-board-evidence.md)):**
 the Dec 25 UART GHRD SOF (`e15fd98`) was programmed over JTAG on the
 DE10-Nano and booted with the migrated Rust `ingrid-hps` CLI and Zig
 `uart-payload.bin`. `pi-zero` captured `INGRID\r\n` cleanly on `/dev/serial0`
@@ -184,7 +184,7 @@ console.
   `test_ingrid_boot_slice_zig_uart` under Verilator (including banner, `.bss`
   clear, RX-IRQ echo, and `PAYLOAD_ACTIVE` rejection) and was exercised on
   DE10-Nano hardware (TX banner and `PAYLOAD_ACTIVE` confirmed; see
-  [docs/28-hps-uart-board-evidence.md](28-hps-uart-board-evidence.md)).
+  [docs/28-hps-uart-board-evidence.md](../history/bringup-log/28-hps-uart-board-evidence.md)).
 - Host tests: the latest `uv run python -m pytest` run collected 180 tests;
   178 passed, 1 skipped (`tests/test_serial_patch.py`: optional serial-console
   patch is not installed), and 1 failed in setup because the host Podman

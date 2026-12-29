@@ -1,23 +1,25 @@
 # Spade workspace and simulation path
 
 The repository root is the Swim project. `ingrid_spade_core` is a sequential
-RV64I M-mode core connecting fetch, decoder, register file, ALU, machine CSR
-block (`src/csr.spade`) and the Avalon memory adapter. It implements the
-unprivileged RV64I base integer instruction set plus the exploratory
-single-hart M-mode trap/interrupt MVP specified in
-[docs/18-m-mode-trap-mvp.md](18-m-mode-trap-mvp.md): eight machine CSRs,
-the six Zicsr operations, MRET, the documented synchronous trap causes and
-the three level-sensitive interrupt inputs. It does not implement S/U modes,
-delegation, VM, PMP, caches, Linux, M/A/F/D/C extensions or `FENCE.I`. After
-reset the core begins in M-mode fetching at byte address zero. The historical
-board bring-up run in
-[docs/15-core-program-bringup.md](15-core-program-bringup.md) pre-dates the
-M-mode MVP; current unit, ISA-contract and differential claims are checked by
-simulation only and do not constitute general hardware validation.
+RV64IM M-mode core connecting fetch, decoder, register file, registered ALU,
+RV64M multiplier/divider (`src/multiplier.spade`, `src/divider.spade`),
+machine CSR block (`src/csr.spade`), and the Avalon memory adapter
+(`src/memory_unit.spade`), alongside core-domain peripherals `src/uart.spade`
+and `src/clint.spade`. It implements the unprivileged RV64I base integer set,
+all 13 RV64M multiply/divide instructions ([RV64M](rv64m-extension.md)),
+genuine `WFI` ([HPS Boot Handoff](../../features/hps-boot-handoff.md)), and
+the single-hart M-mode trap/interrupt MVP specified in
+[M-mode Traps](m-mode-traps.md): eight machine CSRs, the six Zicsr operations,
+MRET, the documented synchronous trap causes, and the three level-sensitive
+interrupt inputs (`irq_external`, `irq_software`, `irq_timer`). It does not
+implement S/U modes, delegation, VM, PMP, caches, Linux, A/F/D/C extensions,
+or `FENCE.I`. After reset the core begins in M-mode fetching at byte address
+zero. For a visual guided walkthrough of the core and its modules, see
+[Ingrid Core Overview](../../core-overview/index.md).
 
 ## M-mode execution-environment contract
 
-The normative contract is [docs/18-m-mode-trap-mvp.md](18-m-mode-trap-mvp.md);
+The normative contract is [docs/18-m-mode-trap-mvp.md](m-mode-traps.md);
 the summary here is orientation, not a substitute. EBREAK, ECALL and all
 implemented fault conditions enter the machine trap handler instead of
 halting. There is no architectural halt instruction or halt-on-fault state.
@@ -124,7 +126,7 @@ remains `mm_bridge_0.m0 -> onchip_memory2_0.s1` at 50 MHz. Platform Designer
 generates handshake Avalon clock crossings for the core's command and
 response paths. Firmware identifies external IRQ sources from the mailbox
 and UART registers and services all pending sources; see
-[docs/23-uart.md](23-uart.md) for the UART/IRQ contract.
+[docs/23-uart.md](../../features/fabric-uart.md) for the UART/IRQ contract.
 
 The wrapper holds the core in synchronous reset while its 50 MHz
 `core_release` input is low, synchronizing the sticky release level into
@@ -156,7 +158,7 @@ result-area sentinels, verifies them, and then releases the core. The
 RAM's fabric-side contents are not initialized by the saved system.
 
 The first controlled program run through these controls is documented
-in [docs/15-core-program-bringup.md](15-core-program-bringup.md). That board
+in [docs/15-core-program-bringup.md](../../history/bringup-log/15-core-program-bringup.md). That board
 run and its EBREAK-halt success contract are historical: under the M-mode
 trap MVP the core's legacy halt status stays inactive, so the current
 `sw/rv64-bringup/program.S` signals simulation completion with the mailbox
@@ -261,7 +263,7 @@ compiles the project, and the VS Code Spade extension just needs it on
 The repository root IS the Swim project (`swim.toml` at the root, Spade
 sources under `src/`), so opening the repository folder gives the language
 server the right root by itself. The tracked
-[`ingrid_spade.code-workspace`](../ingrid_spade.code-workspace) predates that
+[`ingrid_spade.code-workspace`](../../../ingrid_spade.code-workspace) predates that
 layout: its first folder still points at the removed `src/spade` project, so
 it only works as an extra editor window on the repository (the second
 folder). Use it only if you want the two-folder view; it is not required.
@@ -312,7 +314,7 @@ graph). Bring-up integration/CDC coverage was added in
 `sim/test/test_ingrid_bringup.py`, `sim/test/test_ingrid_bringup_core.py`,
 and `sim/test/test_ghrd_clock_crosser_reset.py`; the first controlled
 DE10-Nano hardware run is in
-[docs/15-core-program-bringup.md](15-core-program-bringup.md). The suites run
+[docs/15-core-program-bringup.md](../../history/bringup-log/15-core-program-bringup.md). The suites run
 identically under both simulators:
 `uv run ingrid test spade --sim verilator|questa`.
 
@@ -366,7 +368,7 @@ Remaining limits: this is not ISA certification (no compliance suite was
 run), no S/U mode/delegation/VM/PMP/caches/Linux, no bus-error detection,
 only the documented eight-CSR subset and no full interrupt controller or
 NMI. Hardware validation is limited to the historical short program run in
-[docs/15-core-program-bringup.md](15-core-program-bringup.md); the M-mode
+[docs/15-core-program-bringup.md](../../history/bringup-log/15-core-program-bringup.md); the M-mode
 MVP was verified in simulation only, and the board bring-up firmware/test
 completion change was not re-run on hardware. The opt-in archived SV-twin
 comparison remains historical and is not expected behaviorally green under

@@ -235,7 +235,7 @@ class TestFabricUartBoardWiring:
         assert "FT232R" in qsf
 
     def test_uart_contract_and_board_docs_exist(self) -> None:
-        docs = REPO_ROOT / "docs/23-uart.md"
+        docs = REPO_ROOT / "docs/features/fabric-uart.md"
         assert docs.is_file()
         text = docs.read_text()
         assert "0x20100" in text

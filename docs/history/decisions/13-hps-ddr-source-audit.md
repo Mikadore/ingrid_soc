@@ -2,7 +2,7 @@
 
 This is a historical audit. PR #18 subsequently captured the source-checkout
 edits as tracked patches, and PR #22 added the shared Avalon RAM adapter. The
-reviewed GHRD baseline build is described in [docs/14](14-ghrd-build.md).
+reviewed GHRD baseline build is described in [docs/14](../../subsystems/platform-designer/ghrd-baseline.md).
 
 Status: **read-only audit.** No file outside this repository was modified; the
 external GHRD copies under `/home/mikadore/Documents/ingrid/` were only read
@@ -10,7 +10,7 @@ external GHRD copies under `/home/mikadore/Documents/ingrid/` were only read
 was run; no hardware, SD card, SSH or boot action was performed.
 
 This note verifies the claims of [docs/12](12-qsys-hps-evidence-ledger.md)
-(PR #16 ledger) and [docs/10](10-platform-designer-baseline.md) against the
+(PR #16 ledger) and [docs/10](../../subsystems/platform-designer/hps-platform-baseline.md) against the
 source files themselves, resolves what can be resolved, and marks what still
 needs the owner (GUI/board) or the HPS TRM.
 

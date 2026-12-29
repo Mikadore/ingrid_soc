@@ -65,6 +65,7 @@ ALIAS_TEST_HPS = "test-hps-rust"
 ALIAS_TEST_SMOKE_VERILATOR = "test-smoke-verilator"
 ALIAS_TEST_SMOKE_QUESTA = "test-smoke-questa"
 ALIAS_TEST_SW = "test-sw"
+ALIAS_DOCS = "docs"
 
 
 def _missing_tool_blocker(inv, tool_id: ToolId, context: str) -> Blocker | None:
@@ -2246,6 +2247,8 @@ _RULES: tuple[NinjaRule, ...] = (
     NinjaRule("ROOTFS_CUSTOMIZE", "rootfs finalize $out"),
     NinjaRule("MKIMAGE_SCRIPT", "mkimage boot.scr $out"),
     NinjaRule("IMAGE_ASSEMBLE", "assemble SD image $out"),
+    NinjaRule("DOCS_STAGE", "stage pure Markdown docs $out"),
+    NinjaRule("SPHINX_BUILD", "sphinx-build HTML docs $out"),
 )
 
 _POOLS: tuple[NinjaPool, ...] = (
@@ -2253,6 +2256,130 @@ _POOLS: tuple[NinjaPool, ...] = (
     NinjaPool(POOL_QUESTA, 1),
     NinjaPool(POOL_KBUILD, 1),
 )
+
+
+def _docs(
+    project: ProjectConfig, inv
+) -> tuple[list[NinjaEdge], list[NinjaAlias], list[TargetResult]]:
+    """Stage pure GFM docs and build the standalone Sphinx RTD HTML site."""
+    from pybuild.docs_stage import nav_input_files
+
+    edges: list[NinjaEdge] = []
+    aliases: list[NinjaAlias] = []
+    results: list[TargetResult] = []
+
+    python = inv.resolve(ToolId.PYTHON)
+    assert python.path is not None
+    py = str(python.path)
+
+    sphinx = inv.resolve(ToolId.SPHINX_BUILD)
+    blocker = _missing_tool_blocker(
+        inv,
+        ToolId.SPHINX_BUILD,
+        "required to build the standalone Sphinx HTML documentation",
+    )
+
+    stage_stamp = _P("build/docs/stage.stamp")
+    html_index = _P("build/docs/html/index.html")
+    nav_rel = _P("docs-site/nav.toml")
+    conf_rel = _P("docs-site/conf.py")
+    css_rel = _P("docs-site/_static/custom.css")
+
+    nav_abs = project.root / str(nav_rel)
+    stage_inputs: list[PurePosixPath] = [
+        _P("build.py"),
+        _P("pybuild/docs_stage.py"),
+        _P("pybuild/mapgen.py"),
+    ]
+    if nav_abs.is_file():
+        for inp in nav_input_files(project.root, nav_abs):
+            stage_inputs.append(_P(inp.relative_to(project.root).as_posix()))
+    else:
+        stage_inputs.append(nav_rel)
+
+    edges.append(
+        NinjaEdge(
+            outputs=(stage_stamp,),
+            rule="DOCS_STAGE",
+            inputs=tuple(stage_inputs),
+            command=shjoin(
+                [
+                    py,
+                    "-m",
+                    "pybuild.docs_stage",
+                    "--root",
+                    ".",
+                    "--nav",
+                    str(nav_rel),
+                    "--out",
+                    "build/docs/src",
+                    "--stamp",
+                    str(stage_stamp),
+                ]
+            ),
+        )
+    )
+    results.append(
+        TargetResult(
+            name="docs-stage",
+            group=TargetId.DOCS,
+            description="stage pure GFM docs, READMEs, and generated platform map for Sphinx",
+            ready=True,
+            outputs=(str(stage_stamp),),
+            in_group_alias=False,
+        )
+    )
+
+    if not sphinx.found:
+        results.append(
+            TargetResult(
+                name="docs-html",
+                group=TargetId.DOCS,
+                description="standalone Sphinx Read the Docs HTML site (build/docs/html/)",
+                ready=False,
+                outputs=(str(html_index),),
+                blockers=(blocker,) if blocker is not None else (),
+            )
+        )
+        return edges, aliases, results
+
+    sphinx_implicit: list[PurePosixPath] = [stage_stamp, conf_rel]
+    if (project.root / str(css_rel)).is_file():
+        sphinx_implicit.append(css_rel)
+
+    edges.append(
+        NinjaEdge(
+            outputs=(html_index,),
+            rule="SPHINX_BUILD",
+            inputs=(),
+            implicit=tuple(sphinx_implicit),
+            command=shjoin(
+                [
+                    *sphinx.argv(),
+                    "-b",
+                    "html",
+                    "-c",
+                    "docs-site",
+                    "-d",
+                    "build/docs/doctrees",
+                    "-W",
+                    "--keep-going",
+                    "build/docs/src",
+                    "build/docs/html",
+                ]
+            ),
+        )
+    )
+    results.append(
+        TargetResult(
+            name="docs-html",
+            group=TargetId.DOCS,
+            description="standalone Sphinx Read the Docs HTML site (build/docs/html/)",
+            ready=True,
+            outputs=(str(html_index),),
+        )
+    )
+    return edges, aliases, results
 
 
 def build_graph(
@@ -2289,6 +2416,7 @@ def build_graph(
     collect((_tests(project, inv, flist_registry),))
     collect((_linux(project, inv),))
     collect((_sd_image(project, inv),))
+    collect((_docs(project, inv),))
 
     # Group aliases exist only when every member is ready -- a blocked group
     # is reported, never partially built.  They depend on the members' REAL
@@ -2296,7 +2424,8 @@ def build_graph(
     # reaches every producing edge.
     for group, alias_name in ((TargetId.SOC, ALIAS_SOC), (TargetId.SPADE, "spade"), (TargetId.FIRMWARE, ALIAS_FIRMWARE),
                               (TargetId.HPS, ALIAS_HPS),
-                              (TargetId.LINUX, "linux"), (TargetId.SD_IMAGE, "sd-image")):
+                              (TargetId.LINUX, "linux"), (TargetId.SD_IMAGE, "sd-image"),
+                              (TargetId.DOCS, ALIAS_DOCS)):
         members = [r for r in targets.values() if r.group is group and r.in_group_alias]
         if members and all(r.ready for r in members):
             deps = [str(o) for m in members for o in m.outputs]
@@ -2310,10 +2439,10 @@ def build_graph(
         alias_name
         for group, alias_name in ((TargetId.SOC, ALIAS_SOC), (TargetId.SPADE, "spade"), (TargetId.FIRMWARE, ALIAS_FIRMWARE),
                                   (TargetId.HPS, ALIAS_HPS),
-                                  (TargetId.LINUX, "linux"), (TargetId.SD_IMAGE, "sd-image"))
-        # Spade is an explicit learning target until there is a real core;
-        # it must not silently join the default build.
-        if group is not TargetId.SPADE and any(a.name == alias_name for a in aliases)
+                                  (TargetId.LINUX, "linux"), (TargetId.SD_IMAGE, "sd-image"),
+                                  (TargetId.DOCS, ALIAS_DOCS))
+        # Spade and docs are explicit targets; do not silently join the default build.
+        if group not in (TargetId.SPADE, TargetId.DOCS) and any(a.name == alias_name for a in aliases)
     ]
 
     manifest = NinjaManifest(

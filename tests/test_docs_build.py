@@ -1,0 +1,55 @@
+"""Tests for the pure-Markdown docs layout, Sphinx staging, and Ninja docs graph."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+from pybuild.docs_stage import load_nav, stage_docs
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+DOCS_ROOT = REPO_ROOT / "docs"
+NAV_PATH = REPO_ROOT / "docs-site" / "nav.toml"
+
+
+class TestPureMarkdownDocs:
+    def test_docs_contain_no_sphinx_myst_directives(self) -> None:
+        """All tracked files under docs/ must remain pure GitHub-Flavored Markdown."""
+        forbidden = re.compile(r"(```\{toctree\}|```\{ref\}|^:::\{)", re.MULTILINE)
+        md_files = sorted(DOCS_ROOT.rglob("*.md"))
+        assert md_files, "expected markdown docs under docs/"
+        for path in md_files:
+            text = path.read_text(encoding="utf-8")
+            assert not forbidden.search(text), (
+                f"{path.relative_to(REPO_ROOT)} contains Sphinx/MyST-specific syntax; "
+                "keep docs/ pure GFM Markdown"
+            )
+
+    def test_nav_manifest_and_staging_succeed(self, tmp_path: Path) -> None:
+        nav = load_nav(NAV_PATH)
+        assert nav["site"]["root"] == "index.md"
+        out_dir = tmp_path / "src"
+        stamp = tmp_path / "stage.stamp"
+        written = stage_docs(REPO_ROOT, NAV_PATH, out_dir, stamp_path=stamp)
+        assert stamp.is_file()
+        assert len(written) >= 35
+
+        # Root index gets hidden toctrees only in staged output
+        staged_index = (out_dir / "index.md").read_text(encoding="utf-8")
+        assert "```{toctree}" in staged_index
+        assert "```{toctree}" not in (DOCS_ROOT / "index.md").read_text(encoding="utf-8")
+
+        # Generated platform map rendered from build.py
+        gen_map = (out_dir / "architecture/generated-platform-map.md").read_text(encoding="utf-8")
+        assert "0x00020000" in gen_map
+        assert "0x00020100" in gen_map
+        assert "0x00020200" in gen_map
+
+        # External component READMEs staged without duplicating source files
+        assert (out_dir / "subsystems/hps/ingrid-hps-cli.md").is_file()
+        assert (out_dir / "subsystems/firmware/zig-library.md").is_file()
+
+        # History pages receive automatic provenance banner in staged output
+        staged_hist = (out_dir / "history/decisions/01-audit-old-work.md").read_text(encoding="utf-8")
+        assert ":::{note}" in staged_hist
+        assert "Historical record" in staged_hist

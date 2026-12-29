@@ -1,7 +1,7 @@
 # M-mode trap/interrupt MVP: post-fit Fmax and critical-path analysis
 
 This document measures what the M-mode trap/interrupt MVP (commit `3ea3e55`,
-contract in [docs/18](18-m-mode-trap-mvp.md)) did to the sequential Spade
+contract in [docs/18](../../subsystems/spade-core/m-mode-traps.md)) did to the sequential Spade
 RV64I core's timing, using fresh post-fit Quartus compilations of the full
 DE10-Nano GHRD, and maps the resulting critical path back to the Spade
 source. **Result in one line: M-mode is essentially timing-neutral at the
