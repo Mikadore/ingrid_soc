@@ -18,6 +18,11 @@
   use the available authenticated `gh` identity and report that limitation.
 - Do not create bot attribution manually or bypass the configured wrapper to
   make a commit or PR appear bot-authored.
+- **NEVER invoke external agent CLIs (`opencode`, `codex`, `claude`, etc.) or
+  probe/try out different models or API providers unless directly and
+  specifically instructed by the user.** Those CLIs can consume limited paid
+  API credits (e.g., OpenRouter, AIHubMix). Always use native in-harness
+  subagents for delegation, and ask the user if unsure.
 
 ## Project shape
 
