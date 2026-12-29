@@ -15,6 +15,7 @@ an invented default.
 
 from __future__ import annotations
 
+import enum
 import importlib.util
 import os
 import sys
@@ -78,20 +79,68 @@ class PlatformDesignerConfig:
     baseline_system: str
     baseline_sources: tuple[PurePosixPath, ...]
     blocks_on: DecisionId = DecisionId.QSYS_HPS_REVISION
-    # Optional core-HDL override for an archived selectable-alternative GHRD
-    # build (the archived hand-written SystemVerilog twin of the generated
-    # Spade core).
-    # `core_override_verilog` is the staged artifact consumed by the
-    # Platform Designer component in place of the generated Spade copy;
-    # `core_override_sources` are its ordered producers (concatenated by the
-    # graph into one file). Both are None/() for the baseline Spade build.
-    core_override_verilog: PurePosixPath | None = None
-    core_override_sources: tuple[PurePosixPath, ...] = ()
     #: (repo-relative generated source, destination under the staged build
     #: directory) pairs copied alongside `baseline_sources` before
     #: qsys-generate runs; used for generated component inputs such as the
     #: mailbox register-map package that cannot live in platform/ghrd/.
     extra_staged: tuple[tuple[PurePosixPath, PurePosixPath], ...] = ()
+
+    def for_variant(self, build_dir: PurePosixPath) -> "PlatformDesignerConfig":
+        """Return a variant config staging the same sources under build_dir."""
+        return replace(self, build_dir=build_dir, baseline_build_dir=build_dir)
+
+
+class BundleMechanism(enum.StrEnum):
+    """How an alternative core-variant HDL bundle is produced."""
+
+    CONCATENATION = "concatenation"
+    PYTHON = "python"
+
+
+@dataclass(frozen=True)
+class CoreBundleProducer:
+    """Declarative producer for an alternative core HDL bundle.
+
+    ``outputs[0]`` is the artifact staged as the Platform Designer component's
+    ``spade.quartus.sv``; Python-mechanism producers may declare additional
+    outputs (for example the simulation bundle).  ``inputs`` are the explicit
+    Ninja dependencies in dependency order, and ``python_args`` are the argv
+    passed to ``python -m <python_module>`` by the graph.
+    """
+
+    rule: str
+    outputs: tuple[PurePosixPath, ...]
+    inputs: tuple[PurePosixPath, ...]
+    description: str
+    mechanism: BundleMechanism
+    python_module: str | None = None
+    python_args: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not self.outputs:
+            raise ValueError("core bundle producer needs at least one output")
+        if self.mechanism is BundleMechanism.CONCATENATION and len(self.outputs) != 1:
+            raise ValueError("concatenation bundle producer has exactly one output")
+        if self.mechanism is BundleMechanism.PYTHON:
+            if self.python_module is None:
+                raise ValueError("python bundle producer needs python_module")
+            if not self.python_args:
+                raise ValueError("python bundle producer needs python_args")
+
+
+@dataclass(frozen=True)
+class GhrdCoreVariantConfig:
+    """One opt-in alternative GHRD variant (core HDL bundle producer).
+
+    The variant reuses the baseline Platform Designer staging via
+    :meth:`PlatformDesignerConfig.for_variant`, only replacing the staged
+    ``ip/ingrid_spade_core/spade.quartus.sv`` with ``bundle.outputs[0]``.
+    """
+
+    suffix: str
+    description: str
+    build_dir: PurePosixPath
+    bundle: CoreBundleProducer
 
 
 @dataclass(frozen=True)
@@ -391,10 +440,10 @@ class ProjectConfig:
     linux: LinuxFlowConfig
     image: ImageConfig
     sources: tuple[SourceCheckout, ...]
-    # Optional ARCHIVED selectable-alternative GHRD build (hand-written
-    # SystemVerilog core twin under rtl/archive/spade_sv/): separate build
-    # outputs, opt-in historical comparison only (never part of `soc`).
-    platform_archive_sv: PlatformDesignerConfig | None = None
+    # Optional opt-in alternative GHRD variants (archived SV twin, SV core
+    # reimplementation): each carries its own build directory, description and
+    # core-HDL bundle producer; never part of the default `soc` group.
+    core_variants: tuple[GhrdCoreVariantConfig, ...] = ()
     #: build-system policy records (pybuild.config.decisions); build.py
     #: passes them explicitly so the description dependency is visible.
     decisions: tuple[Decision, ...] = ALL_DECISIONS

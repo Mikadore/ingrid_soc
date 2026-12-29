@@ -79,12 +79,17 @@ class TestFilesetsAgainstRealRepo:
         archived_duts = {dut for _, dut in project.sim.archive_sv_tests}
         assert active_duts.isdisjoint(archived_duts)
         assert "archive_spade_sv_core" in archived_duts
-        assert project.platform_archive_sv is not None
-        assert project.platform_archive_sv.build_dir == Path("build/ghrd-archive-sv")
-        assert project.platform_archive_sv.core_override_verilog == Path(
+        archive_variants = [
+            variant for variant in project.core_variants
+            if variant.suffix == "-archive-sv"
+        ]
+        assert len(archive_variants) == 1
+        archive = archive_variants[0]
+        assert archive.build_dir == Path("build/ghrd-archive-sv")
+        assert archive.bundle.outputs[0] == Path(
             "build/archive_sv_core/spade.quartus.sv"
         )
-        for source in project.platform_archive_sv.core_override_sources:
+        for source in archive.bundle.inputs:
             assert str(source).startswith("rtl/archive/spade_sv/"), source
             assert (REPO_ROOT / str(source)).is_file(), source
 

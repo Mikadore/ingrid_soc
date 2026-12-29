@@ -54,6 +54,9 @@ from pybuild.config.platform_map import (
     UartRegister,
 )
 from pybuild.config.project import (
+    BundleMechanism,
+    CoreBundleProducer,
+    GhrdCoreVariantConfig,
     HpsToolConfig,
     IpTestConfig,
     LinuxFlowConfig,
@@ -935,22 +938,27 @@ def project(root: Path) -> ProjectConfig:
         *(source for source in filesets["archive_spade_sv_core"].files),
         _P("rtl/archive/spade_sv/ingrid_sv_quartus_alias.sv"),
     )
-    platform_archive_sv = PlatformDesignerConfig(
-        script=platform.script,
-        system_name=platform.system_name,
-        command_dir=platform.command_dir,
+    archive_variant = GhrdCoreVariantConfig(
+        suffix="-archive-sv",
+        description="ARCHIVED hand-written SystemVerilog core twin",
         build_dir=_P("build/ghrd-archive-sv"),
-        baseline_source_dir=platform.baseline_source_dir,
-        baseline_build_dir=_P("build/ghrd-archive-sv"),
-        baseline_project=platform.baseline_project,
-        baseline_system=platform.baseline_system,
-        baseline_sources=platform.baseline_sources,
-        # Same generated component inputs (mailbox register-map package) as
-        # the baseline: the staged system file is byte-identical.
-        extra_staged=platform.extra_staged,
-        core_override_verilog=_P("build/archive_sv_core/spade.quartus.sv"),
-        core_override_sources=archive_sv_core_override_sources,
+        bundle=CoreBundleProducer(
+            rule="ARCHIVE_SV_CORE_BUNDLE",
+            outputs=(_P("build/archive_sv_core/spade.quartus.sv"),),
+            inputs=archive_sv_core_override_sources,
+            description=(
+                "concatenate the ARCHIVED hand-written SystemVerilog "
+                "core twin for Platform Designer"
+            ),
+            mechanism=BundleMechanism.CONCATENATION,
+        ),
     )
+
+    # Opt-in SV-core variant: same GHRD staging with the generated core
+    # boundary renamed/bundled with the from-scratch SystemVerilog sources.
+    # (The bundle producer uses pybuild.sv_core_bundle; SV source list will
+    # be added when Subagent A lands the SV core fileset.)
+    core_variants = (archive_variant,)
 
     # --------------------------------------------------------------------
     # Root Swim/Spade project (spade sources under src/, output build/spade.sv).
@@ -1247,7 +1255,7 @@ def project(root: Path) -> ProjectConfig:
         lint_filesets=("ingrid_core", "ingrid_memory"),
         quartus=quartus,
         platform=platform,
-        platform_archive_sv=platform_archive_sv,
+        core_variants=core_variants,
         sim=sim,
         hello=hello,
         rv64_bringup=rv64_bringup,

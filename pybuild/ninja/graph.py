@@ -23,7 +23,12 @@ from pathlib import Path, PurePosixPath
 
 from pybuild import __version__
 from pybuild.config.decisions import DecisionId
-from pybuild.config.project import ProjectConfig
+from pybuild.config.project import (
+    BundleMechanism,
+    CoreBundleProducer,
+    PlatformDesignerConfig,
+    ProjectConfig,
+)
 from pybuild.ninja.emitter import render, shjoin, shq, write_if_changed
 from pybuild.ninja.model import (
     Blocker,
@@ -744,16 +749,69 @@ def _soc(
     # --- Platform Designer generation: blocked until QSys/HPS revision 1 ----
     # The reviewed GHRD is a separate, opt-in baseline. It does not resolve
     # Ingrid's own future platform map or make the blinky flow depend on HPS.
-    # An optional ARCHIVED variant (project.platform_archive_sv) stages the
-    # identical GHRD into a separate build directory with the archived
-    # hand-written SystemVerilog core twin (rtl/archive/spade_sv/) in place
-    # of the generated Spade core HDL, for the historical post-fit Fmax
-    # comparison only. It is never part of the default baseline `soc` group.
-    # Only the core HDL differs; the staged qsys/qsf/sdc and component
-    # metadata are byte-identical copies.
-    def emit_ghrd_variant(pd, suffix: str, *, baseline: bool) -> None:
-        # suffix is "" for the baseline variant and "-archive-sv" for the
-        # archived twin build.
+    # Alternative core variants (project.core_variants) each stage the same
+    # GHRD sources into a separate build directory with a different core HDL
+    # bundle in place of the generated Spade core. They are never part of the
+    # default baseline `soc` group. Only the core HDL differs; the staged
+    # qsys/qsf/sdc and component metadata are byte-identical copies.
+    def emit_core_bundle(producer: CoreBundleProducer) -> None:
+        """Emit the single Ninja edge producing one variant's core HDL bundle."""
+        if producer.mechanism is BundleMechanism.CONCATENATION:
+            if python.found:
+                assert len(producer.outputs) == 1
+                output = producer.outputs[0]
+                parts = [shjoin(["mkdir", "-p", str(output.parent)])]
+                parts.append(
+                    "cat " + " ".join(shq(str(project.root / s))
+                                     for s in producer.inputs)
+                    + f" > {shq(str(output))}"
+                )
+                edges.append(NinjaEdge(
+                    rule=producer.rule,
+                    outputs=producer.outputs,
+                    inputs=producer.inputs,
+                    command=" && ".join(parts),
+                    description=producer.description,
+                ))
+        elif producer.mechanism is BundleMechanism.PYTHON:
+            if python.found:
+                assert producer.python_module is not None
+                edges.append(NinjaEdge(
+                    rule=producer.rule,
+                    outputs=producer.outputs,
+                    inputs=producer.inputs,
+                    command=shjoin([
+                        str(python.path),
+                        "-m",
+                        producer.python_module,
+                        *producer.python_args,
+                    ]),
+                    description=producer.description,
+                ))
+        else:  # pragma: no cover - enum exhaustiveness
+            raise ValueError(f"unknown bundle mechanism {producer.mechanism}")
+
+    def emit_ghrd_variant(
+        pd: PlatformDesignerConfig,
+        suffix: str,
+        description: str,
+        *,
+        baseline: bool,
+        bundle: CoreBundleProducer | None = None,
+    ) -> None:
+        # suffix is "" for the baseline and the variant's suffix otherwise.
+        generate_description = (
+            "Generate the reviewed DE10-Nano GHRD baseline" if baseline else
+            f"Generate the {description} GHRD (opt-in comparison only)"
+        )
+        compile_description = (
+            "Compile the reviewed DE10-Nano GHRD baseline" if baseline else
+            f"Compile the {description} GHRD (opt-in comparison only)"
+        )
+        rbf_description = (
+            "Convert the GHRD baseline to RBF" if baseline else
+            f"Convert the {description} GHRD build to RBF (opt-in)"
+        )
         bd = pd.baseline_build_dir
         qip = bd / pd.baseline_system / "synthesis" / f"{pd.baseline_system}.qip"
         sopc = bd / f"{pd.baseline_system}.sopcinfo"
@@ -764,13 +822,15 @@ def _soc(
         # HDL copy. For the baseline that is the flattened generated Spade
         # file (its producer uses the content-committed Spade snapshot when
         # configured, so Swim's output restamping does not force a full GHRD
-        # build); for the archived twin variant it is the concatenated
-        # archived hand-written SystemVerilog core.
-        core_verilog = project.spade.quartus_verilog if baseline else pd.core_override_verilog
-        override_output = None
-        override_staged = None
-        if not baseline:
-            assert core_verilog is not None
+        # build); for an alternative variant it is the bundle's primary
+        # artifact (for example the concatenated archived core or the SV-core
+        # bundle built by pybuild.sv_core_bundle).
+        if baseline:
+            core_verilog = project.spade.quartus_verilog
+            override_staged = None
+        else:
+            assert bundle is not None
+            core_verilog = bundle.outputs[0]
             override_staged = (bd / "ip" / "ingrid_spade_core" / "spade.quartus.sv")
         # Simulation-only wrappers (SimConfig.ip_tests) may bind generated
         # vendor HDL under the Platform Designer build directory (for example
@@ -782,26 +842,10 @@ def _soc(
             source for cfg in project.sim.ip_tests for source in cfg.sources
             if str(source).startswith(str(bd) + "/")
         }))
-        # The concatenated core bundle has one producer edge (per variant).
-        if not baseline and pd.core_override_sources:
-            override_output = _P("build/archive_sv_core/spade.quartus.sv")
-            if python.found:
-                cat_parts = [shjoin(["mkdir", "-p", str(override_output.parent)])]
-                cat_parts.append(
-                    "cat " + " ".join(shq(str(project.root / s))
-                                      for s in pd.core_override_sources)
-                    + f" > {shq(str(override_output))}"
-                )
-                edges.append(NinjaEdge(
-                    rule="ARCHIVE_SV_CORE_BUNDLE",
-                    outputs=(override_output,),
-                    inputs=pd.core_override_sources,
-                    command=" && ".join(cat_parts),
-                    description=(
-                        "concatenate the ARCHIVED hand-written SystemVerilog "
-                        f"core twin for Platform Designer -> {override_output}"
-                    ),
-                ))
+        # A variant's core bundle has one producer edge each (when Python is
+        # available, matching the legacy archive path).
+        if bundle is not None:
+            emit_core_bundle(bundle)
         # Generated component inputs staged next to their consumers (for
         # example the mailbox register-map package rendered from the platform
         # map by the register-map edge).
@@ -833,9 +877,9 @@ def _soc(
             for source, dest in extra_staged_pairs:
                 stage_parts.append(shjoin(["mkdir", "-p", str(dest.parent)]))
                 stage_parts.append(shjoin(["cp", str(source), str(dest)]))
-            if not baseline and override_output is not None and override_staged is not None:
+            if not baseline and override_staged is not None:
                 stage_parts.append(shjoin(["mkdir", "-p", str(override_staged.parent)]))
-                stage_parts.append(shjoin(["cp", str(override_output), str(override_staged)]))
+                stage_parts.append(shjoin(["cp", str(core_verilog), str(override_staged)]))
             stage = " && ".join(stage_parts)
             generate = shjoin([str(qsys_generate.path), str(bd / f"{pd.baseline_system}.qsys"), "--synthesis=VERILOG"])
             remove_targets = (qip, sopc, *pd_generated_outputs)
@@ -851,7 +895,6 @@ def _soc(
             )
             if not baseline:
                 variant_outputs = (*variant_outputs, override_staged)
-                variant_inputs = (*variant_inputs, override_output)
             edges.append(NinjaEdge(
                 rule="QSYS_BASELINE", outputs=variant_outputs,
                 inputs=variant_inputs,
@@ -870,10 +913,7 @@ def _soc(
             aliases.append(NinjaAlias(f"ghrd{suffix}-generate", (str(qip), str(sopc))))
             aliases.append(NinjaAlias(gen_target, (str(qip), str(sopc))))
             results.append(TargetResult(name=gen_target, group=TargetId.SOC,
-                description=("Generate the reviewed DE10-Nano GHRD baseline"
-                             if baseline else
-                             "Generate the ARCHIVED hand-written SystemVerilog "
-                             "core twin GHRD (opt-in comparison only)"),
+                description=generate_description,
                 ready=True, in_group_alias=False,
                 outputs=(str(qip), str(sopc)), ninja_target=gen_target))
         else:
@@ -886,10 +926,7 @@ def _soc(
             ) if b is not None)
             gen_target = f"platform-generate{suffix}"
             results.append(TargetResult(name=gen_target, group=TargetId.SOC,
-                description=("Generate the reviewed DE10-Nano GHRD baseline"
-                             if baseline else
-                             "Generate the ARCHIVED hand-written SystemVerilog "
-                             "core twin GHRD (opt-in comparison only)"),
+                description=generate_description,
                 ready=False, in_group_alias=False, blockers=blockers))
         compile_target = f"ghrd-bitstream{suffix}"
         if (qsys_generate.found and quartus_sh.found and swim.found
@@ -903,10 +940,7 @@ def _soc(
                 command=f"rm -f {shq(str(sof.relative_to(bd)))} && {compile_cmd}"))
             aliases.append(NinjaAlias(compile_target, (str(sof),)))
             results.append(TargetResult(name=compile_target, group=TargetId.SOC,
-                description=("Compile the reviewed DE10-Nano GHRD baseline"
-                             if baseline else
-                             "Compile the ARCHIVED hand-written SystemVerilog "
-                             "core twin GHRD (opt-in comparison only)"),
+                description=compile_description,
                 ready=True, in_group_alias=False, outputs=(str(sof),), ninja_target=compile_target))
         else:
             blockers = tuple(b for b in (
@@ -918,10 +952,7 @@ def _soc(
                                       "needed to build/link the Zig bootloader embedded in the GHRD image"),
             ) if b is not None)
             results.append(TargetResult(name=compile_target, group=TargetId.SOC,
-                description=("Compile the reviewed DE10-Nano GHRD baseline"
-                             if baseline else
-                             "Compile the ARCHIVED hand-written SystemVerilog "
-                             "core twin GHRD (opt-in comparison only)"),
+                description=compile_description,
                 ready=False, in_group_alias=False, blockers=blockers))
         rbf = bd / f"{pd.baseline_project}.rbf"
         rbf_target = f"ghrd-rbf{suffix}"
@@ -932,9 +963,7 @@ def _soc(
                 workdir=bd, command=cpf_cmd))
             aliases.append(NinjaAlias(rbf_target, (str(rbf),)))
             results.append(TargetResult(name=rbf_target, group=TargetId.SOC,
-                description=("Convert the GHRD baseline to RBF"
-                             if baseline else
-                             "Convert the ARCHIVED SV-core GHRD build to RBF (opt-in)"),
+                description=rbf_description,
                 ready=True, in_group_alias=False, outputs=(str(rbf),), ninja_target=rbf_target))
         else:
             blockers = tuple(b for b in (
@@ -947,14 +976,18 @@ def _soc(
                                       "needed to build/link the Zig bootloader embedded in the GHRD image"),
             ) if b is not None)
             results.append(TargetResult(name=rbf_target, group=TargetId.SOC,
-                description=("Convert the GHRD baseline to RBF"
-                             if baseline else
-                             "Convert the ARCHIVED SV-core GHRD build to RBF (opt-in)"),
+                description=rbf_description,
                 ready=False, in_group_alias=False, blockers=blockers))
 
-    emit_ghrd_variant(project.platform, "", baseline=True)
-    if project.platform_archive_sv is not None:
-        emit_ghrd_variant(project.platform_archive_sv, "-archive-sv", baseline=False)
+    emit_ghrd_variant(project.platform, "", "", baseline=True)
+    for variant in project.core_variants:
+        emit_ghrd_variant(
+            project.platform.for_variant(variant.build_dir),
+            variant.suffix,
+            variant.description,
+            baseline=False,
+            bundle=variant.bundle,
+        )
     pd_blockers = [_decision_blocker(project, DecisionId.QSYS_HPS_REVISION, "needed before any QSys generation runs")]
     for tool_id in (ToolId.QSYS_SCRIPT, ToolId.QSYS_GENERATE):
         b = _missing_tool_blocker(inv, tool_id, "needed by the future Ingrid platform target")
@@ -2242,6 +2275,7 @@ _RULES: tuple[NinjaRule, ...] = (
     NinjaRule("SPADE_COMMIT", "commit Spade HDL snapshot $out", restat=True),
     NinjaRule("SPADE_QUARTUS", "flatten Spade scoped module names for Quartus $out", restat=True),
     NinjaRule("ARCHIVE_SV_CORE_BUNDLE", "concatenate the ARCHIVED hand-written SystemVerilog core twin for Quartus $out"),
+    NinjaRule("SV_CORE_BUNDLE", "produce the opt-in SV-core HDL bundle $out"),
     NinjaRule("QEMU_RUN", "qemu smoke run $out"),
     NinjaRule("CONTAINER_BUILD", "podman build ingrid-image"),
     NinjaRule("UBOOT_CONFIG", "u-boot defconfig $out"),
