@@ -71,6 +71,7 @@ class DoctorScope(enum.StrEnum):
     HPS = "hps"
     LINUX = "linux"
     SD_IMAGE = "sd-image"
+    DOCS = "docs"
 
 
 class GraphGroup(enum.StrEnum):
@@ -80,6 +81,7 @@ class GraphGroup(enum.StrEnum):
     FIRMWARE = "firmware"
     HPS = "hps"
     IMAGE = "image"
+    DOCS = "docs"
 
 
 class TestSuite(enum.StrEnum):

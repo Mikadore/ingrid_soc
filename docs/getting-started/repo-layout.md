@@ -1,27 +1,30 @@
-# 04 — Repo guide, porting plan, and HPS Linux notes
+# Repository Layout & Developer Guide
 
 ## What's in this repo
 
 ```
-pyproject.toml           single uv project: ingrid CLI + cocotb env (python 3.12/3.13)
+pyproject.toml           single uv project: ingrid CLI + cocotb env (+ optional docs group)
 build.py                 the authoritative project description (loaded by pybuild)
-pybuild/                 the reusable build-system implementation (see docs/06)
+pybuild/                 the reusable build-system implementation (see build-system.md)
   cli/                     the ingrid CLI (Typer + Rich)
   config/                  typed schema: board/filesets/maps/sources/decisions/
                            project (dataclasses; values come from build.py)
-  mapgen.py                generated SystemVerilog/C views of the local map
+  mapgen.py                generated SV/C/Zig/Rust/ld/JSON/Markdown views of the platform map
+  docs_stage.py            pure-Markdown -> Sphinx staging helper (invoked by Ninja)
   tools/                   tool specs + resolution order + version probing
   ninja/                   manifest model, emitter, graph generator
   sim/runner.py            cocotb runner
 swim.toml / swim.lock    the root Swim project: pinned Spade compiler revision
-src/                     Spade sources (Swim expects src/main.spade; every
-                         subdirectory there would be a Spade module)
-src/main.spade           inactive Avalon-MM interface shell (docs/12)
+src/                     Spade sources (Swim treats every subdirectory as a Spade module)
+  main.spade               active RV64IM M-mode core (`ingrid_spade_core`)
+  decode.spade, alu.spade, multiplier.spade, divider.spade, csr.spade,
+  regfile.spade, memory_unit.spade, uart.spade, clint.spade, common.spade
 hps/                     Rust library + thin CLI for the Ingrid HPS boundary (Cargo workspace)
 rtl/                     project SystemVerilog
   ingrid/                  historical RV64 reference components and tests
-                           (see rtl/ingrid/README.md); not the new core
-  reference/               nonsynthesizable RV32 reference model (docs/01)
+                           (see rtl/ingrid/README.md); not the active core
+  archive/spade_sv/        archived SV twin for opt-in historical Fmax comparison
+  reference/               nonsynthesizable RV32 reference model
   smoke_blinky.sv          counter/LED (Verilator+cocotb sanity)
   smoke_axil_periph.sv     AXI4-Lite register block (ID/SCRATCH/COUNT/CTRL)
   smoke_axi_mem.sv         AXI4 slave RAM with W-backpressure + variable R latency
@@ -32,16 +35,16 @@ sim/                     cocotb benches + runners
   run_tests.py             thin wrapper (preserved CLI)
   run_soc.py               reserved whole-chip/stack entry point (not implemented)
 tests/                   pytest: config, tools, ninja graph, CLI behavior
-build/                   generated build.ninja + stamps/logs + build/spade.sv
+build/                   generated build.ninja + stamps/logs + build/spade.sv + build/docs/
                          (disposable, git-ignored; shared with Swim -- swim
-                         clean wipes it all, see docs/06)
+                         clean wipes it all, see build-system.md)
 Bender.yml               ordered HDL source sets; Bender.lock pins HDL dependencies
 quartus/                 headless Quartus project scripts + ported SDC/pins
-platform/                Platform Designer (Qsys) HPS Tcl skeleton
+platform/                Platform Designer (Qsys) HPS Tcl + reviewed GHRD (`platform/ghrd/`)
 sw/                      Zig soft-core firmware tree (library + apps) + tools
 toolchain/               Zig firmware + legacy xPack RISC-V GCC; Rust HPS install scripts; container recipes
-docs/                    this documentation set (docs/01 records the removed
-                         old-project archive as an audit)
+docs/                    pure GFM Markdown documentation (living + history/)
+docs-site/               standalone Sphinx (Read the Docs theme) wrapper config
 ```
 
 ## Proven commands (all passing)
@@ -58,22 +61,25 @@ toolchain/install-zig.sh         # pinned Zig firmware toolchain (soft core)
 toolchain/install-rust.sh        # Rust + ARM Cortex-A9 musl target for HPS library/CLI
 uv run ingrid doctor             # per-target dependency report (versions, paths, blockers)
 uv run ingrid test               # lint + cocotb + QEMU + HPS check/tests
-uv run ingrid test spade         # Cocotb smoke of the generated Spade shell
+uv run ingrid test spade         # Cocotb suites for the generated Spade core & peripherals
 uv run ingrid test smoke --sim questa   # cocotb tests under licensed Questa-Altera Starter
 uv run ingrid build firmware     # Zig soft-core firmware build
 uv run ingrid build hps          # Rust HPS library/CLI ARM Cortex-A9 cross-build
 uv run ingrid test hps           # Rust HPS workspace check + behavioral tests
 uv run ingrid build soc          # headless Quartus compile -> SOF -> RBF
+uv run ingrid build docs         # build standalone Sphinx HTML docs under build/docs/html/
 ```
 
 Vendor toolchain env: `source toolchain/env-quartus.sh` (Quartus/Questa on
 PATH + `SALT_LICENSE_SERVER`). The CLI also auto-discovers the
 vendor-default install locations (`~/altera_lite/<ver>/...`) and honors
-`QUARTUS_ROOTDIR`/`QUESTA_HOME`/`INGRID_TOOL_*` env overrides (docs/06).
+`QUARTUS_ROOTDIR`/`QUESTA_HOME`/`INGRID_TOOL_*` env overrides
+([Build System](build-system.md)).
 
-See docs/02-toolchain-research.md for the full tested/pending matrix,
-docs/03-manual-actions.md for the single manual step (Quartus download),
-and docs/06-build-system.md for the build-system architecture.
+See [Toolchain Research](../history/decisions/02-toolchain-research.md) for the
+initial compatibility matrix, [Toolchain Setup](toolchain-setup.md) for the
+manual Quartus/Questa setup, and [Build System](build-system.md) for the
+build-system architecture.
 
 Once Quartus is installed and `QUARTUS_ROOTDIR` is set:
 

@@ -2,7 +2,7 @@
 
 This document reports the first HPS-controlled boot milestone implemented on
 branch `codex/hps-boot-milestone`. The interface contract is
-[docs/19-hps-boot-handoff.md](19-hps-boot-handoff.md); this file records what
+[docs/19-hps-boot-handoff.md](../../features/hps-boot-handoff.md); this file records what
 was built, how to build and run it, the exact checks that were executed, and
 what remains deliberately unverified or deferred.
 

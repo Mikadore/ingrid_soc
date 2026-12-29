@@ -1,0 +1,28 @@
+/* Polish tweaks for classic sphinx-rtd-theme (table wrapping + content width). */
+
+.wy-nav-content {
+    max-width: 1080px;
+}
+
+/* Prevent wide register-map / memory-map tables from clipping awkwardly */
+.wy-table-responsive table td,
+.wy-table-responsive table th {
+    white-space: normal !important;
+    word-break: break-word;
+}
+
+.wy-table-responsive {
+    overflow-x: auto;
+    margin-bottom: 1.25em;
+}
+
+/* Keep Mermaid diagrams legible and centered */
+.mermaid {
+    text-align: center;
+    margin: 1.25em 0;
+}
+
+.mermaid svg {
+    max-width: 100%;
+    height: auto;
+}

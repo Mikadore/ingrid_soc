@@ -4,11 +4,11 @@ Status date: 2026-12-25. Tree: `master` at
 `19ec5551dce35418ee6b4a72232634c9e91cbb3a`.
 
 > **Later tree note.** The tree now also contains the fabric Avalon-MM UART
-> and combined IRQ integration ([docs/23-uart.md](23-uart.md)), the Rust HPS
+> and combined IRQ integration ([docs/23-uart.md](../../features/fabric-uart.md)), the Rust HPS
 > workspace + Zig soft-core firmware migration
-> ([docs/25-hps-firmware-migration-baseline.md](25-hps-firmware-migration-baseline.md),
-> [docs/26-zig-firmware-tree.md](26-zig-firmware-tree.md)), and the RV64M
-> extension ([docs/27-rv64-m-extension.md](27-rv64-m-extension.md)). For the
+> ([docs/25-hps-firmware-migration-baseline.md](../decisions/25-hps-firmware-migration-baseline.md),
+> [docs/26-zig-firmware-tree.md](../../subsystems/firmware/zig-firmware.md)), and the RV64M
+> extension ([docs/27-rv64-m-extension.md](../../subsystems/spade-core/rv64m-extension.md)). For the
 > subsequent DE10-Nano + Pi Zero 2 W hardware run verifying the Rust
 > `ingrid-hps` CLI, Zig `uart-payload.bin`, live fabric UART `INGRID\r\n` TX
 > banner, and `PAYLOAD_ACTIVE` rejection, see
@@ -569,7 +569,7 @@ Suggested next steps:
 
 ## 9. Reference index
 
-- Contract: [docs/19-hps-boot-handoff.md](19-hps-boot-handoff.md)
+- Contract: [docs/19-hps-boot-handoff.md](../../features/hps-boot-handoff.md)
 - Milestone evidence and simulation checks:
   [docs/20-hps-boot-evidence.md](20-hps-boot-evidence.md)
 - Board CLI and UIO/boot library: `hps/README.md`, `hps/ingrid.zig`,

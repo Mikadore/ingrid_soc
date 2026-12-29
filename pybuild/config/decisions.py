@@ -58,7 +58,7 @@ ALL_DECISIONS: tuple[Decision, ...] = (
             "map and handoff when the Ingrid-facing shell is added."
         ),
         blocks=(TargetId.SOC,),
-        docs="docs/14-ghrd-build.md; docs/06-build-system.md",
+        docs="docs/subsystems/platform-designer/ghrd-baseline.md; docs/getting-started/build-system.md",
     ),
     Decision(
         id=DecisionId.LINUX_KERNEL_SOURCE,
@@ -74,7 +74,7 @@ ALL_DECISIONS: tuple[Decision, ...] = (
         ),
         recommendation="Pin a mainline stable release (LTS).",
         blocks=(),
-        docs="docs/05-hps-linux-notes.md; docs/06",
+        docs="docs/subsystems/hps/linux-and-sd-image.md; docs/getting-started/build-system.md",
         resolution=(
             "RESOLVED: Linux 6.18.68 (mainline stable LTS, commit "
             "a3c82e3f4eda6662daba4bc5b67b4078cc76aa60, verified against "
@@ -99,7 +99,7 @@ ALL_DECISIONS: tuple[Decision, ...] = (
         ),
         recommendation="distro cross GCC; keep zig cc validated for self-containment.",
         blocks=(),
-        docs="docs/06-build-system.md",
+        docs="docs/getting-started/build-system.md",
         resolution=(
             "RESOLVED: Debian gcc-arm-linux-gnueabihf 14.2.0 from the pinned "
             "toolchain container (ingrid-image, digest-pinned debian:trixie), "
@@ -118,7 +118,7 @@ ALL_DECISIONS: tuple[Decision, ...] = (
         ),
         recommendation="Debian armhf per the guide for the first image.",
         blocks=(),
-        docs="docs/05-hps-linux-notes.md; docs/06",
+        docs="docs/subsystems/hps/linux-and-sd-image.md; docs/getting-started/build-system.md",
         resolution=(
             "RESOLVED: Debian 13 'trixie' (13.8 stable) armhf, bootstrapped from "
             "the pinned snapshot.debian.org run 20261218T204649Z with an "
@@ -139,7 +139,7 @@ ALL_DECISIONS: tuple[Decision, ...] = (
         ),
         recommendation="mkfs.ext4 -d from the container-native tree.",
         blocks=(),
-        docs="docs/06-build-system.md",
+        docs="docs/getting-started/build-system.md",
         resolution=(
             "RESOLVED: mkfs.ext4 -d populates the root partition from the "
             "container-native rootfs tree (real uid 0 inside the ingrid-image "
@@ -162,7 +162,7 @@ ALL_DECISIONS: tuple[Decision, ...] = (
         ),
         recommendation="Upstream sources, pinned commits, explicit access policy.",
         blocks=(),
-        docs="docs/06-build-system.md",
+        docs="docs/getting-started/build-system.md",
         resolution=(
             "RESOLVED: upstream U-Boot v2026.07 (commit ece349ade2973e220f...), "
             "Linux 6.18.68, Debian 13.8 armhf snapshot 20261218T204649Z; MBR "

@@ -1,8 +1,16 @@
-# 05 — HPS Linux integration notes (DE10-Nano)
+# HPS Linux Integration Notes (DE10-Nano)
 
-Status: **documented / not yet executed on hardware**. Sources: zangman
-de10-nano guide (checked live today — it is maintained, now referencing
-2026-era tags like U-Boot `v2026.07`), plus Intel/Altera SoC FPGA conventions.
+> [!NOTE]
+> **Hardware verification status:** The Rust `ingrid-hps` UIO library/CLI,
+> `ghrd-bram` and `ingrid-mbox` device-tree bindings, and end-to-end boot
+> handoff with Zig UART payload have been verified on live DE10-Nano hardware
+> (see [2026-12-26 board evidence](../../history/bringup-log/28-hps-uart-board-evidence.md)).
+> Runtime configfs FPGA overlays and UIO fabric-to-HPS interrupts (`f2h_irq0`)
+> remain unimplemented extension points.
+
+Sources: zangman DE10-Nano guide (referencing 2026-era tags such as U-Boot
+`v2026.07`), plus Intel/Altera SoC FPGA conventions and verified DE10-Nano
+board runs.
 
 ## Component inventory and coupling to Quartus
 

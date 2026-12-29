@@ -33,17 +33,18 @@
   `build/` directory — document that consequence before relying on it. Do
   not add non-Spade directories under `src/`: Swim treats each directory
   there as a Spade module. Keep Cocotb on the existing runner.
-- There is no current core implementation. Treat `rtl/ingrid` as reference
-  material and `rtl/` as a reusable component library. The new core belongs
-  primarily in the `src/` core workspace and may be written in Spade or in
-  SystemVerilog with a Spade wrapper. Preserve Swim's module layout and route
-  source ordering through Bender and the existing Ninja graph.
+- The active RV64IM core and core-domain peripherals live in the `src/`
+  Spade workspace (`src/main.spade`, `src/uart.spade`, `src/clint.spade`,
+  etc.). Treat `rtl/ingrid` as reference material and `rtl/` as a reusable
+  component library. Preserve Swim's module layout and route source ordering
+  through Bender and the existing Ninja graph.
 - Keep Rust HPS userspace library/CLI code under `hps` in the root Cargo
   workspace, built through the existing Python/Ninja graph. Do not replace
   its ARM Cortex-A9 cross-build with the RISC-V GCC or the Linux image cross
   compiler. Zig is reserved for software that runs on the FPGA soft core
   (`sw`), kept in the repository without forcing Zig into Cargo. See
-  `docs/25-hps-firmware-migration-baseline.md` for the agreed baseline.
+  `docs/history/decisions/25-hps-firmware-migration-baseline.md` for the
+  agreed baseline.
 - Keep the reusable build-system implementation in `pybuild` (CLI under
   `pybuild/cli/`) and the project-specific description in the root
   `build.py`; pybuild loads the description from `build.py`, so values
@@ -102,3 +103,37 @@
 - Never write to an SD card or program hardware as a side effect of a build,
   test, or validation command. Keep flashing and board boot explicit.
 - Keep first-boot credentials machine-local and out of source control.
+
+## Documentation maintenance
+
+- Keep every file under `docs/` in **pure GitHub-Flavored Markdown** so docs
+  remain cleanly readable by humans, GitHub, and coding agents. Do not put
+  Sphinx/MyST-only directives (`{toctree}`, `{ref}`, `:::{note}`) inside
+  `docs/`. Standard ```` ```mermaid ```` fences, GFM tables, GitHub alerts
+  (`> [!NOTE]`), and relative `.md` links are rendered by the separate Sphinx
+  pipeline (`docs-site/` → `build/docs/html/` via Ninja).
+- Maintain the strict separation between **living docs** and **history**:
+  - **Living docs** (`docs/getting-started/`, `docs/architecture/`,
+    `docs/core-overview/`, `docs/subsystems/`, `docs/features/`) describe how
+    the system works *today*. Whenever an implementation PR changes core ISA
+    behavior, microarchitecture/FSM states, Avalon-MM signaling, memory/IRQ
+    maps, QSys wiring, HPS CLI behavior, or Zig firmware structure, update
+    the corresponding living doc in the same PR. Do not leave stale banners
+    contradicting the body text.
+  - **Historical records** (`docs/history/decisions/`,
+    `docs/history/experiments/`, `docs/history/bringup-log/`) are immutable
+    point-in-time records of design audits, Fmax experiments, and hardware
+    bring-up runs. Never rewrite history to match newer behavior; add new
+    dated/numbered entries for new experiments or board runs and record the
+    milestone in `docs/history/changelog.md`.
+- Keep declarative memory and register constants in `build.py`
+  (`PlatformMapConfig`). Do not copy-paste generated register tables by hand
+  when `pybuild.mapgen` renders the authoritative view into the docs build.
+- Keep subsystem `README.md` files (`hps/README.md`, `sw/zig/README.md`,
+  `rtl/ingrid/README.md`, `platform/ghrd/ip/ingrid_mailbox/README.md`, etc.)
+  accurate next to their code — the Sphinx staging step pulls them into the
+  documentation site without duplicating them.
+- When adding, renaming, or removing a page under `docs/`, update
+  `docs-site/nav.toml` (and `docs/index.md` / `docs/history/changelog.md` as
+  appropriate) and verify the site builds cleanly without warnings via
+  `uv run ingrid build docs` (requires `uv sync --group docs`).
