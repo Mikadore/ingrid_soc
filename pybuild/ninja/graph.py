@@ -1447,6 +1447,12 @@ def _tests(
         "ARCHIVED opt-in Cocotb comparison of the hand-written SystemVerilog Spade core twin under {sim}",
         requires_swim=False,
     )
+    emit_spade_style_tests(
+        project.sim.sv_core_tests,
+        "test-sv-core-{sim}",
+        "Cocotb tests of the from-scratch SV Ingrid core and unit DUTs under {sim}",
+        requires_swim=False,
+    )
 
     # Opt-in vendor-IP cocotb suites (SimConfig.ip_tests, IpTestConfig):
     # each DUT combines a simulation-only wrapper (sim/ip/) with generated

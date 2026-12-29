@@ -91,6 +91,8 @@ class TestSuite(enum.StrEnum):
     # Explicit opt-in suite for the archived SV twin comparison only; never
     # included in `spade` or `all`.
     ARCHIVE_SV = "spade-archive-sv"
+    # Opt-in from-scratch SV core unit/black-box suites; never in `all`.
+    SV_CORE = "sv-core"
     HPS = "hps"
     SW = "sw"
     LINT = "lint"
@@ -369,6 +371,9 @@ def test(
     elif suite is TestSuite.ARCHIVE_SV:
         # Explicit opt-in archived SV twin comparison (rtl/archive/spade_sv/).
         aliases = [f"test-archive-spade-sv-{sim.value}"]
+    elif suite is TestSuite.SV_CORE:
+        # Explicit opt-in from-scratch SV core unit and black-box suites.
+        aliases = [f"test-sv-core-{sim.value}"]
     elif suite is TestSuite.SW:
         aliases = ["test-sw"]
     elif suite is TestSuite.HPS:
@@ -379,7 +384,8 @@ def test(
         aliases = [f"test-smoke-{sim.value}", "test-sw", "test-hps-rust", "lint"]
 
     if sim is SimChoice.QUESTA and any(
-        a.startswith(("test-smoke-questa", "test-spade-questa", "test-archive-spade-sv-questa"))
+        a.startswith(("test-smoke-questa", "test-spade-questa",
+                      "test-archive-spade-sv-questa", "test-sv-core-questa"))
         for a in aliases
     ):
         problems = sim_runner.check_questa_prereqs(inv)

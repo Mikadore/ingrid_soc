@@ -203,4 +203,24 @@ what the SV core may legitimately differ in from what it may not.
 | Cycle counts in Spade-specific interrupt replay schedules | **Not part of §2 contract** | Triage failures as SV bug (fix RTL) or Spade-timing-only assertion (never weaken Spade; add SV-specific equivalent checking same declared contract, document each case in §4). |
 | Final memory contents / register state / mailbox completion | **Constrained** | Identical architectural result to Spade/QEMU reference under differential comparator (§4 B). |
 
+### 3.3 Milestone 2 skeleton and Quartus canary status
+
+The plumbing skeleton lives at commit after `006ab55`: `rtl/sv_core/ingrid_svc_pkg.sv`,
+`ingrid_svc_decode.sv`, placeholder RTL module interfaces, `ingrid_svc_core`
+with the exact §1 port boundary and safe idle outputs, and the logic-free
+`ingrid_svc_spade_alias.sv` (`ingrid_spade_core` wrapper). Sim plumbing:
+Bender targets + `build.py` filesets + `SimConfig.sv_core_tests` + `ingrid test
+sv-core` (`test-sv-core-{verilator,questa}` aliases); dotted module path
+(`sim/test/sv_core/test_svc_decode.py`) is handled by `SimConfig.test_path`.
+
+Quartus canary (Quartus Prime Lite 25.1std.0 Build 1129, family Cyclone V,
+device `5CSEBA6U23I7`, standalone `quartus_map ingrid_svc_core
+--analysis_and_elaboration` with the ordered `rtl/sv_core` files and package
+first) completed with **0 errors** (5 warnings: `unique/priority case complete`
+and wide case completeness in decode) after fixing the enum literal-width
+form (implicit declaration-order encoding, matching `sim/ref/reference.py`).
+This proves the chosen constructs elaborate under Quartus; it is not a
+functional or synthesis-quality check. The trivial opt-in test
+`test_svc_decode.addi_decodes_as_alu` passed under Verilator 5.054.
+
 ---

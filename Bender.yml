@@ -8,6 +8,28 @@ package:
 # This package currently has no external HDL dependencies. Add them here and
 # commit the resolved Bender.lock when an external IP package is introduced.
 sources:
+  # From-scratch SystemVerilog Ingrid core (rtl/sv_core/, ordered package
+  # first). The alias file supplies the component-boundary module name used
+  # only inside SV-core variant bundles (see docs/30).
+  - target: ingrid_svc_core
+    files:
+      - rtl/sv_core/ingrid_svc_pkg.sv
+      - rtl/sv_core/ingrid_svc_decode.sv
+      - rtl/sv_core/ingrid_svc_regfile.sv
+      - rtl/sv_core/ingrid_svc_alu.sv
+      - rtl/sv_core/ingrid_svc_mul.sv
+      - rtl/sv_core/ingrid_svc_div.sv
+      - rtl/sv_core/ingrid_svc_csr.sv
+      - rtl/sv_core/ingrid_svc_core.sv
+      - rtl/sv_core/ingrid_svc_spade_alias.sv
+
+  # Thin internal decoder DUT for the SV-core unit suite.
+  - target: ingrid_svc_decode_dut
+    files:
+      - rtl/sv_core/ingrid_svc_pkg.sv
+      - rtl/sv_core/ingrid_svc_decode.sv
+      - sim/sv_core/ingrid_svc_decode_dut.sv
+
   # Memory: the shared dual-port RAM lives under rtl/ingrid/ with the rest
   # of the project RTL; module names are unchanged.
   - target: ingrid_dpram

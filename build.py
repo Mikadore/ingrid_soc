@@ -354,6 +354,34 @@ def project(root: Path) -> ProjectConfig:
             ),
             "archive_spade_sv_diff",
         ),
+        # From-scratch SV core active boundary (rtl/sv_core/): ordered package
+        # first, alias last. Opt-in only; never in default lint/soc/smoke.
+        "ingrid_svc_core": FileSet(
+            "ingrid_svc_core",
+            "from-scratch SV Ingrid core boundary (package first, alias last)",
+            (
+                _P("rtl/sv_core/ingrid_svc_pkg.sv"),
+                _P("rtl/sv_core/ingrid_svc_decode.sv"),
+                _P("rtl/sv_core/ingrid_svc_regfile.sv"),
+                _P("rtl/sv_core/ingrid_svc_alu.sv"),
+                _P("rtl/sv_core/ingrid_svc_mul.sv"),
+                _P("rtl/sv_core/ingrid_svc_div.sv"),
+                _P("rtl/sv_core/ingrid_svc_csr.sv"),
+                _P("rtl/sv_core/ingrid_svc_core.sv"),
+                _P("rtl/sv_core/ingrid_svc_spade_alias.sv"),
+            ),
+            "ingrid_svc_core",
+        ),
+        "ingrid_svc_decode_dut": FileSet(
+            "ingrid_svc_decode_dut",
+            "flattened SV-core decoder Cocotb top",
+            (
+                _P("rtl/sv_core/ingrid_svc_pkg.sv"),
+                _P("rtl/sv_core/ingrid_svc_decode.sv"),
+                _P("sim/sv_core/ingrid_svc_decode_dut.sv"),
+            ),
+            "ingrid_svc_decode_dut",
+        ),
         # Assembled RV64 core (rtl/ingrid/README.md): pkg must come first.
         "ingrid_core": FileSet(
             "ingrid_core",
@@ -730,6 +758,10 @@ def project(root: Path) -> ProjectConfig:
             ("test_spade_decode", "archive_spade_sv_decode_dut"),
             ("test_spade_memory", "archive_spade_sv_memory_dut"),
             ("test_archive_spade_sv_differential", "archive_spade_sv_diff_top"),
+        ),
+        # Opt-in from-scratch SV core suites. Never in default smoke/spade.
+        sv_core_tests=(
+            ("sv_core.test_svc_decode", "ingrid_svc_decode_dut"),
         ),
         test_package="sim.test",
         test_dir=_P("sim/test"),

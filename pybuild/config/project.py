@@ -139,6 +139,10 @@ class SimConfig:
     #: default paths, and run under the dedicated `test-archive-spade-sv-*`
     #: aliases with the same bench modules as `spade_tests`.
     archive_sv_tests: tuple[tuple[str, str], ...]
+    #: Opt-in SystemVerilog core unit/black-box suites (rtl/sv_core/): test
+    #: module name -> HDL top/fileset name. Run under `test-sv-core-*`; never
+    #: part of the default smoke/spade paths.
+    sv_core_tests: tuple[tuple[str, str], ...]
     #: importable package + directory of the cocotb bench modules.
     test_package: str  # e.g. "sim.test"
     test_dir: PurePosixPath  # e.g. "sim/test"
@@ -155,7 +159,13 @@ class SimConfig:
     test_inputs: tuple[tuple[str, tuple[PurePosixPath, ...]], ...] = ()
 
     def test_path(self, test_module: str) -> PurePosixPath:
-        return self.test_dir / f"{test_module}.py"
+        # Dotted module names map to subdirectories under test_dir, e.g.
+        # sv_core.test_svc_decode -> sim/test/sv_core/test_svc_decode.py.
+        parts = test_module.split(".")
+        path = self.test_dir
+        for component in parts[:-1]:
+            path = path / component
+        return path / f"{parts[-1]}.py"
 
     def test_input_files(self, test_module: str) -> tuple[PurePosixPath, ...]:
         for name, files in self.test_inputs:
