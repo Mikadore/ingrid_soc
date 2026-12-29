@@ -2130,7 +2130,7 @@ def _regenerate_edge(project: ProjectConfig, inv) -> NinjaEdge:
         )
     if (project.root / "build.py").is_file():
         deps.append(_P("build.py"))
-    for name in ("pyproject.toml", "ingrid.toml", "ingrid.local.toml", "uv.lock"):
+    for name in ("pyproject.toml", "ingrid.toml", "ingrid.local.toml", "uv.lock", "docs-site/nav.toml"):
         if (project.root / name).is_file():
             deps.append(_P(name))
     return NinjaEdge(
@@ -2247,7 +2247,7 @@ _RULES: tuple[NinjaRule, ...] = (
     NinjaRule("ROOTFS_CUSTOMIZE", "rootfs finalize $out"),
     NinjaRule("MKIMAGE_SCRIPT", "mkimage boot.scr $out"),
     NinjaRule("IMAGE_ASSEMBLE", "assemble SD image $out"),
-    NinjaRule("DOCS_STAGE", "stage pure Markdown docs $out"),
+    NinjaRule("DOCS_STAGE", "stage pure Markdown docs $out", restat=True),
     NinjaRule("SPHINX_BUILD", "sphinx-build HTML docs $out"),
 )
 
@@ -2280,7 +2280,7 @@ def _docs(
     )
 
     stage_stamp = _P("build/docs/stage.stamp")
-    html_index = _P("build/docs/html/index.html")
+    html_stamp = _P("build/docs/html.stamp")
     nav_rel = _P("docs-site/nav.toml")
     conf_rel = _P("docs-site/conf.py")
     css_rel = _P("docs-site/_static/custom.css")
@@ -2317,6 +2317,7 @@ def _docs(
                     str(stage_stamp),
                 ]
             ),
+            restat=True,
         )
     )
     results.append(
@@ -2337,7 +2338,7 @@ def _docs(
                 group=TargetId.DOCS,
                 description="standalone Sphinx Read the Docs HTML site (build/docs/html/)",
                 ready=False,
-                outputs=(str(html_index),),
+                outputs=(str(html_stamp),),
                 blockers=(blocker,) if blocker is not None else (),
             )
         )
@@ -2347,27 +2348,35 @@ def _docs(
     if (project.root / str(css_rel)).is_file():
         sphinx_implicit.append(css_rel)
 
+    sphinx_cmd = shjoin(
+        [
+            *sphinx.argv(),
+            "-b",
+            "html",
+            "-c",
+            "docs-site",
+            "-d",
+            "build/docs/doctrees",
+            "-W",
+            "--keep-going",
+            "build/docs/src",
+            "build/docs/html",
+        ]
+    )
+    touch_cmd = shjoin(
+        [
+            py,
+            "-c",
+            "from pathlib import Path; Path('build/docs/html.stamp').write_text('ok\\n')",
+        ]
+    )
     edges.append(
         NinjaEdge(
-            outputs=(html_index,),
+            outputs=(html_stamp,),
             rule="SPHINX_BUILD",
             inputs=(),
             implicit=tuple(sphinx_implicit),
-            command=shjoin(
-                [
-                    *sphinx.argv(),
-                    "-b",
-                    "html",
-                    "-c",
-                    "docs-site",
-                    "-d",
-                    "build/docs/doctrees",
-                    "-W",
-                    "--keep-going",
-                    "build/docs/src",
-                    "build/docs/html",
-                ]
-            ),
+            command=f"{sphinx_cmd} && {touch_cmd}",
         )
     )
     results.append(
@@ -2376,7 +2385,7 @@ def _docs(
             group=TargetId.DOCS,
             description="standalone Sphinx Read the Docs HTML site (build/docs/html/)",
             ready=True,
-            outputs=(str(html_index),),
+            outputs=(str(html_stamp),),
         )
     )
     return edges, aliases, results

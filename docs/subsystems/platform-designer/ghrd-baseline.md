@@ -34,16 +34,15 @@ one-cycle reads, `OLD_DATA`) and the connected Spade core wrapper:
 - Shell path: `ingrid_spade_core.avm -> onchip_memory2_0.s2`; the shell
   runs from `core_pll.outclk0`, generated at 40 MHz from the 50 MHz
   `clk_0` reference. Its reset controller combines the base reset and PLL
-  unlock, with deassertion synchronized to the core clock. The wrapper ties
-  `irq_software` low, reduces the QSys external interrupt vector to the
-  core's scalar `irq_external`, and keeps the separate timer input
-  synchronized; the mailbox/UART interrupt wiring is described in
-  [docs/23-uart.md](../../features/fabric-uart.md). The core implements the RV64I base
-  integer set with a halt-on-fault execution environment (see
-  [docs/12-spade-workspace.md](../spade-core/workspace-and-sim.md)) and, after reset,
-  fetches from address zero and may write RAM. It is now held in reset by
-  default and released by HPS control; the first controlled program-level
-  run on the board is documented in
+  unlock, with deassertion synchronized to the core clock. *(Initial bring-up
+  baseline note: during the initial 2026-12-22 run below, the wrapper tied
+  `irq_software` low, `irq_timer` was unconnected, and the core used a
+  halt-on-fault RV64I environment; the current system replaces that with
+  RV64IM, M-mode traps/`WFI`, and `ingrid_clint` driving `irq_software` and
+  `irq_timer` as summarized in the banner above and in
+  [Platform Wrapper and Bus](../../core-overview/platform-wrapper-and-bus.md).)*
+  The core is held in reset by default and released by HPS control; the first
+  controlled program-level run on the board is documented in
   [docs/15-core-program-bringup.md](../../history/bringup-log/15-core-program-bringup.md). The
   component also exposes
   `status` (halt/halt_reason/halt_pc/core_released) and `debug`

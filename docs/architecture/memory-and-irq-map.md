@@ -58,7 +58,8 @@ ignoring `mstatus.MIE` during sleep):
 
 ## Generated Register Tables
 
-When built through the Sphinx pipeline (`uv run ingrid build docs`), the
-auto-generated register and constant reference derived directly from `build.py`
-is published on the [Generated Platform Map Reference](generated-platform-map.md)
-page.
+The complete register, bitfield, handoff/result offset, and boot reason-code
+tables are rendered automatically from `PlatformMapConfig` in `build.py` by
+`pybuild.mapgen` into `build/generated/` (and published under
+**Architecture → Generated Platform Map Reference** in the Sphinx build via
+`uv run ingrid build docs`).

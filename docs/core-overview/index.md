@@ -162,7 +162,7 @@ stateDiagram-v2
 | `MUL`, `MULH`, `MULHU`, `MULHSU`, `MULW` | `Execute` → `MduRequest` → `MduResponse` | 3 | Registered 64×64→128 multiply (1 cycle in `MduResponse`). |
 | `DIV*`/`REM*` (divisor == 0) | `Execute` → `MduRequest` → `MduResponse` | 3 | Fast-path zero-divisor result (1 cycle in `MduResponse`). |
 | `DIV*`/`REM*` (divisor != 0) | `Execute` → `MduRequest` → `MduResponse` | 67 | 64 restoring cycles + 1 `Response` cycle in `ingrid_divider`. |
-| `Load` / `Store` | `Execute` → `Compute` → `DataRequest` → `DataResponse` | 4 + bus | Latency-0 slave completes data phase in 3 cycles; misaligned traps locally without a bus command. |
+| `Load` / `Store` | `Execute` → `Compute` → `DataRequest` → `DataResponse` | 5 + bus | `Execute` (1) + `Compute` (1) + 3-cycle data phase on a latency-0 slave or local misalignment (`bus` = extra `waitrequest`/`WaitRead` cycles); out-of-range traps in `DataRequest` in 3 cycles. |
 
 ---
 
