@@ -143,6 +143,15 @@ class TestFilesetsAgainstRealRepo:
         assert project.filesets["sv_core_boot_slice_sim"].files[0] == Path(
             "build/sv_core/spade.sim.sv"
         )
+        # System-level SV fileset keys must match their HDL top module names
+        # because the Cocotb runner uses the DUT key as --top-module/HDL
+        # toplevel; the SV-specific tops retain the original ports/wiring.
+        assert "sim/bringup/sv_core_bringup_core_sim.sv" in project.filesets[
+            "sv_core_bringup_core_sim"
+        ].as_paths()
+        assert "sim/bringup/sv_core_boot_slice_sim.sv" in project.filesets[
+            "sv_core_boot_slice_sim"
+        ].as_paths()
         sv_mappings = dict(project.sim.sv_core_tests)
         assert sv_mappings["test_sv_core_differential"] == "sv_core_diff_top"
         assert sv_mappings["test_ingrid_bringup_core"] == "sv_core_bringup_core_sim"
