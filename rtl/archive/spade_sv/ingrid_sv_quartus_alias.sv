@@ -32,6 +32,7 @@ module ingrid_spade_core (
     output logic        order_req,
     output logic        cbo_req,
     output logic [1:0]  cbo_op,
+    output logic        fence_i_req,
     output logic        halt,
     output logic [2:0]  halt_reason,
     output logic [63:0] halt_pc,
@@ -44,6 +45,7 @@ module ingrid_spade_core (
     assign order_req = 1'b0;
     assign cbo_req = 1'b0;
     assign cbo_op = 2'd0;
+    assign fence_i_req = 1'b0;
     archive_spade_sv_core u_archive_spade_sv_core (
         .clk               (clk),
         .rst               (rst),

@@ -20,6 +20,7 @@ pub enum InstructionKind {
     BitManip,
     Atomic,
     Cbo,
+    FenceI,
 }
 
 pub struct DecodedInstruction {
@@ -132,10 +133,10 @@ impl RawInstruction {
 
 impl DecodedInstruction {
     // Decode a canonical 32-bit RV64IMACSU + Zba + Zbb + Zbs + Zicbom +
-    // Zihintntl + Zicbop + Zihintpause instruction into control information
-    // (compressed 16-bit RV64C / Zihintntl c.ntl.* instructions are expanded
-    // upstream in src/decompress.spade). CSR storage, privilege checks, and
-    // traps live in src/csr.spade and src/main.spade.
+    // Zifencei + Zihintntl + Zicbop + Zihintpause instruction into control
+    // information (compressed 16-bit RV64C Zca + Zcb / Zihintntl c.ntl.*
+    // instructions are expanded upstream in src/decompress.spade). CSR
+    // storage, privilege checks, and traps live in src/csr.spade and src/main.spade.
     pub fn decode(raw: RawInstruction) -> DecodedInstruction {
         let opcode = raw.opcode();
         let funct3 = raw.funct3();
@@ -461,12 +462,15 @@ impl DecodedInstruction {
             0b0010111 => (InstructionKind::Alu, AluOp::ADD, MemoryOp::None, BranchOp::None, SystemOp::None),
             // MISC-MEM: Zihintpause `PAUSE` (0x0100000F -> non-ordering ALU NOP
             // so spinlocks do not assert order_req), FENCE (other funct3=000),
-            // and Zicbom cbo.{inval,clean,flush} (funct3=010, rd=0, imm12 in {0..2}).
-            // FENCE.I and cbo.zero stay Illegal until enabled.
+            // Zifencei FENCE.I (funct3=001, imm12/rs1/rd ignored per v2.0), and
+            // Zicbom cbo.{inval,clean,flush} (funct3=010, rd=0, imm12 in {0..2}).
+            // cbo.zero (Zicboz), reserved CBO imm12, rd!=0 CBO, and funct3>=3 stay Illegal.
             0b0001111 => if raw == 0x0100000Fu32 {
                 (InstructionKind::Alu, AluOp::ADD, MemoryOp::None, BranchOp::None, SystemOp::None)
             } else if funct3 == 0b000 {
                 (InstructionKind::Fence, AluOp::ADD, MemoryOp::None, BranchOp::None, SystemOp::None)
+            } else if funct3 == 0b001 {
+                (InstructionKind::FenceI, AluOp::ADD, MemoryOp::None, BranchOp::None, SystemOp::None)
             } else if is_cbo_op {
                 (InstructionKind::Cbo, AluOp::ADD, MemoryOp::None, BranchOp::None, SystemOp::None)
             } else {

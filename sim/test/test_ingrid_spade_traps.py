@@ -206,15 +206,15 @@ async def ecall_and_ebreak_enter_handler_never_halt(dut):
 
 @cocotb.test()
 async def illegal_encodings_trap_with_zero_extended_instruction_mtval(dut):
-    # WFI (0x10500073), SRET (0x10200073), and RV64M are implemented;
-    # reserved funct7/funct3 patterns in OP and OP-32 remain illegal alongside
-    # SFENCE.VMA and FENCE.I.
+    # WFI (0x10500073), SRET (0x10200073), FENCE.I (0x0000100F), and RV64M are
+    # implemented; reserved funct7/funct3 patterns in OP, OP-32, and MISC-MEM
+    # remain illegal alongside SFENCE.VMA.
     illegal_words = [
         0x8000000B,                                  # custom-0 (bit 31 set)
         0x0000007B,                                  # custom-3
         0x04A00033,                                  # OP with reserved funct7=0000010
         0x023312BB,                                  # OP-32 M-space reserved funct3=001
-        fence_i(),                                   # FENCE.I
+        i_type(0, 0, 2, 0, 0x0F),                    # MISC-MEM reserved funct3=2
         0x12000073,                                  # SFENCE.VMA (Bare-only S-mode)
         0x12208073,                                  # SFENCE.VMA rs1!=0, rs2!=0
         0x40000033 | (1 << 12),                      # sub with funct3=1
@@ -644,6 +644,7 @@ async def next_pc_overflow_traps_cause1_before_commit(dut):
         ("mulw", r_type(1, 5, 5, 0, 8, 0x3B)),
         ("divw", r_type(1, 5, 5, 4, 8, 0x3B)),
         ("fence", fence()),
+        ("fence.i", fence_i()),
         ("load", i_type(0x300, 0, 3, 10, LOAD)),
         ("store", s_type(0x300, 5, 0, 3)),
         ("untaken-branch", b_type(8, 0, 0, 1)),  # bne x0, x0, +8

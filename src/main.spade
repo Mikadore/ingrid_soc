@@ -1,5 +1,6 @@
-// Sequential RV64IMACSU + Zicntr + Zba + Zbb + Zbs core (single-hart Bare
-// S-mode without MMU, 8-entry PMP with G=0, unified 64-bit Avalon-MM master).
+// Sequential RV64IMACSU + Zicntr + Zifencei + Zba + Zbb + Zbs + Zcb + Zicbom
+// + Zicbop + Zihintntl + Zihintpause core (single-hart Bare S-mode without
+// MMU, 8-entry PMP with G=0, unified 64-bit Avalon-MM master).
 //
 // 50 MHz Cyclone V timing-closure microarchitecture:
 //   - Single shared 30-bit PMP checker (`pmp_access_allowed_precomp`) using
@@ -197,6 +198,7 @@ struct PreparedExec {
     is_jump_or_jalr: bool,
     is_jalr: bool,
     is_fence: bool,
+    is_fence_i: bool,
     branch_taken: bool,
     // Decoded CSR/MRET/SRET fields registered in Execute so decode_0 never
     // feeds ingrid_machine_csr combinationally.
@@ -224,6 +226,7 @@ entity ingrid_spade_core(
     order_req: inv bool,
     cbo_req: inv bool,
     cbo_op: inv uint<2>,
+    fence_i_req: inv bool,
     halt: inv bool, halt_reason: inv HaltReason, halt_pc: inv uint<64>,
     dbg_value: inv uint<64>,
 ) {
@@ -282,6 +285,7 @@ entity ingrid_spade_core(
         atomic_op: AtomicOp::None, atomic_is_d: false,
         is_cbo: false, cbo_op: CboOp::None,
         is_branch: false, is_jump_or_jalr: false, is_jalr: false, is_fence: false,
+        is_fence_i: false,
         branch_taken: false,
         is_csr: false, is_mret: false, is_sret: false,
         system_op: SystemOp::None, csr_address: 0u12, csr_source_field: 0u5,
@@ -367,6 +371,7 @@ entity ingrid_spade_core(
         InstructionKind::BitManip => (false, false, false, false, false, false, false, false),
         InstructionKind::Atomic => (false, false, false, false, false, false, false, false),
         InstructionKind::Cbo => (false, false, false, false, false, false, false, false),
+        InstructionKind::FenceI => (false, false, false, false, false, false, false, false),
         _ => (true, false, false, false, false, false, false, false),
     };
     let is_multiply = match decoded.kind { InstructionKind::Multiply => true, _ => false };
@@ -374,6 +379,7 @@ entity ingrid_spade_core(
     let is_bitmanip = match decoded.kind { InstructionKind::BitManip => true, _ => false };
     let is_atomic = match decoded.kind { InstructionKind::Atomic => true, _ => false };
     let is_cbo = match decoded.kind { InstructionKind::Cbo => true, _ => false };
+    let is_fence_i = match decoded.kind { InstructionKind::FenceI => true, _ => false };
     let is_jump_or_jalr = is_jump || is_jalr;
     let is_csr_op = match decoded.system_op {
         SystemOp::CsrReadWrite => true,
@@ -699,7 +705,7 @@ entity ingrid_spade_core(
     // Compute traps: taken target, sequential next-PC, CSR illegal/seq, MRET/SRET priv/target, CBO priv/seq.
     let compute_taken_target = (prepared.is_branch && prepared.branch_taken) || prepared.is_jump_or_jalr;
     let needs_seq_next = prepared.is_alu || prepared.is_bitmanip || prepared.is_fence
-        || prepared.is_load || prepared.is_store || prepared.is_atomic
+        || prepared.is_fence_i || prepared.is_load || prepared.is_store || prepared.is_atomic
         || (prepared.is_branch && !prepared.branch_taken);
     let compute_target_trap = computing && !rst && compute_taken_target && !target_ok;
     let compute_seq_trap = computing && !rst && !compute_taken_target && needs_seq_next && !seq_ok;
@@ -807,6 +813,7 @@ entity ingrid_spade_core(
     let alu_commit = computing && !rst && !compute_seq_trap && prepared.is_alu;
     let bitmanip_commit = computing && !rst && !compute_seq_trap && prepared.is_bitmanip;
     let fence_commit = computing && !rst && !compute_seq_trap && prepared.is_fence && order_ack;
+    let fence_i_commit = computing && !rst && !compute_seq_trap && prepared.is_fence_i && order_ack;
     let branch_taken_commit = computing && !rst && !compute_target_trap && prepared.is_branch && prepared.branch_taken;
     let branch_untaken_commit = computing && !rst && !compute_seq_trap && prepared.is_branch && !prepared.branch_taken;
     let jump_commit = computing && !rst && !compute_target_trap && prepared.is_jump_or_jalr;
@@ -821,7 +828,7 @@ entity ingrid_spade_core(
     // Single precise architectural retirement pulse (0 in TrapEntry, 1 per
     // committed instruction; completed WFI retires once on wait_wake).
     let instret_retire = csr_commit_done || mret_valid || sret_valid || wait_wake
-        || alu_commit || bitmanip_commit || fence_commit || cbo_commit
+        || alu_commit || bitmanip_commit || fence_commit || fence_i_commit || cbo_commit
         || branch_taken_commit || branch_untaken_commit || jump_commit
         || mdu_commit || load_commit || lr_commit || sc_success_commit
         || sc_fail_commit || store_commit || amo_commit;
@@ -850,7 +857,7 @@ entity ingrid_spade_core(
     let next_prepared = if executing
         && (is_alu || is_bitmanip || is_multiply || is_divide || is_load
             || is_store || is_atomic || is_cbo || is_branch || is_jump || is_jalr || is_fence
-            || is_csr_op || is_mret_op || is_sret_op) {
+            || is_fence_i || is_csr_op || is_mret_op || is_sret_op) {
         PreparedExec {
             alu_op: decoded.alu_op,
             a: prepare_a,
@@ -872,7 +879,7 @@ entity ingrid_spade_core(
             atomic_is_d: atomic_is_d(decoded.atomic_op),
             is_cbo,
             cbo_op: decoded.cbo_op,
-            is_branch, is_jump_or_jalr, is_jalr, is_fence,
+            is_branch, is_jump_or_jalr, is_jalr, is_fence, is_fence_i,
             branch_taken,
             is_csr: is_csr_op,
             is_mret: is_mret_op,
@@ -915,9 +922,10 @@ entity ingrid_spade_core(
         cbo_eff_op_r
     };
 
-    // Reservation cleared in TrapEntry (any trap/IRQ), MRET/SRET, SC, store, AMO, CBO, reset.
+    // Reservation cleared in TrapEntry (any trap/IRQ), MRET/SRET, SC, store, AMO, CBO, FENCE.I, reset.
     let clear_reservation = trap_commit || mret_valid || sret_valid
-        || sc_fail_commit || sc_success_commit || store_commit || amo_commit || cbo_commit;
+        || sc_fail_commit || sc_success_commit || store_commit || amo_commit
+        || cbo_commit || fence_i_commit;
     let next_res_valid = if clear_reservation {
         false
     } else if lr_commit {
@@ -950,8 +958,8 @@ entity ingrid_spade_core(
     // never polluted by PMP or fetch traps!
     let seq_advance = csr_commit_done
         || (wait_wake && !wait_wake_trap)
-        || alu_commit || bitmanip_commit || fence_commit || cbo_commit || branch_untaken_commit
-        || mdu_commit || sc_fail_commit
+        || alu_commit || bitmanip_commit || fence_commit || fence_i_commit || cbo_commit
+        || branch_untaken_commit || mdu_commit || sc_fail_commit
         || load_commit || lr_commit || sc_success_commit || store_commit || amo_commit;
     let next_pc = if trap_commit { csr.trap_target }
         else if mret_valid { mret_target }
@@ -1009,7 +1017,7 @@ entity ingrid_spade_core(
             else if prepared.is_csr { CoreState::CsrCommit }
             else if prepared.is_cbo { CoreState::CboCheck }
             else if prepared.is_load || prepared.is_store || prepared.is_atomic { CoreState::DataRequest }
-            else if prepared.is_fence && !order_ack { CoreState::Compute }
+            else if (prepared.is_fence || prepared.is_fence_i) && !order_ack { CoreState::Compute }
             else { CoreState::FetchRequest },
         CoreState::CsrCommit => CoreState::FetchRequest,
         CoreState::TrapEntry => CoreState::FetchRequest,
@@ -1052,11 +1060,13 @@ entity ingrid_spade_core(
     };
 
     // Conservative full ordering around every atomic covers both aq and rl;
-    // FENCE waits for the same platform barrier before it retires.
-    set order_req = !rst && ((computing && prepared.is_fence && !compute_seq_trap)
+    // FENCE waits for the same platform barrier before it retires, and FENCE.I
+    // additionally requests L1 cache invalidation (`fence_i_req`).
+    set order_req = !rst && ((computing && (prepared.is_fence || prepared.is_fence_i) && !compute_seq_trap)
         || atomic_order_before || atomic_order_after);
     set cbo_req = !rst && executing_cbo;
     set cbo_op = if executing_cbo { cbo_eff_op_r } else { 0u2 };
+    set fence_i_req = !rst && computing && prepared.is_fence_i && !compute_seq_trap;
     set amo_addr = data_addr32;
     set halt = false;
     set halt_reason = HaltReason::None;

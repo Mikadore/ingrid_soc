@@ -174,9 +174,14 @@ translation and ordering so `src/cache_l1_v0.spade` stays portable:
       wrapper drives `cache_ddr_waitrequest_in = 1` and
       `cache_ddr_readdatavalid_in = 0` so `cache_err_protocol` never triggers.
 3. **Automatic ordering triggers:**
-   - **ISA ordering & `Zicbom` v1.0:** `FENCE` and both sides of every atomic
-     request a full platform barrier (five low-bus readbacks + dirty-bank DDR
-     drains; atomics are conservatively ordered even when `aq`/`rl` are clear).
+   - **ISA ordering (`FENCE`, `FENCE.I`, atomics) & `Zicbom` v1.0:** `FENCE`
+     and both sides of every atomic request a full platform barrier
+     (`order_req`): five low-bus readbacks + dirty-bank DDR drains (atomics are
+     conservatively ordered even when `aq`/`rl` are clear). `FENCE.I`
+     (`Zifencei`, asserting both `order_req` and `fence_i_req`) additionally
+     runs 1-cycle `ingrid_cache_l1_v0` `inval_req`/`inval_ack` before raising
+     `order_ack`, guaranteeing instruction coherence for self-modifying code
+     across both uncached BRAM and cached/multi-bank DDR3. `Zicbom`
      `cbo.{inval,clean,flush}` target the 32-byte block `rs1 & ~31`: on DDR3,
      `cbo.inval` runs targeted single-line L1 invalidation with zero DDR
      traffic, `cbo.clean` runs Platform DDR Drain while keeping L1 hits valid,
@@ -314,11 +319,16 @@ non-blocking refill) must preserve:
      **must** write back every dirty line over `ddr_write` (waiting for every
      `ddr_waitrequest == 0`) before raising `drain_ack`, so the wrapper's
      subsequent bank readbacks observe all evicted lines.
-3. **Instruction synchronization & explicit ISA limitations:**
-   - `FENCE` waits for the platform barrier; **`FENCE.I` (`Zifencei`) is NOT
-     implemented** and traps as Illegal Instruction (`cause 2`). Do not claim
-     `FENCE.I` or self-modifying code support without separately adding core
-     decode and a dedicated `inval_req` hook.
+3. **Instruction synchronization (`Zifencei` / `FENCE.I`) & HPS staging coherence:**
+   - **`FENCE.I` (`Zifencei` v2.0):** legal in M, S, and U modes with no CSR
+     gating (`imm12`/`rs1`/`rd` ignored). In `Compute`, `ingrid_spade_core`
+     asserts `order_req` + `fence_i_req` until `ingrid_spade_core_wrapper`
+     completes all five low-bus write-commit barrier reads, Platform DDR Drain
+     (`cache.drain` + per-dirty-bank readbacks), and 1-cycle unified L1
+     invalidation (`cache.inval_req/ack`). On `order_ack`, the core clears any
+     `Zalrsc` reservation, advances `pc += 4`, and retires `minstret += 1`,
+     ensuring self-modifying code in both BRAM and DDR3 (and externally staged
+     DDR3 code) is fetched coherently on the very next instruction fetch.
    - **DMA / HPS staging coherence protocol:** HPS stages new DDR binaries only
      while the core is idle/held (enforced by the HPS ownership guard and warm
      restart). Before jumping to a newly staged DDR payload, the resident
@@ -388,7 +398,7 @@ over the existing 64-bit Avalon-MM master, with **zero changes to
   normal bus write iff `res_valid` holds and `(addr, width)` match; otherwise
   `SC` emits **no bus write** and writes `rd = 1`. The reservation clears on
   **every** `SC` (success or fail), every retired core store (`SB`/`SH`/`SW`/`SD`/
-  `AMO`), every trap or interrupt entry, `MRET`/`SRET`, and reset.
+  `AMO`), `FENCE.I`, every trap or interrupt entry, `MRET`/`SRET`, and reset.
 - **Non-interruptible read-modify-write (`Zaamo`):** every `AMO*.{W,D}`
   executes as one architectural instruction (`read -> compute -> write`) with
   interrupt entry suppressed between read and write. Both `rd = old_val`

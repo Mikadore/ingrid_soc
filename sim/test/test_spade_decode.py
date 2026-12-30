@@ -269,6 +269,7 @@ async def reference_encodings_are_canonical(dut):
         ("sd", {"rs1": 2, "rs2": 3, "imm": -8}, 0xFE313C23),
         ("lui", {"rd": 1, "imm20": 0x80000}, 0x800000B7),
         ("sraiw", {"rd": 1, "rs1": 2, "imm": 31}, 0x41F1509B),
+        ("fence.i", {"rd": 0, "rs1": 0, "imm": 0}, 0x0000100F),
     ]
     for name, semantic, want in anchors:
         got = _build(name, semantic)
@@ -519,13 +520,39 @@ async def unsupported_extensions_and_reserved_encodings_are_illegal(dut):
                          | (funct3 << 12) | 0b0111011, neutral)
 
     # MISC-MEM (0001111) with unsupported funct3 values (FENCE is funct3=000;
-    # Zicbom CBO uses funct3=010 on the active Spade decoder, tested explicitly
-    # below; FENCE.I funct3=001 and funct3 in 3..7 stay Illegal).
-    illegal_misc_mem_f3 = (1, 3, 4, 5, 6, 7) if hasattr(dut, "cbo_op") else range(1, 8)
+    # Zifencei FENCE.I is funct3=001; Zicbom CBO uses funct3=010 on the active
+    # Spade decoder; funct3 in 3..7 stay Illegal).
+    illegal_misc_mem_f3 = (3, 4, 5, 6, 7) if hasattr(dut, "cbo_op") else range(1, 8)
     for funct3 in illegal_misc_mem_f3:
         await _check(dut, f"fence-op f3={funct3}",
                      0b000000000000_00000_000_00000_0001111 | (funct3 << 12),
                      neutral)
+
+
+@cocotb.test()
+async def fence_i_decodes_ignoring_imm_rs1_rd(dut):
+    """Zifencei v2.0: FENCE.I (opcode=0x0F, funct3=1) ignores imm12, rs1, and rd."""
+    if not hasattr(dut, "bitmanip_op"):
+        return  # archive_spade_sv_decode_dut predates Zifencei
+    expected = {
+        "kind": ref.KIND["FenceI"],
+        "uses_rs1": 0,
+        "uses_rs2": 0,
+        "writes_rd": 0,
+        "immediate": 0,
+        "memory_op": ref.MEMORY_OP["None"],
+        "branch_op": ref.BRANCH_OP["None"],
+        "system_op": ref.SYSTEM_OP["None"],
+        "mul_op": ref.MUL_OP["None"],
+        "div_op": ref.DIV_OP["None"],
+        "csr_address": 0,
+    }
+    for label, word in (
+        ("fence.i canonical", 0x0000100F),
+        ("fence.i nonzero imm12/rs1/rd", 0xFFF1908F),
+        ("fence.i arbitrary imm12/rs1/rd", 0x5A5F9F8F),
+    ):
+        await _check(dut, label, word, expected)
 
 
 @cocotb.test()
@@ -839,7 +866,18 @@ async def zihintntl_zicbop_and_zihintpause_decode_contract(dut):
             "system_op": ref.SYSTEM_OP["None"],
         })
 
-    # Non-zero funct3 in MISC-MEM (including fence.i and pred=1 with funct3=1) stay Illegal.
+    # Unsupported MISC-MEM funct3 values (funct3 >= 3, and invalid CBO imm12
+    # with funct3=2) stay Illegal, while funct3=1 decodes as Zifencei FENCE.I.
     neutral = _illegal_expected() | {"bitmanip_op": 0, "atomic_op": 0, "cbo_op": 0}
-    await _check(dut, "fence.i", 0x0000100F, neutral)
-    await _check(dut, "pause-like funct3=1", 0x0100100F, neutral)
+    await _check(dut, "pause-like funct3=3", 0x0100300F, neutral)
+    await _check(dut, "pause-like bad cbo imm12=0x010", 0x0100200F, neutral)
+    await _check(dut, "pause-like funct3=1 (fence.i)", 0x0100100F, {
+        "kind": ref.KIND["FenceI"],
+        "uses_rs1": 0,
+        "uses_rs2": 0,
+        "writes_rd": 0,
+        "immediate": 0,
+        "memory_op": ref.MEMORY_OP["None"],
+        "branch_op": ref.BRANCH_OP["None"],
+        "system_op": ref.SYSTEM_OP["None"],
+    })

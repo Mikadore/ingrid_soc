@@ -53,6 +53,6 @@ Each instruction line is `<mnemonic> <operands...> <field=value...>` where
 To re-pin: check out the desired upstream revision, copy the same files
 here, update the pin above, and re-run the decoder tests. The tests
 cross-check the decoder's supported set against `rv_i ∪ rv64_i ∪ rv_m ∪
-rv64_m ∪ rv_zicsr ∪ {mret, wfi}` and use `fence.i` as an unsupported-extension
-exemplar, so a re-pin that changes those sets surfaces as test failures with
-the reference names attached.
+rv64_m ∪ rv_zicsr ∪ rv_zifencei ∪ {mret, sret, wfi}` and use `sfence.vma` as
+an unsupported-extension exemplar, so a re-pin that changes those sets
+surfaces as test failures with the reference names attached.

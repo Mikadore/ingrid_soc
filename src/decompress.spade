@@ -1,8 +1,10 @@
-// RV64C (Zca integer compressed extension) decompressor and fetch-to-decode
-// boundary (PR #72 blueprint).
+// RV64C (Zca + Zcb integer compressed extensions) decompressor and
+// fetch-to-decode boundary (PR #72 blueprint + RV64 Zcb v1.0).
 //
 // Scope:
-//   - Base RV64C integer instructions (Zca) only.
+//   - Base RV64C integer instructions (Zca) plus RV64 Zcb additional
+//     compressed instructions (c.lbu, c.lhu, c.lh, c.sb, c.sh, c.mul,
+//     c.zext.b, c.sext.b, c.zext.h, c.sext.h, c.zext.w -> ADD.UW, c.not).
 //   - F/D compressed loads/stores (C.FLD, C.FSD, C.FLDSP, C.FSDSP) and all
 //     reserved encodings emit canonical_instruction = 0 (decoded as Illegal
 //     Instruction with mtval/stval = zext(raw16)).
@@ -78,9 +80,9 @@ fn sext12_to_21(val12: uint<12>) -> uint<21> {
     sext(val12.as_int()).as_uint()
 }
 
-// Expand one 16-bit RV64C (Zca) halfword to its canonical 32-bit RV64I
-// encoding, NOP (0x00000013) for spec HINTs, or 0 for reserved/illegal
-// encodings (including C.FLD*/C.FSD* and quadrant 2'b11).
+// Expand one 16-bit RV64C (Zca + Zcb) halfword to its canonical 32-bit
+// RV64IM/Zba/Zbb encoding, NOP (0x00000013) for spec HINTs, or 0 for
+// reserved/illegal encodings (including C.FLD*/C.FSD* and quadrant 2'b11).
 pub fn decompress_halfword(raw16: uint<16>) -> uint<32> {
     let nop: uint<32> = 0x00000013u32;
     let illegal: uint<32> = 0x00000000u32;
@@ -133,6 +135,10 @@ pub fn decompress_halfword(raw16: uint<16>) -> uint<32> {
     let clw_uimm7: uint<7> = concat(concat(concat(b5, b12_10), b6), 0u2);
     // C.LD / C.SD (RV64): uimm[7:0] = {b6..5, b12..10, 3'b000}
     let cld_uimm8: uint<8> = concat(concat(b6_5, b12_10), 0u3);
+    // Zcb C.LBU / C.SB: uimm[1:0] = {b5, b6}
+    let zcb_byte_uimm2: uint<2> = concat(b5, b6);
+    // Zcb C.LHU / C.LH / C.SH: uimm[1:0] = {b5, 1'b0}
+    let zcb_half_uimm2: uint<2> = concat(b5, 0u1);
 
     // Quadrant 01 immediates.
     // C.ADDI16SP: nzimm[9:0] = {b12, b4..3, b5, b2, b6, 4'b0000}
@@ -175,8 +181,27 @@ pub fn decompress_halfword(raw16: uint<16>) -> uint<32> {
             0b010 => enc_i(zext(clw_uimm7), rs1p, 0b010u3, rdp, 0b0000011u7),
             // C.LD (RV64)
             0b011 => enc_i(zext(cld_uimm8), rs1p, 0b011u3, rdp, 0b0000011u7),
-            // Reserved
-            0b100 => illegal,
+            // RV64 Zcb byte/halfword compressed loads & stores.
+            0b100 => match b12_10 {
+                // C.LBU rd', uimm(rs1') -> LBU rd', uimm(rs1')
+                0b000 => enc_i(zext(zcb_byte_uimm2), rs1p, 0b100u3, rdp, 0b0000011u7),
+                // C.LHU (b6==0) / C.LH (b6==1) rd', uimm(rs1')
+                0b001 => if b6 == 0u1 {
+                    enc_i(zext(zcb_half_uimm2), rs1p, 0b101u3, rdp, 0b0000011u7)
+                } else {
+                    enc_i(zext(zcb_half_uimm2), rs1p, 0b001u3, rdp, 0b0000011u7)
+                },
+                // C.SB rs2', uimm(rs1') -> SB rs2', uimm(rs1')
+                0b010 => enc_s(zext(zcb_byte_uimm2), rs2p, rs1p, 0b000u3, 0b0100011u7),
+                // C.SH rs2', uimm(rs1') (b6==0); b6==1 is reserved -> Illegal.
+                0b011 => if b6 == 0u1 {
+                    enc_s(zext(zcb_half_uimm2), rs2p, rs1p, 0b001u3, 0b0100011u7)
+                } else {
+                    illegal
+                },
+                // [12:10] = 1xx reserved -> Illegal.
+                _ => illegal,
+            },
             // C.FSD (unsupported F/D -> illegal).
             0b101 => illegal,
             // C.SW
@@ -248,7 +273,25 @@ pub fn decompress_halfword(raw16: uint<16>) -> uint<32> {
                     match b6_5 {
                         0b00 => enc_r(0b0100000u7, rs2p, rs1p, 0b000u3, rs1p, 0b0111011u7), // C.SUBW
                         0b01 => enc_r(0b0000000u7, rs2p, rs1p, 0b000u3, rs1p, 0b0111011u7), // C.ADDW
-                        _ => illegal, // Reserved
+                        // RV64 Zcb: C.MUL rd', rs2' -> MUL rd', rd', rs2' (requires M).
+                        0b10 => enc_r(0b0000001u7, rs2p, rs1p, 0b000u3, rs1p, 0b0110011u7),
+                        // RV64 Zcb unary extend / bitwise NOT on rd' (= rs1').
+                        0b11 => match b4_2 {
+                            // C.ZEXT.B -> ANDI rd', rd', 255
+                            0b000 => enc_i(0x0FFu12, rs1p, 0b111u3, rs1p, 0b0010011u7),
+                            // C.SEXT.B -> SEXT.B rd', rd' (requires Zbb)
+                            0b001 => enc_i(0x604u12, rs1p, 0b001u3, rs1p, 0b0010011u7),
+                            // C.ZEXT.H -> ZEXT.H rd', rd' (RV64 OP-32, rs2=0, requires Zbb)
+                            0b010 => enc_r(0b0000100u7, 0u5, rs1p, 0b100u3, rs1p, 0b0111011u7),
+                            // C.SEXT.H -> SEXT.H rd', rd' (requires Zbb)
+                            0b011 => enc_i(0x605u12, rs1p, 0b001u3, rs1p, 0b0010011u7),
+                            // C.ZEXT.W -> ADD.UW rd', rd', x0 (RV64 + Zba)
+                            0b100 => enc_r(0b0000100u7, 0u5, rs1p, 0b000u3, rs1p, 0b0111011u7),
+                            // C.NOT -> XORI rd', rd', -1
+                            0b101 => enc_i(0xFFFu12, rs1p, 0b100u3, rs1p, 0b0010011u7),
+                            // 110, 111 reserved -> Illegal.
+                            _ => illegal,
+                        },
                     }
                 },
             },

@@ -78,6 +78,7 @@ module archive_spade_sv_diff_top (
         .order_req         (),
         .cbo_req           (),
         .cbo_op            (),
+        .fence_i_req       (),
         .halt              (spade_halt),
         .halt_reason       (spade_halt_reason),
         .halt_pc           (spade_halt_pc),
