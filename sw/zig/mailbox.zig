@@ -9,7 +9,8 @@
 //   * read the shadow request fields latched atomically by the doorbell;
 //   * validate in exact section 6.3 order with guarded unsigned arithmetic;
 //   * write the HANDOFF record first, then full-replace CORE_STATUS, then ACK
-//     last (seq-checked by hardware; can never clear a newer doorbell).
+//     (seq-checked by hardware; can never clear a newer doorbell), and finally
+//     ring HPS_NOTIFY so HPS observes committed state when its IRQ arrives.
 
 const mmio = @import("mmio.zig");
 const platform = @import("platform");
@@ -29,12 +30,38 @@ pub inline fn pending(raw_irq_status: u64) bool {
     return (raw_irq_status & (@as(u64, 1) << platform.mbox.irq_pending_bit)) != 0;
 }
 
+/// Assert the core-to-HPS mailbox notification (W1S bit 0 of HPS_NOTIFY).
+/// Reusable by both the bootloader and payloads, independent of any
+/// HPS-to-core doorbell. Callers must publish associated state first.
+pub inline fn notifyHps() void {
+    mmio.write64(
+        @as(u64, platform.mbox.base) + @as(u64, platform.mbox.hps_notify),
+        @as(u64, 1) << platform.mbox.hps_notify_pending_bit,
+    );
+}
+
+/// Read the raw 64-bit HPS_NOTIFY register (bit 0 = PENDING, [63:32] = COUNT).
+pub inline fn readHpsNotify() u64 {
+    return mmio.read64(@as(u64, platform.mbox.base) + @as(u64, platform.mbox.hps_notify));
+}
+
+/// Return true if a core-to-HPS mailbox notification is currently pending.
+pub inline fn hpsNotifyPending() bool {
+    return (readHpsNotify() & (@as(u64, 1) << platform.mbox.hps_notify_pending_bit)) != 0;
+}
+
+/// Return the monotonic 32-bit core-to-HPS notification counter.
+pub inline fn hpsNotifyCount() u32 {
+    return @truncate(readHpsNotify() >> platform.mbox.hps_notify_count_shift);
+}
+
 pub inline fn publishReady() void {
     const status: u64 = @as(u64, 1) << platform.mbox.core_status_ready_bit;
     mmio.write64(
         @as(u64, platform.mbox.base) + @as(u64, platform.mbox.core_status),
         status,
     );
+    notifyHps();
 }
 
 /// Bootloader marks READY|BUSY (LAST_RESULT none, seq zero) while validating.
@@ -140,12 +167,14 @@ pub noinline fn publishBootResult(
         status,
     );
 
-    // ACK = seq << 32 in data[63:32], written last so the result is already
-    // visible when hardware clears PENDING and can never clear a newer one.
+    // ACK = seq << 32 in data[63:32], written after HANDOFF and CORE_STATUS
+    // so the result is already visible when hardware clears PENDING and can
+    // never clear a newer one; notify HPS last.
     mmio.write64(
         @as(u64, platform.mbox.base) + @as(u64, platform.mbox.ack),
         seq << platform.mbox.req_meta_seq_shift,
     );
+    notifyHps();
 }
 
 /// Non-mailbox trap path: RECORD rejected/UNEXPECTED (seq 0), no HIND/ACK.
@@ -160,6 +189,7 @@ pub noinline fn publishUnexpectedTrap() void {
         @as(u64, platform.mbox.base) + @as(u64, platform.mbox.core_status),
         status,
     );
+    notifyHps();
 }
 
 /// A payload-owned handler rejects a later mailbox request as PAYLOAD_ACTIVE,
@@ -191,4 +221,5 @@ pub noinline fn rejectPayloadActive() void {
         @as(u64, platform.mbox.base) + @as(u64, platform.mbox.ack),
         seq << platform.mbox.req_meta_seq_shift,
     );
+    notifyHps();
 }

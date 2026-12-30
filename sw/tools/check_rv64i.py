@@ -466,6 +466,47 @@ def audit_elf(
                 f"_bootloader_end {end_sym['value']:#x} outside boot region "
                 f"[{base:#x}, {limit_end:#x})"
             )
+
+        # Warm restart retains shared BRAM without reloading from ROM, so the
+        # bootloader cannot carry initialized writable data (.data/.sdata).
+        for sec in alloc_sections:
+            if (
+                sec["type"] == SHT_PROGBITS
+                and (sec["flags"] & SHF_WRITE)
+                and sec["size"] > 0
+            ):
+                errors.append(
+                    f"bootloader section {sec['name']} ({sec['size']} bytes) "
+                    "is writable PROGBITS; warm restart requires empty "
+                    ".data/.sdata (no ROM backing store)"
+                )
+
+        bss_start_sym = symbols.get("__bss_start")
+        bss_end_sym = symbols.get("__bss_end")
+        if bss_start_sym is None or bss_end_sym is None:
+            errors.append("missing __bss_start/__bss_end symbols")
+        else:
+            bss_start = bss_start_sym["value"]
+            bss_end = bss_end_sym["value"]
+            if bss_start % 8 != 0 or bss_end % 8 != 0:
+                errors.append("__bss_start/__bss_end are not 8-byte aligned")
+            if bss_start > bss_end:
+                errors.append("__bss_start is after __bss_end")
+            if not (base <= bss_start <= bss_end <= limit_end):
+                errors.append(
+                    f".bss [{bss_start:#x}, {bss_end:#x}) outside boot region"
+                )
+            bss = elf.sections.get(".bss")
+            if bss is not None and bss["size"] > 0:
+                if bss["addr"] != bss_start:
+                    errors.append(
+                        f".bss address {bss['addr']:#x} != __bss_start {bss_start:#x}"
+                    )
+                if bss["addr"] + bss["size"] != bss_end:
+                    errors.append(
+                        f".bss end {bss['addr'] + bss['size']:#x} "
+                        f"!= __bss_end {bss_end:#x}"
+                    )
     elif kind == "bringup":
         if not (base <= elf.entry <= limit_end):
             errors.append(f"bringup entry outside ram region")
@@ -569,6 +610,11 @@ def audit_elf(
             _section_summary(".text.handler"),
             _section_summary(".text"),
             _section_summary(".rodata"),
+            _section_summary(".data"),
+            _section_summary(".sdata"),
+            _section_summary(".bss"),
+            f"__bss_start: {symbols.get('__bss_start', {}).get('value', 0):#x}",
+            f"__bss_end: {symbols.get('__bss_end', {}).get('value', 0):#x}",
             f"_bootloader_end: {symbols.get('_bootloader_end', {}).get('value', 0):#x}",
             f"raw image: {len(expected_bin)} bytes (region limit {size} bytes, "
             f"end {limit_end:#x})",

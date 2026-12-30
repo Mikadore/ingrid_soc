@@ -407,7 +407,17 @@ impl UioIrq {
                 }
                 continue;
             }
-            if revents & (libc::POLLERR | libc::POLLHUP) != 0 {
+            if revents & libc::POLLERR != 0 {
+                // Linux `uio_poll()` returns `EPOLLERR` when the UIO device
+                // has `UIO_IRQ_NONE`. Probe via `read_count()` so kernel `EIO`
+                // maps cleanly to `UioError::IrqNotAvailable` instead of an
+                // opaque poll-event error.
+                if let Some(count) = self.read_count()? {
+                    return Ok(count);
+                }
+                return Err(UioError::IrqPollEvent { revents });
+            }
+            if revents & libc::POLLHUP != 0 {
                 return Err(UioError::IrqPollEvent { revents });
             }
             // Spurious wakeup without a relevant event: re-check the deadline.

@@ -40,16 +40,27 @@ SECTIONS
   {
     *(.data)
     *(.data.*)
+  }
+  .sdata :
+  {
     *(.sdata)
     *(.sdata.*)
   }
-  .bss (NOLOAD) :
+  ASSERT(SIZEOF(.data) == 0,
+         "Zig bootloader .data must be empty (in-place BRAM warm restart has no ROM copy)")
+  ASSERT(SIZEOF(.sdata) == 0,
+         "Zig bootloader .sdata must be empty (in-place BRAM warm restart has no ROM copy)")
+  .bss (NOLOAD) : ALIGN(8)
   {
+    . = ALIGN(8);
+    __bss_start = .;
     *(.bss)
     *(.bss.*)
     *(.sbss)
     *(.sbss.*)
     *(COMMON)
+    . = ALIGN(8);
+    __bss_end = .;
   }
   _bootloader_end = .;
   ASSERT(_bootloader_end <= INGRID_BOOT_END,

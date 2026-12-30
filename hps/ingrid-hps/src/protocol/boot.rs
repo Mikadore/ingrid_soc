@@ -3,10 +3,11 @@
 //! verify mailbox identity -> stage+verify image -> stage+verify request ->
 //! ring doorbell last -> wait for the sequence-matched core result.
 
-use crate::error::BootError;
+use crate::error::{BootError, UioError, WaitError};
+use crate::irq::IrqWaiter;
 use crate::platform;
 use crate::protocol::bram::Bram;
-use crate::protocol::mailbox::{CoreStatus, Mailbox};
+use crate::protocol::mailbox::{CoreStatus, Mailbox, WaitMode, WaitStrategyUsed};
 
 pub const DEFAULT_TIMEOUT_MS: u64 = 2000;
 
@@ -31,18 +32,51 @@ impl Default for BootOptions {
     }
 }
 
-/// Executes the ordered boot request. The mailbox identity is verified before
-/// any device writes; image staging verifies readback before staging fields,
-/// staging fields verify readback before the doorbell, and the doorbell is the
-/// last access of the request sequence.
+/// Executes the ordered boot request with explicit polling wait mode
+/// (backward-compatible entrypoint).
 pub fn execute(
     mailbox: &Mailbox,
     bram: &Bram,
     payload: &[u8],
     options: &BootOptions,
 ) -> Result<CoreStatus, BootError> {
-    tracing::debug!(payload_len = payload.len(), base = options.base, entry = options.entry, seq = options.seq, "starting ordered boot sequence");
+    let (status, _) = execute_with_mode(mailbox, bram, payload, options, WaitMode::Poll, None)?;
+    Ok(status)
+}
+
+/// Executes the ordered boot request using the requested [`WaitMode`].
+///
+/// The mailbox identity is verified before any device writes; image staging
+/// verifies readback before staging fields, staging fields verify readback
+/// before the doorbell, and the doorbell is the last write of the request
+/// sequence. Callers supplying an [`IrqWaiter`] should open `/dev/uioN`
+/// *before* calling this function so the kernel listener counter snapshots
+/// before the doorbell is rung.
+pub fn execute_with_mode(
+    mailbox: &Mailbox,
+    bram: &Bram,
+    payload: &[u8],
+    options: &BootOptions,
+    wait_mode: WaitMode,
+    waiter: Option<&dyn IrqWaiter>,
+) -> Result<(CoreStatus, WaitStrategyUsed), BootError> {
+    tracing::debug!(
+        payload_len = payload.len(),
+        base = options.base,
+        entry = options.entry,
+        seq = options.seq,
+        wait_mode = wait_mode.name(),
+        "starting ordered boot sequence"
+    );
     mailbox.id()?;
+    if wait_mode == WaitMode::Irq {
+        if waiter.is_none() {
+            return Err(BootError::Wait(WaitError::Irq(UioError::IrqNotAvailable)));
+        }
+        if !mailbox.caps()?.hps_notify {
+            return Err(BootError::Wait(WaitError::HpsNotificationUnsupported));
+        }
+    }
     bram.load_image(payload, options.base)?;
     mailbox.write_staging(
         options.entry,
@@ -52,7 +86,12 @@ pub fn execute(
         options.seq,
     )?;
     mailbox.ring_doorbell()?;
-    tracing::debug!(seq = options.seq, timeout_ms = options.timeout_ms, "doorbell rung; polling core result");
-    let status = mailbox.wait_result(options.seq, options.timeout_ms)?;
-    Ok(status)
+    tracing::debug!(
+        seq = options.seq,
+        timeout_ms = options.timeout_ms,
+        wait_mode = wait_mode.name(),
+        "doorbell rung; waiting for core result"
+    );
+    let outcome = mailbox.wait_result_with_mode(options.seq, options.timeout_ms, wait_mode, waiter)?;
+    Ok(outcome)
 }

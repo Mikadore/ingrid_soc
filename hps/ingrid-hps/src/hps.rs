@@ -10,8 +10,9 @@ use std::time::Duration;
 use crate::config::BoundaryConfig;
 use crate::error::{AccessError, BootError, BramError, HpsError, WaitError};
 use crate::ghrd::{
-    BridgeEnableOutcome, BridgeStatus, CoreControlState, GhrdHardware, LedReadback, SysIdInfo,
-    GHRD_BRAM_ADDR, GHRD_BRAM_END, GHRD_SYSID,
+    BridgeEnableOutcome, BridgeStatus, CoreControlState, CoreRestartOptions, CoreRestartOutcome,
+    GhrdHardware, LedReadback, RestartClearOutcome, RestartStatus, SysIdInfo, GHRD_BRAM_ADDR,
+    GHRD_BRAM_END, GHRD_SYSID,
 };
 use crate::irq::{IrqWaiter, UioIrqControlResult, UioIrqInfo, UioIrqWaitResult};
 use crate::linux::{fpga_manager, uio};
@@ -20,7 +21,10 @@ use crate::mapping::{find_map_by_index, plan_map, MapPlan, UioDevice, UioMap};
 use crate::mmio::AccessWidth;
 use crate::platform;
 use crate::protocol::boot::{self, BootOptions, DEFAULT_TIMEOUT_MS as BOOT_DEFAULT_TIMEOUT_MS};
-use crate::protocol::mailbox::{self, Caps, CoreResult, CoreStatus, IrqStatus, Mailbox};
+use crate::protocol::mailbox::{
+    self, Caps, CoreResult, CoreStatus, HpsNotifyEvent, HpsNotifyStatus, IrqStatus, Mailbox,
+    WaitMode, WaitStrategyUsed,
+};
 use crate::protocol::bram::{Bram, Handoff, ResultArea};
 
 pub const EVIDENCE_INTERVAL_MS: u64 = 50;
@@ -107,6 +111,7 @@ pub struct MboxStatus {
     pub irq: IrqStatus,
     pub core: CoreStatus,
     pub doorbell_count: u64,
+    pub hps_notify: Option<HpsNotifyStatus>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,6 +121,7 @@ pub struct BootRunOptions {
     pub entry: u64,
     pub seq: Option<u64>,
     pub timeout_ms: u64,
+    pub wait_mode: WaitMode,
 }
 
 impl Default for BootRunOptions {
@@ -126,6 +132,7 @@ impl Default for BootRunOptions {
             entry: platform::PAYLOAD_BASE,
             seq: None,
             timeout_ms: BOOT_DEFAULT_TIMEOUT_MS,
+            wait_mode: WaitMode::Auto,
         }
     }
 }
@@ -145,6 +152,7 @@ pub struct BootRunOutcome {
     pub entry: u64,
     pub seq: u64,
     pub timeout_ms: u64,
+    pub wait_strategy: WaitStrategyUsed,
     pub status: CoreStatus,
     pub handoff: Option<Handoff>,
     pub evidence: Option<ResultEvidence>,
@@ -483,11 +491,47 @@ impl IngridHps {
         let irq = mbox.irq_status()?;
         let core = mbox.core_status()?;
         let doorbell_count = mbox.doorbell_count()?;
+        let hps_notify = match mbox.hps_notify_status() {
+            Ok(status) => Some(status),
+            Err(crate::error::MailboxError::HpsNotificationUnsupported) => None,
+            Err(err) => return Err(HpsError::Mailbox(err)),
+        };
         Ok(MboxStatus {
             irq,
             core,
             doorbell_count,
+            hps_notify,
         })
+    }
+
+    /// Reads the full core-to-HPS notification status (`PENDING` + monotonic `COUNT`).
+    pub fn mbox_hps_notify_status(&self, device: &str) -> Result<HpsNotifyStatus, HpsError> {
+        Ok(self.open_mailbox(device)?.hps_notify_status()?)
+    }
+
+    /// Checks whether the core-to-HPS notification level is asserted.
+    pub fn mbox_hps_notify_pending(&self, device: &str) -> Result<bool, HpsError> {
+        Ok(self.open_mailbox(device)?.hps_notify_pending()?)
+    }
+
+    /// Clears (W1C) the core-to-HPS notification source and performs an MMIO
+    /// readback before rearming UIO; returns whether the level is still high.
+    pub fn mbox_ack_hps_notify(&self, device: &str) -> Result<bool, HpsError> {
+        Ok(self.open_mailbox(device)?.acknowledge_hps_notify()?)
+    }
+
+    /// Waits via UIO for a core-to-HPS mailbox notification event, using the
+    /// race-free ack/rearm/readback protocol.
+    pub fn mbox_wait_hps_notify(
+        &self,
+        device: &str,
+        timeout: Option<Duration>,
+        clear_stale_first: bool,
+        ack_on_receive: bool,
+    ) -> Result<HpsNotifyEvent, HpsError> {
+        let mbox = self.open_mailbox(device)?;
+        let irq = self.open_uio_irq(device)?;
+        Ok(mbox.wait_hps_notify(&irq, timeout, clear_stale_first, ack_on_receive)?)
     }
 
     pub fn boot_run(&self, options: &BootRunOptions) -> Result<BootRunOutcome, HpsError> {
@@ -521,7 +565,22 @@ impl IngridHps {
             timeout_ms: options.timeout_ms,
             cmd: platform::MBOX_CMD_BOOT,
         };
-        let status = boot::execute(&mbox, &bram, &payload, &boot_options)?;
+        // Open the UIO IRQ handle *before* ringing the doorbell so the kernel
+        // listener event counter snapshots prior to any core response.
+        let irq_handle = match options.wait_mode {
+            WaitMode::Poll => None,
+            WaitMode::Irq => Some(self.open_uio_irq(mailbox::DEVICE_NAME)?),
+            WaitMode::Auto => self.open_uio_irq(mailbox::DEVICE_NAME).ok(),
+        };
+        let waiter: Option<&dyn IrqWaiter> = irq_handle.as_ref().map(|h| h as &dyn IrqWaiter);
+        let (status, wait_strategy) = boot::execute_with_mode(
+            &mbox,
+            &bram,
+            &payload,
+            &boot_options,
+            options.wait_mode,
+            waiter,
+        )?;
         let mut handoff = None;
         let mut evidence = None;
         if status.result != CoreResult::Rejected {
@@ -548,6 +607,7 @@ impl IngridHps {
             entry: options.entry,
             seq,
             timeout_ms: options.timeout_ms,
+            wait_strategy,
             status,
             handoff,
             evidence,
@@ -607,6 +667,31 @@ impl IngridHps {
 
     pub fn core_status(&self) -> Result<CoreControlState, HpsError> {
         Ok(self.hardware().core_status()?)
+    }
+
+    pub fn core_restart_status(&self) -> Result<RestartStatus, HpsError> {
+        Ok(self.hardware().core_restart_status()?)
+    }
+
+    pub fn core_restart(
+        &self,
+        options: &CoreRestartOptions,
+    ) -> Result<CoreRestartOutcome, HpsError> {
+        Ok(self.hardware().core_restart(options)?)
+    }
+
+    pub fn core_restart_clear_errors(
+        &self,
+        clear_timeout: bool,
+        clear_overlap: bool,
+    ) -> Result<RestartClearOutcome, HpsError> {
+        Ok(self
+            .hardware()
+            .core_restart_clear_errors(clear_timeout, clear_overlap)?)
+    }
+
+    pub fn core_restart_set_timeout(&self, cycles: u32) -> Result<u32, HpsError> {
+        Ok(self.hardware().core_restart_set_timeout(cycles)?)
     }
 
     // ---------------------------------------------------------------------

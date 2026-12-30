@@ -21,22 +21,54 @@ const firmware = @import("firmware");
 const platform = firmware.platform;
 const arch = firmware.arch;
 const mailbox = firmware.mailbox;
+const mmio = firmware.mmio;
 const uart = firmware.uart;
 
+// Warm-restart startup: initialize boot stack, zero any [.bss/.sbss) words
+// between 8-byte-aligned __bss_start and __bss_end, install trap_handler, and
+// enter bootMain. Writable .data/.sdata are forbidden by link.ld and
+// check_rv64i.py because the bootloader executes in place from writable BRAM
+// without a ROM copy.
 const startup_asm = std.fmt.comptimePrint(
-    "li sp, {d}\nla t0, trap_handler\ncsrw mtvec, t0\ncall bootMain",
+    "li sp, {d}\n"
+        ++ "la t0, __bss_start\n"
+        ++ "la t1, __bss_end\n"
+        ++ "1:\n"
+        ++ "bgeu t0, t1, 2f\n"
+        ++ "sd zero, 0(t0)\n"
+        ++ "addi t0, t0, 8\n"
+        ++ "j 1b\n"
+        ++ "2:\n"
+        ++ "la t0, trap_handler\n"
+        ++ "csrw mtvec, t0\n"
+        ++ "call bootMain",
     .{@as(u64, platform.boot_stack_top)},
 );
 
 // Reset entry in .text.entry, byte address 0 of the raw image. The naked body
-// initializes sp/mtvec before calling the regular Zig boot routine.
+// initializes sp, clears .bss, and installs mtvec before calling bootMain.
 export fn _start() linksection(".text.entry") callconv(.naked) noreturn {
     asm volatile (startup_asm);
 }
 
-// Publish CORE_STATUS = CORE_READY (LAST_RESULT none, seq 0, busy clear),
-// enable mie.MEIE, then wait in WFI with mstatus.MIE re-enabled each pass.
+inline fn zeroRegion64(base: u64, size: u64) void {
+    comptime {
+        if (base % 8 != 0 or size % 8 != 0) {
+            @compileError("shared RAM clear region must be 8-byte aligned");
+        }
+    }
+    var off: u64 = 0;
+    while (off < size) : (off += 8) {
+        mmio.write64(base + off, 0);
+    }
+}
+
+// Clear stale HANDOFF and RESULT regions in retained shared BRAM, publish
+// CORE_STATUS = CORE_READY (LAST_RESULT none, seq 0, busy clear), enable
+// mie.MEIE, then wait in WFI with mstatus.MIE re-enabled each pass.
 export fn bootMain() callconv(.c) noreturn {
+    zeroRegion64(@as(u64, platform.handoff.base), @as(u64, platform.handoff.size));
+    zeroRegion64(@as(u64, platform.result.base), @as(u64, platform.result.size));
     mailbox.publishReady();
     arch.enableMieMeie();
     while (true) {

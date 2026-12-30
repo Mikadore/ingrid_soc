@@ -1,14 +1,17 @@
 //! Interrupt event-source abstraction and typed UIO IRQ results.
 //!
-//! [`IrqWaiter`] is the composition point for protocol layers: a future
-//! IRQ-driven mailbox wait can accept any `IrqWaiter` (a real `/dev/uioN`
-//! handle from [`crate::IngridHps::open_uio_irq`], or a test stand-in from
+//! [`IrqWaiter`] is the composition point for protocol layers: IRQ-driven
+//! mailbox waits accept any `IrqWaiter` (a real `/dev/uioN` handle from
+//! [`crate::IngridHps::open_uio_irq`], or a test stand-in from
 //! [`crate::UioIrq::from_file`]) without coupling to device paths.
 //!
-//! Hardware status: no HPS interrupt (`f2h_irq0`) is wired for `ghrd-bram`
-//! or `ingrid-mbox` in `soc_system.qsys` or the DTB yet, so these nodes are
-//! `UIO_IRQ_NONE` and IRQ operations report [`crate::error::UioError::IrqNotAvailable`].
-//! Mailbox result waits therefore remain polling-based.
+//! Hardware status: `ingrid-mbox` is wired to Cyclone V `hps_0.f2h_irq0[3]`
+//! (GIC SPI 43 / GIC ID 75, active-high level) in `soc_system.qsys` and the
+//! incremental DT patch (`image/kernel-de10-nano-uio-mbox-irq.patch`), while
+//! `ghrd-bram` remains `UIO_IRQ_NONE`. Older DTBs or IRQ-less nodes report
+//! [`crate::error::UioError::IrqNotAvailable`], and `WaitMode::Auto` falls
+//! back cleanly to polling. Live DE10-Nano hardware IRQ delivery remains
+//! unverified until tested on board.
 
 use std::time::Duration;
 

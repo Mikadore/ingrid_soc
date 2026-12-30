@@ -19,7 +19,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::config::BoundaryConfig;
-use crate::error::{AccessError, MailboxError, WaitError};
+use crate::error::{AccessError, MailboxError, UioError, WaitError};
+use crate::irq::IrqWaiter;
 use crate::linux::uio::{self, MappedMap};
 use crate::mapping::{find_map_by_index, plan_map, MapPlan};
 use crate::mmio::Mmio;
@@ -159,6 +160,7 @@ pub struct Caps {
     pub overrun_flag: bool,
     pub ack_error_flag: bool,
     pub doorbell_count: bool,
+    pub hps_notify: bool,
 }
 
 impl Caps {
@@ -171,6 +173,84 @@ impl Caps {
             overrun_flag: (raw & (1u64 << 18)) != 0,
             ack_error_flag: (raw & (1u64 << 19)) != 0,
             doorbell_count: (raw & (1u64 << 20)) != 0,
+            hps_notify: (raw & (1u64 << platform::MBOX_CAPS_HPS_NOTIFY_BIT)) != 0,
+        }
+    }
+}
+
+/// Decoded `HPS_NOTIFY` (offset `0x58`): low bit is the active-high level
+/// driving `irq_hps`, high 32 bits are the wrapping monotonic count of
+/// accepted core-to-HPS notifications since reset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HpsNotifyStatus {
+    pub raw: u64,
+    pub pending: bool,
+    pub count: u32,
+}
+
+impl HpsNotifyStatus {
+    pub fn decode(raw: u64) -> Self {
+        Self {
+            raw,
+            pending: (raw & (1u64 << platform::MBOX_HPS_NOTIFY_PENDING_BIT)) != 0,
+            count: (raw >> platform::MBOX_HPS_NOTIFY_COUNT_SHIFT) as u32,
+        }
+    }
+}
+
+/// Result of waiting for a generic core-to-HPS notification event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HpsNotifyEvent {
+    /// Register state sampled when the notification was observed.
+    pub status_before_ack: HpsNotifyStatus,
+    /// `HPS_NOTIFY.PENDING` read back after optional W1C acknowledgement
+    /// (`true` when not acknowledged or when a concurrent new event arrived).
+    pub pending_after_ack: bool,
+    /// Cumulative UIO kernel IRQ count if the call blocked on an interrupt.
+    pub uio_irq_count: Option<u32>,
+    /// Whether the call actually waited on the UIO interrupt handle.
+    pub waited_on_irq: bool,
+}
+
+/// Requested wait strategy for mailbox result waits and `boot run`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WaitMode {
+    /// Use UIO IRQ waiting when hardware (`CAPS.hps_notify`) and `/dev/uioN`
+    /// interrupt delivery are available; fall back to polling on legacy
+    /// bitstreams or IRQ-less DTBs (`UIO_IRQ_NONE`).
+    #[default]
+    Auto,
+    /// Require UIO IRQ waiting; fail explicitly if hardware or kernel IRQ
+    /// support is unavailable (never silently poll).
+    Irq,
+    /// Poll `CORE_STATUS`/`IRQ_STATUS` without using the UIO interrupt path.
+    Poll,
+}
+
+impl WaitMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            WaitMode::Auto => "auto",
+            WaitMode::Irq => "irq",
+            WaitMode::Poll => "poll",
+        }
+    }
+}
+
+/// Actual wait mechanism used by a completed wait operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitStrategyUsed {
+    Irq,
+    Poll,
+    PolledFallback,
+}
+
+impl WaitStrategyUsed {
+    pub fn name(self) -> &'static str {
+        match self {
+            WaitStrategyUsed::Irq => "irq",
+            WaitStrategyUsed::Poll => "poll",
+            WaitStrategyUsed::PolledFallback => "poll (fallback)",
         }
     }
 }
@@ -288,6 +368,59 @@ impl Mailbox {
         self.mmio.read64(platform::MBOX_DOORBELL_COUNT as usize)
     }
 
+    fn require_hps_notify(&self) -> Result<(), MailboxError> {
+        if !self.caps()?.hps_notify {
+            return Err(MailboxError::HpsNotificationUnsupported);
+        }
+        Ok(())
+    }
+
+    fn require_hps_notify_for_wait(&self) -> Result<(), WaitError> {
+        match self.caps() {
+            Ok(caps) if caps.hps_notify => Ok(()),
+            Ok(_) => Err(WaitError::HpsNotificationUnsupported),
+            Err(MailboxError::NotIngridMbox) => Err(WaitError::NotIngridMbox),
+            Err(MailboxError::Access(err)) => Err(WaitError::Access(err)),
+            Err(_) => Err(WaitError::NotIngridMbox),
+        }
+    }
+
+    /// Reads the full `HPS_NOTIFY` register (`PENDING` bit 0 + 32-bit
+    /// monotonic `NOTIFY_COUNT` in bits `[63:32]`).
+    pub fn hps_notify_status(&self) -> Result<HpsNotifyStatus, MailboxError> {
+        self.require_hps_notify()?;
+        let raw = self.mmio.read64(platform::MBOX_HPS_NOTIFY as usize)?;
+        Ok(HpsNotifyStatus::decode(raw))
+    }
+
+    /// Reads `HPS_NOTIFY.PENDING` (single 32-bit read of the low word).
+    pub fn hps_notify_pending(&self) -> Result<bool, MailboxError> {
+        self.require_hps_notify()?;
+        let lo = self.mmio.read32(platform::MBOX_HPS_NOTIFY as usize)?;
+        Ok((lo & (1u32 << platform::MBOX_HPS_NOTIFY_PENDING_BIT)) != 0)
+    }
+
+    fn acknowledge_hps_notify_unchecked(&self) -> Result<bool, AccessError> {
+        let mask = 1u32 << platform::MBOX_HPS_NOTIFY_PENDING_BIT;
+        // W1C clears `hps_pending` on clk_0; the mandatory MMIO readback (both
+        // separated by `dmb sy` inside `Mmio`) ensures the write has drained
+        // through the lightweight bridge and `irq_hps` has deasserted before
+        // userspace unmasks the GIC via UIO, while also reporting if a
+        // simultaneous/immediate new core event already re-asserted the flag.
+        self.mmio
+            .write32(platform::MBOX_HPS_NOTIFY as usize, mask)?;
+        let readback = self.mmio.read32(platform::MBOX_HPS_NOTIFY as usize)?;
+        Ok((readback & mask) != 0)
+    }
+
+    /// Acknowledges (W1C) the core-to-HPS notification level and reads it back
+    /// before re-arming UIO. Returns `true` if the level is still asserted
+    /// (e.g., a concurrent new core event arrived on or after the W1C edge).
+    pub fn acknowledge_hps_notify(&self) -> Result<bool, MailboxError> {
+        self.require_hps_notify()?;
+        Ok(self.acknowledge_hps_notify_unchecked()?)
+    }
+
     pub fn read_staging(&self) -> Result<Staging, AccessError> {
         let entry_pc = self.mmio.read64(platform::MBOX_ENTRY_PC as usize)?;
         let img_base = self.mmio.read64(platform::MBOX_IMG_BASE as usize)?;
@@ -389,20 +522,56 @@ impl Mailbox {
             .map_err(MailboxError::Access)
     }
 
+    /// Checks authoritative `CORE_STATUS` (with torn-read double-read confirm)
+    /// and `IRQ_STATUS` diagnostics once. Returns `Ok(Some(status))` when a
+    /// matching result is published, `Ok(None)` when still in flight.
+    fn sample_result(&self, seq: u64) -> Result<Option<CoreStatus>, WaitError> {
+        let mut status = self.core_status().map_err(WaitError::Access)?;
+        if status.result != CoreResult::None && status.seq == seq {
+            // The HPS view reads the 64-bit register as two ordered
+            // 32-bit halves. Confirm that a matching result was not a
+            // torn old-low/new-high sample across a core status update.
+            let confirm = self.core_status().map_err(WaitError::Access)?;
+            if confirm.raw == status.raw {
+                return Ok(Some(confirm));
+            }
+            status = confirm;
+        }
+        let irq = self.irq_status().map_err(WaitError::Access)?;
+        if irq.overrun {
+            return Err(WaitError::DoorbellOverrun);
+        }
+        if irq.ack_error {
+            return Err(WaitError::AckError);
+        }
+        if status.result != CoreResult::None
+            && status.seq != seq
+            && irq.pending_seq != seq
+        {
+            return Err(WaitError::StaleResult);
+        }
+        Ok(None)
+    }
+
+    fn sample_ready(&self) -> Result<Option<CoreStatus>, WaitError> {
+        let status = self.core_status().map_err(WaitError::Access)?;
+        if status.ready {
+            let confirm = self.core_status().map_err(WaitError::Access)?;
+            if confirm.raw == status.raw {
+                return Ok(Some(confirm));
+            }
+        }
+        Ok(None)
+    }
+
     /// Polls CORE_STATUS and IRQ_STATUS until the core publishes a matching
     /// result, with a real deadline and at least one poll. Sticky OVERRUN /
     /// ACK_ERROR diagnostics are surfaced as errors; an expired deadline is
     /// Timeout; a result for another sequence is StaleResult only when no
     /// matching request remains pending.
     ///
-    /// Polling is the default and only wait mode: no HPS interrupt
-    /// (`f2h_irq0`) is wired for `ingrid-mbox` in QSys or the DTB yet. Once
-    /// one is confirmed, an IRQ-assisted wait can take a
-    /// [`crate::irq::IrqWaiter`] (e.g. from `IngridHps::open_uio_irq`), re-arm
-    /// it, block in `wait_irq` with the remaining deadline instead of
-    /// sleeping, and then run the same status/sequence checks below, so the
-    /// register protocol stays authoritative and IRQ-less devices keep
-    /// polling.
+    /// Use [`Self::wait_result_irq`] or [`Self::wait_result_with_mode`] for
+    /// UIO interrupt-driven waiting with optional polling fallback.
     pub fn wait_result(&self, seq: u64, timeout_ms: u64) -> Result<CoreStatus, WaitError> {
         if seq > u32::MAX as u64 {
             return Err(WaitError::SequenceOutOfRange);
@@ -411,34 +580,235 @@ impl Mailbox {
             .checked_add(Duration::from_millis(timeout_ms))
             .ok_or(WaitError::Timeout)?;
         loop {
-            let mut status = self.core_status().map_err(WaitError::Access)?;
-            if status.result != CoreResult::None && status.seq == seq {
-                // The HPS view reads the 64-bit register as two ordered
-                // 32-bit halves. Confirm that a matching result was not a
-                // torn old-low/new-high sample across a core status update.
-                let confirm = self.core_status().map_err(WaitError::Access)?;
-                if confirm.raw == status.raw {
-                    return Ok(confirm);
-                }
-                status = confirm;
-            }
-            let irq = self.irq_status().map_err(WaitError::Access)?;
-            if irq.overrun {
-                return Err(WaitError::DoorbellOverrun);
-            }
-            if irq.ack_error {
-                return Err(WaitError::AckError);
-            }
-            if status.result != CoreResult::None
-                && status.seq != seq
-                && irq.pending_seq != seq
-            {
-                return Err(WaitError::StaleResult);
+            if let Some(status) = self.sample_result(seq)? {
+                return Ok(status);
             }
             if Instant::now() >= deadline {
                 return Err(WaitError::Timeout);
             }
             thread::sleep(Duration::from_millis(POLL_INTERVAL_MS));
+        }
+    }
+
+    /// Race-free UIO interrupt wait for a sequence-matched mailbox result.
+    ///
+    /// Ordering per iteration (accounts for `uio_pdrv_genirq` mask-on-delivery
+    /// and active-high level semantics):
+    /// 1. W1C `HPS_NOTIFY` + mandatory MMIO readback (drains write and checks
+    ///    concurrent core set).
+    /// 2. Check authoritative `CORE_STATUS` (torn-read confirmed) and
+    ///    `IRQ_STATUS` diagnostics.
+    /// 3. If still unsatisfied and readback reported a concurrent new event,
+    ///    loop immediately without sleeping (bounded by `deadline`).
+    /// 4. Re-arm UIO (`enable_irq`) and block in `wait_irq(remaining)`.
+    ///    If a new event arrived after step 1, the held level immediately
+    ///    triggers the GIC upon unmask so no wakeup can be lost.
+    pub fn wait_result_irq<W: IrqWaiter + ?Sized>(
+        &self,
+        seq: u64,
+        timeout_ms: u64,
+        waiter: &W,
+    ) -> Result<CoreStatus, WaitError> {
+        if seq > u32::MAX as u64 {
+            return Err(WaitError::SequenceOutOfRange);
+        }
+        self.require_hps_notify_for_wait()?;
+        let deadline = Instant::now()
+            .checked_add(Duration::from_millis(timeout_ms))
+            .ok_or(WaitError::Timeout)?;
+        loop {
+            let still_pending = self
+                .acknowledge_hps_notify_unchecked()
+                .map_err(WaitError::Access)?;
+            if let Some(status) = self.sample_result(seq)? {
+                return Ok(status);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(WaitError::Timeout);
+            }
+            if still_pending {
+                continue;
+            }
+            waiter.enable_irq().map_err(WaitError::Irq)?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match waiter.wait_irq(Some(remaining)) {
+                Ok(_count) => continue,
+                Err(UioError::IrqTimeout) => {
+                    if let Some(status) = self.sample_result(seq)? {
+                        return Ok(status);
+                    }
+                    return Err(WaitError::Timeout);
+                }
+                Err(err) => return Err(WaitError::Irq(err)),
+            }
+        }
+    }
+
+    /// Race-free UIO interrupt wait for `CORE_STATUS.CORE_READY` (e.g., after
+    /// core release or warm restart).
+    pub fn wait_ready_irq<W: IrqWaiter + ?Sized>(
+        &self,
+        timeout_ms: u64,
+        waiter: &W,
+    ) -> Result<CoreStatus, WaitError> {
+        self.require_hps_notify_for_wait()?;
+        let deadline = Instant::now()
+            .checked_add(Duration::from_millis(timeout_ms))
+            .ok_or(WaitError::Timeout)?;
+        loop {
+            let still_pending = self
+                .acknowledge_hps_notify_unchecked()
+                .map_err(WaitError::Access)?;
+            if let Some(status) = self.sample_ready()? {
+                return Ok(status);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(WaitError::Timeout);
+            }
+            if still_pending {
+                continue;
+            }
+            waiter.enable_irq().map_err(WaitError::Irq)?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match waiter.wait_irq(Some(remaining)) {
+                Ok(_count) => continue,
+                Err(UioError::IrqTimeout) => {
+                    if let Some(status) = self.sample_ready()? {
+                        return Ok(status);
+                    }
+                    return Err(WaitError::Timeout);
+                }
+                Err(err) => return Err(WaitError::Irq(err)),
+            }
+        }
+    }
+
+    /// Waits for a generic core-to-HPS notification event (including
+    /// unsolicited payload notifications).
+    ///
+    /// - When `clear_stale_first` is `true`, clears any pre-existing pending
+    ///   flag once before waiting (if a concurrent event arrives on the same
+    ///   edge, set-wins-over-clear preserves it and step 1 observes it).
+    /// - Loops past stale kernel `idev->event` counts if `HPS_NOTIFY.PENDING`
+    ///   is clear, preventing spurious false positives.
+    /// - When `ack_on_receive` is `true`, clears `HPS_NOTIFY` with mandatory
+    ///   readback before returning `HpsNotifyEvent`.
+    pub fn wait_hps_notify<W: IrqWaiter + ?Sized>(
+        &self,
+        waiter: &W,
+        timeout: Option<Duration>,
+        clear_stale_first: bool,
+        ack_on_receive: bool,
+    ) -> Result<HpsNotifyEvent, WaitError> {
+        self.require_hps_notify_for_wait()?;
+        let deadline = timeout.and_then(|t| Instant::now().checked_add(t));
+        if clear_stale_first {
+            let _ = self
+                .acknowledge_hps_notify_unchecked()
+                .map_err(WaitError::Access)?;
+        }
+        let mut uio_irq_count: Option<u32> = None;
+        let mut waited_on_irq = false;
+        loop {
+            let status = HpsNotifyStatus::decode(
+                self.mmio
+                    .read64(platform::MBOX_HPS_NOTIFY as usize)
+                    .map_err(WaitError::Access)?,
+            );
+            if status.pending {
+                let pending_after_ack = if ack_on_receive {
+                    self.acknowledge_hps_notify_unchecked()
+                        .map_err(WaitError::Access)?
+                } else {
+                    true
+                };
+                return Ok(HpsNotifyEvent {
+                    status_before_ack: status,
+                    pending_after_ack,
+                    uio_irq_count,
+                    waited_on_irq,
+                });
+            }
+            if let Some(d) = deadline {
+                if Instant::now() >= d {
+                    return Err(WaitError::Timeout);
+                }
+            }
+            waiter.enable_irq().map_err(WaitError::Irq)?;
+            let remaining = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+            match waiter.wait_irq(remaining) {
+                Ok(count) => {
+                    uio_irq_count = Some(count);
+                    waited_on_irq = true;
+                }
+                Err(UioError::IrqTimeout) => {
+                    let final_status = HpsNotifyStatus::decode(
+                        self.mmio
+                            .read64(platform::MBOX_HPS_NOTIFY as usize)
+                            .map_err(WaitError::Access)?,
+                    );
+                    if final_status.pending {
+                        let pending_after_ack = if ack_on_receive {
+                            self.acknowledge_hps_notify_unchecked()
+                                .map_err(WaitError::Access)?
+                        } else {
+                            true
+                        };
+                        return Ok(HpsNotifyEvent {
+                            status_before_ack: final_status,
+                            pending_after_ack,
+                            uio_irq_count,
+                            waited_on_irq,
+                        });
+                    }
+                    return Err(WaitError::Timeout);
+                }
+                Err(err) => return Err(WaitError::Irq(err)),
+            }
+        }
+    }
+
+    /// Waits for a sequence-matched mailbox result using the requested
+    /// [`WaitMode`], returning both the status and the strategy actually used.
+    pub fn wait_result_with_mode(
+        &self,
+        seq: u64,
+        timeout_ms: u64,
+        mode: WaitMode,
+        waiter: Option<&dyn IrqWaiter>,
+    ) -> Result<(CoreStatus, WaitStrategyUsed), WaitError> {
+        match mode {
+            WaitMode::Poll => Ok((self.wait_result(seq, timeout_ms)?, WaitStrategyUsed::Poll)),
+            WaitMode::Irq => {
+                let waiter = waiter.ok_or(WaitError::Irq(UioError::IrqNotAvailable))?;
+                let status = self.wait_result_irq(seq, timeout_ms, waiter)?;
+                Ok((status, WaitStrategyUsed::Irq))
+            }
+            WaitMode::Auto => {
+                let start = Instant::now();
+                if let Some(waiter) = waiter {
+                    match self.wait_result_irq(seq, timeout_ms, waiter) {
+                        Ok(status) => return Ok((status, WaitStrategyUsed::Irq)),
+                        Err(
+                            WaitError::HpsNotificationUnsupported
+                            | WaitError::Irq(
+                                UioError::IrqNotAvailable | UioError::IrqControlUnsupported,
+                            ),
+                        ) => {
+                            tracing::info!(
+                                "UIO mailbox IRQ unavailable; falling back to polling"
+                            );
+                        }
+                        Err(other) => return Err(other),
+                    }
+                }
+                let elapsed_ms = start.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                let rem_ms = timeout_ms.saturating_sub(elapsed_ms);
+                let status = self.wait_result(seq, rem_ms)?;
+                Ok((status, WaitStrategyUsed::PolledFallback))
+            }
         }
     }
 }
