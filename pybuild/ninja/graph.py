@@ -2377,7 +2377,7 @@ def _docs(
     html_stamp = _P("build/docs/html.stamp")
     nav_rel = _P("docs-site/nav.toml")
     conf_rel = _P("docs-site/conf.py")
-    css_rel = _P("docs-site/_static/custom.css")
+    static_dir = project.root / "docs-site" / "_static"
 
     nav_abs = project.root / str(nav_rel)
     stage_inputs: list[PurePosixPath] = [
@@ -2439,8 +2439,10 @@ def _docs(
         return edges, aliases, results
 
     sphinx_implicit: list[PurePosixPath] = [stage_stamp, conf_rel]
-    if (project.root / str(css_rel)).is_file():
-        sphinx_implicit.append(css_rel)
+    if static_dir.is_dir():
+        for asset in sorted(static_dir.rglob("*")):
+            if asset.is_file():
+                sphinx_implicit.append(_P(asset.relative_to(project.root).as_posix()))
 
     sphinx_cmd = shjoin(
         [

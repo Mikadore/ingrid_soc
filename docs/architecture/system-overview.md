@@ -8,21 +8,23 @@ the Spade core implementation, see
 ## High-Level Topology
 
 ```mermaid
-flowchart LR
+flowchart TB
     subgraph HPS["ARM Cortex-A9 HPS (Linux / Rust ingrid-hps)"]
+        direction LR
         CLI["ingrid-hps CLI & UIO"]
-        LWHPS["h2f_lw_axi_master (0xFF20_0000)"]
-        GIC["GIC f2h_irq0[3] (SPI 43 / ID 75)"]
+        LWHPS["h2f_lw_axi_master<br/>0xFF20_0000"]
+        GIC["GIC f2h_irq0[3]<br/>SPI 43 · ID 75"]
         CLI --> LWHPS
         GIC -- "uio_pdrv_genirq (ingrid-mbox)" --> CLI
     end
 
     subgraph CLK50["FPGA Fabric — 50 MHz Domain (clk_0)"]
+        direction LR
         MMB["mm_bridge_0"]
-        BRINGUP["ingrid_bringup (0x7000, 64 B)"]
-        MBOX["ingrid_mailbox (HPS 0x8000 / Core 0x20000)"]
-        BRAM["onchip_memory2_0 (128 KiB single-clock dual-port BRAM)"]
-        CDC["altera_irq_clock_crosser (clk_0 -> core_pll)"]
+        BRINGUP["ingrid_bringup<br/>0x7000 · 64 B"]
+        MBOX["ingrid_mailbox<br/>HPS 0x8000 · Core 0x20000"]
+        BRAM["onchip_memory2_0<br/>128 KiB single-clock dual-port BRAM"]
+        CDC["altera_irq_clock_crosser<br/>clk_0 -> core_pll"]
         LWHPS --> MMB
         MMB --> BRINGUP
         MMB --> MBOX
@@ -33,9 +35,10 @@ flowchart LR
     end
 
     subgraph CLKCORE["FPGA Fabric — Core PLL Domain (core_pll, 50 MHz default)"]
-        CORE["ingrid_spade_core (RV64IM + M-mode)"]
-        UART["ingrid_uart (0x20100)"]
-        CLINT["ingrid_clint (0x20200)"]
+        direction LR
+        CORE["ingrid_spade_core<br/>RV64IM + M-mode"]
+        UART["ingrid_uart<br/>0x20100"]
+        CLINT["ingrid_clint<br/>0x20200"]
 
         CORE -- "avm (QSys clock crossing)" --> BRAM
         CORE -- "avm (QSys clock crossing)" --> MBOX
