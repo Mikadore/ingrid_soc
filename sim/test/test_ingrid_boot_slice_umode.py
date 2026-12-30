@@ -116,7 +116,7 @@ async def zig_umode_pmp_smoke_boots_and_passes_without_denied_side_effects(dut):
             allow_data = int(tokens[1], 16)
             break
     assert allow_data is not None, "user_data symbol missing from payload map"
-    assert bench.responder.mem.read_word64(allow_data) == 0x12345678, (
+    assert bench.ddr.read_word64(allow_data) == 0x12345678, (
         "allowed U-mode store/load did not write .umode_data"
     )
     assert (

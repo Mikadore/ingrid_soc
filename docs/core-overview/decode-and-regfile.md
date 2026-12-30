@@ -1,14 +1,14 @@
-# Decoder and Register File
+# Decoder, Decompressor, Bitmanip, Atomics, and Register File
 
-**Sources:** `src/decode.spade`, `src/regfile.spade`, `src/common.spade`
+**Sources:** `src/decompress.spade`, `src/decode.spade`, `src/bitmanip.spade`, `src/regfile.spade`, `src/common.spade`
 
-Instruction decoding is purely combinational over the registered 32-bit `instruction` word (`RawInstruction = uint<32>`). The architectural register file provides synchronous single-port writeback and three asynchronous read ports (two architectural operands plus one live debug observer).
+Fetched instructions pass through the combinational RV64C (`Zca`) decompressor (`src/decompress.spade`) before decoding in `src/decode.spade` (`RawInstruction = uint<32>`). The architectural register file provides synchronous single-port writeback and three asynchronous read ports (two architectural operands plus one live debug observer).
 
 ---
 
-## 1. Supported ISA Matrix (`src/decode.spade`)
+## 1. Supported ISA Matrix (`src/decompress.spade`, `src/decode.spade`)
 
-The decoder implements **RV64I**, **RV64M**, **Zicsr**, `FENCE`, `ECALL`, `EBREAK`, `MRET`, and `WFI`. Every encoding not listed below decodes to `InstructionKind::Illegal` and raises an illegal-instruction trap (cause 2, `mtval = zext(instruction)`).
+The core implements **RV64I**, **RV64M**, **RV64A (`Zaamo` + `Zalrsc`, single-hart RAM-only)**, **RV64C (`Zca`)**, **RV64 `Zbb`**, **`Zicsr`**, **`Zicntr`**, `FENCE`, `ECALL`, `EBREAK`, `MRET`, `SRET`, and `WFI` (`misa = 0x8000_0000_0014_1105`). Every encoding not listed below decodes to `InstructionKind::Illegal` and raises an illegal-instruction trap (cause 2, `tval = zext(raw16)` for compressed illegals or `zext(raw32)` for 32-bit illegals).
 
 ### Base Integer RV64I
 
@@ -53,6 +53,7 @@ The decoder implements **RV64I**, **RV64M**, **Zicsr**, `FENCE`, `ECALL`, `EBREA
 |---|---|---|---|---|
 | `000` | `0x00000073` (`000000000000_00000_000_00000_1110011`) | `ECALL` | `System` | `SystemOp::Ecall` |
 | `000` | `0x00100073` (`000000000001_00000_000_00000_1110011`) | `EBREAK` | `System` | `SystemOp::Ebreak` |
+| `000` | `0x10200073` (`000100000010_00000_000_00000_1110011`) | `SRET` | `System` | `SystemOp::Sret` |
 | `000` | `0x30200073` (`001100000010_00000_000_00000_1110011`) | `MRET` | `System` | `SystemOp::Mret` |
 | `000` | `0x10500073` (`000100000101_00000_000_00000_1110011`) | `WFI` | `System` | `SystemOp::Wfi` |
 | `001` | `csr = instr[31:20]`, `rs1`, `rd` | `CSRRW` | `System` | `SystemOp::CsrReadWrite` |
@@ -62,20 +63,53 @@ The decoder implements **RV64I**, **RV64M**, **Zicsr**, `FENCE`, `ECALL`, `EBREA
 | `110` | `csr = instr[31:20]`, `zimm = instr[19:15]`, `rd` | `CSRRSI` | `System` | `SystemOp::CsrReadSetImmediate` |
 | `111` | `csr = instr[31:20]`, `zimm = instr[19:15]`, `rd` | `CSRRCI` | `System` | `SystemOp::CsrReadClearImmediate` |
 
+### RV64C (`Zca`) Compressed Instructions (`src/decompress.spade`)
+
+16-bit instructions (`raw16[1:0] != 2'b11`) expand combinationally into standard
+32-bit RV64I instructions with `length_bytes = 2` (IALIGN = 16):
+
+- **Quadrant 0 (`00`):** `C.ADDI4SPN` (`nzuimm != 0`), `C.LW`, `C.LD`, `C.SW`, `C.SD`. (`0x0000`, `C.FLD`, `C.FSD`, and reserved encodings trap Illegal.)
+- **Quadrant 1 (`01`):** `C.NOP`, `C.ADDI`, `C.ADDIW` (`rd != 0`), `C.LI`, `C.ADDI16SP`/`C.LUI` (`nzimm != 0`), `C.SRLI`, `C.SRAI`, `C.ANDI`, `C.SUB`, `C.XOR`, `C.OR`, `C.AND`, `C.SUBW`, `C.ADDW`, `C.J`, `C.BEQZ`, `C.BNEZ`. Standard spec HINTs expand to `NOP` (`addi x0, x0, 0`).
+- **Quadrant 2 (`10`):** `C.SLLI`, `C.LWSP` (`rd != 0`), `C.LDSP` (`rd != 0`), `C.JR` (`rs1 != 0`), `C.MV`, `C.EBREAK`, `C.JALR`, `C.ADD`, `C.SWSP`, `C.SDSP`. (`C.FLDSP`/`C.FSDSP` and reserved encodings trap Illegal.)
+
+### RV64 `Zbb` Bit Manipulation (24 Instructions, `src/bitmanip.spade`)
+
+Evaluated combinationally in `Compute` (`InstructionKind::BitManip`):
+
+| Group | Instructions | Notes |
+|---|---|---|
+| Unary count & sign/zero extend | `CLZ`, `CTZ`, `CPOP`, `CLZW`, `CTZW`, `CPOPW`, `SEXT.B`, `SEXT.H`, `ZEXT.H` | RV64 `ZEXT.H` uses `OP-32` (`0x3B`, `rs2 = 0`); RV32 `OP` encoding rejected. |
+| Byte permutation | `ORC.B`, `REV8` | RV64 `REV8` uses `imm12 = 0x6B8`; RV32 `0x698` rejected. |
+| Logic with negate | `ANDN`, `ORN`, `XNOR` | `OP` (`0x33`), `funct7 = 0x20`. |
+| Signed/unsigned min/max | `MIN`, `MINU`, `MAX`, `MAXU` | `OP` (`0x33`), `funct7 = 0x05`. |
+| Bitwise rotations | `ROL`, `ROR`, `RORI`, `ROLW`, `RORW`, `RORIW` | 64-bit (`shamt[5:0]`) and sign-extended 32-bit (`shamt[4:0]`). |
+
+### RV64A (`Zaamo` + `Zalrsc`, Single-Hart RAM-Only, `opcode = 0b0101111`)
+
+| `funct5` | `funct3` | Mnemonics | Notes |
+|---|---|---|---|
+| `00010` | `010` / `011` | `LR.W`, `LR.D` | `rs2 != 0` traps Illegal (cause 2); sets core-local `(res_valid, addr, width)` after successful read. |
+| `00011` | `010` / `011` | `SC.W`, `SC.D` | Succeeds (`rd = 0`) with normal bus write iff reservation matches; else `rd = 1` with zero bus write. Clears reservation either way. |
+| `00001`/`00000`/`00100`/`01100`/`01000`/`10000`/`10100`/`11000`/`11100` | `010` / `011` | `AMOSWAP`, `AMOADD`, `AMOXOR`, `AMOAND`, `AMOOR`, `AMOMIN`, `AMOMAX`, `AMOMINU`, `AMOMAXU` (`.W`/`.D`) | Non-interruptible single-hart RMW over 64-bit Avalon-MM; `.W` sign-extends old value to `rd`. |
+
+`Zabha` (`.B`/`.H`), `Zacas` (`AMOCAS`), `Zawrs`, `Zalasr`, and all reserved
+`funct5` values trap Illegal (cause 2). Targeting peripheral MMIO
+(`!amo_allowed`) traps pre-bus with cause 5 (`LR`) or cause 7 (`SC`/`AMO`).
+
 ---
 
 ## 2. Illegal-Instruction Detection Rules
 
 An instruction decodes to `InstructionKind::Illegal` whenever:
 
-- **Unsupported extensions:** any compressed (`C`), atomic (`A`), floating-point (`F`/`D`), vector, or custom opcode is encountered.
+- **Unsupported extensions:** any floating-point (`F`/`D`, including `C.FLD*`/`C.FSD*`), vector (`V`), `Zabha`, `Zacas`, `Zba`/`Zbc`/`Zbs`, or custom opcode is encountered.
 - **`MISC-MEM` with `funct3 != 000`:** including `FENCE.I` (`funct3 = 001`).
 - **`JALR` with `funct3 != 000`** or **`BRANCH` with `funct3 = 010`/`011`** or **`LOAD` with `funct3 = 111`** or **`STORE` with `funct3 >= 100`**.
 - **Reserved `OP-32` M encodings:** `opcode = 0b0111011`, `funct7 = 0000001`, and `funct3` in `{001, 010, 011}` are explicitly rejected.
-- **Invalid shift upper bits:** `SLLI`/`SRLI`/`SRAI` require `funct6` in `{000000, 010000}`; `SLLIW`/`SRLIW`/`SRAIW` require `funct7` in `{0000000, 0100000}` (so bit 25 must be `0`).
-- **Strict `SYSTEM` `funct3 = 000` matching:** only the exact 32-bit encodings of `ECALL`, `EBREAK`, `MRET`, and `WFI` are accepted; non-zero `rs1`/`rd` fields, `SRET`, `URET`, `SFENCE.VMA`, and system hints are illegal.
+- **Invalid shift / Zbb / AMO encodings:** `ZEXT.H` with `rs2 != 0`, RV32 `REV8`/`ZEXT.H`, `LR` with `rs2 != 0`, AMO with `funct3` not in `{010, 011}`, or invalid shift `funct6`/`funct7`.
+- **Strict `SYSTEM` `funct3 = 000` matching:** only the exact 32-bit encodings of `ECALL`, `EBREAK`, `MRET`, `SRET`, and `WFI` are accepted; non-zero `rs1`/`rd` fields, `SFENCE.VMA`, `URET`, and system hints are illegal.
 - **`SYSTEM` with `funct3 = 100`:** illegal.
-- **Unsupported CSR addresses:** `decode.spade` identifies the six Zicsr operations structurally and forwards `csr_address = instr[31:20]`; `ingrid_machine_csr` (`src/csr.spade`) validates whether the 12-bit address is one of the eight implemented machine CSRs and raises `csr_illegal` (cause 2) if not.
+- **Illegal CSR accesses:** `decode.spade` identifies the six Zicsr operations structurally and forwards `csr_address = instr[31:20]`; `ingrid_machine_csr` (`src/csr.spade`) validates whether the 12-bit address is implemented (41 M/S/PMP/Zicntr/MRO CSRs; no `Zihpm` or RV32 `*h`), checks privilege (`priv < csr[9:8]` plus `mcounteren`/`scounteren` for URO counters) and read-only write legality (`csr[11:10] == 2'b11 && write_enabled`), and raises `csr_illegal` (cause 2) if illegal.
 
 ---
 

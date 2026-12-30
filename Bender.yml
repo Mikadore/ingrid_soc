@@ -94,9 +94,17 @@ sources:
     files:
       - build/spade.sv
       - build/generated/ingrid_bringup_map_pkg.sv
+      - build/generated/ingrid_cache_ctrl_map_pkg.sv
       - platform/ghrd/ip/ingrid_spade_core/ingrid_spade_core_wrapper.sv
       - platform/ghrd/ip/ingrid_bringup/ingrid_bringup.sv
+      - platform/ghrd/ip/ingrid_cache_ctrl/ingrid_cache_ctrl.sv
       - sim/bringup/ingrid_bringup_core_sim.sv
+
+  # Dual-clock DDR / cache control & status register block (package first).
+  - target: ingrid_cache_ctrl
+    files:
+      - build/generated/ingrid_cache_ctrl_map_pkg.sv
+      - platform/ghrd/ip/ingrid_cache_ctrl/ingrid_cache_ctrl.sv
 
   # HPS <-> core doorbell mailbox (docs/19). The generated register-map
   # package must come first; it is written by pybuild.mapgen before Bender
@@ -107,13 +115,15 @@ sources:
       - platform/ghrd/ip/ingrid_mailbox/ingrid_mailbox.sv
 
   # Two-clock vertical-slice simulation top: core wrapper + bring-up block +
-  # mailbox + RAM model, driven by the HPS-side cocotb agent.
+  # cache_ctrl + mailbox + UART + CLINT + RAM/DDR models, driven by cocotb.
   - target: ingrid_boot_slice_sim
     files:
       - build/spade.sv
       - build/generated/ingrid_bringup_map_pkg.sv
+      - build/generated/ingrid_cache_ctrl_map_pkg.sv
       - platform/ghrd/ip/ingrid_spade_core/ingrid_spade_core_wrapper.sv
       - platform/ghrd/ip/ingrid_bringup/ingrid_bringup.sv
+      - platform/ghrd/ip/ingrid_cache_ctrl/ingrid_cache_ctrl.sv
       - build/generated/ingrid_mbox_map_pkg.sv
       - platform/ghrd/ip/ingrid_mailbox/ingrid_mailbox.sv
       - build/generated/ingrid_uart_map_pkg.sv
@@ -128,8 +138,10 @@ sources:
     files:
       - build/spade.sv
       - build/generated/ingrid_bringup_map_pkg.sv
+      - build/generated/ingrid_cache_ctrl_map_pkg.sv
       - platform/ghrd/ip/ingrid_spade_core/ingrid_spade_core_wrapper.sv
       - platform/ghrd/ip/ingrid_bringup/ingrid_bringup.sv
+      - platform/ghrd/ip/ingrid_cache_ctrl/ingrid_cache_ctrl.sv
       - build/generated/ingrid_mbox_map_pkg.sv
       - platform/ghrd/ip/ingrid_mailbox/ingrid_mailbox.sv
       - build/generated/ingrid_uart_map_pkg.sv

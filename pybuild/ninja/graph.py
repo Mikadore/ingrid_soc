@@ -66,6 +66,7 @@ ALIAS_PAYLOAD = "payload"
 ALIAS_UART_PAYLOAD = "uart-payload"
 ALIAS_UMODE_PAYLOAD = "umode-payload"
 ALIAS_UART_RX_PROBE = "uart-rx-probe"
+ALIAS_DDR_PROOF = "ddr-proof"
 ALIAS_INGRID_KERNEL = "ingrid-kernel"
 ALIAS_HPS = "hps"
 ALIAS_HPS_SIM = "hps-sim"
@@ -183,6 +184,8 @@ def _firmware(
             "-mcpu", cfg.cpu,
             "-O", cfg.optimize,
         ]
+        if cfg.code_model != "default":
+            per_module.append(f"-mcmodel={cfg.code_model}")
         if cfg.library_root is not None:
             module_args = [
                 *global_flags,
@@ -370,6 +373,12 @@ def _firmware(
             project.uart_rx_probe,
             ALIAS_UART_RX_PROBE,
             "Minimal polled Zig UART RX probe (ELF/dis/binary/map/audit)",
+        )
+    if project.ddr_proof is not None:
+        emit_image(
+            project.ddr_proof,
+            ALIAS_DDR_PROOF,
+            "RV64I Zig >128 KiB DDR3 proof payload (ELF/dis/binary/map/audit)",
         )
 
     if project.kernel is not None:
@@ -858,7 +867,7 @@ def _soc(
                 outputs=(q.rbf,),
                 inputs=(q.sof,),
                 workdir=q.command_dir,
-                command=shjoin([str(quartus_cpf.path), "-c", inner_sof, inner_rbf]),
+                command=shjoin([str(quartus_cpf.path), "-c", "-o", "bitstream_compression=on", inner_sof, inner_rbf]),
                 description=f"quartus_cpf {inner_rbf} (FPGA manager image)",
             )
         )
@@ -1128,7 +1137,10 @@ def _soc(
         rbf_target = f"ghrd-rbf{suffix}"
         if (qsys_generate.found and quartus_sh.found and quartus_cpf.found
                 and swim.found and python.found and bootloader_ready):
-            cpf_cmd = shjoin([str(quartus_cpf.path), "-c", str(sof.relative_to(bd)), str(rbf.relative_to(bd))])
+            cpf_cmd = shjoin([
+                str(quartus_cpf.path), "-c", "-o", "bitstream_compression=on",
+                str(sof.relative_to(bd)), str(rbf.relative_to(bd)),
+            ])
             edges.append(NinjaEdge(rule="QUARTUS_RBF", outputs=(rbf,), inputs=(sof,),
                 workdir=bd, command=cpf_cmd))
             aliases.append(NinjaAlias(rbf_target, (str(rbf),)))
@@ -1251,7 +1263,7 @@ def _soc(
             if (qsys_generate.found and quartus_sh.found and quartus_cpf.found
                     and swim.found and python.found and bootloader_ready):
                 cpf_fast_cmd = shjoin([
-                    str(quartus_cpf.path), "-c",
+                    str(quartus_cpf.path), "-c", "-o", "bitstream_compression=on",
                     str(fast_sof.relative_to(bd)),
                     str(fast_rbf.relative_to(bd)),
                 ])
@@ -1355,6 +1367,7 @@ def _tests(
         _P("build/generated/ingrid_bringup_map_pkg.sv"),
         _P("build/generated/ingrid_uart_map_pkg.sv"),
         _P("build/generated/ingrid_clint_map_pkg.sv"),
+        _P("build/generated/ingrid_cache_ctrl_map_pkg.sv"),
         _P("build/generated/ingrid_platform.json"),
     )
     generated_map_outputs = (map_sv, map_header, *platform_outputs)
@@ -2693,9 +2706,65 @@ def _linux(
     aliases: list[NinjaAlias] = []
     results: list[TargetResult] = []
     container = inv.resolve(ToolId.CONTAINER_IMAGE)
+    python = inv.resolve(ToolId.PYTHON)
+    assert python.path is not None
+    py = str(python.path)
     uboot = project.source("uboot")
     linux = project.source("linux")
     k = project.linux
+    img = project.image
+
+    # Standalone U-Boot boot script target (`boot.cmd` -> `boot.scr`): needs
+    # only the ingrid-image container (`mkimage`), never `qemu-arm-binfmt` or
+    # U-Boot/Linux source checkouts. `_sd_image()` reuses the same output.
+    boot_cmd = img.boot_cmd_file
+    boot_scr = img.bootfiles_dir / img.boot.boot_script
+    if container.found:
+        edges.append(NinjaEdge(
+            rule="BOOT_CMD",
+            outputs=(boot_cmd,),
+            inputs=(_P("build.py"), _P("pybuild/config/image.py")),
+            command=shjoin([
+                py, "-c",
+                "from pybuild.config.image import main; import sys; raise SystemExit(main(sys.argv[1:]))",
+                "--root", str(project.root),
+                "--out", str(boot_cmd),
+            ]),
+            description=f"render U-Boot boot script source ({boot_cmd})",
+            restat=True,
+        ))
+        edges.append(NinjaEdge(
+            rule="MKIMAGE_SCRIPT",
+            outputs=(boot_scr,),
+            inputs=(boot_cmd,),
+            command=_container_run(project, inv, [
+                "bash", "-c",
+                f"mkdir -p /work/{img.bootfiles_dir} && "
+                f"mkimage -A arm -T script -C none -a 0 -e 0 "
+                f"-d /work/{boot_cmd} /work/{boot_scr}",
+            ]),
+            description="mkimage boot.scr (U-Boot boot script image)",
+        ))
+        aliases.append(NinjaAlias("boot-script", (str(boot_scr),)))
+        results.append(TargetResult(
+            name="boot-script",
+            group=TargetId.LINUX,
+            description="U-Boot boot script (boot.cmd -> boot.scr)",
+            ready=True,
+            outputs=(str(boot_cmd), str(boot_scr)),
+            ninja_target="boot-script",
+        ))
+    else:
+        b = _missing_tool_blocker(inv, ToolId.CONTAINER_IMAGE, "mkimage runs in the toolchain container")
+        assert b is not None
+        results.append(TargetResult(
+            name="boot-script",
+            group=TargetId.LINUX,
+            description="U-Boot boot script (boot.cmd -> boot.scr)",
+            ready=False,
+            outputs=(str(boot_cmd), str(boot_scr)),
+            blockers=(b,),
+        ))
 
     blockers: list[Blocker] = []
     if not container.found:
@@ -2806,6 +2875,14 @@ def _linux(
     merge_cmd = _container_run(project, inv, [
         "bash", "-c",
         f"if patch --dry-run --reverse -p1 -d /work/{linux.dest} "
+        f"< /work/{k.kernel_ddr_cache_patch} >/dev/null 2>&1; then "
+        f"echo 'DE10-Nano DDR/cache UIO device-tree patch stack already applied'; "
+        f"elif patch --dry-run --forward -p1 -d /work/{linux.dest} "
+        f"< /work/{k.kernel_ddr_cache_patch} >/dev/null 2>&1; then "
+        f"patch --batch --forward -p1 -d /work/{linux.dest} "
+        f"< /work/{k.kernel_ddr_cache_patch}; "
+        f"else "
+        f"if patch --dry-run --reverse -p1 -d /work/{linux.dest} "
         f"< /work/{k.kernel_source_patch} >/dev/null 2>&1; then "
         f"echo 'DE10-Nano Linux device-tree patch already applied'; "
         f"else patch --batch --forward -p1 -d /work/{linux.dest} "
@@ -2830,6 +2907,8 @@ def _linux(
         f"echo 'DE10-Nano serial console settings already present'; "
         f"else patch --batch --forward -p1 -d /work/{linux.dest} "
         f"< /work/{k.kernel_serial_patch}; fi && "
+        f"patch --batch --forward -p1 -d /work/{linux.dest} "
+        f"< /work/{k.kernel_ddr_cache_patch}; fi && "
         f"cd /work/{k.kernel_build_dir} && "
         f"make -f /work/{linux.dest}/Makefile O=/work/{k.kernel_build_dir} ARCH=arm "
         f"CROSS_COMPILE={k.cross_prefix} {k.kernel_defconfig} && "
@@ -2838,10 +2917,18 @@ def _linux(
         f"make -f /work/{linux.dest}/Makefile O=/work/{k.kernel_build_dir} ARCH=arm "
         f"CROSS_COMPILE={k.cross_prefix} olddefconfig",
     ])
+    kernel_patches = (
+        k.kernel_source_patch,
+        k.kernel_serial_patch,
+        k.kernel_uio_patch,
+        k.kernel_uio_mbox_patch,
+        k.kernel_uio_mbox_irq_patch,
+        k.kernel_ddr_cache_patch,
+    )
     edges.append(NinjaEdge(
         rule="KERNEL_CONFIG",
         outputs=(k.kernel_build_dir / ".config",),
-        implicit=(_source_stamp_path(linux), frag, k.kernel_source_patch, k.kernel_serial_patch, k.kernel_uio_patch, k.kernel_uio_mbox_patch, k.kernel_uio_mbox_irq_patch),
+        implicit=(_source_stamp_path(linux), frag, *kernel_patches),
         command=merge_cmd,
         description=f"kernel {k.kernel_defconfig} + fragment ({frag})",
         pool=POOL_KBUILD,
@@ -2851,7 +2938,7 @@ def _linux(
         rule="KERNEL_BUILD",
         outputs=(k.kernel_build_dir / "arch/arm/boot/zImage", dtb_out),
         inputs=(k.kernel_build_dir / ".config",),
-        implicit=(_source_stamp_path(linux), k.kernel_source_patch, k.kernel_serial_patch, k.kernel_uio_patch, k.kernel_uio_mbox_patch, k.kernel_uio_mbox_irq_patch),
+        implicit=(_source_stamp_path(linux), *kernel_patches),
         # `dtbs` (not per-file targets): subdir DTBs have no top-level rule
         command=kern_make("zImage", "dtbs"),
         description="kernel zImage + socfpga_cyclone5_de10nano.dtb",
@@ -2863,7 +2950,7 @@ def _linux(
         rule="KERNEL_MODULES",
         outputs=(k.modules_dir / "modules.ok",),
         inputs=(k.kernel_build_dir / ".config",),
-        implicit=(_source_stamp_path(linux), k.kernel_source_patch, k.kernel_serial_patch, k.kernel_uio_patch, k.kernel_uio_mbox_patch, k.kernel_uio_mbox_irq_patch),
+        implicit=(_source_stamp_path(linux), *kernel_patches),
         command=kern_make("modules") + " && " + _container_run(project, inv, [
             "bash", "-c",
             f"cd /work/{k.kernel_build_dir} && make -f /work/{linux.dest}/Makefile "
@@ -2985,7 +3072,16 @@ def _sd_image(
     if creds.root_authorized_keys:
         creds_args += ["--authorized-keys", f"/work/{creds.root_authorized_keys}"]
     mac_args = ["--mac-address", img.mac_address] if img.mac_address else []
-    rbf = [f"--fpga-rbf", "/work/quartus/build/ingrid_smoke.rbf"] if img.include_fpga_rbf else []
+    ghrd_rbf = project.platform.baseline_build_dir / f"{project.platform.baseline_project}.rbf"
+    rbf = ["--fpga-rbf", f"/work/{ghrd_rbf}"] if img.include_fpga_rbf else []
+    rbf_inputs = (ghrd_rbf,) if img.include_fpga_rbf else ()
+    fpga_boot_args: list[str] = []
+    if img.boot.fpga_rbf_file:
+        fpga_boot_args += ["--fpga-rbf-file", img.boot.fpga_rbf_file]
+    fpga_boot_args += ["--fpga-load-addr", img.boot.fpga_load_addr]
+    fpga_boot_args.append(
+        "--enable-fpga-bridges" if img.boot.enable_fpga_bridges else "--no-enable-fpga-bridges"
+    )
     console_args = ["--console", img.boot.console] if img.boot.console else []
     extra_boot_args = ["--extra-bootargs", img.boot.extra_bootargs] if img.boot.extra_bootargs else []
 
@@ -2994,7 +3090,6 @@ def _sd_image(
         "--tree", f"/work/{tree}",
         "--modules", f"/work/{k.modules_dir}",
         "--bootfiles", f"/work/{bootfiles}",
-        "--boot-cmd", f"/work/build/image/boot.cmd",
         "--kernel-release", _kernel_release(project) or "unknown",
         "--hostname", img.boot.hostname,
         *console_args, *extra_boot_args,
@@ -3007,7 +3102,7 @@ def _sd_image(
         "--debian-snapshot", img.debian.snapshot_url,
         "--runtime-suite", img.debian.runtime_suite,
         "--runtime-mirror", img.debian.runtime_mirror,
-        *creds_args, *mac_args, *rbf,
+        *creds_args, *mac_args, *rbf, *fpga_boot_args,
     ]) + f" && touch {shq(str(tree / '.customized'))} && touch {shq(str(img.rootfs_custom_stamp))}"
     edges.append(NinjaEdge(
         rule="ROOTFS_CUSTOMIZE",
@@ -3019,6 +3114,7 @@ def _sd_image(
             img.rootfs_dir_stamp,
             k.kernel_build_dir / "arch/arm/boot/zImage",
             k.kernel_build_dir / "arch/arm/boot/dts/intel/socfpga" / k.kernel_dtb,
+            *rbf_inputs,
         ),
         implicit=(
             _P("image/sd/customize-rootfs.sh"),
@@ -3035,17 +3131,8 @@ def _sd_image(
         description="rootfs finalize: modules, network/ssh/console/credentials, boot files",
     ))
 
-    # boot.scr from the generated boot.cmd (U-Boot mkimage, in the container)
-    edges.append(NinjaEdge(
-        rule="MKIMAGE_SCRIPT",
-        outputs=(bootfiles / img.boot.boot_script,),
-        inputs=(img.rootfs_custom_stamp,),
-        command=_container_run(project, inv, [
-            "mkimage", "-A", "arm", "-T", "script", "-C", "none", "-a", "0", "-e", "0",
-            "-d", f"/work/build/image/boot.cmd", f"/work/{bootfiles / img.boot.boot_script}",
-        ]),
-        description="mkimage boot.scr (U-Boot boot script image)",
-    ))
+    # boot.scr is produced once by `_linux()`'s standalone `boot-script`
+    # chain (`BOOT_CMD` -> `MKIMAGE_SCRIPT`) and consumed here by IMAGE_ASSEMBLE.
 
     layout = img.layout
     a2, fat, root = (layout.partitions[0], layout.partitions[1], layout.partitions[2])
@@ -3160,6 +3247,7 @@ def _write_image_info(project: ProjectConfig, inv) -> None:
         f"kernel UIO mailbox patch: {k.kernel_uio_mbox_patch} (GHRD mailbox UIO node, 0xff208000)",
         f"kernel UIO mailbox IRQ patch: {k.kernel_uio_mbox_irq_patch} (f2h_irq0[3] / GIC SPI 43 / level-high)",
         f"kernel serial recovery patch: {k.kernel_serial_patch}",
+        f"kernel DDR/cache UIO patch: {k.kernel_ddr_cache_patch} (64 MiB reserved-memory @ 0x30000000, ingrid-ddr/ingrid-cache UIO, 32 KiB BRAM, fpga_bridge3)",
         "",
         "[debian]",
         f"codename: {img.debian.codename} ({img.debian.release_version} stable at pin time)",
@@ -3177,7 +3265,8 @@ def _write_image_info(project: ProjectConfig, inv) -> None:
         f"size: {img.layout.image_size_mib} MiB",
         f"boot: console={img.boot.console or 'disabled'} root={img.boot.root_device} "
         f"script={img.boot.boot_script} kernel-load={img.boot.kernel_addr} "
-        f"fdt-load={img.boot.fdt_addr}",
+        f"fdt-load={img.boot.fdt_addr} fpga-rbf={img.boot.fpga_rbf_file or 'none'} "
+        f"fpga-load={img.boot.fpga_load_addr} bridges={'enabled' if img.boot.enable_fpga_bridges else 'disabled'}",
         "autoboot: 2-second default delay, load mmc 0:2 0x02100000 boot.scr, source 0x02100000",
         f"credentials: {img.credentials.mode.value if img.credentials.mode else 'none'}"
         " (hash/keys from ingrid.local.toml; never stored here)",
@@ -3243,6 +3332,7 @@ _RULES: tuple[NinjaRule, ...] = (
     NinjaRule("KERNEL_MODULES", "kernel modules install $out"),
     NinjaRule("ROOTFS_BOOTSTRAP", "Debian armhf bootstrap $out"),
     NinjaRule("ROOTFS_CUSTOMIZE", "rootfs finalize $out"),
+    NinjaRule("BOOT_CMD", "render U-Boot boot.cmd $out", restat=True),
     NinjaRule("MKIMAGE_SCRIPT", "mkimage boot.scr $out"),
     NinjaRule("IMAGE_ASSEMBLE", "assemble SD image $out"),
     NinjaRule("DOCS_STAGE", "stage pure Markdown docs $out", restat=True),

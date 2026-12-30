@@ -5,6 +5,8 @@
 
 pub const platform = @import("platform");
 pub const arch = @import("arch.zig");
+pub const sbi = @import("sbi.zig");
+pub const m2s_events = @import("m2s_events.zig");
 pub const clint = @import("clint.zig");
 pub const mmio = @import("mmio.zig");
 pub const uart = @import("uart.zig");
@@ -21,6 +23,7 @@ pub const ipc_v2 = @import("ipc_v2.zig");
 
 test {
     _ = clint;
+    _ = m2s_events;
     _ = handoff;
     _ = mem;
     _ = fmt;

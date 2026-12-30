@@ -17,6 +17,7 @@
 //
 // Hard rules: never return to the bootloader; never exceed payload region.
 
+const std = @import("std");
 const firmware = @import("firmware");
 const arch = firmware.arch;
 const evidence = firmware.evidence;
@@ -32,17 +33,19 @@ const banner = "INGRID\r\n";
 export var counter_storage: u64 align(8) = 0;
 const counter_ptr: *volatile u64 = @ptrCast(&counter_storage);
 
-const startup_asm =
-    "la sp, _stack_top\n"
-    ++ "la t0, __bss_start\n"
-    ++ "la t1, __bss_end\n"
-    ++ "1:\n"
-    ++ "bgeu t0, t1, 2f\n"
-    ++ "sd zero, 0(t0)\n"
-    ++ "addi t0, t0, 8\n"
-    ++ "j 1b\n"
-    ++ "2:\n"
-    ++ "call payloadMain";
+const startup_asm = std.fmt.comptimePrint(
+    "li sp, {d}\n"
+        ++ "la t0, __bss_start\n"
+        ++ "la t1, __bss_end\n"
+        ++ "1:\n"
+        ++ "bgeu t0, t1, 2f\n"
+        ++ "sd zero, 0(t0)\n"
+        ++ "addi t0, t0, 8\n"
+        ++ "j 1b\n"
+        ++ "2:\n"
+        ++ "call payloadMain",
+    .{@as(u64, platform.boot_stack_top)},
+);
 
 // Reset/entry in .text.entry at byte address 0 of the payload image. Restates
 // sp from the linker symbol, clears [__bss_start, __bss_end), and calls Zig

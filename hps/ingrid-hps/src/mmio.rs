@@ -179,6 +179,49 @@ pub trait MmioBackend: fmt::Debug + Send + Sync {
     fn write8(&self, offset: usize, value: u8) -> Result<(), AccessError>;
     fn write16(&self, offset: usize, value: u16) -> Result<(), AccessError>;
     fn write32(&self, offset: usize, value: u32) -> Result<(), AccessError>;
+
+    /// Bulk byte write (used for DDR payload staging). Backends may override
+    /// with a batched transport transfer (e.g. `OP_LOAD_DDR`); the default
+    /// issues ordered 32-bit word stores followed by 8-bit tail stores.
+    fn write_bytes(&self, offset: usize, bytes: &[u8]) -> Result<(), AccessError> {
+        let mut i = 0usize;
+        if offset % 4 == 0 {
+            while i + 4 <= bytes.len() {
+                let word = u32::from_le_bytes([
+                    bytes[i],
+                    bytes[i + 1],
+                    bytes[i + 2],
+                    bytes[i + 3],
+                ]);
+                self.write32(offset + i, word)?;
+                i += 4;
+            }
+        }
+        while i < bytes.len() {
+            self.write8(offset + i, bytes[i])?;
+            i += 1;
+        }
+        Ok(())
+    }
+
+    /// Bulk byte read (used for DDR readback verification). Backends may
+    /// override with a batched transport transfer (e.g. `OP_READ_DDR`); the
+    /// default issues ordered 32-bit word loads followed by 8-bit tail loads.
+    fn read_bytes(&self, offset: usize, buf: &mut [u8]) -> Result<(), AccessError> {
+        let mut i = 0usize;
+        if offset % 4 == 0 {
+            while i + 4 <= buf.len() {
+                let word = self.read32(offset + i)?;
+                buf[i..i + 4].copy_from_slice(&word.to_le_bytes());
+                i += 4;
+            }
+        }
+        while i < buf.len() {
+            buf[i] = self.read8(offset + i)?;
+            i += 1;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -544,6 +587,76 @@ impl Mmio {
             AccessWidth::W16 => self.write16(offset, value as u16),
             AccessWidth::W32 => self.write32(offset, value as u32),
             AccessWidth::W64 => self.write64(offset, value),
+        }
+    }
+
+    /// Writes `bytes` starting at `offset` with explicit bounds checking,
+    /// ordered volatile accesses (for mapped regions), and an `io_barrier()`.
+    pub fn write_bytes(&self, offset: usize, bytes: &[u8]) -> Result<(), AccessError> {
+        self.validate_range(offset, bytes.len(), 1)?;
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        match &self.inner {
+            MmioInner::Mapped { .. } => {
+                let mut i = 0usize;
+                if self.validate_range(offset, bytes.len(), 4).is_ok() {
+                    while i + 4 <= bytes.len() {
+                        let word = u32::from_le_bytes([
+                            bytes[i],
+                            bytes[i + 1],
+                            bytes[i + 2],
+                            bytes[i + 3],
+                        ]);
+                        self.write32_raw(offset + i, word)?;
+                        i += 4;
+                    }
+                }
+                while i < bytes.len() {
+                    self.write8_raw(offset + i, bytes[i])?;
+                    i += 1;
+                }
+                io_barrier();
+                Ok(())
+            }
+            MmioInner::Custom(backend) => {
+                backend.write_bytes(offset, bytes)?;
+                io_barrier();
+                Ok(())
+            }
+        }
+    }
+
+    /// Reads `buf.len()` bytes starting at `offset` with explicit bounds
+    /// checking, ordered volatile accesses (for mapped regions), and an
+    /// `io_barrier()`.
+    pub fn read_bytes(&self, offset: usize, buf: &mut [u8]) -> Result<(), AccessError> {
+        self.validate_range(offset, buf.len(), 1)?;
+        if buf.is_empty() {
+            return Ok(());
+        }
+        match &self.inner {
+            MmioInner::Mapped { .. } => {
+                let mut i = 0usize;
+                if self.validate_range(offset, buf.len(), 4).is_ok() {
+                    while i + 4 <= buf.len() {
+                        let word = self.read32_raw(offset + i)?;
+                        buf[i..i + 4].copy_from_slice(&word.to_le_bytes());
+                        i += 4;
+                    }
+                }
+                while i < buf.len() {
+                    buf[i] = self.read8_raw(offset + i)?;
+                    i += 1;
+                }
+                io_barrier();
+                Ok(())
+            }
+            MmioInner::Custom(backend) => {
+                backend.read_bytes(offset, buf)?;
+                io_barrier();
+                Ok(())
+            }
         }
     }
 }

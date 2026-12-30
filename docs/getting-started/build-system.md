@@ -89,8 +89,10 @@ uv run ingrid test-hardware   # planned; reports blockers, does nothing
     log (docs/11-dpram.md).
   - `sw` — builds the Zig `sw/hello` image and runs it in
     `qemu-system-riscv32 -M virt` (the program exits through the sifive-test
-    finisher, so the edge succeeds cleanly). `build firmware` builds all five
-    Zig images (`hello`, `rv64-bringup`, `bootloader`, `payload`, `uart-payload`).
+    finisher, so the edge succeeds cleanly). `build firmware` builds all Zig
+    soft-core images (`hello`, `rv64-bringup`, `bootloader`, `payload`,
+    `uart-payload`, `umode-payload`, `uart-rx-probe`, `ddr-proof`, and
+    `ingrid-kernel`).
   - `lint` — Verilator `-Wall -Wno-fatal --lint-only` of the RV64 core and
     memory tops using Bender-generated, package-first source lists.
   - `spade` — opt-in Cocotb test of the generated inactive Spade core shell.
@@ -171,9 +173,10 @@ host-specific values enter through env vars or `ingrid.local.toml`.
   register window (`ProjectConfig.maps`) and the DE10-Nano platform map
   (`ProjectConfig.platform_map`, including `core_clock_hz` and `uart_target_baud`).
   The Ninja `register-map` alias runs `pybuild.mapgen` to emit synchronized
-  SystemVerilog (`smoke_axil_regs_pkg.sv`, `ingrid_mbox_map_pkg.sv`,
-  `ingrid_uart_map_pkg.sv`, `ingrid_clint_map_pkg.sv`), C, GNU `ld`, Rust, Zig,
-  and JSON views under `build/generated/`.
+  SystemVerilog (`smoke_axil_regs_pkg.sv`, `ingrid_bringup_map_pkg.sv`,
+  `ingrid_mbox_map_pkg.sv`, `ingrid_uart_map_pkg.sv`,
+  `ingrid_clint_map_pkg.sv`, `ingrid_cache_ctrl_map_pkg.sv`), C, GNU `ld`,
+  Rust, Zig, and JSON views under `build/generated/`.
 - **Single-source core clock reconfiguration:** Changing `core_clock_hz` in
   `build.py` (default `50_000_000` Hz) automatically updates CLINT's
   `clint_tick_hz`, derives and range-checks `ingrid_uart`'s 16× oversampling
@@ -268,32 +271,31 @@ The first image configuration is decided and implemented:
   Keeping the zImage in the first 128 MiB lets the decompressor infer the real
   RAM base at zero.
 - The kernel source patches preserve the lightweight-bridge description,
-  add the GHRD BRAM UIO node (`image/kernel-de10-nano-uio-bram.patch`), and
-  restore UART0 and `stdout-path` even when the existing fetched source tree
-  contains the older SSH-only patch. The kernel configuration enables the
-  8250 console and early console; Debian's `login` package supplies the serial
-  getty login program. This diagnostic configuration still requires a board
-  boot to confirm its behavior; the UIO binding and BRAM access have not yet
-  been verified on hardware (see `hps/README.md`).
-- `boot.scr` (generated from the typed config, wrapped by `mkimage -T script`)
-  loads `zImage` + the kernel DTB (`socfpga_cyclone5_de10nano.dtb`) and boots
-  with `console=ttyS0,115200 root=/dev/mmcblk0p3 rootwait rw earlycon
-  uio_pdrv_genirq.of_id=uio_pdrv_genirq`. The UIO parameter matches the
-  GHRD BRAM DT node added by `image/kernel-de10-nano-uio-bram.patch` (built-in
-  `uio_pdrv_genirq` has an empty compatible table until `of_id` is set). The
-  HPS UART0 provides kernel diagnostics and serial login, and SSH is
-  available after network bring-up.
+  add the GHRD BRAM/mailbox/IRQ/UART0 nodes, and via
+  `image/kernel-de10-nano-ddr-cache.patch` shrink `ghrd-bram` to 32 KiB, add
+  the 64 MiB `/reserved-memory` `no-map` DDR3 carveout (`0x3000_0000..0x33FF_FFFF`)
+  with UIO `ingrid-ddr`, expose `ingrid_cache_ctrl` (`0xFF20_9000`) as UIO
+  `ingrid-cache`, and enable `&fpga_bridge3` (`altr,socfpga-fpga2sdram-bridge`)
+  on `base_fpga_region`.
+- `boot.scr` (generated from `BootConfig.render_boot_cmd()`, standalone Ninja
+  target `boot-script`, wrapped by `mkimage -T script`) handles boot-time FPGA
+  loading and F2SDRAM bridge activation before Linux boots: if compressed
+  `soc_system.rbf` is present on `mmc 0:2`, U-Boot loads it to `0x0220_0000`,
+  runs `fpga load 0`, and runs `bridge enable 2` (`BIT(1)` = LWHPS2FPGA only
+  while unconditionally applying `fpgaport_rst = 0x1FF` and
+  `staticcfg.applycfg` safely from U-Boot I-cache while DDR is idle); if
+  absent (e.g., JTAG-loaded FPGA across warm reboot), it checks
+  `fpgamgr.stat`/`gpio_ext_porta` (`fpga_power_on` + `conf_done`) for User
+  Mode before running `bridge enable 2`.
+  It then loads `zImage` + `socfpga_cyclone5_de10nano.dtb` and boots with
+  `console=ttyS0,115200 root=/dev/mmcblk0p3 rootwait rw earlycon
+  uio_pdrv_genirq.of_id=uio_pdrv_genirq`.
 - The DE10-Nano defconfig leaves `CONFIG_USE_BOOTCOMMAND` unset, so the
   compiled default environment has no `bootcmd`; when the saved environment has
   a bad CRC U-Boot falls back to those defaults and stops at its prompt. The
   image fragment now enables a two-second autoboot command that loads
   `boot.scr` from `mmc 0:2` and sources it. Press a key during the countdown to
-  interrupt autoboot and reach the prompt. The automatic path needs hardware
-  verification on the rebuilt candidate.
-- Boot-time FPGA loading is deliberately NOT wired in: the v2026.07 DE10-Nano
-  defconfig has no `CONFIG_FPGA`, so there is no `fpga load` command.  The
-  image supports the Linux-side FPGA-manager flow instead (kernel fragment
-  has the full FPGA-manager/configfs stack per docs/05).
+  interrupt autoboot and reach the prompt.
 
 The first hardware boot attempt reached U-Boot SPL and printed `Trying to boot
 from MMC1`, but did not reach U-Boot proper. The first attempted correction

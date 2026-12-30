@@ -75,10 +75,9 @@ pub enum BranchOp {
     GreaterOrEqualUnsigned,
 }
 
-// M-mode system-operation select. Declaration-order indices 0..9 are
+// M/S-mode system-operation select. Declaration-order indices 0..10 are
 // contractual (the CSR DUT contract and the decode bench oracle depend on
-// them); Wfi (WFI, docs/19 section 5) is appended at index 10 so no existing
-// index shifts.
+// them); Sret (0x10200073) is appended at index 11 so no existing index shifts.
 pub enum SystemOp {
     None,
     Ecall,
@@ -91,6 +90,64 @@ pub enum SystemOp {
     CsrReadSetImmediate,
     CsrReadClearImmediate,
     Wfi,
+    Sret,
+}
+
+// RV64 Zbb basic bit-manipulation operation select (24 architectural ops + None).
+// Appended in a dedicated enum so AluOp indices stay unchanged for ALU probes.
+pub enum BitManipOp {
+    None,
+    ANDN,
+    ORN,
+    XNOR,
+    CLZ,
+    CLZW,
+    CTZ,
+    CTZW,
+    CPOP,
+    CPOPW,
+    MAX,
+    MAXU,
+    MIN,
+    MINU,
+    SEXTB,
+    SEXTH,
+    ZEXTH,
+    ROL,
+    ROLW,
+    ROR,
+    RORW,
+    RORI,
+    RORIW,
+    ORCB,
+    REV8,
+}
+
+// RV64A (Zalrsc + Zaamo) atomic memory operation select (22 architectural ops + None).
+pub enum AtomicOp {
+    None,
+    LrW,
+    LrD,
+    ScW,
+    ScD,
+    AmoSwapW,
+    AmoSwapD,
+    AmoAddW,
+    AmoAddD,
+    AmoXorW,
+    AmoXorD,
+    AmoAndW,
+    AmoAndD,
+    AmoOrW,
+    AmoOrD,
+    AmoMinW,
+    AmoMinD,
+    AmoMaxW,
+    AmoMaxD,
+    AmoMinuW,
+    AmoMinuD,
+    AmoMaxuW,
+    AmoMaxuD,
 }
 
 // Why the core stopped. `None` means running (or reset). The ports carry the

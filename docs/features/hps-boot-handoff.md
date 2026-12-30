@@ -1,10 +1,13 @@
 # 19 — HPS-controlled boot: interface and memory-layout contract
 
-Status: **living contract**, updated to include core-to-HPS UIO interrupts
-(`HPS_NOTIFY` / `hps_0.f2h_irq0[3]`) and HPS-requested repeatable warm core
-restart (`ingrid_bringup`). Every dependent workstream (soft-core firmware in
-Zig, RTL, HPS Rust library/CLI, simulation) consumes the constants generated
-from `build.py`; this document explains the rules those constants implement.
+Status: **living contract**, updated for split 32 KiB shared BRAM + 64 MiB
+DDR3 main memory (`0x8000_0000..0x83FF_FFFF` ↔ HPS `0x3000_0000..0x33FF_FFFF`),
+dual-clock `ingrid_cache_ctrl` (`0x0002_0300` / LW `0x9000`), core-to-HPS UIO
+interrupts (`HPS_NOTIFY` / `hps_0.f2h_irq0[3]`), and HPS-requested repeatable
+warm core restart (`ingrid_bringup`, 4-bit drain stages). Every dependent
+workstream (soft-core firmware in Zig, RTL, HPS Rust library/CLI, simulation)
+consumes the constants generated from `build.py`; this document explains the
+rules those constants implement.
 The HPS library migration is recorded in
 [25-hps-firmware-migration-baseline](../history/decisions/25-hps-firmware-migration-baseline.md).
 
@@ -17,35 +20,40 @@ GHRD under `build/ghrd/` and the generated Platform Designer metadata under
 
 In scope: first HPS-controlled boot milestone.
 
-1. The GHRD on-chip RAM (`onchip_memory2_0`, 128 KiB, dual port) is
+1. The GHRD on-chip RAM (`onchip_memory2_0`, 32 KiB, dual port, uncached) is
    initialized through the FPGA configuration image with the linked
    bootloader; the core fetches it from address 0 after the existing HPS
    `CORE_RELEASE` sticky release.
 2. Genuine `WFI` in the Spade core (decode, wait state, wake rules).
 3. A modular `ingrid_mailbox` Avalon-MM peripheral with two slave views
    (core 64-bit, HPS 32-bit), a shadow-latching doorbell, sticky pending,
-   IRQ level, and a seq-checked acknowledgement.
+   IRQ level, and a seq-checked acknowledgement, paired with a 64 MiB DDR3
+   payload carveout (`0x8000_0000..0x83FF_FFFF` ↔ HPS `0x3000_0000..0x33FF_FFFF`)
+   and `ingrid_cache_ctrl` (`0x0002_0300` / LW `0x9000`).
 4. A freestanding RV64 bootloader that publishes READY, waits in WFI, traps
-   on the doorbell, validates a BOOT request, publishes an accepted/rejected
-   result, writes a handoff record, and jumps to the payload entry.
+   on the doorbell, validates a zero-extended DDR BOOT request, issues
+   `CACHE_CTRL.CMD.INVAL_ALL` and waits for `STATUS.BUSY == 0`, publishes an
+   accepted/rejected result, writes a handoff record in BRAM, and jumps via
+   64-bit `jr` to the DDR payload entry.
 5. A reusable HPS Rust boundary library plus thin CLI examples that stage a
-   raw payload, submit BOOT, wait via UIO interrupt (`f2h_irq0[3]`, with
+   raw payload into DDR3 (`ingrid-ddr`, guarded against overwriting an active
+   payload), submit BOOT, wait via UIO interrupt (`f2h_irq0[3]`, with
    automatic fallback to polling on legacy bitstreams/DTBs), inspect/ack/wait
-   on core-to-HPS notifications, and perform repeatable warm core restarts.
+   on core-to-HPS notifications, manage `ingrid-cache`, and perform repeatable
+   warm core restarts.
 6. Payload and result conventions that make execution observable from HPS.
 
-Out of scope (must stay explicit): caches, FENCE.I, S/U modes, DMA, a
-hardware copy engine, HPS DDR use, SD-card or board programming as a build
-side effect, and Rust-controlled FPGA programming (live board runs configure
-the FPGA explicitly over JTAG; warm core restart resets only the soft-core
-subsystem inside an already-configured FPGA image). Live DE10-Nano hardware
-verification of Linux `uio_pdrv_genirq` SPI `43` interrupt delivery, legacy
-IRQ-less DTB polling fallback, and repeatable warm core restart (`--hold` and
-`--auto-resume`) is recorded in
-[31-hps-uio-irq-and-warm-restart-bringup.md](../history/bringup-log/31-hps-uio-irq-and-warm-restart-bringup.md);
-fabric UART RX board validation, dedicated live RV64M/CLINT payload runs,
-fault-injected watchdog recovery, and unsolicited payload `HPS_NOTIFY` on
-hardware remain pending.
+Out of scope (must stay explicit): real L1 cache storage (`HAS_CACHE_STORAGE=0`
+pass-through seam today; see [DDR3 & Cache Seam](ddr3-and-cache-seam.md)),
+`FENCE.I`, S-mode / virtual memory, DMA / hardware copy engines, SD-card or
+board programming as a build side effect, and Rust-controlled FPGA programming
+(live board runs configure the FPGA explicitly over JTAG or U-Boot `boot.scr`;
+warm core restart resets only the soft-core subsystem inside an
+already-configured FPGA image). Live DE10-Nano hardware verification of Linux
+`uio_pdrv_genirq` SPI `43` interrupt delivery, legacy IRQ-less DTB polling
+fallback, and repeatable warm core restart (`--hold` and `--auto-resume`) is
+recorded in
+[31-hps-uio-irq-and-warm-restart-bringup.md](../history/bringup-log/31-hps-uio-irq-and-warm-restart-bringup.md).
 
 ## 2. Authoritative source of constants
 
@@ -61,6 +69,8 @@ window, and the protocol constants. `pybuild.mapgen` renders it into:
 | `build/generated/ingrid_platform.rs` | HPS Rust boundary library constants view (the crate's Cargo `build.rs` also renders this same authoritative view into `OUT_DIR` via `pybuild.mapgen --rust-out`, so clean-checkout `cargo check`/`cargo test` need no pre-generated `build/` artifacts) |
 | `build/generated/ingrid_platform.zig` | Zig soft-core firmware constants module |
 | `build/generated/ingrid_mbox_map_pkg.sv` | `ingrid_mailbox.sv` register offsets |
+| `build/generated/ingrid_bringup_map_pkg.sv` | `ingrid_bringup.sv` & core wrapper 4-bit drain stages and barriers |
+| `build/generated/ingrid_cache_ctrl_map_pkg.sv` | `ingrid_cache_ctrl.sv` & core wrapper BRAM/DDR/MMIO windows and `f2h_sdram0` prefix |
 | `build/generated/ingrid_platform.json` | host tests / tooling that prefer data over parsing |
 
 The Ninja edge `register-map` is renamed/extended to produce all of them;
@@ -78,19 +88,25 @@ copying values into prose:
   and `mailbox_hps_page` (HPS view, byte offset in the lightweight bridge);
 - the kernel device-tree node must use `mailbox_hps_page` and the same span.
 
-## 3. BRAM layout (128 KiB, core byte addresses)
+## 3. Split BRAM (32 KiB) & DDR3 (64 MiB) layout (core byte addresses)
 
 ```text
-0x00000  +--------------------------+  RAM base (core `avm` view, s2 port)
-         |  BOOT region  (16 KiB)   |  bootloader .text/.rodata/.data/.bss
-         |  stack grows down from   |  bootloader stack; SP = BOOT_STACK_TOP
-0x04000  +--------------------------+  BOOT_STACK_TOP / end of boot region
-         |  RESERVED     (16 KiB)   |
-         |   0x04000 HANDOFF record |  64-byte bootloader->HPS record
-         |   0x04040 RESULT area    |  64-byte convention for payload evidence
-0x08000  +--------------------------+
-         |  PAYLOAD region (96 KiB) |  HPS stages images only here
-0x20000  +--------------------------+  end of RAM (core view)
+Shared BRAM (32 KiB, uncached; core `avm` s2 <-> HPS LW 0xFF22_0000 `ghrd-bram`):
+0x0000_0000  +-------------------------------+  BRAM base
+             |  BOOT region  (16 KiB)        |  bootloader .text/.rodata/.bss
+             |  stack grows down from 0x4000 |  SP = BOOT_STACK_TOP
+0x0000_4000  +-------------------------------+  BOOT_STACK_TOP / end of boot
+             |  RESERVED     (16 KiB)        |
+             |   0x04000 HANDOFF record      |  64-byte bootloader->HPS record
+             |   0x04040 RESULT area         |  64-byte convention for payload evidence
+             |   0x05000..0x07FFF IPC v2     |  12 KiB uncached 4-ring IPC channel
+0x0000_8000  +-------------------------------+  end of BRAM
+
+DDR3 Main Memory (64 MiB; core `avm_ddr` <-> HPS phys 0x3000_0000 `ingrid-ddr`):
+0x8000_0000  +-------------------------------+  DDR_CORE_BASE / PAYLOAD_BASE
+             |  PAYLOAD / KERNEL (64 MiB)    |  HPS stages DDR payloads & kernel here
+             |  (-mcmodel=medium, zero-ext)  |  (kernel heap ~63.9 MiB + 8 KiB stack)
+0x8400_0000  +-------------------------------+  DDR_CORE_END / PAYLOAD_END
 ```
 
 Rules:
@@ -99,16 +115,20 @@ Rules:
   `build/sw/bootloader/bootloader.map` records the actual end; a build check
   fails if the linked image exceeds the region.
 - `SP` on handoff is `BOOT_STACK_TOP = 0x04000` (stacks grow down; the
-  bootloader does not use memory below `SP` after the jump).
-- The HANDOFF record is written by the bootloader before it publishes the
-  mailbox result; the HPS treats it as coherent only after a magic+seq match
-  (see §7.5). The RESULT area is an example-payload convention, not hardware:
-  the example payload writes its magic/counter there and the HPS library can
-  read it back; nothing enforces payloads to use it.
-- HPS software must not write outside `[PAYLOAD_BASE, PAYLOAD_END)`; the
-  Rust library enforces this and the bootloader independently rejects images
-  that are not fully inside the payload region. The mailbox itself is not in
-  BRAM.
+  bootloader does not use memory below `SP` after the jump). Payloads may keep
+  the inherited boot stack or switch to a DDR-private stack inside
+  `[0x8000_0000, 0x8400_0000]` (as the kernel and `ddr-proof` do).
+- The HANDOFF record is written by the bootloader in uncached BRAM before it
+  publishes the mailbox result; the HPS treats it as coherent only after a
+  magic+seq match. The RESULT area is an example-payload convention, not
+  hardware.
+- HPS software stages images strictly inside the 64 MiB DDR payload window
+  `[0x8000_0000, 0x8400_0000)` (translated linearly to HPS physical
+  `[0x3000_0000, 0x3400_0000)`); the Rust library enforces bounds and an
+  active-payload ownership guard (requiring warm core restart before staging
+  over a running payload), and the bootloader independently validates full
+  64-bit unsigned DDR bounds and rejects any nonzero upper-32-bit address
+  (`addr >> 32 != 0`). The mailbox and cache control blocks are not in BRAM.
 - The upper 12 KiB of `RESERVED` (`0x5000..0x7FFF`, generated as `IPC_BASE` /
   `IPC_SIZE`) is the kernel-managed bidirectional IPC v2 window: a 128-byte
   `INGRIPC1` / version-2 header followed by four 8 × 256-byte rings
@@ -345,8 +365,9 @@ cached core should read back their last RAM write before `notifyHps()`).
 
 - Rejected: `HANDOFF` → `CORE_STATUS` → `ACK` → `HPS_NOTIFY` → `mret` back to
   the wait loop.
-- Accepted: `HANDOFF` → `CORE_STATUS` → `ACK` → `HPS_NOTIFY` → jump to the
-  payload entry.
+- Accepted: `CACHE_CTRL.CMD.INVAL_ALL` (`0x0002_0310`) + poll `STATUS.BUSY == 0`
+  (`0x0002_0318`) → `HANDOFF` → `CORE_STATUS` → `ACK` → `HPS_NOTIFY` → 64-bit
+  `jr` to validated zero-extended DDR `ENTRY_PC`.
 
 ### 6.3 Validation rules (overflow-free, all 64-bit unsigned)
 
@@ -356,8 +377,8 @@ Reject, in order, with the first applicable reason:
 |---|---:|---|
 | `NONE` | 0 | — |
 | `BAD_COMMAND` | 1 | `REQ_META.cmd != 1` |
-| `BAD_IMAGE` | 2 | `IMG_LEN == 0`, `IMG_BASE < PAYLOAD_BASE`, `IMG_LEN > PAYLOAD_SIZE`, or `IMG_LEN > PAYLOAD_END - IMG_BASE` (computed after the two `IMG_BASE < PAYLOAD_END` guard) |
-| `BAD_ENTRY` | 3 | `ENTRY_PC & 3 != 0`, `ENTRY_PC < IMG_BASE`, or `ENTRY_PC - IMG_BASE >= IMG_LEN` |
+| `BAD_IMAGE` | 2 | `IMG_LEN == 0`, `(IMG_BASE >> 32) != 0`, `IMG_BASE < PAYLOAD_BASE` (`0x8000_0000`), `IMG_LEN > PAYLOAD_SIZE` (`0x0400_0000`), `IMG_BASE >= PAYLOAD_END`, or `IMG_LEN > PAYLOAD_END - IMG_BASE` |
+| `BAD_ENTRY` | 3 | `(ENTRY_PC >> 32) != 0`, `ENTRY_PC & 3 != 0`, `ENTRY_PC < IMG_BASE`, or `ENTRY_PC - IMG_BASE >= IMG_LEN` |
 | `UNEXPECTED` | 4 | non-mailbox trap (not a request rejection) |
 | `ACK_MISMATCH` | 5 | hardware `ACK_ERROR` observed (reserved for software/diagnostics) |
 | `PAYLOAD_ACTIVE` | 6 | a new mailbox boot request arrives after the Rust demo has replaced the bootloader trap handler; reject and ACK without jumping |
@@ -392,36 +413,30 @@ entry or claims that the bootloader resumed. Other payloads must either
 service the combined external IRQ sources themselves or keep `mie.MEIE`
 disabled.
 
-### 6.5 Visibility/ordering assumptions (no caches, no FENCE.I)
+### 6.5 Visibility/ordering contract (DDR3 + uncached BRAM, no `FENCE.I`)
 
-- The core has no instruction/data caches and does not implement `FENCE.I`;
-  fetches read the shared RAM directly through the same Avalon path.
-- HPS writes to the payload image are committed to the RAM before the core
-  can observe the doorbell *only if HPS software enforces it*. The contract:
-  1. write the image; 2. **read it back through the same UIO mapping and
-  verify** (the library does this by default); 3. write the staging fields
-  and read them back; 4. ring the doorbell. The doorbell write is ordered
-  after the field writes because both are writes from the same master to the
-  same slave and the interleaved readback completes on that slave.
-- A RISC-V `FENCE` in payload/bootloader code orders local accesses through
-  its own port only; it says nothing about HPS writes through the other port.
-  No general cross-port coherence is claimed beyond: both ports address the
-  same physical M10K cells, writes committed through either port are visible
-  to subsequent reads on the other port once the writing transaction has
-  committed (each port is serialized by the interconnect; the device has no
-  cache). Cross-port *simultaneous same-word* access relies on the M10K's
-  read-during-write "OLD_DATA" behavior and is not a synchronization
-  primitive; software must not use it as one.
-- The HPS must never re-write the request fields for an in-flight request
-  and must wait for the result of the previous request before ringing again;
-  staging registers exist so a *next* request can be prepared early, but the
-  doorbell-refuses-when-pending rule bounds the protocol.
-- UIO mappings: the pinned kernel's `uio_mmap_physical` applies
-  `pgprot_noncached` for `UIO_MEM_PHYS` (`drivers/uio/uio.c`;
-  `uio_pdrv_genirq` sets `memtype = UIO_MEM_PHYS`), so the mapping is
-  non-cached device memory. The library still uses volatile accesses plus
-  `dmb sy` (`uio.ioBarrier`) around ordered MMIO and never treats a pair of
-  32-bit accesses as an atomic 64-bit transfer.
+- The core does not implement `FENCE.I` (`Zifencei`) and `ingrid_cache_seam` is
+  currently an honest pass-through (`HAS_CACHE_STORAGE = 0`).
+- **HPS → Core staging visibility:** HPS writes the payload into the 64 MiB
+  DDR3 carveout (`ingrid-ddr`, `UIO_MEM_PHYS` noncached mapping + `dmb sy`),
+  reads it back to verify SDRAM commitment, writes the mailbox staging fields
+  and reads them back, and rings the doorbell. Before jumping to `ENTRY_PC`,
+  the bootloader issues `CACHE_CTRL.CMD.INVAL_ALL` so future write-through
+  cache implementations start coherent on every boot.
+- **Core → HPS DDR visibility:** Because Cyclone V's SDRAM controller can
+  reorder writes across SDRAM banks (`REORDEREN=1`), `ingrid_spade_core_wrapper`
+  tracks every DDR write by bank (`dirty_bank_mask[7:0]` on `offset[14:12]`)
+  and automatically runs `seam.drain` + per-dirty-bank 256-bit readbacks before
+  forwarding any core write to HPS-visible BRAM (`0x0..0x7FFF`) or
+  `ingrid_mailbox` (`0x20000..0x200FF`). HPS reading `HANDOFF`, `RESULT`, or
+  IPC v2 in BRAM after `HPS_NOTIFY` therefore observes all preceding core DDR
+  writes committed to SDRAM.
+- **Uncached BRAM (`0x0..0x7FFF`):** Both ports address the same M10K cells
+  without caching; cross-port simultaneous same-word writes remain forbidden.
+- **Ownership guard:** The HPS library refuses to stage into DDR while a
+  payload is active unless the core has been returned to a clean bootloader
+  state via warm core restart (`ingrid-hps core restart`), preventing silent
+  corruption of running code/data.
 
 ## 7. Build integration contract (firmware → FPGA image)
 
@@ -436,8 +451,9 @@ disabled.
   whole word. This format was verified against the vendor `altsyncram` RAM
   model (`:08<0000>00<16 hex digits>CC` records, word-index addresses, EOF
   record). The same conversion enforces
-  the linked-image region limit (`--max-bytes`: 0x4000 for the bootloader,
-  0x18000 for the payload), so an oversized image fails the build instead of
+  the linked-image region limit (`--max-bytes`: `0x4000` for the bootloader
+  padded to 4,096 64-bit words = 32 KiB BRAM depth, `0x0400_0000` for DDR
+  payloads), so an oversized image fails the build instead of
   silently overwriting adjacent state.
 - The GHRD build enables `initMemContent` on `onchip_memory2_0`. Because
   `qsys-generate` rewrites the auto-named file
@@ -649,12 +665,12 @@ is not changed until the contract is updated.
   supported and is verified on board as the automatic fallback on legacy
   IRQ-less DTBs ([31-hps-uio-irq-and-warm-restart-bringup.md](../history/bringup-log/31-hps-uio-irq-and-warm-restart-bringup.md)).
 - **Repeatable warm core restart (verified in RTL/QSys/Rust/bootloader and on live DE10-Nano hardware):**
-  `ingrid_bringup` coordinates the cross-clock quiesce + 4-slave barrier-read
-  protocol with `ingrid_spade_core_wrapper`, resetting the core, `ingrid_uart`,
-  `ingrid_clint`, and `ingrid_mailbox` (`soft_reset`) while keeping
-  `mm_interconnect_0` and shared BRAM intact — distinct from FPGA
-  reconfiguration (which remains an explicit JTAG step; Rust-controlled FPGA
-  programming remains pending). See
+  `ingrid_bringup` coordinates the cross-clock quiesce + 5-slave low-bus
+  barrier-read + DDR dirty-bank drain + cache-seam invalidation protocol with
+  `ingrid_spade_core_wrapper`, resetting the core, `ingrid_uart`,
+  `ingrid_clint`, `ingrid_mailbox`, and `ingrid_cache_ctrl` (`soft_reset`)
+  while keeping `mm_interconnect_0`, `onchip_memory2_0`, `ingrid_cache_seam`,
+  and `f2h_sdram0` intact — distinct from FPGA reconfiguration. See
   [Platform Designer Integration, CDC, and SoC Peripherals](../core-overview/platform-wrapper-and-bus.md)
   and [31-hps-uio-irq-and-warm-restart-bringup.md](../history/bringup-log/31-hps-uio-irq-and-warm-restart-bringup.md).
 

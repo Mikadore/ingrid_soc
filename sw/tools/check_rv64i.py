@@ -46,18 +46,42 @@ SHF_EXECINSTR = 0x4
 SHF_WRITE = 0x1
 SHN_UNDEF = 0
 
-# The machine CSRs implemented by src/csr.spade: the original eight plus
-# pmpcfg0 and pmpaddr0..pmpaddr7 (entries 0..7).
+# CSRs implemented by src/csr.spade:
+#   - Supervisor (satp=Bare, no MMU): sstatus, sie, stvec, scounteren,
+#     sscratch, sepc, scause, stval, sip, satp
+#   - Machine trap/ISA/delegation/counter-ctrl: mstatus, misa, medeleg,
+#     mideleg, mie, mtvec, mcounteren, mcountinhibit, mscratch, mepc, mcause,
+#     mtval, mip
+#   - PMP (entries 0..7): pmpcfg0, pmpaddr0..pmpaddr7
+#   - Zicntr base counters (NO Zihpm, NO mhpmcounter*, NO RV32 *h):
+#     mcycle, minstret (MRW); cycle, time, instret (URO)
+#   - Machine Information (MRO): mvendorid, marchid, mimpid, mhartid, mconfigptr
 SUPPORTED_CSRS = frozenset(
-    {0x300, 0x304, 0x305, 0x340, 0x341, 0x342, 0x343, 0x344, 0x3A0}
+    {
+        # Supervisor CSRs
+        0x100, 0x104, 0x105, 0x106, 0x140, 0x141, 0x142, 0x143, 0x144, 0x180,
+        # Machine trap/ISA/delegation/counter-ctrl CSRs
+        0x300, 0x301, 0x302, 0x303, 0x304, 0x305, 0x306, 0x320,
+        0x340, 0x341, 0x342, 0x343, 0x344,
+        # PMP CSRs
+        0x3A0,
+        # Zicntr base counters (MRW + URO)
+        0xB00, 0xB02,
+        0xC00, 0xC01, 0xC02,
+        # Machine Information CSRs (MRO)
+        0xF11, 0xF12, 0xF13, 0xF14, 0xF15,
+    }
     | {0x3B0 + i for i in range(8)}
 )
 
 # Rust lld emitted explicit `$xrv64i...` mapping symbols; Zig emits plain `$x`.
-# Accept plain `$x` and the documented RV64I/RV32I mapping symbol names only.
+# Accept plain `$x` and the documented ISA-profile mapping symbol names only.
 RV64I_MAPPING_SYMBOL = re.compile(r"^\$xrv(?:32|64)i[0-9]+p[0-9]+$")
 RV64IM_MAPPING_SYMBOL = re.compile(
-    r"^\$xrv64i[0-9]+p[0-9]+(?:_m[0-9]+p[0-9]+)?(?:_zicsr[0-9]+p[0-9]+)?$"
+    r"^\$xrv64i[0-9]+p[0-9]+(?:_(?:m|zicsr|zicntr)[0-9]+p[0-9]+)*$"
+)
+RV64IMAC_ZBB_MAPPING_SYMBOL = re.compile(
+    r"^\$xrv64i[0-9]+p[0-9]+(?:_(?:m|a|c|zicsr|zicntr|zaamo|zalrsc|zca|zbb|zmmul)[0-9]+p[0-9]+)*$"
 )
 
 HELLO_BASE = 0x80000000
@@ -69,11 +93,125 @@ class UnsupportedInstruction(ValueError):
     """The instruction is outside the Ingrid core's implemented subset."""
 
 
-def _op(word: int, *, allow_m: bool = False) -> str:
+def decode_compressed_instruction(half: int) -> str:
+    """Return the mnemonic for an Ingrid-supported 16-bit RV64C (`Zca`) instruction.
+
+    Accepts RV64 integer compressed instructions (`Zca`) including standard
+    architectural HINTs; rejects `0x0000`, `C.FLD*`/`C.FSD*` (no F/D), and all
+    reserved encodings.
+    """
+    half &= 0xFFFF
+    op = half & 0x3
+    if op == 0x3:
+        raise UnsupportedInstruction(f"not a 16-bit compressed encoding ({half:#06x})")
+    if half == 0:
+        raise UnsupportedInstruction("illegal all-zero compressed encoding 0x0000")
+
+    funct3 = (half >> 13) & 0x7
+    if op == 0:
+        if funct3 == 0:
+            if ((half >> 5) & 0xFF) == 0:
+                raise UnsupportedInstruction(f"reserved C.ADDI4SPN nzuimm=0 ({half:#06x})")
+            return "c.addi4spn"
+        if funct3 == 2:
+            return "c.lw"
+        if funct3 == 3:
+            return "c.ld"
+        if funct3 == 6:
+            return "c.sw"
+        if funct3 == 7:
+            return "c.sd"
+        raise UnsupportedInstruction(f"unsupported Q0 compressed encoding {half:#06x} (funct3={funct3})")
+
+    if op == 1:
+        rd = (half >> 7) & 0x1F
+        if funct3 == 0:
+            return "c.nop" if rd == 0 else "c.addi"
+        if funct3 == 1:
+            if rd == 0:
+                raise UnsupportedInstruction(f"reserved C.ADDIW rd=0 ({half:#06x})")
+            return "c.addiw"
+        if funct3 == 2:
+            return "c.li"
+        if funct3 == 3:
+            nzimm = (((half >> 12) & 1) << 5) | ((half >> 2) & 0x1F)
+            if nzimm == 0:
+                raise UnsupportedInstruction(f"reserved C.LUI/C.ADDI16SP nzimm=0 ({half:#06x})")
+            return "c.addi16sp" if rd == 2 else "c.lui"
+        if funct3 == 4:
+            subop = (half >> 10) & 0x3
+            if subop == 0:
+                return "c.srli"
+            if subop == 1:
+                return "c.srai"
+            if subop == 2:
+                return "c.andi"
+            bit12 = (half >> 12) & 1
+            funct2 = (half >> 5) & 0x3
+            alu_map = {
+                (0, 0): "c.sub",
+                (0, 1): "c.xor",
+                (0, 2): "c.or",
+                (0, 3): "c.and",
+                (1, 0): "c.subw",
+                (1, 1): "c.addw",
+            }
+            if (bit12, funct2) in alu_map:
+                return alu_map[(bit12, funct2)]
+            raise UnsupportedInstruction(f"reserved Q1 ALU compressed encoding {half:#06x}")
+        if funct3 == 5:
+            return "c.j"
+        if funct3 == 6:
+            return "c.beqz"
+        if funct3 == 7:
+            return "c.bnez"
+
+    # op == 2
+    rd = (half >> 7) & 0x1F
+    rs2 = (half >> 2) & 0x1F
+    if funct3 == 0:
+        return "c.slli"
+    if funct3 == 2:
+        if rd == 0:
+            raise UnsupportedInstruction(f"reserved C.LWSP rd=0 ({half:#06x})")
+        return "c.lwsp"
+    if funct3 == 3:
+        if rd == 0:
+            raise UnsupportedInstruction(f"reserved C.LDSP rd=0 ({half:#06x})")
+        return "c.ldsp"
+    if funct3 == 4:
+        bit12 = (half >> 12) & 1
+        if bit12 == 0:
+            if rs2 == 0:
+                if rd == 0:
+                    raise UnsupportedInstruction(f"reserved C.JR rd=0 ({half:#06x})")
+                return "c.jr"
+            return "c.mv"
+        if rd == 0 and rs2 == 0:
+            return "c.ebreak"
+        if rs2 == 0:
+            return "c.jalr"
+        return "c.add"
+    if funct3 == 6:
+        return "c.swsp"
+    if funct3 == 7:
+        return "c.sdsp"
+    raise UnsupportedInstruction(f"unsupported Q2 compressed encoding {half:#06x} (funct3={funct3})")
+
+
+def _op(
+    word: int,
+    *,
+    allow_m: bool = False,
+    allow_a: bool = False,
+    allow_zbb: bool = False,
+) -> str:
     opcode = word & 0x7F
     funct3 = (word >> 12) & 0x7
     funct7 = (word >> 25) & 0x7F
     funct6 = (word >> 26) & 0x3F
+    imm12 = (word >> 20) & 0xFFF
+    rs2 = (word >> 20) & 0x1F
 
     if opcode == 0x37:
         return "lui"
@@ -110,25 +248,50 @@ def _op(word: int, *, allow_m: bool = False) -> str:
         if funct3 == 1:
             if funct6 == 0b000000:
                 return "slli"
-            raise UnsupportedInstruction(f"OP-IMM shift funct6={funct6:#x}")
+            if allow_zbb:
+                zbb_unary = {
+                    0x600: "clz",
+                    0x601: "ctz",
+                    0x602: "cpop",
+                    0x604: "sext.b",
+                    0x605: "sext.h",
+                }
+                if imm12 in zbb_unary:
+                    return zbb_unary[imm12]
+            raise UnsupportedInstruction(f"OP-IMM shift/unary imm12={imm12:#x}")
         if funct3 == 5:
             if funct6 == 0b000000:
                 return "srli"
             if funct6 == 0b010000:
                 return "srai"
-            raise UnsupportedInstruction(f"OP-IMM right shift funct6={funct6:#x}")
+            if allow_zbb:
+                if funct6 == 0b011000:
+                    return "rori"
+                if imm12 == 0x287:
+                    return "orc.b"
+                if imm12 == 0x6B8:
+                    return "rev8"
+            raise UnsupportedInstruction(f"OP-IMM right shift/unary imm12={imm12:#x}")
         raise UnsupportedInstruction(f"OP-IMM funct3={funct3}")
     if opcode == 0x1B:
         if funct3 == 0:
             return "addiw"
-        if funct3 == 1 and funct7 == 0:
-            return "slliw"
-        if funct3 == 5 and funct7 == 0:
-            return "srliw"
-        if funct3 == 5 and funct7 == 0x20:
-            return "sraw"
+        if funct3 == 1:
+            if funct7 == 0:
+                return "slliw"
+            if allow_zbb:
+                zbb_unary_w = {0x600: "clzw", 0x601: "ctzw", 0x602: "cpopw"}
+                if imm12 in zbb_unary_w:
+                    return zbb_unary_w[imm12]
+        if funct3 == 5:
+            if funct7 == 0:
+                return "srliw"
+            if funct7 == 0x20:
+                return "sraiw"
+            if allow_zbb and funct7 == 0x30:
+                return "roriw"
         raise UnsupportedInstruction(
-            f"OP-IMM-32 funct3={funct3} funct7={funct7:#x}"
+            f"OP-IMM-32 funct3={funct3} funct7={funct7:#x} imm12={imm12:#x}"
         )
     if opcode == 0x33:
         names = {
@@ -144,6 +307,13 @@ def _op(word: int, *, allow_m: bool = False) -> str:
                 (0x01, 2): "mulhsu", (0x01, 3): "mulhu",
                 (0x01, 4): "div", (0x01, 5): "divu",
                 (0x01, 6): "rem", (0x01, 7): "remu",
+            })
+        if allow_zbb:
+            names.update({
+                (0x20, 7): "andn", (0x20, 6): "orn", (0x20, 4): "xnor",
+                (0x05, 4): "min", (0x05, 5): "minu",
+                (0x05, 6): "max", (0x05, 7): "maxu",
+                (0x30, 1): "rol", (0x30, 5): "ror",
             })
         if (funct7, funct3) in names:
             return names[(funct7, funct3)]
@@ -162,11 +332,43 @@ def _op(word: int, *, allow_m: bool = False) -> str:
                 (0x01, 4): "divw", (0x01, 5): "divuw",
                 (0x01, 6): "remw", (0x01, 7): "remuw",
             })
+        if allow_zbb:
+            names.update({
+                (0x30, 1): "rolw", (0x30, 5): "rorw",
+            })
+            if funct7 == 0x04 and funct3 == 4:
+                if rs2 == 0:
+                    return "zext.h"
+                raise UnsupportedInstruction(f"ZEXT.H requires rs2=0 (got rs2={rs2})")
         if (funct7, funct3) in names:
             return names[(funct7, funct3)]
         raise UnsupportedInstruction(
             f"OP-32 funct7={funct7:#x} funct3={funct3}"
         )
+    if opcode == 0x2F and allow_a:
+        if funct3 not in (2, 3):
+            raise UnsupportedInstruction(f"AMO unsupported width funct3={funct3} (only .w/.d supported)")
+        suffix = "w" if funct3 == 2 else "d"
+        funct5 = (word >> 27) & 0x1F
+        if funct5 == 0x02:
+            if rs2 != 0:
+                raise UnsupportedInstruction(f"LR.{suffix} requires rs2=0 (got rs2={rs2})")
+            return f"lr.{suffix}"
+        amo_ops = {
+            0x03: "sc",
+            0x01: "amoswap",
+            0x00: "amoadd",
+            0x04: "amoxor",
+            0x0C: "amoand",
+            0x08: "amoor",
+            0x10: "amomin",
+            0x14: "amomax",
+            0x18: "amominu",
+            0x1C: "amomaxu",
+        }
+        if funct5 in amo_ops:
+            return f"{amo_ops[funct5]}.{suffix}"
+        raise UnsupportedInstruction(f"unsupported AMO funct5={funct5:#x}")
     if opcode == 0x0F:
         if funct3 == 0:
             return "fence"
@@ -178,6 +380,7 @@ def _op(word: int, *, allow_m: bool = False) -> str:
             system = {
                 0x00000073: "ecall",
                 0x00100073: "ebreak",
+                0x10200073: "sret",
                 0x30200073: "mret",
                 0x10500073: "wfi",
             }
@@ -202,10 +405,12 @@ def decode_instruction(
     ignored: str = "instruction",
     *,
     allow_m: bool = False,
+    allow_a: bool = False,
+    allow_zbb: bool = False,
 ) -> str:
     """Return the mnemonic for an Ingrid-supported 32-bit instruction."""
     del ignored
-    return _op(word, allow_m=allow_m)
+    return _op(word, allow_m=allow_m, allow_a=allow_a, allow_zbb=allow_zbb)
 
 
 class _Elf:
@@ -339,12 +544,157 @@ def _audit_regions(platform: dict, kind: str) -> tuple[int, int, str]:
         size = int(platform["boot"]["size"])
         return base, size, "boot"
     if kind == "bringup":
-        base = int(platform["ram"]["base"])
-        size = int(platform["ram"]["size"])
-        return base, size, "ram"
+        bram = platform.get("bram", platform["ram"])
+        base = int(bram["base"])
+        size = int(bram["size"])
+        return base, size, "bram"
     if kind == "hello":
         return HELLO_BASE, HELLO_RAM_SIZE, "qemu-ram"
     raise ValueError(f"unknown audit kind '{kind}'")
+
+
+def _check_ddr_sign_extension(
+    elf: _Elf,
+    exec_sections: list[dict],
+    alloc_sections: list[dict],
+    base: int,
+    limit_end: int,
+    *,
+    allow_c: bool = False,
+) -> list[str]:
+    """Catch accidental RV64 medlow / sign-extended DDR pointers (0xFFFF_FFFF_8xxx_xxxx).
+
+    The Ingrid core traps any physical address with nonzero upper 32 bits.
+    For RV64 images linked at >= 0x8000_0000, `-mcmodel=medium` (`medany`)
+    must be used so symbols materialize via PC-relative `auipc` rather than
+    sign-extending `lui`.
+    """
+    if elf.elf_class != ELFCLASS64 or base < 0x8000_0000:
+        return []
+
+    errors: list[str] = []
+    ddr_lo_imm20 = (base >> 12) & 0xFFFFF
+    # Include +1 page for negative 12-bit addi offsets (e.g. lui 0x84000; addi -N).
+    ddr_hi_imm20 = min(0xFFFFF, ((limit_end + 0xFFF) >> 12) & 0xFFFFF)
+    sext_lo = 0xFFFF_FFFF_0000_0000 | base
+    sext_hi = 0xFFFF_FFFF_0000_0000 | (limit_end - 1)
+
+    # 1. Scan non-executable PROGBITS data/rodata for sign-extended 64-bit DDR pointers.
+    for sec in alloc_sections:
+        if sec["type"] != SHT_PROGBITS or (sec["flags"] & SHF_EXECINSTR):
+            continue
+        blob = elf.bytes_of(sec)
+        for off in range(0, len(blob) - (len(blob) % 8), 8):
+            val = struct.unpack_from("<Q", blob, off)[0]
+            if sext_lo <= val <= sext_hi:
+                errors.append(
+                    f"section {sec['name']}+{off:#x} contains sign-extended "
+                    f"64-bit DDR pointer {val:#018x} (missing -mcmodel=medium?)"
+                )
+
+    # 2. Scan executable sections for `lui rd, 0x80000..0x84000` used directly as
+    #    a base address register in load/store/amo/jalr (or addi-into-base) without
+    #    an intervening shift/mask clearing the upper 32 bits.
+    for sec in exec_sections:
+        blob = elf.bytes_of(sec)
+        # Map reg -> (pc, imm20) for registers currently holding a sign-extended
+        # DDR lui value. Cleared on any branch/jump or non-addi overwrite.
+        sext_regs: dict[int, tuple[int, int]] = {}
+        off = 0
+        while off + 2 <= len(blob):
+            half = struct.unpack_from("<H", blob, off)[0]
+            pc = sec["addr"] + off
+            if allow_c and (half & 0x3) != 0x3:
+                op = half & 0x3
+                funct3 = (half >> 13) & 0x7
+                if op == 0 and funct3 in (2, 3, 6, 7):  # c.lw/ld/sw/sd
+                    rs1_c = 8 + ((half >> 7) & 0x7)
+                    rd_c = 8 + ((half >> 2) & 0x7)
+                    if rs1_c in sext_regs:
+                        lui_pc, imm20 = sext_regs[rs1_c]
+                        errors.append(
+                            f"instruction at {pc:#x} uses sign-extended DDR base "
+                            f"x{rs1_c} from `lui x{rs1_c}, {imm20:#x}` at {lui_pc:#x} "
+                            "(compile with -mcmodel=medium)"
+                        )
+                    if funct3 in (2, 3):
+                        sext_regs.pop(rd_c, None)
+                elif op == 0 and funct3 == 0:  # c.addi4spn
+                    sext_regs.pop(8 + ((half >> 2) & 0x7), None)
+                elif op == 1:
+                    if funct3 in (5, 6, 7):  # c.j/c.beqz/c.bnez
+                        sext_regs.clear()
+                    elif funct3 in (1, 2, 3):  # c.addiw/c.li/c.lui/c.addi16sp
+                        sext_regs.pop((half >> 7) & 0x1F, None)
+                    elif funct3 == 4:  # c.srli/c.srai/c.andi/c.sub/xor/or/and/subw/addw
+                        sext_regs.pop(8 + ((half >> 7) & 0x7), None)
+                elif op == 2:
+                    rd_c = (half >> 7) & 0x1F
+                    rs2_c = (half >> 2) & 0x1F
+                    if funct3 == 4 and rs2_c == 0:  # c.jr/c.jalr/c.ebreak
+                        if rd_c in sext_regs and rd_c != 0:
+                            lui_pc, imm20 = sext_regs[rd_c]
+                            errors.append(
+                                f"instruction at {pc:#x} uses sign-extended DDR base "
+                                f"x{rd_c} from `lui x{rd_c}, {imm20:#x}` at {lui_pc:#x} "
+                                "(compile with -mcmodel=medium)"
+                            )
+                        sext_regs.clear()
+                    elif funct3 in (0, 2, 3):  # c.slli/c.lwsp/c.ldsp
+                        sext_regs.pop(rd_c, None)
+                    elif funct3 == 4 and rs2_c != 0:  # c.mv / c.add
+                        if ((half >> 12) & 1) == 0:  # c.mv
+                            if rs2_c in sext_regs and rd_c != 0:
+                                sext_regs[rd_c] = sext_regs[rs2_c]
+                            else:
+                                sext_regs.pop(rd_c, None)
+                        else:
+                            sext_regs.pop(rd_c, None)
+                off += 2
+                continue
+
+            if off + 4 > len(blob):
+                break
+            word = struct.unpack_from("<I", blob, off)[0]
+            off += 4
+            opcode = word & 0x7F
+            rd = (word >> 7) & 0x1F
+            funct3 = (word >> 12) & 0x7
+            rs1 = (word >> 15) & 0x1F
+
+            if opcode == 0x37:  # LUI
+                imm20 = (word >> 12) & 0xFFFFF
+                if rd != 0 and ddr_lo_imm20 <= imm20 <= ddr_hi_imm20:
+                    sext_regs[rd] = (pc, imm20)
+                else:
+                    sext_regs.pop(rd, None)
+            elif opcode in (0x03, 0x23, 0x2F, 0x67):  # LOAD, STORE, AMO, JALR
+                if rs1 in sext_regs:
+                    lui_pc, imm20 = sext_regs[rs1]
+                    errors.append(
+                        f"instruction at {pc:#x} uses sign-extended DDR base "
+                        f"x{rs1} from `lui x{rs1}, {imm20:#x}` at {lui_pc:#x} "
+                        "(compile with -mcmodel=medium)"
+                    )
+                if opcode in (0x03, 0x2F, 0x67):
+                    sext_regs.pop(rd, None)
+                if opcode == 0x67:
+                    sext_regs.clear()
+            elif opcode == 0x13 and funct3 == 0:  # ADDI
+                if rs1 in sext_regs and rd != 0:
+                    # `addi rd, rs1, imm12` keeps bits [63:32] all 1s.
+                    sext_regs[rd] = sext_regs[rs1]
+                else:
+                    sext_regs.pop(rd, None)
+            elif opcode in (0x63, 0x6F, 0x73):  # BRANCH, JAL, SYSTEM
+                sext_regs.clear()
+            else:
+                # Any other instruction writing rd (shift, mask, auipc, op, etc.)
+                # clears the taint on rd.
+                if opcode in (0x17, 0x13, 0x1B, 0x33, 0x3B):
+                    sext_regs.pop(rd, None)
+
+    return errors
 
 
 def audit_elf(
@@ -353,22 +703,35 @@ def audit_elf(
     bin_path: Path | None = None,
     kind: str = "payload",
     isa: str = "rv64i",
+    privilege: str | None = None,
 ) -> str:
-    if isa not in ("rv64i", "rv64im"):
+    if isa not in ("rv64i", "rv64im", "rv64imac_zbb"):
         raise ValueError(f"unknown ISA profile '{isa}'")
-    allow_m = isa == "rv64im"
+    if privilege is None:
+        privilege = "s" if kind == "kernel" else "m"
+    if privilege not in ("m", "s", "any"):
+        raise ValueError(f"unknown privilege audit mode '{privilege}'")
+    allow_m = isa in ("rv64im", "rv64imac_zbb")
+    allow_a = isa == "rv64imac_zbb"
+    allow_c = isa == "rv64imac_zbb"
+    allow_zbb = isa == "rv64imac_zbb"
     data = elf_path.read_bytes()
     elf = _Elf(data)
     base, size, region_name = _audit_regions(platform, kind)
     limit_end = base + size
 
     errors: list[str] = []
+    if (elf.entry >> 32) != 0:
+        errors.append(
+            f"ELF entry {elf.entry:#018x} has nonzero upper 32 bits"
+        )
     if elf.entry != base:
         errors.append(
             f"ELF entry {elf.entry:#x} != expected base {base:#x}"
         )
 
-    # Executable sections: decode every instruction word (32-bit encodings).
+    # Executable sections: decode every instruction (variable-length 16/32-bit
+    # when allow_c=True; fixed 32-bit otherwise).
     exec_sections = sorted(
         (
             s for s in elf.raw_section_list
@@ -383,22 +746,73 @@ def audit_elf(
     exec_summaries = []
     for sec in exec_sections:
         bytes_text = elf.bytes_of(sec)
-        if len(bytes_text) % 4 != 0:
+        align_req = 2 if allow_c else 4
+        if len(bytes_text) % align_req != 0:
             errors.append(
                 f"executable section {sec['name']} length {len(bytes_text)} "
-                "is not a multiple of 4 (compressed/misaligned stream)"
+                f"is not a multiple of {align_req} (compressed/misaligned stream)"
             )
-        for off in range(0, len(bytes_text) - (len(bytes_text) % 4), 4):
-            word = struct.unpack_from("<I", bytes_text, off)[0]
+        if sec["name"] == ".text.smode_neg_test" and len(bytes_text) > 64:
+            errors.append(
+                f"negative privilege test section {sec['name']} is {len(bytes_text)} bytes (> 64 B limit)"
+            )
+        off = 0
+        while off + align_req <= len(bytes_text):
             addr = sec["addr"] + off
+            if allow_c:
+                half = struct.unpack_from("<H", bytes_text, off)[0]
+                if (half & 0x3) != 0x3:
+                    try:
+                        mnemonic = decode_compressed_instruction(half)
+                    except UnsupportedInstruction as exc:
+                        errors.append(
+                            f"unsupported compressed instruction at {addr:#x}: "
+                            f"{half:#06x} ({exc})"
+                        )
+                    else:
+                        instruction_count += 1
+                        mnemonics[mnemonic] = mnemonics.get(mnemonic, 0) + 1
+                    off += 2
+                    continue
+                if off + 4 > len(bytes_text):
+                    errors.append(
+                        f"truncated 32-bit instruction at {addr:#x} in {sec['name']}"
+                    )
+                    break
+
+            word = struct.unpack_from("<I", bytes_text, off)[0]
+            off += 4
             try:
-                mnemonic = decode_instruction(word, allow_m=allow_m)
+                mnemonic = decode_instruction(
+                    word, allow_m=allow_m, allow_a=allow_a, allow_zbb=allow_zbb
+                )
             except UnsupportedInstruction as exc:
                 errors.append(
                     f"unsupported instruction at {addr:#x}: "
                     f"{word:#010x} ({exc})"
                 )
                 continue
+            if privilege == "s":
+                if mnemonic == "mret":
+                    errors.append(
+                        f"S-mode privilege violation at {addr:#x} ({sec['name']}): "
+                        "mret is forbidden in S-mode image"
+                    )
+                elif (word & 0x7F) == 0x73 and ((word >> 12) & 0x7) in (1, 2, 3, 5, 6, 7):
+                    csr_addr = (word >> 20) & 0xFFF
+                    funct3 = (word >> 12) & 0x7
+                    rs1_or_zimm = (word >> 15) & 0x1F
+                    if ((csr_addr >> 8) & 0x3) == 3 and sec["name"] != ".text.smode_neg_test":
+                        errors.append(
+                            f"S-mode privilege violation at {addr:#x} ({sec['name']}): "
+                            f"M-mode CSR {csr_addr:#x} is forbidden outside .text.smode_neg_test"
+                        )
+                    write_en = funct3 in (1, 5) or rs1_or_zimm != 0
+                    if ((csr_addr >> 10) & 0x3) == 3 and write_en and sec["name"] != ".text.smode_neg_test":
+                        errors.append(
+                            f"S-mode privilege violation at {addr:#x} ({sec['name']}): "
+                            f"write to read-only CSR {csr_addr:#x} is forbidden"
+                        )
             instruction_count += 1
             mnemonics[mnemonic] = mnemonics.get(mnemonic, 0) + 1
         exec_summaries.append(f"{sec['name']} [{sec['addr']:#x}, "
@@ -414,6 +828,10 @@ def audit_elf(
         start, end = sec["addr"], sec["addr"] + sec["size"]
         if sec["size"] == 0:
             continue
+        if (start >> 32) != 0 or ((end - 1) >> 32) != 0:
+            errors.append(
+                f"section {sec['name']} [{start:#018x}, {end:#018x}) has nonzero upper 32 bits"
+            )
         if not (base <= start and end <= limit_end):
             errors.append(
                 f"section {sec['name']} [{start:#x}, {end:#x}) is outside "
@@ -426,9 +844,21 @@ def audit_elf(
                 )
         spans.append((sec["name"], start, end))
 
+    errors.extend(
+        _check_ddr_sign_extension(
+            elf, exec_sections, alloc_sections, base, limit_end, allow_c=allow_c
+        )
+    )
+
     symbols, undefined = elf.symbols()
     for name, _value in undefined:
         errors.append(f"undefined symbol: {name}")
+    alloc_indices = {sec["index"] for sec in alloc_sections}
+    for name, sym in sorted(symbols.items()):
+        if sym["shndx"] in alloc_indices and (sym["value"] >> 32) != 0:
+            errors.append(
+                f"symbol {name} address {sym['value']:#018x} has nonzero upper 32 bits"
+            )
 
     start_sym = symbols.get("_start")
     if start_sym is None:
@@ -444,18 +874,22 @@ def audit_elf(
         stack_sym = symbols.get("_stack_top")
         if stack_sym is None:
             errors.append("missing _stack_top symbol")
-        elif stack_sym["value"] != boot_stack_top:
-            errors.append(
-                f"_stack_top {stack_sym['value']:#x} != boot stack top "
-                f"{boot_stack_top:#x}"
-            )
+        else:
+            sv = stack_sym["value"]
+            in_ddr_stack = (base < sv <= limit_end) and (sv % 16 == 0)
+            if (sv >> 32) != 0 or (sv != boot_stack_top and not in_ddr_stack):
+                errors.append(
+                    f"_stack_top {sv:#x} must equal boot stack top "
+                    f"{boot_stack_top:#x} or be a 16-byte-aligned DDR address "
+                    f"in ({base:#x}, {limit_end:#x}]"
+                )
         payload_end_sym = symbols.get("_payload_end")
         if payload_end_sym is None:
             errors.append("missing _payload_end symbol")
-        elif payload_end_sym["value"] > limit_end:
+        elif not (base <= payload_end_sym["value"] <= limit_end):
             errors.append(
-                f"_payload_end {payload_end_sym['value']:#x} exceeds "
-                f"payload end {limit_end:#x}"
+                f"_payload_end {payload_end_sym['value']:#x} outside "
+                f"payload region [{base:#x}, {limit_end:#x}]"
             )
 
         bss_start_sym = symbols.get("__bss_start")
@@ -512,6 +946,30 @@ def audit_elf(
                 errors.append(
                     f"kernel stack [{stack_bot:#x}, {stack_top:#x}) must lie "
                     f"strictly inside payload region [{base:#x}, {limit_end:#x})"
+                )
+
+        heap_start_sym = symbols.get("_kernel_heap_start")
+        heap_end_sym = symbols.get("_kernel_heap_end")
+        guard_bot_sym = symbols.get("_kernel_stack_guard_bottom")
+        guard_top_sym = symbols.get("_kernel_stack_guard_top")
+        if (
+            heap_start_sym is not None
+            and heap_end_sym is not None
+            and guard_bot_sym is not None
+            and guard_top_sym is not None
+            and stack_bot_sym is not None
+        ):
+            hs = heap_start_sym["value"]
+            he = heap_end_sym["value"]
+            gb = guard_bot_sym["value"]
+            gt = guard_top_sym["value"]
+            sb = stack_bot_sym["value"]
+            if hs % 16 != 0 or he % 16 != 0 or gb % 16 != 0 or gt % 16 != 0:
+                errors.append("kernel heap/guard bounds must be 16-byte aligned")
+            if not (base <= hs < he <= gb < gt == sb):
+                errors.append(
+                    f"kernel DDR partitions misordered: heap=[{hs:#x}, {he:#x}) "
+                    f"guard=[{gb:#x}, {gt:#x}) stack_bottom={sb:#x}"
                 )
 
         bss_start_sym = symbols.get("__bss_start")
@@ -604,7 +1062,12 @@ def audit_elf(
             )
 
     mapping_errors = []
-    mapping_re = RV64IM_MAPPING_SYMBOL if allow_m else RV64I_MAPPING_SYMBOL
+    if isa == "rv64imac_zbb":
+        mapping_re = RV64IMAC_ZBB_MAPPING_SYMBOL
+    elif allow_m:
+        mapping_re = RV64IM_MAPPING_SYMBOL
+    else:
+        mapping_re = RV64I_MAPPING_SYMBOL
     for name in sorted(symbols):
         if not name.startswith("$x"):
             continue
@@ -628,6 +1091,11 @@ def audit_elf(
     if file_backed:
         max_end = max(s["addr"] + s["size"] for s in file_backed)
         expected_len = max_end - base
+        if expected_len < 0:
+            errors.append(
+                f"file-backed sections end at {max_end:#x}, below image base {base:#x}"
+            )
+            expected_len = 0
         expected_bin = bytearray(expected_len)
         for sec in file_backed:
             off = sec["addr"] - base
@@ -670,6 +1138,7 @@ def audit_elf(
         f"kind: {kind} ({region_name} region [{base:#x}, {limit_end:#x}))",
         f"entry: {elf.entry:#x}",
         "executable sections: " + ", ".join(exec_summaries),
+        f"privilege: {'S-mode' if privilege == 's' else privilege}",
         f"instructions audited: {instruction_count}",
         f"_start: {start_sym['value']:#x}" if start_sym else "_start: missing",
     ]
@@ -735,11 +1204,12 @@ def audit_elf(
             f"raw image: {len(expected_bin)} bytes (region limit {size} bytes, "
             f"end {limit_end:#x})",
         ]
-    isa_label = (
-        "RV64IM + documented Zicsr/MRET/WFI subset"
-        if allow_m
-        else "RV32/RV64 base + documented Zicsr/MRET/WFI subset"
-    )
+    if isa == "rv64imac_zbb":
+        isa_label = "RV64IMAC + Zbb + Zicntr + documented Zicsr/MRET/SRET/WFI subset"
+    elif allow_m:
+        isa_label = "RV64IM + documented Zicsr/MRET/SRET/WFI subset"
+    else:
+        isa_label = "RV32/RV64 base + documented Zicsr/MRET/SRET/WFI subset"
     lines += [
         "instruction histogram: "
         + ", ".join(f"{k}={v}" for k, v in sorted(mnemonics.items())),
@@ -776,13 +1246,24 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--isa",
         default="rv64i",
-        choices=("rv64i", "rv64im"),
+        choices=("rv64i", "rv64im", "rv64imac_zbb"),
+    )
+    ap.add_argument(
+        "--privilege",
+        default=None,
+        choices=("m", "s", "any"),
+        help="Privilege audit mode ('s' rejects M-mode CSRs/mret; default 's' for kernel).",
     )
     args = ap.parse_args(argv)
     platform = json.loads(args.platform_json.read_text())
     try:
         report = audit_elf(
-            args.elf, platform, args.bin, kind=args.kind, isa=args.isa
+            args.elf,
+            platform,
+            args.bin,
+            kind=args.kind,
+            isa=args.isa,
+            privilege=args.privilege,
         )
     except (OSError, ValueError) as exc:
         print(f"{args.elf}: ISA audit FAILED:\n{exc}", file=sys.stderr)

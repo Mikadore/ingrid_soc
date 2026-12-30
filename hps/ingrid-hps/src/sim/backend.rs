@@ -7,9 +7,11 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::async_ipc::{AsyncIrqWaiter, SimAsyncIrqWaiter};
 use crate::backend::{HardwareBackend, WaitClock};
 use crate::error::{
-    AccessError, BackendError, GhrdError, HpsError, MailboxError, UioError,
+    AccessError, BackendError, CacheCtrlError, DdrError, GhrdError, HpsError, MailboxError,
+    UioError,
 };
 use crate::ghrd::{
     BridgeEnableOutcome, BringupBus, LedReadback, GHRD_BRAM_ADDR, GHRD_BRAM_SIZE,
@@ -21,12 +23,18 @@ use crate::mapping::{find_map_by_index, plan_map, UioDevice, UioMap};
 use crate::mmio::{Mmio, MmioBackend};
 use crate::platform;
 use crate::protocol::bram::Bram;
+use crate::protocol::cache_ctrl::{self, CacheCtrl};
+use crate::protocol::ddr::{self, Ddr, DdrAccessMode, DdrSelector, DdrTransport};
 use crate::protocol::mailbox::{self, Mailbox};
-use crate::sim::protocol::{SimCallError, SimClient, SimPingInfo, SimSpace, SimStatus};
+use crate::sim::protocol::{
+    SimCallError, SimClient, SimDdrConfig, SimDdrStats, SimPingInfo, SimSpace, SimStatus,
+};
 
 const SIM_PAGE_SIZE: u64 = 4096;
 const SIM_BRAM_INDEX: usize = 0;
 const SIM_MBOX_INDEX: usize = 1;
+const SIM_CACHE_CTRL_INDEX: usize = 2;
+const SIM_DDR_INDEX: usize = 3;
 
 /// Clock-advancement and timeout-scaling policy for [`SimBackend`].
 ///
@@ -222,6 +230,57 @@ impl MmioBackend for SimMmioBackend {
             .write(self.space, offset as u64, 4, u64::from(value))
             .map_err(|e| Self::map_err(e, "WRITE(32)"))
     }
+
+    fn write_bytes(&self, offset: usize, bytes: &[u8]) -> Result<(), AccessError> {
+        if self.space == SimSpace::Ddr {
+            return self
+                .client
+                .load_ddr(offset as u64, bytes)
+                .map_err(|e| Self::map_err(e, "LOAD_DDR"));
+        }
+        let mut i = 0usize;
+        if offset % 4 == 0 {
+            while i + 4 <= bytes.len() {
+                let word = u32::from_le_bytes([
+                    bytes[i],
+                    bytes[i + 1],
+                    bytes[i + 2],
+                    bytes[i + 3],
+                ]);
+                self.write32(offset + i, word)?;
+                i += 4;
+            }
+        }
+        while i < bytes.len() {
+            self.write8(offset + i, bytes[i])?;
+            i += 1;
+        }
+        Ok(())
+    }
+
+    fn read_bytes(&self, offset: usize, buf: &mut [u8]) -> Result<(), AccessError> {
+        if self.space == SimSpace::Ddr {
+            let data = self
+                .client
+                .read_ddr(offset as u64, buf.len())
+                .map_err(|e| Self::map_err(e, "READ_DDR"))?;
+            buf.copy_from_slice(&data);
+            return Ok(());
+        }
+        let mut i = 0usize;
+        if offset % 4 == 0 {
+            while i + 4 <= buf.len() {
+                let word = self.read32(offset + i)?;
+                buf[i..i + 4].copy_from_slice(&word.to_le_bytes());
+                i += 4;
+            }
+        }
+        while i < buf.len() {
+            buf[i] = self.read8(offset + i)?;
+            i += 1;
+        }
+        Ok(())
+    }
 }
 
 /// [`BringupBus`] routing `ingrid_bringup` register reads/writes to
@@ -403,6 +462,35 @@ impl SimControl {
         self.client.load_bram(byte_offset, bytes)
     }
 
+    /// Bulk-loads bytes directly into the shared 64 MiB behavioral DDR model.
+    pub fn load_ddr(&self, byte_offset: u64, bytes: &[u8]) -> Result<(), BackendError> {
+        self.client
+            .load_ddr(byte_offset, bytes)
+            .map_err(|e| e.into_backend_error("LOAD_DDR"))
+    }
+
+    /// Bulk-reads bytes from the shared 64 MiB behavioral DDR model.
+    pub fn read_ddr(&self, byte_offset: u64, len: usize) -> Result<Vec<u8>, BackendError> {
+        self.client
+            .read_ddr(byte_offset, len)
+            .map_err(|e| e.into_backend_error("READ_DDR"))
+    }
+
+    /// Configures behavioral DDR waitrequest stall cycles and read latency at runtime.
+    pub fn set_ddr_config(
+        &self,
+        wait_cycles: u32,
+        read_latency: u32,
+    ) -> Result<SimDdrConfig, BackendError> {
+        self.client.set_ddr_config(wait_cycles, read_latency)
+    }
+
+    /// Reads (and optionally resets) behavioral core-side DDR read/write and
+    /// protocol-violation counters.
+    pub fn ddr_stats(&self, reset_counters: bool) -> Result<SimDdrStats, BackendError> {
+        self.client.get_ddr_stats(reset_counters)
+    }
+
     /// Drains UART TX bytes captured from the DUT (`max_bytes = 0` takes all).
     pub fn uart_take_tx(&self, max_bytes: u32) -> Result<Vec<u8>, BackendError> {
         self.client.uart_take_tx(max_bytes)
@@ -492,6 +580,30 @@ impl SimBackend {
                     offset: 0,
                 }],
             },
+            UioDevice {
+                name: cache_ctrl::DEVICE_NAME.to_string(),
+                index: SIM_CACHE_CTRL_INDEX,
+                dev_node: format!("253:{SIM_CACHE_CTRL_INDEX}"),
+                maps: vec![UioMap {
+                    index: 0,
+                    name: "cache-ctrl".to_string(),
+                    addr: platform::CACHE_CTRL_HPS_PHYS_BASE,
+                    size: platform::CACHE_CTRL_CORE_SPAN,
+                    offset: 0,
+                }],
+            },
+            UioDevice {
+                name: ddr::DEVICE_NAME.to_string(),
+                index: SIM_DDR_INDEX,
+                dev_node: format!("253:{SIM_DDR_INDEX}"),
+                maps: vec![UioMap {
+                    index: 0,
+                    name: "ddr".to_string(),
+                    addr: platform::DDR_HPS_PHYS_BASE,
+                    size: platform::DDR_SIZE,
+                    offset: 0,
+                }],
+            },
         ]
     }
 
@@ -556,6 +668,14 @@ impl HardwareBackend for SimBackend {
         let found = self.find_virtual_device(device)?;
         let waiter = self.open_sim_irq(&found)?;
         Ok(Box::new(waiter))
+    }
+
+    fn open_async_irq(&self, device: &str) -> Result<Box<dyn AsyncIrqWaiter>, HpsError> {
+        let found = self.find_virtual_device(device)?;
+        if found.name != mailbox::DEVICE_NAME {
+            return Err(HpsError::Uio(UioError::IrqNotAvailable));
+        }
+        Ok(Box::new(SimAsyncIrqWaiter::from_backend(self)?))
     }
 
     fn uio_irq_info(&self, device: &str) -> Result<UioIrqInfo, HpsError> {
@@ -641,7 +761,7 @@ impl HardwareBackend for SimBackend {
         let backend = Arc::new(SimMmioBackend::new(
             self.client.clone(),
             SimSpace::Bram,
-            platform::RAM_SIZE as usize,
+            platform::BRAM_SIZE as usize,
         ));
         let mmio = Mmio::from_backend(backend);
         Ok(Bram::from_backend_parts(
@@ -650,6 +770,68 @@ impl HardwareBackend for SimBackend {
             Some(plan),
             device.name,
             map_name,
+            self.clock(),
+        ))
+    }
+
+    fn open_ddr(&self, selector: &DdrSelector) -> Result<Ddr, HpsError> {
+        if selector.mode == DdrAccessMode::DevMem {
+            return Err(HpsError::Backend(BackendError::HardwareRequired {
+                operation: "ddr --dev-mem",
+                reason: "explicit Linux /dev/mem O_SYNC mapping requires DE10-Nano hardware; \
+                         omit --dev-mem to access simulated DDR3 via SimBackend"
+                    .to_string(),
+            }));
+        }
+        let device = self
+            .find_virtual_device(&selector.device)
+            .map_err(DdrError::from)?;
+        let map = find_map_by_index(&device, selector.map_index).map_err(DdrError::from)?;
+        let plan = plan_map(map, SIM_PAGE_SIZE).map_err(DdrError::from)?;
+        if plan.physical_start != platform::DDR_HPS_PHYS_BASE
+            || plan.mappable_length != platform::DDR_SIZE
+        {
+            return Err(HpsError::Ddr(DdrError::Uio(UioError::DdrRangeMismatch)));
+        }
+        let backend = Arc::new(SimMmioBackend::new(
+            self.client.clone(),
+            SimSpace::Ddr,
+            platform::DDR_SIZE as usize,
+        ));
+        let mmio = Mmio::from_backend(backend);
+        Ok(Ddr::from_backend_parts(
+            mmio,
+            Some(plan),
+            DdrTransport::Sim {
+                device_name: device.name,
+                index: device.index,
+            },
+        ))
+    }
+
+    fn open_cache_ctrl(&self, device_name: &str) -> Result<CacheCtrl, HpsError> {
+        let device = self
+            .find_virtual_device(device_name)
+            .map_err(CacheCtrlError::from)?;
+        let map =
+            find_map_by_index(&device, cache_ctrl::MAP_INDEX).map_err(CacheCtrlError::from)?;
+        let plan = plan_map(map, SIM_PAGE_SIZE).map_err(CacheCtrlError::from)?;
+        if plan.physical_start != platform::CACHE_CTRL_HPS_PHYS_BASE {
+            return Err(HpsError::CacheCtrl(CacheCtrlError::Uio(
+                UioError::CacheCtrlRangeMismatch,
+            )));
+        }
+        let backend = Arc::new(SimMmioBackend::new(
+            self.client.clone(),
+            SimSpace::CacheCtrl,
+            platform::CACHE_CTRL_CORE_SPAN as usize,
+        ));
+        let mmio = Mmio::from_backend(backend);
+        Ok(CacheCtrl::from_backend_parts(
+            mmio,
+            device.index,
+            Some(plan),
+            device.name,
             self.clock(),
         ))
     }

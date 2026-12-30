@@ -21,8 +21,8 @@ swim.toml / swim.lock    the root Swim project: pinned Spade compiler revision
 src/                     Spade sources (Swim treats every subdirectory as a Spade module)
   main.spade               active RV64IM M-mode core (`ingrid_spade_core`)
   decode.spade, alu.spade, multiplier.spade, divider.spade, csr.spade,
-  regfile.spade, avalon_mm.spade, memory_unit.spade, uart.spade, clint.spade,
-  common.spade
+  pmp.spade, regfile.spade, avalon_mm.spade, memory_unit.spade,
+  cache_seam.spade, uart.spade, clint.spade, common.spade
 hps/                     Rust library + thin CLI for the Ingrid HPS boundary (Cargo workspace)
 rtl/                     project SystemVerilog
   ingrid/                  historical RV64 reference components and tests

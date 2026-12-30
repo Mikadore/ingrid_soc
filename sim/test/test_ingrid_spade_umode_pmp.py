@@ -23,18 +23,25 @@ from sim.ref.reference import (
     CAUSE_LOAD_ACCESS,
     CAUSE_STORE_ACCESS,
     CAUSE_STORE_MISALIGNED,
+    CSR_MARCHID,
     CSR_MCAUSE,
+    CSR_MCONFIGPTR,
     CSR_MEPC,
+    CSR_MHARTID,
     CSR_MIE,
+    CSR_MIMPID,
+    CSR_MISA,
     CSR_MSCRATCH,
     CSR_MSTATUS,
     CSR_MTVAL,
     CSR_MTVEC,
+    CSR_MVENDORID,
     CSR_PMPCFG0,
     CSR_PMPADDR0,
     CSR_PMPADDR1,
     CSR_PMPADDR2,
     CSR_PMPADDR3,
+    MACHINE_INFO_CSRS,
     MIE_MEIE,
     MASK64,
     MSTATUS_MIE_BIT,
@@ -640,3 +647,33 @@ async def pmp_locked_entry_enforces_m_mode_unlocked_bypasses(dut):
     assert result.memory.word(MPROT_DATA, 8) == 0xFEED
     log = read_trap_log(result, LOG_BASE)
     assert log["mcause"] == 0 and log["handler_pc"] == 0, log
+
+
+@cocotb.test()
+async def u_mode_machine_info_and_misa_csrs_trap_illegal(dut):
+    """U-mode access to 0xF11..0xF15 and 0x301 (even pure csrr) traps cause 2 without writing rd."""
+    pmp_addrs = {CSR_PMPADDR0: pmp_addr(U_CODE >> 2)}
+    cfg0 = pmp_byte(NA4, x=1)
+    for csr_addr in MACHINE_INFO_CSRS + (CSR_MISA,):
+        for csr_op, label in (
+            (csrrs(10, csr_addr, 0), f"csrr x10, {csr_addr:#x}"),
+            (csrrw(10, csr_addr, 5), f"csrrw x10, {csr_addr:#x}, x5"),
+        ):
+            words = setup_words(
+                pmp_addrs=pmp_addrs,
+                cfg0=cfg0,
+                pre=li_words(5, 0x5A5A) + li_words(10, 0x7777),
+            )
+            words += drop_to_user_words(U_CODE)
+            result = await run_core(
+                dut,
+                words,
+                extra_words=extra_words_for(words, u_words=[csr_op]),
+            )
+            result.assert_completed()
+            log = read_trap_log(result, LOG_BASE)
+            assert log["mcause"] == CAUSE_ILLEGAL, (label, log)
+            assert log["mepc"] == U_CODE, (label, log)
+            assert log["mtval"] == csr_op, (label, log)
+            assert result.reg(10) == 0x7777, f"{label}: U-mode trap modified rd"
+            assert (log["mstatus"] >> 11) & 3 == MSTATUS_MPP_U, (label, log)

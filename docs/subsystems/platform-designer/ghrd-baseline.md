@@ -2,28 +2,38 @@
 
 > [!NOTE]
 > **Current system state:** The saved system in `platform/ghrd/soc_system.qsys`
-> includes the 128 KiB Quartus-initialized `onchip_memory2_0` (carrying the
-> linked Zig bootloader HEX), the `core_pll` RV64IM `ingrid_spade_core`
-> (50 MHz default, staged from `PlatformMapConfig.core_clock_hz` in `build.py`),
-> the 64-byte `ingrid_bringup` warm-restart sequencer (`0x7000..0x703F` LW /
-> `0xFF20_7000..0xFF20_703F` HPS), the 50 MHz `ingrid_mailbox` doorbell
-> (`0x20000` core / `0xFF20_8000` HPS) with `irq_hps` wired to
+> includes the **32 KiB** Quartus-initialized `onchip_memory2_0` (carrying the
+> 4096-word linked Zig bootloader HEX at LW `0x20000..0x27FFF` / HPS
+> `0xFF22_0000..0xFF22_7FFF`), the `core_pll` RV64IM `ingrid_spade_core`
+> (50 MHz default, staged from `PlatformMapConfig.core_clock_hz` in `build.py`)
+> with its embedded Spade `ingrid_cache_seam` and direct 256-bit `avm_ddr`
+> master wired 1:1 to `hps_0.f2h_sdram0_data` on `core_pll` (replacing the
+> unused `f2sdram_only_master`, giving core `0x8000_0000..0x83FF_FFFF` ↔ HPS
+> physical `0x3000_0000..0x33FF_FFFF`, 64 MiB), the 64-byte `ingrid_bringup`
+> warm-restart sequencer (`0x7000..0x703F` LW / `0xFF20_7000..0xFF20_703F` HPS,
+> 4-bit Gray-coded `drain_stage_gray[3:0]`), the 50 MHz `ingrid_mailbox`
+> doorbell (`0x20000` core / `0xFF20_8000` HPS) with `irq_hps` wired to
 > `hps_0.f2h_irq0[3]` (GIC SPI `43`, active-high level `4`), the
-> `core_pll`-domain `ingrid_uart` (`0x20100`, wired to Arduino D0/D1, with
-> build-generated baud divisor), and the `core_pll`-domain `ingrid_clint`
-> (`0x20200`, driving `irq_software` and `irq_timer`). Synchronous soft-reset
-> conduits (`mbox_soft_rst`, `uart_soft_rst`, `clint_soft_rst`) allow
-> repeatable HPS-requested warm core restart without resetting
-> `mm_interconnect_0` or `onchip_memory2_0`. Mailbox and UART external
-> interrupts feed the core's 2-bit `irq_external` vector (mailbox via the single
-> `clk_0`→`core_pll` `altera_irq_clock_crosser`). See
+> `core_pll`-domain `ingrid_uart` (`0x20100`, Arduino D0/D1, build-generated
+> baud divisor), the `core_pll`-domain `ingrid_clint` (`0x20200`, driving
+> `irq_software` and `irq_timer`), and the dual-clock `ingrid_cache_ctrl`
+> (`0x20300` core / `0xFF20_9000` HPS, `maint` conduit to the core wrapper).
+> Synchronous soft-reset conduits (`mbox_soft_rst`, `uart_soft_rst`,
+> `clint_soft_rst`, `cache_ctrl_soft_rst`) allow repeatable HPS-requested warm
+> core restart (with 5 low-bus barriers + DDR bank-reordering drain +
+> cache-seam invalidation) without resetting `mm_interconnect_0`,
+> `onchip_memory2_0`, or `f2h_sdram0`. `ghrd-rbf` emits a compressed `.rbf`
+> (`-o bitstream_compression=on`) matching DE10-Nano `MSEL=0x0A`. Mailbox and
+> UART external interrupts feed the core's 2-bit `irq_external` vector
+> (mailbox via the single `clk_0`→`core_pll` `altera_irq_clock_crosser`). See
+> [DDR3 Main Memory & Cache Seam](../../features/ddr3-and-cache-seam.md),
 > [HPS Boot Handoff](../../features/hps-boot-handoff.md),
 > [Fabric UART](../../features/fabric-uart.md),
 > [CLINT](../../features/clint.md),
 > [Platform Wrapper and Bus](../../core-overview/platform-wrapper-and-bus.md),
 > and [Memory & IRQ Map](../../architecture/memory-and-irq-map.md) for current
-> contracts. Earlier historical bring-up sections below are retained for
-> provenance.
+> contracts. Earlier historical 2026-12-21/22 bring-up sections below are
+> retained for provenance.
 
 This opt-in build stages the saved GHRD Platform Designer system and Quartus
 project into `build/ghrd/`. It does not program the FPGA or write an SD card.
@@ -120,9 +130,10 @@ files, generates the system and compiles the Quartus project. The toolchain
 must be installed locally; the baseline does not require the external GHRD
 directory. Platform Designer component metadata and the wrapper for the
 Spade core are staged under
-`platform/ghrd/ip/ingrid_spade_core/`; the HPS bring-up register component is
-staged under `platform/ghrd/ip/ingrid_bringup/`; the Swim-generated
-`build/spade.sv` is transformed into `build/spade.quartus.sv` and staged into
+`platform/ghrd/ip/ingrid_spade_core/`; the HPS bring-up, mailbox, UART,
+CLINT, and cache/DDR control components are staged under
+`platform/ghrd/ip/ingrid_{bringup,mailbox,uart,clint,cache_ctrl}/`; the
+Swim-generated `build/spade.sv` is transformed into `build/spade.quartus.sv` and staged into
 `build/ghrd/soc_system/synthesis/submodules/spade.sv` by a dedicated post-QSys
 Ninja edge (`GHRD_STAGE_SPADE`), and `build/sw/bootloader/bootloader.hex` is
 staged by `GHRD_STAGE_INIT_HEX` (both into `submodules/` and the project root
@@ -162,10 +173,11 @@ actually changes (restat keeps it clean when the copy is skipped).
 ## RAM simulation IP (Questa cocotb suite)
 
 The saved system's actual RAM IP — `onchip_memory2_0`
-(altera_avalon_onchip_memory2: 128 KiB dual-port 64-bit M10K, single clock,
-one-cycle reads, OLD_DATA mixed-port read-during-write) — has a dedicated
-opt-in cocotb suite that drives the *generated synthesis module* rather than
-the portable reference RAM of docs/11:
+(`altera_avalon_onchip_memory2`: dual-port 64-bit M10K — **32 KiB** in the
+current split BRAM/DDR3 system, originally 128 KiB during initial bring-up —
+single clock, one-cycle reads, OLD_DATA mixed-port read-during-write) — has a
+dedicated opt-in cocotb suite that drives the *generated synthesis module*
+rather than the portable reference RAM of docs/11:
 
 - DUT wrapper: `sim/ip/ghrd_onchip_ram_sim.sv` (simulation-only; it binds
   `build/ghrd/soc_system/synthesis/submodules/soc_system_onchip_memory2_0.v`,

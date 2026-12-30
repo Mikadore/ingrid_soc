@@ -79,17 +79,12 @@ def _phdr(ptype: int, flags: int, off: int, vaddr: int, size: int, align: int) -
     return struct.pack(_PHDR, ptype, flags, off, vaddr, vaddr, size, size, align)
 
 
-def build_elf(words: list[int], data_size: int = 0x1000) -> bytes:
-    """A minimal static RV64 ELF64: R+X text at 0, RW data at 0x2000.
-
-    File offsets are page-aligned to their vaddrs as the loader requires.
-    Text at vaddr 0 keeps the core's reset PC (0) and the ELF entry point
-    identical, so both executors start at the same instruction.
-    """
-    text = b"".join(w.to_bytes(4, "little") for w in words)
+def build_elf_bytes(text: bytes, data_size: int = 0x1000) -> bytes:
+    """A minimal static RV64 ELF64 from raw instruction bytes (supports 16-bit RV64C)."""
     phnum = 2
     text_off = _PAGE  # first page holds headers only
-    data_off = 2 * _PAGE
+    text_pages = max(1, (len(text) + _PAGE - 1) // _PAGE)
+    data_off = text_off + text_pages * _PAGE
     ehdr = struct.pack(
         _EHDR,
         b"\x7fELF\x02\x01\x01" + b"\0" * 9,
@@ -98,11 +93,17 @@ def build_elf(words: list[int], data_size: int = 0x1000) -> bytes:
         64, 0, 0,           # phoff, shoff, flags
         64, 56, phnum, 0, 0, 0,
     )
-    phdrs = _phdr(1, 0b101, text_off, _TEXT_VADDR, len(text), 4) + \
+    phdrs = _phdr(1, 0b101, text_off, _TEXT_VADDR, len(text), 2) + \
         _phdr(1, 0b110, data_off, _DATA_VADDR, data_size, 8)
     padding1 = b"\0" * (text_off - len(ehdr) - len(phdrs))
     padding2 = b"\0" * (data_off - text_off - len(text))
     return ehdr + phdrs + padding1 + text + padding2 + b"\0" * data_size
+
+
+def build_elf(words: list[int], data_size: int = 0x1000) -> bytes:
+    """A minimal static RV64 ELF64: R+X text at 0, RW data at 0x2000."""
+    text = b"".join(w.to_bytes(4, "little") for w in words)
+    return build_elf_bytes(text, data_size=data_size)
 
 
 _REG_RE = re.compile(r"x(\d+)/\S+\s+([0-9a-f]{16})")
@@ -129,24 +130,25 @@ def _parse_dumps(log_text: str) -> list[tuple[int, list[int]]]:
     return dumps
 
 
-def run_reference(words: list[int], first_dump_pc: int) -> list[int]:
-    """Execute `words` under QEMU and return x0..x31 after the program body.
-
-    The state after the body is the CPU dump logged immediately before the
-    first epilogue dump-store executes (see the module docstring).
-    """
+def run_reference_bytes(
+    text: bytes,
+    first_dump_pc: int,
+    *,
+    cpu: str = "rv64,c=true,zbb=true,a=true",
+) -> list[int]:
+    """Execute raw instruction bytes (16/32-bit mixed) under QEMU and return x0..x31."""
     usable, reason = qemu_available()
     if not usable:
         raise RuntimeError(f"QEMU reference unavailable: {reason}")
 
     with tempfile.TemporaryDirectory(prefix="spade-ref-") as tmp:
         image = Path(tmp) / "program"
-        image.write_bytes(build_elf(words))
+        image.write_bytes(build_elf_bytes(text))
         image.chmod(0o755)
         log = Path(tmp) / "cpu.log"
         env = dict(os.environ, QEMU_ONE_INSN_PER_TB="on")
         proc = subprocess.run(
-            [QEMU, "-d", "cpu,nochain", "-D", str(log), str(image)],
+            [QEMU, "-cpu", cpu, "-d", "cpu,nochain", "-D", str(log), str(image)],
             capture_output=True, text=True, timeout=120, env=env,
         )
         if proc.returncode != 0:
@@ -162,3 +164,9 @@ def run_reference(words: list[int], first_dump_pc: int) -> list[int]:
         raise RuntimeError(
             f"no CPU dump at pc {first_dump_pc:#x} ({len(dumps)} dumps logged{last})"
         )
+
+
+def run_reference(words: list[int], first_dump_pc: int) -> list[int]:
+    """Execute `words` under QEMU and return x0..x31 after the program body."""
+    text = b"".join(w.to_bytes(4, "little") for w in words)
+    return run_reference_bytes(text, first_dump_pc)

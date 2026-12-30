@@ -1,0 +1,198 @@
+// Combinational RV64 Zbb (Basic Bit-Manipulation) execution unit covering all
+// 24 architectural RV64 Zbb instructions (PR #72 Decision D):
+//   andn, orn, xnor,
+//   clz, clzw, ctz, ctzw, cpop, cpopw,
+//   max, maxu, min, minu,
+//   sext.b, sext.h, zext.h,
+//   rol, rolw, ror, rorw, rori, roriw,
+//   orc.b, rev8.
+//
+// Evaluated in parallel with ingrid_alu in the Compute state on registered
+// operands (prepared.a = rs1, prepared.b = rs2 or shamt).
+
+use ingrid_spade::common::BitManipOp;
+
+fn sext_w64(x: uint<32>) -> uint<64> {
+    sext(x.as_int()).as_uint()
+}
+
+fn clz32(x: uint<32>) -> uint<6> {
+    if x == 0u32 {
+        32u6
+    } else {
+        let hi16: uint<16> = trunc(x >> 16);
+        let (n16, v16): (uint<6>, uint<16>) = if hi16 == 0u16 { (16u6, trunc(x)) } else { (0u6, hi16) };
+        let hi8: uint<8> = trunc(v16 >> 8);
+        let (n8, v8): (uint<6>, uint<8>) = if hi8 == 0u8 { (trunc(n16 + 8u6), trunc(v16)) } else { (n16, hi8) };
+        let hi4: uint<4> = trunc(v8 >> 4);
+        let (n4, v4): (uint<6>, uint<4>) = if hi4 == 0u4 { (trunc(n8 + 4u6), trunc(v8)) } else { (n8, hi4) };
+        let hi2: uint<2> = trunc(v4 >> 2);
+        let (n2, v2): (uint<6>, uint<2>) = if hi2 == 0u2 { (trunc(n4 + 2u6), trunc(v4)) } else { (n4, hi2) };
+        if (v2 & 2u2) == 0u2 { trunc(n2 + 1u6) } else { n2 }
+    }
+}
+
+fn clz64(x: uint<64>) -> uint<7> {
+    if x == 0u64 {
+        64u7
+    } else {
+        let hi32: uint<32> = trunc(x >> 32);
+        if hi32 == 0u32 {
+            let lo_cnt: uint<7> = zext(clz32(trunc(x)));
+            trunc(32u7 + lo_cnt)
+        } else {
+            zext(clz32(hi32))
+        }
+    }
+}
+
+fn ctz32(x: uint<32>) -> uint<6> {
+    if x == 0u32 {
+        32u6
+    } else {
+        let lo16: uint<16> = trunc(x);
+        let (n16, v16): (uint<6>, uint<16>) = if lo16 == 0u16 { (16u6, trunc(x >> 16)) } else { (0u6, lo16) };
+        let lo8: uint<8> = trunc(v16);
+        let (n8, v8): (uint<6>, uint<8>) = if lo8 == 0u8 { (trunc(n16 + 8u6), trunc(v16 >> 8)) } else { (n16, lo8) };
+        let lo4: uint<4> = trunc(v8);
+        let (n4, v4): (uint<6>, uint<4>) = if lo4 == 0u4 { (trunc(n8 + 4u6), trunc(v8 >> 4)) } else { (n8, lo4) };
+        let lo2: uint<2> = trunc(v4);
+        let (n2, v2): (uint<6>, uint<2>) = if lo2 == 0u2 { (trunc(n4 + 2u6), trunc(v4 >> 2)) } else { (n4, lo2) };
+        if (v2 & 1u2) == 0u2 { trunc(n2 + 1u6) } else { n2 }
+    }
+}
+
+fn ctz64(x: uint<64>) -> uint<7> {
+    if x == 0u64 {
+        64u7
+    } else {
+        let lo32: uint<32> = trunc(x);
+        if lo32 == 0u32 {
+            let hi_cnt: uint<7> = zext(ctz32(trunc(x >> 32)));
+            trunc(32u7 + hi_cnt)
+        } else {
+            zext(ctz32(lo32))
+        }
+    }
+}
+
+fn cpop8(x: uint<8>) -> uint<4> {
+    let x0: uint<1> = trunc(x);
+    let x1: uint<1> = trunc(x >> 1);
+    let x2: uint<1> = trunc(x >> 2);
+    let x3: uint<1> = trunc(x >> 3);
+    let x4: uint<1> = trunc(x >> 4);
+    let x5: uint<1> = trunc(x >> 5);
+    let x6: uint<1> = trunc(x >> 6);
+    let x7: uint<1> = trunc(x >> 7);
+    let b0: uint<2> = x0 + x1;
+    let b1: uint<2> = x2 + x3;
+    let b2: uint<2> = x4 + x5;
+    let b3: uint<2> = x6 + x7;
+    let q0: uint<3> = b0 + b1;
+    let q1: uint<3> = b2 + b3;
+    q0 + q1
+}
+
+fn cpop32(x: uint<32>) -> uint<6> {
+    let p0: uint<5> = cpop8(trunc(x)) + cpop8(trunc(x >> 8));
+    let p1: uint<5> = cpop8(trunc(x >> 16)) + cpop8(trunc(x >> 24));
+    p0 + p1
+}
+
+fn cpop64(x: uint<64>) -> uint<7> {
+    let lo: uint<6> = cpop32(trunc(x));
+    let hi: uint<6> = cpop32(trunc(x >> 32));
+    lo + hi
+}
+
+fn orc_byte(b: uint<8>) -> uint<8> {
+    if b != 0u8 { 0xFFu8 } else { 0x00u8 }
+}
+
+fn orcb64(x: uint<64>) -> uint<64> {
+    let b0 = orc_byte(trunc(x));
+    let b1 = orc_byte(trunc(x >> 8));
+    let b2 = orc_byte(trunc(x >> 16));
+    let b3 = orc_byte(trunc(x >> 24));
+    let b4 = orc_byte(trunc(x >> 32));
+    let b5 = orc_byte(trunc(x >> 40));
+    let b6 = orc_byte(trunc(x >> 48));
+    let b7 = orc_byte(trunc(x >> 56));
+    concat(concat(concat(b7, b6), concat(b5, b4)), concat(concat(b3, b2), concat(b1, b0)))
+}
+
+fn rev8_64(x: uint<64>) -> uint<64> {
+    let b0: uint<8> = trunc(x);
+    let b1: uint<8> = trunc(x >> 8);
+    let b2: uint<8> = trunc(x >> 16);
+    let b3: uint<8> = trunc(x >> 24);
+    let b4: uint<8> = trunc(x >> 32);
+    let b5: uint<8> = trunc(x >> 40);
+    let b6: uint<8> = trunc(x >> 48);
+    let b7: uint<8> = trunc(x >> 56);
+    concat(concat(concat(b0, b1), concat(b2, b3)), concat(concat(b4, b5), concat(b6, b7)))
+}
+
+pub entity ingrid_bitmanip(
+    op: BitManipOp,
+    a: uint<64>,
+    b: uint<64>,
+) -> uint<64> {
+    let a_w: uint<32> = trunc(a);
+    let sh6: uint<6> = trunc(b);
+    let sh5: uint<5> = trunc(b);
+    let sh6_7: uint<7> = zext(sh6);
+    let inv_sh6_wide: uint<7> = trunc(64u7 - sh6_7);
+    let inv_sh6: uint<6> = trunc(inv_sh6_wide);
+    let sh5_6: uint<6> = zext(sh5);
+    let inv_sh5_wide: uint<6> = trunc(32u6 - sh5_6);
+    let inv_sh5: uint<5> = trunc(inv_sh5_wide);
+
+    let rol64 = if sh6 == 0u6 { a } else { (a << zext(sh6)) | (a >> zext(inv_sh6)) };
+    let ror64 = if sh6 == 0u6 { a } else { (a >> zext(sh6)) | (a << zext(inv_sh6)) };
+    let rol32: uint<32> = if sh5 == 0u5 { a_w } else { (a_w << zext(sh5)) | (a_w >> zext(inv_sh5)) };
+    let ror32: uint<32> = if sh5 == 0u5 { a_w } else { (a_w >> zext(sh5)) | (a_w << zext(inv_sh5)) };
+
+    let a_b: uint<8> = trunc(a);
+    let a_h: uint<16> = trunc(a);
+
+    match op {
+        BitManipOp::ANDN => a & (b ^ 0xFFFFFFFFFFFFFFFFu64),
+        BitManipOp::ORN => a | (b ^ 0xFFFFFFFFFFFFFFFFu64),
+        BitManipOp::XNOR => (a ^ b) ^ 0xFFFFFFFFFFFFFFFFu64,
+        BitManipOp::CLZ => zext(clz64(a)),
+        BitManipOp::CLZW => zext(clz32(a_w)),
+        BitManipOp::CTZ => zext(ctz64(a)),
+        BitManipOp::CTZW => zext(ctz32(a_w)),
+        BitManipOp::CPOP => zext(cpop64(a)),
+        BitManipOp::CPOPW => zext(cpop32(a_w)),
+        BitManipOp::MAX => if a.as_int() >= b.as_int() { a } else { b },
+        BitManipOp::MAXU => if a >= b { a } else { b },
+        BitManipOp::MIN => if a.as_int() < b.as_int() { a } else { b },
+        BitManipOp::MINU => if a < b { a } else { b },
+        BitManipOp::SEXTB => sext(a_b.as_int()).as_uint(),
+        BitManipOp::SEXTH => sext(a_h.as_int()).as_uint(),
+        BitManipOp::ZEXTH => zext(a_h),
+        BitManipOp::ROL => rol64,
+        BitManipOp::ROLW => sext_w64(rol32),
+        BitManipOp::ROR => ror64,
+        BitManipOp::RORW => sext_w64(ror32),
+        BitManipOp::RORI => ror64,
+        BitManipOp::RORIW => sext_w64(ror32),
+        BitManipOp::ORCB => orcb64(a),
+        BitManipOp::REV8 => rev8_64(a),
+        BitManipOp::None => 0u64,
+    }
+}
+
+// Flattened unit-test top for the RV64 Zbb bit-manipulation unit.
+#[no_mangle(all)]
+entity ingrid_spade_bitmanip_dut(
+    op: BitManipOp,
+    a: uint<64>,
+    b: uint<64>,
+    result: inv uint<64>,
+) {
+    set result = inst ingrid_bitmanip(op:, a:, b:);
+}

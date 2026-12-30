@@ -20,7 +20,7 @@ pub use backend::{
     SimWaitClock,
 };
 pub use protocol::{
-    RequestHeader, ResponseHeader, SimCallError, SimClient, SimIrqSnapshot, SimOpcode,
-    SimPingInfo, SimSpace, SimStatus, MAX_IPC_PAYLOAD_LEN, REQUEST_HEADER_LEN,
-    RESPONSE_HEADER_LEN, SIM_MAGIC, SIM_PROTOCOL_VERSION,
+    RequestHeader, ResponseHeader, SimCallError, SimClient, SimDdrConfig, SimDdrStats,
+    SimIrqSnapshot, SimOpcode, SimPingInfo, SimSpace, SimStatus, MAX_IPC_PAYLOAD_LEN,
+    REQUEST_HEADER_LEN, RESPONSE_HEADER_LEN, SIM_MAGIC, SIM_PROTOCOL_VERSION,
 };

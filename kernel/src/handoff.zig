@@ -116,4 +116,19 @@ test "validate rejects bad magic, non-accepted state, and out-of-bounds image" {
     bad = base_rec;
     bad.mailbox_base = 0;
     try std.testing.expectError(error.BadMailboxBase, validate(bad));
+
+    // Reject legacy BRAM-range base and sign-extended 64-bit DDR addresses.
+    bad = base_rec;
+    bad.img_base = 0x8000;
+    bad.entry_pc = 0x8000;
+    try std.testing.expectError(error.BadImageRange, validate(bad));
+
+    bad = base_rec;
+    bad.img_base = 0xFFFF_FFFF_8000_0000;
+    bad.entry_pc = 0xFFFF_FFFF_8000_0000;
+    try std.testing.expectError(error.BadImageRange, validate(bad));
+
+    bad = base_rec;
+    bad.entry_pc = 0xFFFF_FFFF_8000_0000;
+    try std.testing.expectError(error.BadEntryPc, validate(bad));
 }

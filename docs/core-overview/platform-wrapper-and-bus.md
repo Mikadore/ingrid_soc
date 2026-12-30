@@ -1,8 +1,8 @@
 # Platform Designer Integration, CDC, and SoC Peripherals
 
-**Sources:** `platform/ghrd/ip/ingrid_spade_core/`, `platform/ghrd/ip/ingrid_bringup/`, `platform/ghrd/ip/ingrid_mailbox/`, `platform/ghrd/ip/ingrid_uart/`, `platform/ghrd/ip/ingrid_clint/`, `platform/ghrd/soc_system.qsys`, `platform/ghrd/DE10_NANO_SOC_GHRD.sdc`, `platform/ghrd/DE10_NANO_SoC_GHRD.v`, `build.py`, `src/avalon_mm.spade`
+**Sources:** `platform/ghrd/ip/ingrid_spade_core/`, `platform/ghrd/ip/ingrid_bringup/`, `platform/ghrd/ip/ingrid_mailbox/`, `platform/ghrd/ip/ingrid_uart/`, `platform/ghrd/ip/ingrid_clint/`, `platform/ghrd/ip/ingrid_cache_ctrl/`, `platform/ghrd/soc_system.qsys`, `platform/ghrd/DE10_NANO_SOC_GHRD.sdc`, `platform/ghrd/DE10_NANO_SoC_GHRD.v`, `build.py`, `src/avalon_mm.spade`, `src/cache_seam.spade`
 
-This page documents how `ingrid_spade_core` (`build/spade.sv`) is wrapped as a Platform Designer (QSys) component and connected to clocks, resets, shared BRAM, and custom SoC peripherals in the DE10-Nano GHRD.
+This page documents how `ingrid_spade_core` and `ingrid_cache_seam` (`build/spade.sv`) are wrapped as Platform Designer (QSys) components and connected to clocks, resets, 32 KiB shared BRAM, direct 256-bit 64 MiB DDR3 (`f2h_sdram0`), and custom SoC peripherals in the DE10-Nano GHRD.
 
 ---
 
@@ -18,27 +18,35 @@ The Swim-generated `build/spade.quartus.sv` is compiled ahead of `ingrid_spade_c
 |---|---|---|---|---|
 | `clk` | `clock end` | `clk` In 1 | — | `core_pll.outclk0` (50 MHz default, configured via `build.py`) |
 | `reset` | `reset sink` | `rst` In 1 | `clk` (`synchronousEdges DEASSERT`) | `core_reset_controller.reset_out` |
-| `avm` | `avalon start` | `address[31:0]`, `read`, `write`, `writedata[63:0]`, `byteenable[7:0]`, `waitrequest`, `readdata[63:0]`, `readdatavalid` | `clk` / `reset` | 64-bit SYMBOLS master (`readLatency=0`, `maximumPendingReadTransactions=1`) |
+| `avm` | `avalon start` | `address[31:0]`, `read`, `write`, `writedata[63:0]`, `byteenable[7:0]`, `waitrequest`, `readdata[63:0]`, `readdatavalid` | `clk` / `reset` | 64-bit SYMBOLS low-bus master (`readLatency=0`, `maximumPendingReadTransactions=1`) for BRAM `0x0..0x7FFF` and MMIO `0x20000..0x203FF` |
+| `avm_ddr` | `avalon start` | `address[26:0]`, `burstcount[7:0]` (`8'd1`), `read`, `write`, `writedata[255:0]`, `byteenable[31:0]`, `waitrequest`, `readdata[255:0]`, `readdatavalid` | `clk` / `reset` | Direct 1:1 256-bit WORDS master to `hps_0.f2h_sdram0_data`, hardware-bounded to `27'h180_0000..27'h19F_FFFF` (phys `0x3000_0000..0x33FF_FFFF`) |
 | `control` | `conduit end` | `core_release` In 1, `restart_req` In 1, `reset_phase_go` In 1 | — (async from `clk_0`) | HPS run-enable/release, warm-restart drain request, and synchronized reset-phase release from `ingrid_bringup.control` |
-| `status` | `conduit end` | `halt` Out 1, `halt_reason[2:0]` Out 3, `halt_pc[63:0]` Out 64, `core_released` Out 1, `drain_ack` Out 1, `reset_ack` Out 1, `drain_stage_gray[2:0]` Out 3 | — | Latched legacy halt snapshot, `core_released`, quiesce/barrier completion ack, peripheral reset-flush ack, and Gray-coded stage to `ingrid_bringup.status` |
+| `status` | `conduit end` | `halt` Out 1, `halt_reason[2:0]` Out 3, `halt_pc[63:0]` Out 64, `core_released` Out 1, `drain_ack` Out 1, `reset_ack` Out 1, `drain_stage_gray[3:0]` Out 4 | — | Latched legacy halt snapshot, `core_released`, quiesce/barrier completion ack, peripheral reset-flush ack, and 4-bit Gray-coded stage (`0..10`) to `ingrid_bringup.status` |
 | `uart_soft_reset` | `conduit end` | `uart_soft_rst` Out 1 | `clk` / `reset` | Synchronous active-high soft reset (driven from registered `periph_soft_rst`) wired 1-to-1 to `ingrid_uart.soft_reset` |
 | `clint_soft_reset` | `conduit end` | `clint_soft_rst` Out 1 | `clk` / `reset` | Synchronous active-high soft reset (driven from registered `periph_soft_rst`) wired 1-to-1 to `ingrid_clint.soft_reset` |
+| `cache_ctrl_soft_reset` | `conduit end` | `cache_ctrl_soft_rst` Out 1 | `clk` / `reset` | Synchronous active-high soft reset (driven from registered `periph_soft_rst`) wired 1-to-1 to `ingrid_cache_ctrl.soft_reset` |
+| `maint` | `conduit end` | `maint_drain_req`, `maint_drain_force`, `maint_inval_req` In 1; `maint_ack`, `maint_busy`, `maint_err_timeout`, `ddr_dirty`, `dirty_bank_mask[7:0]`, `err_protocol_pulse`, `err_unmapped_pulse` Out | `clk` / `reset` | Maintenance and diagnostic conduit wired 1-to-1 to `ingrid_cache_ctrl` |
 | `irq_external` | `interrupt start` | `irq_external[1:0]` In 2 (`INDIVIDUAL_REQUESTS`) | `clk` / `reset` | Bit 0 = `mailbox_irq_crosser.sender`, Bit 1 = `ingrid_uart.irq_sender` |
 | `irq_software` | `conduit end` | `irq_software` In 1 | `clk` / `reset` | Direct `core_pll` conduit from `ingrid_clint.irq_software` |
 | `irq_timer` | `conduit end` | `irq_timer` In 1 | `clk` / `reset` | Direct `core_pll` conduit from `ingrid_clint.irq_timer` |
 | `debug` | `conduit end` | `dbg_addr[4:0]` In 5, `dbg_value[63:0]` Out 64 | `clk` / `reset` | Asynchronous architectural register observation |
 
-### Internal Wrapper Logic (Release, Quiesce, and Write-Commit Barrier Shim)
+### Internal Wrapper Logic (Address Isolation, DDR Bank Ordering, and Warm-Restart Shim)
 
-1. **Synchronized release & warm-restart FSM (`clk_0` ↔ `core_pll`):** `core_release`, `restart_req`, and `reset_phase_go` pass through preserved synchronizer flip-flops (`SYNCHRONIZER_IDENTIFICATION FORCED`, `PRESERVE_REGISTER ON`; 3-FF depth on `reset_phase_go` + hold cycle so `mailbox_irq_crosser` flushes completely). After FPGA configuration, the wrapper holds the core in `C_HELD` (`core_soft_rst = 1`, bus gated) until HPS writes `CONTROL.CORE_RELEASE = 1`.
-2. **Avalon-MM quiesce & 4-slave write-commit barrier protocol:** Because `ingrid_spade_core.avm` has `USE_WRITERESPONSE = 0`, posted writes accepted on `core_pll` can still be in flight across the independent QSys `altera_avalon_st_handshake_clock_crosser` instances for `onchip_memory2_0.s2` and `ingrid_mailbox.s0`. Resetting only one side of those crossers corrupts toggle parity and injects phantom/stale tokens (`sim/test/test_ghrd_clock_crosser_reset.py`), while resetting both sides would disrupt shared BRAM and HPS access. Instead, `mm_interconnect_0` is **never reset** during a warm restart. When `restart_req_sync` asserts (from either `C_RUN` or `C_HELD`), the wrapper:
-   - finishes any in-flight core Avalon command while preserving 100% Avalon command stability (`address`/`read`/`write`/`writedata`/`byteenable` held unchanged while `avm_waitrequest == 1`) (`C_QUIESCE_CMD`);
-   - latches `bus_gated = 1` (stalling any new core command with `core_avm_waitrequest = 1`) and waits for any outstanding core read response (`C_WAIT_CORE_RD`) while keeping the core un-reset;
-   - issues **4 sequential side-effect-free barrier reads** using derived addresses from `ingrid_bringup_map_pkg` — BRAM `0x0000_0000`, Mailbox `ID` `0x0002_0000`, UART `STATUS` `0x0002_0108` (never stalls even when TX FIFO is full), and CLINT `MSIP` `0x0002_0200` — proving every prior posted write through each slave's FIFO/clock-crosser has committed and drained;
-   - only **after** all 4 barrier reads complete, transitions to `C_HOLD_RESET`, asserts `core_soft_rst <= 1` and `periph_soft_rst <= 1` (resetting the core, `ingrid_uart`, and `ingrid_clint`; a timeout during any earlier barrier stage therefore leaves the core un-reset), clears the legacy halt snapshot, and raises `drain_ack = 1` (publishing Gray-coded `drain_stage_gray[2:0]` throughout);
+1. **Pre-interconnect address split & unmapped isolation:** Decodes `core_avm_address[31:0]` using generated constants from `ingrid_cache_ctrl_map_pkg`:
+   - `0x8000_0000..0x83FF_FFFF` (64 MiB DDR) → Spade `ingrid_cache_seam` (instantiated on `core_pll` with **hard `rst` only** — never reset during warm restart) → direct 256-bit `avm_ddr` with hardwired word prefix `6'b001100` (`27'h180_0000..27'h19F_FFFF`, physical `0x3000_0000..0x33FF_FFFF`) and `burstcount = 8'd1`.
+   - Valid low-bus windows (BRAM `0x0..0x7FFF`, mailbox `0x20000..0x200FF`, UART `0x20100..0x201FF`, CLINT `0x20200..0x202FF`, `ingrid_cache_ctrl` `0x20300..0x203FF`) → `avm` (`mm_interconnect_0`).
+   - Any other 32-bit address → intercepted locally (read returns `0` immediately, write dropped, `err_unmapped_pulse` latches sticky `CACHE_CTRL.STATUS.ERR_UNMAPPED`; zero transactions reach `avm` or `avm_ddr`).
+2. **Cyclone V `dirty_bank_mask[7:0]` automatic ordering:** Tracks accepted DDR writes by Cyclone V SDRAM bank (`seam_ddr_address[14:12]`). Before forwarding any core write to HPS-visible BRAM (`0x0..0x7FFF`) or `ingrid_mailbox` (`0x20000..0x200FF`) while `dirty_bank_mask_q != 0`, the wrapper holds `core_avm_waitrequest = 1` and executes Platform DDR Drain (`seam.drain_req/ack` + 1-beat 256-bit readback per dirty bank at `0x3000_0000 + (b << 12)`), guaranteeing SDRAM visibility across banks before the low-bus notification commits. The same drain path services `ingrid_cache_ctrl` `CMD.DRAIN` / `CMD.DRAIN_FORCE` / `CMD.INVAL_ALL` in both `C_HELD` and `C_RUN`. See [DDR3 Main Memory & Spade Cache Seam](../features/ddr3-and-cache-seam.md).
+3. **Synchronized release & warm-restart FSM (`clk_0` ↔ `core_pll`):** `core_release`, `restart_req`, and `reset_phase_go` pass through preserved synchronizer flip-flops (`SYNCHRONIZER_IDENTIFICATION FORCED`, `PRESERVE_REGISTER ON`; 3-FF depth on `reset_phase_go` + hold cycle so `mailbox_irq_crosser` flushes completely). After FPGA configuration, the wrapper holds the core in `C_HELD` (`core_soft_rst = 1`, bus gated) until HPS writes `CONTROL.CORE_RELEASE = 1`.
+4. **Avalon-MM quiesce, 5-slave low-bus barriers, and DDR drain/inval:** Because `ingrid_spade_core.avm` has `USE_WRITERESPONSE = 0`, `mm_interconnect_0`, `onchip_memory2_0`, and `ingrid_cache_seam` are **never reset** during a warm restart. When `restart_req_sync` asserts (from either `C_RUN` or `C_HELD`), the wrapper:
+   - finishes any in-flight low-bus or DDR Avalon command while preserving 100% Avalon command stability (`C_QUIESCE_CMD`);
+   - latches `bus_gated = 1` and waits for any outstanding low-bus core read response (`C_WAIT_CORE_RD`) while keeping the core un-reset;
+   - issues **5 sequential side-effect-free low-bus barrier reads** using derived addresses from `ingrid_bringup_map_pkg` — BRAM `0x0000_0000`, Mailbox `ID` `0x0002_0000`, UART `STATUS` `0x0002_0108`, CLINT `MSIP` `0x0002_0200`, and Cache Ctrl `ID` `0x0002_0300`;
+   - runs **Platform DDR Drain** (`DRAIN_DDR = 8`: `seam.drain` + per-dirty-bank readbacks) followed by **`seam.inval`** (`INVAL_CACHE = 9`);
+   - only **after** all barriers, DDR drain, and cache invalidation complete, transitions to `C_HOLD_RESET` (`HOLD_RESET = 10`), asserts `core_soft_rst <= 1` and `periph_soft_rst <= 1` (resetting the core, `ingrid_uart`, `ingrid_clint`, and `ingrid_cache_ctrl`), clears the legacy halt snapshot, and raises `drain_ack = 1` (publishing 4-bit Gray-coded `drain_stage_gray[3:0]` throughout);
    - holds reset while `ingrid_bringup` pulses `mbox_soft_rst` on `clk_0`, increments `RESTART_EPOCH`, and raises `reset_phase_go`; after the synchronized flush window, the wrapper drops `periph_soft_rst`, raises `reset_ack`, closes the 4-phase handshake, and enters `C_RUN` (`AUTO_RESUME=1`) or `C_HELD` (`AUTO_RESUME=0`).
-3. **External interrupt OR-reduction:** `wire core_irq_external = |irq_external;` combines bit 0 (mailbox via `mailbox_irq_crosser`) and bit 1 (UART, native `core_pll`) into the core's scalar `irq_external` input. The wrapper performs **no** CDC synchronization on `irq_external`, `irq_software`, or `irq_timer`.
-4. **Coherent legacy halt snapshot:** latches `core_halt`, `core_halt_reason`, and `core_halt_pc` on the first edge where `core_halt` asserts and clears them during warm restart (`C_HOLD_RESET`). Under the M-mode trap architecture, `core_halt` stays `0`, while `core_released` reports core reset release back to `ingrid_bringup`.
+5. **External interrupt OR-reduction & legacy halt snapshot:** `wire core_irq_external = |irq_external;` combines bit 0 (mailbox via `mailbox_irq_crosser`) and bit 1 (UART, native `core_pll`). Legacy `core_halt` stays `0` under the M/U-mode trap architecture, while `core_released` reports core reset release back to `ingrid_bringup`.
 
 ---
 
@@ -75,27 +83,28 @@ Every asynchronous crossing between `FPGA_CLK1_50` (`ingrid_clk50`) and `*core_p
 - `set_max_delay 20.000` (plus `set_false_path -hold`) from `ingrid_clk40` → `*ingrid_bringup*|*capture*` and `*drain_stage_gray_meta*` (bounds multi-bit payload & Gray-coded stage skew well inside one 50 MHz period)
 
 > [!IMPORTANT]
-> **Why `mm_interconnect_0` is never reset on warm restart:** Cocotb simulation of QSys's generated `altera_avalon_st_handshake_clock_crosser` (`sim/test/test_ghrd_clock_crosser_reset.py`) proves that resetting only one side of the `core_pll`↔`clk_0` Avalon-MM clock crosser leaves stale or phantom tokens behind. Repeatable warm core restart therefore leaves `mm_interconnect_0` and `onchip_memory2_0` continuously out of reset, relying on the wrapper's Avalon quiesce + 4-slave sequential write-commit barrier reads to drain every crosser cleanly before resetting the core, `ingrid_uart`, `ingrid_clint`, and `ingrid_mailbox` (`soft_reset`).
+> **Why `mm_interconnect_0` is never reset on warm restart:** Cocotb simulation of QSys's generated `altera_avalon_st_handshake_clock_crosser` (`sim/test/test_ghrd_clock_crosser_reset.py`) proves that resetting only one side of the `core_pll`↔`clk_0` Avalon-MM clock crosser leaves stale or phantom tokens behind. Repeatable warm core restart therefore leaves `mm_interconnect_0`, `onchip_memory2_0`, `ingrid_cache_seam`, and `f2h_sdram0` continuously out of reset, relying on the wrapper's Avalon quiesce + 5-slave low-bus sequential write-commit barrier reads + DDR dirty-bank drain + cache-seam invalidation to drain every path cleanly before resetting the core, `ingrid_uart`, `ingrid_clint`, `ingrid_mailbox`, and `ingrid_cache_ctrl` (`soft_reset`).
 
 ---
 
-## 3. Shared BRAM (`onchip_memory2_0`)
+## 3. Shared BRAM (`onchip_memory2_0`, 32 KiB) & Direct DDR3 (`f2h_sdram0`, 64 MiB)
 
-`onchip_memory2_0` (`altera_avalon_onchip_memory2`) is a **128 KiB** Cyclone V M10K true dual-port RAM configured in `platform/ghrd/soc_system.qsys` with:
+`onchip_memory2_0` (`altera_avalon_onchip_memory2`) is a **32 KiB** Cyclone V M10K true dual-port RAM configured in `platform/ghrd/soc_system.qsys` with:
 
 - `dataWidth = 64`, `dualPort = true`, `singleClockOperation = true` (clocked by 50 MHz `clk_0.clk`, reset by `clk_0.clk_reset`),
 - `slave1Latency = 1`, `slave2Latency = 1`, `readDuringWriteMode = OLD_DATA`,
-- `initMemContent = true`: the Ninja QSys build populates `soc_system_onchip_memory2_0.hex` from the linked Zig bootloader (`build/sw/bootloader/bootloader.bin` via `sw/tools/bin2hex.py --format intel-hex --word-bytes 8`).
+- `initMemContent = true`: the Ninja QSys build populates `soc_system_onchip_memory2_0.hex` from the linked Zig bootloader (`build/sw/bootloader/bootloader.bin` via `sw/tools/bin2hex.py --format intel-hex --word-bytes 8 --pad-words 4096`).
 
-| Port | Master | Address Window | Clock Crossing |
+| Port / Interface | Master | Address Window | Clock Crossing |
 |---|---|---|---|
-| `s1` | `mm_bridge_0.m0` (HPS LW bridge, 32-bit adapted to 64-bit) | LW `0x0002_0000`–`0x0003_FFFF` (HPS physical `0xFF22_0000`–`0xFF23_FFFF`, UIO `ghrd-bram`) | Native 50 MHz |
-| `s2` | `ingrid_spade_core.avm` (64-bit) | Core `0x0000_0000`–`0x0001_FFFF` | QSys 40↔50 MHz Avalon-MM handshake clock crosser |
+| `onchip_memory2_0.s1` | `mm_bridge_0.m0` (HPS LW bridge, 32-bit adapted to 64-bit) | LW `0x0002_0000`–`0x0002_7FFF` (HPS physical `0xFF22_0000`–`0xFF22_7FFF`, UIO `ghrd-bram`) | Native 50 MHz |
+| `onchip_memory2_0.s2` | `ingrid_spade_core.avm` (64-bit) | Core `0x0000_0000`–`0x0000_7FFF` (uncached) | QSys `core_pll`↔`clk_0` Avalon-MM handshake clock crosser |
+| `hps_0.f2h_sdram0_data` | `ingrid_spade_core.avm_ddr` (256-bit WORDS, direct 1:1; `f2sdram_only_master` removed) | Core `0x8000_0000`–`0x83FF_FFFF` ↔ HPS physical `0x3000_0000`–`0x33FF_FFFF` (64 MiB, UIO `ingrid-ddr`) | `f2h_sdram0_clock = core_pll.outclk0` (hard SDRAM controller CDC) |
 
 Memory partitioning (authoritative in `build.py`):
-- **Boot (`0x00000`–`0x03FFF`, 16 KiB):** bootloader image + stack (`BOOT_STACK_TOP = 0x04000`).
-- **Reserved (`0x04000`–`0x07FFF`, 16 KiB):** 64 B `HANDOFF` record at `0x04000`, 64 B `RESULT` area at `0x04040`.
-- **Payload (`0x08000`–`0x1FFFF`, 96 KiB):** HPS-staged soft-core executable images.
+- **BRAM Boot (`0x00000`–`0x03FFF`, 16 KiB):** bootloader image + stack (`BOOT_STACK_TOP = 0x04000`).
+- **BRAM Reserved (`0x04000`–`0x07FFF`, 16 KiB):** 64 B `HANDOFF` (`0x04000`), 64 B `RESULT` (`0x04040`), and 12 KiB bidirectional IPC v2 window (`0x05000`–`0x07FFF`).
+- **DDR3 Payload / Main Memory (`0x8000_0000`–`0x83FF_FFFF`, 64 MiB):** HPS-staged soft-core executable images, Zig kernel image, ~63.9 MiB heap, stack guard, and stack.
 
 ---
 
@@ -136,6 +145,14 @@ Memory partitioning (authoritative in `build.py`):
 - **Registers:** `0x00 MSIP` (RW bit 0, reset `0`), `0x08 MTIME` (RW 64-bit counter incrementing `+1` per `core_pll` tick; byte-enabled writes take priority over `+1`), `0x10 MTIMECMP` (RW 64-bit threshold, reset `0xFFFF_FFFF_FFFF_FFFF`).
 - **IRQs:** Synchronous `core_pll` conduits `irq_software = msip && !rst` and `irq_timer = (mtime >= mtimecmp) && !rst` wired directly to `ingrid_spade_core`. See [Core-Local Interruptor (CLINT)](../features/clint.md).
 
+### E. Dual-Clock Cache & DDR Control (`ingrid_cache_ctrl`)
+
+- **Files:** `platform/ghrd/ip/ingrid_cache_ctrl/ingrid_cache_ctrl.sv`, `ingrid_cache_ctrl_hw.tcl`, `platform/ghrd/ip/ingrid_cache_ctrl/README.md`
+- **Clock / Bus:** Dual-clock slave keeping `mm_bridge_0` single-clock `clk_0` with zero QSys clock crossers:
+  - **Core `s0` (`core_pll`):** 64-bit SYMBOLS, 256 B span at `0x0002_0300`, latency 0.
+  - **HPS `s1` (`clk_0`):** 32-bit SYMBOLS, 256 B span at LW `0x0000_9000` (HPS physical `0xFF20_9000`, 4 KiB UIO page `ingrid-cache`), latency 1, no `waitrequest`.
+- **CDC & Registers:** Internal 4-phase toggle CDC crosses HPS `CMD` (`DRAIN`, `INVAL_ALL`, `DRAIN_FORCE`) and `ERR_CLEAR` into `clk_core`, while an atomic 4-phase 64-bit snapshot bridge returns `STATUS` (`BUSY`, `DRAIN_DONE`, `INVAL_DONE`, `DDR_DIRTY`, `ERR_*`, `DIRTY_BANK_MASK[7:0]`, `MAINT_EPOCH[63:32]`) to `clk_hps` without torn reads. `CAPS` honestly reports `HAS_CACHE_STORAGE = 0` (`0x1A00_0000_050E_0001`). Accepts `soft_reset` from `ingrid_spade_core.cache_ctrl_soft_reset` while keeping `s1` reads live. See [DDR3 Main Memory & Spade Cache Seam](../features/ddr3-and-cache-seam.md) and the generated [Platform Map Reference](../architecture/generated-platform-map.md).
+
 ---
 
 ## 5. Declarative Map Generation and Vertical-Slice Simulation
@@ -152,5 +169,6 @@ Memory partitioning (authoritative in `build.py`):
 - [Avalon-MM Memory Unit](./avalon-memory-unit.md)
 - [Machine CSRs, Exceptions, and Interrupts](./csr-and-traps.md)
 - [HPS-Controlled Boot and Mailbox Handoff](../features/hps-boot-handoff.md)
+- [DDR3 Main Memory & Spade Cache Seam](../features/ddr3-and-cache-seam.md)
 - [Fabric Avalon-MM UART and DE10-Nano Wiring](../features/fabric-uart.md)
 - [Core-Local Interruptor (CLINT)](../features/clint.md)

@@ -4,9 +4,9 @@
 //
 // All multi-byte integers on the wire are little-endian.
 // Request:  32-byte header + optional payload (`width_or_len` bytes for
-//           Opcode::LoadBram and Opcode::UartPushRx only).
+//           Opcode::LoadBram, Opcode::UartPushRx, and Opcode::LoadDdr).
 // Response: 24-byte header + optional payload (`data_len` bytes for
-//           Opcode::UartTakeTx).
+//           Opcode::UartTakeTx and Opcode::ReadDdr).
 #pragma once
 
 #include <array>
@@ -40,6 +40,8 @@ enum class Space : std::uint8_t {
     Bram = 0U,
     Mbox = 1U,
     Bringup = 2U,
+    Ddr = 3U,
+    CacheCtrl = 4U,
 };
 
 enum class Opcode : std::uint8_t {
@@ -59,6 +61,10 @@ enum class Opcode : std::uint8_t {
     UartPushRx = 14U,
     DbgReadReg = 15U,
     Shutdown = 16U,
+    LoadDdr = 17U,
+    ReadDdr = 18U,
+    SetDdrConfig = 19U,
+    GetDdrStats = 20U,
 };
 
 struct RequestHeader {
@@ -92,6 +98,10 @@ struct ResponseHeader {
         return Space::Mbox;
     case static_cast<std::uint32_t>(Space::Bringup):
         return Space::Bringup;
+    case static_cast<std::uint32_t>(Space::Ddr):
+        return Space::Ddr;
+    case static_cast<std::uint32_t>(Space::CacheCtrl):
+        return Space::CacheCtrl;
     default:
         return std::nullopt;
     }
@@ -131,6 +141,14 @@ struct ResponseHeader {
         return Opcode::DbgReadReg;
     case static_cast<std::uint16_t>(Opcode::Shutdown):
         return Opcode::Shutdown;
+    case static_cast<std::uint16_t>(Opcode::LoadDdr):
+        return Opcode::LoadDdr;
+    case static_cast<std::uint16_t>(Opcode::ReadDdr):
+        return Opcode::ReadDdr;
+    case static_cast<std::uint16_t>(Opcode::SetDdrConfig):
+        return Opcode::SetDdrConfig;
+    case static_cast<std::uint16_t>(Opcode::GetDdrStats):
+        return Opcode::GetDdrStats;
     default:
         return std::nullopt;
     }
@@ -206,7 +224,7 @@ decode_request(std::span<const std::uint8_t, kRequestHeaderBytes> buf) noexcept 
 }
 
 [[nodiscard]] constexpr bool opcode_has_request_payload(Opcode opcode) noexcept {
-    return opcode == Opcode::LoadBram || opcode == Opcode::UartPushRx;
+    return opcode == Opcode::LoadBram || opcode == Opcode::UartPushRx || opcode == Opcode::LoadDdr;
 }
 
 } // namespace ingrid_sim

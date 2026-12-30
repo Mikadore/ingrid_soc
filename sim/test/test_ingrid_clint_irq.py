@@ -31,6 +31,7 @@ from sim.test.spade_core_harness import (
     nop,
     r_type,
     s_type,
+    u_type,
     wfi,
 )
 from sim.test.test_ingrid_boot_slice import (
@@ -97,9 +98,10 @@ def _build_program() -> bytes:
     main.append(_addi(LOG_BASE & 0xFFF, 15, 15))
     main.append(_addi(0, 0, 16))
 
-    # mtvec = PAYLOAD_BASE + HANDLER_OFFSET (0x8100)
-    main.append(lui(6, PAYLOAD_BASE >> 12))
-    main.append(_addi(HANDLER_OFFSET, 6, 6))
+    # mtvec = PAYLOAD_BASE + HANDLER_OFFSET (PC-relative auipc avoids RV64 lui sign-extension at 0x8000_0000)
+    mtvec_pc_offset = len(main) * 4
+    main.append(u_type(0, 6, 0x17))  # auipc x6, 0 -> current PC
+    main.append(_addi(HANDLER_OFFSET - mtvec_pc_offset, 6, 6))
     main.append(csrrw(0, 0x305, 6))
 
     # 1. Read MTIME twice and log t0, t1.

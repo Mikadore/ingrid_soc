@@ -31,12 +31,15 @@ Covered (docs/19 sections 3-7):
 
 from __future__ import annotations
 
+from collections import deque
 import json
 import struct
 from pathlib import Path
+from typing import Callable
 
 import cocotb
 from cocotb.triggers import FallingEdge, RisingEdge, Timer
+from cocotb.utils import get_sim_time
 
 from sw.tools.check_rv64i import decode_instruction
 
@@ -73,6 +76,17 @@ UART_BIT_PERIOD_PS = UART_OVERSAMPLE * UART_BAUD_DIVISOR * CORE_CLOCK_PERIOD_PS
 CLINT_BASE = PLATFORM["clint"]["core_base"]
 CLINT_SPAN = PLATFORM["clint"]["core_span"]
 CLINT_REGS = PLATFORM["clint"]["registers"]
+CACHE_CTRL = PLATFORM["cache_ctrl"]
+CACHE_CTRL_BASE = CACHE_CTRL["core_base"]
+CACHE_CTRL_SPAN = CACHE_CTRL["core_span"]
+CACHE_CTRL_REGS = CACHE_CTRL["registers"]
+DDR = PLATFORM["ddr"]
+DDR_CORE_BASE = DDR["core_base"]
+DDR_SIZE = DDR["size"]
+DDR_CORE_END = DDR_CORE_BASE + DDR_SIZE
+DDR_HPS_PHYS_BASE = DDR["hps_phys_base"]
+DDR_F2SDRAM_WORD_BASE = DDR["f2sdram_word_base"]
+DDR_F2SDRAM_WORD_COUNT = DDR_SIZE // 32
 REASONS = PLATFORM["reasons"]
 
 RESULT_NONE = 0
@@ -139,13 +153,16 @@ def _rv64i_blob(words: list[int]) -> bytes:
 
 
 class ByteMemory:
-    """Sparse-friendly flat byte model of the 128 KiB shared RAM."""
+    """Flat byte model of the 32 KiB shared BRAM."""
 
     def __init__(self, size: int = RAM_SIZE):
         self.data = bytearray(size)
 
     def load(self, base: int, blob: bytes) -> None:
         start = base - RAM_BASE
+        assert 0 <= start and start + len(blob) <= len(self.data), (
+            f"BRAM load out of bounds: {base:#x}..{base + len(blob):#x}"
+        )
         self.data[start:start + len(blob)] = blob
 
     def write_word(self, address: int, word: int) -> None:
@@ -167,8 +184,182 @@ class ByteMemory:
                 self.data[base + lane] = (writedata >> (8 * lane)) & 0xFF
 
 
+class DdrMemory:
+    """Sparse 64 MiB byte-addressable DDR3 model (core 0x8000_0000..0x83FF_FFFF)."""
+
+    def __init__(self) -> None:
+        self.lines: dict[int, bytearray] = {}  # keyed by 32-byte aligned offset 0..64MiB
+
+    def _offset(self, core_addr: int, length: int = 1) -> int:
+        offset = core_addr - DDR_CORE_BASE
+        assert 0 <= offset and offset + length <= DDR_SIZE, (
+            f"DDR access out of bounds: {core_addr:#x} (+{length})"
+        )
+        return offset
+
+    def load(self, core_addr: int, blob: bytes) -> None:
+        offset = self._offset(core_addr, len(blob))
+        pos = 0
+        while pos < len(blob):
+            line_off = (offset + pos) & ~0x1F
+            in_line = (offset + pos) & 0x1F
+            chunk = min(32 - in_line, len(blob) - pos)
+            buf = self.lines.setdefault(line_off, bytearray(32))
+            buf[in_line:in_line + chunk] = blob[pos:pos + chunk]
+            pos += chunk
+
+    def fill(self, core_addr: int, length: int, byte_val: int) -> None:
+        if length <= 0:
+            return
+        self.load(core_addr, bytes([byte_val & 0xFF]) * length)
+
+    def read_word64(self, core_addr: int) -> int:
+        offset = self._offset(core_addr, 8)
+        assert (offset & 0x7) == 0, f"unaligned DDR read64 {core_addr:#x}"
+        buf = self.lines.get(offset & ~0x1F)
+        if buf is None:
+            return 0
+        in_line = offset & 0x1F
+        return int.from_bytes(buf[in_line:in_line + 8], "little")
+
+    def write_word(self, core_addr: int, word: int) -> None:
+        self.load(core_addr, (word & 0xFFFF_FFFF_FFFF_FFFF).to_bytes(8, "little"))
+
+    def xor_byte(self, core_addr: int, mask: int) -> None:
+        offset = self._offset(core_addr, 1)
+        buf = self.lines.setdefault(offset & ~0x1F, bytearray(32))
+        buf[offset & 0x1F] ^= mask & 0xFF
+
+    def read_line_by_word_addr(self, word_addr: int) -> int:
+        assert DDR_F2SDRAM_WORD_BASE <= word_addr < DDR_F2SDRAM_WORD_BASE + DDR_F2SDRAM_WORD_COUNT, (
+            f"f2h_sdram0 read outside 64 MiB carveout: word_addr={word_addr:#x}"
+        )
+        line_off = (word_addr - DDR_F2SDRAM_WORD_BASE) << 5
+        buf = self.lines.get(line_off)
+        return 0 if buf is None else int.from_bytes(buf, "little")
+
+    def write_line_by_word_addr(self, word_addr: int, data: int, be: int) -> None:
+        assert DDR_F2SDRAM_WORD_BASE <= word_addr < DDR_F2SDRAM_WORD_BASE + DDR_F2SDRAM_WORD_COUNT, (
+            f"f2h_sdram0 write outside 64 MiB carveout: word_addr={word_addr:#x}"
+        )
+        line_off = (word_addr - DDR_F2SDRAM_WORD_BASE) << 5
+        buf = self.lines.setdefault(line_off, bytearray(32))
+        raw = data.to_bytes(32, "little")
+        for idx in range(32):
+            if (be >> idx) & 1:
+                buf[idx] = raw[idx]
+
+
+class DdrResponder:
+    """256-bit WORDS-addressed f2h_sdram0 responder with bounds & stability checks."""
+
+    def __init__(
+        self,
+        dut,
+        ddr: DdrMemory,
+        *,
+        wait_fn: Callable[[str, int], int] | None = None,
+        latency_fn: Callable[[int], int] | None = None,
+    ) -> None:
+        self.dut = dut
+        self.ddr = ddr
+        self.wait_fn = wait_fn or (lambda _kind, _word_addr: 0)
+        self.latency_fn = latency_fn or (lambda _word_addr: 1)
+        self.force_waitrequest = False
+        self.hold_readdatavalid = False
+        self.trace: list[tuple[int, str, int, int, int, int]] = []
+        self.read_count = 0
+        self.write_count = 0
+        dut.avm_ddr_waitrequest.value = 0
+        dut.avm_ddr_readdata.value = 0
+        dut.avm_ddr_readdatavalid.value = 0
+        self.task = cocotb.start_soon(self.run())
+
+    async def run(self) -> None:
+        d = self.dut
+        stall_remaining: int | None = None
+        stalled_cmd: tuple[int, int, int, int, int, int] | None = None
+        pending_reads: deque[list[int]] = deque()
+        while True:
+            await Timer(1, unit="ns")
+            rst = _known_int(d.base_reset.value)
+            if rst is None or rst == 1:
+                stall_remaining = None
+                stalled_cmd = None
+                pending_reads.clear()
+                d.avm_ddr_waitrequest.value = 0
+                d.avm_ddr_readdatavalid.value = 0
+                d.avm_ddr_readdata.value = 0
+                await RisingEdge(d.clk40)
+                continue
+
+            rd = _known_int(d.avm_ddr_read.value) or 0
+            wr = _known_int(d.avm_ddr_write.value) or 0
+            addr = _known_int(d.avm_ddr_address.value) or 0
+            burst = _known_int(d.avm_ddr_burstcount.value) or 0
+            wdata = _known_int(d.avm_ddr_writedata.value) or 0
+            be = _known_int(d.avm_ddr_byteenable.value) or 0
+            assert not (rd and wr), "avm_ddr asserted read and write together"
+
+            rdv_out = 0
+            rdata_out = 0
+            if pending_reads and not self.hold_readdatavalid:
+                pending_reads[0][0] -= 1
+                if pending_reads[0][0] <= 0:
+                    _, rdata_out = pending_reads.popleft()
+                    rdv_out = 1
+
+            if rd or wr:
+                assert burst == 1, f"avm_ddr_burstcount={burst} != 1"
+                assert (
+                    DDR_F2SDRAM_WORD_BASE
+                    <= addr
+                    < DDR_F2SDRAM_WORD_BASE + DDR_F2SDRAM_WORD_COUNT
+                ), f"avm_ddr_address={addr:#x} escaped 64 MiB carveout!"
+                sig = (rd, wr, addr, burst, wdata, be)
+                if stalled_cmd is not None:
+                    assert sig == stalled_cmd, (
+                        f"avm_ddr Avalon stability violation: prev={stalled_cmd} now={sig}"
+                    )
+                else:
+                    stall_remaining = max(0, int(self.wait_fn("read" if rd else "write", addr)))
+                assert stall_remaining is not None
+                if self.force_waitrequest or stall_remaining > 0:
+                    d.avm_ddr_waitrequest.value = 1
+                    stalled_cmd = sig
+                    if stall_remaining > 0:
+                        stall_remaining -= 1
+                else:
+                    d.avm_ddr_waitrequest.value = 0
+                    stalled_cmd = None
+                    stall_remaining = None
+                    now_ns = int(get_sim_time("ns"))
+                    phys_byte = addr << 5
+                    if wr:
+                        self.ddr.write_line_by_word_addr(addr, wdata, be)
+                        self.write_count += 1
+                        self.trace.append((now_ns, "write", addr, phys_byte, be, wdata))
+                    else:
+                        line_val = self.ddr.read_line_by_word_addr(addr)
+                        self.read_count += 1
+                        self.trace.append((now_ns, "read", addr, phys_byte, be, 0))
+                        lat = max(0, int(self.latency_fn(addr)))
+                        if lat == 0 and not self.hold_readdatavalid and rdv_out == 0:
+                            rdv_out = 1
+                            rdata_out = line_val
+                        else:
+                            pending_reads.append([max(1, lat), line_val])
+            else:
+                assert stalled_cmd is None, "stalled avm_ddr command dropped before acceptance"
+                d.avm_ddr_waitrequest.value = 0
+
+            d.avm_ddr_readdatavalid.value = rdv_out
+            d.avm_ddr_readdata.value = rdata_out
+            await RisingEdge(d.clk40)
+
+
 class BootResponder:
-    """Core-domain Avalon model: RAM at 0, mailbox at 0x20000, UART at 0x20100, CLINT at 0x20200."""
+    """Core-domain low-bus Avalon model: 32 KiB BRAM, mailbox, UART, CLINT, cache_ctrl."""
 
     def __init__(self, dut):
         self.dut = dut
@@ -179,9 +370,11 @@ class BootResponder:
         self.mbox_commands = []
         self.uart_commands = []
         self.clint_commands = []
+        self.cache_ctrl_commands = []
         self._mbox_idle()
         self._uart_idle()
         self._clint_idle()
+        self._cache_ctrl_idle()
         cocotb.start_soon(self.run())
 
     def _mbox_idle(self) -> None:
@@ -207,6 +400,40 @@ class BootResponder:
         d.clint_s_write.value = 0
         d.clint_s_writedata.value = 0
         d.clint_s_byteenable.value = 0
+
+    def _cache_ctrl_idle(self) -> None:
+        d = self.dut
+        d.cache_s0_address.value = 0
+        d.cache_s0_read.value = 0
+        d.cache_s0_write.value = 0
+        d.cache_s0_writedata.value = 0
+        d.cache_s0_byteenable.value = 0
+
+    async def _cache_ctrl_transaction(self, address, is_read, is_write, byteenable, writedata):
+        """Bridge one core command to the real 40 MHz ingrid_cache_ctrl.s0 slave."""
+        d = self.dut
+        offset = address - CACHE_CTRL_BASE
+        assert 0 <= offset < CACHE_CTRL_SPAN, f"cache_ctrl command outside window: {address:#x}"
+        assert offset % 8 == 0, f"cache_ctrl command at unaligned offset {offset:#x}"
+        d.cache_s0_address.value = offset
+        d.cache_s0_writedata.value = writedata
+        d.cache_s0_byteenable.value = byteenable
+        d.cache_s0_read.value = 1 if is_read else 0
+        d.cache_s0_write.value = 1 if is_write else 0
+        await Timer(1, unit="ns")
+        d.avm_waitrequest.value = int(d.cache_s0_waitrequest.value)
+        while int(d.cache_s0_waitrequest.value):
+            await RisingEdge(d.clk40)
+            await Timer(1, unit="ns")
+            d.avm_waitrequest.value = int(d.cache_s0_waitrequest.value)
+        read_data = int(d.cache_s0_readdata.value) if is_read else 0
+        await RisingEdge(d.clk40)
+        await FallingEdge(d.clk40)
+        self._cache_ctrl_idle()
+        d.avm_waitrequest.value = 0
+        self.cache_ctrl_commands.append((offset, is_read, is_write, byteenable, writedata))
+        if is_read:
+            self.pending_read = read_data
 
     async def _clint_transaction(self, address, is_read, is_write, byteenable, writedata):
         """Bridge one core command to the real 40 MHz CLINT Avalon slave."""
@@ -336,12 +563,20 @@ class BootResponder:
                     address, read, write, byteenable, writedata
                 )
                 continue
+            if CACHE_CTRL_BASE <= address < CACHE_CTRL_BASE + CACHE_CTRL_SPAN:
+                await self._cache_ctrl_transaction(
+                    address, read, write, byteenable, writedata
+                )
+                continue
+            assert RAM_BASE <= address < RAM_BASE + RAM_SIZE, (
+                f"unmapped/out-of-window address reached low-bus avm: {address:#x}"
+            )
             if read:
                 assert self.pending_read is None, "command issued with a read pending"
                 self.pending_read = self.mem.read_word64(address)
             else:
                 self.mem.write_bytes(address, byteenable, writedata)
-                self.writes.append((address, byteenable, writedata))
+                self.writes.append((int(get_sim_time("ns")), address, byteenable, writedata))
 
 
 class RegisterBus:
@@ -403,8 +638,11 @@ class BootSliceBench:
         dut.dbg_addr.value = 0
         dut.uart_rx.value = 1
         self.responder = BootResponder(dut)
+        self.ddr = DdrMemory()
+        self.ddr_responder = DdrResponder(dut, self.ddr)
         self.bringup = RegisterBus(dut, "bu")
         self.mbox = RegisterBus(dut, "mbox")
+        self.cache_ctrl = RegisterBus(dut, "cache")
         cocotb.start_soon(self._clock_ps(dut.clk50, 10_000, 10_000, 0))
         # Core clock derived from build.py PlatformMapConfig.core_clock_hz;
         # offsets exercise CDC phase relative to the 50 MHz clk_0 domain.
@@ -438,7 +676,7 @@ class BootSliceBench:
 
     def load_images(self, payload_bytes: bytes | None = None) -> None:
         self.responder.mem.load(RAM_BASE, _bootloader_bytes())
-        self.responder.mem.load(
+        self.ddr.load(
             PAYLOAD_BASE,
             _payload_bytes() if payload_bytes is None else payload_bytes,
         )
@@ -552,17 +790,27 @@ class BootSliceBench:
             await Timer(20, unit="ns")
         raise AssertionError("payload result magic never appeared")
 
-    async def submit(self, entry: int, img_base: int, img_len: int, seq: int, cmd: int = CMD_BOOT) -> None:
+    async def submit(
+        self,
+        entry: int,
+        img_base: int,
+        img_len: int,
+        seq: int,
+        cmd: int = CMD_BOOT,
+        *,
+        flags: int = 0,
+    ) -> None:
         """Stage + verify + ring, mirroring the HPS boundary library's ordering."""
+        meta = ((seq & 0xFFFF_FFFF) << 32) | ((flags & 0xFF_FFFF) << 8) | (cmd & 0xFF)
         await self.mbox.write64(MBOX["ENTRY_PC"], entry)
         await self.mbox.write64(MBOX["IMG_BASE"], img_base)
         await self.mbox.write64(MBOX["IMG_LEN"], img_len)
-        await self.mbox.write64(MBOX["REQ_META"], (seq << 32) | (cmd & 0xFF))
+        await self.mbox.write64(MBOX["REQ_META"], meta)
         # Readback is the ordering proof (docs/19 section 6.5).
         assert await self.mbox.read64(MBOX["ENTRY_PC"]) == entry
         assert await self.mbox.read64(MBOX["IMG_BASE"]) == img_base
         assert await self.mbox.read64(MBOX["IMG_LEN"]) == img_len
-        assert await self.mbox.read64(MBOX["REQ_META"]) == ((seq << 32) | (cmd & 0xFF))
+        assert await self.mbox.read64(MBOX["REQ_META"]) == meta
         await self.mbox.write32(MBOX["DOORBELL"], 1)
 
     async def wait_pending_clear(self, max_clk50_cycles: int = 2000) -> None:
@@ -1004,10 +1252,13 @@ async def warm_restart_multi_run_auto_resume_and_hold(dut):
     simple_payload = _payload_bytes()
     bench = await _boot_slice(dut, clk40_offset_ns=3, payload_bytes=uart_payload)
 
-    # Canary word in upper payload region to verify shared RAM stays intact.
-    canary_addr = PAYLOAD_END - 8
-    canary_val = 0xCAFE_BABE_1234_5678
-    bench.responder.mem.write_word(canary_addr, canary_val)
+    # Canary words in BOTH upper BRAM and top of 64 MiB DDR verify persistence.
+    bram_canary_addr = RAM_BASE + RAM_SIZE - 8
+    bram_canary_val = 0xCAFE_BABE_1234_5678
+    ddr_canary_addr = PAYLOAD_END - 8
+    ddr_canary_val = 0xDEAD_BEEF_9876_5432
+    bench.responder.mem.write_word(bram_canary_addr, bram_canary_val)
+    bench.ddr.write_word(ddr_canary_addr, ddr_canary_val)
 
     # --- Run 1: boot uart-payload (seq=1), let it run & reject seq=2 ---
     await bench.release_core()
@@ -1044,10 +1295,11 @@ async def warm_restart_multi_run_auto_resume_and_hold(dut):
     assert _known_int(dut.uart_irq.value) == 0
     assert _known_int(dut.clint_irq_software.value) == 0
     assert _known_int(dut.clint_irq_timer.value) == 0
-    assert bench.responder.mem.read_word64(canary_addr) == canary_val
+    assert bench.responder.mem.read_word64(bram_canary_addr) == bram_canary_val
+    assert bench.ddr.read_word64(ddr_canary_addr) == ddr_canary_val
 
-    # --- Run 2: stage simple payload & intentionally reuse seq=1 ---
-    bench.responder.mem.load(PAYLOAD_BASE, simple_payload)
+    # --- Run 2: stage simple payload into DDR & intentionally reuse seq=1 ---
+    bench.ddr.load(PAYLOAD_BASE, simple_payload)
     await bench.submit(PAYLOAD_BASE, PAYLOAD_BASE, len(simple_payload), seq=1)
     res2 = await bench.wait_result(1)
     assert res2["result"] == RESULT_ACCEPTED
@@ -1106,5 +1358,6 @@ async def warm_restart_multi_run_auto_resume_and_hold(dut):
         await bench.wait_result_magic(RESULT["magic"])
         await bench.stall(80)
 
-    # Shared RAM canary survived all 5 warm restarts untouched.
-    assert bench.responder.mem.read_word64(canary_addr) == canary_val
+    # Shared BRAM and DDR canaries survived all 5 warm restarts untouched.
+    assert bench.responder.mem.read_word64(bram_canary_addr) == bram_canary_val
+    assert bench.ddr.read_word64(ddr_canary_addr) == ddr_canary_val

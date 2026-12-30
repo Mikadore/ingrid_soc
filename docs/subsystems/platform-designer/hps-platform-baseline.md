@@ -1,5 +1,17 @@
 # DE10-Nano HPS and Platform Designer baseline
 
+> [!NOTE]
+> **Historical candidate audit:** This document preserves the initial
+> 2026-12-19 read-only GHRD candidate inspection ledger (when `onchip_memory2_0`
+> was 128 KiB and `f2sdram_only_master` sat on `f2h_sdram0_data`). For the
+> **current** saved Platform Designer system — shrunk 32 KiB `onchip_memory2_0`,
+> direct 256-bit `ingrid_spade_core.avm_ddr` → `hps_0.f2h_sdram0_data`
+> (replacing `f2sdram_only_master`), `ingrid_cache_ctrl` (`0x20300` / LW
+> `0x9000`), UIO `ingrid-ddr`/`ingrid-cache`, and `&fpga_bridge3` — see
+> [Reviewed GHRD Baseline](ghrd-baseline.md),
+> [Memory & IRQ Map](../../architecture/memory-and-irq-map.md), and
+> [DDR3 Main Memory & Cache Seam](../../features/ddr3-and-cache-seam.md).
+
 **Serial-console update:** the later bring-up diagnostic image restores the
 HPS UART0 Linux console and serial login. Historical SSH-only statements
 below describe the prior image, not the current diagnostic configuration.

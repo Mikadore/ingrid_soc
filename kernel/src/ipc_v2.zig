@@ -101,6 +101,7 @@ pub const op_test_call_hps: u16 = 0x0004;
 pub const op_evt_boot_ready: u16 = 0x0101;
 pub const op_evt_heartbeat: u16 = 0x0102;
 pub const op_evt_host_call_done: u16 = 0x0103;
+pub const op_evt_usb_tx_done: u16 = 0x8003;
 
 pub const op_host_echo: u16 = 0x0201;
 pub const op_host_get_time: u16 = 0x0202;
@@ -576,6 +577,30 @@ pub const Channel = struct {
 
         self.notify_pending = true;
         return true;
+    }
+
+    /// Emit `OP_EVT_USB_TX_DONE` (`0x8003`) on `f2h_req` with exact 32-byte
+    /// little-endian completion payload for an M-monitor `USB_TX_DATA` event:
+    ///   [0..4]   event_seq: u32
+    ///   [4..8]   mbox_seq: u32
+    ///   [8..16]  transfer_cookie: u64
+    ///   [16..24] len: u64
+    ///   [24..32] checksum: u64 (FNV-1a 64-bit)
+    pub fn sendUsbTxDone(
+        self: *Channel,
+        event_seq: u32,
+        mbox_seq: u32,
+        transfer_cookie: u64,
+        len: u64,
+        checksum: u64,
+    ) IpcError!bool {
+        var payload: [32]u8 = undefined;
+        std.mem.writeInt(u32, payload[0..4], event_seq, .little);
+        std.mem.writeInt(u32, payload[4..8], mbox_seq, .little);
+        std.mem.writeInt(u64, payload[8..16], transfer_cookie, .little);
+        std.mem.writeInt(u64, payload[16..24], len, .little);
+        std.mem.writeInt(u64, payload[24..32], checksum, .little);
+        return self.sendEvent(op_evt_usb_tx_done, &payload);
     }
 
     /// Originate a `Kernel -> HPS` `Request` on `f2h_req`.
@@ -1079,4 +1104,33 @@ test "ipc_v2 TEST_CALL_HPS triggers HOST_ECHO, reports REMOTE_ERR/BUSY, and wrap
     try std.testing.expectEqual(assigned_cid, std.mem.readInt(u32, out[0..4], .little));
     try std.testing.expectEqual(host_call_remote_err, std.mem.readInt(u16, out[4..6], .little));
     try std.testing.expectEqual(status_internal, std.mem.readInt(u16, out[6..8], .little));
+}
+
+test "ipc_v2 sendUsbTxDone encodes exact 32-byte LE OP_EVT_USB_TX_DONE payload" {
+    var backing: [12288]u8 align(8) = @splat(0);
+    var ipc_reg = mem.SharedRegion{
+        .region = .{ .base = @intFromPtr(&backing), .size = backing.len },
+    };
+    var ch = try Channel.init(&ipc_reg);
+    var out: [max_payload_len]u8 = undefined;
+
+    try std.testing.expect(try ch.sendUsbTxDone(
+        7,
+        42,
+        0x1122_3344_5566_7788,
+        256,
+        0x8594_4171_F739_67E8,
+    ));
+    try std.testing.expect(ch.takeNotifyPending());
+
+    const ev = try takeRawSlot(&backing, f2h_req_offset, 0, &out);
+    try std.testing.expectEqual(op_evt_usb_tx_done, ev.opcode);
+    try std.testing.expectEqual(kind_event, ev.kind);
+    try std.testing.expectEqual(@as(u32, 0), ev.corr_id);
+    try std.testing.expectEqual(@as(u16, 32), ev.payload_len);
+    try std.testing.expectEqual(@as(u32, 7), std.mem.readInt(u32, out[0..4], .little));
+    try std.testing.expectEqual(@as(u32, 42), std.mem.readInt(u32, out[4..8], .little));
+    try std.testing.expectEqual(@as(u64, 0x1122_3344_5566_7788), std.mem.readInt(u64, out[8..16], .little));
+    try std.testing.expectEqual(@as(u64, 256), std.mem.readInt(u64, out[16..24], .little));
+    try std.testing.expectEqual(@as(u64, 0x8594_4171_F739_67E8), std.mem.readInt(u64, out[24..32], .little));
 }

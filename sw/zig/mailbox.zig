@@ -99,6 +99,22 @@ pub inline fn requestSeq(req_meta: u64) u64 {
     return req_meta >> platform.mbox.req_meta_seq_shift;
 }
 
+pub inline fn requestCmd(req_meta: u64) u64 {
+    return req_meta & platform.mbox.req_meta_cmd_mask;
+}
+
+pub inline fn requestFlags(req_meta: u64) u64 {
+    return (req_meta >> platform.mbox.req_meta_flags_shift) & platform.mbox.req_meta_flags_mask;
+}
+
+/// Sequence-checked doorbell ACK (clears hardware PENDING iff seq matches).
+pub inline fn ackSeq(seq: u64) void {
+    mmio.write64(
+        @as(u64, platform.mbox.base) + @as(u64, platform.mbox.ack),
+        (seq & 0xFFFF_FFFF) << platform.mbox.req_meta_seq_shift,
+    );
+}
+
 /// Validate docs/19 section 6.3 in contract order; returns a generated reason.
 pub noinline fn validateRequest(req: BootRequest) u64 {
     const bad_command: u64 = @as(u64, platform.boot_reason.bad_command);
@@ -109,15 +125,20 @@ pub noinline fn validateRequest(req: BootRequest) u64 {
     const cmd: u64 = req.req_meta & platform.mbox.req_meta_cmd_mask;
     if (cmd != platform.mbox.cmd_boot) return bad_command;
 
-    // (2) image bounds, first failing rule wins with overflow-free unsigned
-    //     checks; END - IMG_BASE is only evaluated after IMG_BASE < END.
+    // (2) image bounds in DDR payload window [0x8000_0000, 0x8400_0000):
+    //     full 64-bit unsigned zero-extended comparisons reject any nonzero
+    //     upper-32-bit address (including sign-extended 0xFFFF_FFFF_8000_xxxx)
+    //     and overflow-free unsigned subtraction prevents wrap-around.
     if (req.img_len == 0) return bad_image;
+    if ((req.img_base >> 32) != 0) return bad_image;
     if (req.img_base < platform.payload_base) return bad_image;
     if (req.img_len > platform.payload_size) return bad_image;
     if (req.img_base >= platform.payload_end) return bad_image;
     if (req.img_len > (platform.payload_end - req.img_base)) return bad_image;
 
-    // (3) entry point: 4-byte aligned and inside [IMG_BASE, IMG_BASE+IMG_LEN).
+    // (3) entry point: zero-extended 32-bit physical address, 4-byte aligned,
+    //     and strictly inside [IMG_BASE, IMG_BASE + IMG_LEN).
+    if ((req.entry_pc >> 32) != 0) return bad_entry;
     if ((req.entry_pc & 3) != 0) return bad_entry;
     if (req.entry_pc < req.img_base) return bad_entry;
     const offset = req.entry_pc - req.img_base;

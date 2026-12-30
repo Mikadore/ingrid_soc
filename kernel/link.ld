@@ -1,17 +1,17 @@
-/* Ingrid Zig kernel link script (Milestone 2: explicit heap, guard, stack).
+/* Ingrid Zig kernel link script (DDR3 main memory: explicit heap, guard, stack).
  *
- * Linked into the 96 KiB kernel-private payload region
- * [INGRID_PAYLOAD_BASE, INGRID_PAYLOAD_END) staged by HPS and jumped to by
- * the resident bootloader at [0x0000, 0x4000).
+ * Linked into the 64 MiB DDR3 payload region
+ * [INGRID_PAYLOAD_BASE, INGRID_PAYLOAD_END) = [0x8000_0000, 0x8400_0000)
+ * staged by HPS and jumped to by the resident bootloader in BRAM [0x0000, 0x4000).
  *
- * Layout inside [0x08000, 0x20000):
- *   0x08000  .text.entry / .text / .rodata / .data / .bss
- *            __bss_end  -> _kernel_heap_start (16-byte aligned)
- *            [ explicit kernel heap ]
- *            _kernel_heap_end = _kernel_stack_guard_bottom (0x1DFC0)
- *            .stack_guard (64 B canary band)  [0x1DFC0, 0x1E000)
- *            .stack       (8 KiB kernel stack)[0x1E000, 0x20000)
- *   0x20000  _kernel_stack_top = _kernel_end = INGRID_PAYLOAD_END
+ * Layout inside DDR [0x8000_0000, 0x8400_0000):
+ *   0x8000_0000  .text.entry / .text / .rodata / .data / .bss
+ *                __bss_end  -> _kernel_heap_start (16-byte aligned)
+ *                [ explicit DDR kernel heap (~63.9 MiB) ]
+ *                _kernel_heap_end = _kernel_stack_guard_bottom (0x83FF_DFC0)
+ *                .stack_guard (64 B canary band)  [0x83FF_DFC0, 0x83FF_E000)
+ *                .stack       (8 KiB kernel stack)[0x83FF_E000, 0x8400_0000)
+ *   0x8400_0000  _kernel_stack_top = _kernel_end = INGRID_PAYLOAD_END
  */
 ENTRY(_start)
 INCLUDE ../build/generated/ingrid_platform.ld
@@ -27,11 +27,15 @@ SECTIONS
   {
     KEEP(*(.text.entry))
   }
+  .text.smode_neg_test : ALIGN(4)
+  {
+    KEEP(*(.text.smode_neg_test))
+  }
   .text :
   {
     *(.text)
     *(.text.*)
-  }
+  } =0x01000100
   .rodata :
   {
     *(.rodata)

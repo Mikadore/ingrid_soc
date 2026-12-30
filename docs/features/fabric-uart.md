@@ -71,8 +71,10 @@ Avalon-MM address requirement.
 The single source of truth is `build.py`'s `PlatformMapConfig`:
 
 - UART core window: base `0x00020100`, span `0x100` (next free 256-byte
-  8-byte-aligned window after the mailbox at `0x20000..0x20100`; it does not
-  overlap the 128 KiB core RAM at `0x00000..0x20000`).
+  8-byte-aligned window after the mailbox at `0x20000..0x20100`, followed by
+  `ingrid_clint` at `0x20200` and `ingrid_cache_ctrl` at `0x20300`; it does
+  not overlap the 32 KiB shared BRAM at `0x00000..0x08000` or the 64 MiB DDR3
+  window at `0x8000_0000..0x8400_0000`).
 - `pybuild.mapgen` renders the base/span/register/bitfield constants into
   `build/generated/ingrid_platform.h`, `ingrid_platform.ld`,
   `ingrid_platform.rs`, `ingrid_platform.zig`, `ingrid_uart_map_pkg.sv`, and

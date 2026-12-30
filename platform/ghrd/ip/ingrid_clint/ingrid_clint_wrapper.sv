@@ -25,7 +25,9 @@ module ingrid_clint_wrapper (
 
     // Synchronous active-high level interrupts in the 40 MHz core domain.
     output logic             irq_software,
-    output logic             irq_timer
+    output logic             irq_timer,
+    // Live 64-bit mtime counter exported to ingrid_spade_core for Zicntr `time` CSR.
+    output logic [63:0]      mtime_value
 );
 
     ingrid_clint u_ingrid_clint (
@@ -40,7 +42,8 @@ module ingrid_clint_wrapper (
         .s_readdata      (s_readdata),
         .s_readdatavalid (s_readdatavalid),
         .irq_software    (irq_software),
-        .irq_timer       (irq_timer)
+        .irq_timer       (irq_timer),
+        .mtime_value     (mtime_value)
     );
 endmodule
 

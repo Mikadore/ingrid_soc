@@ -132,14 +132,6 @@
          type = "String";
       }
    }
-   element f2sdram_only_master
-   {
-      datum _sortIndex
-      {
-         value = "4";
-         type = "int";
-      }
-   }
    element fpga_only_master
    {
       datum _sortIndex
@@ -224,6 +216,14 @@
       datum _sortIndex
       {
          value = "20";
+         type = "int";
+      }
+   }
+   element ingrid_cache_ctrl
+   {
+      datum _sortIndex
+      {
+         value = "21";
          type = "int";
       }
    }
@@ -692,20 +692,6 @@
   <parameter name="simDoTestBenchWiring" value="false" />
   <parameter name="simDrivenValue" value="0" />
   <parameter name="width" value="4" />
- </module>
- <module
-   name="f2sdram_only_master"
-   kind="altera_jtag_avalon_master"
-   version="25.1"
-   enabled="1">
-  <parameter name="AUTO_DEVICE" value="5CSEBA6U23I7" />
-  <parameter name="AUTO_DEVICE_FAMILY" value="Cyclone V" />
-  <parameter name="AUTO_DEVICE_SPEEDGRADE" value="7" />
-  <parameter name="COMPONENT_CLOCK" value="0" />
-  <parameter name="FAST_VER" value="0" />
-  <parameter name="FIFO_DEPTHS" value="2" />
-  <parameter name="PLI_PORT" value="50000" />
-  <parameter name="USE_PLI" value="0" />
  </module>
  <module
    name="fpga_only_master"
@@ -1275,6 +1261,11 @@
  <module name="ingrid_uart" kind="ingrid_uart" version="1.0" enabled="1" />
  <module name="ingrid_clint" kind="ingrid_clint" version="1.0" enabled="1" />
  <module
+   name="ingrid_cache_ctrl"
+   kind="ingrid_cache_ctrl"
+   version="1.0"
+   enabled="1" />
+ <module
    name="jtag_uart"
    kind="altera_avalon_jtag_uart"
    version="25.1"
@@ -1354,7 +1345,7 @@
   <parameter name="initMemContent" value="true" />
   <parameter name="initializationFileName" value="onchip_mem.hex" />
   <parameter name="instanceID" value="NONE" />
-  <parameter name="memorySize" value="131072" />
+  <parameter name="memorySize" value="32768" />
   <parameter name="readDuringWriteMode" value="OLD_DATA" />
   <parameter name="resetrequest_enabled" value="true" />
   <parameter name="simAllowMRAMContentsFile" value="false" />
@@ -1398,6 +1389,24 @@
    end="ingrid_clint.s0">
   <parameter name="arbitrationPriority" value="1" />
   <parameter name="baseAddress" value="0x00020200" />
+  <parameter name="defaultConnection" value="false" />
+ </connection>
+ <connection
+   kind="avalon"
+   version="25.1"
+   start="ingrid_spade_core.avm"
+   end="ingrid_cache_ctrl.s0">
+  <parameter name="arbitrationPriority" value="1" />
+  <parameter name="baseAddress" value="0x00020300" />
+  <parameter name="defaultConnection" value="false" />
+ </connection>
+ <connection
+   kind="avalon"
+   version="25.1"
+   start="ingrid_spade_core.avm_ddr"
+   end="hps_0.f2h_sdram0_data">
+  <parameter name="arbitrationPriority" value="1" />
+  <parameter name="baseAddress" value="0x0000" />
   <parameter name="defaultConnection" value="false" />
  </connection>
  <connection
@@ -1498,6 +1507,15 @@
  <connection
    kind="avalon"
    version="25.1"
+   start="mm_bridge_0.m0"
+   end="ingrid_cache_ctrl.s1">
+  <parameter name="arbitrationPriority" value="1" />
+  <parameter name="baseAddress" value="0x00009000" />
+  <parameter name="defaultConnection" value="false" />
+ </connection>
+ <connection
+   kind="avalon"
+   version="25.1"
    start="fpga_only_master.master"
    end="jtag_uart.avalon_jtag_slave">
   <parameter name="arbitrationPriority" value="1" />
@@ -1527,15 +1545,6 @@
    version="25.1"
    start="hps_only_master.master"
    end="hps_0.f2h_axi_slave">
-  <parameter name="arbitrationPriority" value="1" />
-  <parameter name="baseAddress" value="0x0000" />
-  <parameter name="defaultConnection" value="false" />
- </connection>
- <connection
-   kind="avalon"
-   version="25.1"
-   start="f2sdram_only_master.master"
-   end="hps_0.f2h_sdram0_data">
   <parameter name="arbitrationPriority" value="1" />
   <parameter name="baseAddress" value="0x0000" />
   <parameter name="defaultConnection" value="false" />
@@ -1582,11 +1591,6 @@
  <connection kind="clock" version="25.1" start="clk_0.clk" end="dipsw_pio.clk" />
  <connection kind="clock" version="25.1" start="clk_0.clk" end="button_pio.clk" />
  <connection kind="clock" version="25.1" start="clk_0.clk" end="jtag_uart.clk" />
- <connection
-   kind="clock"
-   version="25.1"
-   start="clk_0.clk"
-   end="f2sdram_only_master.clk" />
  <connection kind="clock" version="25.1" start="clk_0.clk" end="mm_bridge_0.clk" />
  <connection kind="clock" version="25.1" start="clk_0.clk" end="ILC.clk" />
  <connection
@@ -1603,17 +1607,17 @@
    kind="clock"
    version="25.1"
    start="clk_0.clk"
+   end="ingrid_cache_ctrl.clk_hps" />
+ <connection
+   kind="clock"
+   version="25.1"
+   start="clk_0.clk"
    end="onchip_memory2_0.clk1" />
  <connection
    kind="clock"
    version="25.1"
    start="clk_0.clk"
    end="hps_0.f2h_axi_clock" />
- <connection
-   kind="clock"
-   version="25.1"
-   start="clk_0.clk"
-   end="hps_0.f2h_sdram0_clock" />
  <connection
    kind="clock"
    version="25.1"
@@ -1650,6 +1654,16 @@
    version="25.1"
    start="core_pll.outclk0"
    end="ingrid_clint.clk" />
+ <connection
+   kind="clock"
+   version="25.1"
+   start="core_pll.outclk0"
+   end="ingrid_cache_ctrl.clk_core" />
+ <connection
+   kind="clock"
+   version="25.1"
+   start="core_pll.outclk0"
+   end="hps_0.f2h_sdram0_clock" />
  <connection
    kind="clock"
    version="25.1"
@@ -1702,6 +1716,28 @@
  <connection
    kind="conduit"
    version="25.1"
+   start="ingrid_spade_core.cache_ctrl_soft_reset"
+   end="ingrid_cache_ctrl.soft_reset">
+  <parameter name="endPort" value="" />
+  <parameter name="endPortLSB" value="0" />
+  <parameter name="startPort" value="" />
+  <parameter name="startPortLSB" value="0" />
+  <parameter name="width" value="0" />
+ </connection>
+ <connection
+   kind="conduit"
+   version="25.1"
+   start="ingrid_spade_core.cache_maint"
+   end="ingrid_cache_ctrl.maint">
+  <parameter name="endPort" value="" />
+  <parameter name="endPortLSB" value="0" />
+  <parameter name="startPort" value="" />
+  <parameter name="startPortLSB" value="0" />
+  <parameter name="width" value="0" />
+ </connection>
+ <connection
+   kind="conduit"
+   version="25.1"
    start="core_pll.locked"
    end="core_pll_reset_from_locked_signal.locked">
   <parameter name="endPort" value="" />
@@ -1737,6 +1773,17 @@
    version="25.1"
    start="ingrid_clint.irq_timer"
    end="ingrid_spade_core.irq_timer">
+  <parameter name="endPort" value="" />
+  <parameter name="endPortLSB" value="0" />
+  <parameter name="startPort" value="" />
+  <parameter name="startPortLSB" value="0" />
+  <parameter name="width" value="0" />
+ </connection>
+ <connection
+   kind="conduit"
+   version="25.1"
+   start="ingrid_clint.mtime_value"
+   end="ingrid_spade_core.mtime_value">
   <parameter name="endPort" value="" />
   <parameter name="endPortLSB" value="0" />
   <parameter name="startPort" value="" />
@@ -1815,11 +1862,6 @@
    kind="reset"
    version="25.1"
    start="clk_0.clk_reset"
-   end="f2sdram_only_master.clk_reset" />
- <connection
-   kind="reset"
-   version="25.1"
-   start="clk_0.clk_reset"
    end="mailbox_irq_crosser.receiver_clk_reset" />
  <connection
    kind="reset"
@@ -1870,6 +1912,11 @@
    kind="reset"
    version="25.1"
    start="clk_0.clk_reset"
+   end="ingrid_cache_ctrl.reset_hps" />
+ <connection
+   kind="reset"
+   version="25.1"
+   start="clk_0.clk_reset"
    end="onchip_memory2_0.reset1" />
  <connection
    kind="reset"
@@ -1892,6 +1939,11 @@
    version="25.1"
    start="core_reset_controller.reset_out"
    end="ingrid_clint.reset" />
+ <connection
+   kind="reset"
+   version="25.1"
+   start="core_reset_controller.reset_out"
+   end="ingrid_cache_ctrl.reset_core" />
  <connection
    kind="reset"
    version="25.1"

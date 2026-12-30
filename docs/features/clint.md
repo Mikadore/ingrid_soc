@@ -46,10 +46,20 @@ priority, byte-enabled writes, register decode, interrupt levels, and the local
 - `irq_timer = (mtime >= mtimecmp) && !rst` (unsigned 64-bit compare) →
   `ingrid_spade_core.irq_timer` → `mip.MTIP` (bit 7), gated by `mie.MTIE`
   (bit 7) and `mstatus.MIE` (cause 7).
-- Both interrupt lines originate in the `core_pll` core clock domain, so they wire
-  directly into `ingrid_spade_core_wrapper` without a CDC synchronizer (the
-  earlier unused `clk_0`→`core_pll` `irq_timer_meta` synchronizer and SDC false-path
-  were removed).
+- **`mtime_value` conduit (`Zicntr` `time` CSR):** `ingrid_clint` exports its
+  live 64-bit `MTIME` value (`core_pll` domain, `clint_tick_hz = 50 MHz`) over
+  a dedicated QSys conduit directly into `ingrid_spade_core_wrapper` →
+  `ingrid_spade_core` → `ingrid_machine_csr` to drive the read-only `time` CSR
+  (`0xC01`, gated by `mcounteren[1]` in S-mode and `mcounteren[1] &&
+  scounteren[1]` in U-mode) with zero second clock or counter.
+- In S-mode boots behind the resident M-mode monitor (`BOOT_FLAG_SMODE = 1`),
+  CLINT MMIO (`0x20200..0x202FF`) is PMP-protected M-only; S-mode reads `time`
+  directly via `Zicntr` (`rdtime`) or `SBI_FID_GET_TIME` and schedules timers
+  via `SBI_FID_SET_TIMER` (M-monitor handles `MTI` by masking `MTIE` and
+  injecting `STIP`).
+- Both interrupt lines and `mtime_value` originate in the `core_pll` core clock
+  domain, so they wire directly into `ingrid_spade_core_wrapper` without a CDC
+  synchronizer.
 - Interrupt priority inside the core remains `external (11) > software (3) >
   timer (7)` (`docs/18-m-mode-trap-mvp.md`). Both `irq_software` and
   `irq_timer` wake `WFI` when locally enabled in `mie`.

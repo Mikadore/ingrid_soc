@@ -11,7 +11,7 @@
 //                              [4] RESTART_DONE, [5] RESTART_ERR_TIMEOUT,
 //                              [6] RESTART_ERR_OVERLAP,
 //                              [7] RESTART_STALL_ACTIVE, [8] CORE_HELD,
-//                              [11:9] FSM_STATE, [14:12] DRAIN_STAGE
+//                              [11:9] FSM_STATE, [15:12] DRAIN_STAGE
 //   0x08 HALT_REASON     RO    [2:0] captured HaltReason (cleared on restart)
 //   0x0C HALT_PC_LO      RO    low 32 bits of captured halt PC
 //   0x10 HALT_PC_HI      RO    high 32 bits of captured halt PC
@@ -19,7 +19,7 @@
 //   0x18 RESTART_STATUS  R/W1C [0] BUSY, [1] DONE, [2] ERR_TIMEOUT (W1C when
 //                              !STALL_ACTIVE), [3] ERR_OVERLAP (W1C),
 //                              [4] STALL_ACTIVE, [5] CORE_HELD,
-//                              [10:8] FAULT_STAGE, [14:12] LIVE_STAGE
+//                              [11:8] FAULT_STAGE, [15:12] LIVE_STAGE
 //   0x1C RESTART_TIMEOUT R/W   32-bit clk_0 drain watchdog cycles (0=infinite;
 //                              writes ignored while RESTART_BUSY=1)
 //   0x20 RESTART_EPOCH   RO    32-bit monotonic count of completed restarts
@@ -41,7 +41,7 @@ module ingrid_bringup #(
     input  wire logic        core_released,
     input  wire logic        drain_ack,
     input  wire logic        reset_ack,
-    input  wire logic [2:0]  drain_stage_gray,
+    input  wire logic [3:0]  drain_stage_gray,
 
     // Control conduit to core_pll domain (ingrid_spade_core_wrapper).
     output logic             core_release,
@@ -84,12 +84,12 @@ module ingrid_bringup #(
     logic reset_ack_sync;
 
     (* altera_attribute = {"-name ADV_NETLIST_OPT_ALLOWED NEVER_ALLOW; -name SYNCHRONIZER_IDENTIFICATION FORCED; -name DONT_MERGE_REGISTER ON; -name PRESERVE_REGISTER ON"} *)
-    logic [2:0] drain_stage_gray_meta;
+    logic [3:0] drain_stage_gray_meta;
     (* altera_attribute = {"-name DONT_MERGE_REGISTER ON; -name PRESERVE_REGISTER ON"} *)
-    logic [2:0] drain_stage_gray_sync;
+    logic [3:0] drain_stage_gray_sync;
 
-    function automatic logic [2:0] gray2bin3(input logic [2:0] g);
-        return {g[2], g[2] ^ g[1], g[2] ^ g[1] ^ g[0]};
+    function automatic logic [3:0] gray2bin4(input logic [3:0] g);
+        return {g[3], g[3] ^ g[2], g[3] ^ g[2] ^ g[1], g[3] ^ g[2] ^ g[1] ^ g[0]};
     endfunction
 
     function automatic logic [31:0] merge_bytes32(
@@ -104,7 +104,7 @@ module ingrid_bringup #(
         return merged;
     endfunction
 
-    wire [2:0] live_stage = gray2bin3(drain_stage_gray_sync);
+    wire [3:0] live_stage = gray2bin4(drain_stage_gray_sync);
 
     // ------------------------------------------------------------------
     // Warm-restart sequencer FSM and status registers (clk_0 domain).
@@ -127,7 +127,7 @@ module ingrid_bringup #(
     logic        restart_done;
     logic        err_timeout;
     logic        err_overlap;
-    logic [2:0]  fault_stage;
+    logic [3:0]  fault_stage;
     logic [31:0] timeout_cycles;
     logic [31:0] watchdog_cnt;
     logic        watchdog_en;
@@ -160,8 +160,8 @@ module ingrid_bringup #(
     end
 
     wire [31:0] status_word = {
-        17'b0,
-        live_stage,      // [14:12] DRAIN_STAGE
+        16'b0,
+        live_stage,      // [15:12] DRAIN_STAGE
         fsm_code,        // [11:9]  FSM_STATE
         core_held,       // [8]     CORE_HELD
         stall_active,    // [7]     RESTART_STALL_ACTIVE
@@ -175,10 +175,9 @@ module ingrid_bringup #(
     };
 
     wire [31:0] restart_status_word = {
-        17'b0,
-        live_stage,      // [14:12] LIVE_STAGE
-        1'b0,            // [11]    reserved
-        fault_stage,     // [10:8]  FAULT_STAGE
+        16'b0,
+        live_stage,      // [15:12] LIVE_STAGE
+        fault_stage,     // [11:8]  FAULT_STAGE
         2'b0,            // [7:6]   reserved
         core_held,       // [5]     CORE_HELD
         stall_active,    // [4]     STALL_ACTIVE
@@ -222,8 +221,8 @@ module ingrid_bringup #(
             drain_ack_sync        <= 1'b0;
             reset_ack_meta        <= 1'b0;
             reset_ack_sync        <= 1'b0;
-            drain_stage_gray_meta <= 3'b000;
-            drain_stage_gray_sync <= 3'b000;
+            drain_stage_gray_meta <= 4'b0000;
+            drain_stage_gray_sync <= 4'b0000;
 
             fsm                   <= S_IDLE;
             resume_after_restart  <= 1'b0;
@@ -231,7 +230,7 @@ module ingrid_bringup #(
             restart_done          <= 1'b0;
             err_timeout           <= 1'b0;
             err_overlap           <= 1'b0;
-            fault_stage           <= 3'b000;
+            fault_stage           <= 4'b0000;
             timeout_cycles        <= DEFAULT_TIMEOUT_CYCLES;
             watchdog_cnt          <= 32'b0;
             watchdog_en           <= 1'b0;
@@ -394,7 +393,7 @@ module ingrid_bringup #(
                     end
                     if (restart_status_w1c && s0_writedata[INGRID_BRINGUP_RESTART_STATUS_ERR_TIMEOUT_BIT]) begin
                         err_timeout <= 1'b0;
-                        fault_stage <= 3'b000;
+                        fault_stage <= 4'b0000;
                         fsm         <= S_PARKED_READY;
                     end
                 end

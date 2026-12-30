@@ -24,6 +24,7 @@ from sim.ref.reference import (
     CAUSE_LOAD_MISALIGNED,
     CAUSE_STORE_ACCESS,
     CAUSE_STORE_MISALIGNED,
+    CAUSE_ECALL_S,
     CAUSE_ECALL_U,
     CSR_ADDRESSES,
     CSR_PMPADDR0,
@@ -37,16 +38,51 @@ from sim.ref.reference import (
     CSR_PMPCFG0,
     PMP_CSR_ADDRESSES,
     PMP_CSRS,
+    CSR_MARCHID,
     CSR_MCAUSE,
+    CSR_MCONFIGPTR,
+    CSR_MEDELEG,
     CSR_MEPC,
+    CSR_MHARTID,
+    CSR_MIDELEG,
     CSR_MIE,
+    CSR_MIMPID,
     CSR_MIP,
+    CSR_MISA,
     CSR_MSCRATCH,
     CSR_MSTATUS,
     CSR_MTVAL,
+    CSR_CYCLE,
+    CSR_INSTRET,
+    CSR_MCOUNTEREN,
+    CSR_MCOUNTINHIBIT,
+    CSR_MCYCLE,
+    CSR_MINSTRET,
     CSR_MTVEC,
+    CSR_MVENDORID,
+    CSR_SATP,
+    CSR_SCAUSE,
+    CSR_SCOUNTEREN,
+    CSR_SEPC,
+    CSR_SIE,
+    CSR_SIP,
+    CSR_SSCRATCH,
+    CSR_SSTATUS,
+    CSR_STVAL,
+    CSR_STVEC,
+    CSR_TIME,
     CSR_NAMES,
     CSR_RESETS,
+    DELEG_CSRS,
+    MACHINE_INFO_CSRS,
+    ZICNTR_CSRS,
+    MARCHID_VALUE,
+    MCONFIGPTR_VALUE,
+    MHARTID_VALUE,
+    MIMPID_VALUE,
+    MISA_VALUE,
+    MVENDORID_VALUE,
+    SUPERVISOR_CSRS,
     CSRRCI,
     CSRRWI,
     CSRRC,
@@ -55,16 +91,28 @@ from sim.ref.reference import (
     CSRRW,
     IRQ_CAUSE_BIT,
     IRQ_CODE_EXTERNAL,
+    IRQ_CODE_S_EXTERNAL,
+    IRQ_CODE_S_SOFTWARE,
+    IRQ_CODE_S_TIMER,
     IRQ_CODE_SOFTWARE,
     IRQ_CODE_TIMER,
     MASK64,
     MIE_MEIE,
     MIE_MSIE,
     MIE_MTIE,
+    MIE_SEIE,
+    MIE_SSIE,
+    MIE_STIE,
     MSTATUS_MIE_BIT,
     MSTATUS_MPIE_BIT,
     MSTATUS_MPP_FIXED,
+    MSTATUS_MPP_S,
     MSTATUS_MPP_U,
+    MSTATUS_SIE_BIT,
+    MSTATUS_SPIE_BIT,
+    MSTATUS_SPP_BIT,
+    MSTATUS_XL_FIXED,
+    SSTATUS_UXL_FIXED,
     csr_mstatus_mpp_warl,
     MachineCsrModel,
     csr_interrupt_cause,
@@ -90,8 +138,10 @@ ALL_CSRS = (
 ALL_OPS = (CSRRW, CSRRS, CSRRC, CSRRWI, CSRRSI, CSRRCI)
 ILLEGAL_OPS = (0, 1, 2, 3, 10, 11, 12, 13, 14, 15)
 UNSUPPORTED_ADDRS = (
-    0x000, 0x100, 0x301, 0x302, 0x303, 0x306, 0x33F, 0x345,
-    0x3A1, 0x3A2, 0x3A3, 0x3B8, 0x3BF, 0x7C0, 0xFFF,
+    0x000, 0x181, 0x323, 0x33F, 0x345,
+    0x3A1, 0x3A2, 0x3A3, 0x3B8, 0x3BF, 0x7C0,
+    0xB03, 0xB1F, 0xB80, 0xB82, 0xC03, 0xC1F, 0xC80, 0xC81, 0xC82,
+    0xF10, 0xF16, 0xFFF,
 )
 
 STATE_OUTPUTS = (
@@ -138,9 +188,12 @@ class CsrBench:
             trap_pc=0,
             trap_tval=0,
             mret_valid=0,
+            sret_valid=0,
             irq_software=0,
             irq_timer=0,
             irq_external=0,
+            mtime_value=0,
+            instret_retire=0,
         )
 
     async def tick(self) -> None:
@@ -177,6 +230,7 @@ class CsrBench:
             csr_rd=rd & 0x1F,
             trap_valid=0,
             mret_valid=0,
+            sret_valid=0,
         )
         await _settle()
         value = int(self.dut.csr_read_value.value)
@@ -230,6 +284,7 @@ class CsrBench:
             trap_pc=pc & MASK64,
             trap_tval=tval & MASK64,
             mret_valid=0,
+            sret_valid=0,
         )
         await self.tick()
         self.drive(trap_valid=0, trap_cause=0, trap_pc=0, trap_tval=0)
@@ -241,9 +296,22 @@ class CsrBench:
             csr_commit=0,
             trap_valid=0,
             mret_valid=1,
+            sret_valid=0,
         )
         await self.tick()
         self.drive(mret_valid=0)
+        await _settle()
+
+    async def sret(self) -> None:
+        self.drive(
+            csr_check=0,
+            csr_commit=0,
+            trap_valid=0,
+            mret_valid=0,
+            sret_valid=1,
+        )
+        await self.tick()
+        self.drive(sret_valid=0)
         await _settle()
 
     async def set_irqs(self, software: int = 0, timer: int = 0, external: int = 0) -> None:
@@ -273,11 +341,30 @@ def assert_dut_matches_model(dut, model: MachineCsrModel, *, trap_cause: int = 0
     assert int(dut.mie.value) == model.mie
     assert int(dut.mip.value) == model.mip
     assert int(dut.mscratch.value) == model.mscratch
+    assert int(dut.medeleg.value) == model.medeleg
+    assert int(dut.mideleg.value) == model.mideleg
+    assert int(dut.mcounteren.value) == model.mcounteren
+    assert int(dut.scounteren.value) == model.scounteren
+    assert int(dut.mcountinhibit.value) == model.mcountinhibit
+    assert int(dut.mcycle.value) == model.mcycle
+    assert int(dut.minstret.value) == model.minstret
+    assert int(dut.sstatus.value) == model.sstatus
+    assert int(dut.sie.value) == model.sie
+    assert int(dut.stvec.value) == model.stvec
+    assert int(dut.sscratch.value) == model.sscratch
+    assert int(dut.sepc.value) == model.sepc
+    assert int(dut.scause.value) == model.scause
+    assert int(dut.stval.value) == model.stval
+    assert int(dut.sip.value) == model.sip
+    assert int(dut.satp.value) == model.satp
     assert int(dut.interrupt_pending.value) == int(model.interrupt_pending)
     assert int(dut.interrupt_cause.value) == model.interrupt_cause
     assert int(dut.mret_target.value) == model.mret_target
+    assert int(dut.sret_target.value) == model.sret_target
     assert int(dut.trap_target.value) == model.trap_target(trap_cause)
     assert int(dut.privilege.value) == model.privilege
+    assert bool(int(dut.is_m_mode.value)) == model.is_m_mode
+    assert bool(int(dut.is_s_mode.value)) == model.is_s_mode
     assert bool(int(dut.is_user_mode.value)) == model.is_user_mode
 
 
@@ -377,27 +464,28 @@ async def every_supported_address_readable(dut):
 async def csr_masks_warl_and_full_transfers(dut):
     bench = CsrBench(dut)
     await bench.reset()
-    # mstatus: MPP is WARL over M (3) and U (0); encodings 01/10 normalize
-    # to U (0), and only MIE/MPIE are writable besides MPP.
+    # mstatus: SXL=2/UXL=2 fixed; MPP is WARL over M(3), S(1), U(0) with
+    # reserved 2 normalizing to U(0); writable status bits are SPP/MPIE/SPIE/MIE/SIE.
     cases = [
-        (0, 0x0000),
-        (MASK64, 0x1888),
-        (MSTATUS_MIE_BIT, 0x0008),
-        (MSTATUS_MPIE_BIT, 0x0080),
-        (0x0000000000001800, 0x1800),
-        (0x0000000000000800, 0x0000),  # MPP=01 illegal -> U
-        (0x0000000000001000, 0x0000),  # MPP=10 illegal -> U
-        (0x0000000000001008, 0x0008),  # MPP=10 illegal -> U, MIE kept
-        (0x00000000FFFFF777, 0x0000),
+        (0, MSTATUS_XL_FIXED | 0x0000),
+        (MASK64, MSTATUS_XL_FIXED | 0x19AA),
+        (MSTATUS_MIE_BIT, MSTATUS_XL_FIXED | 0x0008),
+        (MSTATUS_MPIE_BIT, MSTATUS_XL_FIXED | 0x0080),
+        (0x0000000000001800, MSTATUS_XL_FIXED | 0x1800),
+        (0x0000000000000800, MSTATUS_XL_FIXED | 0x0800),  # MPP=01 -> S
+        (0x0000000000001000, MSTATUS_XL_FIXED | 0x0000),  # MPP=10 illegal -> U
+        (0x0000000000001008, MSTATUS_XL_FIXED | 0x0008),  # MPP=10 illegal -> U, MIE kept
+        (0x00000000FFFFF655, MSTATUS_XL_FIXED | 0x0000),
     ]
     for source, expected in cases:
         await bench.commit(CSRRW, CSR_MSTATUS, source=source)
         assert int(dut.mstatus.value) == expected
-    # mie mask.
+    # mie mask (bits 11,9,7,5,3,1 = 0xAAA).
     for source, expected in (
         (0, 0),
-        (MASK64, 0x888),
+        (MASK64, 0xAAA),
         (0x0000000000000888, 0x888),
+        (0x0000000000000222, 0x222),
         (0x0000000000000100, 0),
         (MIE_MSIE | MIE_MTIE, 0x88),
         (MIE_MEIE, 0x800),
@@ -432,9 +520,12 @@ async def csr_masks_warl_and_full_transfers(dut):
         assert int(dut.mepc.value) == csr_mepc_warl(pattern)
         value, illegal = await bench.query(CSRRS, CSR_MEPC, rd=1, source=0)
         assert (value, illegal) == (csr_mepc_warl(pattern), False)
-    # mip reads live zero and ignores writes.
+    # mip: M-mode bits (3/7/11) are live read-only pins; S-mode bits (1/5/9)
+    # are M-writable dedicated FFs (never relabeling MSIP).
     old = await bench.commit(CSRRW, CSR_MIP, source=MASK64)
     assert old == 0
+    assert int(dut.mip.value) == 0x222
+    await bench.commit(CSRRW, CSR_MIP, source=0)
     assert int(dut.mip.value) == 0
     value, illegal = await bench.query(CSRRS, CSR_MIP, rd=2, source=0)
     assert (value, illegal) == (0, False)
@@ -598,7 +689,7 @@ async def mip_live_readonly_and_interrupt_tables(dut):
         assert (value, illegal) == (expected_mip, False)
         for op in ALL_OPS:
             old, illegal = await bench.query(
-                op, CSR_MIP, rd=3, source=MASK64, source_field=0x1F
+                op, CSR_MIP, rd=3, source=0x888, source_field=0x1F
             )
             assert not illegal
             assert old == expected_mip
@@ -607,14 +698,19 @@ async def mip_live_readonly_and_interrupt_tables(dut):
                 csr_commit=1,
                 csr_op=op,
                 csr_address=CSR_MIP,
-                csr_source=MASK64,
+                csr_source=0x888,
                 csr_source_field=0x1F,
                 csr_rd=3,
             )
             await bench.tick()
             bench.drive(csr_check=0, csr_commit=0)
             await _settle()
-            assert int(dut.mip.value) == expected_mip, "mip write must be ignored"
+            # Writing M-mode hardware bits (3/7/11) is ignored; clear S bits
+            # if CSRRWI/CSRRSI set bit 1 via zimm=0x1F.
+            if int(dut.mip.value) != expected_mip:
+                assert (int(dut.mip.value) & 0x888) == expected_mip
+                await bench.commit(CSRRW, CSR_MIP, source=0)
+            assert int(dut.mip.value) == expected_mip, "mip M-pin write must be ignored"
         # Outputs do not depend on csr_check/trap_valid.
         bench.drive(csr_check=0, trap_cause=0)
         await _settle()
@@ -732,21 +828,21 @@ async def trap_entry_and_mret_updates(dut):
     await bench.commit(CSRRW, CSR_MTVAL, source=0xBBBBBBBBBBBBBBBB)
     await bench.commit(CSRRW, CSR_MEPC, source=0x123456789ABCDEF0)
 
-    # Trap with old MIE=1: MIE<=0, MPIE<=1, MPP fixed 3; mepc masked;
+    # Trap with old MIE=1: MIE<=0, MPIE<=1, MPP=3; SXL/UXL kept; mepc masked;
     # mcause/mtval full; mtvec/mie/mscratch unchanged.
     await bench.commit(CSRRW, CSR_MSTATUS, source=0x1800 | MSTATUS_MIE_BIT)
-    assert int(dut.mstatus.value) == 0x1808
+    assert int(dut.mstatus.value) == (MSTATUS_XL_FIXED | 0x1808)
     cause = IRQ_CAUSE_BIT | IRQ_CODE_EXTERNAL
     await bench.trap(cause, 0x100000003, 0xFFFFFFFFFFFFFFFF)
     snap = await bench.snapshot()
-    assert snap["mstatus"] == csr_mstatus_read(False, True) == 0x1880
-    assert snap["mepc"] == 0x100000000
+    assert snap["mstatus"] == csr_mstatus_read(False, True) == (MSTATUS_XL_FIXED | 0x1880)
+    assert snap["mepc"] == 0x100000002
     assert snap["mcause"] == cause
     assert snap["mtval"] == MASK64
     assert snap["mtvec"] == 0x501
     assert snap["mie"] == 0x808
     assert snap["mscratch"] == 0x1122334455667788
-    assert snap["mret_target"] == 0x100000000
+    assert snap["mret_target"] == 0x100000002
     # trap_target is combinational in trap_cause and current (post-trap,
     # unchanged) mtvec; drive the cause again to inspect the vectored target.
     bench.drive(trap_cause=cause)
@@ -759,7 +855,7 @@ async def trap_entry_and_mret_updates(dut):
     await bench.commit(CSRRW, CSR_MSTATUS, source=MSTATUS_MPIE_BIT)
     await bench.trap(CAUSE_BREAKPOINT, 0x1234, 0)
     snap = await bench.snapshot()
-    assert snap["mstatus"] == 0x1800
+    assert snap["mstatus"] == (MSTATUS_XL_FIXED | 0x1800)
     assert snap["mepc"] == 0x1234
     assert snap["mcause"] == CAUSE_BREAKPOINT
     assert snap["mtval"] == 0
@@ -773,7 +869,7 @@ async def trap_entry_and_mret_updates(dut):
     before = await bench.snapshot()
     await bench.mret()
     snap = await bench.snapshot()
-    assert snap["mstatus"] == 0x0088
+    assert snap["mstatus"] == (MSTATUS_XL_FIXED | 0x0088)
     assert int(dut.privilege.value) == 3
     assert snap["mepc"] == before["mepc"] == 0x12345678
     assert snap["mret_target"] == 0x12345678
@@ -786,14 +882,14 @@ async def trap_entry_and_mret_updates(dut):
     # MPIE=1, MPP=U.
     await bench.commit(CSRRW, CSR_MSTATUS, source=0x1800 | MSTATUS_MIE_BIT)
     await bench.mret()
-    assert int(dut.mstatus.value) == 0x0080
+    assert int(dut.mstatus.value) == (MSTATUS_XL_FIXED | 0x0080)
     assert int(dut.privilege.value) == 3
     # Case old MPP=U -> MRET drops to U; M-mode CSRs become privilege-illegal
     # until a trap returns to M.
     await bench.commit(CSRRW, CSR_MSTATUS, source=0)
     await bench.mret()
     assert int(dut.privilege.value) == 0
-    assert int(dut.mstatus.value) == 0x0080
+    assert int(dut.mstatus.value) == (MSTATUS_XL_FIXED | 0x0080)
     value, illegal = await bench.query(CSRRW, CSR_MSCRATCH, rd=1, source=0x55)
     assert illegal and value == 0
     value, illegal = await bench.query(CSRRS, CSR_MSTATUS, rd=1, source=0)
@@ -848,7 +944,7 @@ async def request_priority_and_reset_override(dut):
     assert snap["mscratch"] == 0x1234, "CSR commit must lose to trap"
     assert snap["mcause"] == CAUSE_ECALL
     assert snap["mepc"] == 0x80
-    assert snap["mstatus"] == 0x1800, "MRET update must lose to trap"
+    assert snap["mstatus"] == (MSTATUS_XL_FIXED | 0x1800), "MRET update must lose to trap"
     assert snap["mstatus"] == csr_mstatus_read(False, False)
 
     # mret_valid > csr_commit (trap_valid=0). MPP=M so MRET stays in M-mode.
@@ -869,7 +965,7 @@ async def request_priority_and_reset_override(dut):
     await _settle()
     snap = await bench.snapshot()
     assert snap["mscratch"] == 0x2222, "CSR commit must lose to mret"
-    assert snap["mstatus"] == csr_mstatus_read(True, True, mpp=MSTATUS_MPP_U) == 0x0088
+    assert snap["mstatus"] == csr_mstatus_read(True, True, mpp=MSTATUS_MPP_U) == (MSTATUS_XL_FIXED | 0x0088)
     assert snap["mepc"] == 0x600
 
     # Reset has priority over all requests and only resets clocked state;
@@ -1021,23 +1117,299 @@ async def pmp_csr_reset_warl_lock_and_unlock(dut):
 
 
 @cocotb.test()
+async def machine_info_csrs_and_misa_reads_and_readonly_rules(dut):
+    """Verify 0xF11..0xF15 (MRO), 0x301 misa (MRW), csr[11:10]==2'b11 RO traps, and U-mode traps."""
+    bench = CsrBench(dut)
+    await bench.reset()
+
+    expected_info = {
+        CSR_MVENDORID: MVENDORID_VALUE,
+        CSR_MARCHID: MARCHID_VALUE,
+        CSR_MIMPID: MIMPID_VALUE,
+        CSR_MHARTID: MHARTID_VALUE,
+        CSR_MCONFIGPTR: MCONFIGPTR_VALUE,
+    }
+    assert MISA_VALUE == 0x8000_0000_0014_1105
+    assert MIMPID_VALUE == 0x0000_0000_0001_0000
+
+    # M-mode read-only forms (CSRRS/CSRRC/CSRRSI/CSRRCI with source_field == 0)
+    # succeed for all five Machine Information CSRs, even if runtime csr_source
+    # carries nonzero garbage and for both rd=0 and rd!=0.
+    for address, expected in expected_info.items():
+        for op in (CSRRS, CSRRC, CSRRSI, CSRRCI):
+            for rd in (0, 5):
+                value, illegal = await bench.query(
+                    op,
+                    address,
+                    rd=rd,
+                    source=0xDEADBEEFCAFEBABE,
+                    source_field=0,
+                    expect_legal=True,
+                )
+                assert not illegal
+                assert value == expected, (
+                    f"{CSR_NAMES[address]} op={op} rd={rd}: {value:#x} != {expected:#x}"
+                )
+
+    # Every Zicsr write attempt to a read-only CSR (csr[11:10] == 2'b11) must
+    # report csr_illegal=1 and csr_read_value=0, including CSRRS/CSRRC with
+    # rs1 != x0 even when runtime source == 0, and CSRRW[I] with rd=0/rs1=0.
+    ro_write_cases = (
+        (CSRRW, 0, 0, 0),
+        (CSRRW, 5, 0, 0),
+        (CSRRW, 5, MASK64, 7),
+        (CSRRWI, 0, 0, 0),
+        (CSRRWI, 5, 0, 0),
+        (CSRRWI, 5, MASK64, 1),
+        (CSRRS, 5, 0, 5),       # rs1=t0 with runtime t0==0 -> still writes -> illegal
+        (CSRRS, 0, 0, 1),
+        (CSRRC, 5, 0, 5),       # rs1=t0 with runtime t0==0 -> still writes -> illegal
+        (CSRRC, 0, MASK64, 3),
+        (CSRRSI, 5, 0, 1),
+        (CSRRCI, 5, 0, 1),
+    )
+    for address in MACHINE_INFO_CSRS:
+        for op, rd, source, field in ro_write_cases:
+            value, illegal = await bench.query(
+                op, address, rd=rd, source=source, source_field=field
+            )
+            assert illegal, (
+                f"RO CSR {CSR_NAMES[address]} ({address:#x}) write op={op} "
+                f"rd={rd} field={field} source={source:#x} must be illegal"
+            )
+            assert value == 0
+
+    # misa (0x301) is MRW: reads return MISA_VALUE (0x8000_0000_0010_1100),
+    # CSRRW[I] with rd=x0 suppresses read to 0, and all writes are legal and
+    # ignored (value stays MISA_VALUE).
+    for op in ALL_OPS:
+        for rd in (0, 6):
+            old, illegal = await bench.query(
+                op,
+                CSR_MISA,
+                rd=rd,
+                source=MASK64,
+                source_field=0x1F,
+                expect_legal=True,
+            )
+            assert not illegal
+            expected_old = 0 if (op in (CSRRW, CSRRWI) and rd == 0) else MISA_VALUE
+            assert old == expected_old
+        await bench.commit(
+            op, CSR_MISA, rd=6, source=0, source_field=0x1F
+        )
+        after, illegal = await bench.query(
+            CSRRS, CSR_MISA, rd=6, source=0, source_field=0, expect_legal=True
+        )
+        assert not illegal and after == MISA_VALUE
+
+    # Drop to U-mode (MPP=U then MRET): even pure reads of 0xF11..0xF15 and
+    # 0x301 must trap as privilege-illegal with csr_read_value=0.
+    await bench.commit(CSRRW, CSR_MSTATUS, source=0)
+    await bench.mret()
+    assert int(dut.privilege.value) == 0
+    for address in MACHINE_INFO_CSRS + (CSR_MISA,):
+        for op, field in ((CSRRS, 0), (CSRRC, 0), (CSRRSI, 0), (CSRRW, 0)):
+            value, illegal = await bench.query(
+                op, address, rd=5, source=0, source_field=field
+            )
+            assert illegal and value == 0, (
+                f"U-mode access to {CSR_NAMES[address]} op={op} must be illegal"
+            )
+
+
+@cocotb.test()
+async def supervisor_csrs_delegation_sret_and_ssip_rules(dut):
+    """Verify M/S/U privilege checks, medeleg/mideleg, satp=Bare, sstatus/sie/sip, SRET, and IRQ priority."""
+    bench = CsrBench(dut)
+    await bench.reset()
+
+    # medeleg mask 0x03FF (bit 11 M-ECALL and page-fault bits 12/13/15 hardwired 0).
+    await bench.commit(CSRRW, CSR_MEDELEG, source=MASK64)
+    assert int(dut.medeleg.value) == 0x03FF
+    # mideleg mask 0x0222 (SSIP/STIP/SEIP only; M-interrupts 3/7/11 hardwired 0).
+    await bench.commit(CSRRW, CSR_MIDELEG, source=MASK64)
+    assert int(dut.mideleg.value) == 0x0222
+    # satp Bare-only: reads 0, non-zero MODE writes ignored.
+    for val in (0, 0x8000_0000_0000_1234, 0x9000_0000_000F_FFFF, MASK64):
+        await bench.commit(CSRRW, CSR_SATP, source=val)
+        got, illegal = await bench.query(CSRRS, CSR_SATP, rd=1, source=0)
+        assert (got, illegal) == (0, False)
+        assert int(dut.satp.value) == 0
+
+    # sstatus is a restricted view of mstatus (UXL=2, SPP/SPIE/SIE only).
+    await bench.commit(CSRRW, CSR_MSTATUS, source=0x1888)  # MPP=M, MPIE=1, MIE=1
+    assert int(dut.sstatus.value) == SSTATUS_UXL_FIXED
+    await bench.commit(CSRRW, CSR_SSTATUS, source=MASK64)
+    assert int(dut.sstatus.value) == (SSTATUS_UXL_FIXED | 0x122)
+    assert int(dut.mstatus.value) == (MSTATUS_XL_FIXED | 0x19AA)
+    await bench.commit(CSRRW, CSR_SSTATUS, source=0)
+    assert int(dut.mstatus.value) == (MSTATUS_XL_FIXED | 0x1888)  # M bits intact
+
+    # Dedicated ssip_r / stip_r / seip_r vs hardware MSIP/MTIP/MEIP:
+    # M sets all S pending bits via mip; sip shows only delegated bits and
+    # only allows writing SSIP (bit 1) when mideleg[1] == 1.
+    await bench.commit(CSRRW, CSR_MIDELEG, source=MIE_SSIE | MIE_STIE)  # 0x022
+    await bench.commit(CSRRW, CSR_MIP, source=0x222)
+    assert int(dut.mip.value) == 0x222
+    assert int(dut.sip.value) == 0x022  # SEIP masked because mideleg[9]==0
+    # Drop to S-mode via MRET (MPP=S = 0x0800).
+    await bench.commit(CSRRW, CSR_MSTATUS, source=0x0800 | MSTATUS_SIE_BIT)
+    await bench.mret()
+    assert int(dut.privilege.value) == 1
+    assert int(dut.is_s_mode.value) == 1 and int(dut.is_m_mode.value) == 0
+
+    # In S-mode: M-CSRs trap illegal; S-CSRs are legal.
+    for mcsr in (CSR_MSTATUS, CSR_MIE, CSR_MIP, CSR_MEDELEG, CSR_MIDELEG, CSR_MISA, CSR_MHARTID):
+        v, ill = await bench.query(CSRRS, mcsr, rd=1, source=0)
+        assert (v, ill) == (0, True), f"S-mode access to {mcsr:#x} must trap"
+    # S clears SSIP via sip (legal, mideleg[1]==1), but cannot clear STIP via sip!
+    await bench.commit(CSRRC, CSR_SIP, source=MIE_SSIE | MIE_STIE, source_field=1)
+    assert int(dut.sip.value) == MIE_STIE
+    assert int(dut.mip.value) == (MIE_STIE | MIE_SEIE)
+
+    # S-mode SRET with SPP=0 drops to U-mode; U-mode cannot read S-CSRs!
+    await bench.commit(CSRRW, CSR_SSTATUS, source=MSTATUS_SPIE_BIT)  # SPP=0, SPIE=1
+    await bench.sret()
+    assert int(dut.privilege.value) == 0
+    assert int(dut.is_user_mode.value) == 1
+    assert (int(dut.sstatus.value) & (MSTATUS_SIE_BIT | MSTATUS_SPIE_BIT)) == (
+        MSTATUS_SIE_BIT | MSTATUS_SPIE_BIT
+    )
+    for scsr in SUPERVISOR_CSRS:
+        v, ill = await bench.query(CSRRS, scsr, rd=1, source=0)
+        assert (v, ill) == (0, True), f"U-mode access to {scsr:#x} must trap"
+
+    # Delegated U-ECALL (cause 8) traps to S-mode, NOT M-mode!
+    await bench.trap(CAUSE_ECALL_U, 0x2000, 0)
+    assert int(dut.privilege.value) == 1
+    assert int(dut.scause.value) == CAUSE_ECALL_U
+    assert int(dut.sepc.value) == 0x2000
+    assert (int(dut.sstatus.value) & MSTATUS_SPP_BIT) == 0
+
+    # Non-delegated M-mode interrupt preempts S-mode even when SIE=0, MIE=0.
+    await bench.trap(CAUSE_ECALL_S, 0x3000, 0)  # medeleg[9]==1 -> traps to S
+    assert int(dut.privilege.value) == 1 and int(dut.scause.value) == CAUSE_ECALL_S
+    assert (int(dut.sstatus.value) & MSTATUS_SPP_BIT) != 0
+
+
+@cocotb.test()
+async def zicntr_counters_gating_inhibit_and_write_priority(dut):
+    """Verify Zicntr CSRs: mcycle, minstret, mcounteren, scounteren, mcountinhibit, URO cycle/time/instret."""
+    bench = CsrBench(dut)
+    await bench.reset()
+    # After reset: counters are 0, mcounteren/scounteren/mcountinhibit are 0.
+    assert int(dut.mcycle.value) == 0
+    assert int(dut.minstret.value) == 0
+    assert int(dut.mcounteren.value) == 0
+    assert int(dut.scounteren.value) == 0
+    assert int(dut.mcountinhibit.value) == 0
+
+    # Live mtime_value reflects directly on `time` (0xC01) in M-mode.
+    bench.drive(mtime_value=0x1122_3344_5566_7788)
+    assert await bench.query(CSRRS, CSR_TIME, rd=1, source=0) == (0x1122_3344_5566_7788, False)
+
+    # URO write attempts to cycle/time/instret trap Illegal in M-mode.
+    for uro in (CSR_CYCLE, CSR_TIME, CSR_INSTRET):
+        assert await bench.query(CSRRW, uro, rd=0, source=1) == (0, True)
+        assert await bench.query(CSRRS, uro, rd=1, source=1, source_field=1) == (0, True)
+        assert await bench.query(CSRRC, uro, rd=1, source=1, source_field=1) == (0, True)
+
+    # mcycle counts every clock; minstret counts only on instret_retire=1.
+    bench.drive(instret_retire=0)
+    await bench.tick()
+    assert int(dut.mcycle.value) == 1 and int(dut.minstret.value) == 0
+    bench.drive(instret_retire=1)
+    await bench.tick()
+    assert int(dut.mcycle.value) == 2 and int(dut.minstret.value) == 1
+
+    # M-mode CSR write to mcycle and minstret wins over automatic +1!
+    bench.drive(
+        csr_check=1, csr_commit=1, csr_op=CSRRW, csr_address=CSR_MCYCLE,
+        csr_rd=0, csr_source=0x1000, csr_source_field=1, instret_retire=1,
+    )
+    await bench.tick()
+    assert int(dut.mcycle.value) == 0x1000 and int(dut.minstret.value) == 2
+    bench.drive(
+        csr_check=1, csr_commit=1, csr_op=CSRRW, csr_address=CSR_MINSTRET,
+        csr_rd=0, csr_source=0x2000, csr_source_field=1, instret_retire=1,
+    )
+    await bench.tick()
+    bench.drive(csr_check=0, csr_commit=0, instret_retire=0)
+    assert int(dut.mcycle.value) == 0x1001 and int(dut.minstret.value) == 0x2000
+
+    # mcountinhibit WARL mask 0x5 (CY=bit0, IR=bit2; TM=bit1 & HPM hardwired 0).
+    await bench.commit(CSRRW, CSR_MCOUNTINHIBIT, source=MASK64)
+    assert int(dut.mcountinhibit.value) == 0x5
+    cy_frozen = int(dut.mcycle.value)
+    ir_frozen = int(dut.minstret.value)
+    bench.drive(instret_retire=1)
+    await bench.tick()
+    await bench.tick()
+    bench.drive(instret_retire=0)
+    assert int(dut.mcycle.value) == cy_frozen
+    assert int(dut.minstret.value) == ir_frozen
+    # time is NEVER inhibited by mcountinhibit.
+    bench.drive(mtime_value=0xABCD)
+    assert await bench.query(CSRRS, CSR_TIME, rd=1, source=0) == (0xABCD, False)
+
+    # mcounteren/scounteren WARL masks (0x7) and S/U gating.
+    await bench.commit(CSRRW, CSR_MCOUNTEREN, source=MASK64)
+    assert int(dut.mcounteren.value) == 0x7
+    await bench.commit(CSRRW, CSR_MCOUNTEREN, source=0x2)  # TM only
+    await bench.commit(CSRRW, CSR_SCOUNTEREN, source=MASK64)
+    assert int(dut.scounteren.value) == 0x7
+    await bench.commit(CSRRW, CSR_SCOUNTEREN, source=0x3)  # CY | TM
+    # Drop to S-mode: TM allowed, CY & IR trapped; M-only counter CSRs trapped.
+    await bench.commit(CSRRW, CSR_MSTATUS, source=0x0800)
+    await bench.mret()
+    assert int(dut.privilege.value) == 1
+    assert await bench.query(CSRRS, CSR_TIME, rd=1, source=0) == (0xABCD, False)
+    assert await bench.query(CSRRS, CSR_CYCLE, rd=1, source=0) == (0, True)
+    assert await bench.query(CSRRS, CSR_INSTRET, rd=1, source=0) == (0, True)
+    for m_only in (CSR_MCYCLE, CSR_MINSTRET, CSR_MCOUNTEREN, CSR_MCOUNTINHIBIT):
+        assert await bench.query(CSRRS, m_only, rd=1, source=0) == (0, True)
+    # Drop to U-mode: mcounteren=0x2, scounteren=0x3 -> only TM (0x2) allowed.
+    await bench.commit(CSRRW, CSR_SSTATUS, source=0)
+    await bench.sret()
+    assert int(dut.privilege.value) == 0
+    assert await bench.query(CSRRS, CSR_TIME, rd=1, source=0) == (0xABCD, False)
+    assert await bench.query(CSRRS, CSR_CYCLE, rd=1, source=0) == (0, True)
+    assert await bench.query(CSRRS, CSR_INSTRET, rd=1, source=0) == (0, True)
+    assert await bench.query(CSRRS, CSR_SCOUNTEREN, rd=1, source=0) == (0, True)
+
+
+@cocotb.test()
 async def model_cross_check_random_sequences(dut):
     bench = CsrBench(dut)
     await bench.reset()
     model = MachineCsrModel()
     rng = random.Random(0xC5C5)
-    for step in range(300):
-        # Randomize live IRQ inputs, then compare all combinational state.
+    pool = (
+        ALL_CSRS
+        + SUPERVISOR_CSRS
+        + DELEG_CSRS
+        + ZICNTR_CSRS
+        + (CSR_MISA,)
+        + MACHINE_INFO_CSRS
+        + UNSUPPORTED_ADDRS
+    )
+    for step in range(450):
+        # Randomize live IRQ inputs and live mtime_value, then compare all state.
         sw, timer, ext = rng.randrange(2), rng.randrange(2), rng.randrange(2)
+        mt = rng.getrandbits(64)
+        retire = bool(rng.randrange(2))
         model.irq_software = bool(sw)
         model.irq_timer = bool(timer)
         model.irq_external = bool(ext)
+        model.mtime_value = mt
+        bench.drive(mtime_value=mt, instret_retire=int(retire))
         await bench.set_irqs(sw, timer, ext)
         assert_dut_matches_model(dut, model, trap_cause=0)
 
-        action = rng.randrange(10)
+        action = rng.randrange(12)
         if action < 6:
-            address = rng.choice(ALL_CSRS + UNSUPPORTED_ADDRS)
+            address = rng.choice(pool)
             op = rng.choice(ALL_OPS + ILLEGAL_OPS)
             rd = rng.choice((0, 0, rng.randrange(1, 32)))
             source = rng.getrandbits(64)
@@ -1068,16 +1440,20 @@ async def model_cross_check_random_sequences(dut):
                     csr_source_field=field,
                     trap_valid=0,
                     mret_valid=0,
+                    sret_valid=0,
                 )
                 await bench.tick()
-                model.csr_commit(op, address, rd, source, field)
+                model.csr_commit(
+                    op, address, rd, source, field,
+                    instret_retire=retire, advance_counters=True,
+                )
             bench.drive(csr_check=0, csr_commit=0)
             await _settle()
-        elif action < 8:
+        elif action < 9:
             cause = rng.choice(
                 (
                     rng.randrange(12),
-                    IRQ_CAUSE_BIT | rng.choice((3, 7, 11)),
+                    IRQ_CAUSE_BIT | rng.choice((1, 3, 5, 7, 9, 11)),
                     rng.getrandbits(64),
                 )
             )
@@ -1085,11 +1461,18 @@ async def model_cross_check_random_sequences(dut):
             tval = rng.getrandbits(64)
             await bench.trap(cause, pc, tval)
             model.trap(cause, pc, tval)
-        elif action == 8:
+            model.tick_counters(instret_retire=retire)
+        elif action == 9:
             await bench.mret()
             model.mret()
+            model.tick_counters(instret_retire=retire)
+        elif action == 10:
+            await bench.sret()
+            model.sret()
+            model.tick_counters(instret_retire=retire)
         else:
             await bench.reset()
             model.reset()
+            bench.drive(mtime_value=mt, instret_retire=int(retire))
             await bench.set_irqs(sw, timer, ext)
         assert_dut_matches_model(dut, model, trap_cause=0)

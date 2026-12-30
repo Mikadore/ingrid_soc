@@ -95,12 +95,21 @@ def fake_repo(tmp_path: Path) -> Path:
         "test_ingrid_boot_slice_zig_uart",
         "test_ingrid_boot_slice_umode",
         "test_ingrid_spade_umode_pmp",
+        "test_ingrid_spade_smode",
+        "test_ingrid_spade_zicntr",
+        "test_ingrid_spade_czbb",
+        "test_ingrid_spade_atomics",
+        "test_spade_decompress",
+        "test_spade_bitmanip",
         "test_spade_pmp",
         "test_ingrid_uart_irq",
         "test_spade_clint",
         "test_ingrid_clint_irq",
         "test_ingrid_kernel_boot",
         "test_ingrid_uart_rx_probe",
+        "test_ingrid_cache_ctrl",
+        "test_spade_cache_seam",
+        "test_ingrid_ddr_wrapper",
     ):
         _touch(root / "sim" / "test" / f"{name}.py", "# cocotb test module placeholder\n")
     for name in ("hello.zig", "link.ld"):
@@ -117,9 +126,11 @@ def fake_repo(tmp_path: Path) -> Path:
         _touch(root / "sw" / "umode-payload" / name)
     for name in ("uart-rx-probe.zig", "link.ld"):
         _touch(root / "sw" / "uart-rx-probe" / name)
+    for name in ("ddr-proof.zig", "link.ld"):
+        _touch(root / "sw" / "ddr-proof" / name)
     for name in (
-        "firmware.zig", "arch.zig", "mmio.zig", "clint.zig", "mailbox.zig",
-        "uart.zig", "evidence.zig", "pmp.zig",
+        "firmware.zig", "arch.zig", "mmio.zig", "clint.zig",
+        "mailbox.zig", "uart.zig", "evidence.zig", "pmp.zig",
     ):
         _touch(root / "sw" / "zig" / name)
     for path in (
@@ -129,6 +140,8 @@ def fake_repo(tmp_path: Path) -> Path:
         "kernel/src/main.zig",
         "kernel/src/lib.zig",
         "kernel/src/arch.zig",
+        "kernel/src/sbi.zig",
+        "kernel/src/m2s_events.zig",
         "kernel/src/clint.zig",
         "kernel/src/mmio.zig",
         "kernel/src/uart.zig",
@@ -170,7 +183,10 @@ def fake_repo(tmp_path: Path) -> Path:
         "hps/ingrid-hps/src/mmio.rs",
         "hps/ingrid-hps/src/protocol/boot.rs",
         "hps/ingrid-hps/src/protocol/bram.rs",
+        "hps/ingrid-hps/src/protocol/cache_ctrl.rs",
+        "hps/ingrid-hps/src/protocol/ddr.rs",
         "hps/ingrid-hps/src/protocol/ipc.rs",
+        "hps/ingrid-hps/src/protocol/m2s.rs",
         "hps/ingrid-hps/src/protocol/mailbox.rs",
         "hps/ingrid-hps/src/protocol/mod.rs",
         "hps/ingrid-hps/src/sim/backend.rs",
@@ -187,6 +203,7 @@ def fake_repo(tmp_path: Path) -> Path:
     for path in (
         "platform/ghrd/ip/ingrid_spade_core/ingrid_spade_core_wrapper.sv",
         "platform/ghrd/ip/ingrid_bringup/ingrid_bringup.sv",
+        "platform/ghrd/ip/ingrid_cache_ctrl/ingrid_cache_ctrl.sv",
         "platform/ghrd/ip/ingrid_mailbox/ingrid_mailbox.sv",
         "platform/ghrd/ip/ingrid_uart/ingrid_uart_wrapper.sv",
         "platform/ghrd/ip/ingrid_clint/ingrid_clint_wrapper.sv",
@@ -214,9 +231,9 @@ def fake_repo(tmp_path: Path) -> Path:
     _touch(root / "swim.toml", 'name = "ingrid_spade"\n')
     _touch(root / "swim.lock", '[spade]\ncommit = "fixture"\n')
     for name in (
-        "main", "alu", "avalon_mm", "clint", "common", "csr", "decode",
-        "divider", "memory_unit", "multiplier", "pmp", "regfile", "timer",
-        "uart", "util",
+        "main", "alu", "avalon_mm", "bitmanip", "cache_seam", "clint", "common",
+        "csr", "decode", "decompress", "divider", "memory_unit", "multiplier",
+        "pmp", "regfile", "timer", "uart", "util",
     ):
         _touch(root / "src" / f"{name}.spade", "// fixture\n")
     _touch(root / "pyproject.toml", '[project]\nname = "ingrid-soc"\n')

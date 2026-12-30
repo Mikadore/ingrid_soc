@@ -15,6 +15,7 @@
 use crate::mmio::io_barrier;
 use crate::platform;
 use crate::protocol::bram::Bram;
+use crate::protocol::m2s::M2sEventQueue;
 use crate::protocol::mailbox::Mailbox;
 use crate::error::{AccessError, IpcError};
 
@@ -87,6 +88,7 @@ pub const OP_TEST_CALL_HPS: u16 = 0x0004;
 pub const OP_EVT_BOOT_READY: u16 = 0x0101;
 pub const OP_EVT_HEARTBEAT: u16 = 0x0102;
 pub const OP_EVT_HOST_CALL_DONE: u16 = 0x0103;
+pub const OP_EVT_USB_TX_DONE: u16 = 0x8003;
 
 pub const OP_HOST_ECHO: u16 = 0x0201;
 pub const OP_HOST_GET_TIME: u16 = 0x0202;
@@ -290,6 +292,34 @@ impl HostCallDone {
             outcome,
             remote_status,
             data: payload[12..12 + data_len].to_vec(),
+        })
+    }
+}
+
+/// Decoded `OP_EVT_USB_TX_DONE` (`0x8003`, 32-byte little-endian payload)
+/// emitted by the S-mode kernel after completing a `USB_TX_DATA` event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UsbTxDoneEvent {
+    pub event_seq: u32,
+    pub mbox_seq: u32,
+    pub transfer_cookie: u64,
+    pub len: u64,
+    pub checksum: u64,
+}
+
+impl UsbTxDoneEvent {
+    pub const WIRE_LEN: usize = 32;
+
+    pub fn decode(payload: &[u8]) -> Option<Self> {
+        if payload.len() < Self::WIRE_LEN {
+            return None;
+        }
+        Some(Self {
+            event_seq: decode_u32(payload, 0)?,
+            mbox_seq: decode_u32(payload, 4)?,
+            transfer_cookie: decode_u64(payload, 8)?,
+            len: decode_u64(payload, 16)?,
+            checksum: decode_u64(payload, 24)?,
         })
     }
 }
@@ -505,17 +535,56 @@ impl IpcTransport {
         if status.pending {
             return Ok(false);
         }
-        let seq = u64::from(self.doorbell_seq);
+        let seq = self.alloc_doorbell_seq();
+        self.mailbox
+            .stage_request(0, 0, 0, platform::MBOX_CMD_IPC, u64::from(seq))?;
+        self.mailbox
+            .verify_staging(0, 0, 0, platform::MBOX_CMD_IPC, u64::from(seq))?;
+        self.mailbox.ring_doorbell()?;
+        Ok(true)
+    }
+
+    /// Non-blocking typed mailbox event submission (`MBOX_CMD_EVENT = 3`)
+    /// sharing the same doorbell sequence counter and `IRQ_STATUS.PENDING`
+    /// serialization as `wake_core_if_idle`.
+    ///
+    /// Returns `Ok(Some(mbox_seq))` when the doorbell was rung, or `Ok(None)`
+    /// when a previous doorbell is still pending (zero `OVERRUN`).
+    pub fn try_send_mailbox_event(
+        &mut self,
+        event_id: u32,
+        arg0: u64,
+        arg1: u64,
+        arg2: u64,
+    ) -> Result<Option<u32>, IpcError> {
+        let status = self.mailbox.irq_status()?;
+        if status.pending {
+            return Ok(None);
+        }
+        let seq = self.alloc_doorbell_seq();
+        let sent = self
+            .mailbox
+            .try_send_event(event_id, arg0, arg1, arg2, u64::from(seq))?;
+        if sent {
+            Ok(Some(seq))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Returns a view over the BRAM `m2s_events` region (`0x4800..0x4FFF`)
+    /// sharing this transport's BRAM mapping.
+    pub fn m2s_queue(&self) -> M2sEventQueue {
+        M2sEventQueue::from_bram(&self.bram)
+    }
+
+    fn alloc_doorbell_seq(&mut self) -> u32 {
+        let seq = self.doorbell_seq;
         self.doorbell_seq = self.doorbell_seq.wrapping_add(1);
         if self.doorbell_seq == 0 {
             self.doorbell_seq = 1;
         }
-        self.mailbox
-            .stage_request(0, 0, 0, platform::MBOX_CMD_IPC, seq)?;
-        self.mailbox
-            .verify_staging(0, 0, 0, platform::MBOX_CMD_IPC, seq)?;
-        self.mailbox.ring_doorbell()?;
-        Ok(true)
+        seq
     }
 
     /// Reads the next cursor/sequence state for diagnostics/tests.
@@ -540,7 +609,7 @@ impl IpcTransport {
             return Err(AccessError::AccessOutOfBounds);
         }
         let ram_base = platform::IPC_BASE
-            .checked_sub(platform::RAM_BASE)
+            .checked_sub(platform::BRAM_BASE)
             .ok_or(AccessError::AccessOutOfBounds)?;
         let absolute = ram_base
             .checked_add(relative)
@@ -835,9 +904,9 @@ pub(crate) mod test_support {
 
     use super::*;
 
-    pub(crate) const RAM_LEN: usize = platform::RAM_SIZE as usize;
+    pub(crate) const RAM_LEN: usize = platform::BRAM_SIZE as usize;
     pub(crate) const IPC_RAM_OFFSET: usize =
-        (platform::IPC_BASE - platform::RAM_BASE) as usize;
+        (platform::IPC_BASE - platform::BRAM_BASE) as usize;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(crate) struct MemEvent {

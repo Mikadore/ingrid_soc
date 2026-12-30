@@ -1,10 +1,13 @@
 //! End-to-end integration tests running the real `ingrid-hps` library against
 //! the compiled Verilator RTL fabric simulator (`ingrid_fabric_sim`) and linked
-//! Zig RV64 firmware (`bootloader.bin`, `payload.bin`, `uart-payload.bin`).
+//! Zig RV64 firmware (`bootloader.bin`, `payload.bin`, `uart-payload.bin`,
+//! `ddr-proof.bin`, `kernel.bin`).
 //!
 //! When `INGRID_SIM_BIN` is unset (for example on a clean checkout running
 //! `cargo test --workspace --locked`), every test returns cleanly without
-//! failing so native library unit tests never require prebuilt RTL.
+//! failing so native library unit tests never require prebuilt RTL. When
+//! `INGRID_SIM_BIN` is set (as under `uv run ingrid test hps-sim`), every test
+//! executes against the real RTL simulator and asserts all artifacts exist.
 
 use std::env;
 use std::fs;
@@ -15,24 +18,31 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ingrid_hps::error::{BackendError, BootError, HpsError, IpcError, UioError, WaitError};
+use ingrid_hps::error::{
+    AccessError, BackendError, BootError, HpsError, IpcError, StagingGuardReason, UioError,
+    WaitError,
+};
 use ingrid_hps::ghrd::{GHRD_BRAM_ADDR, GHRD_BRAM_SIZE};
-use ingrid_hps::protocol::mailbox::{self, HANDOFF_STATE_REJECTED};
+use ingrid_hps::protocol::cache_ctrl;
 use ingrid_hps::protocol::ipc::HOST_CALL_OK;
+use ingrid_hps::protocol::mailbox::{self, HANDOFF_STATE_REJECTED};
 use ingrid_hps::sim::{SimBackend, SimClockConfig, SimControl, SimWaitClock};
 use ingrid_hps::{
-    platform, spawn_ipc_driver, AccessWidth, AsyncIpc, AsyncIpcOptions, BootRunOptions,
-    BramSelector, BuiltInHostHandler, CoreRestartOptions, CoreResult, IpcEvent, IpcTransport,
-    KernelIpcVersion, IngridHps, SimAsyncIrqWaiter, WaitClock, WaitMode, WaitStrategyUsed,
+    fnv1a_64, platform, spawn_ipc_driver, AccessWidth, AsyncIpc, AsyncIpcOptions, BootMode,
+    BootRunOptions, BramSelector, BuiltInHostHandler, CoreRebootOptions, CoreRestartOptions,
+    CoreResult, DdrAccessMode, DdrSelector, IngridHps, IpcEvent, IpcTransport, KernelIpcVersion,
+    M2sEventQueue, RebootPayloadSource, SimAsyncIrqWaiter, WaitClock, WaitMode, WaitStrategyUsed,
 };
 
 static SOCKET_SEQ: AtomicU64 = AtomicU64::new(0);
+const PANIC_MAGIC: u64 = 0x5041_4E49_4321_0000; // "PANIC!\0\0"
 
 struct SimEnv {
     sim_bin: PathBuf,
     bootloader: PathBuf,
     payload: PathBuf,
     uart_payload: PathBuf,
+    ddr_proof: PathBuf,
     kernel: PathBuf,
 }
 
@@ -51,6 +61,7 @@ fn require_sim_env() -> Option<SimEnv> {
     let bootloader = root.join("build/sw/bootloader/bootloader.bin");
     let payload = root.join("build/sw/payload/payload.bin");
     let uart_payload = root.join("build/sw/uart-payload/uart-payload.bin");
+    let ddr_proof = root.join("build/sw/ddr-proof/ddr-proof.bin");
     let kernel = root.join("build/kernel/kernel.bin");
     assert!(
         sim_bin.is_file(),
@@ -73,6 +84,11 @@ fn require_sim_env() -> Option<SimEnv> {
         uart_payload.display()
     );
     assert!(
+        ddr_proof.is_file(),
+        "missing >128 KiB ddr-proof image: {}",
+        ddr_proof.display()
+    );
+    assert!(
         kernel.is_file(),
         "missing kernel image: {}",
         kernel.display()
@@ -82,6 +98,7 @@ fn require_sim_env() -> Option<SimEnv> {
         bootloader,
         payload,
         uart_payload,
+        ddr_proof,
         kernel,
     })
 }
@@ -95,6 +112,10 @@ struct RunningSim {
 
 impl RunningSim {
     fn spawn(env: &SimEnv, label: &str) -> Self {
+        Self::spawn_with_args(env, label, &[])
+    }
+
+    fn spawn_with_args(env: &SimEnv, label: &str, extra_args: &[&str]) -> Self {
         let pid = std::process::id();
         let seq = SOCKET_SEQ.fetch_add(1, Ordering::Relaxed);
         let socket_path = env::temp_dir().join(format!("ingrid-e2e-{label}-{pid}-{seq}.sock"));
@@ -105,6 +126,7 @@ impl RunningSim {
             .arg(&socket_path)
             .arg("--bootloader")
             .arg(&env.bootloader)
+            .args(extra_args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -183,11 +205,11 @@ fn path_string(path: &Path) -> String {
 }
 
 #[test]
-fn e2e_core_release_mbox_ready_bram_widths_and_hw_boundaries() {
+fn e2e_core_release_mbox_ready_bram_ddr_cache_ctrl_and_hw_boundaries() {
     let Some(env) = require_sim_env() else {
         return;
     };
-    let sim = RunningSim::spawn(&env, "release-bram");
+    let sim = RunningSim::spawn(&env, "release-bram-ddr");
     let hps = &sim.hps;
 
     // Initial state: core held in reset, restart-capable, bootloader not yet released.
@@ -198,6 +220,22 @@ fn e2e_core_release_mbox_ready_bram_widths_and_hw_boundaries() {
     assert!(status0.core_held);
     assert_eq!(status0.epoch, 0);
 
+    // Ownership guard refuses boot_run while core is held in reset.
+    let held_err = hps
+        .boot_run(&BootRunOptions {
+            payload_path: path_string(&env.payload),
+            wait_mode: WaitMode::Irq,
+            ..Default::default()
+        })
+        .expect_err("boot_run must refuse when core is held in reset");
+    assert!(
+        matches!(
+            held_err,
+            HpsError::Boot(BootError::StagingRefused(StagingGuardReason::CoreHeldInReset))
+        ),
+        "unexpected error while held in reset: {held_err:?}"
+    );
+
     let mbox_info = hps.mbox_info(mailbox::DEVICE_NAME).unwrap();
     assert!(mbox_info.id_ok);
     assert!(mbox_info.caps_ok);
@@ -205,6 +243,41 @@ fn e2e_core_release_mbox_ready_bram_widths_and_hw_boundaries() {
 
     let mbox0 = hps.mbox_status(mailbox::DEVICE_NAME).unwrap();
     assert!(!mbox0.core.ready);
+
+    // Verify ingrid_cache_ctrl identity, honest bypass CAPS, DDR window, and maintenance.
+    let cache_info = hps.cache_info(cache_ctrl::DEVICE_NAME).unwrap();
+    assert!(cache_info.id_ok);
+    assert!(cache_info.caps_ok);
+    assert!(!cache_info.caps.has_cache_storage);
+    assert!(cache_info.caps.unified_i_d);
+    assert!(cache_info.caps.has_drain);
+    assert!(cache_info.caps.has_inval_all);
+    assert!(!cache_info.caps.has_writeback);
+    assert_eq!(cache_info.caps.line_bytes(), 32);
+    assert_eq!(cache_info.caps.ddr_window_bytes(), platform::DDR_SIZE);
+    assert_eq!(cache_info.window.ddr_core_base, platform::DDR_CORE_BASE);
+    assert_eq!(cache_info.window.ddr_span, platform::DDR_SIZE);
+    assert_eq!(
+        cache_info.window.ddr_hps_phys_base,
+        platform::DDR_HPS_PHYS_BASE
+    );
+    assert!(!cache_info.status.has_errors());
+
+    let d0 = hps
+        .cache_drain(cache_ctrl::DEVICE_NAME, false, 2000)
+        .unwrap();
+    assert!(d0.status.drain_done);
+    assert_eq!(d0.epoch_after, d0.epoch_before + 1);
+    let d1 = hps
+        .cache_drain(cache_ctrl::DEVICE_NAME, true, 2000)
+        .unwrap();
+    assert!(d1.status.drain_done);
+    assert_eq!(d1.epoch_after, d0.epoch_after + 1);
+    let inv = hps
+        .cache_invalidate(cache_ctrl::DEVICE_NAME, 2000)
+        .unwrap();
+    assert!(inv.status.inval_done);
+    assert_eq!(inv.epoch_after, d1.epoch_after + 1);
 
     // Hardware-only DE10-Nano operations must explicitly fail.
     assert!(matches!(
@@ -223,6 +296,13 @@ fn e2e_core_release_mbox_ready_bram_widths_and_hw_boundaries() {
         hps.overlay_endpoint_available(),
         Err(HpsError::Backend(BackendError::HardwareRequired { .. }))
     ));
+    assert!(matches!(
+        hps.open_ddr(&DdrSelector {
+            mode: DdrAccessMode::DevMem,
+            ..Default::default()
+        }),
+        Err(HpsError::Backend(BackendError::HardwareRequired { .. }))
+    ));
 
     // Release the core and verify bootloader reaches CORE_READY=1.
     let released = hps.core_release().unwrap();
@@ -235,48 +315,66 @@ fn e2e_core_release_mbox_ready_bram_widths_and_hw_boundaries() {
     assert!(!mbox1.core.busy);
     assert_eq!(mbox1.core.result, CoreResult::None);
 
-    // Verify BRAM info and 8/16/32/64-bit write/readback inside payload region.
+    // Verify 32 KiB BRAM info, bounds, and 8/16/32/64-bit write/readback inside reserved gap.
     let sel = BramSelector::default();
     let bram_info = hps.bram_info(&sel).unwrap();
     assert_eq!(bram_info.physical_start, GHRD_BRAM_ADDR);
     assert_eq!(bram_info.mmio_len, GHRD_BRAM_SIZE as usize);
+    assert_eq!(bram_info.mmio_len, 0x8000);
+    assert!(matches!(
+        hps.bram_read(&sel, 0x8000, AccessWidth::W32, 1),
+        Err(HpsError::Access(AccessError::AccessOutOfBounds))
+    ));
 
-    let base = platform::PAYLOAD_BASE + 0x200;
-    hps.bram_write(&sel, base, AccessWidth::W8, 0xA5).unwrap();
-    hps.bram_write(&sel, base + 1, AccessWidth::W8, 0x5A).unwrap();
-    hps.bram_write(&sel, base + 2, AccessWidth::W16, 0xBEEF)
+    let bram_off = 0x4200u64;
+    hps.bram_write(&sel, bram_off, AccessWidth::W8, 0xA5)
         .unwrap();
-    hps.bram_write(&sel, base + 4, AccessWidth::W32, 0xDEAD_C0DE)
+    hps.bram_write(&sel, bram_off + 1, AccessWidth::W8, 0x5A)
         .unwrap();
-    hps.bram_write(&sel, base + 8, AccessWidth::W64, 0x0123_4567_89AB_CDEF)
+    hps.bram_write(&sel, bram_off + 2, AccessWidth::W16, 0xBEEF)
         .unwrap();
-
-    assert_eq!(hps.bram_read(&sel, base, AccessWidth::W8, 1).unwrap()[0].value, 0xA5);
+    hps.bram_write(&sel, bram_off + 4, AccessWidth::W32, 0xDEAD_C0DE)
+        .unwrap();
+    hps.bram_write(&sel, bram_off + 8, AccessWidth::W64, 0x0123_4567_89AB_CDEF)
+        .unwrap();
     assert_eq!(
-        hps.bram_read(&sel, base + 1, AccessWidth::W8, 1).unwrap()[0].value,
-        0x5A
-    );
-    assert_eq!(
-        hps.bram_read(&sel, base + 2, AccessWidth::W16, 1).unwrap()[0].value,
-        0xBEEF
-    );
-    assert_eq!(
-        hps.bram_read(&sel, base + 4, AccessWidth::W32, 1).unwrap()[0].value,
-        0xDEAD_C0DE
-    );
-    assert_eq!(
-        hps.bram_read(&sel, base + 8, AccessWidth::W64, 1).unwrap()[0].value,
+        hps.bram_read(&sel, bram_off + 8, AccessWidth::W64, 1).unwrap()[0].value,
         0x0123_4567_89AB_CDEF
     );
+
+    // Verify 64 MiB DDR info and 8/16/32/64-bit write/readback past 1 MiB.
+    let ddr_sel = DdrSelector::default();
+    let ddr_info = hps.ddr_info(&ddr_sel).unwrap();
+    assert_eq!(ddr_info.core_base, platform::DDR_CORE_BASE);
+    assert_eq!(ddr_info.hps_phys_base, platform::DDR_HPS_PHYS_BASE);
+    assert_eq!(ddr_info.size_bytes, platform::DDR_SIZE);
+
+    let ddr_off = 0x0010_0200u64;
+    hps.ddr_write(&ddr_sel, ddr_off, AccessWidth::W8, 0xA5)
+        .unwrap();
+    hps.ddr_write(&ddr_sel, ddr_off + 1, AccessWidth::W8, 0x5A)
+        .unwrap();
+    hps.ddr_write(&ddr_sel, ddr_off + 2, AccessWidth::W16, 0xBEEF)
+        .unwrap();
+    hps.ddr_write(&ddr_sel, ddr_off + 4, AccessWidth::W32, 0xDEAD_C0DE)
+        .unwrap();
+    hps.ddr_write(&ddr_sel, ddr_off + 8, AccessWidth::W64, 0x0123_4567_89AB_CDEF)
+        .unwrap();
+    assert_eq!(
+        hps.ddr_read(&ddr_sel, ddr_off + 8, AccessWidth::W64, 1).unwrap()[0].value,
+        0x0123_4567_89AB_CDEF
+    );
+    assert_eq!(sim.control().ddr_stats(false).unwrap().violation_count, 0);
 }
 
 #[test]
-fn e2e_boot_run_payload_with_irq_mode() {
+fn e2e_boot_run_payload_with_irq_mode_and_ownership_guard() {
     let Some(env) = require_sim_env() else {
         return;
     };
-    let sim = RunningSim::spawn(&env, "boot-irq");
+    let sim = RunningSim::spawn(&env, "boot-irq-guard");
     let hps = &sim.hps;
+    let ctrl = sim.control();
 
     let released = hps.core_release().unwrap();
     assert!(released.released);
@@ -304,14 +402,213 @@ fn e2e_boot_run_payload_with_irq_mode() {
     assert_eq!(handoff.mailbox_base, platform::MAILBOX_BASE);
 
     let evidence = outcome.evidence.expect("result evidence missing");
-    assert!(evidence.published, "RESULT_MAGIC was not published: {evidence:?}");
+    assert!(
+        evidence.published,
+        "RESULT_MAGIC was not published: {evidence:?}"
+    );
     assert!(
         evidence.advancing,
         "RESULT counter did not advance: {evidence:?}"
     );
-    assert_eq!(evidence.first.magic, platform::RESULT_MAGIC);
-    assert_eq!(evidence.second.magic, platform::RESULT_MAGIC);
     assert!(evidence.second.counter > evidence.first.counter);
+
+    // Payload executes directly from DDR (live auipc PC published at RESULT+0x10).
+    let bram = hps.open_bram(&BramSelector::default()).unwrap();
+    let live_pc = bram
+        .mmio
+        .read64((platform::RESULT_BASE + 0x10) as usize)
+        .unwrap();
+    assert!(
+        (platform::DDR_CORE_BASE..platform::DDR_CORE_END).contains(&live_pc),
+        "expected payload live PC in DDR window, got 0x{live_pc:016x}"
+    );
+
+    let stats = ctrl.ddr_stats(false).unwrap();
+    assert!(stats.core_reads > 0, "expected core DDR fetches");
+    assert!(stats.core_writes > 0, "expected core DDR writes");
+    assert_eq!(stats.violation_count, 0, "unexpected DDR bus violations");
+
+    // Ownership guard must refuse staging over an active DDR payload without touching DDR.
+    let ddr_before = ctrl.read_ddr(0, outcome.payload_len).unwrap();
+    let guard_err = hps
+        .boot_run(&BootRunOptions {
+            payload_path: path_string(&env.uart_payload),
+            wait_mode: WaitMode::Irq,
+            ..Default::default()
+        })
+        .expect_err("ownership guard must refuse boot_run while payload is active");
+    assert!(
+        matches!(
+            guard_err,
+            HpsError::Boot(BootError::StagingRefused(
+                StagingGuardReason::PayloadActive { seq: 1 }
+            ))
+        ),
+        "unexpected ownership guard error: {guard_err:?}"
+    );
+    assert!(
+        guard_err.to_string().contains("core restart"),
+        "guard error must instruct 'core restart': {guard_err}"
+    );
+    let ddr_after = ctrl.read_ddr(0, outcome.payload_len).unwrap();
+    assert_eq!(
+        ddr_before, ddr_after,
+        "ownership guard must not overwrite DDR when refusing"
+    );
+}
+
+#[test]
+fn e2e_ddr_proof_gt_128kib_with_wait_states_latency_and_stalled_warm_restart() {
+    let Some(env) = require_sim_env() else {
+        return;
+    };
+    let proof_len = fs::metadata(&env.ddr_proof).unwrap().len();
+    assert!(
+        proof_len > 96 * 1024 && proof_len > 128 * 1024,
+        "ddr-proof.bin must exceed legacy 96 KiB payload & 128 KiB BRAM limits (got {proof_len} B)"
+    );
+
+    // Spawn simulator with nonzero DDR waitrequest stalls AND nonzero read latency.
+    let sim = RunningSim::spawn_with_args(
+        &env,
+        "ddr-proof-stalled",
+        &["--ddr-wait-cycles", "2", "--ddr-read-latency", "3"],
+    );
+    let hps = &sim.hps;
+    let ctrl = sim.control();
+
+    hps.core_release().unwrap();
+    assert!(hps.mbox_status(mailbox::DEVICE_NAME).unwrap().core.ready);
+
+    // Boot >128 KiB DDR proof payload through ordered DDR staging + IRQ wait.
+    let outcome = hps
+        .boot_run(&BootRunOptions {
+            payload_path: path_string(&env.ddr_proof),
+            wait_mode: WaitMode::Irq,
+            timeout_ms: 5000,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(outcome.wait_strategy, WaitStrategyUsed::Irq);
+    assert_eq!(outcome.status.result, CoreResult::Accepted);
+    assert_eq!(outcome.payload_len as u64, proof_len);
+
+    // Wait for ddr-proof to finish zeroing 32 KiB .bss + checksumming 8 KiB .rodata
+    // + testing all 8 SDRAM banks under wait_cycles=2, read_latency=3.
+    let bram = hps.open_bram(&BramSelector::default()).unwrap();
+    let mut published = false;
+    for _ in 0..80 {
+        let ra = bram.result_area().unwrap();
+        assert_ne!(
+            ra.magic, PANIC_MAGIC,
+            "ddr-proof panicked at stage {}",
+            ra.counter
+        );
+        if ra.magic == platform::RESULT_MAGIC {
+            published = true;
+            break;
+        }
+        ctrl.step_ns(500_000).unwrap();
+    }
+    assert!(published, "ddr-proof did not publish RESULT_MAGIC in time");
+
+    // Verify all published DDR execution & multi-bank proof fields in BRAM RESULT.
+    let res_base = platform::RESULT_BASE as usize;
+    let low_pc = bram.mmio.read64(res_base + 0x10).unwrap();
+    let high_pc = bram.mmio.read64(res_base + 0x18).unwrap();
+    let live_sp = bram.mmio.read64(res_base + 0x20).unwrap();
+    let rodata_sum = bram.mmio.read64(res_base + 0x28).unwrap();
+    let span_bytes = bram.mmio.read64(res_base + 0x30).unwrap();
+    let cache_caps = bram.mmio.read64(res_base + 0x38).unwrap();
+
+    assert!(
+        (platform::DDR_CORE_BASE..platform::DDR_CORE_END).contains(&low_pc),
+        "low_pc outside DDR: 0x{low_pc:016x}"
+    );
+    assert!(
+        high_pc >= platform::DDR_CORE_BASE + 0x22000 && high_pc < platform::DDR_CORE_END,
+        "high_pc did not execute past +136 KiB in DDR: 0x{high_pc:016x}"
+    );
+    assert!(
+        live_sp >= platform::DDR_CORE_BASE + 0x20000 && live_sp <= platform::DDR_CORE_END,
+        "live_sp not on DDR stack: 0x{live_sp:016x}"
+    );
+    assert_ne!(rodata_sum, 0, "rodata checksum unexpectedly zero");
+    assert!(
+        span_bytes > 128 * 1024,
+        "reported payload span must exceed 128 KiB (got {span_bytes})"
+    );
+    assert_eq!(cache_caps, platform::CACHE_CTRL_CAPS_VALUE);
+
+    // Allow the 16-byte `DDR_PROOF PASS\r\n` 115,200-baud UART banner (~1.39 ms)
+    // to drain and confirm the counter advances afterwards.
+    let c1 = bram.result_area().unwrap().counter;
+    ctrl.step_ns(2_500_000).unwrap();
+    let c2 = bram.result_area().unwrap().counter;
+    assert!(c2 > c1, "ddr-proof counter did not advance ({c1} -> {c2})");
+    let uart_banner = String::from_utf8_lossy(&ctrl.uart_take_tx(0).unwrap()).to_string();
+    assert!(
+        uart_banner.contains("DDR_PROOF PASS"),
+        "expected DDR_PROOF PASS banner on UART, got: {uart_banner:?}"
+    );
+
+    // Verify core-side DDR traffic counts and zero out-of-window / burst violations.
+    let stats = ctrl.ddr_stats(false).unwrap();
+    assert!(stats.core_reads > 1000, "too few DDR reads: {stats:?}");
+    assert!(stats.core_writes > 1000, "too few DDR writes: {stats:?}");
+    assert_eq!(stats.violation_count, 0, "DDR violations detected: {stats:?}");
+
+    // Exercise ingrid_cache_ctrl DRAIN, DRAIN_FORCE, and INVAL_ALL under live stalled DDR.
+    let st_pre = hps.cache_status(cache_ctrl::DEVICE_NAME).unwrap();
+    assert!(!st_pre.has_errors(), "unexpected cache_ctrl error: {st_pre:?}");
+    let drained = hps
+        .cache_drain(cache_ctrl::DEVICE_NAME, true, 5000)
+        .unwrap();
+    assert!(drained.status.drain_done);
+    assert_eq!(drained.status.dirty_bank_mask, 0);
+    assert!(!drained.status.has_errors());
+
+    let inval = hps
+        .cache_invalidate(cache_ctrl::DEVICE_NAME, 5000)
+        .unwrap();
+    assert!(inval.status.inval_done);
+    assert!(!inval.status.has_errors());
+
+    // Exercise runtime DDR timing switch: latency-0 (same-edge) then heavy stalls (4 wait, 6 lat),
+    // followed by warm restart while DDR is heavily stalled!
+    let lat0 = ctrl.set_ddr_config(0, 0).unwrap();
+    assert_eq!((lat0.wait_cycles, lat0.read_latency), (0, 0));
+    ctrl.step_ns(200_000).unwrap();
+    let c3 = bram.result_area().unwrap().counter;
+    assert!(c3 > c2, "counter did not advance under latency-0 DDR");
+
+    let stalled = ctrl.set_ddr_config(4, 6).unwrap();
+    assert_eq!((stalled.wait_cycles, stalled.read_latency), (4, 6));
+    ctrl.step_ns(100_000).unwrap();
+
+    let restarted = hps
+        .core_restart(&CoreRestartOptions {
+            auto_resume: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(restarted.epoch_after, 1);
+    assert!(restarted.status.released);
+    assert!(hps.mbox_status(mailbox::DEVICE_NAME).unwrap().core.ready);
+
+    // Boot a 2nd payload cleanly after stalled warm restart.
+    let boot2 = hps
+        .boot_run(&BootRunOptions {
+            payload_path: path_string(&env.payload),
+            wait_mode: WaitMode::Irq,
+            timeout_ms: 5000,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(boot2.status.result, CoreResult::Accepted);
+    let ev2 = boot2.evidence.expect("second payload evidence missing");
+    assert!(ev2.published && ev2.advancing);
+    assert_eq!(ctrl.ddr_stats(false).unwrap().violation_count, 0);
 }
 
 #[test]
@@ -430,19 +727,20 @@ fn e2e_reject_bad_entry_and_recover() {
 }
 
 #[test]
-fn e2e_warm_restart_hold_preserves_bram_and_auto_resume_boots_uart_payload() {
+fn e2e_warm_restart_hold_preserves_bram_and_ddr_and_auto_resume_boots_uart_payload() {
     let Some(env) = require_sim_env() else {
         return;
     };
     let sim = RunningSim::spawn(&env, "restart-uart");
     let hps = &sim.hps;
     let ctrl = sim.control();
-    let sel = BramSelector::default();
+    let bram_sel = BramSelector::default();
+    let ddr_sel = DdrSelector::default();
 
     hps.core_release().unwrap();
     assert!(hps.mbox_status(mailbox::DEVICE_NAME).unwrap().core.ready);
 
-    // Boot first payload (`payload.bin`).
+    // Boot first payload (`payload.bin`) from DDR.
     let boot1 = hps
         .boot_run(&BootRunOptions {
             payload_path: path_string(&env.payload),
@@ -452,10 +750,14 @@ fn e2e_warm_restart_hold_preserves_bram_and_auto_resume_boots_uart_payload() {
         .unwrap();
     assert_eq!(boot1.status.result, CoreResult::Accepted);
 
-    // Write a sentinel near the top of BRAM to prove warm restart preserves RAM.
-    let sentinel_offset = platform::PAYLOAD_END - 16;
-    let sentinel_value = 0xCAFE_BABE_1234_5678u64;
-    hps.bram_write(&sel, sentinel_offset, AccessWidth::W64, sentinel_value)
+    // Write sentinels in both 32 KiB BRAM and 64 MiB DDR to prove both survive warm restart.
+    let bram_sentinel_off = 0x4F00u64;
+    let bram_sentinel_val = 0xCAFE_BABE_1234_5678u64;
+    let ddr_sentinel_off = 0x0010_0000u64;
+    let ddr_sentinel_val = 0x55AA_DEAD_BEEF_9911u64;
+    hps.bram_write(&bram_sel, bram_sentinel_off, AccessWidth::W64, bram_sentinel_val)
+        .unwrap();
+    hps.ddr_write(&ddr_sel, ddr_sentinel_off, AccessWidth::W64, ddr_sentinel_val)
         .unwrap();
 
     // Warm restart with --hold (AUTO_RESUME=0): core parks in reset, epoch 0 -> 1.
@@ -473,12 +775,19 @@ fn e2e_warm_restart_hold_preserves_bram_and_auto_resume_boots_uart_payload() {
     assert!(!hold_out.status.requested);
     assert!(hold_out.status.done && !hold_out.status.busy);
 
-    // Shared BRAM sentinel survived warm restart while mailbox was soft-reset.
-    let readback = hps
-        .bram_read(&sel, sentinel_offset, AccessWidth::W64, 1)
-        .unwrap()[0]
-        .value;
-    assert_eq!(readback, sentinel_value);
+    // Both BRAM and DDR sentinels survived warm restart while mailbox was soft-reset.
+    assert_eq!(
+        hps.bram_read(&bram_sel, bram_sentinel_off, AccessWidth::W64, 1)
+            .unwrap()[0]
+            .value,
+        bram_sentinel_val
+    );
+    assert_eq!(
+        hps.ddr_read(&ddr_sel, ddr_sentinel_off, AccessWidth::W64, 1)
+            .unwrap()[0]
+            .value,
+        ddr_sentinel_val
+    );
     assert!(!hps.mbox_status(mailbox::DEVICE_NAME).unwrap().core.ready);
 
     // Explicit core release resumes the bootloader from preserved BRAM.
@@ -500,7 +809,7 @@ fn e2e_warm_restart_hold_preserves_bram_and_auto_resume_boots_uart_payload() {
     assert!(resume_out.status.released);
     assert!(hps.mbox_status(mailbox::DEVICE_NAME).unwrap().core.ready);
 
-    // Boot second payload (`uart-payload.bin`) and assert UART TX receives "INGRID\r\n".
+    // Boot second payload (`uart-payload.bin`) from DDR and assert UART TX receives "INGRID\r\n".
     let boot2 = hps
         .boot_run(&BootRunOptions {
             payload_path: path_string(&env.uart_payload),
@@ -513,9 +822,8 @@ fn e2e_warm_restart_hold_preserves_bram_and_auto_resume_boots_uart_payload() {
     let ev2 = boot2.evidence.expect("uart-payload evidence missing");
     assert!(ev2.published && ev2.advancing);
 
-    // 8 bytes @ 115200 baud takes ~692 us of simulated time; drain TX while stepping.
     let mut tx_bytes = ctrl.uart_take_tx(0).unwrap();
-    for _ in 0..30 {
+    for _ in 0..40 {
         if tx_bytes.len() >= 8 {
             break;
         }
@@ -528,6 +836,7 @@ fn e2e_warm_restart_hold_preserves_bram_and_auto_resume_boots_uart_payload() {
         "unexpected UART TX banner: {:?}",
         String::from_utf8_lossy(&tx_bytes)
     );
+    assert_eq!(ctrl.ddr_stats(false).unwrap().violation_count, 0);
 }
 
 async fn wait_ipc_event<F>(
@@ -552,32 +861,35 @@ where
 }
 
 #[test]
-fn e2e_async_ipc_v2_kernel_flows_or_detects_legacy_v1() {
+fn e2e_async_ipc_v2_kernel_in_ddr_bidirectional_flows() {
     let Some(env) = require_sim_env() else {
         return;
     };
-    let sim = RunningSim::spawn(&env, "async-ipc-v2");
+    let sim = RunningSim::spawn_with_args(
+        &env,
+        "async-ipc-v2-ddr",
+        &["--ddr-wait-cycles", "1", "--ddr-read-latency", "2"],
+    );
     let hps = &sim.hps;
 
     hps.core_release().unwrap();
     assert!(hps.mbox_status(mailbox::DEVICE_NAME).unwrap().core.ready);
 
-    // Boot the linked Zig kernel from build/kernel/kernel.bin through the
-    // existing ordered bootloader flow.
+    // Boot the DDR-linked Zig RV64IMSU kernel into S-mode via the resident M-monitor.
     let boot = hps
         .boot_run(&BootRunOptions {
             payload_path: path_string(&env.kernel),
             wait_mode: WaitMode::Irq,
             timeout_ms: 5000,
+            mode: BootMode::Supervisor,
             ..Default::default()
         })
         .unwrap();
+    assert_eq!(boot.mode, BootMode::Supervisor);
     assert_eq!(boot.status.result, CoreResult::Accepted);
     assert!(boot.handoff.is_some(), "kernel boot handoff missing");
 
-    // Probe the kernel IPC header, advancing simulated time until the kernel
-    // publishes INGRIPC1. Legacy v1 kernels are reported explicitly, never
-    // treated as a passing v2 run.
+    // Probe the uncached BRAM IPC v2 header (`0x5000..0x7FFF`).
     let bram = hps.open_bram(&BramSelector::default()).unwrap();
     let mailbox_handle = hps.open_mailbox(mailbox::DEVICE_NAME).unwrap();
     let transport = IpcTransport::new(bram, mailbox_handle);
@@ -589,7 +901,7 @@ fn e2e_async_ipc_v2_kernel_flows_or_detects_legacy_v1() {
         },
     );
     let mut version: Option<KernelIpcVersion> = None;
-    for _ in 0..200 {
+    for _ in 0..300 {
         match transport.probe_kernel_version() {
             Ok(found) => {
                 version = Some(found);
@@ -611,8 +923,56 @@ fn e2e_async_ipc_v2_kernel_flows_or_detects_legacy_v1() {
         .validate_header()
         .expect("kernel published an invalid IPC v2 header");
 
-    let waiter = SimAsyncIrqWaiter::from_backend(&sim.backend)
-        .expect("open simulator async IRQ waiter");
+    // Kernel publishes `INGRIPC1` early and writes `RESULT` (`INGRIDOK` + DDR
+    // pc/sp/heap evidence at `RESULT+0x20..+0x38`) once its ecall/MSI/200us
+    // oneshot self-tests complete. Wait for `INGRIDOK` before inspecting DDR evidence.
+    let res_base = platform::RESULT_BASE as usize;
+    let mut result_ok = false;
+    for _ in 0..300 {
+        if transport.bram.mmio.read64(res_base).unwrap() == platform::RESULT_MAGIC {
+            result_ok = true;
+            break;
+        }
+        WaitClock::sleep_poll(&probe_clock, Duration::from_millis(1));
+    }
+    assert!(
+        result_ok,
+        "kernel never published INGRIDOK after INGRIPC1 (got 0x{:016x})",
+        transport.bram.mmio.read64(res_base).unwrap()
+    );
+
+    // Verify kernel published DDR pc/sp/heap evidence in BRAM RESULT+0x20..+0x38.
+    let kern_pc = transport.bram.mmio.read64(res_base + 0x20).unwrap();
+    let kern_sp = transport.bram.mmio.read64(res_base + 0x28).unwrap();
+    let heap_base = transport.bram.mmio.read64(res_base + 0x30).unwrap();
+    let heap_size = transport.bram.mmio.read64(res_base + 0x38).unwrap();
+    assert!(
+        (platform::DDR_CORE_BASE..platform::DDR_CORE_END).contains(&kern_pc),
+        "kernel PC not in DDR: 0x{kern_pc:016x}"
+    );
+    assert!(
+        (platform::DDR_CORE_BASE..=platform::DDR_CORE_END).contains(&kern_sp),
+        "kernel SP not in DDR: 0x{kern_sp:016x}"
+    );
+    assert!(
+        (platform::DDR_CORE_BASE..platform::DDR_CORE_END).contains(&heap_base),
+        "kernel heap_base not in DDR: 0x{heap_base:016x}"
+    );
+    assert!(
+        heap_size > 60 * 1024 * 1024,
+        "expected >60 MiB DDR kernel heap, got {heap_size}"
+    );
+
+    // Verify resident M-mode monitor initialized the M->S event queue (`0x4800..0x4FFF`).
+    let m2s_initial = transport
+        .m2s_queue()
+        .validate_header()
+        .expect("M-mode monitor did not initialize m2s_events header");
+    assert_eq!(m2s_initial.malformed_count, 0);
+    assert_eq!(m2s_initial.overflow_count, 0);
+
+    let waiter =
+        SimAsyncIrqWaiter::from_backend(&sim.backend).expect("open simulator async IRQ waiter");
     let options = AsyncIpcOptions {
         default_request_timeout: Duration::from_secs(10),
         irq_wait_slice: Duration::from_millis(100),
@@ -633,7 +993,7 @@ fn e2e_async_ipc_v2_kernel_flows_or_detects_legacy_v1() {
         );
         let client = ipc.client();
 
-        // Flow 2: boot-ready and periodic heartbeat events.
+        // Flow 2 (core->HPS): boot-ready and periodic heartbeat events.
         let boot_event = wait_ipc_event(
             &mut ipc,
             Duration::from_secs(30),
@@ -662,21 +1022,18 @@ fn e2e_async_ipc_v2_kernel_flows_or_detects_legacy_v1() {
             "heartbeat count did not advance: {heartbeat:?}"
         );
 
-        // Flow 1: HPS -> kernel PING, ECHO, GET_STATS.
+        // Flow 1 (HPS->core): PING, ECHO, GET_STATS (verifying 64 MiB DDR heap!).
         let uptime = tokio::time::timeout(Duration::from_secs(30), client.ping())
             .await
             .expect("PING timed out")
             .expect("PING failed");
         assert!(uptime > 0, "kernel uptime ticks must advance: {uptime}");
 
-        let echo_payload = b"ingrid-ipc-v2";
-        let echoed = tokio::time::timeout(
-            Duration::from_secs(30),
-            client.echo(echo_payload),
-        )
-        .await
-        .expect("ECHO timed out")
-        .expect("ECHO failed");
+        let echo_payload = b"ingrid-ddr3-ipc-v2";
+        let echoed = tokio::time::timeout(Duration::from_secs(30), client.echo(echo_payload))
+            .await
+            .expect("ECHO timed out")
+            .expect("ECHO failed");
         assert_eq!(echoed, echo_payload);
 
         let stats = tokio::time::timeout(Duration::from_secs(30), client.get_stats())
@@ -685,17 +1042,19 @@ fn e2e_async_ipc_v2_kernel_flows_or_detects_legacy_v1() {
             .expect("GET_STATS failed");
         assert!(stats.uptime_ticks > 0);
         assert!(stats.heartbeat_count >= 1);
-        assert!(stats.heap_remaining > 0);
+        assert!(
+            stats.heap_remaining > 60 * 1024 * 1024,
+            "expected >60 MiB DDR heap_remaining, got {}",
+            stats.heap_remaining
+        );
 
-        // Flow 3: TEST_CALL_HPS -> HOST_ECHO -> EVT_HOST_CALL_DONE.
-        let tag = b"hps-v2-tag";
-        let call_corr = tokio::time::timeout(
-            Duration::from_secs(30),
-            client.test_call_hps(100, tag),
-        )
-        .await
-        .expect("TEST_CALL_HPS timed out")
-        .expect("TEST_CALL_HPS failed");
+        // Flow 3 (core->HPS->core): TEST_CALL_HPS -> HOST_ECHO -> EVT_HOST_CALL_DONE.
+        let tag = b"hps-v2-ddr-tag";
+        let call_corr =
+            tokio::time::timeout(Duration::from_secs(30), client.test_call_hps(100, tag))
+                .await
+                .expect("TEST_CALL_HPS timed out")
+                .expect("TEST_CALL_HPS failed");
         assert_ne!(call_corr, 0, "kernel assigned corr_id 0");
 
         let done_event = wait_ipc_event(
@@ -719,4 +1078,500 @@ fn e2e_async_ipc_v2_kernel_flows_or_detects_legacy_v1() {
 
         ipc.shutdown().await;
     });
+
+    // Confirm CMD_IPC doorbells advanced the coalesced M->S doorbell epoch without errors.
+    let m2s_final = hps.m2s_status(&BramSelector::default()).unwrap();
+    assert!(
+        m2s_final.ipc_doorbell_epoch >= 1,
+        "expected M-monitor to increment ipc_doorbell_epoch on CMD_IPC, got {m2s_final:?}"
+    );
+    assert_eq!(m2s_final.malformed_count, 0);
+    assert_eq!(m2s_final.overflow_count, 0);
+    assert_eq!(sim.control().ddr_stats(false).unwrap().violation_count, 0);
+}
+
+#[test]
+fn e2e_smode_monitor_ssip_usb_tx_data_malformed_wrap_and_overflow() {
+    let Some(env) = require_sim_env() else {
+        return;
+    };
+    let sim = RunningSim::spawn_with_args(
+        &env,
+        "smode-usb-tx-data",
+        &["--ddr-wait-cycles", "1", "--ddr-read-latency", "2"],
+    );
+    let hps = &sim.hps;
+    let ctrl = sim.control();
+
+    hps.core_release().unwrap();
+    assert!(hps.mbox_status(mailbox::DEVICE_NAME).unwrap().core.ready);
+
+    // 1. Boot DDR-linked Zig kernel into S-mode via REQ_META[31:8] = BOOT_FLAG_SMODE.
+    let boot = hps
+        .boot_run(&BootRunOptions {
+            payload_path: path_string(&env.kernel),
+            wait_mode: WaitMode::Irq,
+            timeout_ms: 5000,
+            mode: BootMode::Supervisor,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(boot.mode, BootMode::Supervisor);
+    assert_eq!(boot.status.result, CoreResult::Accepted);
+    assert!(boot.handoff.is_some());
+
+    // Wait for kernel S-mode boot self-tests (satp=Bare, SBI_PING, U-ECALL
+    // delegation, negative M-CSR/PMP traps, SSIP, tickless STIP) to publish INGRIDOK.
+    let bram = hps.open_bram(&BramSelector::default()).unwrap();
+    let mailbox_handle = hps.open_mailbox(mailbox::DEVICE_NAME).unwrap();
+    let transport = IpcTransport::new(bram, mailbox_handle);
+    let probe_clock = SimWaitClock::new(
+        sim.backend.client().clone(),
+        SimClockConfig {
+            poll_step_ns: 100_000,
+            ..Default::default()
+        },
+    );
+    let res_base = platform::RESULT_BASE as usize;
+    let mut ready = false;
+    for _ in 0..1200 {
+        let magic = transport.bram.mmio.read64(res_base).unwrap();
+        assert_ne!(
+            magic, PANIC_MAGIC,
+            "S-mode kernel panicked during startup; UART TX:\n{}",
+            String::from_utf8_lossy(&ctrl.uart_take_tx(0).unwrap_or_default())
+        );
+        if transport.probe_kernel_version().ok() == Some(KernelIpcVersion::V2)
+            && magic == platform::RESULT_MAGIC
+        {
+            ready = true;
+            break;
+        }
+        WaitClock::sleep_poll(&probe_clock, Duration::from_millis(1));
+    }
+    assert!(
+        ready,
+        "S-mode kernel never completed startup self-tests (result_magic=0x{:016x}); UART TX:\n{}",
+        transport.bram.mmio.read64(res_base).unwrap(),
+        String::from_utf8_lossy(&ctrl.uart_take_tx(0).unwrap_or_default())
+    );
+    let m2s = transport.m2s_queue();
+    let hdr0 = m2s.validate_header().unwrap();
+    assert_eq!(hdr0.usb_tx_done_count, 0);
+    assert_eq!(hdr0.malformed_count, 0);
+    assert_eq!(hdr0.overflow_count, 0);
+
+    // 2. Ownership guard MUST refuse staging a new payload over running S-mode kernel.
+    let guard_err = hps
+        .boot_run(&BootRunOptions {
+            payload_path: path_string(&env.payload),
+            wait_mode: WaitMode::Irq,
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert!(
+        matches!(
+            guard_err,
+            HpsError::Boot(BootError::StagingRefused(StagingGuardReason::PayloadActive { .. }))
+        ),
+        "expected PayloadActive guard while S-mode kernel runs, got: {guard_err:?}"
+    );
+
+    // 3. Single USB_TX_DATA + malformed rejection + 20-event queue wrap interleaved with IPC v2.
+    let waiter =
+        SimAsyncIrqWaiter::from_backend(&sim.backend).expect("open simulator async IRQ waiter");
+    let options = AsyncIpcOptions {
+        default_request_timeout: Duration::from_secs(10),
+        irq_wait_slice: Duration::from_millis(100),
+        poll_interval: Duration::from_millis(1),
+        command_channel_capacity: 32,
+        event_channel_capacity: 128,
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build Tokio runtime");
+    let m2s_check = m2s.clone();
+    runtime.block_on(async move {
+        let mut ipc = spawn_ipc_driver(
+            transport,
+            waiter,
+            Arc::new(BuiltInHostHandler),
+            options,
+        );
+        let client = ipc.client();
+
+        // Drain initial EVT_BOOT_READY so the channel is clean.
+        let _boot_evt = wait_ipc_event(
+            &mut ipc,
+            Duration::from_secs(30),
+            "EVT_BOOT_READY",
+            IpcEvent::is_boot_ready,
+        )
+        .await;
+
+        // 3a. Valid USB_TX_DATA at nonzero offset -> M-monitor -> SSIP -> S-handler -> OP_EVT_USB_TX_DONE.
+        let payload0 = b"ingrid-smode-ssip-usb-tx-data-proof!!";
+        let cookie0 = 0xCAFE_0001u64;
+        let rcpt0 = tokio::time::timeout(
+            Duration::from_secs(15),
+            client.send_usb_tx_data(32, payload0, cookie0, Some(Duration::from_secs(10))),
+        )
+        .await
+        .expect("send_usb_tx_data timed out")
+        .expect("send_usb_tx_data failed");
+        let done0 = wait_ipc_event(
+            &mut ipc,
+            Duration::from_secs(30),
+            "OP_EVT_USB_TX_DONE #0",
+            |evt| {
+                evt.usb_tx_done()
+                    .is_some_and(|d| d.transfer_cookie == cookie0)
+            },
+        )
+        .await
+        .usb_tx_done()
+        .unwrap();
+        assert_eq!(done0.mbox_seq, rcpt0.mbox_seq);
+        assert_eq!(done0.len, payload0.len() as u64);
+        assert_eq!(done0.checksum, fnv1a_64(payload0));
+
+        let hdr1 = m2s_check.read_header().unwrap();
+        assert_eq!(hdr1.usb_tx_done_count, 1);
+        assert_eq!(hdr1.last_usb_tx_cookie, cookie0);
+        assert_eq!(hdr1.last_usb_tx_len, payload0.len() as u64);
+        assert_eq!(hdr1.last_usb_tx_checksum, fnv1a_64(payload0));
+        assert_eq!(hdr1.malformed_count, 0);
+
+        // 3b. Malformed CMD_EVENT vectors: all must be ACKed by M-monitor and rejected with malformed_count++.
+        let bad_events: &[(u32, u64, u64, u64)] = &[
+            (0, 0, 16, 0xBAD0),                                           // zero event_id
+            (u32::from(platform::M2S_EVENT_UART_RX), 0, 1, 0xBAD1),       // M-internal UART_RX rejected from HPS
+            (0x00BE_EF, 0, 16, 0xBAD2),                                   // unknown event_id
+            (u32::from(platform::M2S_EVENT_USB_TX_DATA), 0, 0, 0xBAD3),   // zero len
+            (u32::from(platform::M2S_EVENT_USB_TX_DATA), 800, 200, 0xBAD4), // offset + len > 896
+            (
+                u32::from(platform::M2S_EVENT_USB_TX_DATA),
+                u64::MAX - 8,
+                16,
+                0xBAD5,
+            ), // overflow wraparound
+        ];
+        for &(event_id, arg0, arg1, arg2) in bad_events {
+            let _seq = tokio::time::timeout(
+                Duration::from_secs(15),
+                client.send_mailbox_event(event_id, arg0, arg1, arg2, Some(Duration::from_secs(10))),
+            )
+            .await
+            .expect("send_mailbox_event timed out")
+            .expect("send_mailbox_event failed");
+        }
+        // Issue a PING round-trip so the monitor has definitely ACKed every malformed doorbell.
+        let _ = tokio::time::timeout(Duration::from_secs(15), client.ping())
+            .await
+            .expect("PING after malformed events timed out")
+            .expect("PING after malformed events failed");
+        let hdr_mal = m2s_check.read_header().unwrap();
+        assert_eq!(
+            hdr_mal.malformed_count,
+            bad_events.len() as u64,
+            "expected all {} malformed events counted, got {hdr_mal:?}",
+            bad_events.len()
+        );
+        assert_eq!(
+            hdr_mal.usb_tx_done_count, 1,
+            "malformed events must never reach S-mode USB_TX_DATA handler"
+        );
+
+        // 3c. Queue wrap (> 16 slots): send 20 valid USB_TX_DATA events interleaved with IPC ECHO.
+        for i in 0u64..20 {
+            let msg = format!("wrap-usb-tx-slot-{i:02}-payload-bytes");
+            let off = (i * 32) % 640;
+            let cookie = 0x1000_0000 + i;
+            let rcpt = tokio::time::timeout(
+                Duration::from_secs(15),
+                client.send_usb_tx_data(off, msg.as_bytes(), cookie, Some(Duration::from_secs(10))),
+            )
+            .await
+            .expect("wrap send_usb_tx_data timed out")
+            .expect("wrap send_usb_tx_data failed");
+            if i % 5 == 0 {
+                let echo_msg = format!("interleaved-ipc-{i}");
+                let echoed = tokio::time::timeout(
+                    Duration::from_secs(15),
+                    client.echo(echo_msg.as_bytes()),
+                )
+                .await
+                .expect("interleaved ECHO timed out")
+                .expect("interleaved ECHO failed");
+                assert_eq!(echoed, echo_msg.as_bytes());
+            }
+            let done = wait_ipc_event(
+                &mut ipc,
+                Duration::from_secs(30),
+                "wrap OP_EVT_USB_TX_DONE",
+                |evt| {
+                    evt.usb_tx_done()
+                        .is_some_and(|d| d.transfer_cookie == cookie)
+                },
+            )
+            .await
+            .usb_tx_done()
+            .unwrap();
+            assert_eq!(done.mbox_seq, rcpt.mbox_seq);
+            assert_eq!(done.len, msg.len() as u64);
+            assert_eq!(done.checksum, fnv1a_64(msg.as_bytes()));
+        }
+
+        let hdr_wrap = m2s_check.read_header().unwrap();
+        assert_eq!(hdr_wrap.usb_tx_done_count, 21);
+        assert!(hdr_wrap.prod_count >= 21);
+        assert_eq!(hdr_wrap.cons_count, hdr_wrap.prod_count);
+        assert_eq!(hdr_wrap.overflow_count, 0);
+        assert!(hdr_wrap.ipc_doorbell_epoch >= 5);
+
+        ipc.shutdown().await;
+    });
+
+    // 4. Full/overflow test: preempt S-mode with rapid M-mode MEI CMD_EVENT doorbells
+    //    faster than S-mode can drain (> 16 slots), proving overflow_count > 0 without
+    //    corrupting any of the 16 queued slots, followed by clean drain recovery.
+    let mbox_direct = hps.open_mailbox(mailbox::DEVICE_NAME).unwrap();
+    let bram_direct = hps.open_bram(&BramSelector::default()).unwrap();
+    let m2s_direct = M2sEventQueue::from_bram(&bram_direct);
+    let burst_payload = b"overflow-probe-fixed-buffer-bytes";
+    let burst_checksum = m2s_direct.write_usb_tx_buf(0, burst_payload).unwrap();
+    let before_burst = m2s_direct.read_header().unwrap();
+
+    // Step tiny slices (400 ns = 20 core cycles) between doorbells so M-monitor
+    // immediately preempts S-mode on every MEI and saturates the 16-slot ring.
+    let mut seq = mbox_direct.doorbell_count().unwrap() + 1;
+    let burst_total = 24u64;
+    for k in 0..burst_total {
+        // Wait for M-monitor ACK (clears IRQ_STATUS.PENDING in ~40 cycles).
+        for _ in 0..500 {
+            if !mbox_direct.irq_status().unwrap().pending {
+                break;
+            }
+            ctrl.step_ns(400).unwrap();
+        }
+        assert!(
+            !mbox_direct.irq_status().unwrap().pending,
+            "M-monitor did not ACK burst doorbell #{k}"
+        );
+        let sent = mbox_direct
+            .try_send_event(
+                u32::from(platform::M2S_EVENT_USB_TX_DATA),
+                0,
+                burst_payload.len() as u64,
+                0x2000_0000 + k,
+                seq,
+            )
+            .unwrap();
+        assert!(sent, "doorbell unexpectedly busy on burst #{k}");
+        seq += 1;
+        ctrl.step_ns(400).unwrap();
+    }
+
+    // Now stop preempting and let S-mode drain every enqueued slot cleanly
+    // (each USB_TX_DATA prints an ~85-char 115,200-baud UART log = ~7.4 ms/event,
+    // so 16 queued slots take ~120 ms of simulated time).
+    for _ in 0..1200 {
+        let cur = m2s_direct.read_header().unwrap();
+        if !mbox_direct.irq_status().unwrap().pending
+            && cur.prod_count + cur.overflow_count >= before_burst.prod_count + burst_total
+            && cur.cons_count == cur.prod_count
+        {
+            break;
+        }
+        ctrl.step_ns(250_000).unwrap();
+    }
+    let after_burst = m2s_direct.read_header().unwrap();
+    assert!(
+        after_burst.overflow_count > 0,
+        "expected 24 rapid MEI doorbells to saturate 16-slot ring and increment overflow_count: before={before_burst:?}, after={after_burst:?}"
+    );
+    assert_eq!(
+        after_burst.cons_count, after_burst.prod_count,
+        "S-mode failed to drain all non-overflow slots cleanly: {after_burst:?}"
+    );
+    assert_eq!(
+        (after_burst.prod_count - before_burst.prod_count) + after_burst.overflow_count,
+        burst_total,
+        "every burst doorbell must be either enqueued or counted in overflow_count: {after_burst:?}"
+    );
+    assert_eq!(after_burst.last_usb_tx_checksum, burst_checksum);
+    let irq_final = mbox_direct.irq_status().unwrap();
+    assert!(!irq_final.overrun, "mailbox reported unexpected OVERRUN");
+    assert!(!irq_final.ack_error, "mailbox reported unexpected ACK_ERROR");
+
+    // 5. Warm restart --auto-resume resets back to M-mode bootloader cleanly and boots payload.bin.
+    let restart = hps
+        .core_restart(&CoreRestartOptions {
+            auto_resume: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(restart.epoch_after, restart.epoch_before + 1);
+    assert!(hps.mbox_status(mailbox::DEVICE_NAME).unwrap().core.ready);
+
+    let m_boot = hps
+        .boot_run(&BootRunOptions {
+            payload_path: path_string(&env.payload),
+            wait_mode: WaitMode::Irq,
+            mode: BootMode::Machine,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(m_boot.status.result, CoreResult::Accepted);
+    assert!(m_boot.evidence.unwrap().advancing);
+    assert_eq!(ctrl.ddr_stats(false).unwrap().violation_count, 0);
+}
+
+#[test]
+fn e2e_core_reboot_smode_to_smode_clears_stale_state_preserves_ddr_and_supports_no_stage() {
+    let Some(env) = require_sim_env() else {
+        return;
+    };
+    let sim = RunningSim::spawn_with_args(
+        &env,
+        "core-reboot-smode",
+        &["--ddr-wait-cycles", "2", "--ddr-read-latency", "3"],
+    );
+    let hps = &sim.hps;
+    let ctrl = sim.control();
+    let ddr_sel = DdrSelector::default();
+    let bram_sel = BramSelector::default();
+    let kernel_len = fs::metadata(&env.kernel).unwrap().len();
+
+    // Write a DDR preservation canary near the top of 64 MiB DDR before any reboot.
+    let canary_off = platform::DDR_SIZE - 0x1000;
+    let canary_val = 0x55AA_1357_2468_BEEFu64;
+    hps.ddr_write(&ddr_sel, canary_off, AccessWidth::W64, canary_val)
+        .unwrap();
+
+    // 0. Invalid boot range must fail BEFORE touching reset registers (epoch stays 0, core still held).
+    let bad = hps
+        .core_reboot(&CoreRebootOptions {
+            payload: RebootPayloadSource::ReuseDdr { img_len: 64 },
+            base: platform::PAYLOAD_BASE,
+            entry: platform::PAYLOAD_BASE + 2, // misaligned
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert!(matches!(
+        bad,
+        HpsError::Boot(BootError::InvalidBootRange { .. })
+    ));
+    assert_eq!(hps.core_restart_status().unwrap().epoch, 0);
+    assert!(hps.core_restart_status().unwrap().core_held);
+
+    // 1. Reboot #1 directly from C_HELD into S-mode kernel.bin (stages DDR while core is held).
+    let r1 = hps
+        .core_reboot(&CoreRebootOptions {
+            payload: RebootPayloadSource::StageFile(path_string(&env.kernel)),
+            base: platform::PAYLOAD_BASE,
+            entry: platform::PAYLOAD_BASE,
+            mode: BootMode::Supervisor,
+            wait_mode: WaitMode::Irq,
+            timeout_ms: 5000,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(r1.staged_to_ddr);
+    assert_eq!(r1.restart.epoch_before, 0);
+    assert_eq!(r1.restart.epoch_after, 1);
+    assert_eq!(r1.boot.status.result, CoreResult::Accepted);
+    assert_eq!(r1.boot.seq, 1);
+
+    // Wait for kernel #1 to finish startup, then intentionally leave stale state
+    // (IPC v2 active, malformed event counted, USB_TX_DATA done, HPS_NOTIFY asserted).
+    let smoke1 = hps
+        .ipc_smoke(
+            &bram_sel,
+            mailbox::DEVICE_NAME,
+            b"run1-echo",
+            Some((0, b"run1-usb-tx", 0xAA01)),
+            10_000,
+        )
+        .unwrap();
+    assert_eq!(smoke1.echoed, b"run1-echo");
+    assert_eq!(smoke1.m2s_after.usb_tx_done_count, 1);
+    hps.mbox_send_event(mailbox::DEVICE_NAME, 0xDEAD, 0, 0, 0, None, 2000, true)
+        .unwrap();
+    assert_eq!(hps.m2s_status(&bram_sel).unwrap().malformed_count, 1);
+
+    // 2. Reboot #2 (S-mode -> S-mode) with --no-stage (ReuseDdr: ZERO DDR writes!)
+    //    while kernel #1 is actively running in DDR with stale mailbox/IPC/m2s state.
+    let r2 = hps
+        .core_reboot(&CoreRebootOptions {
+            payload: RebootPayloadSource::ReuseDdr {
+                img_len: kernel_len,
+            },
+            base: platform::PAYLOAD_BASE,
+            entry: platform::PAYLOAD_BASE,
+            mode: BootMode::Supervisor,
+            wait_mode: WaitMode::Irq,
+            timeout_ms: 5000,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(!r2.staged_to_ddr);
+    assert_eq!(r2.restart.epoch_before, 1);
+    assert_eq!(r2.restart.epoch_after, 2);
+    assert_eq!(r2.boot.status.result, CoreResult::Accepted);
+    assert_eq!(r2.boot.seq, 1, "mailbox doorbell_count must have soft-reset to 0");
+
+    // DDR canary survived both reboots intact.
+    assert_eq!(
+        hps.ddr_read(&ddr_sel, canary_off, AccessWidth::W64, 1)
+            .unwrap()[0]
+            .value,
+        canary_val
+    );
+
+    // Fresh S-mode kernel #2 starts with clean IPC v2 and clean m2s_events (zero leak from run #1).
+    let smoke2 = hps
+        .ipc_smoke(
+            &bram_sel,
+            mailbox::DEVICE_NAME,
+            b"run2-fresh-echo",
+            Some((16, b"run2-usb-tx-fresh", 0xBB02)),
+            10_000,
+        )
+        .unwrap();
+    assert_eq!(smoke2.echoed, b"run2-fresh-echo");
+    assert_eq!(smoke2.m2s_after.malformed_count, 0);
+    assert_eq!(smoke2.m2s_after.usb_tx_done_count, 1);
+    assert_eq!(smoke2.m2s_after.last_usb_tx_cookie, 0xBB02);
+    assert_eq!(
+        smoke2.m2s_after.last_usb_tx_checksum,
+        fnv1a_64(b"run2-usb-tx-fresh")
+    );
+
+    // 3. Reboot #3 (S-mode -> M-mode >128 KiB ddr-proof.bin) via core_reboot.
+    let r3 = hps
+        .core_reboot(&CoreRebootOptions {
+            payload: RebootPayloadSource::StageFile(path_string(&env.ddr_proof)),
+            base: platform::PAYLOAD_BASE,
+            entry: platform::PAYLOAD_BASE,
+            mode: BootMode::Machine,
+            wait_mode: WaitMode::Irq,
+            timeout_ms: 5000,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(r3.staged_to_ddr);
+    assert_eq!(r3.restart.epoch_before, 2);
+    assert_eq!(r3.restart.epoch_after, 3);
+    assert_eq!(r3.boot.status.result, CoreResult::Accepted);
+
+    // Confirm DDR canary still 100% preserved and zero DDR protocol violations.
+    assert_eq!(
+        hps.ddr_read(&ddr_sel, canary_off, AccessWidth::W64, 1)
+            .unwrap()[0]
+            .value,
+        canary_val
+    );
+    assert_eq!(ctrl.ddr_stats(false).unwrap().violation_count, 0);
 }

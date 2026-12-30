@@ -127,6 +127,10 @@ test "packFlags encodes stack guard state, double panic, and low 32-bit sp" {
         @as(u64, 0x0001_e000_0000_0003),
         packFlags(.bad, true, 0x1e000),
     );
+    try std.testing.expectEqual(
+        @as(u64, 0x83ff_ff80_0000_0000),
+        packFlags(.ok, false, 0x83ff_ff80),
+    );
 }
 
 test "formatReport renders concise panic diagnostics for all guard states" {

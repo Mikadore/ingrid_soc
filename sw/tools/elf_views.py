@@ -34,6 +34,7 @@ from sw.tools.check_rv64i import (  # noqa: E402
     SHT_PROGBITS,
     UnsupportedInstruction,
     _Elf,
+    decode_compressed_instruction,
     decode_instruction,
 )
 
@@ -45,14 +46,48 @@ REGISTERS = (
 )
 
 CSR_NAMES = {
+    0x100: "sstatus",
+    0x104: "sie",
+    0x105: "stvec",
+    0x106: "scounteren",
+    0x140: "sscratch",
+    0x141: "sepc",
+    0x142: "scause",
+    0x143: "stval",
+    0x144: "sip",
+    0x180: "satp",
     0x300: "mstatus",
+    0x301: "misa",
+    0x302: "medeleg",
+    0x303: "mideleg",
     0x304: "mie",
     0x305: "mtvec",
+    0x306: "mcounteren",
+    0x320: "mcountinhibit",
     0x340: "mscratch",
     0x341: "mepc",
     0x342: "mcause",
     0x343: "mtval",
     0x344: "mip",
+    0x3A0: "pmpcfg0",
+    0x3B0: "pmpaddr0",
+    0x3B1: "pmpaddr1",
+    0x3B2: "pmpaddr2",
+    0x3B3: "pmpaddr3",
+    0x3B4: "pmpaddr4",
+    0x3B5: "pmpaddr5",
+    0x3B6: "pmpaddr6",
+    0x3B7: "pmpaddr7",
+    0xB00: "mcycle",
+    0xB02: "minstret",
+    0xC00: "cycle",
+    0xC01: "time",
+    0xC02: "instret",
+    0xF11: "mvendorid",
+    0xF12: "marchid",
+    0xF13: "mimpid",
+    0xF14: "mhartid",
+    0xF15: "mconfigptr",
 }
 
 
@@ -75,8 +110,17 @@ def _target(pc: int, delta: int) -> int:
     return (pc + delta) & ((1 << 64) - 1)
 
 
-def _format_instruction(word: int, pc: int, *, allow_m: bool = False) -> str:
-    mnemonic = decode_instruction(word, allow_m=allow_m)
+def _format_instruction(
+    word: int,
+    pc: int,
+    *,
+    allow_m: bool = False,
+    allow_a: bool = False,
+    allow_zbb: bool = False,
+) -> str:
+    mnemonic = decode_instruction(
+        word, allow_m=allow_m, allow_a=allow_a, allow_zbb=allow_zbb
+    )
     opcode = word & 0x7F
     funct3 = (word >> 12) & 0x7
     rd = (word >> 7) & 0x1F
@@ -119,13 +163,29 @@ def _format_instruction(word: int, pc: int, *, allow_m: bool = False) -> str:
             )
             return f"{mnemonic}\t{_reg(rs2)}, {imm}({_reg(rs1)})"
         imm = _simm((word >> 20) & 0xFFF, 12)
-        if opcode in (0x13, 0x1B) and mnemonic in ("slli", "srli", "srai", "slliw", "srliw", "sraiw"):
+        if opcode in (0x13, 0x1B) and mnemonic in (
+            "slli", "srli", "srai", "slliw", "srliw", "sraiw", "rori", "roriw",
+        ):
             return f"{mnemonic}\t{_reg(rd)}, {_reg(rs1)}, {_shamt(word)}"
+        if opcode in (0x13, 0x1B) and mnemonic in (
+            "clz", "ctz", "cpop", "sext.b", "sext.h", "orc.b", "rev8",
+            "clzw", "ctzw", "cpopw",
+        ):
+            return f"{mnemonic}\t{_reg(rd)}, {_reg(rs1)}"
         if opcode == 0x03:
             return f"{mnemonic}\t{_reg(rd)}, {imm}({_reg(rs1)})"
         return f"{mnemonic}\t{_reg(rd)}, {_reg(rs1)}, {imm}"
     if opcode in (0x33, 0x3B):
+        if mnemonic == "zext.h":
+            return f"{mnemonic}\t{_reg(rd)}, {_reg(rs1)}"
         return f"{mnemonic}\t{_reg(rd)}, {_reg(rs1)}, {_reg(rs2)}"
+    if opcode == 0x2F:
+        aq = (word >> 26) & 1
+        rl = (word >> 25) & 1
+        ord_sfx = (".aq" if aq else "") + (".rl" if rl else "")
+        if mnemonic.startswith("lr."):
+            return f"{mnemonic}{ord_sfx}\t{_reg(rd)}, ({_reg(rs1)})"
+        return f"{mnemonic}{ord_sfx}\t{_reg(rd)}, {_reg(rs2)}, ({_reg(rs1)})"
     if opcode == 0x73:
         if funct3 == 0:
             return mnemonic
@@ -140,7 +200,14 @@ def _format_instruction(word: int, pc: int, *, allow_m: bool = False) -> str:
     raise UnsupportedInstruction(f"cannot format opcode {opcode:#x}")
 
 
-def render_disassembly(elf: _Elf, *, allow_m: bool = False) -> str:
+def render_disassembly(
+    elf: _Elf,
+    *,
+    allow_m: bool = False,
+    allow_a: bool = False,
+    allow_c: bool = False,
+    allow_zbb: bool = False,
+) -> str:
     exec_sections = sorted(
         (
             s for s in elf.raw_section_list
@@ -155,11 +222,30 @@ def render_disassembly(elf: _Elf, *, allow_m: bool = False) -> str:
         lines.append(f"Disassembly of section {sec['name']}:\n")
         bytes_text = elf.bytes_of(sec)
         lines.append(f"{sec['addr']:#010x} <{sec['name']}>:\n")
-        for off in range(0, len(bytes_text) - (len(bytes_text) % 4), 4):
-            word = struct.unpack_from("<I", bytes_text, off)[0]
+        off = 0
+        align_req = 2 if allow_c else 4
+        while off + align_req <= len(bytes_text):
             pc = sec["addr"] + off
+            if allow_c:
+                half = struct.unpack_from("<H", bytes_text, off)[0]
+                if (half & 0x3) != 0x3:
+                    try:
+                        mnem = decode_compressed_instruction(half)
+                        lines.append(f"  {pc:#08x}: {half:04x}    \t{mnem}\n")
+                    except UnsupportedInstruction as exc:
+                        lines.append(
+                            f"  {pc:#08x}: {half:04x}    \t.insn 2, 0x{half:04x} ({exc})\n"
+                        )
+                    off += 2
+                    continue
+                if off + 4 > len(bytes_text):
+                    break
+            word = struct.unpack_from("<I", bytes_text, off)[0]
+            off += 4
             try:
-                formatted = _format_instruction(word, pc, allow_m=allow_m)
+                formatted = _format_instruction(
+                    word, pc, allow_m=allow_m, allow_a=allow_a, allow_zbb=allow_zbb
+                )
                 lines.append(f"  {pc:#08x}: {word:08x}\t{formatted}\n")
             except UnsupportedInstruction as exc:
                 lines.append(
@@ -252,13 +338,19 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--region-base", type=lambda s: int(s, 0), default=None)
     ap.add_argument("--region-size", type=lambda s: int(s, 0), default=None)
     ap.add_argument("--end-symbol", default=None)
-    ap.add_argument("--isa", default="rv64i", choices=("rv64i", "rv64im"))
+    ap.add_argument("--isa", default="rv64i", choices=("rv64i", "rv64im", "rv64imac_zbb"))
     args = ap.parse_args(argv)
     elf = _Elf(args.elf.read_bytes())
     if args.dis is not None:
         args.dis.parent.mkdir(parents=True, exist_ok=True)
         args.dis.write_text(
-            render_disassembly(elf, allow_m=(args.isa == "rv64im"))
+            render_disassembly(
+                elf,
+                allow_m=(args.isa in ("rv64im", "rv64imac_zbb")),
+                allow_a=(args.isa == "rv64imac_zbb"),
+                allow_c=(args.isa == "rv64imac_zbb"),
+                allow_zbb=(args.isa == "rv64imac_zbb"),
+            )
         )
     if args.map is not None:
         if args.region_base is None or args.region_size is None:

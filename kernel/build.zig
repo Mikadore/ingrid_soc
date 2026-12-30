@@ -12,26 +12,29 @@ pub fn build(b: *std.Build) void {
         "Path to generated ingrid_platform.zig (relative to kernel/)",
     ) orelse "../build/generated/ingrid_platform.zig";
 
-    // Target the Ingrid Spade RV64IM + Zicsr machine-mode core:
-    // keep 64-bit base I, M (mul/div/rem), and Zicsr; disable A/C/F/D/Zca.
+    // Target the Ingrid Spade RV64IMAC + Zbb + Zicsr + Zicntr S-mode core:
+    // keep 64-bit I, M, A (Zaamo+Zalrsc), C (Zca), Zbb, Zicsr, Zicntr;
+    // keep floating-point F/D disabled.
     const rv64im_target = b.resolveTargetQuery(.{
         .cpu_arch = .riscv64,
         .os_tag = .freestanding,
         .abi = .none,
         .cpu_model = .{ .explicit = &std.Target.riscv.cpu.baseline_rv64 },
         .cpu_features_sub = std.Target.riscv.featureSet(&.{
-            .a,
-            .c,
             .d,
             .f,
-            .zaamo,
-            .zalrsc,
-            .zca,
         }),
         .cpu_features_add = std.Target.riscv.featureSet(&.{
             .i,
             .m,
+            .a,
+            .zaamo,
+            .zalrsc,
+            .c,
+            .zca,
+            .zbb,
             .zicsr,
+            .zicntr,
         }),
     });
 
@@ -39,12 +42,14 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path(platform_zig),
         .target = rv64im_target,
         .optimize = optimize,
+        .code_model = .medium,
     });
 
     const kernel_lib_mod = b.createModule(.{
         .root_source_file = b.path("src/lib.zig"),
         .target = rv64im_target,
         .optimize = optimize,
+        .code_model = .medium,
         .imports = &.{
             .{ .name = "platform", .module = platform_mod },
         },
@@ -54,6 +59,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/main.zig"),
         .target = rv64im_target,
         .optimize = optimize,
+        .code_model = .medium,
         .unwind_tables = .none,
         .strip = false,
         .imports = &.{

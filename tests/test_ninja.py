@@ -162,6 +162,11 @@ class TestGeneration:
         )
         assert "build/sw/uart-payload/uart-payload.bin" in fw_line
         assert "build/sw/uart-payload/uart-payload.audit.txt" in fw_line
+        assert "build build/sw/ddr-proof/ddr-proof.elf: ZIG_IMAGE" in content
+        assert "-mcmodel=medium" in content
+        assert "ddr-proof" in result.targets and result.targets["ddr-proof"].ready
+        assert "build/sw/ddr-proof/ddr-proof.bin" in fw_line
+        assert "build/sw/ddr-proof/ddr-proof.audit.txt" in fw_line
 
     def test_missing_zig_blocks_firmware_targets(
         self, fake_repo: Path, tool_env
@@ -226,6 +231,42 @@ class TestGeneration:
         assert "build build/ghrd/output_files/DE10_NANO_SoC_GHRD.mif-updated.stamp: QUARTUS_UPDATE_MIF" in result.content
         assert "build build/ghrd/output_files/DE10_NANO_SoC_GHRD_fast.mif-updated.stamp: QUARTUS_UPDATE_MIF" in result.content
         assert " || build/spade.quartus.sv" in result.content
+
+    def test_quartus_rbf_edges_enable_bitstream_compression_and_mapgen_emits_cache_pkg(
+        self, fake_repo: Path, tool_env
+    ) -> None:
+        project = load_project(fake_repo)
+        manifest, _ = graph_gen.build_graph(project, _inv(fake_repo, tool_env))
+        rbf_edges = [edge for edge in manifest.edges if edge.rule == "QUARTUS_RBF"]
+        assert len(rbf_edges) >= 3
+        for edge in rbf_edges:
+            assert "-c -o bitstream_compression=on" in edge.command, edge.command
+        map_edge = next(edge for edge in manifest.edges if edge.rule == "MAP_GENERATE")
+        assert "build/generated/ingrid_cache_ctrl_map_pkg.sv" in map(str, map_edge.outputs)
+
+    def test_zig_image_respects_code_model_per_module(
+        self, fake_repo: Path, tool_env
+    ) -> None:
+        from dataclasses import replace
+
+        project = load_project(fake_repo)
+        mod_project = replace(
+            project,
+            payload=project.payload.replace(code_model="medium"),
+            bootloader=project.bootloader.replace(code_model="default"),
+        )
+        manifest, _ = graph_gen.build_graph(mod_project, _inv(fake_repo, tool_env))
+        payload_edge = next(
+            edge for edge in manifest.edges
+            if edge.rule == "ZIG_IMAGE" and str(mod_project.payload.elf) in map(str, edge.outputs)
+        )
+        boot_edge = next(
+            edge for edge in manifest.edges
+            if edge.rule == "ZIG_IMAGE" and str(mod_project.bootloader.elf) in map(str, edge.outputs)
+        )
+        # Per-module option must be repeated for root, firmware, and platform modules.
+        assert payload_edge.command.count("-mcmodel=medium") == 3
+        assert "-mcmodel=" not in boot_edge.command
 
     def test_quartus_project_edge_has_multiple_outputs(self, fake_repo: Path, tool_env) -> None:
         project = load_project(fake_repo)
@@ -483,6 +524,7 @@ class TestGeneration:
             "Bender.yml",
             "Bender.lock",
             "build/generated/ingrid_bringup_map_pkg.sv",
+            "build/generated/ingrid_cache_ctrl_map_pkg.sv",
             "build/generated/ingrid_mbox_map_pkg.sv",
             "build/generated/ingrid_uart_map_pkg.sv",
             "build/generated/ingrid_clint_map_pkg.sv",
@@ -721,6 +763,7 @@ class TestImageGraph:
         assert "/work/image/kernel-serial-console.patch" in content
         assert "/work/image/kernel-de10-nano-uio-bram.patch" in content
         assert "/work/image/kernel-de10-nano-uio-mbox.patch" in content
+        assert "/work/image/kernel-de10-nano-ddr-cache.patch" in content
         assert (
             "build/rootfs/modules/modules.ok build/rootfs/bootstrap.ok "
             "build/linux/arch/arm/boot/zImage "
@@ -742,6 +785,31 @@ class TestImageGraph:
                 "IMAGE_ASSEMBLE") in content
         assert "snapshot.debian.org/archive/debian/20261218T204649Z" in content
 
+    def test_boot_script_and_ddr_cache_patch_in_linux_graph(
+        self, fake_repo, fake_bin, fake_home
+    ) -> None:
+        """Standalone boot-script and 6th incremental DT patch work without qemu-arm-binfmt."""
+        env = self._image_env(fake_repo, fake_bin, fake_home)
+        project = load_project(fake_repo)
+        manifest, targets = graph_gen.build_graph(
+            project, ToolInventory(root=fake_repo, env=dict(env))
+        )
+        assert targets["boot-script"].ready
+        assert targets["kernel"].ready
+        boot_cmd_edge = next(e for e in manifest.edges if e.rule == "BOOT_CMD")
+        assert tuple(str(o) for o in boot_cmd_edge.outputs) == ("build/image/boot.cmd",)
+        mkimage_edges = [e for e in manifest.edges if e.rule == "MKIMAGE_SCRIPT"]
+        assert len(mkimage_edges) == 1
+        assert tuple(str(o) for o in mkimage_edges[0].outputs) == (
+            "build/image/bootfiles/boot.scr",
+        )
+        assert tuple(str(i) for i in mkimage_edges[0].inputs) == ("build/image/boot.cmd",)
+        kcfg = next(e for e in manifest.edges if e.rule == "KERNEL_CONFIG")
+        assert "/work/image/kernel-de10-nano-ddr-cache.patch" in kcfg.command
+        assert "image/kernel-de10-nano-ddr-cache.patch" in map(str, kcfg.implicit)
+        kbuild = next(e for e in manifest.edges if e.rule == "KERNEL_BUILD")
+        assert "image/kernel-de10-nano-ddr-cache.patch" in map(str, kbuild.implicit)
+
     def test_image_edges_absent_without_podman(self, fake_repo, tool_env) -> None:
         project = load_project(fake_repo)
         result = graph_gen.generate(project, ToolInventory(root=fake_repo, env=dict(tool_env)))
@@ -749,7 +817,8 @@ class TestImageGraph:
         assert "make -C /work/build/src" not in content
         assert "mmdebstrap" not in content
         assert "sd-image: phony" not in content
-        for name in ("uboot", "kernel", "kernel-modules", "rootfs-bootstrap", "sd-image"):
+        assert "boot-script: phony" not in content
+        for name in ("boot-script", "uboot", "kernel", "kernel-modules", "rootfs-bootstrap", "sd-image"):
             t = result.targets[name]
             assert not t.ready
             kinds = {b.kind for b in t.blockers}

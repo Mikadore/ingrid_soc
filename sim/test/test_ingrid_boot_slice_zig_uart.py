@@ -76,11 +76,9 @@ async def _uart_boot_slice(dut) -> tuple[BootSliceBench, bytes]:
     bench = BootSliceBench(dut)
     bench.load_images(payload_bytes=payload)
     await bench.reset()
-    # Stale non-zero RAM after the staged image must be cleared by startup's
+    # Stale non-zero DDR after the staged image must be cleared by startup's
     # .bss loop; this includes the UART payload's .bss counter.
-    bench.responder.mem.data[PAYLOAD_BASE + len(payload):PAYLOAD_END] = b"\xaa" * (
-        PAYLOAD_END - PAYLOAD_BASE - len(payload)
-    )
+    bench.ddr.fill(PAYLOAD_BASE + len(payload), 0x10000, 0xAA)
     return bench, payload
 
 

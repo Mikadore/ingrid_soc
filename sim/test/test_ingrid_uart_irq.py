@@ -38,6 +38,7 @@ from sim.test.spade_core_harness import (
     s_type,
     slli,
     srli,
+    u_type,
 )
 from sim.test.test_ingrid_boot_slice import (
     BootSliceBench,
@@ -88,9 +89,10 @@ def _build_program() -> bytes:
     # Register conventions: x5=0x20000 mailbox, x6=0x20100 UART,
     # x15=LOG_BASE; x7-x14 scratch.
     main: list[int] = []
-    # mtvec = PAYLOAD_BASE + HANDLER_OFFSET (0x8100)
-    main.append(lui(5, 0x8))
-    main.append(_addi(HANDLER_OFFSET, 5, 5))
+    # mtvec = PAYLOAD_BASE + HANDLER_OFFSET (PC-relative auipc avoids RV64 lui sign-extension at 0x8000_0000)
+    mtvec_pc_offset = len(main) * 4
+    main.append(u_type(0, 5, 0x17))  # auipc x5, 0 -> current PC
+    main.append(_addi(HANDLER_OFFSET - mtvec_pc_offset, 5, 5))
     main.append(csrrw(0, 0x305, 5))
     # UART IRQ_ENABLE = RX_READY (bit 0)
     main.append(_addi(1, 0, 7))

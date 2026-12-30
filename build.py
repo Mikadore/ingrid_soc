@@ -48,6 +48,9 @@ from pybuild.config.platform_map import (
     BringupEnum,
     BringupField,
     BringupRegister,
+    CacheCtrlBitfield,
+    CacheCtrlField,
+    CacheCtrlRegister,
     ClintBitfield,
     ClintRegister,
     MboxRegister,
@@ -183,6 +186,15 @@ def project(root: Path) -> ProjectConfig:
             ),
             "ingrid_bringup",
         ),
+        "ingrid_cache_ctrl": FileSet(
+            "ingrid_cache_ctrl",
+            "dual-clock DDR / cache control & status register block",
+            (
+                _P("build/generated/ingrid_cache_ctrl_map_pkg.sv"),
+                _P("platform/ghrd/ip/ingrid_cache_ctrl/ingrid_cache_ctrl.sv"),
+            ),
+            "ingrid_cache_ctrl",
+        ),
         # HPS <-> core doorbell mailbox (docs/19). The generated register-map
         # package must compile (and elaborate) before the module that imports
         # it.
@@ -197,12 +209,14 @@ def project(root: Path) -> ProjectConfig:
         ),
         "ingrid_boot_slice_sim": FileSet(
             "ingrid_boot_slice_sim",
-            "two-clock HPS boot vertical slice (core wrapper + bring-up + mailbox + RAM model)",
+            "two-clock HPS boot vertical slice (core wrapper + bring-up + cache_ctrl + mailbox + RAM/DDR models)",
             (
                 _P("build/spade.sv"),
                 _P("build/generated/ingrid_bringup_map_pkg.sv"),
+                _P("build/generated/ingrid_cache_ctrl_map_pkg.sv"),
                 _P("platform/ghrd/ip/ingrid_spade_core/ingrid_spade_core_wrapper.sv"),
                 _P("platform/ghrd/ip/ingrid_bringup/ingrid_bringup.sv"),
+                _P("platform/ghrd/ip/ingrid_cache_ctrl/ingrid_cache_ctrl.sv"),
                 _P("build/generated/ingrid_mbox_map_pkg.sv"),
                 _P("platform/ghrd/ip/ingrid_mailbox/ingrid_mailbox.sv"),
                 _P("build/generated/ingrid_uart_map_pkg.sv"),
@@ -219,8 +233,10 @@ def project(root: Path) -> ProjectConfig:
             (
                 _P("build/spade.sv"),
                 _P("build/generated/ingrid_bringup_map_pkg.sv"),
+                _P("build/generated/ingrid_cache_ctrl_map_pkg.sv"),
                 _P("platform/ghrd/ip/ingrid_spade_core/ingrid_spade_core_wrapper.sv"),
                 _P("platform/ghrd/ip/ingrid_bringup/ingrid_bringup.sv"),
+                _P("platform/ghrd/ip/ingrid_cache_ctrl/ingrid_cache_ctrl.sv"),
                 _P("build/generated/ingrid_mbox_map_pkg.sv"),
                 _P("platform/ghrd/ip/ingrid_mailbox/ingrid_mailbox.sv"),
                 _P("build/generated/ingrid_uart_map_pkg.sv"),
@@ -237,8 +253,10 @@ def project(root: Path) -> ProjectConfig:
             (
                 _P("build/spade.sv"),
                 _P("build/generated/ingrid_bringup_map_pkg.sv"),
+                _P("build/generated/ingrid_cache_ctrl_map_pkg.sv"),
                 _P("platform/ghrd/ip/ingrid_spade_core/ingrid_spade_core_wrapper.sv"),
                 _P("platform/ghrd/ip/ingrid_bringup/ingrid_bringup.sv"),
+                _P("platform/ghrd/ip/ingrid_cache_ctrl/ingrid_cache_ctrl.sv"),
                 _P("sim/bringup/ingrid_bringup_core_sim.sv"),
             ),
             "ingrid_bringup_core_sim",
@@ -260,6 +278,18 @@ def project(root: Path) -> ProjectConfig:
         "ingrid_spade_decode_dut": FileSet(
             "ingrid_spade_decode_dut",
             "generated Spade RV64 decoder Cocotb top",
+            (_P("build/spade.sv"),),
+            "ingrid_spade_core",
+        ),
+        "ingrid_spade_decompress_dut": FileSet(
+            "ingrid_spade_decompress_dut",
+            "generated Spade RV64C (Zca) decompressor Cocotb top",
+            (_P("build/spade.sv"),),
+            "ingrid_spade_core",
+        ),
+        "ingrid_spade_bitmanip_dut": FileSet(
+            "ingrid_spade_bitmanip_dut",
+            "generated Spade RV64 Zbb bitmanip Cocotb top",
             (_P("build/spade.sv"),),
             "ingrid_spade_core",
         ),
@@ -314,6 +344,12 @@ def project(root: Path) -> ProjectConfig:
         "ingrid_clint": FileSet(
             "ingrid_clint",
             "generated Spade Avalon-MM CLINT (mtime/msip) Cocotb top",
+            (_P("build/spade.sv"),),
+            "ingrid_spade_core",
+        ),
+        "ingrid_cache_seam": FileSet(
+            "ingrid_cache_seam",
+            "generated Spade 64-bit<->256-bit DDR3 cache seam Cocotb top",
             (_P("build/spade.sv"),),
             "ingrid_spade_core",
         ),
@@ -462,18 +498,24 @@ def project(root: Path) -> ProjectConfig:
     )
 
     # --------------------------------------------------------------------
-    # HPS boot platform map (docs/19): the single authoritative description
-    # of the BRAM layout, the mailbox register map, and the boot protocol
-    # constants. pybuild.mapgen renders it into the firmware views, HPS Rust
-    # module, Zig firmware constants, mailbox SystemVerilog package, and JSON.
+    # HPS boot & DDR3 main-memory platform map: single authoritative
+    # description of the 32 KiB shared BRAM layout, 64 MiB DDR3 main memory
+    # (core alias 0x8000_0000 <-> HPS physical 0x3000_0000), cache/DDR
+    # control block, mailbox/UART/CLINT/bring-up register maps, and boot
+    # protocol constants. pybuild.mapgen renders it into C, ld, Rust, Zig,
+    # SystemVerilog packages, JSON, and Markdown docs.
     # --------------------------------------------------------------------
     platform_map = PlatformMapConfig(
-        ram=Region("ram", 0x00000, 131072),
+        bram=Region("bram", 0x00000, 0x8000),
+        bram_hps_page=0x20000,  # lightweight-bridge offset -> HPS 0xFF22_0000
         boot=Region("boot", 0x00000, 0x4000),
         reserved=Region("reserved", 0x4000, 0x4000),
-        payload=Region("payload", 0x8000, 0x18000),
+        ddr_core=Region("ddr", 0x80000000, 0x04000000),
+        ddr_hps_phys_base=0x30000000,
+        payload=Region("payload", 0x80000000, 0x04000000),
         handoff=Region("handoff", 0x4000, 0x40),
         result=Region("result", 0x4040, 0x40),
+        m2s_events=Region("m2s_events", 0x4800, 0x800),
         ipc=Region("ipc", 0x5000, 0x3000),
         mailbox_core_base=0x20000,
         mailbox_core_span=0x100,
@@ -499,6 +541,8 @@ def project(root: Path) -> ProjectConfig:
         mailbox_version=1,
         mailbox_cmd_boot=1,
         mailbox_cmd_ipc=2,
+        mailbox_cmd_event=3,
+        boot_flag_smode=1,
         mailbox_id=0x494E47524D424F58,  # "INGRMBOX"
         handoff_magic=0x494E47524944484F,  # "INGRIDHO"
         result_magic=0x494E475249444F4B,  # "INGRIDOK"
@@ -570,6 +614,63 @@ def project(root: Path) -> ProjectConfig:
         clint_bitfields=(
             ClintBitfield("MSIP", "PENDING", 0),
         ),
+        # Dual-clock DDR/cache control peripheral (core 64-bit view at
+        # 0x20300..0x203FF; HPS 32-bit LW page at 0x9000 / 0xFF20_9000).
+        cache_ctrl_core_base=0x20300,
+        cache_ctrl_core_span=0x100,
+        cache_ctrl_hps_page=0x9000,
+        cache_ctrl_hps_span=0x1000,
+        cache_ctrl_id=0x494E475243414348,  # "INGRCACH"
+        cache_ctrl_version=1,
+        cache_ctrl_line_log2=5,  # 32-byte line (256-bit f2h_sdram0 beat)
+        cache_ctrl_has_cache_storage=False,
+        cache_ctrl_unified_i_d=True,
+        cache_ctrl_has_drain=True,
+        cache_ctrl_has_inval_all=True,
+        cache_ctrl_has_writeback=False,
+        cache_ctrl_size_kib=0,
+        cache_ctrl_ways=0,
+        cache_ctrl_regs=(
+            CacheCtrlRegister("ID", 0x00, "ro"),
+            CacheCtrlRegister("CAPS", 0x08, "ro"),
+            CacheCtrlRegister("CMD", 0x10, "wo"),
+            CacheCtrlRegister("STATUS", 0x18, "ro"),
+            CacheCtrlRegister("ERR_CLEAR", 0x20, "w1c"),
+            CacheCtrlRegister("DDR_CORE_BASE", 0x28, "ro"),
+            CacheCtrlRegister("DDR_SPAN", 0x30, "ro"),
+            CacheCtrlRegister("DDR_HPS_PHYS_BASE", 0x38, "ro"),
+        ),
+        cache_ctrl_bitfields=(
+            CacheCtrlBitfield("CAPS", "HAS_CACHE_STORAGE", 16),
+            CacheCtrlBitfield("CAPS", "UNIFIED_I_D", 17),
+            CacheCtrlBitfield("CAPS", "HAS_DRAIN", 18),
+            CacheCtrlBitfield("CAPS", "HAS_INVAL_ALL", 19),
+            CacheCtrlBitfield("CAPS", "HAS_WRITEBACK", 20),
+            CacheCtrlBitfield("CMD", "DRAIN", 0),
+            CacheCtrlBitfield("CMD", "INVAL_ALL", 1),
+            CacheCtrlBitfield("CMD", "DRAIN_FORCE", 2),
+            CacheCtrlBitfield("STATUS", "BUSY", 0),
+            CacheCtrlBitfield("STATUS", "DRAIN_DONE", 1),
+            CacheCtrlBitfield("STATUS", "INVAL_DONE", 2),
+            CacheCtrlBitfield("STATUS", "DDR_DIRTY", 3),
+            CacheCtrlBitfield("STATUS", "ERR_OVERLAP", 4),
+            CacheCtrlBitfield("STATUS", "ERR_TIMEOUT", 5),
+            CacheCtrlBitfield("STATUS", "ERR_PROTOCOL", 6),
+            CacheCtrlBitfield("STATUS", "ERR_UNMAPPED", 7),
+            CacheCtrlBitfield("ERR_CLEAR", "ERR_OVERLAP", 4),
+            CacheCtrlBitfield("ERR_CLEAR", "ERR_TIMEOUT", 5),
+            CacheCtrlBitfield("ERR_CLEAR", "ERR_PROTOCOL", 6),
+            CacheCtrlBitfield("ERR_CLEAR", "ERR_UNMAPPED", 7),
+        ),
+        cache_ctrl_fields=(
+            CacheCtrlField("CAPS", "VERSION", 0, 0xFFFF),
+            CacheCtrlField("CAPS", "LINE_LOG2", 24, 0xFF),
+            CacheCtrlField("CAPS", "SIZE_KIB", 32, 0xFFFF),
+            CacheCtrlField("CAPS", "WAYS", 48, 0xFF),
+            CacheCtrlField("CAPS", "DDR_WINDOW_LOG2", 56, 0xFF),
+            CacheCtrlField("STATUS", "DIRTY_BANK_MASK", 8, 0xFF),
+            CacheCtrlField("STATUS", "MAINT_EPOCH", 32, 0xFFFF_FFFF),
+        ),
         # HPS-facing core bring-up & repeatable warm-restart control block
         # at lightweight bridge offset 0x7000 (HPS physical 0xFF20_7000).
         bringup_hps_page=0x7000,
@@ -608,9 +709,9 @@ def project(root: Path) -> ProjectConfig:
         ),
         bringup_fields=(
             BringupField("STATUS", "FSM_STATE", 9, 0x7),
-            BringupField("STATUS", "DRAIN_STAGE", 12, 0x7),
-            BringupField("RESTART_STATUS", "FAULT_STAGE", 8, 0x7),
-            BringupField("RESTART_STATUS", "LIVE_STAGE", 12, 0x7),
+            BringupField("STATUS", "DRAIN_STAGE", 12, 0xF),
+            BringupField("RESTART_STATUS", "FAULT_STAGE", 8, 0xF),
+            BringupField("RESTART_STATUS", "LIVE_STAGE", 12, 0xF),
         ),
         bringup_enums=(
             BringupEnum("DRAIN_STAGE", "IDLE", 0),
@@ -620,7 +721,10 @@ def project(root: Path) -> ProjectConfig:
             BringupEnum("DRAIN_STAGE", "BARRIER_MBOX", 4),
             BringupEnum("DRAIN_STAGE", "BARRIER_UART", 5),
             BringupEnum("DRAIN_STAGE", "BARRIER_CLINT", 6),
-            BringupEnum("DRAIN_STAGE", "HOLD_RESET", 7),
+            BringupEnum("DRAIN_STAGE", "BARRIER_CACHE_CTRL", 7),
+            BringupEnum("DRAIN_STAGE", "DRAIN_DDR", 8),
+            BringupEnum("DRAIN_STAGE", "INVAL_CACHE", 9),
+            BringupEnum("DRAIN_STAGE", "HOLD_RESET", 10),
             BringupEnum("FSM_STATE", "IDLE", 0),
             BringupEnum("FSM_STATE", "DRAIN", 1),
             BringupEnum("FSM_STATE", "MBOX_RESET", 2),
@@ -680,7 +784,7 @@ def project(root: Path) -> ProjectConfig:
         hex_word_bytes=8,
         hex_base="0x0",
         hex_max_bytes=platform_map.boot.size,
-        hex_pad_words=platform_map.ram.size // 8,
+        hex_pad_words=platform_map.bram.size // 8,
         emit_hex=True,
         march="rv64i_zicsr",
         mabi="lp64",
@@ -711,8 +815,10 @@ def project(root: Path) -> ProjectConfig:
         region_name="payload",
         region_base=platform_map.payload.base,
         region_size=platform_map.payload.size,
+        hex_base=hex(platform_map.payload.base),
         hex_max_bytes=platform_map.payload.size,
         hex_pad_words=None,
+        code_model="medium",
     )
     uart_payload = zig_rv64.replace(
         name="uart-payload",
@@ -725,6 +831,7 @@ def project(root: Path) -> ProjectConfig:
         region_base=platform_map.payload.base,
         region_size=platform_map.payload.size,
         emit_hex=False,
+        code_model="medium",
     )
     umode_payload = zig_rv64.replace(
         name="umode-payload",
@@ -737,6 +844,7 @@ def project(root: Path) -> ProjectConfig:
         region_base=platform_map.payload.base,
         region_size=platform_map.payload.size,
         emit_hex=False,
+        code_model="medium",
     )
     uart_rx_probe = zig_rv64.replace(
         name="uart-rx-probe",
@@ -749,9 +857,23 @@ def project(root: Path) -> ProjectConfig:
         region_base=platform_map.payload.base,
         region_size=platform_map.payload.size,
         emit_hex=False,
+        code_model="medium",
+    )
+    ddr_proof = zig_rv64.replace(
+        name="ddr-proof",
+        artifact="ddr-proof",
+        source=_P("sw/ddr-proof/ddr-proof.zig"),
+        linker_script=_P("sw/ddr-proof/link.ld"),
+        build_dir=_P("build/sw/ddr-proof"),
+        audit_kind="payload",
+        region_name="payload",
+        region_base=platform_map.payload.base,
+        region_size=platform_map.payload.size,
+        emit_hex=False,
+        code_model="medium",
     )
     # Standalone Zig RV64IM kernel project (`kernel/build.zig`), staged into
-    # the 96 KiB payload region via the existing bootloader + HPS boot flow.
+    # the 64 MiB DDR3 payload region via the resident bootloader + HPS flow.
     ingrid_kernel = ZigKernelConfig(
         name="ingrid-kernel",
         artifact="kernel",
@@ -764,6 +886,8 @@ def project(root: Path) -> ProjectConfig:
                 "kernel/src/main.zig",
                 "kernel/src/lib.zig",
                 "kernel/src/arch.zig",
+                "kernel/src/sbi.zig",
+                "kernel/src/m2s_events.zig",
                 "kernel/src/clint.zig",
                 "kernel/src/mmio.zig",
                 "kernel/src/uart.zig",
@@ -782,9 +906,9 @@ def project(root: Path) -> ProjectConfig:
         build_dir=_P("build/kernel"),
         test_stamp=_P("build/test/kernel-host.stamp"),
         target="riscv64-freestanding",
-        cpu="baseline_rv64+m+zicsr-c-a-f-d-zaamo-zalrsc-zca",
+        cpu="baseline_rv64+a+c+m+zaamo+zalrsc+zbb+zca+zicntr+zicsr-f-d",
         optimize="small",
-        isa="rv64im",
+        isa="rv64imac_zbb",
         generated_inputs=zig_generated,
         region_name="payload",
         region_base=platform_map.payload.base,
@@ -828,6 +952,8 @@ def project(root: Path) -> ProjectConfig:
             "ip/ingrid_uart/ingrid_uart_wrapper.sv",
             "ip/ingrid_clint/ingrid_clint_hw.tcl",
             "ip/ingrid_clint/ingrid_clint_wrapper.sv",
+            "ip/ingrid_cache_ctrl/ingrid_cache_ctrl_hw.tcl",
+            "ip/ingrid_cache_ctrl/ingrid_cache_ctrl.sv",
         )),
         # Generated component inputs: the bring-up, mailbox, UART, and CLINT
         # register-map packages are rendered from the platform map (build.py)
@@ -843,6 +969,10 @@ def project(root: Path) -> ProjectConfig:
              _P("ip/ingrid_uart/ingrid_uart_map_pkg.sv")),
             (_P("build/generated/ingrid_clint_map_pkg.sv"),
              _P("ip/ingrid_clint/ingrid_clint_map_pkg.sv")),
+            (_P("build/generated/ingrid_cache_ctrl_map_pkg.sv"),
+             _P("ip/ingrid_cache_ctrl/ingrid_cache_ctrl_map_pkg.sv")),
+            (_P("build/generated/ingrid_cache_ctrl_map_pkg.sv"),
+             _P("ip/ingrid_spade_core/ingrid_cache_ctrl_map_pkg.sv")),
         ),
     )
 
@@ -863,6 +993,7 @@ def project(root: Path) -> ProjectConfig:
             ("test_ingrid_core_slot", "ingrid_core_slot"),
             ("test_ingrid_bringup", "ingrid_bringup"),
             ("test_ingrid_mailbox", "ingrid_mailbox"),
+            ("test_ingrid_cache_ctrl", "ingrid_cache_ctrl"),
         ),
         # Expected-failure runs: conditions the RTL boundary check must flag
         # (the RAM's same-word cross-port write collision). See docs/11.
@@ -875,12 +1006,18 @@ def project(root: Path) -> ProjectConfig:
             ("test_ingrid_spade_interrupts", "ingrid_spade_core"),
             ("test_ingrid_spade_wfi", "ingrid_spade_core"),
             ("test_ingrid_spade_umode_pmp", "ingrid_spade_core"),
+            ("test_ingrid_spade_smode", "ingrid_spade_core"),
+            ("test_ingrid_spade_zicntr", "ingrid_spade_core"),
+            ("test_ingrid_spade_czbb", "ingrid_spade_core"),
+            ("test_ingrid_spade_atomics", "ingrid_spade_core"),
             ("test_spade_core_reference", "ingrid_spade_core"),
             ("test_spade_csr", "ingrid_spade_csr_dut"),
             ("test_spade_pmp", "ingrid_spade_pmp_dut"),
             ("test_spade_alu", "ingrid_spade_alu_dut"),
             ("test_spade_regfile", "ingrid_spade_regfile_dut"),
             ("test_spade_decode", "ingrid_spade_decode_dut"),
+            ("test_spade_decompress", "ingrid_spade_decompress_dut"),
+            ("test_spade_bitmanip", "ingrid_spade_bitmanip_dut"),
             ("test_spade_multiplier", "ingrid_spade_multiplier_dut"),
             ("test_spade_divider", "ingrid_spade_divider_dut"),
             ("test_spade_multiplier_arithmetic", "ingrid_spade_multiplier_dut"),
@@ -898,6 +1035,8 @@ def project(root: Path) -> ProjectConfig:
             ("test_ingrid_clint_irq", "ingrid_boot_slice_sim"),
             ("test_ingrid_kernel_boot", "ingrid_boot_slice_sim"),
             ("test_ingrid_uart_rx_probe", "ingrid_boot_slice_sim"),
+            ("test_spade_cache_seam", "ingrid_cache_seam"),
+            ("test_ingrid_ddr_wrapper", "ingrid_boot_slice_sim"),
         ),
         # ARCHIVED hand-written SystemVerilog twin suites
         # (rtl/archive/spade_sv/): explicit opt-in comparison only, never part
@@ -964,6 +1103,11 @@ def project(root: Path) -> ProjectConfig:
                 _P("build/sw/uart-rx-probe/uart-rx-probe.bin"),
                 _P("build/generated/ingrid_platform.json"),
             )),
+            ("test_ingrid_ddr_wrapper", (
+                _P("build/sw/bootloader/bootloader.bin"),
+                _P("build/sw/ddr-proof/ddr-proof.bin"),
+                _P("build/generated/ingrid_platform.json"),
+            )),
         ),
         # Speed up UART-heavy kernel boot/panic simulations by overriding the
         # simulation-only UART baud divisor to 1 (27x faster TX than 115200);
@@ -1014,15 +1158,17 @@ def project(root: Path) -> ProjectConfig:
                 dut="ingrid_restart_qsys_sim",
                 # Real QSys-generated soc_system_mm_interconnect_0 (with its 4
                 # handshake clock crossers) + altera_irq_clock_crosser + Spade
-                # core/peripherals + 128 KB dual-port BRAM model (Verilator & Questa).
+                # core/peripherals + 32 KiB dual-port BRAM & DDR models (Verilator & Questa).
                 sources=(
                     _P("build/generated/ingrid_mbox_map_pkg.sv"),
                     _P("build/generated/ingrid_uart_map_pkg.sv"),
                     _P("build/generated/ingrid_clint_map_pkg.sv"),
                     _P("build/generated/ingrid_bringup_map_pkg.sv"),
+                    _P("build/generated/ingrid_cache_ctrl_map_pkg.sv"),
                     _P("build/spade.sv"),
                     _P("platform/ghrd/ip/ingrid_spade_core/ingrid_spade_core_wrapper.sv"),
                     _P("platform/ghrd/ip/ingrid_bringup/ingrid_bringup.sv"),
+                    _P("platform/ghrd/ip/ingrid_cache_ctrl/ingrid_cache_ctrl.sv"),
                     _P("platform/ghrd/ip/ingrid_mailbox/ingrid_mailbox.sv"),
                     _P("platform/ghrd/ip/ingrid_uart/ingrid_uart_wrapper.sv"),
                     _P("platform/ghrd/ip/ingrid_clint/ingrid_clint_wrapper.sv"),
@@ -1133,10 +1279,13 @@ def project(root: Path) -> ProjectConfig:
             _P("src/main.spade"),
             _P("src/alu.spade"),
             _P("src/avalon_mm.spade"),
+            _P("src/bitmanip.spade"),
+            _P("src/cache_seam.spade"),
             _P("src/clint.spade"),
             _P("src/common.spade"),
             _P("src/csr.spade"),
             _P("src/decode.spade"),
+            _P("src/decompress.spade"),
             _P("src/divider.spade"),
             _P("src/memory_unit.spade"),
             _P("src/multiplier.spade"),
@@ -1217,9 +1366,9 @@ def project(root: Path) -> ProjectConfig:
             _P("build/generated/ingrid_platform.json"),
         ),
         audit_kind="bringup",
-        region_name="ram",
-        region_base=platform_map.ram.base,
-        region_size=platform_map.ram.size,
+        region_name="bram",
+        region_base=platform_map.bram.base,
+        region_size=platform_map.bram.size,
         emit_hex=False,
         march="rv64i",
         mabi="lp64",
@@ -1253,7 +1402,10 @@ def project(root: Path) -> ProjectConfig:
             _P("hps/ingrid-hps/src/mmio.rs"),
             _P("hps/ingrid-hps/src/protocol/boot.rs"),
             _P("hps/ingrid-hps/src/protocol/bram.rs"),
+            _P("hps/ingrid-hps/src/protocol/cache_ctrl.rs"),
+            _P("hps/ingrid-hps/src/protocol/ddr.rs"),
             _P("hps/ingrid-hps/src/protocol/ipc.rs"),
+            _P("hps/ingrid-hps/src/protocol/m2s.rs"),
             _P("hps/ingrid-hps/src/protocol/mailbox.rs"),
             _P("hps/ingrid-hps/src/protocol/mod.rs"),
             _P("hps/ingrid-hps/src/sim/backend.rs"),
@@ -1303,6 +1455,7 @@ def project(root: Path) -> ProjectConfig:
             bootloader.bin,
             payload.bin,
             uart_payload.bin,
+            ddr_proof.bin,
             ingrid_kernel.bin,
         ),
         extra_test_inputs=(_P("build/generated/ingrid_platform.json"),),
@@ -1325,6 +1478,7 @@ def project(root: Path) -> ProjectConfig:
         kernel_uio_patch=_P("image/kernel-de10-nano-uio-bram.patch"),
         kernel_uio_mbox_patch=_P("image/kernel-de10-nano-uio-mbox.patch"),
         kernel_uio_mbox_irq_patch=_P("image/kernel-de10-nano-uio-mbox-irq.patch"),
+        kernel_ddr_cache_patch=_P("image/kernel-de10-nano-ddr-cache.patch"),
         kernel_dtb="socfpga_cyclone5_de10nano.dtb",  # kernel-built name
         uboot_build_dir=_P("build/uboot"),
         kernel_build_dir=_P("build/linux"),
@@ -1417,6 +1571,9 @@ def project(root: Path) -> ProjectConfig:
             kernel_image="zImage",
             fdt_file="socfpga_cyclone5_de10nano.dtb",  # kernel-built DTB name
             boot_script="boot.scr",
+            fpga_rbf_file="soc_system.rbf",
+            fpga_load_addr="0x02200000",
+            enable_fpga_bridges=True,
         ),
         container_name="ingrid-image",
         containerfile=_P("toolchain/Containerfile.image"),
@@ -1468,6 +1625,7 @@ def project(root: Path) -> ProjectConfig:
         platform_archive_sv=platform_archive_sv,
         kernel=ingrid_kernel,
         uart_rx_probe=uart_rx_probe,
+        ddr_proof=ddr_proof,
         sim=sim,
         hello=hello,
         rv64_bringup=rv64_bringup,

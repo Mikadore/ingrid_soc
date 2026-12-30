@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -76,8 +77,8 @@ class TestQsysClintIntegration:
         assert "add_interface irq_timer conduit end" in core_hw
 
         core_wrapper = CORE_WRAPPER.read_text()
-        assert "input  wire logic        irq_software," in core_wrapper
-        assert "input  wire logic        irq_timer," in core_wrapper
+        assert re.search(r"input\s+wire\s+logic\s+irq_software,", core_wrapper)
+        assert re.search(r"input\s+wire\s+logic\s+irq_timer,", core_wrapper)
         assert ".irq_software      (irq_software)," in core_wrapper
         assert ".irq_timer         (irq_timer)," in core_wrapper
 

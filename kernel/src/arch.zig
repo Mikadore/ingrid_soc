@@ -1,24 +1,27 @@
-//! RV64IM + Zicsr machine-mode architecture primitives for the Ingrid core.
+//! RV64IM + Zicsr Supervisor-mode (`satp=Bare`, no MMU) architecture
+//! primitives for the Ingrid kernel.
+//!
+//! Contains ZERO M-mode CSR instructions and ZERO `mret` instructions
+//! (statically enforced by `sw/tools/check_rv64i.py --kind kernel`).
 
 const builtin = @import("builtin");
 
-pub const mstatus_mie_mask: u64 = 1 << 3;
-pub const mstatus_mpie_mask: u64 = 1 << 7;
-pub const mstatus_mpp_shift: u6 = 11;
-pub const mstatus_mpp_mask: u64 = 0x3 << mstatus_mpp_shift;
+pub const sstatus_sie_mask: u64 = 1 << 1;
+pub const sstatus_spie_mask: u64 = 1 << 5;
+pub const sstatus_spp_mask: u64 = 1 << 8;
 
-pub const mie_msie_mask: u64 = 1 << 3;
-pub const mie_mtie_mask: u64 = 1 << 7;
-pub const mie_meie_mask: u64 = 1 << 11;
+pub const sie_ssie_mask: u64 = 1 << 1;
+pub const sie_stie_mask: u64 = 1 << 5;
+pub const sie_seie_mask: u64 = 1 << 9;
 
-/// Clear global `mstatus.MIE` (bit 3) and mask all local `mie` sources so
-/// stale bootloader interrupt enable state cannot fire before the kernel
-/// installs its own trap vector.
+pub const sip_ssip_mask: u64 = 1 << 1;
+
+/// Clear global `sstatus.SIE` (bit 1) and mask all local `sie` sources.
 pub inline fn disableInterrupts() void {
     if (builtin.cpu.arch == .riscv64) {
         asm volatile (
-            \\csrci mstatus, 8
-            \\csrw mie, zero
+            \\csrci sstatus, 2
+            \\csrw sie, zero
             ::: .{ .memory = true }
         );
     }
@@ -26,19 +29,19 @@ pub inline fn disableInterrupts() void {
 
 pub inline fn enableGlobalInterrupts() void {
     if (builtin.cpu.arch == .riscv64) {
-        asm volatile ("csrsi mstatus, 8" ::: .{ .memory = true });
+        asm volatile ("csrsi sstatus, 2" ::: .{ .memory = true });
     }
 }
 
 pub inline fn disableGlobalInterrupts() void {
     if (builtin.cpu.arch == .riscv64) {
-        asm volatile ("csrci mstatus, 8" ::: .{ .memory = true });
+        asm volatile ("csrci sstatus, 2" ::: .{ .memory = true });
     }
 }
 
-pub inline fn writeMtvec(addr: u64) void {
+pub inline fn writeStvec(addr: u64) void {
     if (builtin.cpu.arch == .riscv64) {
-        asm volatile ("csrw mtvec, %[val]"
+        asm volatile ("csrw stvec, %[val]"
             :
             : [val] "r" (addr),
             : .{ .memory = true }
@@ -46,36 +49,36 @@ pub inline fn writeMtvec(addr: u64) void {
     }
 }
 
-pub inline fn readMtvec() u64 {
+pub inline fn readStvec() u64 {
     if (builtin.cpu.arch == .riscv64) {
-        return asm volatile ("csrr %[out], mtvec"
+        return asm volatile ("csrr %[out], stvec"
             : [out] "=r" (-> u64),
         );
     }
     return 0;
 }
 
-pub inline fn readMstatus() u64 {
+pub inline fn readSstatus() u64 {
     if (builtin.cpu.arch == .riscv64) {
-        return asm volatile ("csrr %[out], mstatus"
+        return asm volatile ("csrr %[out], sstatus"
             : [out] "=r" (-> u64),
         );
     }
     return 0;
 }
 
-pub inline fn readMie() u64 {
+pub inline fn readSie() u64 {
     if (builtin.cpu.arch == .riscv64) {
-        return asm volatile ("csrr %[out], mie"
+        return asm volatile ("csrr %[out], sie"
             : [out] "=r" (-> u64),
         );
     }
     return 0;
 }
 
-pub inline fn writeMie(mask: u64) void {
+pub inline fn writeSie(mask: u64) void {
     if (builtin.cpu.arch == .riscv64) {
-        asm volatile ("csrw mie, %[val]"
+        asm volatile ("csrw sie, %[val]"
             :
             : [val] "r" (mask),
             : .{ .memory = true }
@@ -83,9 +86,9 @@ pub inline fn writeMie(mask: u64) void {
     }
 }
 
-pub inline fn setMieBits(mask: u64) void {
+pub inline fn setSieBits(mask: u64) void {
     if (builtin.cpu.arch == .riscv64) {
-        asm volatile ("csrs mie, %[val]"
+        asm volatile ("csrs sie, %[val]"
             :
             : [val] "r" (mask),
             : .{ .memory = true }
@@ -93,9 +96,9 @@ pub inline fn setMieBits(mask: u64) void {
     }
 }
 
-pub inline fn clearMieBits(mask: u64) void {
+pub inline fn clearSieBits(mask: u64) void {
     if (builtin.cpu.arch == .riscv64) {
-        asm volatile ("csrc mie, %[val]"
+        asm volatile ("csrc sie, %[val]"
             :
             : [val] "r" (mask),
             : .{ .memory = true }
@@ -103,10 +106,105 @@ pub inline fn clearMieBits(mask: u64) void {
     }
 }
 
-/// Park the hart in `CoreState::Wait` until any enabled interrupt (`mie & mip`)
-/// becomes pending. Wakes even when `mstatus.MIE == 0`, enabling the standard
-/// race-free `disableGlobalInterrupts -> check -> wfi -> enableGlobalInterrupts`
-/// idle sequence.
+pub inline fn readSip() u64 {
+    if (builtin.cpu.arch == .riscv64) {
+        return asm volatile ("csrr %[out], sip"
+            : [out] "=r" (-> u64),
+        );
+    }
+    return 0;
+}
+
+pub inline fn setSipSsip() void {
+    if (builtin.cpu.arch == .riscv64) {
+        asm volatile ("csrsi sip, 2" ::: .{ .memory = true });
+    }
+}
+
+pub inline fn clearSipSsip() void {
+    if (builtin.cpu.arch == .riscv64) {
+        asm volatile ("csrci sip, 2" ::: .{ .memory = true });
+    }
+}
+
+pub inline fn writeSscratch(val: u64) void {
+    if (builtin.cpu.arch == .riscv64) {
+        asm volatile ("csrw sscratch, %[val]"
+            :
+            : [val] "r" (val),
+            : .{ .memory = true }
+        );
+    }
+}
+
+pub inline fn readSatp() u64 {
+    if (builtin.cpu.arch == .riscv64) {
+        return asm volatile ("csrr %[out], satp"
+            : [out] "=r" (-> u64),
+        );
+    }
+    return 0;
+}
+
+pub inline fn writeSatp(val: u64) void {
+    if (builtin.cpu.arch == .riscv64) {
+        asm volatile ("csrw satp, %[val]"
+            :
+            : [val] "r" (val),
+            : .{ .memory = true }
+        );
+    }
+}
+
+pub inline fn readScounteren() u64 {
+    if (builtin.cpu.arch == .riscv64) {
+        return asm volatile ("csrr %[out], scounteren"
+            : [out] "=r" (-> u64),
+        );
+    }
+    return 0;
+}
+
+pub inline fn writeScounteren(val: u64) void {
+    if (builtin.cpu.arch == .riscv64) {
+        asm volatile ("csrw scounteren, %[val]"
+            :
+            : [val] "r" (val),
+            : .{ .memory = true }
+        );
+    }
+}
+
+pub inline fn readCycle() u64 {
+    if (builtin.cpu.arch == .riscv64) {
+        return asm volatile ("csrr %[out], cycle"
+            : [out] "=r" (-> u64),
+        );
+    }
+    return 0;
+}
+
+pub inline fn readTime() u64 {
+    if (builtin.cpu.arch == .riscv64) {
+        return asm volatile ("csrr %[out], time"
+            : [out] "=r" (-> u64),
+        );
+    }
+    return 0;
+}
+
+pub inline fn readInstret() u64 {
+    if (builtin.cpu.arch == .riscv64) {
+        return asm volatile ("csrr %[out], instret"
+            : [out] "=r" (-> u64),
+        );
+    }
+    return 0;
+}
+
+/// Park the hart in `CoreState::Wait` until any enabled interrupt (`mie & mip`,
+/// including delegated `sie & sip`) becomes pending. Legal in S-mode (`TW=0`),
+/// waking even when `sstatus.SIE == 0`.
 pub inline fn wfi() void {
     if (builtin.cpu.arch == .riscv64) {
         asm volatile ("wfi" ::: .{ .memory = true });
@@ -118,6 +216,17 @@ pub inline fn wfi() void {
 pub inline fn readSp() u64 {
     if (builtin.cpu.arch == .riscv64) {
         return asm volatile ("mv %[out], sp"
+            : [out] "=r" (-> u64),
+        );
+    }
+    return 0;
+}
+
+/// Capture the current architectural PC via PC-relative `auipc` (stays
+/// zero-extended in DDR `0x0000_0000_8000_xxxx`). Returns 0 on host tests.
+pub inline fn currentPc() u64 {
+    if (builtin.cpu.arch == .riscv64) {
+        return asm volatile ("auipc %[out], 0"
             : [out] "=r" (-> u64),
         );
     }

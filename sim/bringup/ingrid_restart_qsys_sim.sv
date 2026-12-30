@@ -1,117 +1,145 @@
-// Real-interconnect two-clock simulation top for Goal 2 & Goal 3 warm-restart
-// torture verification.
+// Real-interconnect two-clock simulation top for warm-restart torture
+// verification across low-bus clock crossers AND the direct 256-bit DDR path.
 //
-// Unlike the simplified Python-responder bench (`ingrid_boot_slice_sim.sv`),
-// this top instantiates the ACTUAL QSys-generated `soc_system_mm_interconnect_0`
-// (including its 4 `altera_avalon_st_handshake_clock_crosser` instances:
-// `crosser`/`crosser_002` for ingrid_mailbox and `crosser_001`/`crosser_003`
-// for onchip_memory2_0.s2) and the real `altera_irq_clock_crosser` (depth 3),
-// alongside `ingrid_spade_core_wrapper`, `ingrid_bringup`, `ingrid_mailbox`,
-// `ingrid_uart_wrapper`, `ingrid_clint_wrapper`, and a 128 KB dual-port BRAM
-// model matching `onchip_memory2_0` (s2 64-bit core side + s1 32-bit HPS side,
-// both on `clk_hps`).
+// Instantiates the ACTUAL QSys-generated `soc_system_mm_interconnect_0`
+// (including its 4 `altera_avalon_st_handshake_clock_crosser` instances for
+// `ingrid_mailbox` and `onchip_memory2_0.s2`, plus core-domain `ingrid_uart`,
+// `ingrid_clint`, and `ingrid_cache_ctrl`) and the real
+// `altera_irq_clock_crosser` (depth 3), alongside `ingrid_spade_core_wrapper`
+// (including Spade `ingrid_cache_seam`), `ingrid_bringup`, `ingrid_mailbox`,
+// `ingrid_uart_wrapper`, `ingrid_clint_wrapper`, `ingrid_cache_ctrl`, and a
+// 32 KiB dual-port BRAM model matching `onchip_memory2_0` (4096 x 64-bit s2
+// core side + 32-bit s1 HPS side, both on `clk_hps`).
 //
-// Key hardware invariants preserved verbatim from `soc_system.v`:
-//   - `soc_system_mm_interconnect_0` and `altera_irq_clock_crosser` receive
-//     ONLY hard `base_reset` — never pulsed during warm core restart.
-//   - Warm restart resets `ingrid_spade_core` + `ingrid_uart` + `ingrid_clint`
-//     in `clk_core` and `ingrid_mailbox` in `clk_hps`, while leaving BRAM and
-//     all 4 Avalon-ST clock crossers alive and uncorrupted.
-//   - Optional `fault_*` inputs default to 0 (pure zero-latency pass-through)
-//     and allow cocotb to inject lossless `waitrequest=1` and held
-//     `readdatavalid` stalls on core commands and each of the 4 barrier reads.
+// The direct 256-bit DDR master (`avm_ddr_*`, WORDS addressing) is exported
+// to Cocotb alongside optional lossless `fault_*` stall hooks covering core
+// commands, each low-bus barrier slave (BRAM, MBOX, UART, CLINT, CACHE_CTRL),
+// and DDR drain/quiesce stalls.
 `default_nettype none
 
 module ingrid_restart_qsys_sim (
-    input  wire logic        clk_hps,
-    input  wire logic        clk_core,
-    input  wire logic        base_reset,
+    input  wire logic         clk_hps,
+    input  wire logic         clk_core,
+    input  wire logic         base_reset,
 
     // HPS Avalon-MM slave port to ingrid_bringup (clk_hps, 64-byte span).
-    input  wire logic [5:0]  bu_address,
-    input  wire logic        bu_read,
-    input  wire logic        bu_write,
-    input  wire logic [31:0] bu_writedata,
-    input  wire logic [3:0]  bu_byteenable,
-    output logic [31:0]      bu_readdata,
+    input  wire logic [5:0]   bu_address,
+    input  wire logic         bu_read,
+    input  wire logic         bu_write,
+    input  wire logic [31:0]  bu_writedata,
+    input  wire logic [3:0]   bu_byteenable,
+    output logic [31:0]       bu_readdata,
 
     // HPS Avalon-MM slave port to ingrid_mailbox.s1 (clk_hps, 256-byte span).
-    input  wire logic [7:0]  mbox_address,
-    input  wire logic        mbox_read,
-    input  wire logic        mbox_write,
-    input  wire logic [31:0] mbox_writedata,
-    input  wire logic [3:0]  mbox_byteenable,
-    output logic [31:0]      mbox_readdata,
+    input  wire logic [7:0]   mbox_address,
+    input  wire logic         mbox_read,
+    input  wire logic         mbox_write,
+    input  wire logic [31:0]  mbox_writedata,
+    input  wire logic [3:0]   mbox_byteenable,
+    output logic [31:0]       mbox_readdata,
 
-    // HPS Avalon-MM slave port to dual-port BRAM s1 (clk_hps, 128 KB byte-addressed).
-    input  wire logic [16:0] bram_s1_address,
-    input  wire logic        bram_s1_read,
-    input  wire logic        bram_s1_write,
-    input  wire logic [31:0] bram_s1_writedata,
-    input  wire logic [3:0]  bram_s1_byteenable,
-    output logic [31:0]      bram_s1_readdata,
+    // HPS Avalon-MM slave port to ingrid_cache_ctrl.s1 (clk_hps, 256-byte span).
+    input  wire logic [7:0]   cache_address,
+    input  wire logic         cache_read,
+    input  wire logic         cache_write,
+    input  wire logic [31:0]  cache_writedata,
+    input  wire logic [3:0]   cache_byteenable,
+    output logic [31:0]       cache_readdata,
+
+    // HPS Avalon-MM slave port to dual-port BRAM s1 (clk_hps, 32 KiB byte-addressed).
+    input  wire logic [14:0]  bram_s1_address,
+    input  wire logic         bram_s1_read,
+    input  wire logic         bram_s1_write,
+    input  wire logic [31:0]  bram_s1_writedata,
+    input  wire logic [3:0]   bram_s1_byteenable,
+    output logic [31:0]       bram_s1_readdata,
+
+    // Direct 256-bit Avalon-MM DDR master exported to Cocotb sparse DDR model.
+    input  wire logic         avm_ddr_waitrequest,
+    input  wire logic [255:0] avm_ddr_readdata,
+    input  wire logic         avm_ddr_readdatavalid,
+    output logic [26:0]       avm_ddr_address,
+    output logic [7:0]        avm_ddr_burstcount,
+    output logic              avm_ddr_read,
+    output logic              avm_ddr_write,
+    output logic [255:0]      avm_ddr_writedata,
+    output logic [31:0]       avm_ddr_byteenable,
 
     // UART serial pins.
-    input  wire logic        uart_rx,
-    output logic             uart_tx,
+    input  wire logic         uart_rx,
+    output logic              uart_tx,
 
     // Optional fault-injection hooks (drive 0 during normal operation).
-    input  wire logic        fault_avm_waitreq,
-    input  wire logic        fault_avm_hold_rdv,
-    input  wire logic        fault_uart_waitreq,
-    input  wire logic        fault_clint_waitreq,
+    input  wire logic         fault_avm_waitreq,
+    input  wire logic         fault_avm_hold_rdv,
+    input  wire logic         fault_uart_waitreq,
+    input  wire logic         fault_clint_waitreq,
+    input  wire logic         fault_cache_ctrl_waitreq,
 
     // Architectural register debug port on ingrid_spade_core.
-    input  wire logic [4:0]  dbg_addr,
-    output logic [63:0]      dbg_value,
+    input  wire logic [4:0]   dbg_addr,
+    output logic [63:0]       dbg_value,
 
     // Source-side (clk_core) observability taps for Avalon stability & scoreboard.
-    output logic [31:0]      obs_avm_address,
-    output logic             obs_avm_read,
-    output logic             obs_avm_write,
-    output logic [63:0]      obs_avm_writedata,
-    output logic [7:0]       obs_avm_byteenable,
-    output logic             obs_avm_waitrequest,
-    output logic [63:0]      obs_avm_readdata,
-    output logic             obs_avm_readdatavalid,
+    output logic [31:0]       obs_avm_address,
+    output logic              obs_avm_read,
+    output logic              obs_avm_write,
+    output logic [63:0]       obs_avm_writedata,
+    output logic [7:0]        obs_avm_byteenable,
+    output logic              obs_avm_waitrequest,
+    output logic [63:0]       obs_avm_readdata,
+    output logic              obs_avm_readdatavalid,
 
     // Destination-side (clk_hps) write-commit taps for dual-side scoreboard.
-    output logic             obs_bram_s2_commit_write,
-    output logic [13:0]      obs_bram_s2_address,
-    output logic [63:0]      obs_bram_s2_writedata,
-    output logic [7:0]       obs_bram_s2_byteenable,
-    output logic             obs_mbox_s0_write,
-    output logic             obs_mbox_s0_read,
-    output logic [4:0]       obs_mbox_s0_address,
-    output logic [63:0]      obs_mbox_s0_writedata,
-    output logic [7:0]       obs_mbox_s0_byteenable,
+    output logic              obs_bram_s2_commit_write,
+    output logic [11:0]       obs_bram_s2_address,
+    output logic [63:0]       obs_bram_s2_writedata,
+    output logic [7:0]        obs_bram_s2_byteenable,
+    output logic              obs_mbox_s0_write,
+    output logic              obs_mbox_s0_read,
+    output logic [4:0]        obs_mbox_s0_address,
+    output logic [63:0]       obs_mbox_s0_writedata,
+    output logic [7:0]        obs_mbox_s0_byteenable,
 
     // Interrupt & warm-restart handshake observation.
-    output logic             mailbox_irq,
-    output logic             mailbox_hps_irq,
-    output logic             mailbox_irq_crosser_sender,
-    output logic             uart_irq,
-    output logic             clint_irq_software,
-    output logic             clint_irq_timer,
-    output logic             core_release,
-    output logic             restart_req,
-    output logic             reset_phase_go,
-    output logic             mbox_soft_rst,
-    output logic             uart_soft_rst,
-    output logic             clint_soft_rst,
-    output logic             core_released,
-    output logic             drain_ack,
-    output logic             reset_ack,
-    output logic [2:0]       drain_stage_gray,
-    output logic             core_halt
+    output logic              mailbox_irq,
+    output logic              mailbox_hps_irq,
+    output logic              mailbox_irq_crosser_sender,
+    output logic              uart_irq,
+    output logic              clint_irq_software,
+    output logic              clint_irq_timer,
+    output logic              core_release,
+    output logic              restart_req,
+    output logic              reset_phase_go,
+    output logic              mbox_soft_rst,
+    output logic              uart_soft_rst,
+    output logic              clint_soft_rst,
+    output logic              cache_ctrl_soft_rst,
+    output logic              core_released,
+    output logic              drain_ack,
+    output logic              reset_ack,
+    output logic [3:0]        drain_stage_gray,
+    output logic              ddr_dirty,
+    output logic [7:0]        dirty_bank_mask,
+    output logic              core_halt
 );
     // ------------------------------------------------------------------
-    // Bring-up <-> Core wrapper conduits.
+    // Bring-up <-> Core wrapper <-> Cache-ctrl conduits.
     // ------------------------------------------------------------------
     logic [2:0]  core_halt_reason;
     logic [63:0] core_halt_pc;
     logic        mbox_irq_sync;
     logic [1:0]  irq_external_vector;
+    logic [63:0] clint_mtime_value;
+
+    logic        maint_drain_req;
+    logic        maint_drain_force;
+    logic        maint_inval_req;
+    logic        maint_ack;
+    logic        maint_busy;
+    logic        maint_err_timeout;
+    logic        err_protocol_pulse;
+    logic        err_unmapped_pulse;
 
     assign mailbox_irq_crosser_sender = mbox_irq_sync;
     assign irq_external_vector        = {uart_irq, mbox_irq_sync};
@@ -210,6 +238,19 @@ module ingrid_restart_qsys_sim (
     wire clint_write_gated     = fault_clint_waitreq ? 1'b0 : ic_clint_write;
     wire clint_waitrequest_eff = fault_clint_waitreq ? 1'b1 : clint_waitrequest_raw;
 
+    logic [7:0]  ic_cache_ctrl_address;
+    logic        ic_cache_ctrl_write;
+    logic        ic_cache_ctrl_read;
+    logic [63:0] ic_cache_ctrl_writedata;
+    logic [7:0]  ic_cache_ctrl_byteenable;
+    logic [63:0] cache_ctrl_readdata;
+    logic        cache_ctrl_readdatavalid;
+    logic        cache_ctrl_waitrequest_raw;
+
+    wire cache_ctrl_read_gated      = fault_cache_ctrl_waitreq ? 1'b0 : ic_cache_ctrl_read;
+    wire cache_ctrl_write_gated     = fault_cache_ctrl_waitreq ? 1'b0 : ic_cache_ctrl_write;
+    wire cache_ctrl_waitrequest_eff = fault_cache_ctrl_waitreq ? 1'b1 : cache_ctrl_waitrequest_raw;
+
     logic [4:0]  ic_mbox_s0_address;
     logic        ic_mbox_s0_write;
     logic        ic_mbox_s0_read;
@@ -217,7 +258,7 @@ module ingrid_restart_qsys_sim (
     logic [7:0]  ic_mbox_s0_byteenable;
     logic [63:0] mbox_s0_readdata;
 
-    logic [13:0] ic_bram_s2_address;
+    logic [11:0] ic_bram_s2_address;
     logic        ic_bram_s2_write;
     logic [63:0] ic_bram_s2_writedata;
     logic [7:0]  ic_bram_s2_byteenable;
@@ -237,15 +278,15 @@ module ingrid_restart_qsys_sim (
     assign obs_mbox_s0_byteenable   = ic_mbox_s0_byteenable;
 
     // ------------------------------------------------------------------
-    // Dual-port 128 KB BRAM model on clk_hps (matching onchip_memory2_0):
-    //   - s2: 64-bit word-addressed core port (16384 x 64-bit), readLatency=1
+    // Dual-port 32 KiB BRAM model on clk_hps (matching onchip_memory2_0):
+    //   - s2: 64-bit word-addressed core port (4096 x 64-bit), readLatency=1
     //   - s1: 32-bit byte-addressed HPS port, readLatency=1
     // Retained across warm core restart (never cleared on base_reset either,
     // matching on-chip SRAM contents loaded before release).
     // ------------------------------------------------------------------
-    logic [63:0] bram_mem [0:16383];
+    logic [63:0] bram_mem [0:4095];
 
-    wire [13:0] bram_s1_word_idx = bram_s1_address[16:3];
+    wire [11:0] bram_s1_word_idx = bram_s1_address[14:3];
     wire        bram_s1_high     = bram_s1_address[2];
 
     function automatic logic [63:0] apply_be64(
@@ -316,6 +357,15 @@ module ingrid_restart_qsys_sim (
         .ingrid_spade_core_avm_write                         (ic_avm_write),
         .ingrid_spade_core_avm_writedata                     (wrapper_avm_writedata),
 
+        .ingrid_cache_ctrl_s0_address                        (ic_cache_ctrl_address),
+        .ingrid_cache_ctrl_s0_write                          (ic_cache_ctrl_write),
+        .ingrid_cache_ctrl_s0_read                           (ic_cache_ctrl_read),
+        .ingrid_cache_ctrl_s0_readdata                       (cache_ctrl_readdata),
+        .ingrid_cache_ctrl_s0_writedata                      (ic_cache_ctrl_writedata),
+        .ingrid_cache_ctrl_s0_byteenable                     (ic_cache_ctrl_byteenable),
+        .ingrid_cache_ctrl_s0_readdatavalid                  (cache_ctrl_readdatavalid),
+        .ingrid_cache_ctrl_s0_waitrequest                    (cache_ctrl_waitrequest_eff),
+
         .ingrid_clint_s0_address                             (ic_clint_address),
         .ingrid_clint_s0_write                               (ic_clint_write),
         .ingrid_clint_s0_read                                (ic_clint_read),
@@ -369,33 +419,86 @@ module ingrid_restart_qsys_sim (
     // Ingrid SoC IP instances (identical wiring to soc_system.qsys).
     // ------------------------------------------------------------------
     ingrid_spade_core_wrapper u_wrapper (
-        .clk               (clk_core),
-        .rst               (base_reset),
-        .core_release      (core_release),
-        .restart_req       (restart_req),
-        .reset_phase_go    (reset_phase_go),
-        .irq_external      (irq_external_vector),
-        .irq_software      (clint_irq_software),
-        .irq_timer         (clint_irq_timer),
-        .avm_waitrequest   (wrapper_avm_waitrequest),
-        .avm_readdata      (wrapper_avm_readdata),
-        .avm_readdatavalid (wrapper_avm_readdatavalid),
-        .avm_address       (wrapper_avm_address),
-        .avm_read          (wrapper_avm_read),
-        .avm_write         (wrapper_avm_write),
-        .avm_writedata     (wrapper_avm_writedata),
-        .avm_byteenable    (wrapper_avm_byteenable),
-        .halt              (core_halt),
-        .halt_reason       (core_halt_reason),
-        .halt_pc           (core_halt_pc),
-        .core_released     (core_released),
-        .drain_ack         (drain_ack),
-        .reset_ack         (reset_ack),
-        .drain_stage_gray  (drain_stage_gray),
-        .uart_soft_rst     (uart_soft_rst),
-        .clint_soft_rst    (clint_soft_rst),
-        .dbg_addr          (dbg_addr),
-        .dbg_value         (dbg_value)
+        .clk                   (clk_core),
+        .rst                   (base_reset),
+        .core_release          (core_release),
+        .restart_req           (restart_req),
+        .reset_phase_go        (reset_phase_go),
+        .irq_external          (irq_external_vector),
+        .irq_software          (clint_irq_software),
+        .irq_timer             (clint_irq_timer),
+        .mtime_value           (clint_mtime_value),
+        .avm_waitrequest       (wrapper_avm_waitrequest),
+        .avm_readdata          (wrapper_avm_readdata),
+        .avm_readdatavalid     (wrapper_avm_readdatavalid),
+        .avm_address           (wrapper_avm_address),
+        .avm_read              (wrapper_avm_read),
+        .avm_write             (wrapper_avm_write),
+        .avm_writedata         (wrapper_avm_writedata),
+        .avm_byteenable        (wrapper_avm_byteenable),
+        .avm_ddr_waitrequest   (avm_ddr_waitrequest),
+        .avm_ddr_readdata      (avm_ddr_readdata),
+        .avm_ddr_readdatavalid (avm_ddr_readdatavalid),
+        .avm_ddr_address       (avm_ddr_address),
+        .avm_ddr_burstcount    (avm_ddr_burstcount),
+        .avm_ddr_read          (avm_ddr_read),
+        .avm_ddr_write         (avm_ddr_write),
+        .avm_ddr_writedata     (avm_ddr_writedata),
+        .avm_ddr_byteenable    (avm_ddr_byteenable),
+        .halt                  (core_halt),
+        .halt_reason           (core_halt_reason),
+        .halt_pc               (core_halt_pc),
+        .core_released         (core_released),
+        .drain_ack             (drain_ack),
+        .reset_ack             (reset_ack),
+        .drain_stage_gray      (drain_stage_gray),
+        .uart_soft_rst         (uart_soft_rst),
+        .clint_soft_rst        (clint_soft_rst),
+        .cache_ctrl_soft_rst   (cache_ctrl_soft_rst),
+        .maint_drain_req       (maint_drain_req),
+        .maint_drain_force     (maint_drain_force),
+        .maint_inval_req       (maint_inval_req),
+        .maint_ack             (maint_ack),
+        .maint_busy            (maint_busy),
+        .maint_err_timeout     (maint_err_timeout),
+        .ddr_dirty             (ddr_dirty),
+        .dirty_bank_mask       (dirty_bank_mask),
+        .err_protocol_pulse    (err_protocol_pulse),
+        .err_unmapped_pulse    (err_unmapped_pulse),
+        .dbg_addr              (dbg_addr),
+        .dbg_value             (dbg_value)
+    );
+
+    ingrid_cache_ctrl u_cache_ctrl (
+        .clk_core           (clk_core),
+        .reset_core         (base_reset),
+        .soft_reset         (cache_ctrl_soft_rst),
+        .s0_address         (ic_cache_ctrl_address),
+        .s0_read            (cache_ctrl_read_gated),
+        .s0_write           (cache_ctrl_write_gated),
+        .s0_writedata       (ic_cache_ctrl_writedata),
+        .s0_byteenable      (ic_cache_ctrl_byteenable),
+        .s0_readdata        (cache_ctrl_readdata),
+        .s0_waitrequest     (cache_ctrl_waitrequest_raw),
+        .s0_readdatavalid   (cache_ctrl_readdatavalid),
+        .clk_hps            (clk_hps),
+        .reset_hps          (base_reset),
+        .s1_address         (cache_address),
+        .s1_read            (cache_read),
+        .s1_write           (cache_write),
+        .s1_writedata       (cache_writedata),
+        .s1_byteenable      (cache_byteenable),
+        .s1_readdata        (cache_readdata),
+        .maint_drain_req    (maint_drain_req),
+        .maint_drain_force  (maint_drain_force),
+        .maint_inval_req    (maint_inval_req),
+        .maint_ack          (maint_ack),
+        .maint_busy         (maint_busy),
+        .maint_err_timeout  (maint_err_timeout),
+        .ddr_dirty          (ddr_dirty),
+        .dirty_bank_mask    (dirty_bank_mask),
+        .err_protocol_pulse (err_protocol_pulse),
+        .err_unmapped_pulse (err_unmapped_pulse)
     );
 
     ingrid_bringup u_bringup (
@@ -470,7 +573,8 @@ module ingrid_restart_qsys_sim (
         .s_waitrequest   (clint_waitrequest_raw),
         .s_readdatavalid (clint_readdatavalid),
         .irq_software    (clint_irq_software),
-        .irq_timer       (clint_irq_timer)
+        .irq_timer       (clint_irq_timer),
+        .mtime_value     (clint_mtime_value)
     );
 endmodule
 

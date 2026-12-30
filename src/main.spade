@@ -1,57 +1,35 @@
-// Sequential RV64I M-mode core with RV64M execution units and architectural
-// trap/interrupt handling.
-// The contract is docs/18-m-mode-trap-mvp.md. Only M-mode exists from reset;
-// the eight machine CSRs and Zicsr/MRET are implemented in ingrid_machine_csr.
-// There is no halt instruction: EBREAK/ECALL/faults always enter the machine
-// trap handler, and the legacy halt/halt_reason/halt_pc ports are inactive
-// compatibility outputs (false/None/0 every cycle).
+// Sequential RV64IMACSU + Zicntr + Zbb core (single-hart Bare S-mode without
+// MMU, 8-entry PMP with G=0, unified 64-bit Avalon-MM master).
 //
-// Completion contract: an instruction commits its register write, memory
-// write, and next-PC update together, only if everything it needs is servable:
-//
-//   * instruction fetch/PC targets must be aligned and inside the 32-bit
-//     physical fetch space (RV64I has no C extension);
-//   * taken branch/jump targets are checked on the branch/jump itself; a bad
-//     target does not write the link register or move the PC;
-//   * ALU/M/FENCE/load/store/untaken-branch next sequential PC (PC+4) must be in
-//     the 32-bit physical space; a valid JAL/JALR may write a full 64-bit
-//     link value of 0x1_0000_0000;
-//   * loads/stores with out-of-range effective addresses trap in DataRequest
-//     without issuing a bus command; misaligned in-range accesses are accepted
-//     by the adapter, which returns a local fault and issues no bus command,
-//     consumed in DataResponse.
-//
-// Precise traps: a faulting instruction performs no register write, store,
-// link write, or PC sequential update; the trap-entry edge instead updates
-// the machine CSRs and redirects PC to the handler. ECALL/EBREAK/illegal/
-// CSR/MRET resolve in Execute without a Compute cycle. Interrupts are sampled
-// only at the FetchRequest instruction boundary and always lose to a
-// synchronous exception raised by the current instruction.
-//
-// FENCE (funct3=0) is a no-op with no bus traffic. The core issues at most one
-// Avalon command at a time and waits for its response, so all earlier commands
-// are accepted and responded to before later commands. FENCE.I is illegal.
-//
-// WFI is implemented per docs/19-hps-boot-handoff.md section 5: 0x10500073
-// decodes to SystemOp::Wfi. Executing WFI checks pc+4 like other
-// Execute-resolved instructions (cause 1, mtval=pc+4 when out of the 32-bit
-// physical range) and otherwise writes nothing, holds the PC, and enters the
-// Wait state. Wait issues no Avalon command in any cycle; it wakes when a
-// locally enabled interrupt is pending, (mie & mip) != 0, evaluated every
-// clock and NOT gated by mstatus.MIE. On wake with mstatus.MIE set the
-// interrupt is taken on that edge exactly like a FetchRequest-boundary trap,
-// but the boundary PC is pc+4 (WFI has completed): mepc = pc+4,
-// mcause = interrupt_cause, mtval = 0. On wake with mstatus.MIE clear the core
-// resumes at pc+4 with no trap and the pending interrupt stays pending. Reset
-// during Wait behaves like the existing reset. The wait is a plain stall (no
-// clock gating or power management), and mip has no edge captures, so
-// integration must hold interrupt levels (docs/18 section 6).
+// 50 MHz Cyclone V timing-closure microarchitecture:
+//   - Single shared 30-bit PMP checker (`pmp_access_allowed_precomp`) using
+//     NAPOT masks pre-registered inside `ingrid_machine_csr`, a balanced
+//     3-level priority tree, and 31-bit granule increments across FetchRequest
+//     (pc), FetchResponse (registered `pc_plus_2_r`), and DataRequest
+//     (registered `data_addr_r`).
+//   - `regfile` read ports are driven directly from `fetched_r` instruction
+//     bits (in parallel with `DecodedInstruction::decode`, never in series!).
+//   - `TrapEntry` (1-cycle FSM state): registers `(trap_cause_r, trap_tval_r,
+//     trap_epc_r)` on any exception/interrupt, decoupling PMP/ALU/IRQ from
+//     CSR delegation + 64-bit vectored `mtvec`/`stvec` adder -> `pc` (0 extra
+//     cycles on non-trapping instructions).
+//   - Split CSR execution (`Execute` -> `Compute` -> `CsrCommit`): `Execute`
+//     registers decoded CSR/MRET/SRET fields into `prepared`; `Compute` reads
+//     CSR + checks legality + computes RMW value into `csr_wdata_r`/`csr_old_r`;
+//     `CsrCommit` commits `csr_wdata_r` via `direct_write_valid` and writes
+//     `csr_old_r` to `regfile` (zero path from `decode` or `selected_read`
+//     into CSR FFs or regfile!).
+//   - `AmoReadResponse` latches `amo_old_r` only; `AmoWriteRequest` computes
+//     `amo_compute(atomic_op, amo_old_r, write_data)` directly from FFs.
 mod alu;
 mod avalon_mm;
+mod bitmanip;
+mod cache_seam;
 mod clint;
 mod common;
 mod csr;
 mod decode;
+mod decompress;
 mod divider;
 mod memory_unit;
 mod multiplier;
@@ -64,13 +42,18 @@ mod util;
 use std::rv::Rv;
 use ingrid_spade::alu::ingrid_alu;
 use ingrid_spade::avalon_mm::{AvalonMasterMM, require_avalon_width};
-use ingrid_spade::common::{AluOp, AluASource, AluBSource, MulOp, DivOp, BranchOp, HaltReason, SystemOp, MemoryOp};
+use ingrid_spade::bitmanip::ingrid_bitmanip;
+use ingrid_spade::common::{
+    AluOp, AluASource, AluBSource, MulOp, DivOp, BitManipOp, AtomicOp,
+    BranchOp, HaltReason, SystemOp, MemoryOp,
+};
 use ingrid_spade::csr::ingrid_machine_csr;
 use ingrid_spade::decode::{DecodedInstruction, InstructionKind};
+use ingrid_spade::decompress::{FetchedInstruction, build_fetched_instruction};
 use ingrid_spade::divider::ingrid_divider;
 use ingrid_spade::memory_unit::{FetchRequest, DataRequest, ingrid_spade_memory};
 use ingrid_spade::multiplier::ingrid_multiplier;
-use ingrid_spade::pmp::{pmp_access_allowed, PmpAccess};
+use ingrid_spade::pmp::{pmp_access_allowed_precomp, PmpAccess};
 
 fn memory_access_size(op: MemoryOp) -> uint<4> {
     match op {
@@ -82,29 +65,105 @@ fn memory_access_size(op: MemoryOp) -> uint<4> {
     }
 }
 
-// Only one instruction is in flight: no speculation, pipeline, or caches.
-//
-// Execute is split across two core clocks to shorten the critical path:
-// `Execute` decodes the fetched instruction and captures the ALU operands and
-// execution context into `prepared`; `Compute` evaluates the ALU on the
-// registered operands and commits ALU/FENCE/branch/jump instructions. Loads
-// and stores enter DataRequest after Compute with PC held at the instruction
-// until DataResponse completes. ECALL/EBREAK/illegal/CSR/MRET resolve directly
-// in Execute. The registered operands and context stay stable through the data
-// transaction so addresses, store data, and access widths remain valid through
-// arbitrary waitrequest stalls and delayed/same-edge read responses.
-// `Wait` is entered by WFI (after its Execute-side pc+4 range check) and holds
-// the core with no bus activity until (mie & mip) != 0, independent of
-// mstatus.MIE; see the WFI paragraph at the top. Existing variant indices are
-// kept (Wait is appended) because debug/probe tooling reads the state index.
-// The shared MduRequest/MduResponse pair serializes M operations: request
-// valid is held through request acceptance, then only the selected unit's
-// response is readied. Unit responses may take any number of cycles.
-enum CoreState { FetchRequest, FetchResponse, Execute, Compute, DataRequest, DataResponse, Wait, MduRequest, MduResponse }
+fn atomic_is_d(op: AtomicOp) -> bool {
+    match op {
+        AtomicOp::LrD => true,
+        AtomicOp::ScD => true,
+        AtomicOp::AmoSwapD => true,
+        AtomicOp::AmoAddD => true,
+        AtomicOp::AmoXorD => true,
+        AtomicOp::AmoAndD => true,
+        AtomicOp::AmoOrD => true,
+        AtomicOp::AmoMinD => true,
+        AtomicOp::AmoMaxD => true,
+        AtomicOp::AmoMinuD => true,
+        AtomicOp::AmoMaxuD => true,
+        _ => false,
+    }
+}
 
-// Execution context captured in Execute and consumed in Compute and in the
-// data-request states. `a`/`b` are the ALU operand mux outputs (PC or rs1;
-// immediate or rs2), `write_data` is rs2 as read in Execute (store data).
+fn atomic_is_lr(op: AtomicOp) -> bool {
+    match op {
+        AtomicOp::LrW => true,
+        AtomicOp::LrD => true,
+        _ => false,
+    }
+}
+
+fn atomic_is_sc(op: AtomicOp) -> bool {
+    match op {
+        AtomicOp::ScW => true,
+        AtomicOp::ScD => true,
+        _ => false,
+    }
+}
+
+fn atomic_is_amo(op: AtomicOp) -> bool {
+    match op {
+        AtomicOp::None => false,
+        AtomicOp::LrW => false,
+        AtomicOp::LrD => false,
+        AtomicOp::ScW => false,
+        AtomicOp::ScD => false,
+        _ => true,
+    }
+}
+
+fn atomic_access_size(op: AtomicOp) -> uint<4> {
+    match op {
+        AtomicOp::None => 0u4,
+        _ => if atomic_is_d(op) { 8u4 } else { 4u4 },
+    }
+}
+
+fn amo_compute(op: AtomicOp, old: uint<64>, rs2: uint<64>) -> uint<64> {
+    let old_w: uint<32> = trunc(old);
+    let rs2_w: uint<32> = trunc(rs2);
+    let add_w: uint<32> = trunc(old_w + rs2_w);
+    match op {
+        AtomicOp::AmoSwapW => zext(rs2_w),
+        AtomicOp::AmoAddW => zext(add_w),
+        AtomicOp::AmoXorW => zext(old_w ^ rs2_w),
+        AtomicOp::AmoAndW => zext(old_w & rs2_w),
+        AtomicOp::AmoOrW => zext(old_w | rs2_w),
+        AtomicOp::AmoMinW => zext(if old_w.as_int() < rs2_w.as_int() { old_w } else { rs2_w }),
+        AtomicOp::AmoMaxW => zext(if old_w.as_int() >= rs2_w.as_int() { old_w } else { rs2_w }),
+        AtomicOp::AmoMinuW => zext(if old_w < rs2_w { old_w } else { rs2_w }),
+        AtomicOp::AmoMaxuW => zext(if old_w >= rs2_w { old_w } else { rs2_w }),
+        AtomicOp::AmoSwapD => rs2,
+        AtomicOp::AmoAddD => trunc(old + rs2),
+        AtomicOp::AmoXorD => old ^ rs2,
+        AtomicOp::AmoAndD => old & rs2,
+        AtomicOp::AmoOrD => old | rs2,
+        AtomicOp::AmoMinD => if old.as_int() < rs2.as_int() { old } else { rs2 },
+        AtomicOp::AmoMaxD => if old.as_int() >= rs2.as_int() { old } else { rs2 },
+        AtomicOp::AmoMinuD => if old < rs2 { old } else { rs2 },
+        AtomicOp::AmoMaxuD => if old >= rs2 { old } else { rs2 },
+        _ => old,
+    }
+}
+
+// Existing variant indices 0..13 are kept stable; TrapEntry (14) and
+// CsrCommit (15) are appended for 50 MHz timing closure.
+enum CoreState {
+    FetchRequest,
+    FetchResponse,
+    Execute,
+    Compute,
+    DataRequest,
+    DataResponse,
+    Wait,
+    MduRequest,
+    MduResponse,
+    FetchHiRequest,
+    FetchHiResponse,
+    AmoReadResponse,
+    AmoWriteRequest,
+    AmoWriteResponse,
+    TrapEntry,
+    CsrCommit,
+}
+
 struct PreparedExec {
     alu_op: AluOp,
     a: uint<64>,
@@ -112,103 +171,162 @@ struct PreparedExec {
     write_data: uint<64>,
     rd: uint<5>,
     is_alu: bool,
+    is_bitmanip: bool,
+    bitmanip_op: BitManipOp,
     is_multiply: bool,
     is_divide: bool,
     mul_op: MulOp,
     div_op: DivOp,
     is_load: bool,
     is_store: bool,
+    memory_op: MemoryOp,
+    is_atomic: bool,
+    is_lr: bool,
+    is_sc: bool,
+    is_amo: bool,
+    atomic_op: AtomicOp,
+    atomic_is_d: bool,
     is_branch: bool,
     is_jump_or_jalr: bool,
     is_jalr: bool,
     is_fence: bool,
     branch_taken: bool,
+    // Decoded CSR/MRET/SRET fields registered in Execute so decode_0 never
+    // feeds ingrid_machine_csr combinationally.
+    is_csr: bool,
+    is_mret: bool,
+    is_sret: bool,
+    system_op: SystemOp,
+    csr_address: uint<12>,
+    csr_source_field: uint<5>,
 }
 
 #[no_mangle(all)]
 entity ingrid_spade_core(
     clk: clock, rst: bool,
     avm_waitrequest: bool, avm_readdata: uint<64>, avm_readdatavalid: bool,
-    // Synchronous, active-high, level-sensitive pending interrupt inputs in
-    // the core clock domain. Sampled only at the FetchRequest boundary.
     irq_software: bool, irq_timer: bool, irq_external: bool,
-    // Debug observation: dbg_value reads the architectural register selected
-    // by dbg_addr every cycle (x0 reads as zero).
+    mtime_value: uint<64>,
+    amo_allowed: bool,
     dbg_addr: uint<5>,
     avm_address: inv uint<32>, avm_read: inv bool, avm_write: inv bool,
     avm_writedata: inv uint<64>, avm_byteenable: inv uint<8>,
-    // Inactive legacy compatibility ports; completion is not reported here.
+    amo_addr: inv uint<32>,
     halt: inv bool, halt_reason: inv HaltReason, halt_pc: inv uint<64>,
     dbg_value: inv uint<64>,
 ) {
     decl next_state;
     decl next_pc;
-    decl next_instruction;
+    decl next_pc_plus_2;
+    decl next_pc_plus_2_in_range;
+    decl next_fetched;
+    decl next_fetch_lo_half;
     decl next_prepared;
+    decl next_data_addr;
+    decl next_res_valid;
+    decl next_res_addr;
+    decl next_res_is_d;
+    decl next_amo_old;
+    decl next_trap_cause;
+    decl next_trap_tval;
+    decl next_trap_epc;
+    decl next_csr_old;
+    decl next_csr_wdata;
+    decl next_csr_wen;
     decl writeback;
 
-    // Forward-declared trap/commit signals cross the combinational CSR query
-    // and response-dependent trap selection without forming a logic cycle:
-    // the CSR outputs used here (illegal/pending/cause/read/mret_target) do not
-    // depend on these trap inputs, while trap_target only depends on the
-    // resulting cause. trap_pc_value is pc for instruction-boundary traps and
-    // pc+4 for a WFI Wait wake trap (WFI completed).
-    decl trap_taken;
-    decl trap_cause_value;
-    decl trap_tval_value;
-    decl trap_pc_value;
+    decl csr_check;
+    decl csr_direct_write_valid;
+    decl trap_commit;
     decl mret_valid;
-    decl csr_commit;
+    decl sret_valid;
+    decl instret_retire;
 
     require_avalon_width::<64, 8>();
 
     reg(clk) state: CoreState reset(rst: CoreState::FetchRequest) = next_state;
     reg(clk) pc: uint<64> reset(rst: 0u64) = next_pc;
-    reg(clk) instruction: uint<32> reset(rst: 0u32) = next_instruction;
+    // Registered pc+2 captured on FetchRequest -> FetchResponse (0 extra cycles;
+    // removes the 64-bit Add0 adder from all FetchResponse PMP paths).
+    reg(clk) pc_plus_2_r: uint<64> reset(rst: 0u64) = next_pc_plus_2;
+    reg(clk) pc_plus_2_in_range_r: bool reset(rst: true) = next_pc_plus_2_in_range;
+    reg(clk) fetched_r: FetchedInstruction reset(rst: FetchedInstruction {
+        raw_instruction: 0u32,
+        canonical_instruction: 0u32,
+        length_bytes: 4u3,
+        fetch_fault: false,
+    }) = next_fetched;
+    reg(clk) fetch_lo_half_r: uint<16> reset(rst: 0u16) = next_fetch_lo_half;
     reg(clk) prepared: PreparedExec reset(rst: PreparedExec {
         alu_op: AluOp::ADD, a: 0, b: 0, write_data: 0, rd: 0,
+        is_alu: false, is_bitmanip: false, bitmanip_op: BitManipOp::None,
         is_multiply: false, is_divide: false,
         mul_op: MulOp::None, div_op: DivOp::None,
-        is_alu: false, is_load: false, is_store: false, is_branch: false,
-        is_jump_or_jalr: false, is_jalr: false, is_fence: false,
+        is_load: false, is_store: false, memory_op: MemoryOp::None,
+        is_atomic: false, is_lr: false, is_sc: false, is_amo: false,
+        atomic_op: AtomicOp::None, atomic_is_d: false,
+        is_branch: false, is_jump_or_jalr: false, is_jalr: false, is_fence: false,
         branch_taken: false,
+        is_csr: false, is_mret: false, is_sret: false,
+        system_op: SystemOp::None, csr_address: 0u12, csr_source_field: 0u5,
     }) = next_prepared;
-    let (fetching, awaiting_fetch, executing, computing, requesting_data, awaiting_data) = match state {
-        CoreState::FetchRequest => (true, false, false, false, false, false),
-        CoreState::FetchResponse => (false, true, false, false, false, false),
-        CoreState::Execute => (false, false, true, false, false, false),
-        CoreState::Compute => (false, false, false, true, false, false),
-        CoreState::DataRequest => (false, false, false, false, true, false),
-        CoreState::DataResponse => (false, false, false, false, false, true),
-        // WFI wait: no bus/compute activity in any cycle; the wake condition
-        // is evaluated separately below.
-        CoreState::Wait => (false, false, false, false, false, false),
-        CoreState::MduRequest => (false, false, false, false, false, false),
-        CoreState::MduResponse => (false, false, false, false, false, false),
-    };
+    reg(clk) data_addr_r: uint<64> reset(rst: 0u64) = next_data_addr;
+    reg(clk) res_valid_r: bool reset(rst: false) = next_res_valid;
+    reg(clk) res_addr_r: uint<32> reset(rst: 0u32) = next_res_addr;
+    reg(clk) res_is_d_r: bool reset(rst: false) = next_res_is_d;
+    reg(clk) amo_old_r: uint<64> reset(rst: 0u64) = next_amo_old;
+    // Latched trap descriptor applied in TrapEntry (1-cycle decoupling of
+    // PMP/ALU/IRQ from CSR delegation and 64-bit mtvec/stvec adder).
+    reg(clk) trap_cause_r: uint<64> reset(rst: 0u64) = next_trap_cause;
+    reg(clk) trap_tval_r: uint<64> reset(rst: 0u64) = next_trap_tval;
+    reg(clk) trap_epc_r: uint<64> reset(rst: 0u64) = next_trap_epc;
+    // Latched CSR read/write values applied in CsrCommit (2-cycle split CSR).
+    reg(clk) csr_old_r: uint<64> reset(rst: 0u64) = next_csr_old;
+    reg(clk) csr_wdata_r: uint<64> reset(rst: 0u64) = next_csr_wdata;
+    reg(clk) csr_wen_r: bool reset(rst: false) = next_csr_wen;
+
+    let fetching = match state { CoreState::FetchRequest => true, _ => false };
+    let awaiting_fetch = match state { CoreState::FetchResponse => true, _ => false };
+    let fetching_hi = match state { CoreState::FetchHiRequest => true, _ => false };
+    let awaiting_fetch_hi = match state { CoreState::FetchHiResponse => true, _ => false };
+    let executing = match state { CoreState::Execute => true, _ => false };
+    let computing = match state { CoreState::Compute => true, _ => false };
+    let requesting_data = match state { CoreState::DataRequest => true, _ => false };
+    let awaiting_data = match state { CoreState::DataResponse => true, _ => false };
+    let waiting = match state { CoreState::Wait => true, _ => false };
     let requesting_mdu = match state { CoreState::MduRequest => true, _ => false };
     let awaiting_mdu = match state { CoreState::MduResponse => true, _ => false };
-    // Wait is the WFI hold state; its wake rule is evaluated every cycle.
-    let waiting = match state { CoreState::Wait => true, _ => false };
-    // The fetched instruction remains registered until its operation completes.
-    let decoded = DecodedInstruction::decode(instruction);
-    let (rs1, rs2, dbg_read) = inst regfile::regfile::<64>(clk:, rst:, rs1: decoded.rs1, rs2: decoded.rs2, dbg: dbg_addr, wr: writeback);
-    // Operand capture in Execute: the ALU consumes the registered values in
-    // Compute (and, for loads/stores, the registered address stays stable
-    // through the data transaction).
-    let prepare_a = match decoded.alu_a { AluASource::PC => pc, AluASource::RS1 => rs1 };
+    let awaiting_amo_read = match state { CoreState::AmoReadResponse => true, _ => false };
+    let requesting_amo_write = match state { CoreState::AmoWriteRequest => true, _ => false };
+    let awaiting_amo_write = match state { CoreState::AmoWriteResponse => true, _ => false };
+    let in_trap_entry = match state { CoreState::TrapEntry => true, _ => false };
+    let committing_csr = match state { CoreState::CsrCommit => true, _ => false };
+
+    // Drive regfile read addresses directly from fetched_r FF bits so regfile
+    // reads run IN PARALLEL with DecodedInstruction::decode (never in series!).
+    let raw_canon = fetched_r.canonical_instruction;
+    let raw_rs1_idx: uint<5> = trunc(raw_canon >> 15);
+    let raw_rs2_idx: uint<5> = trunc(raw_canon >> 20);
+    let raw_opcode: uint<7> = trunc(raw_canon);
+    let decoded = DecodedInstruction::decode(raw_canon);
+    let (rs1_raw, rs2, dbg_read) = inst regfile::regfile::<64>(
+        clk:, rst:, rs1: raw_rs1_idx, rs2: raw_rs2_idx, dbg: dbg_addr, wr: writeback,
+    );
+    // LUI zeroes operand A (rs1=0); all other instructions use rs1_raw directly.
+    let rs1_eff: uint<64> = if raw_opcode == 0b0110111u7 { 0u64 } else { rs1_raw };
+    let prepare_a = match decoded.alu_a { AluASource::PC => pc, AluASource::RS1 => rs1_eff };
     let prepare_b = match decoded.alu_b { AluBSource::IMM => decoded.immediate, AluBSource::RS2 => rs2 };
-    // Branch comparisons use rs1/rs2, whereas the ALU selects PC + immediate.
-    // The decision is captured in Execute; no register write happens between
-    // the capture and the Compute commit, so the captured decision matches
-    // the architectural registers this instruction observes.
+    // Branch comparison uses rs1_raw/rs2 directly from regfile (zero decode delay!).
     let branch_taken = match decoded.branch_op {
-        BranchOp::Equal => rs1 == rs2, BranchOp::NotEqual => rs1 != rs2,
-        BranchOp::LessThanSigned => rs1.as_int() < rs2.as_int(),
-        BranchOp::GreaterOrEqualSigned => !(rs1.as_int() < rs2.as_int()),
-        BranchOp::LessThanUnsigned => rs1 < rs2,
-        BranchOp::GreaterOrEqualUnsigned => !(rs1 < rs2), _ => false,
+        BranchOp::Equal => rs1_raw == rs2,
+        BranchOp::NotEqual => rs1_raw != rs2,
+        BranchOp::LessThanSigned => rs1_raw.as_int() < rs2.as_int(),
+        BranchOp::GreaterOrEqualSigned => !(rs1_raw.as_int() < rs2.as_int()),
+        BranchOp::LessThanUnsigned => rs1_raw < rs2,
+        BranchOp::GreaterOrEqualUnsigned => !(rs1_raw < rs2),
+        _ => false,
     };
+
     let (is_illegal, is_alu, is_load, is_store, is_branch, is_jump, is_jalr, is_fence) = match decoded.kind {
         InstructionKind::Illegal => (true, false, false, false, false, false, false, false),
         InstructionKind::Alu => (false, true, false, false, false, false, false, false),
@@ -221,10 +339,14 @@ entity ingrid_spade_core(
         InstructionKind::System => (false, false, false, false, false, false, false, false),
         InstructionKind::Multiply => (false, false, false, false, false, false, false, false),
         InstructionKind::Divide => (false, false, false, false, false, false, false, false),
+        InstructionKind::BitManip => (false, false, false, false, false, false, false, false),
+        InstructionKind::Atomic => (false, false, false, false, false, false, false, false),
         _ => (true, false, false, false, false, false, false, false),
     };
     let is_multiply = match decoded.kind { InstructionKind::Multiply => true, _ => false };
     let is_divide = match decoded.kind { InstructionKind::Divide => true, _ => false };
+    let is_bitmanip = match decoded.kind { InstructionKind::BitManip => true, _ => false };
+    let is_atomic = match decoded.kind { InstructionKind::Atomic => true, _ => false };
     let is_jump_or_jalr = is_jump || is_jalr;
     let is_csr_op = match decoded.system_op {
         SystemOp::CsrReadWrite => true,
@@ -236,62 +358,72 @@ entity ingrid_spade_core(
         _ => false,
     };
     let is_mret_op = match decoded.system_op { SystemOp::Mret => true, _ => false };
+    let is_sret_op = match decoded.system_op { SystemOp::Sret => true, _ => false };
     let is_ecall_op = match decoded.system_op { SystemOp::Ecall => true, _ => false };
     let is_ebreak_op = match decoded.system_op { SystemOp::Ebreak => true, _ => false };
-    // WFI resolves in Execute (pc+4 range check, then Wait); no Compute cycle.
     let is_wfi_op = match decoded.system_op { SystemOp::Wfi => true, _ => false };
 
-    // Combinational CSR query in Execute for decoded CSR instructions. It has
-    // no state effect; csr_commit is asserted only for a successful commit.
-    let csr_check = executing && is_csr_op;
+    // CSR queries run from REGISTERED `prepared` in Compute; CSR writes commit
+    // from REGISTERED `csr_wdata_r` in CsrCommit; traps commit from REGISTERED
+    // `trap_*_r` in TrapEntry. `decode_0` NEVER drives `ingrid_machine_csr`!
+    let csr_check = computing && prepared.is_csr;
+    let csr_direct_write_valid = committing_csr && !rst && csr_wen_r;
+    let trap_commit = in_trap_entry && !rst;
 
     let csr = inst ingrid_machine_csr(
         clk: clk,
         rst: rst,
         csr_check: csr_check,
-        csr_commit: csr_commit,
-        csr_op: decoded.system_op,
-        csr_address: decoded.csr_address,
-        csr_source: rs1,
-        csr_source_field: decoded.rs1,
-        csr_rd: decoded.rd,
-        trap_valid: trap_taken,
-        trap_cause: trap_cause_value,
-        trap_pc: trap_pc_value,
-        trap_tval: trap_tval_value,
+        csr_commit: false,
+        direct_write_valid: csr_direct_write_valid,
+        direct_write_value: csr_wdata_r,
+        csr_op: prepared.system_op,
+        csr_address: prepared.csr_address,
+        csr_source: prepared.a,
+        csr_source_field: prepared.csr_source_field,
+        csr_rd: prepared.rd,
+        trap_valid: trap_commit,
+        trap_cause: trap_cause_r,
+        trap_pc: trap_epc_r,
+        trap_tval: trap_tval_r,
         mret_valid: mret_valid,
+        sret_valid: sret_valid,
         irq_software: irq_software,
         irq_timer: irq_timer,
         irq_external: irq_external,
+        mtime_value: mtime_value,
+        instret_retire: instret_retire,
     );
 
     let alu = inst ingrid_alu(op: prepared.alu_op, a: prepared.a, b: prepared.b);
-    // Keep RV64 arithmetic intact; never silently truncate a physical address.
-    let pc_aligned = (pc & 3u64) == 0u64;
+    let bitmanip_result = inst ingrid_bitmanip(op: prepared.bitmanip_op, a: prepared.a, b: prepared.b);
+
+    let pc_aligned = (pc & 1u64) == 0u64;
     let pc_in_range = (pc >> 32) == 0;
-    let data_in_range = (alu.result >> 32) == 0;
-    // Link values stay full 64-bit RV64 values; only fetch/data *addresses*
-    // are constrained to the 32-bit physical bus. Spade adds with a carry,
-    // so keep the sum wide for the range check and truncate for the register
-    // value.
-    let pc_sum: uint<65> = pc + 4u64;
-    let pc_plus_four: uint<64> = trunc(pc_sum);
-    // JALR clears bit zero as required by its instruction definition. The
-    // target is computed in Compute from the registered operands; `pc` is
-    // unchanged until the Compute commit, so PC-relative terms are valid in
-    // both execute cycles.
+    let pc_plus_two_sum: uint<65> = pc + 2u64;
+    let pc_plus_two_comb: uint<64> = trunc(pc_plus_two_sum);
+    let pc_plus_two_in_range_comb = (pc_plus_two_sum >> 32) == 0;
+
+    let instr_len64: uint<64> = zext(fetched_r.length_bytes);
+    let pc_sum: uint<65> = pc + instr_len64;
+    let pc_plus_len: uint<64> = trunc(pc_sum);
+    let seq_ok = (pc_sum >> 32) == 0;
+
     let target: uint<64> = if prepared.is_jalr { alu.result & 0xfffffffffffffffeu64 } else { alu.result };
-    let target_aligned = (target & 3u64) == 0u64;
+    let target_aligned = (target & 1u64) == 0u64;
     let target_in_range = (target >> 32) == 0;
     let target_ok = target_aligned && target_in_range;
-    // The next sequential instruction must be servable for ALU/FENCE/load/
-    // store and untaken branches, and for M-extension operations before a
-    // request is launched.
-    let seq_ok = (pc_sum >> 32) == 0;
-    // M operations use independent unit interfaces but share the core's one
-    // outstanding instruction slot. Their inputs come only from `prepared`,
-    // which was captured at Execute; request_valid is asserted only in the
-    // request state and drops as soon as the selected unit accepts it.
+
+    let mret_target = csr.mret_target;
+    let mret_target_aligned = (mret_target & 1u64) == 0u64;
+    let mret_target_in_range = (mret_target >> 32) == 0;
+    let mret_target_ok = mret_target_aligned && mret_target_in_range;
+    let sret_target = csr.sret_target;
+    let sret_target_aligned = (sret_target & 1u64) == 0u64;
+    let sret_target_in_range = (sret_target >> 32) == 0;
+    let sret_target_ok = sret_target_aligned && sret_target_in_range;
+
+    // MDU units.
     let mul_request_valid = requesting_mdu && prepared.is_multiply && seq_ok && !rst;
     let div_request_valid = requesting_mdu && prepared.is_divide && seq_ok && !rst;
     let multiplier = inst ingrid_multiplier(
@@ -320,39 +452,96 @@ entity ingrid_spade_core(
         divider.response_result
     };
     let mdu_response_consumed = awaiting_mdu && mdu_response_valid;
-    // MRET target is current mepc (already masked on writes); keep defensive
-    // alignment/range checks exactly like other fetch addresses.
-    let mret_target = csr.mret_target;
-    let mret_target_aligned = (mret_target & 3u64) == 0u64;
-    let mret_target_in_range = (mret_target >> 32) == 0;
-    let mret_target_ok = mret_target_aligned && mret_target_in_range;
 
-    // Request handshakes are declared before the requests that use them.
-    let (fetch_ready, fetch_ready_inv) = port();
-    let (data_ready, data_ready_inv) = port();
-    // Interrupts are sampled only at FetchRequest and take priority over the
-    // fetch address and PMP checks. A misaligned, out-of-range, or PMP-denied
-    // fetch address traps before any Avalon command is issued.
-    let fetch_pmp_ok = pmp_access_allowed(
+    // --- Single Shared 30-bit Precomputed PMP Checker ---
+    // ALL address inputs are PURE FFs (`pc`, `pc_plus_2_r`, `data_addr_r`), and
+    // NAPOT masks `csr.pmp_hm0..7` are pre-registered FFs!
+    let data_size = if prepared.is_atomic {
+        atomic_access_size(prepared.atomic_op)
+    } else {
+        memory_access_size(prepared.memory_op)
+    };
+    let pmp_check_addr: uint<64> = if fetching {
+        pc
+    } else if awaiting_fetch {
+        pc_plus_2_r
+    } else {
+        data_addr_r
+    };
+    let pmp_check_size: uint<4> = if fetching || awaiting_fetch {
+        2u4
+    } else {
+        data_size
+    };
+    let pmp_check_access = if fetching || awaiting_fetch {
+        PmpAccess::Fetch
+    } else if prepared.is_load || prepared.is_lr {
+        PmpAccess::Load
+    } else {
+        PmpAccess::Store
+    };
+    let shared_pmp_ok = pmp_access_allowed_precomp(
         csr.pmpcfg0,
         csr.pmpaddr0, csr.pmpaddr1, csr.pmpaddr2, csr.pmpaddr3,
         csr.pmpaddr4, csr.pmpaddr5, csr.pmpaddr6, csr.pmpaddr7,
-        pc, 4u4, !csr.is_user_mode, PmpAccess::Fetch,
+        csr.pmp_hm0, csr.pmp_hm1, csr.pmp_hm2, csr.pmp_hm3,
+        csr.pmp_hm4, csr.pmp_hm5, csr.pmp_hm6, csr.pmp_hm7,
+        pmp_check_addr, pmp_check_size, csr.is_m_mode, pmp_check_access,
     );
-    let fetch_allowed = pc_aligned && pc_in_range && fetch_pmp_ok
-        && !csr.interrupt_pending;
+    let fetch_pmp_ok = shared_pmp_ok;
+    let fetch_cont_pmp_ok = shared_pmp_ok;
+    let data_pmp_ok = shared_pmp_ok;
+
+    // --- DataRequest Checks (registered data_addr_r, pre-bus) ---
+    let data_in_range = (data_addr_r >> 32) == 0;
+    let atomic_aligned = if prepared.atomic_is_d {
+        (data_addr_r & 7u64) == 0u64
+    } else {
+        (data_addr_r & 3u64) == 0u64
+    };
+    let data_access_fault = !data_in_range || !data_pmp_ok
+        || (prepared.is_atomic && !amo_allowed);
+    let atomic_misaligned_fault = prepared.is_atomic && !data_access_fault && !atomic_aligned;
+    let data_request_trap = requesting_data && !rst && (data_access_fault || atomic_misaligned_fault);
+
+    let data_addr32: uint<32> = trunc(data_addr_r);
+    let res_match = res_valid_r && (res_addr_r == data_addr32) && (res_is_d_r == prepared.atomic_is_d);
+    let sc_fail_commit = requesting_data && !rst && !data_request_trap
+        && prepared.is_sc && !res_match;
+
+    // --- Memory Adapter Requests & Responses ---
+    let (fetch_ready, fetch_ready_inv) = port();
+    let (data_ready, data_ready_inv) = port();
+
+    let fetch_allowed = pc_aligned && pc_in_range && fetch_pmp_ok && !csr.interrupt_pending;
+    let fetch_req_valid = (fetching && !rst && fetch_allowed) || (fetching_hi && !rst);
+    let fetch_req_addr: uint<32> = if fetching_hi { trunc(pc_plus_2_r) } else { trunc(pc) };
     let fetch_request = Rv {
-        _payload: if fetching && !rst && fetch_allowed { Some(FetchRequest { address: trunc(pc) }) } else { None },
+        _payload: if fetch_req_valid { Some(FetchRequest { address: fetch_req_addr }) } else { None },
         is_ready: fetch_ready_inv,
     };
-    // Out-of-range data addresses trap in DataRequest before the adapter sees
-    // a request, so no Avalon command is emitted.
+
+    // AMO write data computed directly from registered `amo_old_r` and `prepared.write_data`.
+    let amo_write_value = amo_compute(prepared.atomic_op, amo_old_r, prepared.write_data);
+    let data_req_op = if requesting_amo_write {
+        if prepared.atomic_is_d { MemoryOp::SD } else { MemoryOp::SW }
+    } else if prepared.is_lr || prepared.is_amo {
+        if prepared.atomic_is_d { MemoryOp::LD } else { MemoryOp::LW }
+    } else if prepared.is_sc {
+        if prepared.atomic_is_d { MemoryOp::SD } else { MemoryOp::SW }
+    } else {
+        prepared.memory_op
+    };
+    let data_req_valid = (requesting_data && !rst && !data_request_trap && !sc_fail_commit)
+        || (requesting_amo_write && !rst);
+    let data_req_wdata = if requesting_amo_write { amo_write_value } else { prepared.write_data };
     let data_request = Rv {
-        _payload: if requesting_data && !rst && data_in_range {
-            Some(DataRequest { address: trunc(alu.result), write_data: prepared.write_data, access_type: decoded.memory_op })
+        _payload: if data_req_valid {
+            Some(DataRequest { address: data_addr32, write_data: data_req_wdata, access_type: data_req_op })
         } else { None },
         is_ready: data_ready_inv,
     };
+
     let avm: AvalonMasterMM<64, 32> = AvalonMasterMM::<64, 32> {
         waitrequest: avm_waitrequest,
         readdata: avm_readdata,
@@ -364,26 +553,25 @@ entity ingrid_spade_core(
         byteenable: avm_byteenable,
     };
     let (fetch_response, data_response) = inst ingrid_spade_memory(clk:, rst:, avm:, fetch_req: fetch_request, data_req: data_request);
-    // The core accepts a response only in the matching wait state. Traps from
-    // these states keep readiness asserted so the buffered response is
-    // consumed and the adapter returns to Idle on the same edge.
-    let fetched = fetch_response.with_readiness(awaiting_fetch);
-    let loaded = data_response.with_readiness(awaiting_data);
+
+    let fetched = fetch_response.with_readiness(awaiting_fetch || awaiting_fetch_hi);
+    let loaded = data_response.with_readiness(awaiting_data || awaiting_amo_read || awaiting_amo_write);
     let fetch_done = match fetched { Some(_) => true, None => false };
     let fetch_fault = match fetched { Some(r) => r.fault, None => false };
+    let fetch_raw_word: uint<32> = match fetched { Some(r) => r.instruction, None => 0u32 };
     let data_done = match loaded { Some(_) => true, None => false };
     let data_fault = match loaded { Some(r) => r.fault, None => false };
     let load_value = match loaded { Some(r) => r.data, None => 0u64 };
-    let illegal_tval: uint<64> = zext(instruction);
+    let illegal_tval: uint<64> = zext(fetched_r.raw_instruction);
 
-    // --- Per-state trap detection and selected cause/tval ---
-    // Cause constants (docs/18 section 7): 0 fetch misaligned, 1 fetch access,
-    // 2 illegal, 3 breakpoint, 4/5 load misaligned/access, 6/7 store
-    // misaligned/access, 11 ECALL; interrupts set bit 63.
+    // --- 2-Beat Fetch Classification (uses registered pc_plus_2_r!) ---
+    let beat1_half0: uint<16> = trunc(fetch_raw_word);
+    let beat1_is_compressed: bool = (beat1_half0 & 3u16) != 3u16;
+    let beat1_needs_cont: bool = awaiting_fetch && !rst && fetch_done && !fetch_fault && !beat1_is_compressed;
+    let beat1_cont_fault: bool = beat1_needs_cont && (!pc_plus_2_in_range_r || !fetch_cont_pmp_ok);
+    let beat1_needs_hi_beat: bool = beat1_needs_cont && !beat1_cont_fault && ((pc & 7u64) == 6u64);
 
-    // FetchRequest: interrupt > misaligned (cause 0) > out-of-range / PMP deny
-    // (both cause 1 with mtval = pc). PMP is checked before fetch_allowed can
-    // assert fetch_req, so a denied fetch never emits an Avalon command.
+    // --- Per-state Trap Detection (latched into TrapEntry!) ---
     let fetch_request_misaligned = !pc_aligned;
     let fetch_request_out_of_range = !pc_in_range;
     let fetch_request_pmp_fault = pc_aligned && pc_in_range && !fetch_pmp_ok;
@@ -399,138 +587,90 @@ entity ingrid_spade_core(
     };
     let fetch_request_tval: uint<64> = if csr.interrupt_pending { 0u64 } else { pc };
 
-    // FetchResponse: adapter fetch fault, consumed here with mepc=pc/mtval=pc.
-    let fetch_response_trap = awaiting_fetch && !rst && fetch_done && fetch_fault;
+    let fetch_response_adapter_fault = awaiting_fetch && !rst && fetch_done && fetch_fault;
+    let fetch_hi_response_fault = awaiting_fetch_hi && !rst && fetch_done && fetch_fault;
+    let fetch_response_trap = fetch_response_adapter_fault || beat1_cont_fault || fetch_hi_response_fault;
+    let fetch_response_tval: uint<64> = if beat1_cont_fault || fetch_hi_response_fault {
+        pc_plus_2_r
+    } else {
+        pc
+    };
 
-    // Execute: illegal > ECALL > EBREAK > MRET > CSR > WFI. In U-mode MRET
-    // and WFI trap as Illegal Instruction (cause 2, mtval=instruction) before
-    // target/next-PC checks; U-mode CSR instructions likewise trap illegal
-    // via csr.csr_illegal (M-mode CSR privilege check). ECALL in U-mode uses
-    // cause 8; in M-mode cause 11. The CSR illegal check precedes its next-PC
-    // check; MRET target alignment precedes range; WFI checks only the pc+4
-    // range (cause 1, mtval=pc+4) before it may enter Wait.
-    let mret_priv_trap = executing && !rst && is_mret_op && csr.is_user_mode;
-    let mret_trap = executing && !rst && is_mret_op && !csr.is_user_mode
-        && !mret_target_ok;
-    let csr_illegal = csr.csr_illegal;
-    let csr_trap = executing && !rst && is_csr_op && (csr_illegal || !seq_ok);
+    // Execute traps: ONLY illegal, ECALL, EBREAK, WFI (CSR/MRET/SRET resolve in Compute!).
     let wfi_priv_trap = executing && !rst && is_wfi_op && csr.is_user_mode;
     let wfi_trap = executing && !rst && is_wfi_op && !csr.is_user_mode && !seq_ok;
     let execute_trap = executing && !rst
-        && (is_illegal || is_ecall_op || is_ebreak_op || mret_priv_trap
-            || mret_trap || csr_trap || wfi_priv_trap || wfi_trap);
+        && (is_illegal || is_ecall_op || is_ebreak_op || wfi_priv_trap || wfi_trap);
     let execute_cause: uint<64> = if is_illegal {
         2u64
     } else if is_ecall_op {
-        if csr.is_user_mode { 8u64 } else { 11u64 }
+        if csr.is_m_mode { 11u64 } else if csr.is_s_mode { 9u64 } else { 8u64 }
     } else if is_ebreak_op {
         3u64
-    } else if is_mret_op {
-        if csr.is_user_mode {
-            2u64
-        } else if !mret_target_aligned {
-            0u64
-        } else {
-            1u64
-        }
-    } else if is_csr_op {
-        if csr_illegal { 2u64 } else { 1u64 }
     } else if is_wfi_op {
         if csr.is_user_mode { 2u64 } else { 1u64 }
     } else {
         0u64
     };
-    let execute_tval: uint<64> = if is_illegal {
+    let execute_tval: uint<64> = if is_illegal || (is_wfi_op && csr.is_user_mode) {
         illegal_tval
-    } else if (is_mret_op || is_wfi_op) && csr.is_user_mode {
-        illegal_tval
-    } else if is_csr_op && csr_illegal {
-        illegal_tval
-    } else if is_mret_op {
-        mret_target
-    } else if is_csr_op || is_wfi_op {
-        pc_plus_four
+    } else if is_wfi_op {
+        pc_plus_len
     } else {
         0u64
     };
 
-    // Compute: taken branch/jump targets check alignment (cause 0) then range
-    // (cause 1); untaken branches and ALU/FENCE/load/store check pc+4 (cause 1).
-    // Loads/stores also check PMP here before DataRequest can assert a bus
-    // request. A denied load/store raises access fault 5/7 with mtval=address;
-    // this synchronous check precedes DataRequest and any Avalon command.
+    // Compute traps: taken target, sequential next-PC, CSR illegal/seq, MRET/SRET priv/target.
     let compute_taken_target = (prepared.is_branch && prepared.branch_taken) || prepared.is_jump_or_jalr;
-    let needs_seq_next = prepared.is_alu || prepared.is_fence || prepared.is_load
-        || prepared.is_store || (prepared.is_branch && !prepared.branch_taken);
-    let data_size = memory_access_size(decoded.memory_op);
-    let data_pmp_ok = if prepared.is_load {
-        pmp_access_allowed(
-            csr.pmpcfg0,
-            csr.pmpaddr0, csr.pmpaddr1, csr.pmpaddr2, csr.pmpaddr3,
-            csr.pmpaddr4, csr.pmpaddr5, csr.pmpaddr6, csr.pmpaddr7,
-            alu.result, data_size, !csr.is_user_mode, PmpAccess::Load,
-        )
-    } else if prepared.is_store {
-        pmp_access_allowed(
-            csr.pmpcfg0,
-            csr.pmpaddr0, csr.pmpaddr1, csr.pmpaddr2, csr.pmpaddr3,
-            csr.pmpaddr4, csr.pmpaddr5, csr.pmpaddr6, csr.pmpaddr7,
-            alu.result, data_size, !csr.is_user_mode, PmpAccess::Store,
-        )
-    } else {
-        true
-    };
+    let needs_seq_next = prepared.is_alu || prepared.is_bitmanip || prepared.is_fence
+        || prepared.is_load || prepared.is_store || prepared.is_atomic
+        || (prepared.is_branch && !prepared.branch_taken);
     let compute_target_trap = computing && !rst && compute_taken_target && !target_ok;
     let compute_seq_trap = computing && !rst && !compute_taken_target && needs_seq_next && !seq_ok;
-    let compute_pmp_trap = computing && !rst && (prepared.is_load || prepared.is_store)
-        && !data_pmp_ok;
-    let compute_trap = compute_target_trap || compute_seq_trap || compute_pmp_trap;
+    let compute_mret_priv_trap = computing && !rst && prepared.is_mret && !csr.is_m_mode;
+    let compute_mret_target_trap = computing && !rst && prepared.is_mret && csr.is_m_mode && !mret_target_ok;
+    let compute_sret_priv_trap = computing && !rst && prepared.is_sret && csr.is_user_mode;
+    let compute_sret_target_trap = computing && !rst && prepared.is_sret && !csr.is_user_mode && !sret_target_ok;
+    let compute_csr_trap = computing && !rst && prepared.is_csr && (csr.csr_illegal || !seq_ok);
+    let compute_trap = compute_target_trap || compute_seq_trap
+        || compute_mret_priv_trap || compute_mret_target_trap
+        || compute_sret_priv_trap || compute_sret_target_trap
+        || compute_csr_trap;
     let compute_cause: uint<64> = if compute_taken_target {
         if !target_aligned { 0u64 } else { 1u64 }
-    } else if compute_seq_trap {
-        1u64
-    } else if compute_pmp_trap {
-        if prepared.is_load { 5u64 } else { 7u64 }
+    } else if prepared.is_mret {
+        if !csr.is_m_mode { 2u64 } else if !mret_target_aligned { 0u64 } else { 1u64 }
+    } else if prepared.is_sret {
+        if csr.is_user_mode { 2u64 } else if !sret_target_aligned { 0u64 } else { 1u64 }
+    } else if prepared.is_csr {
+        if csr.csr_illegal { 2u64 } else { 1u64 }
     } else {
         1u64
     };
     let compute_tval: uint<64> = if compute_taken_target {
         target
-    } else if compute_seq_trap {
-        pc_plus_four
-    } else if compute_pmp_trap {
-        alu.result
+    } else if compute_mret_priv_trap || compute_sret_priv_trap || (prepared.is_csr && csr.csr_illegal) {
+        illegal_tval
+    } else if prepared.is_mret {
+        mret_target
+    } else if prepared.is_sret {
+        sret_target
     } else {
-        pc_plus_four
+        pc_plus_len
     };
 
-    // MduRequest checks the same sequential PC boundary as ordinary ALU
-    // instructions before asserting request_valid, so a next-PC fault never
-    // starts arithmetic that cannot commit.
     let mdu_request_trap = requesting_mdu && !rst && !seq_ok;
-
-    // DataRequest: full effective address out of 32-bit physical space traps
-    // before the adapter request (cause 5 load / 7 store).
-    let data_request_trap = requesting_data && !rst && !data_in_range;
-    // DataResponse: adapter local fault for misaligned in-range access (cause
-    // 4 load / 6 store), consuming the fault response.
     let data_response_trap = awaiting_data && !rst && data_done && data_fault;
+    let amo_response_trap = (awaiting_amo_read || awaiting_amo_write) && !rst && data_done && data_fault;
 
-    // Wait (WFI): wake when a locally enabled interrupt is pending, evaluated
-    // every clock and NOT gated by mstatus.MIE. csr.interrupt_pending is
-    // mstatus.MIE && (mie & mip): with MIE set the wake takes the interrupt on
-    // this edge exactly like a FetchRequest-boundary trap, except the boundary
-    // PC is pc+4 because WFI has completed; with MIE clear the core resumes at
-    // pc+4 with no trap and the pending interrupt stays pending for a later
-    // FetchRequest boundary. No Avalon command is issued from Wait, so the
-    // wake edge must not issue a fetch either (it only changes state/PC).
     let wait_wake = waiting && !rst && ((csr.mie & csr.mip) != 0u64);
     let wait_wake_trap = wait_wake && csr.interrupt_pending;
 
-    let trap_taken = fetch_request_trap || fetch_response_trap || execute_trap
+    // Any trap raises `enter_trap`, latching (cause, tval, epc) into TrapEntry!
+    let enter_trap = fetch_request_trap || fetch_response_trap || execute_trap
         || compute_trap || mdu_request_trap || data_request_trap || data_response_trap
-        || wait_wake_trap;
-    let trap_cause_value: uint<64> = if fetch_request_trap {
+        || amo_response_trap || wait_wake_trap;
+    let pending_trap_cause: uint<64> = if fetch_request_trap {
         fetch_request_cause
     } else if fetch_response_trap {
         1u64
@@ -541,130 +681,246 @@ entity ingrid_spade_core(
     } else if mdu_request_trap {
         1u64
     } else if data_request_trap {
-        if prepared.is_load { 5u64 } else { 7u64 }
+        if data_access_fault {
+            if prepared.is_load || prepared.is_lr { 5u64 } else { 7u64 }
+        } else {
+            if prepared.is_lr { 4u64 } else { 6u64 }
+        }
     } else if data_response_trap {
-        if prepared.is_load { 4u64 } else { 6u64 }
+        if prepared.is_load || prepared.is_lr { 4u64 } else { 6u64 }
+    } else if amo_response_trap {
+        6u64
     } else if wait_wake_trap {
         csr.interrupt_cause
     } else {
         0u64
     };
-    let trap_tval_value: uint<64> = if fetch_request_trap {
+    let pending_trap_tval: uint<64> = if fetch_request_trap {
         fetch_request_tval
     } else if fetch_response_trap {
-        pc
+        fetch_response_tval
     } else if execute_trap {
         execute_tval
     } else if compute_trap {
         compute_tval
     } else if mdu_request_trap {
-        pc_plus_four
-    } else if data_request_trap {
-        alu.result
-    } else if data_response_trap {
-        alu.result
-    } else if wait_wake_trap {
-        // WFI wake interrupts have mtval=0 like FetchRequest-boundary ones.
-        0u64
+        pc_plus_len
+    } else if data_request_trap || data_response_trap || amo_response_trap {
+        data_addr_r
     } else {
         0u64
     };
-    // Trap-entry boundary PC: only a Wait wake trap completed its instruction
-    // (WFI at pc, so the boundary is pc+4); all other sources use pc.
-    let trap_pc_value: uint<64> = if wait_wake_trap { pc_plus_four } else { pc };
+    let pending_trap_epc: uint<64> = if wait_wake_trap { pc_plus_len } else { pc };
 
-    // Successful commit signals: only when the instruction does not trap and
-    // is not suppressed by reset.
-    let mret_valid = executing && !rst && is_mret_op && !csr.is_user_mode
-        && mret_target_ok;
-    let csr_commit = executing && !rst && is_csr_op && !csr.is_user_mode
-        && !csr_illegal && seq_ok;
+    // MRET / SRET resolve from pure FFs in Compute; CSR commits in CsrCommit.
+    let mret_valid = computing && !rst && prepared.is_mret && csr.is_m_mode && mret_target_ok;
+    let sret_valid = computing && !rst && prepared.is_sret && !csr.is_user_mode && sret_target_ok;
+    let csr_compute_ok = computing && !rst && prepared.is_csr && !csr.csr_illegal && seq_ok;
+    let csr_commit_done = committing_csr && !rst;
 
-    let next_instruction = match fetched {
-        Some(r) => if r.fault { instruction } else { r.instruction },
-        None => instruction,
+    // Local per-state commit flags (NEVER depend on global `enter_trap`!).
+    let alu_commit = computing && !rst && !compute_seq_trap && prepared.is_alu;
+    let bitmanip_commit = computing && !rst && !compute_seq_trap && prepared.is_bitmanip;
+    let fence_commit = computing && !rst && !compute_seq_trap && prepared.is_fence;
+    let branch_taken_commit = computing && !rst && !compute_target_trap && prepared.is_branch && prepared.branch_taken;
+    let branch_untaken_commit = computing && !rst && !compute_seq_trap && prepared.is_branch && !prepared.branch_taken;
+    let jump_commit = computing && !rst && !compute_target_trap && prepared.is_jump_or_jalr;
+    let mdu_commit = mdu_response_consumed && !rst;
+    let load_commit = awaiting_data && !rst && data_done && !data_fault && prepared.is_load;
+    let lr_commit = awaiting_data && !rst && data_done && !data_fault && prepared.is_lr;
+    let sc_success_commit = awaiting_data && !rst && data_done && !data_fault && prepared.is_sc;
+    let store_commit = awaiting_data && !rst && data_done && !data_fault && prepared.is_store;
+    let amo_commit = awaiting_amo_write && !rst && data_done && !data_fault;
+
+    // Single precise architectural retirement pulse (0 in TrapEntry, 1 per
+    // committed instruction; completed WFI retires once on wait_wake).
+    let instret_retire = csr_commit_done || mret_valid || sret_valid || wait_wake
+        || alu_commit || bitmanip_commit || fence_commit
+        || branch_taken_commit || branch_untaken_commit || jump_commit
+        || mdu_commit || load_commit || lr_commit || sc_success_commit
+        || sc_fail_commit || store_commit || amo_commit;
+
+    // --- State Register Updates ---
+    // Unconditionally latch pc+2 in FetchRequest (decoupled from PMP/fetch_ready).
+    let next_pc_plus_2 = if fetching { pc_plus_two_comb } else { pc_plus_2_r };
+    let next_pc_plus_2_in_range = if fetching { pc_plus_two_in_range_comb } else { pc_plus_2_in_range_r };
+
+    let beat2_half1: uint<16> = trunc(fetch_raw_word);
+    let assembled_hi_raw: uint<32> = concat(beat2_half1, fetch_lo_half_r);
+    let next_fetched = if awaiting_fetch && !rst && fetch_done && !fetch_fault && !beat1_cont_fault && !beat1_needs_hi_beat {
+        build_fetched_instruction(fetch_raw_word, false)
+    } else if awaiting_fetch_hi && !rst && fetch_done && !fetch_fault {
+        FetchedInstruction {
+            raw_instruction: assembled_hi_raw,
+            canonical_instruction: assembled_hi_raw,
+            length_bytes: 4u3,
+            fetch_fault: false,
+        }
+    } else {
+        fetched_r
     };
+    let next_fetch_lo_half = if beat1_needs_hi_beat { beat1_half0 } else { fetch_lo_half_r };
+
     let next_prepared = if executing
-        && (is_alu || is_multiply || is_divide || is_load || is_store || is_branch || is_jump || is_jalr || is_fence) {
+        && (is_alu || is_bitmanip || is_multiply || is_divide || is_load
+            || is_store || is_atomic || is_branch || is_jump || is_jalr || is_fence
+            || is_csr_op || is_mret_op || is_sret_op) {
         PreparedExec {
             alu_op: decoded.alu_op,
             a: prepare_a,
             b: prepare_b,
             write_data: rs2,
             rd: decoded.rd,
+            is_alu,
+            is_bitmanip,
+            bitmanip_op: decoded.bitmanip_op,
             is_multiply, is_divide,
             mul_op: decoded.mul_op, div_op: decoded.div_op,
-            is_alu, is_load, is_store, is_branch,
-            is_jump_or_jalr, is_jalr, is_fence,
+            is_load, is_store,
+            memory_op: decoded.memory_op,
+            is_atomic,
+            is_lr: atomic_is_lr(decoded.atomic_op),
+            is_sc: atomic_is_sc(decoded.atomic_op),
+            is_amo: atomic_is_amo(decoded.atomic_op),
+            atomic_op: decoded.atomic_op,
+            atomic_is_d: atomic_is_d(decoded.atomic_op),
+            is_branch, is_jump_or_jalr, is_jalr, is_fence,
             branch_taken,
+            is_csr: is_csr_op,
+            is_mret: is_mret_op,
+            is_sret: is_sret_op,
+            system_op: decoded.system_op,
+            csr_address: decoded.csr_address,
+            csr_source_field: decoded.rs1,
         }
     } else { prepared };
-    // Trap entry has priority over MRET and CSR PC updates; a WFI wake trap
-    // (trap_taken above) redirects to trap_target, while a wake with MIE clear
-    // resumes at pc+4 here; successful MRET redirects to mepc; successful CSR
-    // advances pc+4; normal jumps/branches/ALU/FENCE complete in Compute;
-    // successful data access advances pc+4.
-    let next_pc = if trap_taken { csr.trap_target }
+
+    // Local enable only (!compute_seq_trap, zero dependency on PMP or global trap!).
+    let next_data_addr = if computing && !compute_seq_trap
+        && (prepared.is_load || prepared.is_store || prepared.is_atomic) {
+        alu.result
+    } else {
+        data_addr_r
+    };
+
+    // Reservation cleared in TrapEntry (any trap/IRQ), MRET/SRET, SC, store, AMO, reset.
+    let clear_reservation = trap_commit || mret_valid || sret_valid
+        || sc_fail_commit || sc_success_commit || store_commit || amo_commit;
+    let next_res_valid = if clear_reservation {
+        false
+    } else if lr_commit {
+        true
+    } else {
+        res_valid_r
+    };
+    let next_res_addr = if lr_commit { data_addr32 } else { res_addr_r };
+    let next_res_is_d = if lr_commit { prepared.atomic_is_d } else { res_is_d_r };
+
+    let amo_read_ok = awaiting_amo_read && !rst && data_done && !data_fault;
+    let next_amo_old = if amo_read_ok { load_value } else { amo_old_r };
+
+    let next_trap_cause = if enter_trap { pending_trap_cause } else { trap_cause_r };
+    let next_trap_tval = if enter_trap { pending_trap_tval } else { trap_tval_r };
+    let next_trap_epc = if enter_trap { pending_trap_epc } else { trap_epc_r };
+
+    let next_csr_old = if csr_compute_ok { csr.csr_read_value } else { csr_old_r };
+    let next_csr_wdata = if csr_compute_ok { csr.csr_write_value } else { csr_wdata_r };
+    let next_csr_wen = if csr_compute_ok { csr.csr_write_enabled } else { csr_wen_r };
+
+    // PC update: trap_target ONLY in TrapEntry (pure FF inputs -> CSR -> pc!);
+    // never polluted by PMP or fetch traps!
+    let seq_advance = csr_commit_done
+        || (wait_wake && !wait_wake_trap)
+        || alu_commit || bitmanip_commit || fence_commit || branch_untaken_commit
+        || mdu_commit || sc_fail_commit
+        || load_commit || lr_commit || sc_success_commit || store_commit || amo_commit;
+    let next_pc = if trap_commit { csr.trap_target }
         else if mret_valid { mret_target }
-        else if csr_commit { pc_plus_four }
-        else if wait_wake { pc_plus_four }
-        else if computing && prepared.is_jump_or_jalr { target }
-        else if computing && prepared.is_branch && prepared.branch_taken { target }
-        else if computing && (prepared.is_alu || prepared.is_fence || prepared.is_branch) { pc_plus_four }
-        else if mdu_response_consumed { pc_plus_four }
-        else if awaiting_data && data_done && !data_fault { pc_plus_four }
+        else if sret_valid { sret_target }
+        else if jump_commit || branch_taken_commit { target }
+        else if seq_advance { pc_plus_len }
         else { pc };
-    // Loads write back only after a successful response; stores never do.
-    // CSR writes back the old CSR value (unless rd=x0). No write occurs on
-    // any trap, compute fault, MRET, or illegal/system instruction.
-    let writeback = if trap_taken { None }
-        else if csr_commit && decoded.rd != 0u5 { Some((decoded.rd, csr.csr_read_value)) }
-        else if computing && prepared.is_alu { Some((prepared.rd, alu.result)) }
-        else if mdu_response_consumed { Some((prepared.rd, mdu_response_result)) }
-        else if computing && prepared.is_jump_or_jalr { Some((prepared.rd, pc_plus_four)) }
-        else if awaiting_data && data_done && !data_fault && is_load { Some((decoded.rd, load_value)) }
+
+    // Regfile writeback: purely local state-specific enables, zero decode/PMP/CSR chain!
+    let writeback = if csr_commit_done && prepared.rd != 0u5 { Some((prepared.rd, csr_old_r)) }
+        else if alu_commit { Some((prepared.rd, alu.result)) }
+        else if bitmanip_commit { Some((prepared.rd, bitmanip_result)) }
+        else if jump_commit { Some((prepared.rd, pc_plus_len)) }
+        else if mdu_commit { Some((prepared.rd, mdu_response_result)) }
+        else if sc_fail_commit { Some((prepared.rd, 1u64)) }
+        else if sc_success_commit { Some((prepared.rd, 0u64)) }
+        else if load_commit || lr_commit { Some((prepared.rd, load_value)) }
+        else if amo_commit { Some((prepared.rd, amo_old_r)) }
         else { None };
+
     let next_state = match state {
-        CoreState::FetchRequest => if trap_taken {
-            CoreState::FetchRequest
+        CoreState::FetchRequest => if fetch_request_trap {
+            CoreState::TrapEntry
         } else if !rst && fetch_allowed && fetch_ready {
             CoreState::FetchResponse
         } else {
             CoreState::FetchRequest
         },
-        CoreState::FetchResponse => if trap_taken { CoreState::FetchRequest }
-            else if fetch_done { CoreState::Execute }
-            else { CoreState::FetchResponse },
-        CoreState::Execute => if trap_taken { CoreState::FetchRequest }
-            else if mret_valid { CoreState::FetchRequest }
-            else if csr_commit { CoreState::FetchRequest }
-            // WFI commits nothing in Execute: hold PC and wait. A pc+4 range
-            // fault was selected above (trap_taken) instead of Wait.
+        CoreState::FetchResponse => if fetch_response_trap {
+            CoreState::TrapEntry
+        } else if beat1_needs_hi_beat {
+            CoreState::FetchHiRequest
+        } else if fetch_done {
+            CoreState::Execute
+        } else {
+            CoreState::FetchResponse
+        },
+        CoreState::FetchHiRequest => if !rst && fetch_ready {
+            CoreState::FetchHiResponse
+        } else {
+            CoreState::FetchHiRequest
+        },
+        CoreState::FetchHiResponse => if fetch_hi_response_fault {
+            CoreState::TrapEntry
+        } else if fetch_done {
+            CoreState::Execute
+        } else {
+            CoreState::FetchHiResponse
+        },
+        CoreState::Execute => if execute_trap { CoreState::TrapEntry }
             else if is_wfi_op { CoreState::Wait }
             else if is_multiply || is_divide { CoreState::MduRequest }
             else { CoreState::Compute },
-        CoreState::Compute => if trap_taken { CoreState::FetchRequest }
-            else if prepared.is_load || prepared.is_store { CoreState::DataRequest }
+        CoreState::Compute => if compute_trap { CoreState::TrapEntry }
+            else if prepared.is_csr { CoreState::CsrCommit }
+            else if prepared.is_load || prepared.is_store || prepared.is_atomic { CoreState::DataRequest }
             else { CoreState::FetchRequest },
-        CoreState::DataRequest => if trap_taken { CoreState::FetchRequest }
-            else if data_ready { CoreState::DataResponse }
-            else { CoreState::DataRequest },
-        CoreState::DataResponse => if trap_taken { CoreState::FetchRequest }
+        CoreState::CsrCommit => CoreState::FetchRequest,
+        CoreState::TrapEntry => CoreState::FetchRequest,
+        CoreState::DataRequest => if data_request_trap { CoreState::TrapEntry }
+            else if sc_fail_commit { CoreState::FetchRequest }
+            else if data_ready {
+                if prepared.is_amo { CoreState::AmoReadResponse } else { CoreState::DataResponse }
+            } else {
+                CoreState::DataRequest
+            },
+        CoreState::DataResponse => if data_response_trap { CoreState::TrapEntry }
             else if data_done { CoreState::FetchRequest }
             else { CoreState::DataResponse },
-        // WFI wait: resume on any locally enabled pending interrupt; the trap
-        // case (mstatus.MIE set) is selected through wait_wake_trap above and
-        // uses the same FetchRequest destination, with no fetch in this cycle.
-        CoreState::Wait => if wait_wake { CoreState::FetchRequest } else { CoreState::Wait },
-        CoreState::MduRequest => if trap_taken { CoreState::FetchRequest }
+        CoreState::AmoReadResponse => if amo_response_trap { CoreState::TrapEntry }
+            else if data_done { CoreState::AmoWriteRequest }
+            else { CoreState::AmoReadResponse },
+        CoreState::AmoWriteRequest => if !rst && data_ready { CoreState::AmoWriteResponse }
+            else { CoreState::AmoWriteRequest },
+        CoreState::AmoWriteResponse => if amo_response_trap { CoreState::TrapEntry }
+            else if data_done { CoreState::FetchRequest }
+            else { CoreState::AmoWriteResponse },
+        CoreState::Wait => if wait_wake_trap { CoreState::TrapEntry }
+            else if wait_wake { CoreState::FetchRequest }
+            else { CoreState::Wait },
+        CoreState::MduRequest => if mdu_request_trap { CoreState::TrapEntry }
             else if mdu_request_accepted { CoreState::MduResponse }
             else { CoreState::MduRequest },
-        CoreState::MduResponse => if trap_taken { CoreState::FetchRequest }
-            else if mdu_response_consumed { CoreState::FetchRequest }
+        CoreState::MduResponse => if mdu_response_consumed { CoreState::FetchRequest }
             else { CoreState::MduResponse },
     };
-    // Legacy status outputs stay inactive every cycle, including reset and
-    // while handling traps; completion is the testbench mailbox convention.
+
+    set amo_addr = data_addr32;
     set halt = false;
     set halt_reason = HaltReason::None;
     set halt_pc = 0u64;

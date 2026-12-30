@@ -1,31 +1,49 @@
 // Physical Memory Protection (PMP) matcher and CSR helper logic for the
-// RV64IM core. This milestone implements the RV64 PMP CSRs pmpcfg0 (0x3A0)
-// and pmpaddr0..pmpaddr7 (0x3B0..0x3B7): eight entries fit one 64-bit
-// pmpcfg0 register, with 4-byte minimum granule (G=0) and the 32-bit
-// physical address width encoded in pmpaddr[29:0] (physical addr[31:2]).
-// Upper pmpaddr bits are WARL zero.
+// RV64IMACSU core. Implements RV64 PMP CSRs pmpcfg0 (0x3A0) and
+// pmpaddr0..pmpaddr7 (0x3B0..0x3B7): eight entries fit one 64-bit pmpcfg0
+// register, with 4-byte minimum granule (G=0) and 32-bit physical address
+// width encoded in pmpaddr[29:0] (physical addr[31:2]). Upper pmpaddr bits
+// are WARL zero.
 //
-// Address modes: OFF (0), TOR (1), NA4 (2), NAPOT (3). The lowest-numbered
-// matching entry wins. No match allows M-mode and denies U-mode. A matching
-// unlocked (L=0) entry checks R/W/X only for U-mode; M-mode bypasses unlocked
-// entries. A matching locked (L=1) entry enforces R/W/X for both M and U.
-//
-// Because every PMP region boundary is 4-byte aligned (G=0), permissions are
-// constant across each aligned 4-byte granule. An access of 1..8 bytes spans
-// at most three granules, so checking the first, the optional middle, and the
-// last granule is equivalent to checking every byte of the span, while keeping
-// the combinational matcher small enough for the Cyclone V clock target.
+// Timing & area optimization for Cyclone V 50 MHz:
+//   - `pmp_napot_high_mask30` is precomputed and registered per entry inside
+//     `ingrid_machine_csr` on `pmpaddr` CSR writes (eliminating 8x 31-bit
+//     NAPOT adders from the critical PMP check path).
+//   - Multi-byte spans (1..8 bytes) evaluate distinct 30-bit granules g0,
+//     g0+1 (when offset+size > 4), and g0+2 (when offset+size > 8) using true
+//     31-bit +1/+2 increments (never `| 1` and avoiding 64-bit adders).
+//   - Entry priority (lowest-numbered match wins) uses a balanced 3-level
+//     binary tree instead of an 8-deep serial chain.
+//   - The core instantiates ONE shared `pmp_access_allowed_precomp` across
+//     FetchRequest, FetchResponse (registered pc+2), and DataRequest
+//     (registered data_addr_r).
 
-// Access kind for permission checks. Variant order is exposed by the unit
-// test adapter below (0=Fetch, 1=Load, 2=Store).
 pub enum PmpAccess {
     Fetch,
     Load,
     Store,
 }
 
-// WARL normalization for one pmpcfg byte: reserved bits [6:5] are hardwired
-// zero, and the reserved R=0, W=1 combination is forced to R=0, W=0.
+struct PmpEntryPrecomp {
+    mode: uint<2>,
+    addr: uint<30>,
+    prev_addr: uint<30>,
+    napot_hm: uint<30>,
+    napot_all32: bool,
+    allow: bool,
+}
+
+struct PmpTable {
+    e0: PmpEntryPrecomp,
+    e1: PmpEntryPrecomp,
+    e2: PmpEntryPrecomp,
+    e3: PmpEntryPrecomp,
+    e4: PmpEntryPrecomp,
+    e5: PmpEntryPrecomp,
+    e6: PmpEntryPrecomp,
+    e7: PmpEntryPrecomp,
+}
+
 pub fn pmp_cfg_warl_byte(raw: uint<8>) -> uint<8> {
     let masked: uint<8> = raw & 0x9Fu8;
     if (masked & 0x01u8) == 0u8 {
@@ -57,8 +75,6 @@ pub fn pmp_cfg_byte(cfg0: uint<64>, index: uint<3>) -> uint<8> {
     bytes[index]
 }
 
-// Apply a write to pmpcfg0. Per-byte lock bits (L) freeze that entry's cfg
-// byte until reset; unlocked bytes receive WARL normalization.
 pub fn pmp_cfg_apply_write(cfg0: uint<64>, write_value: uint<64>) -> uint<64> {
     let old0: uint<8> = trunc(cfg0);
     let old1: uint<8> = trunc(cfg0 >> 8);
@@ -89,9 +105,6 @@ pub fn pmp_cfg_apply_write(cfg0: uint<64>, write_value: uint<64>) -> uint<64> {
     b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7
 }
 
-// Is pmpaddr[idx] locked? Entry idx is locked by its own L bit, and also by
-// entry idx+1 when that entry is locked and configured for TOR (the next
-// entry's TOR lower bound is pmpaddr[idx]).
 pub fn pmp_addr_locked(cfg0: uint<64>, index: uint<3>) -> bool {
     let own: uint<8> = pmp_cfg_byte(cfg0, index);
     let own_lock = cfg_locked(own);
@@ -104,8 +117,6 @@ pub fn pmp_addr_locked(cfg0: uint<64>, index: uint<3>) -> bool {
     }
 }
 
-// Apply a write to pmpaddr[idx]: mask to the 32-bit physical address width
-// (bits [31:2] in pmpaddr[29:0], G=0) unless the address register is locked.
 pub fn pmp_addr_apply_write(
     cfg0: uint<64>,
     index: uint<3>,
@@ -119,50 +130,32 @@ pub fn pmp_addr_apply_write(
     }
 }
 
-fn pmp_entry(
+// Compute the 30-bit NAPOT high-bit comparison mask from pmpaddr[29:0].
+// Exported so ingrid_machine_csr can pre-register it on pmpaddr writes.
+pub fn pmp_napot_high_mask30(entry_addr: uint<64>) -> uint<30> {
+    let a: uint<30> = trunc(entry_addr);
+    let a31: uint<31> = zext(a);
+    let a_plus_one: uint<31> = trunc(a31 + 1u31);
+    let x: uint<31> = (a31 ^ 0x7FFFFFFFu31) & a_plus_one;
+    let shifted: uint<32> = zext(x) << 1;
+    let low_mask32: uint<32> = trunc(shifted - 1u32);
+    let low_mask: uint<30> = trunc(low_mask32);
+    low_mask ^ 0x3FFFFFFFu30
+}
+
+fn build_entry(
     cfg: uint<8>,
-    addr: uint<64>,
     entry_addr: uint<64>,
     prev_addr: uint<64>,
+    napot_hm: uint<30>,
     is_m_mode: bool,
     access: PmpAccess,
-) -> (bool, bool) {
-    let mode: uint<2> = cfg_mode(cfg);
-    let matches: bool = match mode {
-        0 => false, // OFF
-        1 => {
-            // TOR: [pmpaddr[i-1] << 2, pmpaddr[i] << 2); entry 0 lower is 0.
-            let lower: uint<64> = prev_addr << 2;
-            let upper: uint<64> = entry_addr << 2;
-            addr >= lower && addr < upper
-        },
-        2 => {
-            // NA4: 4-byte naturally aligned region starting at pmpaddr[i]<<2.
-            let base: uint<64> = entry_addr << 2;
-            let base_end: uint<64> = trunc(base + 4u64);
-            addr >= base && addr < base_end
-        },
-        3 => {
-            // NAPOT: trailing ones k in pmpaddr encode a 2^(k+3)-byte region.
-            // x = single bit at the first zero bit of pmpaddr (or bit 30 when
-            // all 30 address bits are one), so low_mask = (x << 1) - 1 is the
-            // in-region bit mask and all higher address bits must match.
-            let a: uint<64> = entry_addr & 0x3FFFFFFFu64;
-            let a_plus_one: uint<64> = trunc(a + 1u64);
-            let x: uint<64> = (a ^ 0x7FFFFFFFu64) & a_plus_one;
-            let shifted: uint<64> = x << 1;
-            let low_mask: uint<64> = trunc(shifted - 1u64);
-            let high_mask: uint<64> = low_mask ^ 0xFFFFFFFFFFFFFFFFu64;
-            let unit: uint<64> = addr >> 2;
-            ((unit ^ a) & high_mask) == 0u64
-        },
-        _ => false,
-    };
-
+) -> PmpEntryPrecomp {
+    let a: uint<30> = trunc(entry_addr);
+    let prev: uint<30> = trunc(prev_addr);
     let r: bool = (cfg & 0x01u8) != 0u8;
     let w: bool = (cfg & 0x02u8) != 0u8;
     let x: bool = (cfg & 0x04u8) != 0u8;
-    // Reserved R=0, W=1 is normalized so W never grants permission without R.
     let store_perm: bool = w && r;
     let perm: bool = match access {
         PmpAccess::Fetch => x,
@@ -170,43 +163,26 @@ fn pmp_entry(
         PmpAccess::Store => store_perm,
     };
     let locked: bool = cfg_locked(cfg);
-    let allowed: bool = if !matches {
-        false
-    } else if !is_m_mode || locked {
-        perm
-    } else {
-        true
-    };
-    (matches, allowed)
-}
-
-fn pmp_select_first(found: bool, allow: bool, hit: bool, hit_allow: bool) -> (bool, bool) {
-    if found {
-        (true, allow)
-    } else if hit {
-        (true, hit_allow)
-    } else {
-        (false, allow)
+    let allow: bool = if !is_m_mode || locked { perm } else { true };
+    PmpEntryPrecomp {
+        mode: cfg_mode(cfg),
+        addr: a,
+        prev_addr: prev,
+        napot_hm,
+        napot_all32: a == 0x3FFFFFFFu30,
+        allow,
     }
 }
 
-// Byte-level PMP allowance. Because regions are aligned to at least 4 bytes,
-// any address inside one 4-byte granule has the same matching entry and
-// permissions.
-pub fn pmp_byte_allowed(
+fn build_table(
     cfg0: uint<64>,
-    pmpaddr0: uint<64>,
-    pmpaddr1: uint<64>,
-    pmpaddr2: uint<64>,
-    pmpaddr3: uint<64>,
-    pmpaddr4: uint<64>,
-    pmpaddr5: uint<64>,
-    pmpaddr6: uint<64>,
-    pmpaddr7: uint<64>,
-    addr: uint<64>,
+    pmpaddr0: uint<64>, pmpaddr1: uint<64>, pmpaddr2: uint<64>, pmpaddr3: uint<64>,
+    pmpaddr4: uint<64>, pmpaddr5: uint<64>, pmpaddr6: uint<64>, pmpaddr7: uint<64>,
+    hm0: uint<30>, hm1: uint<30>, hm2: uint<30>, hm3: uint<30>,
+    hm4: uint<30>, hm5: uint<30>, hm6: uint<30>, hm7: uint<30>,
     is_m_mode: bool,
     access: PmpAccess,
-) -> bool {
+) -> PmpTable {
     let c0: uint<8> = trunc(cfg0);
     let c1: uint<8> = trunc(cfg0 >> 8);
     let c2: uint<8> = trunc(cfg0 >> 16);
@@ -215,79 +191,144 @@ pub fn pmp_byte_allowed(
     let c5: uint<8> = trunc(cfg0 >> 40);
     let c6: uint<8> = trunc(cfg0 >> 48);
     let c7: uint<8> = trunc(cfg0 >> 56);
+    PmpTable {
+        e0: build_entry(c0, pmpaddr0, 0u64,     hm0, is_m_mode, access),
+        e1: build_entry(c1, pmpaddr1, pmpaddr0, hm1, is_m_mode, access),
+        e2: build_entry(c2, pmpaddr2, pmpaddr1, hm2, is_m_mode, access),
+        e3: build_entry(c3, pmpaddr3, pmpaddr2, hm3, is_m_mode, access),
+        e4: build_entry(c4, pmpaddr4, pmpaddr3, hm4, is_m_mode, access),
+        e5: build_entry(c5, pmpaddr5, pmpaddr4, hm5, is_m_mode, access),
+        e6: build_entry(c6, pmpaddr6, pmpaddr5, hm6, is_m_mode, access),
+        e7: build_entry(c7, pmpaddr7, pmpaddr6, hm7, is_m_mode, access),
+    }
+}
 
-    let (m0, a0) = pmp_entry(c0, addr, pmpaddr0, 0u64, is_m_mode, access);
-    let (m1, a1) = pmp_entry(c1, addr, pmpaddr1, pmpaddr0, is_m_mode, access);
-    let (m2, a2) = pmp_entry(c2, addr, pmpaddr2, pmpaddr1, is_m_mode, access);
-    let (m3, a3) = pmp_entry(c3, addr, pmpaddr3, pmpaddr2, is_m_mode, access);
-    let (m4, a4) = pmp_entry(c4, addr, pmpaddr4, pmpaddr3, is_m_mode, access);
-    let (m5, a5) = pmp_entry(c5, addr, pmpaddr5, pmpaddr4, is_m_mode, access);
-    let (m6, a6) = pmp_entry(c6, addr, pmpaddr6, pmpaddr5, is_m_mode, access);
-    let (m7, a7) = pmp_entry(c7, addr, pmpaddr7, pmpaddr6, is_m_mode, access);
+fn entry_matches_granule(e: PmpEntryPrecomp, g: uint<30>, hi_zero: bool, hi_one: bool) -> bool {
+    match e.mode {
+        0 => false,
+        1 => hi_zero && g >= e.prev_addr && g < e.addr,
+        2 => hi_zero && g == e.addr,
+        3 => (hi_zero && ((g ^ e.addr) & e.napot_hm) == 0u30) || (hi_one && e.napot_all32),
+        _ => false,
+    }
+}
 
-    let (f0, al0) = pmp_select_first(false, false, m0, a0);
-    let (f1, al1) = pmp_select_first(f0, al0, m1, a1);
-    let (f2, al2) = pmp_select_first(f1, al1, m2, a2);
-    let (f3, al3) = pmp_select_first(f2, al2, m3, a3);
-    let (f4, al4) = pmp_select_first(f3, al3, m4, a4);
-    let (f5, al5) = pmp_select_first(f4, al4, m5, a5);
-    let (f6, al6) = pmp_select_first(f5, al5, m6, a6);
-    let (found, allow) = pmp_select_first(f6, al6, m7, a7);
+// Balanced 2:1 priority reduction node: left (lower index) wins over right.
+fn prio_merge(m_lo: bool, a_lo: bool, m_hi: bool, a_hi: bool) -> (bool, bool) {
+    (m_lo || m_hi, if m_lo { a_lo } else { a_hi })
+}
+
+fn pmp_granule_allowed_raw(table: PmpTable, g: uint<30>, hi_zero: bool, hi_one: bool, is_m_mode: bool) -> bool {
+    let m0 = entry_matches_granule(table.e0, g, hi_zero, hi_one);
+    let m1 = entry_matches_granule(table.e1, g, hi_zero, hi_one);
+    let m2 = entry_matches_granule(table.e2, g, hi_zero, hi_one);
+    let m3 = entry_matches_granule(table.e3, g, hi_zero, hi_one);
+    let m4 = entry_matches_granule(table.e4, g, hi_zero, hi_one);
+    let m5 = entry_matches_granule(table.e5, g, hi_zero, hi_one);
+    let m6 = entry_matches_granule(table.e6, g, hi_zero, hi_one);
+    let m7 = entry_matches_granule(table.e7, g, hi_zero, hi_one);
+
+    // 3-level balanced binary priority tree (replaces 8-deep serial chain).
+    let (m01, a01) = prio_merge(m0, table.e0.allow, m1, table.e1.allow);
+    let (m23, a23) = prio_merge(m2, table.e2.allow, m3, table.e3.allow);
+    let (m45, a45) = prio_merge(m4, table.e4.allow, m5, table.e5.allow);
+    let (m67, a67) = prio_merge(m6, table.e6.allow, m7, table.e7.allow);
+    let (m03, a03) = prio_merge(m01, a01, m23, a23);
+    let (m47, a47) = prio_merge(m45, a45, m67, a67);
+    let (found, allow) = prio_merge(m03, a03, m47, a47);
     if found { allow } else { is_m_mode }
 }
 
-// Full-byte-span PMP check for a naturally aligned or misaligned access of
-// 1..8 bytes. With 4-byte minimum granularity the span covers at most three
-// 4-byte granules; checking the first, optional middle, and last granule
-// covers every accessed byte.
-pub fn pmp_access_allowed(
+fn check_span_with_table(
+    table: PmpTable,
+    addr: uint<64>,
+    access_size: uint<4>,
+    is_m_mode: bool,
+) -> bool {
+    if access_size == 0u4 || access_size > 8u4 {
+        false
+    } else {
+        let offset: uint<2> = trunc(addr);
+        let offset4: uint<4> = zext(offset);
+        let span_end: uint<5> = offset4 + access_size;
+        let needs_g1: bool = span_end > 4u5;
+        let needs_g2: bool = span_end > 8u5;
+
+        // 30-bit granule arithmetic (avoids 64-bit adders for g0+1 / g0+2).
+        let hi: uint<32> = trunc(addr >> 32);
+        let hi0_zero: bool = hi == 0u32;
+        let hi0_one: bool = hi == 1u32;
+        let hi0_max: bool = hi == 0xFFFFFFFFu32;
+        let g0: uint<30> = trunc(addr >> 2);
+        let g0_31: uint<31> = zext(g0);
+        let g1_31: uint<31> = trunc(g0_31 + 1u31);
+        let g2_31: uint<31> = trunc(g0_31 + 2u31);
+        let g1: uint<30> = trunc(g1_31);
+        let g2: uint<30> = trunc(g2_31);
+        let g1_carry: bool = (g1_31 >> 30) != 0u31;
+        let g2_carry: bool = (g2_31 >> 30) != 0u31;
+
+        // Exact 64-bit wrap semantics for g0+1 and g0+2:
+        //   no carry -> same upper 32 bits as g0;
+        //   carry    -> upper 32 bits increment by 1 (0 -> 1, 0xFFFF_FFFF -> 0).
+        let hi1_zero: bool = if g1_carry { hi0_max } else { hi0_zero };
+        let hi1_one: bool = if g1_carry { hi0_zero } else { hi0_one };
+        let hi2_zero: bool = if g2_carry { hi0_max } else { hi0_zero };
+        let hi2_one: bool = if g2_carry { hi0_zero } else { hi0_one };
+
+        let g0_ok = pmp_granule_allowed_raw(table, g0, hi0_zero, hi0_one, is_m_mode);
+        let g1_ok = if needs_g1 { pmp_granule_allowed_raw(table, g1, hi1_zero, hi1_one, is_m_mode) } else { true };
+        let g2_ok = if needs_g2 { pmp_granule_allowed_raw(table, g2, hi2_zero, hi2_one, is_m_mode) } else { true };
+        g0_ok && g1_ok && g2_ok
+    }
+}
+
+// Fast production entry point using NAPOT masks pre-registered in ingrid_machine_csr.
+pub fn pmp_access_allowed_precomp(
     cfg0: uint<64>,
-    pmpaddr0: uint<64>,
-    pmpaddr1: uint<64>,
-    pmpaddr2: uint<64>,
-    pmpaddr3: uint<64>,
-    pmpaddr4: uint<64>,
-    pmpaddr5: uint<64>,
-    pmpaddr6: uint<64>,
-    pmpaddr7: uint<64>,
+    pmpaddr0: uint<64>, pmpaddr1: uint<64>, pmpaddr2: uint<64>, pmpaddr3: uint<64>,
+    pmpaddr4: uint<64>, pmpaddr5: uint<64>, pmpaddr6: uint<64>, pmpaddr7: uint<64>,
+    hm0: uint<30>, hm1: uint<30>, hm2: uint<30>, hm3: uint<30>,
+    hm4: uint<30>, hm5: uint<30>, hm6: uint<30>, hm7: uint<30>,
     addr: uint<64>,
     access_size: uint<4>,
     is_m_mode: bool,
     access: PmpAccess,
 ) -> bool {
-    if access_size == 0u4 || access_size > 8u4 {
-        false
-    } else {
-        let size64: uint<64> = zext(access_size);
-        let span_end_addr: uint<64> = trunc(addr + size64);
-        let last_addr: uint<64> = trunc(span_end_addr - 1u64);
-        let offset: uint<64> = addr & 3u64;
-        let span_end: uint<65> = offset + zext(access_size);
-        let needs_middle: bool = span_end > 4u65;
-        let granule_base: uint<64> = addr & 0xFFFFFFFFFFFFFFFCu64;
-        let middle_addr: uint<64> = trunc(granule_base + 4u64);
+    let table = build_table(
+        cfg0,
+        pmpaddr0, pmpaddr1, pmpaddr2, pmpaddr3,
+        pmpaddr4, pmpaddr5, pmpaddr6, pmpaddr7,
+        hm0, hm1, hm2, hm3, hm4, hm5, hm6, hm7,
+        is_m_mode, access,
+    );
+    check_span_with_table(table, addr, access_size, is_m_mode)
+}
 
-        let first_ok = pmp_byte_allowed(
-            cfg0, pmpaddr0, pmpaddr1, pmpaddr2, pmpaddr3,
-            pmpaddr4, pmpaddr5, pmpaddr6, pmpaddr7,
-            addr, is_m_mode, access,
-        );
-        let last_ok = pmp_byte_allowed(
-            cfg0, pmpaddr0, pmpaddr1, pmpaddr2, pmpaddr3,
-            pmpaddr4, pmpaddr5, pmpaddr6, pmpaddr7,
-            last_addr, is_m_mode, access,
-        );
-        let middle_ok = if needs_middle {
-            pmp_byte_allowed(
-                cfg0, pmpaddr0, pmpaddr1, pmpaddr2, pmpaddr3,
-                pmpaddr4, pmpaddr5, pmpaddr6, pmpaddr7,
-                middle_addr, is_m_mode, access,
-            )
-        } else {
-            true
-        };
-        first_ok && middle_ok && last_ok
-    }
+// Self-contained combinational matcher (unit-test compatibility entry point).
+pub fn pmp_access_allowed(
+    cfg0: uint<64>,
+    pmpaddr0: uint<64>, pmpaddr1: uint<64>, pmpaddr2: uint<64>, pmpaddr3: uint<64>,
+    pmpaddr4: uint<64>, pmpaddr5: uint<64>, pmpaddr6: uint<64>, pmpaddr7: uint<64>,
+    addr: uint<64>,
+    access_size: uint<4>,
+    is_m_mode: bool,
+    access: PmpAccess,
+) -> bool {
+    pmp_access_allowed_precomp(
+        cfg0,
+        pmpaddr0, pmpaddr1, pmpaddr2, pmpaddr3,
+        pmpaddr4, pmpaddr5, pmpaddr6, pmpaddr7,
+        pmp_napot_high_mask30(pmpaddr0),
+        pmp_napot_high_mask30(pmpaddr1),
+        pmp_napot_high_mask30(pmpaddr2),
+        pmp_napot_high_mask30(pmpaddr3),
+        pmp_napot_high_mask30(pmpaddr4),
+        pmp_napot_high_mask30(pmpaddr5),
+        pmp_napot_high_mask30(pmpaddr6),
+        pmp_napot_high_mask30(pmpaddr7),
+        addr, access_size, is_m_mode, access,
+    )
 }
 
 // Flattened unit-test top for the combinational PMP matcher.

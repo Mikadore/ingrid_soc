@@ -1,0 +1,923 @@
+"""Standalone Cocotb bench for the Spade unified cache seam (`ingrid_cache_seam`).
+
+Verifies the pass-through + 64-bit <-> 256-bit little-endian lane adapter
+contract (`src/cache_seam.spade`), including:
+  - synchronous reset defaults and mid-transaction reset recovery;
+  - all 4 64-bit lanes, RV64 byte enables (SB/SH/SW/SD + zero-BE no-op), and
+    64 MiB boundary addresses (`0x000_0000` .. `0x3FF_FFF8`);
+  - 32-byte line alignment (`ddr_address[4:0] == 0`) and strict Avalon-MM
+    command stability across arbitrary `ddr_waitrequest` stalls;
+  - zero-posted-write-buffer ordering (core write retires only after DDR accepts);
+  - both same-cycle (latency 0) and delayed (latency >= 1) `ddr_readdatavalid`;
+  - `drain_req`/`drain_ack` and `inval_req`/`inval_ack` 4-phase handshakes
+    while idle, concurrent (drain priority), and mid-read/mid-write/mid-stall;
+  - `err_protocol` detection for simultaneous `core_read && core_write` and
+    unexpected `ddr_readdatavalid`;
+  - randomized scoreboard stress against a 256-bit byte-addressable reference
+    DDR model.
+
+All functional contract tests here remain valid if a future write-through
+unified cache replaces the pass-through internals behind `ingrid_cache_seam`.
+Cache-storage-specific tests (hit-without-DDR-read, post-invalidate refill,
+dirty write-back on drain) are intentionally deferred until cache storage
+exists and `CAPS.HAS_CACHE_STORAGE == 1`.
+"""
+
+from __future__ import annotations
+
+import random
+from collections import deque
+from dataclasses import dataclass
+from typing import Callable
+
+import cocotb
+from cocotb.clock import Clock
+from cocotb.triggers import RisingEdge, Timer
+
+MAX_U64 = (1 << 64) - 1
+MAX_U26 = (1 << 26) - 1
+ALL_BYTES_32 = 0xFFFFFFFF
+
+
+def start_clock(dut) -> None:
+    """Start a 40 MHz clock accepted by both Verilator and Questa."""
+    cocotb.start_soon(Clock(dut.clk, 25, unit="ns", period_high=13).start())
+
+
+async def settle() -> None:
+    await Timer(1, unit="ns")
+
+
+async def step(dut, cycles: int = 1) -> None:
+    for _ in range(cycles):
+        await RisingEdge(dut.clk)
+        await settle()
+
+
+def drive_idle_inputs(dut) -> None:
+    dut.core_address.value = 0
+    dut.core_read.value = 0
+    dut.core_write.value = 0
+    dut.core_writedata.value = 0
+    dut.core_byteenable.value = 0
+    dut.ddr_waitrequest.value = 0
+    dut.ddr_readdata.value = 0
+    dut.ddr_readdatavalid.value = 0
+    dut.drain_req.value = 0
+    dut.inval_req.value = 0
+
+
+async def reset_dut(dut) -> None:
+    dut.clk.value = 0
+    dut.rst.value = 1
+    drive_idle_inputs(dut)
+    start_clock(dut)
+    await step(dut, 2)
+    dut.rst.value = 0
+    await settle()
+
+
+@dataclass
+class DdrTransaction:
+    kind: str  # "read" or "write"
+    address: int
+    writedata: int
+    byteenable: int
+
+
+class Ddr256SlaveBfm:
+    """256-bit (32-byte line) Avalon-MM DDR slave model with strict protocol monitors."""
+
+    def __init__(
+        self,
+        dut,
+        *,
+        wait_fn: Callable[[str, int], int] | None = None,
+        latency_fn: Callable[[int], int] | None = None,
+        allow_err_protocol: bool = False,
+    ) -> None:
+        self.dut = dut
+        self.wait_fn = wait_fn or (lambda _kind, _addr: 0)
+        self.latency_fn = latency_fn or (lambda _addr: 1)
+        self.allow_err_protocol = allow_err_protocol
+        self.mem: dict[int, bytearray] = {}
+        self.trace: list[DdrTransaction] = []
+        self.read_count = 0
+        self.write_count = 0
+        self._running = False
+        self._task = None
+
+    def read_line_bytes(self, line_addr: int) -> bytearray:
+        assert (line_addr & 0x1F) == 0, f"unaligned line addr {line_addr:#x}"
+        return bytearray(self.mem.get(line_addr, bytearray(32)))
+
+    def read_line_int(self, line_addr: int) -> int:
+        return int.from_bytes(self.read_line_bytes(line_addr), "little")
+
+    def write_line_bytes(self, line_addr: int, data: int, be: int) -> None:
+        assert (line_addr & 0x1F) == 0, f"unaligned line addr {line_addr:#x}"
+        buf = self.mem.setdefault(line_addr, bytearray(32))
+        raw = data.to_bytes(32, "little")
+        for idx in range(32):
+            if (be >> idx) & 1:
+                buf[idx] = raw[idx]
+
+    def read_u64(self, byte_addr: int) -> int:
+        line_addr = byte_addr & ~0x1F
+        lane = (byte_addr >> 3) & 0x3
+        buf = self.read_line_bytes(line_addr)
+        return int.from_bytes(buf[lane * 8 : lane * 8 + 8], "little")
+
+    def seed_u64(self, byte_addr: int, value: int) -> None:
+        line_addr = byte_addr & ~0x1F
+        lane = (byte_addr >> 3) & 0x3
+        buf = self.mem.setdefault(line_addr, bytearray(32))
+        buf[lane * 8 : lane * 8 + 8] = (value & MAX_U64).to_bytes(8, "little")
+
+    def start(self) -> None:
+        assert not self._running
+        self._running = True
+        self._task = cocotb.start_soon(self._run())
+
+    def stop(self) -> None:
+        self._running = False
+        if self._task is not None:
+            self._task.cancel()
+            self._task = None
+
+    async def _run(self) -> None:
+        dut = self.dut
+        stall_remaining: int | None = None
+        stalled_cmd: tuple[int, int, int, int, int] | None = None
+        pending_reads: deque[list[int]] = deque()  # [cycles_until_drive, line_data]
+
+        while self._running:
+            # Sample settled DUT command outputs shortly after the rising edge.
+            await settle()
+
+            rst = int(dut.rst.value)
+            d_read = int(dut.ddr_read.value)
+            d_write = int(dut.ddr_write.value)
+            d_addr = int(dut.ddr_address.value)
+            d_wdata = int(dut.ddr_writedata.value)
+            d_be = int(dut.ddr_byteenable.value)
+            drain_ack = int(dut.drain_ack.value)
+            inval_ack = int(dut.inval_ack.value)
+            core_wrq = int(dut.core_waitrequest.value)
+
+            # Global command/maintenance invariants.
+            assert not (d_read and d_write), "ddr_read and ddr_write asserted together"
+            assert not (drain_ack and inval_ack), "drain_ack and inval_ack asserted together"
+            if drain_ack or inval_ack:
+                assert core_wrq == 1, "core_waitrequest must stay high during maintenance ack"
+                assert d_read == 0 and d_write == 0, "DDR command active during maintenance ack"
+
+            if rst:
+                stall_remaining = None
+                stalled_cmd = None
+                pending_reads.clear()
+                dut.ddr_waitrequest.value = 0
+                dut.ddr_readdatavalid.value = 0
+                dut.ddr_readdata.value = 0
+                await RisingEdge(dut.clk)
+                continue
+
+            # Advance any delayed pending read response.
+            rdv_out = 0
+            rdata_out = 0
+            if pending_reads:
+                pending_reads[0][0] -= 1
+                if pending_reads[0][0] == 0:
+                    _, rdata_out = pending_reads.popleft()
+                    rdv_out = 1
+
+            cmd_active = bool(d_read or d_write)
+            if cmd_active:
+                assert (d_addr & 0x1F) == 0, f"unaligned ddr_address {d_addr:#x}"
+                assert 0 <= d_addr <= MAX_U26
+                if d_read:
+                    assert d_be == ALL_BYTES_32, f"read ddr_byteenable={d_be:#x} != 0xFFFFFFFF"
+                if d_write:
+                    assert d_be != 0, "zero-byteenable write must not reach DDR"
+
+                sig = (d_read, d_write, d_addr, d_wdata, d_be)
+                if stalled_cmd is not None:
+                    assert sig == stalled_cmd, (
+                        f"Avalon-MM stability violation under waitrequest: "
+                        f"prev={stalled_cmd} now={sig}"
+                    )
+                else:
+                    kind = "read" if d_read else "write"
+                    stall_remaining = max(0, int(self.wait_fn(kind, d_addr)))
+
+                assert stall_remaining is not None
+                if stall_remaining > 0:
+                    dut.ddr_waitrequest.value = 1
+                    stalled_cmd = sig
+                    stall_remaining -= 1
+                else:
+                    dut.ddr_waitrequest.value = 0
+                    stalled_cmd = None
+                    stall_remaining = None
+                    if d_write:
+                        assert core_wrq == 1, "zero-posted-buffer violation: write retired early"
+                        self.write_line_bytes(d_addr, d_wdata, d_be)
+                        self.write_count += 1
+                        self.trace.append(DdrTransaction("write", d_addr, d_wdata, d_be))
+                    else:
+                        assert core_wrq == 1, "read accepted on core port before DDR returned"
+                        line_val = self.read_line_int(d_addr)
+                        self.read_count += 1
+                        self.trace.append(DdrTransaction("read", d_addr, 0, d_be))
+                        lat = max(0, int(self.latency_fn(d_addr)))
+                        if lat == 0:
+                            assert rdv_out == 0, "overlapping read response in BFM"
+                            rdv_out = 1
+                            rdata_out = line_val
+                        else:
+                            pending_reads.append([lat, line_val])
+            else:
+                assert stalled_cmd is None, "stalled DDR command dropped before waitrequest=0"
+                dut.ddr_waitrequest.value = 0
+
+            dut.ddr_readdatavalid.value = rdv_out
+            dut.ddr_readdata.value = rdata_out
+            # Sample err_protocol after this cycle's DDR inputs have settled
+            # (matching what edge-triggered logic sees at the upcoming RisingEdge).
+            await settle()
+            if not self.allow_err_protocol:
+                assert int(dut.err_protocol.value) == 0, "unexpected err_protocol pulse"
+            await RisingEdge(dut.clk)
+
+
+async def core_write(
+    dut,
+    address: int,
+    data: int,
+    byteenable: int = 0xFF,
+    *,
+    max_cycles: int = 64,
+    back_to_back: bool = False,
+) -> int:
+    """Issue one 64-bit Avalon-MM write on the core port; return elapsed cycles."""
+    dut.core_address.value = address & MAX_U26
+    dut.core_read.value = 0
+    dut.core_write.value = 1
+    dut.core_writedata.value = data & MAX_U64
+    dut.core_byteenable.value = byteenable & 0xFF
+
+    for cycle in range(1, max_cycles + 1):
+        await Timer(2, unit="ns")
+        assert int(dut.core_readdatavalid.value) == 0, "readdatavalid during write"
+        wrq = int(dut.core_waitrequest.value)
+        await RisingEdge(dut.clk)
+        if wrq == 0:
+            if not back_to_back:
+                dut.core_write.value = 0
+                dut.core_byteenable.value = 0
+            return cycle
+    raise AssertionError(f"core_write timed out at addr={address:#x}")
+
+
+async def core_read(
+    dut,
+    address: int,
+    byteenable: int = 0xFF,
+    *,
+    max_cycles: int = 64,
+    back_to_back: bool = False,
+) -> tuple[int, int]:
+    """Issue one 64-bit Avalon-MM read on the core port; return (data, elapsed cycles)."""
+    dut.core_address.value = address & MAX_U26
+    dut.core_read.value = 1
+    dut.core_write.value = 0
+    dut.core_writedata.value = 0
+    dut.core_byteenable.value = byteenable & 0xFF
+
+    for cycle in range(1, max_cycles + 1):
+        await Timer(2, unit="ns")
+        wrq = int(dut.core_waitrequest.value)
+        rdv = int(dut.core_readdatavalid.value)
+        rdata = int(dut.core_readdata.value) & MAX_U64
+        if wrq == 1:
+            assert rdv == 0, "core_readdatavalid asserted while core_waitrequest=1"
+        else:
+            assert rdv == 1, "expected latency-0 core_readdatavalid with core_waitrequest=0"
+        await RisingEdge(dut.clk)
+        if wrq == 0:
+            if not back_to_back:
+                dut.core_read.value = 0
+                dut.core_byteenable.value = 0
+            return rdata, cycle
+    raise AssertionError(f"core_read timed out at addr={address:#x}")
+
+
+def ref_merge_u64(old: int, new: int, be: int) -> int:
+    out = old
+    for lane_b in range(8):
+        if (be >> lane_b) & 1:
+            mask = 0xFF << (lane_b * 8)
+            out = (out & ~mask) | (new & mask)
+    return out
+
+
+@cocotb.test()
+async def test_reset_defaults_and_reset_recovery(dut):
+    """Reset forces safe defaults even with active inputs, and recovers cleanly mid-op."""
+    dut.clk.value = 0
+    dut.rst.value = 1
+    dut.core_address.value = 0x123456
+    dut.core_read.value = 1
+    dut.core_write.value = 1
+    dut.core_writedata.value = 0xDEADBEEFCAFEBABE
+    dut.core_byteenable.value = 0xFF
+    dut.ddr_waitrequest.value = 0
+    dut.ddr_readdata.value = (1 << 256) - 1
+    dut.ddr_readdatavalid.value = 1
+    dut.drain_req.value = 1
+    dut.inval_req.value = 1
+    start_clock(dut)
+    await step(dut, 2)
+
+    assert int(dut.core_waitrequest.value) == 1
+    assert int(dut.core_readdatavalid.value) == 0
+    assert int(dut.core_readdata.value) == 0
+    assert int(dut.ddr_read.value) == 0
+    assert int(dut.ddr_write.value) == 0
+    assert int(dut.ddr_address.value) == 0
+    assert int(dut.ddr_writedata.value) == 0
+    assert int(dut.ddr_byteenable.value) == 0
+    assert int(dut.drain_ack.value) == 0
+    assert int(dut.inval_ack.value) == 0
+    assert int(dut.busy.value) == 0
+    assert int(dut.err_protocol.value) == 0
+
+    drive_idle_inputs(dut)
+    dut.rst.value = 0
+    await settle()
+    assert int(dut.core_waitrequest.value) == 1
+    assert int(dut.busy.value) == 0
+    assert int(dut.err_protocol.value) == 0
+
+    # Start a write stalled on DDR, then assert synchronous rst mid-stall.
+    dut.core_address.value = 0x000040
+    dut.core_write.value = 1
+    dut.core_writedata.value = 0x1122334455667788
+    dut.core_byteenable.value = 0xFF
+    dut.ddr_waitrequest.value = 1
+    await step(dut, 1)  # Idle -> IssueWrite
+    assert int(dut.ddr_write.value) == 1
+    assert int(dut.busy.value) == 1
+
+    dut.rst.value = 1
+    await settle()
+    assert int(dut.ddr_write.value) == 0
+    assert int(dut.core_waitrequest.value) == 1
+    assert int(dut.busy.value) == 0
+    await step(dut, 1)
+
+    drive_idle_inputs(dut)
+    dut.rst.value = 0
+    await step(dut, 1)
+    assert int(dut.ddr_write.value) == 0
+    assert int(dut.busy.value) == 0
+
+    # Verify normal read/write works cleanly after mid-flight reset.
+    bfm = Ddr256SlaveBfm(dut, wait_fn=lambda *_: 1, latency_fn=lambda *_: 2)
+    bfm.start()
+    try:
+        await core_write(dut, 0x000040, 0x0102030405060708, 0xFF)
+        got, _ = await core_read(dut, 0x000040)
+        assert got == 0x0102030405060708
+    finally:
+        bfm.stop()
+
+
+@cocotb.test()
+async def test_all_lanes_byteenables_boundaries_and_zero_be(dut):
+    """Verify all 4 64-bit lanes, SB/SH/SW/SD byte enables, 64 MiB boundaries, and BE=0."""
+    await reset_dut(dut)
+    bfm = Ddr256SlaveBfm(dut, wait_fn=lambda *_: 0, latency_fn=lambda *_: 1)
+    bfm.start()
+    try:
+        # Seed a full 32-byte line at base 0x000_0000 and at top 64 MiB line 0x3FF_FFE0.
+        for line_base in (0x0000000, 0x0001020, 0x3FFFFE0):
+            expected = [
+                0xA000_0000_0000_0000 | (line_base << 4) | lane
+                for lane in range(4)
+            ]
+            for lane in range(4):
+                addr = line_base + lane * 8
+                await core_write(dut, addr, expected[lane], 0xFF)
+                tx = bfm.trace[-1]
+                assert tx.kind == "write"
+                assert tx.address == line_base
+                assert tx.byteenable == (0xFF << (lane * 8))
+                assert tx.writedata == (expected[lane] << (lane * 64))
+
+            # Verify all 4 lanes read back independently without cross-lane corruption.
+            for lane in range(4):
+                got, _ = await core_read(dut, line_base + lane * 8)
+                assert got == expected[lane]
+
+            # Exercise SB (8 positions), SH (4 positions), SW (2 positions), SD
+            # across all 4 lanes, plus non-zero addr[2:0] ignored by line/lane decode.
+            patterns = [
+                (0x01, 0x0000_0000_0000_00B0, 0),
+                (0x02, 0x0000_0000_0000_B100, 1),
+                (0x04, 0x0000_0000_00B2_0000, 2),
+                (0x08, 0x0000_0000_B300_0000, 3),
+                (0x10, 0x0000_00B4_0000_0000, 4),
+                (0x20, 0x0000_B500_0000_0000, 5),
+                (0x40, 0x00B6_0000_0000_0000, 6),
+                (0x80, 0xB700_0000_0000_0000, 7),
+                (0x03, 0x0000_0000_0000_C1C0, 0),
+                (0x0C, 0x0000_0000_C3C2_0000, 2),
+                (0x30, 0x0000_C5C4_0000_0000, 4),
+                (0xC0, 0xC7C6_0000_0000_0000, 6),
+                (0x0F, 0x0000_0000_D3D2_D1D0, 0),
+                (0xF0, 0xD7D6_D5D4_0000_0000, 4),
+                (0xFF, 0xE7E6_E5E4_E3E2_E1E0 ^ (lane_salt := (line_base & 0xFF)), 0),
+            ]
+            for lane in range(4):
+                for be, wdata, sub_offset in patterns:
+                    wval = (wdata ^ (lane << 56)) & MAX_U64
+                    addr = line_base + lane * 8 + sub_offset
+                    await core_write(dut, addr, wval, be)
+                    tx = bfm.trace[-1]
+                    assert tx.address == line_base
+                    assert tx.byteenable == (be << (lane * 8))
+                    assert tx.writedata == (wval << (lane * 64))
+                    expected[lane] = ref_merge_u64(expected[lane], wval, be)
+                for check_lane in range(4):
+                    got, _ = await core_read(dut, line_base + check_lane * 8)
+                    assert got == expected[check_lane]
+
+        # Zero-byteenable write must complete locally with ZERO DDR writes issued.
+        writes_before = bfm.write_count
+        await core_write(dut, 0x0000008, 0xFFFFFFFFFFFFFFFF, byteenable=0x00)
+        assert bfm.write_count == writes_before
+        got, _ = await core_read(dut, 0x0000008)
+        assert got == bfm.read_u64(0x0000008)
+    finally:
+        bfm.stop()
+
+
+@cocotb.test()
+async def test_read_latency_zero_and_delayed_responses(dut):
+    """Both same-edge (latency 0) and delayed (latency 1..10) DDR reads work across all lanes."""
+    await reset_dut(dut)
+    latencies = [0, 0, 1, 2, 5, 10]
+    lat_idx = 0
+
+    def next_lat(_addr: int) -> int:
+        nonlocal lat_idx
+        val = latencies[lat_idx % len(latencies)]
+        lat_idx += 1
+        return val
+
+    bfm = Ddr256SlaveBfm(dut, wait_fn=lambda _k, a: (a >> 5) % 3, latency_fn=next_lat)
+    bfm.start()
+    try:
+        for line_i in range(6):
+            base = line_i * 32
+            for lane in range(4):
+                bfm.seed_u64(base + lane * 8, 0x55AA_0000_0000_0000 | (line_i << 16) | lane)
+        for line_i in range(6):
+            base = line_i * 32
+            for lane in range(4):
+                got, _ = await core_read(dut, base + lane * 8, byteenable=0x0F)
+                expected = 0x55AA_0000_0000_0000 | (line_i << 16) | lane
+                assert got == expected, f"line={line_i} lane={lane} got={got:#x} exp={expected:#x}"
+    finally:
+        bfm.stop()
+
+
+@cocotb.test()
+async def test_backpressure_and_zero_posted_write_buffer(dut):
+    """DDR waitrequest stalls keep DDR outputs bit-stable and never retire core writes early."""
+    await reset_dut(dut)
+
+    # Direct cycle-exact check of write backpressure (12 stall cycles).
+    dut.core_address.value = 0x000128  # line 0x120, lane 1
+    dut.core_write.value = 1
+    dut.core_writedata.value = 0xCAFEBABE_12345678
+    dut.core_byteenable.value = 0x5A
+    dut.ddr_waitrequest.value = 1
+
+    await step(dut, 1)  # Idle -> IssueWrite
+    expected_wdata = 0xCAFEBABE_12345678 << 64
+    expected_be = 0x5A << 8
+
+    for stall_cycle in range(12):
+        assert int(dut.ddr_write.value) == 1
+        assert int(dut.ddr_read.value) == 0
+        assert int(dut.ddr_address.value) == 0x000120
+        assert int(dut.ddr_writedata.value) == expected_wdata
+        assert int(dut.ddr_byteenable.value) == expected_be
+        assert int(dut.core_waitrequest.value) == 1, f"retired early on stall {stall_cycle}"
+        assert int(dut.busy.value) == 1
+        assert int(dut.err_protocol.value) == 0
+        await step(dut, 1)
+
+    # Release ddr_waitrequest: DDR accepts on this rising edge; core still sees waitrequest=1
+    # during IssueWrite and only gets core_waitrequest=0 on the following WriteAck cycle.
+    dut.ddr_waitrequest.value = 0
+    await settle()
+    assert int(dut.core_waitrequest.value) == 1, "combinational path from ddr_waitrequest!"
+    await step(dut, 1)  # IssueWrite -> WriteAck
+
+    assert int(dut.ddr_write.value) == 0
+    assert int(dut.core_waitrequest.value) == 0
+    assert int(dut.core_readdatavalid.value) == 0
+    assert int(dut.busy.value) == 1
+    await step(dut, 1)  # WriteAck -> Idle
+
+    dut.core_write.value = 0
+    await settle()
+    assert int(dut.core_waitrequest.value) == 1
+    assert int(dut.busy.value) == 0
+
+
+@cocotb.test()
+async def test_drain_and_inval_idle_priority_and_mid_transaction(dut):
+    """Maintenance handshakes work while idle, prioritize drain, and complete mid-flight ops."""
+    await reset_dut(dut)
+
+    # 1. Idle drain 4-phase handshake.
+    dut.drain_req.value = 1
+    await step(dut, 1)
+    assert int(dut.drain_ack.value) == 1
+    assert int(dut.inval_ack.value) == 0
+    assert int(dut.core_waitrequest.value) == 1
+    assert int(dut.busy.value) == 1
+    await step(dut, 2)
+    assert int(dut.drain_ack.value) == 1
+    dut.drain_req.value = 0
+    await step(dut, 1)
+    assert int(dut.drain_ack.value) == 0
+    assert int(dut.busy.value) == 0
+
+    # 2. Simultaneous drain_req + inval_req while idle -> drain wins, then inval runs next.
+    dut.drain_req.value = 1
+    dut.inval_req.value = 1
+    await step(dut, 1)
+    assert int(dut.drain_ack.value) == 1
+    assert int(dut.inval_ack.value) == 0
+    dut.drain_req.value = 0
+    await step(dut, 1)  # DrainAck -> Idle (clean 1-cycle gap)
+    assert int(dut.drain_ack.value) == 0
+    assert int(dut.inval_ack.value) == 0
+    assert int(dut.core_waitrequest.value) == 1
+    await step(dut, 1)  # Idle -> InvalAck
+    assert int(dut.inval_ack.value) == 1
+    assert int(dut.drain_ack.value) == 0
+    assert int(dut.core_waitrequest.value) == 1
+    dut.inval_req.value = 0
+    await step(dut, 1)
+    assert int(dut.inval_ack.value) == 0
+    assert int(dut.busy.value) == 0
+
+    # 3. Drain asserted MID-WRITE during DDR backpressure; next core command stalls until drain ends.
+    dut.core_address.value = 0x000210  # line 0x200, lane 2
+    dut.core_write.value = 1
+    dut.core_writedata.value = 0x1111_2222_3333_4444
+    dut.core_byteenable.value = 0xFF
+    dut.ddr_waitrequest.value = 1
+    await step(dut, 1)  # Idle -> IssueWrite
+    assert int(dut.ddr_write.value) == 1
+
+    dut.drain_req.value = 1
+    await step(dut, 2)  # Still stalled on DDR: drain_ack must stay 0!
+    assert int(dut.drain_ack.value) == 0
+    assert int(dut.ddr_write.value) == 1
+    assert int(dut.ddr_address.value) == 0x000200
+
+    dut.ddr_waitrequest.value = 0
+    await step(dut, 1)  # IssueWrite -> WriteAck
+    assert int(dut.core_waitrequest.value) == 0
+    assert int(dut.drain_ack.value) == 0
+    assert int(dut.ddr_write.value) == 0
+    await step(dut, 1)  # WriteAck -> DrainAck (directly, blocking back-to-back core cmds!)
+
+    # Keep driving a new back-to-back core write while drain_req is high.
+    dut.core_address.value = 0x000218
+    dut.core_writedata.value = 0x9999_8888_7777_6666
+    await settle()
+    assert int(dut.drain_ack.value) == 1
+    assert int(dut.core_waitrequest.value) == 1
+    assert int(dut.ddr_write.value) == 0
+    await step(dut, 2)
+    assert int(dut.drain_ack.value) == 1
+    assert int(dut.ddr_write.value) == 0
+
+    # Drop drain_req -> returns to Idle, then picks up the waiting back-to-back core write!
+    dut.drain_req.value = 0
+    await step(dut, 1)  # DrainAck -> Idle
+    assert int(dut.drain_ack.value) == 0
+    await step(dut, 1)  # Idle -> IssueWrite (for 0x218, lane 3)
+    assert int(dut.ddr_write.value) == 1
+    assert int(dut.ddr_address.value) == 0x000200
+    assert int(dut.ddr_byteenable.value) == (0xFF << 24)
+    await step(dut, 1)  # IssueWrite -> WriteAck
+    assert int(dut.core_waitrequest.value) == 0
+    await step(dut, 1)  # WriteAck -> Idle
+    dut.core_write.value = 0
+
+    # 4. Inval asserted MID-READ during WaitRead -> read data returns cleanly, then inval_ack!
+    dut.core_address.value = 0x000318  # line 0x300, lane 3
+    dut.core_read.value = 1
+    dut.core_byteenable.value = 0xFF
+    dut.ddr_waitrequest.value = 0
+    dut.ddr_readdatavalid.value = 0
+    await step(dut, 1)  # Idle -> IssueRead
+    assert int(dut.ddr_read.value) == 1
+    await step(dut, 1)  # IssueRead -> WaitRead
+    assert int(dut.ddr_read.value) == 0
+
+    dut.inval_req.value = 1
+    await step(dut, 2)  # Waiting for DDR read data: inval_ack must remain 0!
+    assert int(dut.inval_ack.value) == 0
+    assert int(dut.core_readdatavalid.value) == 0
+
+    dut.ddr_readdata.value = 0xABCD_EF01_2345_6789 << 192
+    dut.ddr_readdatavalid.value = 1
+    await step(dut, 1)  # WaitRead -> ReadAckRespond
+    dut.ddr_readdatavalid.value = 0
+    await settle()
+    assert int(dut.core_waitrequest.value) == 0
+    assert int(dut.core_readdatavalid.value) == 1
+    assert int(dut.core_readdata.value) == 0xABCD_EF01_2345_6789
+    assert int(dut.inval_ack.value) == 0
+
+    await step(dut, 1)  # ReadAckRespond -> InvalAck
+    dut.core_read.value = 0
+    await settle()
+    assert int(dut.inval_ack.value) == 1
+    assert int(dut.core_waitrequest.value) == 1
+    assert int(dut.core_readdatavalid.value) == 0
+
+    dut.inval_req.value = 0
+    await step(dut, 1)
+    assert int(dut.inval_ack.value) == 0
+    assert int(dut.busy.value) == 0
+
+
+@cocotb.test()
+async def test_protocol_error_detection(dut):
+    """Illegal core_read&&core_write and spurious ddr_readdatavalid pulse err_protocol."""
+    await reset_dut(dut)
+
+    # 1. Simultaneous core_read && core_write in Idle.
+    dut.core_address.value = 0x000000
+    dut.core_read.value = 1
+    dut.core_write.value = 1
+    dut.core_byteenable.value = 0xFF
+    await settle()
+    assert int(dut.err_protocol.value) == 1
+    assert int(dut.core_waitrequest.value) == 1
+    await step(dut, 1)
+    assert int(dut.ddr_read.value) == 0
+    assert int(dut.ddr_write.value) == 0
+    dut.core_read.value = 0
+    dut.core_write.value = 0
+    await settle()
+    assert int(dut.err_protocol.value) == 0
+
+    # 2. Spurious ddr_readdatavalid in Idle.
+    dut.ddr_readdatavalid.value = 1
+    await settle()
+    assert int(dut.err_protocol.value) == 1
+    await step(dut, 1)
+    dut.ddr_readdatavalid.value = 0
+    await settle()
+    assert int(dut.err_protocol.value) == 0
+
+    # 3. Spurious ddr_readdatavalid during IssueWrite (write still finishes cleanly).
+    dut.core_address.value = 0x000020
+    dut.core_write.value = 1
+    dut.core_writedata.value = 0x1234
+    dut.core_byteenable.value = 0xFF
+    dut.ddr_waitrequest.value = 1
+    await step(dut, 1)  # Idle -> IssueWrite
+    dut.ddr_readdatavalid.value = 1
+    await settle()
+    assert int(dut.err_protocol.value) == 1
+    await step(dut, 1)
+    dut.ddr_readdatavalid.value = 0
+    dut.ddr_waitrequest.value = 0
+    await step(dut, 1)  # IssueWrite -> WriteAck
+    assert int(dut.core_waitrequest.value) == 0
+    assert int(dut.err_protocol.value) == 0
+    await step(dut, 1)  # WriteAck -> Idle
+    dut.core_write.value = 0
+
+    # 4. Spurious ddr_readdatavalid during stalled IssueRead (ddr_waitrequest=1)
+    # must pulse err_protocol and NOT prematurely exit IssueRead or latch bad data.
+    dut.core_address.value = 0x000020
+    dut.core_read.value = 1
+    dut.core_byteenable.value = 0xFF
+    dut.ddr_waitrequest.value = 1
+    await step(dut, 1)  # Idle -> IssueRead
+    dut.ddr_readdata.value = 0xBAD0_BAD0_BAD0_BAD0
+    dut.ddr_readdatavalid.value = 1
+    await settle()
+    assert int(dut.err_protocol.value) == 1
+    await step(dut, 1)
+    assert int(dut.ddr_read.value) == 1, "prematurely exited IssueRead on spurious rdv"
+    assert int(dut.core_readdatavalid.value) == 0
+
+    # Now accept the real latency-0 response with good data.
+    dut.ddr_waitrequest.value = 0
+    dut.ddr_readdata.value = 0x600D_F00D_1234_5678
+    dut.ddr_readdatavalid.value = 1
+    await settle()
+    assert int(dut.err_protocol.value) == 0
+    await step(dut, 1)  # IssueRead -> ReadAckRespond
+    dut.ddr_readdatavalid.value = 0
+    await settle()
+    assert int(dut.core_waitrequest.value) == 0
+    assert int(dut.core_readdatavalid.value) == 1
+    assert int(dut.core_readdata.value) == 0x600D_F00D_1234_5678
+    await step(dut, 1)  # ReadAckRespond -> Idle
+    dut.core_read.value = 0
+
+    # 5. Spurious ddr_readdatavalid during DrainAck.
+    dut.drain_req.value = 1
+    await step(dut, 1)
+    dut.ddr_readdatavalid.value = 1
+    await settle()
+    assert int(dut.err_protocol.value) == 1
+    assert int(dut.drain_ack.value) == 1
+    dut.ddr_readdatavalid.value = 0
+    dut.drain_req.value = 0
+    await step(dut, 1)
+    assert int(dut.err_protocol.value) == 0
+    assert int(dut.drain_ack.value) == 0
+
+
+@cocotb.test()
+async def test_randomized_scoreboard_with_backpressure_and_maintenance(dut):
+    """250 randomized back-to-back ops + random stalls, latencies, and maintenance."""
+    await reset_dut(dut)
+    rng = random.Random(0x2026CA5E)
+    bfm = Ddr256SlaveBfm(
+        dut,
+        wait_fn=lambda _kind, _addr: rng.randint(0, 6),
+        latency_fn=lambda _addr: rng.randint(0, 5),
+    )
+    bfm.start()
+
+    # Pool of 16 lines including bottom (0x0) and top (0x3FF_FFE0) of 64 MiB window.
+    line_pool = [
+        0x0000000,
+        0x0000020,
+        0x0000040,
+        0x0000FC0,
+        0x0001000,
+        0x0002000,
+        0x0003000,
+        0x0004000,
+        0x0005000,
+        0x0006000,
+        0x0007000,
+        0x0100000,
+        0x1234560,
+        0x2AAAAC0,
+        0x3FFFFC0,
+        0x3FFFFE0,
+    ]
+    rv64_be_pool = [
+        0x00,  # zero-BE no-op
+        0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80,  # SB
+        0x03, 0x0C, 0x30, 0xC0,  # SH
+        0x0F, 0xF0,  # SW
+        0xFF, 0xFF, 0xFF,  # SD (weighted higher)
+    ]
+
+    ref_mem: dict[int, int] = {}
+    for line in line_pool:
+        for lane in range(4):
+            addr = line + lane * 8
+            val = rng.getrandbits(64)
+            ref_mem[addr] = val
+            bfm.seed_u64(addr, val)
+
+    async def pulse_maintenance(kind: str) -> None:
+        req = dut.drain_req if kind == "drain" else dut.inval_req
+        ack = dut.drain_ack if kind == "drain" else dut.inval_ack
+        req.value = 1
+        for _ in range(40):
+            await Timer(2, unit="ns")
+            if int(ack.value) == 1:
+                break
+            await RisingEdge(dut.clk)
+        else:
+            raise AssertionError(f"{kind}_ack timed out")
+        await RisingEdge(dut.clk)
+        req.value = 0
+        for _ in range(10):
+            await Timer(2, unit="ns")
+            if int(ack.value) == 0:
+                return
+            await RisingEdge(dut.clk)
+        raise AssertionError(f"{kind}_ack failed to deassert")
+
+    try:
+        for op_idx in range(250):
+            line = rng.choice(line_pool)
+            lane = rng.randint(0, 3)
+            aligned_addr = line + lane * 8
+            # Occasionally pass non-zero addr[2:0] to verify masking.
+            cmd_addr = aligned_addr + (rng.randint(0, 7) if rng.random() < 0.2 else 0)
+            # Occasionally launch a concurrent maintenance request mid-transaction!
+            maint_task = None
+            if rng.random() < 0.12:
+                maint_kind = "drain" if rng.random() < 0.5 else "inval"
+
+                async def delayed_maint(k: str = maint_kind, delay: int = rng.randint(0, 3)):
+                    for _ in range(delay):
+                        await RisingEdge(dut.clk)
+                    await pulse_maintenance(k)
+
+                maint_task = cocotb.start_soon(delayed_maint())
+
+            # Do not leave a stale command asserted while awaiting post-op maintenance.
+            keep_b2b = (maint_task is None) and (rng.random() < 0.65)
+
+            if rng.random() < 0.5:
+                be = rng.choice(rv64_be_pool)
+                wdata = rng.getrandbits(64)
+                writes_before = bfm.write_count
+                await core_write(
+                    dut,
+                    cmd_addr,
+                    wdata,
+                    be,
+                    max_cycles=128,
+                    back_to_back=keep_b2b,
+                )
+                if be == 0:
+                    assert bfm.write_count == writes_before
+                else:
+                    assert bfm.write_count == writes_before + 1
+                    ref_mem[aligned_addr] = ref_merge_u64(ref_mem[aligned_addr], wdata, be)
+            else:
+                be = rng.choice([0x01, 0x0F, 0xF0, 0xFF])
+                got, _ = await core_read(
+                    dut,
+                    cmd_addr,
+                    be,
+                    max_cycles=128,
+                    back_to_back=keep_b2b,
+                )
+                assert got == ref_mem[aligned_addr], (
+                    f"op {op_idx}: addr={aligned_addr:#x} got={got:#x} exp={ref_mem[aligned_addr]:#x}"
+                )
+
+            if maint_task is not None:
+                await maint_task
+
+        # Clear core signals and do a final full-memory verification sweep.
+        dut.core_read.value = 0
+        dut.core_write.value = 0
+        await step(dut, 1)
+        for addr, expected in ref_mem.items():
+            assert bfm.read_u64(addr) == expected
+            got, _ = await core_read(dut, addr, 0xFF)
+            assert got == expected
+    finally:
+        bfm.stop()
+
+
+# ===========================================================================
+# Future cache-storage contract tests (intentionally skipped while the seam
+# is an honest pass-through with `CAPS.HAS_CACHE_STORAGE == 0`).
+#
+# When a real write-through unified cache replaces the internals of
+# `src/cache_seam.spade` and sets `CAPS.HAS_CACHE_STORAGE = 1`, enable these
+# tests alongside the 7 pass-through/interface contract tests above.
+# ===========================================================================
+@cocotb.test(skip=True)
+async def test_future_cache_read_hit_avoids_ddr_traffic(dut):
+    """FUTURE (requires HAS_CACHE_STORAGE=1): second read to a cached 32B line
+    must hit locally with zero additional DDR reads (`bfm.read_count` unchanged)
+    and serve all 4 64-bit lanes of the fetched line."""
+    raise NotImplementedError("Enable once cache storage is implemented")
+
+
+@cocotb.test(skip=True)
+async def test_future_cache_invalidate_forces_refill(dut):
+    """FUTURE (requires HAS_CACHE_STORAGE=1): after `inval_req/ack`, a
+    subsequent read to a previously cached line must miss and observe updated
+    backing DDR data (e.g. written by HPS)."""
+    raise NotImplementedError("Enable once cache storage is implemented")
+
+
+@cocotb.test(skip=True)
+async def test_future_cache_write_through_coherence(dut):
+    """FUTURE (requires HAS_CACHE_STORAGE=1): a write to a cached line must
+    propagate to DDR before `core_waitrequest` deasserts (no hidden posted write
+    buffer) AND update or invalidate the cached copy so subsequent reads see the
+    merged bytes without stale data."""
+    raise NotImplementedError("Enable once cache storage is implemented")

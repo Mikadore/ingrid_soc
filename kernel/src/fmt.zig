@@ -138,7 +138,7 @@ test "formatBootBanner renders expected valid and invalid banners" {
     };
     const valid = formatBootBanner(&buf, rec, 50_000_000);
     try std.testing.expectEqualStrings(
-        "INGRID KERNEL M2\r\nseq=1 entry=0x8000 len=1234 clk=50000000\r\n",
+        "INGRID KERNEL M2\r\nseq=1 entry=0x80000000 len=1234 clk=50000000\r\n",
         valid,
     );
 
@@ -155,15 +155,16 @@ test "formatMemorySummary renders heap, stack, ipc, and guard status" {
         .boot = .{ .base = platform.boot_base, .size = platform.boot_size },
         .handoff = .{ .base = platform.handoff.base, .size = platform.handoff.size },
         .result = .{ .base = platform.result.base, .size = platform.result.size },
+        .m2s_events = .{ .base = platform.m2s_events.base, .size = platform.m2s_events.size },
         .ipc = .{ .base = platform.ipc.base, .size = platform.ipc.size },
-        .image = .{ .base = platform.payload_base, .size = 0x1000 },
-        .heap = .{ .base = 0x9000, .size = 0x14FC0 },
-        .stack_guard = .{ .base = 0x1DFC0, .size = 64 },
-        .stack = .{ .base = 0x1E000, .size = 8192 },
+        .image = .{ .base = platform.payload_base, .size = 0x8000 },
+        .heap = .{ .base = 0x8000_8000, .size = 0x03FF_5FC0 },
+        .stack_guard = .{ .base = 0x83FF_DFC0, .size = 64 },
+        .stack = .{ .base = 0x83FF_E000, .size = 8192 },
     };
     const line = formatMemorySummary(&buf, layout, true);
     try std.testing.expectEqualStrings(
-        "heap=0x9000..0x1dfc0 stack=0x1e000..0x20000 ipc=0x5000..0x8000 guard=ok\r\n",
+        "heap=0x80008000..0x83ffdfc0 stack=0x83ffe000..0x84000000 ipc=0x5000..0x8000 guard=ok\r\n",
         line,
     );
 }
