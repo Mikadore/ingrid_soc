@@ -275,22 +275,6 @@ records**. For current behavior, always consult the living docs under
   aligned ALU/Zbb loops (`2.33×`), `16.85 MiB/s` 16 KiB DDR3 read (`2.44×`),
   and `2.21×` end-to-end 32×256 B pipeline speedup
   ([34-l1-cache-v0-board-results](experiments/34-l1-cache-v0-board-results.md)).
-- **No-op hint extensions (`Zihintntl`, `Zicbop`, `Zihintpause`) (2026-12-30):**
-  Decoded exact `Zihintpause` `PAUSE` (`0x0100000F`) in `src/decode.spade` as a
-  non-ordering ALU NOP (`InstructionKind::Alu`, `AluOp::ADD`, `0 + 0 -> x0`,
-  `writes_rd = false`) so spinlocks never assert `order_req` or trigger the
-  5-slave low-bus + 8-bank SDRAM ordering barrier, while preserving full
-  ordering `Fence` semantics on all other `MISC-MEM` `funct3 = 000` encodings.
-  Verified and advertised `Zihintntl` (`ntl.{p1,pall,s1,all}` and 16-bit `Zca`
-  `c.ntl.{p1,pall,s1,all}` via `src/decompress.spade`), `Zicbop`
-  (`prefetch.{i,r,w}` with zero bus accesses and zero traps on unmapped,
-  high-64-bit, MMIO, or PMP-denied addresses across M/S/U modes), and
-  `Zihintpause` across `sim/ref/reference.py`, `sw/tools/check_rv64i.py`,
-  `sim/test/test_ingrid_spade_hints.py` (including QEMU differential checks),
-  `sim/test/test_spade_decode.py`, `sim/test/test_spade_decompress.py`, and
-  `sim/test/test_ingrid_ddr_wrapper.py`. Verified in Verilator cocotb, pytest,
-  Rust host tests, and Sphinx docs (no Quartus compile or board run in this
-  unit slice).
 
 ### Phase 12 — Standalone RV64 Sv39 MMU Unit (`src/mmu.spade`) (2026-12-30)
 - **Standalone Sv39 + Bare MMU (`src/mmu.spade`, `sim/test/test_spade_mmu.py`):**
@@ -333,6 +317,27 @@ records**. For current behavior, always consult the living docs under
   `binv`/`binvi`, `bset`/`bseti`) sharing the 64-bit right shifter with `ror`.
   `Zbc` (`clmul*`) and non-matching neighboring encodings continue to trap
   Illegal Instruction (cause 2).
+- **No-op hint extensions (`Zihintntl`, `Zicbop`, `Zihintpause`):**
+  Decoded exact `Zihintpause` `PAUSE` (`0x0100000F`) in `src/decode.spade` as a
+  non-ordering ALU NOP (`InstructionKind::Alu`, `AluOp::ADD`, `0 + 0 -> x0`,
+  `writes_rd = false`) so spinlocks never assert `order_req` or trigger the
+  5-slave low-bus + 8-bank SDRAM ordering barrier, while preserving full
+  ordering `Fence` semantics on all other `MISC-MEM` `funct3 = 000` encodings.
+  Verified and advertised `Zihintntl` (`ntl.{p1,pall,s1,all}` and 16-bit `Zca`
+  `c.ntl.{p1,pall,s1,all}` via `src/decompress.spade`), `Zicbop`
+  (`prefetch.{i,r,w}` with zero bus accesses and zero traps on unmapped,
+  high-64-bit, MMIO, or PMP-denied addresses across M/S/U modes), and
+  `Zihintpause`.
+- **`Zifencei` (`FENCE.I` v2.0) & RV64 `Zcb` (v1.0):**
+  Implemented `FENCE.I` (`InstructionKind::FenceI`, `imm12`/`rs1`/`rd` ignored,
+  legal in M/S/U modes, clears `Zalrsc` reservation) wired through a dedicated
+  `fence_i_req` sideband port to `ingrid_spade_core_wrapper` so every `FENCE.I`
+  executes the five low-bus write-commit barriers, Cyclone V DDR dirty-bank
+  drain, and 1-cycle `ingrid_cache_l1_v0` invalidation (`inval_req`/`inval_ack`)
+  for coherent self-modifying code across both BRAM and DDR3. Added all 12 RV64
+  `Zcb` compressed instructions (`c.lbu`, `c.lhu`, `c.lh`, `c.sb`, `c.sh`,
+  `c.mul`, `c.zext.b`, `c.sext.b`, `c.zext.h`, `c.sext.h`, `c.zext.w` →
+  `ADD.UW` via `Zba`, `c.not`) inside `src/decompress.spade`.
 
 ---
 

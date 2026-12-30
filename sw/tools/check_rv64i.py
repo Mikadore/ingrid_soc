@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """check_rv64i.py -- audit a linked Ingrid firmware ELF against the core ISA.
 
-The Ingrid core implements RV64I with 32-bit instruction encodings plus the
-documented M-mode Zicsr/MRET/WFI subset (docs/18, docs/19 section 5). It does
-not implement M, A, F, D, C or FENCE.I. RV32 smoke firmware must likewise stay
-in the 32-bit base subset (no compressed instructions).
+The Ingrid core implements RV64I + Zifencei (`FENCE.I`) with 32-bit
+instruction encodings plus the documented Zicsr/Zicntr/MRET/SRET/WFI subset,
+and in the full `rv64imac_zbb` profile also RV64M, RV64A (`Zaamo`+`Zalrsc`),
+RV64C (`Zca`+`Zcb`), and RV64 `Zbb`. It does not implement F, D, V, or
+`SFENCE.VMA`. RV32 smoke firmware must stay in the 32-bit base subset (no
+compressed instructions).
 
 This checker decodes every 4-byte instruction word in every executable ELF
 section with the same opcode/funct rules as src/decode.spade, rejects
@@ -77,16 +79,16 @@ SUPPORTED_CSRS = frozenset(
 # Rust lld emitted explicit `$xrv64i...` mapping symbols; Zig emits plain `$x`.
 # Accept plain `$x` and the documented ISA-profile mapping symbol names only.
 RV64I_MAPPING_SYMBOL = re.compile(
-    r"^\$xrv(?:32|64)i[0-9]+p[0-9]+(?:_(?:zihintntl|zicbop|zihintpause)[0-9]+p[0-9]+)*$"
+    r"^\$xrv(?:32|64)i[0-9]+p[0-9]+(?:_(?:zicsr|zifencei|zihintntl|zicbop|zihintpause)[0-9]+p[0-9]+)*$"
 )
 RV64IM_MAPPING_SYMBOL = re.compile(
-    r"^\$xrv64i[0-9]+p[0-9]+(?:_(?:m|zicsr|zicntr|zicbom|zihintntl|zicbop|zihintpause)[0-9]+p[0-9]+)*$"
+    r"^\$xrv64i[0-9]+p[0-9]+(?:_(?:m|zicsr|zicntr|zifencei|zicbom|zihintntl|zicbop|zihintpause)[0-9]+p[0-9]+)*$"
 )
 RV64IMAC_ZBB_MAPPING_SYMBOL = re.compile(
-    r"^\$xrv64i[0-9]+p[0-9]+(?:_(?:m|a|c|zicsr|zicntr|zicbom|zaamo|zalrsc|zca|zbb|zmmul|zihintntl|zicbop|zihintpause)[0-9]+p[0-9]+)*$"
+    r"^\$xrv64i[0-9]+p[0-9]+(?:_(?:m|a|c|zicsr|zicntr|zifencei|zicbom|zaamo|zalrsc|zca|zcb|zbb|zmmul|zihintntl|zicbop|zihintpause)[0-9]+p[0-9]+)*$"
 )
 RV64IMAC_ZBA_ZBB_ZBS_MAPPING_SYMBOL = re.compile(
-    r"^\$xrv64i[0-9]+p[0-9]+(?:_(?:m|a|c|b|zicsr|zicntr|zicbom|zaamo|zalrsc|zca|zba|zbb|zbs|zmmul|zihintntl|zicbop|zihintpause)[0-9]+p[0-9]+)*$"
+    r"^\$xrv64i[0-9]+p[0-9]+(?:_(?:m|a|c|b|zicsr|zicntr|zifencei|zicbom|zaamo|zalrsc|zca|zcb|zba|zbb|zbs|zmmul|zihintntl|zicbop|zihintpause)[0-9]+p[0-9]+)*$"
 )
 
 HELLO_BASE = 0x80000000
@@ -99,11 +101,13 @@ class UnsupportedInstruction(ValueError):
 
 
 def decode_compressed_instruction(half: int) -> str:
-    """Return the mnemonic for an Ingrid-supported 16-bit RV64C (`Zca`) instruction.
+    """Return the mnemonic for an Ingrid-supported 16-bit RV64C (`Zca`+`Zcb`) instruction.
 
-    Accepts RV64 integer compressed instructions (`Zca`) including standard
-    architectural HINTs; rejects `0x0000`, `C.FLD*`/`C.FSD*` (no F/D), and all
-    reserved encodings.
+    Accepts RV64 integer compressed instructions (`Zca`) plus RV64 `Zcb`
+    additional compressed instructions (`c.lbu`, `c.lhu`, `c.lh`, `c.sb`,
+    `c.sh`, `c.mul`, `c.zext.b`, `c.sext.b`, `c.zext.h`, `c.sext.h`,
+    `c.zext.w`, `c.not`) and standard architectural HINTs; rejects `0x0000`,
+    `C.FLD*`/`C.FSD*` (no F/D), and all reserved encodings.
     """
     half &= 0xFFFF
     op = half & 0x3
@@ -122,6 +126,20 @@ def decode_compressed_instruction(half: int) -> str:
             return "c.lw"
         if funct3 == 3:
             return "c.ld"
+        if funct3 == 4:
+            sub = (half >> 10) & 0x7
+            b6 = (half >> 6) & 1
+            if sub == 0:
+                return "c.lbu"
+            if sub == 1:
+                return "c.lh" if b6 else "c.lhu"
+            if sub == 2:
+                return "c.sb"
+            if sub == 3:
+                if b6 == 0:
+                    return "c.sh"
+                raise UnsupportedInstruction(f"reserved Q0 Zcb encoding {half:#06x}")
+            raise UnsupportedInstruction(f"reserved Q0 Zcb encoding {half:#06x}")
         if funct3 == 6:
             return "c.sw"
         if funct3 == 7:
@@ -163,6 +181,20 @@ def decode_compressed_instruction(half: int) -> str:
             }
             if (bit12, funct2) in alu_map:
                 return alu_map[(bit12, funct2)]
+            if bit12 == 1 and funct2 == 2:
+                return "c.mul"
+            if bit12 == 1 and funct2 == 3:
+                unary_map = {
+                    0: "c.zext.b",
+                    1: "c.sext.b",
+                    2: "c.zext.h",
+                    3: "c.sext.h",
+                    4: "c.zext.w",
+                    5: "c.not",
+                }
+                sub3 = (half >> 2) & 0x7
+                if sub3 in unary_map:
+                    return unary_map[sub3]
             raise UnsupportedInstruction(f"reserved Q1 ALU compressed encoding {half:#06x}")
         if funct3 == 5:
             return "c.j"
@@ -428,7 +460,7 @@ def _op(
         if funct3 == 0:
             return "fence"
         if funct3 == 1:
-            raise UnsupportedInstruction("FENCE.I is not implemented")
+            return "fence.i"
         if funct3 == 2:
             rd = (word >> 7) & 0x1F
             if rd != 0:
@@ -690,6 +722,18 @@ def _check_ddr_sign_extension(
                             "(compile with -mcmodel=medium)"
                         )
                     if funct3 in (2, 3):
+                        sext_regs.pop(rd_c, None)
+                elif op == 0 and funct3 == 4:  # Zcb c.lbu/lhu/lh/sb/sh
+                    rs1_c = 8 + ((half >> 7) & 0x7)
+                    rd_c = 8 + ((half >> 2) & 0x7)
+                    if rs1_c in sext_regs:
+                        lui_pc, imm20 = sext_regs[rs1_c]
+                        errors.append(
+                            f"instruction at {pc:#x} uses sign-extended DDR base "
+                            f"x{rs1_c} from `lui x{rs1_c}, {imm20:#x}` at {lui_pc:#x} "
+                            "(compile with -mcmodel=medium)"
+                        )
+                    if ((half >> 10) & 0x7) in (0, 1):
                         sext_regs.pop(rd_c, None)
                 elif op == 0 and funct3 == 0:  # c.addi4spn
                     sext_regs.pop(8 + ((half >> 2) & 0x7), None)
@@ -1287,22 +1331,22 @@ def audit_elf(
         ]
     if isa == "rv64imac_zba_zbb_zbs":
         isa_label = (
-            "RV64IMAC + Zba + Zbb + Zbs + Zicntr + Zihintntl + Zicbop + Zihintpause + "
-            "documented Zicsr/MRET/SRET/WFI subset"
+            "RV64IMAC + Zba + Zbb + Zbs + Zcb + Zifencei + Zicntr + Zicbom + "
+            "Zihintntl + Zicbop + Zihintpause + documented Zicsr/MRET/SRET/WFI subset"
         )
     elif isa == "rv64imac_zbb":
         isa_label = (
-            "RV64IMAC + Zbb + Zicntr + Zihintntl + Zicbop + Zihintpause + "
-            "documented Zicsr/MRET/SRET/WFI subset"
+            "RV64IMAC + Zbb + Zcb + Zifencei + Zicntr + Zicbom + "
+            "Zihintntl + Zicbop + Zihintpause + documented Zicsr/MRET/SRET/WFI subset"
         )
     elif allow_m:
         isa_label = (
-            "RV64IM + Zihintntl + Zicbop + Zihintpause + "
+            "RV64IM + Zifencei + Zicbom + Zihintntl + Zicbop + Zihintpause + "
             "documented Zicsr/MRET/SRET/WFI subset"
         )
     else:
         isa_label = (
-            "RV32/RV64 base + Zihintntl + Zicbop + Zihintpause + "
+            "RV32/RV64 base + Zifencei + Zicbom + Zihintntl + Zicbop + Zihintpause + "
             "documented Zicsr/MRET/SRET/WFI subset"
         )
     lines += [

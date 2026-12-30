@@ -47,7 +47,7 @@ Out of scope (must stay explicit): write-back / set-associative caches
 (`ingrid_cache_l1_v0` is a 16 KiB direct-mapped write-through unified L1 cache
 with `HAS_CACHE_STORAGE = 1`, `HAS_WRITEBACK = 0`; see
 [DDR3 & L1 Cache](ddr3-and-l1-cache.md)),
-`FENCE.I`, virtual memory / MMU, DMA / hardware copy engines, SD-card or
+virtual memory / MMU, DMA / hardware copy engines, SD-card or
 board programming as a build side effect, and Rust-controlled FPGA programming
 (live board runs configure the FPGA explicitly over JTAG or U-Boot `boot.scr`;
 warm core restart resets only the soft-core subsystem inside an
@@ -415,11 +415,12 @@ entry or claims that the bootloader resumed. Other payloads must either
 service the combined external IRQ sources themselves or keep `mie.MEIE`
 disabled.
 
-### 6.5 Visibility/ordering contract (DDR3 + uncached BRAM, no `FENCE.I`)
+### 6.5 Visibility/ordering contract (DDR3 + uncached BRAM + `FENCE.I`)
 
-- The core does not implement `FENCE.I` (`Zifencei`); `ingrid_cache_l1_v0` is a
-  16 KiB direct-mapped write-through unified L1 cache (`HAS_CACHE_STORAGE = 1`,
-  `HAS_WRITEBACK = 0`).
+- The core implements `Zifencei` (`FENCE.I`, executing the 5 low-bus barriers,
+  DDR dirty-bank drain, and 1-cycle `ingrid_cache_l1_v0` invalidation);
+  `ingrid_cache_l1_v0` is a 16 KiB direct-mapped write-through unified L1 cache
+  (`HAS_CACHE_STORAGE = 1`, `HAS_WRITEBACK = 0`).
 - **HPS → Core staging visibility:** HPS writes the payload into the 64 MiB
   DDR3 carveout (`ingrid-ddr`, `UIO_MEM_PHYS` noncached mapping + `dmb sy`),
   reads it back to verify SDRAM commitment, writes the mailbox staging fields

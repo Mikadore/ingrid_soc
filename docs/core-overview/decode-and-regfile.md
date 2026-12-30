@@ -2,13 +2,13 @@
 
 **Sources:** `src/decompress.spade`, `src/decode.spade`, `src/bitmanip.spade`, `src/regfile.spade`, `src/common.spade`
 
-Fetched instructions pass through the combinational RV64C (`Zca`) decompressor (`src/decompress.spade`) before decoding in `src/decode.spade` (`RawInstruction = uint<32>`). The architectural register file provides synchronous single-port writeback and three asynchronous read ports (two architectural operands plus one live debug observer).
+Fetched instructions pass through the combinational RV64C (`Zca` + `Zcb`) decompressor (`src/decompress.spade`) before decoding in `src/decode.spade` (`RawInstruction = uint<32>`). The architectural register file provides synchronous single-port writeback and three asynchronous read ports (two architectural operands plus one live debug observer).
 
 ---
 
 ## 1. Supported ISA Matrix (`src/decompress.spade`, `src/decode.spade`)
 
-The core implements **RV64I**, **RV64M**, **RV64A (`Zaamo` + `Zalrsc`, single-hart RAM-only)**, **RV64C (`Zca`)**, **RV64 `Zba` + `Zbb` + `Zbs`**, **`Zicsr`**, **`Zicntr`**, **`Zicbom` (v1.0)**, **`Zihintntl`**, **`Zicbop`**, **`Zihintpause`**, `FENCE`, `ECALL`, `EBREAK`, `MRET`, `SRET`, and `WFI` (`misa = 0x8000_0000_0014_1105`). Every encoding not listed below decodes to `InstructionKind::Illegal` and raises an illegal-instruction trap (cause 2, `tval = zext(raw16)` for compressed illegals or `zext(raw32)` for 32-bit illegals).
+The core implements **RV64I**, **RV64M**, **RV64A (`Zaamo` + `Zalrsc`, single-hart RAM-only)**, **RV64C (`Zca` + `Zcb`)**, **RV64 `Zba` + `Zbb` + `Zbs`**, **`Zicsr`**, **`Zicntr`**, **`Zifencei` (`FENCE.I`)**, **`Zicbom` (v1.0)**, **`Zihintntl`**, **`Zicbop`**, **`Zihintpause`**, `FENCE`, `ECALL`, `EBREAK`, `MRET`, `SRET`, and `WFI` (`misa = 0x8000_0000_0014_1105`). Every encoding not listed below decodes to `InstructionKind::Illegal` and raises an illegal-instruction trap (cause 2, `tval = zext(raw16)` for compressed illegals or `zext(raw32)` for 32-bit illegals).
 
 ### Base Integer RV64I
 
@@ -29,6 +29,7 @@ The core implements **RV64I**, **RV64M**, **RV64A (`Zaamo` + `Zalrsc`, single-ha
 | `0b1100111` (`JALR`) | I | `000` | — | `JALR` | `JumpRegister` | `AluOp::ADD` (`A = RS1`, `B = i_imm`) |
 | `0b0001111` (`MISC-MEM`) | I | `000` | exact `0x0100000F` | `PAUSE` (`Zihintpause`) | `Alu` | Non-ordering ALU NOP (`0 + 0 -> x0`, no `order_req`) |
 | `0b0001111` (`MISC-MEM`) | I | `000` | other `fm`/`pred`/`succ`/`rs1`/`rd` | `FENCE` | `Fence` | Waits for the platform ordering barrier (`order_req`) |
+| `0b0001111` (`MISC-MEM`) | I | `001` | — | `FENCE.I` (`Zifencei` v2.0) | `FenceI` | Waits for platform barrier + 1-cycle L1 `inval_all`, clears `Zalrsc` reservation (`imm12`/`rs1`/`rd` ignored; legal in M/S/U) |
 | `0b0001111` (`MISC-MEM`) | I (`rd = 0`) | `010` | `imm[11:0] = 0x000 / 0x001 / 0x002` | `CBO.INVAL`, `CBO.CLEAN`, `CBO.FLUSH` | `Cbo` | `CboOp::{Inval, Clean, Flush}` (Zicbom v1.0; 32 B block `rs1 & ~31`) |
 
 ### RV64M Multiply and Divide
@@ -65,13 +66,13 @@ The core implements **RV64I**, **RV64M**, **RV64A (`Zaamo` + `Zalrsc`, single-ha
 | `110` | `csr = instr[31:20]`, `zimm = instr[19:15]`, `rd` | `CSRRSI` | `System` | `SystemOp::CsrReadSetImmediate` |
 | `111` | `csr = instr[31:20]`, `zimm = instr[19:15]`, `rd` | `CSRRCI` | `System` | `SystemOp::CsrReadClearImmediate` |
 
-### RV64C (`Zca`) Compressed Instructions (`src/decompress.spade`)
+### RV64C (`Zca` + `Zcb`) Compressed Instructions (`src/decompress.spade`)
 
 16-bit instructions (`raw16[1:0] != 2'b11`) expand combinationally into standard
-32-bit RV64I instructions with `length_bytes = 2` (IALIGN = 16):
+32-bit RV64IM/`Zba`/`Zbb` instructions with `length_bytes = 2` (IALIGN = 16):
 
-- **Quadrant 0 (`00`):** `C.ADDI4SPN` (`nzuimm != 0`), `C.LW`, `C.LD`, `C.SW`, `C.SD`. (`0x0000`, `C.FLD`, `C.FSD`, and reserved encodings trap Illegal.)
-- **Quadrant 1 (`01`):** `C.NOP`, `C.ADDI`, `C.ADDIW` (`rd != 0`), `C.LI`, `C.ADDI16SP`/`C.LUI` (`nzimm != 0`), `C.SRLI`, `C.SRAI`, `C.ANDI`, `C.SUB`, `C.XOR`, `C.OR`, `C.AND`, `C.SUBW`, `C.ADDW`, `C.J`, `C.BEQZ`, `C.BNEZ`. Standard spec HINTs expand to `NOP` (`addi x0, x0, 0`).
+- **Quadrant 0 (`00`):** `C.ADDI4SPN` (`nzuimm != 0`), `C.LW`, `C.LD`, `C.SW`, `C.SD`, plus **`Zcb`** byte/halfword accesses (`funct3 = 100`): `C.LBU` (`uimm[1:0]={b5,b6}`), `C.LHU` (`b6=0`, `uimm={b5,0}`), `C.LH` (`b6=1`, `uimm={b5,0}`), `C.SB` (`uimm[1:0]={b5,b6}`), `C.SH` (`b6=0`, `uimm={b5,0}`). (`0x0000`, `C.FLD`, `C.FSD`, `[12:10]=011, b6=1`, and `[12:10]=1xx` trap Illegal.)
+- **Quadrant 1 (`01`):** `C.NOP`, `C.ADDI`, `C.ADDIW` (`rd != 0`), `C.LI`, `C.ADDI16SP`/`C.LUI` (`nzimm != 0`), `C.SRLI`, `C.SRAI`, `C.ANDI`, `C.SUB`, `C.XOR`, `C.OR`, `C.AND`, `C.SUBW`, `C.ADDW`, `C.J`, `C.BEQZ`, `C.BNEZ`, plus **`Zcb`** (`funct3 = 100, [12:10] = 111`): `C.MUL` (`[6:5]=10` → `MUL rd', rd', rs2'`), `C.ZEXT.B` (`[4:2]=000` → `ANDI rd', rd', 255`), `C.SEXT.B` (`001` → `SEXT.B`), `C.ZEXT.H` (`010` → RV64 `ZEXT.H`), `C.SEXT.H` (`011` → `SEXT.H`), `C.ZEXT.W` (`100` → `ADD.UW rd', rd', x0`, executed via `Zba`), and `C.NOT` (`101` → `XORI rd', rd', -1`). (`[4:2] = 110/111` trap Illegal; standard spec HINTs expand to `NOP`.)
 - **Quadrant 2 (`10`):** `C.SLLI`, `C.LWSP` (`rd != 0`), `C.LDSP` (`rd != 0`), `C.JR` (`rs1 != 0`), `C.MV`, `C.EBREAK`, `C.JALR`, `C.ADD` (with `rd = 0, rs2 != 0` HINTs including `Zihintntl` `C.NTL.{P1,PALL,S1,ALL}` expanding to `NOP`), `C.SWSP`, `C.SDSP`. (`C.FLDSP`/`C.FSDSP` and reserved encodings trap Illegal.)
 
 ### No-Op Hint Extensions (`Zihintntl`, `Zicbop`, `Zihintpause`)
@@ -118,7 +119,7 @@ Evaluated combinationally in `Compute` (`InstructionKind::BitManip`) on register
 An instruction decodes to `InstructionKind::Illegal` whenever:
 
 - **Unsupported extensions:** any floating-point (`F`/`D`, including `C.FLD*`/`C.FSD*`), vector (`V`), `Zabha`, `Zacas`, `Zbc` (`CLMUL*`), or custom opcode is encountered.
-- **`MISC-MEM` with unsupported `funct3` or CBO fields:** `FENCE.I` (`funct3 = 001`), `funct3 >= 011`, `CBO.ZERO` (`Zicboz`, `funct3 = 010`, `imm[11:0] = 0x004`), reserved `funct3 = 010` `imm[11:0]` values, and any `CBO.*` with `rd != 0` decode as `Illegal`.
+- **`MISC-MEM` with unsupported `funct3` or CBO fields:** `funct3 >= 011`, `CBO.ZERO` (`Zicboz`, `funct3 = 010`, `imm[11:0] = 0x004`), reserved `funct3 = 010` `imm[11:0]` values, and any `CBO.*` with `rd != 0` decode as `Illegal`.
 - **`JALR` with `funct3 != 000`** or **`BRANCH` with `funct3 = 010`/`011`** or **`LOAD` with `funct3 = 111`** or **`STORE` with `funct3 >= 100`**.
 - **Reserved `OP-32` M encodings:** `opcode = 0b0111011`, `funct7 = 0000001`, and `funct3` in `{001, 010, 011}` are explicitly rejected.
 - **Invalid shift / bitmanip / AMO encodings:** `ZEXT.H` with `rs2 != 0`, RV32 `REV8`/`ZEXT.H`, non-matching `Zba`/`Zbs` `funct7`/`funct6`/`funct3` neighbors, `LR` with `rs2 != 0`, AMO with `funct3` not in `{010, 011}`, or invalid shift `funct6`/`funct7`.
@@ -149,7 +150,7 @@ All standard RISC-V immediates are sign-extended to 64 bits (`uint<64>`), except
 - **`alu_a`:** `AluASource::PC` for `AUIPC`, `BRANCH`, and `JAL`; `AluASource::RS1` for all other instructions.
 - **`alu_b`:** `AluBSource::IMM` for `OP-IMM`, `OP-IMM-32`, `LOAD`, `STORE`, `BRANCH`, `JAL`, `JALR`, `LUI`, and `AUIPC`; `AluBSource::RS2` for register-register `OP` / `OP-32` (including RV64M).
 - **`LUI` trick:** for `LUI` (`0b0110111`), the decoder forces `decoded.rs1 = 0` so `regfile` reads `x0 = 0`, letting `ingrid_alu` compute `0 + u_imm` using `AluOp::ADD`.
-- **`DecodedInstruction` & `InstructionKind` note:** `InstructionKind` in `src/decode.spade` starts with a placeholder variant `InstructionKind` at index 0 followed by `Illegal` (1), `Alu` (2), `Load` (3), `Store` (4), `Branch` (5), `Jump` (6), `JumpRegister` (7), `Fence` (8), `System` (9), `Multiply` (10), `Divide` (11), `BitManip` (12), `Atomic` (13), and `Cbo` (14). These indices are pinned by `sim/test/test_spade_decode.py` against `ingrid_spade_decode_dut`.
+- **`DecodedInstruction` & `InstructionKind` note:** `InstructionKind` in `src/decode.spade` starts with a placeholder variant `InstructionKind` at index 0 followed by `Illegal` (1), `Alu` (2), `Load` (3), `Store` (4), `Branch` (5), `Jump` (6), `JumpRegister` (7), `Fence` (8), `System` (9), `Multiply` (10), `Divide` (11), `BitManip` (12), `Atomic` (13), `Cbo` (14), and `FenceI` (15). These indices are pinned by `sim/test/test_spade_decode.py` against `ingrid_spade_decode_dut`.
 
 ---
 

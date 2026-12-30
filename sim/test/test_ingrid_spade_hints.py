@@ -464,8 +464,8 @@ async def zihintpause_never_asserts_order_req_while_fence_does(dut):
         ZIHINTPAUSE_ENCODING,  # 0 barriers
         ZIHINTPAUSE_ENCODING,  # 0 barriers
         *fence_neighbors,      # 7 barriers!
-        0x0000100F,            # fence.i -> illegal trap 1 (0 barriers)
-        0x0100100F,            # funct3=1 with pred=1 -> illegal trap 2 (0 barriers)
+        0x0000300F,            # reserved MISC-MEM funct3=3 -> illegal trap 1 (0 barriers)
+        0x0100300F,            # funct3=3 with pred=1 -> illegal trap 2 (0 barriers)
         ZIHINTPAUSE_ENCODING,  # 0 barriers
         mailbox_store(),
     ]

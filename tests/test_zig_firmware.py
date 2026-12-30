@@ -128,6 +128,8 @@ class TestIngridIsaWhitelist:
             (0x10200073, "sret"),
             (0x10500073, "wfi"),
             (0x0000000F, "fence"),
+            (0x0000100F, "fence.i"),
+            (0xFFF1908F, "fence.i"),
             # Zicbom v1.0 (`cbo.inval`, `cbo.clean`, `cbo.flush`, rd=0).
             (0x0005200F, "cbo.inval"),
             (0x0015200F, "cbo.clean"),
@@ -172,8 +174,8 @@ class TestIngridIsaWhitelist:
             0x0000002F,
             # F/D floating-point opcode.
             0x00000053,
-            # FENCE.I (funct3=1 on MISC-MEM) is explicitly not implemented.
-            0x0000100F,
+            # Reserved MISC-MEM funct3=3 (only FENCE=0, FENCE.I=1, and Zicbom CBO=2 are supported).
+            0x0000300F,
             # Zicboz (`cbo.zero`, imm12=0x004), reserved CBO imm12, and rd!=0 CBO are rejected.
             0x0045200F,
             0x0035200F,
@@ -823,8 +825,9 @@ class TestStandaloneZigKernel:
         with pytest.raises(UnsupportedInstruction):
             decode_instruction(word, allow_m=False)
 
-    def test_rv64im_profile_still_rejects_a_c_f_d_and_fence_i(self) -> None:
-        for word in (0x00000001, 0x0000002F, 0x00000053, 0x0000100F):
+    def test_rv64im_profile_accepts_fence_i_and_rejects_a_c_f_d_and_reserved_misc_mem(self) -> None:
+        assert decode_instruction(0x0000100F, allow_m=True) == "fence.i"
+        for word in (0x00000001, 0x0000002F, 0x00000053, 0x0000200F):
             with pytest.raises(UnsupportedInstruction):
                 decode_instruction(word, allow_m=True)
 
@@ -1100,6 +1103,19 @@ class TestStep2IsaExtensionsAudit:
             (0x952E, "c.add"),
             (0xC006, "c.swsp"),
             (0xE006, "c.sdsp"),
+            # RV64 Zcb (all 12 instructions)
+            (0x8004, "c.lbu"),
+            (0x8488, "c.lhu"),
+            (0x84C8, "c.lh"),
+            (0x896C, "c.sb"),
+            (0x8D0C, "c.sh"),
+            (0x9C45, "c.mul"),
+            (0x9C61, "c.zext.b"),
+            (0x9C65, "c.sext.b"),
+            (0x9C69, "c.zext.h"),
+            (0x9C6D, "c.sext.h"),
+            (0x9C71, "c.zext.w"),
+            (0x9C75, "c.not"),
         ],
     )
     def test_rv64c_zca_compressed_instructions_accepted(
@@ -1117,8 +1133,10 @@ class TestStep2IsaExtensionsAudit:
             0x2005,  # Reserved C.ADDIW rd=0
             0x6501,  # Reserved C.LUI nzimm=0
             0x6101,  # Reserved C.ADDI16SP nzimm=0
-            0x9C45,  # Reserved Q1 ALU funct2=2
-            0x9C65,  # Reserved Q1 ALU funct2=3
+            0x8C40,  # Reserved Zcb Q0 f3=4 sub=3 b6=1
+            0x9000,  # Reserved Zcb Q0 f3=4 sub=4
+            0x9C79,  # Reserved Zcb Q1 unary sub3=6
+            0x9C7D,  # Reserved Zcb Q1 unary sub3=7
             0x2502,  # C.FLDSP (FP rejected)
             0xA502,  # C.FSDSP (FP rejected)
             0x4002,  # Reserved C.LWSP rd=0

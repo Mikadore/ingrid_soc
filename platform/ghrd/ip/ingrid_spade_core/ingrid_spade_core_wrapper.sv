@@ -21,6 +21,9 @@
 //          whenever `dirty_bank_mask != 0`.
 //        - FENCE and both sides of each RAM atomic request five low-bus
 //          readback barriers followed by the same dirty-bank DDR drain.
+//        - FENCE.I (Zifencei) requests those five low-bus readback barriers
+//          and dirty-bank DDR drain followed by `cache.inval` (1-cycle L1
+//          valid-bit clear) before acknowledging the core.
 //   3. Dual-clock `ingrid_cache_ctrl` maintenance conduit (`DRAIN`,
 //      `DRAIN_FORCE`, `INVAL_ALL`) serviced cleanly in both `C_HELD` and `C_RUN`.
 //   4. Repeatable HPS-requested warm core restart:
@@ -164,6 +167,7 @@ module ingrid_spade_core_wrapper (
 
     shim_state_t shim_state;
     op_owner_t   op_owner;
+    logic        core_order_inval_q;
     logic        maint_from_held;
     logic        maint_is_inval;
     logic        drain_force_q;
@@ -213,6 +217,7 @@ module ingrid_spade_core_wrapper (
     logic        core_avm_readdatavalid;
     logic [31:0] core_amo_addr;
     logic        core_order_req;
+    logic        core_fence_i_req;
     wire         core_order_ack = (shim_state == C_CORE_ORDER_ACK);
     logic        core_cbo_req;
     logic [1:0]  core_cbo_op;
@@ -445,6 +450,7 @@ module ingrid_spade_core_wrapper (
 
             shim_state         <= C_HELD;
             op_owner           <= OWNER_NONE;
+            core_order_inval_q <= 1'b0;
             maint_from_held    <= 1'b0;
             maint_is_inval     <= 1'b0;
             drain_force_q      <= 1'b0;
@@ -517,6 +523,7 @@ module ingrid_spade_core_wrapper (
                     cache_inval_line_req_q <= 1'b0;
                     maint_ack_q            <= 1'b0;
                     op_owner             <= OWNER_NONE;
+                    core_order_inval_q   <= 1'b0;
 
                     if (restart_req_sync) begin
                         op_owner    <= OWNER_RESTART;
@@ -544,6 +551,7 @@ module ingrid_spade_core_wrapper (
 
                 C_RUN: begin
                     op_owner             <= OWNER_NONE;
+                    core_order_inval_q     <= 1'b0;
                     ddr_wrapper_own_q      <= 1'b0;
                     cache_drain_req_q      <= 1'b0;
                     cache_inval_req_q      <= 1'b0;
@@ -587,12 +595,15 @@ module ingrid_spade_core_wrapper (
                         end
                     end else if (core_order_req) begin
                         // The core is quiescent while requesting an ISA ordering
-                        // barrier. Complete all posted low-bus writes, then all
-                        // dirty DDR banks before acknowledging it.
-                        op_owner   <= OWNER_CORE;
-                        bus_gated  <= 1'b1;
-                        barrier_idx <= 3'd0;
-                        shim_state <= C_BARRIER_ISSUE;
+                        // barrier (`FENCE`, atomic, or `FENCE.I`). Complete all
+                        // posted low-bus writes, then all dirty DDR banks, and
+                        // (for `FENCE.I`, qualified by `core_fence_i_req`)
+                        // invalidate L1 before acknowledging it.
+                        op_owner           <= OWNER_CORE;
+                        core_order_inval_q <= core_fence_i_req;
+                        bus_gated          <= 1'b1;
+                        barrier_idx        <= 3'd0;
+                        shim_state         <= C_BARRIER_ISSUE;
                     end else if (core_cbo_req) begin
                         // Zicbom (v1.0) cache-block management (core_cbo_op:
                         // 1=inval, 2=clean, 3=flush; address pre-validated RAM).
@@ -737,7 +748,14 @@ module ingrid_spade_core_wrapper (
                                     maint_ack_q <= 1'b1;
                                     shim_state  <= C_MAINT_ACK;
                                 end
-                                OWNER_CORE: shim_state <= C_CORE_ORDER_ACK;
+                                OWNER_CORE: begin
+                                    if (core_order_inval_q) begin
+                                        cache_inval_req_q <= 1'b1;
+                                        shim_state        <= C_INVAL_CACHE;
+                                    end else begin
+                                        shim_state        <= C_CORE_ORDER_ACK;
+                                    end
+                                end
                                 OWNER_CBO: begin
                                     if (cbo_is_ddr_q && (cbo_op_q == 2'd3)) begin
                                         cache_inval_line_req_q <= 1'b1;
@@ -781,7 +799,14 @@ module ingrid_spade_core_wrapper (
                                         maint_ack_q <= 1'b1;
                                         shim_state  <= C_MAINT_ACK;
                                     end
-                                    OWNER_CORE: shim_state <= C_CORE_ORDER_ACK;
+                                    OWNER_CORE: begin
+                                        if (core_order_inval_q) begin
+                                            cache_inval_req_q <= 1'b1;
+                                            shim_state        <= C_INVAL_CACHE;
+                                        end else begin
+                                            shim_state        <= C_CORE_ORDER_ACK;
+                                        end
+                                    end
                                     OWNER_CBO: begin
                                         if (cbo_is_ddr_q && (cbo_op_q == 2'd3)) begin
                                             cache_inval_line_req_q <= 1'b1;
@@ -827,7 +852,14 @@ module ingrid_spade_core_wrapper (
                                     maint_ack_q <= 1'b1;
                                     shim_state  <= C_MAINT_ACK;
                                 end
-                                OWNER_CORE: shim_state <= C_CORE_ORDER_ACK;
+                                OWNER_CORE: begin
+                                    if (core_order_inval_q) begin
+                                        cache_inval_req_q <= 1'b1;
+                                        shim_state        <= C_INVAL_CACHE;
+                                    end else begin
+                                        shim_state        <= C_CORE_ORDER_ACK;
+                                    end
+                                end
                                 OWNER_CBO: begin
                                     if (cbo_is_ddr_q && (cbo_op_q == 2'd3)) begin
                                         cache_inval_line_req_q <= 1'b1;
@@ -856,9 +888,10 @@ module ingrid_spade_core_wrapper (
                     // Four-phase handshake: keep the bus gated until the core
                     // observes the acknowledgement and drops its request.
                     if (!core_order_req) begin
-                        op_owner   <= OWNER_NONE;
-                        bus_gated  <= 1'b0;
-                        shim_state <= C_RUN;
+                        op_owner           <= OWNER_NONE;
+                        core_order_inval_q <= 1'b0;
+                        bus_gated          <= 1'b0;
+                        shim_state         <= C_RUN;
                     end
                 end
 
@@ -908,6 +941,9 @@ module ingrid_spade_core_wrapper (
                             status_reason_q <= 3'b000;
                             status_pc_q     <= 64'b0;
                             shim_state      <= C_HOLD_RESET;
+                        end else if (op_owner == OWNER_CORE) begin
+                            core_order_inval_q <= 1'b0;
+                            shim_state         <= C_CORE_ORDER_ACK;
                         end else begin
                             maint_ack_q <= 1'b1;
                             shim_state  <= C_MAINT_ACK;
@@ -1028,6 +1064,7 @@ module ingrid_spade_core_wrapper (
         .order_req         (core_order_req),
         .cbo_req           (core_cbo_req),
         .cbo_op            (core_cbo_op),
+        .fence_i_req       (core_fence_i_req),
         .halt              (core_halt),
         .halt_reason       (core_halt_reason),
         .halt_pc           (core_halt_pc),

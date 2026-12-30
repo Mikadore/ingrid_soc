@@ -115,7 +115,8 @@ _RV64_M = _parse_extension("rv64_m")
 _RV_ZIFENCEI = _parse_extension("rv_zifencei")
 
 #: The decoder's implemented set: RV64I base (rv_i + rv64_i), RV64M
-#: (rv_m + rv64_m), the six Zicsr instructions, MRET, SRET, and WFI.
+#: (rv_m + rv64_m), the six Zicsr instructions, Zifencei (FENCE.I), MRET,
+#: SRET, and WFI.
 _SRET_INSN = Instruction(
     "sret",
     (),
@@ -130,14 +131,13 @@ _SFENCE_VMA_INSN = Instruction(
 )
 
 SUPPORTED: dict[str, Instruction] = {
-    **_RV_I, **_RV64_I, **_RV_M, **_RV64_M, **_RV_ZICSR,
+    **_RV_I, **_RV64_I, **_RV_M, **_RV64_M, **_RV_ZICSR, **_RV_ZIFENCEI,
     "mret": _RV_SYSTEM["mret"], "sret": _SRET_INSN, "wfi": _RV_SYSTEM["wfi"],
 }
 
 #: Reference-backed instructions the decoder deliberately does not support
 #: (project policy: whitelist decode; these are ISA-valid but unimplemented).
 UNSUPPORTED: dict[str, Instruction] = {
-    "fence.i": _RV_ZIFENCEI["fence.i"],
     "sfence.vma": _SFENCE_VMA_INSN,
 }
 
@@ -223,6 +223,7 @@ KIND = {
     "BitManip": 12,
     "Atomic": 13,
     "Cbo": 14,
+    "FenceI": 15,
 }
 
 CBO_OP = {
@@ -558,8 +559,9 @@ EXPECTED_CONTROL: dict[str, Expected] = {
                imm=u_immediate),
     "auipc": E("Alu", op="ADD", a="PC", b="IMM", u1=False, u2=False, wr=True,
                imm=u_immediate),
-    # fence (ALU signals are neutral; not asserted)
-    "fence": E("Fence", u1=False, u2=False, wr=False, imm=zero_immediate),
+    # fence & fence.i (ALU signals are neutral; not asserted)
+    "fence":   E("Fence", u1=False, u2=False, wr=False, imm=zero_immediate),
+    "fence.i": E("FenceI", u1=False, u2=False, wr=False, imm=zero_immediate),
     # Zihintpause pause (0x0100000F): decoded as a non-ordering ALU NOP
     # (0 + 0 -> x0, rd=0, writes_rd=False) so spinlocks do not assert order_req.
     "pause": E("Alu", op="ADD", a="RS1", b="IMM", u1=False, u2=False, wr=False,

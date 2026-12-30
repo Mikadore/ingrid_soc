@@ -43,8 +43,10 @@ from sim.test.spade_core_harness import (
     cbo_inval,
     csrrs,
     csrrw,
+    fence_i,
     i_type,
     jal,
+    jalr,
     lui,
     mret,
     r_type,
@@ -958,3 +960,146 @@ async def test_pause_does_not_drain_dirty_ddr_banks_unlike_fence(dut):
     assert mask_after_fence == 0, (
         f"FENCE rw,rw did not drain dirty DDR banks: status={st_after_fence:#x}"
     )
+
+
+@cocotb.test()
+async def test_fence_i_self_modifying_code_bram_and_ddr_with_l1_inval_and_bank_drain(dut):
+    """End-to-end FENCE.I on real wrapper + L1 cache: DDR SMC, external DDR patch (L1 inval proof!), bank drain, and BRAM SMC."""
+    bench = BootSliceBench(dut, clk40_offset_ns=3)
+    ddr_stub_core = PAYLOAD_BASE + 0x200       # DDR stub patched by core SW
+    ddr_stub_ext = PAYLOAD_BASE + 0x240        # DDR stub patched externally in DDR behind L1's back!
+    ddr_bank4_slot = DDR_CORE_BASE + 0x14000   # DDR bank 4 write (modeled with bank reordering!)
+    ddr_bank4_word = DDR_F2SDRAM_WORD_BASE + ((ddr_bank4_slot - DDR_CORE_BASE) >> 5)
+    ddr_bank4_barrier = DDR_F2SDRAM_WORD_BASE + (4 << 7)
+    bram_stub = 0x4400                         # Uncached BRAM stub (reserved area away from HANDOFF/RESULT/m2s)
+    trigger_ddr_addr = DDR_CORE_BASE + 0x17000 # Core write here triggers external DDR patch of ddr_stub_ext
+    trigger_ddr_word = DDR_F2SDRAM_WORD_BASE + ((trigger_ddr_addr - DDR_CORE_BASE) >> 5)
+
+    # Instruction words for stubs:
+    ins_ret = jalr(0, 1, 0)                    # jalr x0, 0(x1)
+    ddr_core_old = addi(11, 0, 20)             # x20 = 11
+    ddr_core_new = addi(42, 0, 20)             # x20 = 42
+    ddr_ext_old = addi(13, 0, 21)              # x21 = 13
+    ddr_ext_new = addi(99, 0, 21)              # x21 = 99
+    bram_old = addi(55, 0, 22)                 # x22 = 55
+    bram_new = addi(88, 0, 22)                 # x22 = 88
+
+    insns: list[int] = []
+    # 1. Warm L1 cache by calling BOTH DDR stubs before modification!
+    insns.extend(_li_u32(5, ddr_stub_core))
+    insns.append(jalr(0, 5, 1))                # x20 = 11 (fills L1 line for ddr_stub_core)
+    insns.append(addi(0, 20, 23))              # x23 = 11 (saved pre-patch)
+    insns.extend(_li_u32(6, ddr_stub_ext))
+    insns.append(jalr(0, 6, 1))                # x21 = 13 (fills L1 line for ddr_stub_ext!)
+    insns.append(addi(0, 21, 24))              # x24 = 13 (saved pre-patch)
+
+    # 2. Core writes new instruction into ddr_stub_core (SW), dirties DDR bank 4,
+    #    and writes trigger_ddr_addr so the testbench patches ddr_stub_ext directly
+    #    in DDR3 backing RAM (WITHOUT going through L1 — stale line remains in L1!).
+    insns.extend(_li_u32(7, ddr_core_new))
+    insns.append(s_type(0, 7, 5, 2))           # sw x7, 0(ddr_stub_core)
+    insns.extend(_li_u32(8, ddr_bank4_slot))
+    insns.extend(_li_u32(9, 0xBEEF_1234))
+    insns.append(_sd(0, 9, 8))                 # sd x9, 0(ddr_bank4_slot) -> dirties bank 4!
+    insns.extend(_li_u32(10, trigger_ddr_addr))
+    insns.append(_sd(0, 9, 10))                # triggers external DDR patch of ddr_stub_ext!
+
+    # 3. Execute FENCE.I -> wrapper MUST run 5 low-bus barriers + DDR bank-4 drain + L1 inval_all!
+    insns.append(fence_i())
+
+    # 4. Re-execute BOTH DDR stubs: ddr_stub_core must return 42, AND ddr_stub_ext
+    #    MUST miss L1 (proving cache.inval_all ran!) and return 99!
+    insns.append(jalr(0, 5, 1))                # x20 = 42
+    insns.append(jalr(0, 6, 1))                # x21 = 99 (ONLY possible if L1 was invalidated!)
+
+    # 5. BRAM self-modifying code: write bram_old + ret at 0x4400, FENCE.I, call (x22=55),
+    #    patch 0x4400 to bram_new, FENCE.I, call (x22=88)!
+    insns.extend(_li_u32(11, bram_stub))
+    insns.extend(_li_u32(12, bram_old))
+    insns.extend(_li_u32(13, ins_ret))
+    insns.append(s_type(0, 12, 11, 2))         # sw bram_old, 0(0x4400)
+    insns.append(s_type(4, 13, 11, 2))         # sw ret, 4(0x4400)
+    insns.append(fence_i())
+    insns.append(jalr(0, 11, 1))               # x22 = 55
+    insns.append(addi(0, 22, 25))              # x25 = 55 (saved pre-patch BRAM)
+    insns.extend(_li_u32(14, bram_new))
+    insns.append(s_type(0, 14, 11, 2))         # sw bram_new, 0(0x4400)
+    insns.append(fence_i())
+    insns.append(jalr(0, 11, 1))               # x22 = 88
+
+    # 6. Publish results to BRAM RESULT and park.
+    insns.extend(_li_u32(15, RESULT["base"]))
+    insns.append(_sd(0x08, 23, 15))            # pre ddr_core (11)
+    insns.append(_sd(0x10, 20, 15))            # post ddr_core (42)
+    insns.append(_sd(0x18, 24, 15))            # pre ddr_ext (13)
+    insns.append(_sd(0x20, 21, 15))            # post ddr_ext (99)
+    insns.append(_sd(0x28, 25, 15))            # pre bram (55)
+    insns.append(_sd(0x30, 22, 15))            # post bram (88)
+    insns.extend(_li_u32(16, 0x464E4349))      # magic "ICNF" ("FNCI")
+    insns.append(_sd(0x00, 16, 15))
+    insns.append(wfi())
+    insns.append(jal(-4, 0))
+
+    # Place DDR stubs at +0x200 and +0x240.
+    assert len(insns) * 4 <= 0x200
+    while len(insns) * 4 < 0x200:
+        insns.append(addi(0, 0, 0))
+    insns.extend([ddr_core_old, ins_ret])
+    while len(insns) * 4 < 0x240:
+        insns.append(addi(0, 0, 0))
+    insns.extend([ddr_ext_old, ins_ret])
+
+    blob = _pack(insns)
+    bench.load_images(payload_bytes=blob)
+
+    # Model bank-4 write reordering + external DDR modification on trigger write.
+    orig_write = bench.ddr.write_line_by_word_addr
+    orig_read = bench.ddr.read_line_by_word_addr
+    pending_bank4: list[tuple[int, int, int]] = []
+    bank4_barrier_seen = False
+
+    def hooked_write(word_addr: int, data: int, be: int) -> None:
+        if word_addr == ddr_bank4_word:
+            pending_bank4.append((word_addr, data, be))
+            return
+        orig_write(word_addr, data, be)
+        if word_addr == trigger_ddr_word:
+            # Externally patch ddr_stub_ext in backing DDR3 (bypassing L1 cache!).
+            bench.ddr.write_word(ddr_stub_ext, (ins_ret << 32) | (ddr_ext_new & 0xFFFF_FFFF))
+
+    def hooked_read(word_addr: int) -> int:
+        nonlocal bank4_barrier_seen
+        if word_addr == ddr_bank4_barrier and pending_bank4:
+            bank4_barrier_seen = True
+            while pending_bank4:
+                orig_write(*pending_bank4.pop(0))
+        return orig_read(word_addr)
+
+    bench.ddr.write_line_by_word_addr = hooked_write
+    bench.ddr.read_line_by_word_addr = hooked_read
+
+    await bench.reset()
+    await bench.release_core()
+    await bench.submit(PAYLOAD_BASE, PAYLOAD_BASE, len(blob), seq=1)
+    assert (await bench.wait_result(1))["result"] == RESULT_ACCEPTED
+
+    for _ in range(30000):
+        if bench.responder.mem.read_word64(RESULT["base"]) == 0x464E4349:
+            break
+        await RisingEdge(dut.clk40)
+    assert bench.responder.mem.read_word64(RESULT["base"]) == 0x464E4349
+
+    rbase = RESULT["base"]
+    assert bench.responder.mem.read_word64(rbase + 0x08) == 11
+    assert bench.responder.mem.read_word64(rbase + 0x10) == 42
+    assert bench.responder.mem.read_word64(rbase + 0x18) == 13
+    assert bench.responder.mem.read_word64(rbase + 0x20) == 99, (
+        "FENCE.I did not invalidate L1 cache (re-executed stale cached DDR instruction)!"
+    )
+    assert bench.responder.mem.read_word64(rbase + 0x28) == 55
+    assert bench.responder.mem.read_word64(rbase + 0x30) == 88
+    assert bank4_barrier_seen and not pending_bank4, "FENCE.I did not drain dirty DDR bank 4!"
+    assert bench.ddr.read_word64(ddr_bank4_slot) == 0xBEEF_1234
+    assert int(dut.dirty_bank_mask.value) == 0
+    st = await bench.cache_ctrl.read64(CACHE_CTRL_REGS["STATUS"])
+    assert (st & (ST_ERR_PROTOCOL | ST_ERR_UNMAPPED)) == 0

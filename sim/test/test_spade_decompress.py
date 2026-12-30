@@ -1,8 +1,9 @@
-"""Exhaustive Cocotb bench for the Spade RV64C (Zca) decompressor (`ingrid_spade_decompress_dut`).
+"""Exhaustive Cocotb bench for the Spade RV64C (Zca + Zcb) decompressor (`ingrid_spade_decompress_dut`).
 
-Verifies all 65,536 16-bit encodings against an independent Python RV64C (Zca)
-specification oracle (including spec HINT -> NOP, Reserved & F/D -> Illegal with
-zero-extended raw16, and 32-bit passthrough with length_bytes=4).
+Verifies all 65,536 16-bit encodings against an independent Python RV64C
+(Zca + Zcb v1.0) specification oracle (including all 12 RV64 Zcb instructions,
+spec HINT -> NOP, Reserved & F/D -> Illegal with zero-extended raw16, and
+32-bit passthrough with length_bytes=4).
 """
 
 from __future__ import annotations
@@ -63,7 +64,7 @@ def _sext(val: int, bits: int) -> int:
 
 
 def ref_decompress_rv64c(h: int) -> int:
-    """Independent RV64C (Zca integer only) reference decompressor."""
+    """Independent RV64C (Zca + Zcb integer only) reference decompressor."""
     h &= 0xFFFF
     quad = h & 3
     f3 = (h >> 13) & 7
@@ -93,6 +94,19 @@ def ref_decompress_rv64c(h: int) -> int:
         if f3 == 0b011:
             uimm = (((h >> 5) & 3) << 6) | (((h >> 10) & 7) << 3)
             return _enc_i(uimm, rs1p, 3, rdp, 0x03)
+        if f3 == 0b100:
+            sub = (h >> 10) & 7
+            uimm_b = (b(5) << 1) | b(6)
+            uimm_h = b(5) << 1
+            if sub == 0b000:
+                return _enc_i(uimm_b, rs1p, 0b100, rdp, 0x03)  # c.lbu -> lbu
+            if sub == 0b001:
+                return _enc_i(uimm_h, rs1p, 0b001 if b(6) else 0b101, rdp, 0x03)  # c.lh / c.lhu
+            if sub == 0b010:
+                return _enc_s(uimm_b, rs2p, rs1p, 0b000, 0x23)  # c.sb -> sb
+            if sub == 0b011:
+                return ILLEGAL if b(6) else _enc_s(uimm_h, rs2p, rs1p, 0b001, 0x23)  # c.sh / reserved
+            return ILLEGAL
         if f3 == 0b110:
             uimm = (b(5) << 6) | (((h >> 10) & 7) << 3) | (b(6) << 2)
             return _enc_s(uimm, rs2p, rs1p, 2, 0x23)
@@ -143,6 +157,22 @@ def ref_decompress_rv64c(h: int) -> int:
                 return _enc_r(0x20, rs2p, rs1p, 0, rs1p, 0x3B)
             if sub == 1:
                 return _enc_r(0x00, rs2p, rs1p, 0, rs1p, 0x3B)
+            if sub == 2:
+                return _enc_r(0x01, rs2p, rs1p, 0, rs1p, 0x33)  # c.mul -> mul
+            # sub == 3: Zcb unary extend / not on rd' (= rs1')
+            sub3 = (h >> 2) & 7
+            if sub3 == 0b000:
+                return _enc_i(0x0FF, rs1p, 0b111, rs1p, 0x13)  # c.zext.b -> andi rd', rd', 255
+            if sub3 == 0b001:
+                return _enc_i(0x604, rs1p, 0b001, rs1p, 0x13)  # c.sext.b -> sext.b
+            if sub3 == 0b010:
+                return _enc_r(0x04, 0, rs1p, 0b100, rs1p, 0x3B)  # c.zext.h -> zext.h (RV64 OP-32)
+            if sub3 == 0b011:
+                return _enc_i(0x605, rs1p, 0b001, rs1p, 0x13)  # c.sext.h -> sext.h
+            if sub3 == 0b100:
+                return _enc_r(0x04, 0, rs1p, 0b000, rs1p, 0x3B)  # c.zext.w -> add.uw rd', rd', x0
+            if sub3 == 0b101:
+                return _enc_i(0xFFF, rs1p, 0b100, rs1p, 0x13)  # c.not -> xori rd', rd', -1
             return ILLEGAL
         if f3 == 0b101:
             off = (
@@ -267,3 +297,46 @@ async def zihintntl_compressed_hints_and_cebreak_cjalr_exact(dut):
         assert int(dut.raw_instruction.value) == half
         assert int(dut.canonical_instruction.value) == _enc_i(0, rs1, 0, 1, 0x67)
         assert int(dut.length_bytes.value) == 2
+
+
+@cocotb.test()
+async def zcb_directed_canonical_expansions_and_reserved(dut):
+    """Explicit canonical 32-bit expansion anchors for all 12 RV64 Zcb instructions & reserved encodings."""
+    dut.fetch_fault_in.value = 0
+    # Register encoding reminders: x8=0, x9=1, x10=2, x11=3, x12=4, x15=7.
+    anchors = [
+        # (name, raw16, expected_canonical32)
+        ("c.lbu x9, 0(x8)",  0x8004, _enc_i(0, 8, 4, 9, 0x03)),
+        ("c.lbu x9, 1(x8)",  0x8044, _enc_i(1, 8, 4, 9, 0x03)),
+        ("c.lbu x9, 2(x8)",  0x8024, _enc_i(2, 8, 4, 9, 0x03)),
+        ("c.lbu x9, 3(x8)",  0x8064, _enc_i(3, 8, 4, 9, 0x03)),
+        ("c.lhu x10, 0(x9)", 0x8488, _enc_i(0, 9, 5, 10, 0x03)),
+        ("c.lhu x10, 2(x9)", 0x84A8, _enc_i(2, 9, 5, 10, 0x03)),
+        ("c.lh  x10, 0(x9)", 0x84C8, _enc_i(0, 9, 1, 10, 0x03)),
+        ("c.lh  x10, 2(x9)", 0x84E8, _enc_i(2, 9, 1, 10, 0x03)),
+        ("c.sb  x11, 3(x10)", 0x896C, _enc_s(3, 11, 10, 0, 0x23)),
+        ("c.sh  x11, 0(x10)", 0x8D0C, _enc_s(0, 11, 10, 1, 0x23)),
+        ("c.sh  x11, 2(x10)", 0x8D2C, _enc_s(2, 11, 10, 1, 0x23)),
+        ("c.mul x12, x15",    0x9E5D, _enc_r(0x01, 15, 12, 0, 12, 0x33)),
+        ("c.zext.b x8",       0x9C61, _enc_i(0x0FF, 8, 7, 8, 0x13)),
+        ("c.sext.b x9",       0x9CE5, _enc_i(0x604, 9, 1, 9, 0x13)),
+        ("c.zext.h x10",      0x9D69, _enc_r(0x04, 0, 10, 4, 10, 0x3B)),
+        ("c.sext.h x11",      0x9DED, _enc_i(0x605, 11, 1, 11, 0x13)),
+        ("c.zext.w x12",      0x9E71, _enc_r(0x04, 0, 12, 0, 12, 0x3B)),
+        ("c.not    x15",      0x9FF5, _enc_i(0xFFF, 15, 4, 15, 0x13)),
+        # Reserved encodings in Zcb space MUST map to ILLEGAL (0x00000000):
+        ("reserved c.sh b6=1",       0x8C40, ILLEGAL),
+        ("reserved Q0 f3=4 sub=4",   0x9000, ILLEGAL),
+        ("reserved Q0 f3=4 sub=5",   0x9400, ILLEGAL),
+        ("reserved Q0 f3=4 sub=6",   0x9800, ILLEGAL),
+        ("reserved Q0 f3=4 sub=7",   0x9C00, ILLEGAL),
+        ("reserved Q1 unary sub3=6", 0x9C79, ILLEGAL),
+        ("reserved Q1 unary sub3=7", 0x9C7D, ILLEGAL),
+    ]
+    for name, raw16, want in anchors:
+        dut.raw_in.value = 0xDEAD0000 | raw16
+        await Timer(1, unit="ns")
+        got = int(dut.canonical_instruction.value)
+        assert int(dut.length_bytes.value) == 2
+        assert int(dut.raw_instruction.value) == raw16
+        assert got == want, f"{name} ({raw16:#06x}): got {got:#010x}, expected {want:#010x}"

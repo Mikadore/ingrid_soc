@@ -19,8 +19,9 @@ privilege modes with 8-entry PMP (`pmpcfg0`/`pmpaddr0..7`), and 23 M-mode CSRs
 `csr[11:10] == 2'b11` read-only write-trap enforcement, plus PMP CSRs), the six
 Zicsr operations, `MRET`, the documented synchronous trap causes, and the three
 level-sensitive interrupt inputs (`irq_external`, `irq_software`, `irq_timer`).
-It does not implement virtual memory / MMU, F/D extensions, Linux, or `FENCE.I`
-(DDR3 is backed by the 16 KiB direct-mapped write-through `ingrid_cache_l1_v0`;
+It does not implement virtual memory / MMU, F/D extensions, or Linux
+(DDR3 is backed by the 16 KiB direct-mapped write-through `ingrid_cache_l1_v0`
+and `Zifencei` `FENCE.I` is implemented via platform barrier + L1 invalidation;
 see [DDR3 & L1 Cache](../../features/ddr3-and-l1-cache.md)). After reset the core
 begins in M-mode fetching at byte address zero. For a visual guided walkthrough
 of the core and its modules, see
@@ -96,19 +97,18 @@ an address-decode mismatch on the interconnect is invisible to the core —
 such failures are out of the core's observable contract and belong to the
 system integration (documented further in the Avalon section below).
 
-### FENCE
+### FENCE and FENCE.I (`Zifencei`)
 
-`FENCE` (funct3=0) completes like a plain instruction and issues no bustraffic. Justification from the actual memory contract: the core issues
-at most one Avalon command at a time and always waits for its response
-before starting anything else, so there is no reordering for FENCE to
-enforce; a command's acceptance on the bus *is* its commit point, and
-read data is only consumed after `readdatavalid`. The guarantee this core
-therefore provides is: every command issued before the FENCE has been
-accepted *and responded to* on the same Avalon interface before any later
-command. Anything stronger (draining endpoint FIFOs, interrupt ordering,
-cross-interface ordering) depends on the connected endpoint and is not
-claimed. FENCE.I (Zifencei) is unsupported and traps as illegal instruction
-(cause 2).
+`FENCE` (`funct3 = 000`) holds `order_req` until the platform wrapper completes
+the five low-bus write-commit barrier reads and drains all dirty Cyclone V DDR
+banks (`order_ack`), guaranteeing prior posted writes across low-bus clock
+crossers and multi-bank SDRAM are visible before subsequent operations.
+`FENCE.I` (`Zifencei` v2.0, `funct3 = 001`, `imm12`/`rs1`/`rd` ignored, legal
+in M/S/U) asserts both `order_req` and `fence_i_req`, running the same five
+low-bus barriers and DDR dirty-bank drain followed by a 1-cycle unified L1
+invalidation (`ingrid_cache_l1_v0` `inval_req`/`inval_ack`), and clears the
+core-local `Zalrsc` reservation on commit so self-modifying code in both BRAM
+and DDR3 executes coherently.
 
 ### Standalone memory adapter
 

@@ -461,12 +461,14 @@ Precise priority/timing by state:
    Handler fetch begins next `FetchRequest`; if that fetch faults, the normal
    fetch/address rules apply again.
 
-## 8. FENCE and reset
+## 8. FENCE, FENCE.I, and reset
 
-`FENCE` requests a platform ordering barrier and retires only after the wrapper
-has completed low-bus readbacks and drained dirty DDR banks. It remains subject
-to the sequential-PC range check before commit. `FENCE.I` remains illegal
-(cause 2).
+`FENCE` requests a platform ordering barrier (`order_req`) and retires only
+after the wrapper has completed low-bus readbacks and drained dirty DDR banks.
+`FENCE.I` (`Zifencei`) additionally asserts `fence_i_req` so the wrapper also
+invalidates `ingrid_cache_l1_v0`, and clears the core-local `Zalrsc`
+reservation on commit. Both remain subject to the sequential-PC range check
+before commit.
 
 Reset is synchronous active-high, reset privilege is M-mode (MPP fixed M), PC=0,
 state=FetchRequest, register file zero, CSRs at §5 reset values, and
