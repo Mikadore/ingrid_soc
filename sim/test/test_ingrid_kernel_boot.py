@@ -94,7 +94,7 @@ IPC_OP_HOST_ECHO = 0x0201
 IPC_STATUS_OK = 0
 IPC_STATUS_BAD_SEQ = 1
 IPC_HOST_CALL_OK = 0
-CMD_IPC = 2
+CMD_IPC = PLATFORM["mailbox"]["commands"]["IPC"]
 
 
 async def _capture_uart_lines(dut, line_count: int) -> bytes:

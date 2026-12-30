@@ -174,6 +174,10 @@ pub const Channel = struct {
     // `mailbox.notifyHps()`.
     notify_pending: bool = false,
 
+    // Set when `h2f_req` had a READY request that could not be served because
+    // the next `f2h_rsp` slot was still occupied by HPS; cleared once drained.
+    backpressure_stalled: bool = false,
+
     /// Carve 128 B header + 4 x 2 KiB rings exclusively out of `ipc_region`,
     /// zero all 32 slot owners to `FREE`, write metadata/offsets, and publish
     /// `magic` LAST.
@@ -232,6 +236,12 @@ pub const Channel = struct {
         const pending = self.notify_pending;
         self.notify_pending = false;
         return pending;
+    }
+
+    /// Returns `true` if `poll()` left an inbound `h2f_req` slot untouched due
+    /// to `f2h_rsp` backpressure and should be re-polled once reply slots free.
+    pub fn isBackpressureStalled(self: *const Channel) bool {
+        return self.backpressure_stalled;
     }
 
     fn syncCounters(self: *Channel) mem.AccessError!void {
@@ -369,6 +379,7 @@ pub const Channel = struct {
     ) IpcError!bool {
         const req_base = @as(u64, @intCast(self.h2f_req_tail)) * slot_size;
         if (try self.h2f_req.readU32(req_base + slot_owner) != owner_ready) {
+            self.backpressure_stalled = false;
             return false;
         }
 
@@ -397,8 +408,10 @@ pub const Channel = struct {
         // request untouched until reply space is available.
         const rsp_base = @as(u64, @intCast(self.f2h_rsp_head)) * slot_size;
         if (try self.f2h_rsp.readU32(rsp_base + slot_owner) != owner_free) {
+            self.backpressure_stalled = true;
             return false;
         }
+        self.backpressure_stalled = false;
 
         var reply_status: u16 = status_ok;
         var reply_len: u16 = 0;
@@ -828,11 +841,13 @@ test "ipc_v2 Flow 1: HPS->Kernel PING, ECHO, GET_STATS and f2h_rsp backpressure"
     writeU32At(&backing, rsp3_owner, owner_ready);
     try submitRawSlot(&backing, h2f_req_offset, 3, 4, 404, op_ping, kind_request, 0, "");
     try std.testing.expect(!(try ch.poll(4000, 50_000_000, stats, &timers)));
+    try std.testing.expect(ch.isBackpressureStalled());
     try std.testing.expectEqual(owner_ready, readU32At(&backing, req3_owner));
 
     // Free f2h_rsp slot 3; now poll drains request 4 cleanly.
     writeU32At(&backing, rsp3_owner, owner_free);
     try std.testing.expect(try ch.poll(5000, 50_000_000, stats, &timers));
+    try std.testing.expect(!ch.isBackpressureStalled());
     const r4 = try takeRawSlot(&backing, f2h_rsp_offset, 3, &out);
     try std.testing.expectEqual(@as(u32, 4), r4.ring_seq);
     try std.testing.expectEqual(@as(u32, 404), r4.corr_id);
