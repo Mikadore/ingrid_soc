@@ -30,7 +30,9 @@ pub use config::{
 };
 pub use error::{AccessError, HpsError};
 pub use ghrd::{
-    BridgeEnableOutcome, BridgeStatus, CoreControlState, GhrdHardware, LedReadback, SysIdInfo,
+    BridgeEnableOutcome, BridgeStatus, BringupBus, BringupControl, BringupFsmState,
+    CoreControlState, CoreRestartOptions, CoreRestartOutcome, DrainStage, GhrdHardware,
+    LedReadback, RestartClearOutcome, RestartStatus, SysIdInfo,
 };
 pub use hps::{
     BootRunOptions, BootRunOutcome, BramFillResult, BramInfo, BramSample, BramSelector,
@@ -43,6 +45,7 @@ pub use linux::uio::UioIrq;
 pub use mapping::{mmap_file_offset_for_map, plan_map, MapPlan, UioDevice, UioMap};
 pub use mmio::{AccessWidth, Mmio};
 pub use protocol::{
-    boot_reason_name, boot_execute, handoff_state_name, BootOptions, Bram, Caps, CoreResult,
-    CoreStatus, Handoff, IrqStatus, Mailbox, ResultArea,
+    boot_execute, boot_execute_with_mode, boot_reason_name, handoff_state_name, BootOptions, Bram,
+    Caps, CoreResult, CoreStatus, Handoff, HpsNotifyEvent, HpsNotifyStatus, IrqStatus, Mailbox,
+    ResultArea, WaitMode, WaitStrategyUsed,
 };

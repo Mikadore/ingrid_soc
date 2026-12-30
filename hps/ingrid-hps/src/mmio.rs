@@ -150,6 +150,9 @@ impl AccessLog {
     }
 }
 
+#[cfg(test)]
+pub(crate) type WriteHook = Arc<dyn Fn(*mut u8, usize, usize, u64) -> bool + Send + Sync>;
+
 /// Explicit MMIO window over a mapped device region.
 ///
 /// Accessors issue volatile loads/stores directly at the requested offset;
@@ -174,6 +177,8 @@ pub struct Mmio {
     backing: Option<Arc<MappingBacking>>,
     #[cfg(test)]
     access_log: Option<AccessLog>,
+    #[cfg(test)]
+    write_hook: Option<WriteHook>,
 }
 
 impl fmt::Debug for Mmio {
@@ -204,6 +209,8 @@ impl Mmio {
             backing: None,
             #[cfg(test)]
             access_log: None,
+            #[cfg(test)]
+            write_hook: None,
         }
     }
 
@@ -224,6 +231,8 @@ impl Mmio {
             backing: Some(backing),
             #[cfg(test)]
             access_log: None,
+            #[cfg(test)]
+            write_hook: None,
         }
     }
 
@@ -232,6 +241,12 @@ impl Mmio {
         let mut mmio = unsafe { Self::from_raw(base, len) };
         mmio.access_log = Some(access_log);
         mmio
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_write_hook(mut self, hook: WriteHook) -> Self {
+        self.write_hook = Some(hook);
+        self
     }
 
     pub fn len(&self) -> usize {
@@ -328,7 +343,16 @@ impl Mmio {
     }
 
     fn write32_raw(&self, offset: usize, value: u32) {
-        unsafe { ptr::write_volatile(self.base.add(offset).cast::<u32>(), value) };
+        #[cfg(test)]
+        let handled = self
+            .write_hook
+            .as_ref()
+            .is_some_and(|hook| hook(self.base, offset, 4, u64::from(value)));
+        #[cfg(not(test))]
+        let handled = false;
+        if !handled {
+            unsafe { ptr::write_volatile(self.base.add(offset).cast::<u32>(), value) };
+        }
         io_barrier();
         self.record(true, offset, 4, u64::from(value));
     }

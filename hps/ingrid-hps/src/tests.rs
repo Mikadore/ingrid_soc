@@ -1180,6 +1180,7 @@ fn mailbox_id_and_caps_reject_non_ingrid_or_wrong_version() {
     assert!(caps.overrun_flag);
     assert!(caps.ack_error_flag);
     assert!(caps.doorbell_count);
+    assert!(caps.hps_notify);
     assert_eq!(caps.raw, platform::MBOX_CAPS_VALUE);
 
     mmio.write64(
@@ -1609,6 +1610,102 @@ fn boot_refuses_bad_mailbox_before_touching_ram_or_staging() {
 }
 
 #[test]
+fn boot_execute_irq_mode_fails_fast_before_touching_bram_or_doorbell() {
+    let mut mbox_words = vec![0u32; (platform::MAILBOX_CORE_SPAN / 4) as usize];
+    let mut ram_words = vec![0xAAAAAAAAu32; (platform::RAM_SIZE / 4) as usize];
+    let mbox_ptr = mbox_words.as_mut_ptr().cast::<u8>();
+    let ram_ptr = ram_words.as_mut_ptr().cast::<u8>();
+    let mailbox = Mailbox::from_mmio(unsafe {
+        Mmio::from_raw(mbox_ptr, platform::MAILBOX_CORE_SPAN as usize)
+    });
+    let bram = Bram::from_mmio(unsafe { Mmio::from_raw(ram_ptr, platform::RAM_SIZE as usize) });
+    // Legacy bitstream: valid ID, valid CAPS without HPS_NOTIFY bit 21.
+    mailbox
+        .mmio
+        .write64(platform::MBOX_ID as usize, platform::MBOX_ID_VALUE)
+        .unwrap();
+    let legacy_caps = platform::MBOX_CAPS_VALUE & !(1u64 << platform::MBOX_CAPS_HPS_NOTIFY_BIT);
+    mailbox
+        .mmio
+        .write64(platform::MBOX_CAPS as usize, legacy_caps)
+        .unwrap();
+
+    struct DummyWaiter;
+    impl crate::IrqWaiter for DummyWaiter {
+        fn enable_irq(&self) -> Result<(), UioError> {
+            Ok(())
+        }
+        fn disable_irq(&self) -> Result<(), UioError> {
+            Ok(())
+        }
+        fn wait_irq(&self, _timeout: Option<std::time::Duration>) -> Result<u32, UioError> {
+            Err(UioError::IrqTimeout)
+        }
+    }
+
+    let image = [0x13u8, 0x00, 0x00, 0x00];
+    let opts = BootOptions {
+        base: platform::PAYLOAD_BASE,
+        entry: platform::PAYLOAD_BASE,
+        seq: 1,
+        timeout_ms: 10,
+        cmd: platform::MBOX_CMD_BOOT,
+    };
+
+    // Case 1: legacy bitstream (CAPS.hps_notify == 0) with WaitMode::Irq.
+    let err = boot::execute_with_mode(
+        &mailbox,
+        &bram,
+        &image,
+        &opts,
+        crate::WaitMode::Irq,
+        Some(&DummyWaiter),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        BootError::Wait(WaitError::HpsNotificationUnsupported)
+    ));
+    assert!(ram_words.iter().all(|w| *w == 0xAAAAAAAA));
+    assert_eq!(
+        mailbox.mmio.read64(platform::MBOX_ENTRY_PC as usize).unwrap(),
+        0
+    );
+    assert_eq!(
+        mailbox.mmio.read32(platform::MBOX_DOORBELL as usize).unwrap(),
+        0
+    );
+
+    // Case 2: modern bitstream (CAPS.hps_notify == 1) but missing UIO waiter.
+    mailbox
+        .mmio
+        .write64(platform::MBOX_CAPS as usize, platform::MBOX_CAPS_VALUE)
+        .unwrap();
+    let err = boot::execute_with_mode(
+        &mailbox,
+        &bram,
+        &image,
+        &opts,
+        crate::WaitMode::Irq,
+        None,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        BootError::Wait(WaitError::Irq(UioError::IrqNotAvailable))
+    ));
+    assert!(ram_words.iter().all(|w| *w == 0xAAAAAAAA));
+    assert_eq!(
+        mailbox.mmio.read64(platform::MBOX_ENTRY_PC as usize).unwrap(),
+        0
+    );
+    assert_eq!(
+        mailbox.mmio.read32(platform::MBOX_DOORBELL as usize).unwrap(),
+        0
+    );
+}
+
+#[test]
 fn ingrid_hps_boot_run_stages_and_accepts_a_fixture_handoff() {
     let fixture = Fixture::new("hps-boot-run");
     fixture.add_mbox_device(0);
@@ -1647,6 +1744,7 @@ fn ingrid_hps_boot_run_stages_and_accepts_a_fixture_handoff() {
             entry: platform::PAYLOAD_BASE + 4,
             seq: Some(5),
             timeout_ms: 100,
+            wait_mode: crate::WaitMode::Auto,
         })
         .unwrap();
     assert_eq!(outcome.payload_len, payload.len());
@@ -1711,6 +1809,7 @@ fn ingrid_hps_boot_run_handles_rejection_timeout_and_bad_inputs() {
             entry: platform::PAYLOAD_BASE,
             seq: Some(6),
             timeout_ms: 100,
+            wait_mode: crate::WaitMode::Auto,
         })
         .unwrap();
     assert_eq!(outcome.status.result, CoreResult::Rejected);
@@ -1732,6 +1831,7 @@ fn ingrid_hps_boot_run_handles_rejection_timeout_and_bad_inputs() {
             entry: platform::PAYLOAD_BASE,
             seq: Some(7),
             timeout_ms: 1,
+            wait_mode: crate::WaitMode::Auto,
         }),
         Err(HpsError::Boot(BootError::Wait(WaitError::Timeout)))
     ));
@@ -2308,5 +2408,941 @@ mod uio_irq {
         ));
         // Existing discovery is unaffected.
         assert_eq!(hps.uio_devices().unwrap().len(), 2);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Goal 1: Mailbox HPS_NOTIFY, race-free UIO IRQ waiting, and fallback tests
+// ---------------------------------------------------------------------------
+
+mod mbox_hps_irq {
+    use std::cell::RefCell;
+    use std::io::Write;
+    use std::os::unix::io::FromRawFd;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::Duration;
+
+    use super::{mmio_from_buffer, mmio_from_buffer_logged, AccessLog};
+    use crate::error::{MailboxError, UioError, WaitError};
+    use crate::irq::IrqWaiter;
+    use crate::linux::uio::UioIrq;
+    use crate::platform;
+    use crate::protocol::boot::{self, BootOptions};
+    use crate::protocol::bram::Bram;
+    use crate::protocol::mailbox::{
+        CoreResult, HpsNotifyStatus, Mailbox, WaitMode, WaitStrategyUsed,
+    };
+
+    fn socketpair() -> (std::fs::File, std::fs::File) {
+        let mut fds = [0 as libc::c_int; 2];
+        let rc = unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+                0,
+                fds.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc, 0);
+        unsafe {
+            (
+                std::fs::File::from_raw_fd(fds[0]),
+                std::fs::File::from_raw_fd(fds[1]),
+            )
+        }
+    }
+
+    fn init_mbox_words() -> Vec<u32> {
+        let mut words = vec![0u32; (platform::MAILBOX_CORE_SPAN / 4) as usize];
+        let mmio = mmio_from_buffer(&mut words);
+        mmio.write64(platform::MBOX_ID as usize, platform::MBOX_ID_VALUE)
+            .unwrap();
+        mmio.write64(platform::MBOX_CAPS as usize, platform::MBOX_CAPS_VALUE)
+            .unwrap();
+        words
+    }
+
+    fn encoded_accepted(seq: u64) -> u64 {
+        (seq << platform::MBOX_CORE_STATUS_SEQ_SHIFT)
+            | (platform::MBOX_RESULT_ACCEPTED << platform::MBOX_CORE_STATUS_RESULT_SHIFT)
+            | (1u64 << platform::MBOX_CORE_STATUS_READY_BIT)
+    }
+
+    /// Scriptable `IrqWaiter` that lets each test inject exact race
+    /// interleavings around `enable_irq()` and `wait_irq()` against a shared
+    /// mailbox MMIO buffer.
+    struct ScriptedWaiter {
+        enable_calls: AtomicU32,
+        wait_calls: AtomicU32,
+        on_enable: RefCell<Box<dyn FnMut(u32) -> Result<(), UioError>>>,
+        on_wait: RefCell<Box<dyn FnMut(u32, Option<Duration>) -> Result<u32, UioError>>>,
+    }
+
+    impl ScriptedWaiter {
+        fn new(
+            on_enable: impl FnMut(u32) -> Result<(), UioError> + 'static,
+            on_wait: impl FnMut(u32, Option<Duration>) -> Result<u32, UioError> + 'static,
+        ) -> Self {
+            Self {
+                enable_calls: AtomicU32::new(0),
+                wait_calls: AtomicU32::new(0),
+                on_enable: RefCell::new(Box::new(on_enable)),
+                on_wait: RefCell::new(Box::new(on_wait)),
+            }
+        }
+    }
+
+    impl IrqWaiter for ScriptedWaiter {
+        fn enable_irq(&self) -> Result<(), UioError> {
+            let n = self.enable_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            (self.on_enable.borrow_mut())(n)
+        }
+
+        fn disable_irq(&self) -> Result<(), UioError> {
+            Ok(())
+        }
+
+        fn wait_irq(&self, timeout: Option<Duration>) -> Result<u32, UioError> {
+            let n = self.wait_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            (self.on_wait.borrow_mut())(n, timeout)
+        }
+    }
+
+    #[test]
+    fn hps_notify_checks_capability_decodes_count_and_reads_back() {
+        let mut words = init_mbox_words();
+        let log = AccessLog::new();
+        let mmio = mmio_from_buffer_logged(&mut words, &log);
+        let mbox = Mailbox::from_mmio(mmio.clone());
+
+        // Clear CAPS bit 21: all HPS_NOTIFY operations refuse cleanly.
+        mmio.write64(
+            platform::MBOX_CAPS as usize,
+            platform::MBOX_CAPS_VALUE & !(1u64 << platform::MBOX_CAPS_HPS_NOTIFY_BIT),
+        )
+        .unwrap();
+        assert!(matches!(
+            mbox.hps_notify_status(),
+            Err(MailboxError::HpsNotificationUnsupported)
+        ));
+        assert!(matches!(
+            mbox.hps_notify_pending(),
+            Err(MailboxError::HpsNotificationUnsupported)
+        ));
+        assert!(matches!(
+            mbox.acknowledge_hps_notify(),
+            Err(MailboxError::HpsNotificationUnsupported)
+        ));
+
+        // Restore CAPS bit 21; populate PENDING=1, NOTIFY_COUNT=0x1234_5678.
+        mmio.write64(platform::MBOX_CAPS as usize, platform::MBOX_CAPS_VALUE)
+            .unwrap();
+        let raw = (0x1234_5678u64 << platform::MBOX_HPS_NOTIFY_COUNT_SHIFT) | 1u64;
+        mmio.write64(platform::MBOX_HPS_NOTIFY as usize, raw)
+            .unwrap();
+        let st = mbox.hps_notify_status().unwrap();
+        assert_eq!(st, HpsNotifyStatus { raw, pending: true, count: 0x1234_5678 });
+        assert!(mbox.hps_notify_pending().unwrap());
+
+        // Plain fixture memory does not W1C-clear bit 0, so readback stays true;
+        // verify the exact write32 -> read32 readback sequence on HPS_NOTIFY.
+        assert!(mbox.acknowledge_hps_notify().unwrap());
+        let events = log.events();
+        let tail = &events[events.len() - 2..];
+        assert!(tail[0].write && tail[0].width == 4 && tail[0].value == 1);
+        assert!(!tail[1].write && tail[1].width == 4);
+        assert_eq!(tail[0].offset, platform::MBOX_HPS_NOTIFY as usize);
+        assert_eq!(tail[1].offset, platform::MBOX_HPS_NOTIFY as usize);
+    }
+
+    #[test]
+    fn wait_result_irq_handles_all_race_interleavings() {
+        // Race 1: Result already published before wait starts -> returns
+        // immediately after ack + state check without touching enable_irq/wait_irq.
+        {
+            let mut words = init_mbox_words();
+            let mmio = mmio_from_buffer(&mut words);
+            mmio.write64(platform::MBOX_CORE_STATUS as usize, encoded_accepted(1))
+                .unwrap();
+            let mbox = Mailbox::from_mmio(mmio);
+            let waiter = ScriptedWaiter::new(
+                |_| panic!("enable_irq must not be called when result is already present"),
+                |_, _| panic!("wait_irq must not be called when result is already present"),
+            );
+            let status = mbox.wait_result_irq(1, 100, &waiter).unwrap();
+            assert_eq!(status.result, CoreResult::Accepted);
+            assert_eq!(status.seq, 1);
+        }
+
+        // Race 2: Simultaneous set/clear during acknowledge_hps_notify() ->
+        // readback sees still_pending=true (plain RAM stays 1), loops without
+        // sleeping or calling enable_irq, and observes result published concurrently.
+        {
+            let mut words = init_mbox_words();
+            let mmio = mmio_from_buffer(&mut words);
+            let bg_ptr = words.as_mut_ptr() as usize;
+            let bg_len = words.len() * 4;
+            let producer = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(5));
+                let bg = unsafe { crate::Mmio::from_raw(bg_ptr as *mut u8, bg_len) };
+                bg.write64(platform::MBOX_CORE_STATUS as usize, encoded_accepted(2))
+                    .unwrap();
+            });
+            let mbox = Mailbox::from_mmio(mmio);
+            let waiter = ScriptedWaiter::new(
+                |_| panic!("should loop immediately while still_pending readback is true"),
+                |_, _| panic!("should not block while still_pending readback is true"),
+            );
+            let status = mbox.wait_result_irq(2, 500, &waiter).unwrap();
+            assert_eq!(status.seq, 2);
+            producer.join().unwrap();
+        }
+
+        // Races 3, 4, 6 & 7 with genuine W1C hardware emulation on HPS_NOTIFY:
+        //   - Iteration 1: W1C clears HPS_NOTIFY to 0 -> enable_irq(1) ->
+        //     spurious stale kernel event (count 10) wakes wait_irq(1) while
+        //     CORE_STATUS is still 0 -> loops cleanly without false result!
+        //   - Iteration 2: Event arrives AFTER ack and BEFORE enable_irq(2)
+        //     (simulated by publishing CORE_STATUS + HPS_NOTIFY=1 inside
+        //     enable_irq(2)), so GIC level immediately triggers count 11 in
+        //     wait_irq(2) -> next iteration observes accepted result!
+        {
+            let mut words = init_mbox_words();
+            let w1c_hook: crate::mmio::WriteHook = Arc::new(|base, offset, _w, val| {
+                if offset == platform::MBOX_HPS_NOTIFY as usize {
+                    if val & 1 != 0 {
+                        unsafe {
+                            let p = base.add(offset).cast::<u32>();
+                            let cur = core::ptr::read_volatile(p);
+                            core::ptr::write_volatile(p, cur & !1u32);
+                        }
+                    }
+                    true
+                } else {
+                    false
+                }
+            });
+            let mmio = mmio_from_buffer(&mut words).with_write_hook(Arc::clone(&w1c_hook));
+            // Start with stale HPS_NOTIFY pending=1 from an earlier event.
+            words[platform::MBOX_HPS_NOTIFY as usize / 4] = 1;
+            let mbox = Mailbox::from_mmio(mmio.clone());
+
+            let mmio_enable = mmio.clone();
+            let waiter = ScriptedWaiter::new(
+                move |call| {
+                    if call == 2 {
+                        // Race 3: core publishes state right between ack and
+                        // enable_irq(), and GIC level wakes wait_irq(2).
+                        mmio_enable
+                            .write64(platform::MBOX_CORE_STATUS as usize, encoded_accepted(3))
+                            .unwrap();
+                    }
+                    Ok(())
+                },
+                |call, _| Ok(9 + call),
+            );
+            let status = mbox.wait_result_irq(3, 200, &waiter).unwrap();
+            assert_eq!(status.seq, 3);
+            assert_eq!(status.result, CoreResult::Accepted);
+            assert_eq!(waiter.enable_calls.load(Ordering::SeqCst), 2);
+            assert_eq!(waiter.wait_calls.load(Ordering::SeqCst), 2);
+            assert_eq!(words[platform::MBOX_HPS_NOTIFY as usize / 4], 0);
+
+            // Also verify clear_stale_first + ack_on_receive in wait_hps_notify
+            // with genuine W1C hardware: stale bit 0 is cleared before waiting,
+            // then a new event arrives and is acknowledged to 0 on return.
+            let mut words_ev = init_mbox_words();
+            words_ev[platform::MBOX_HPS_NOTIFY as usize / 4] = 1;
+            let words_ev_ptr = words_ev.as_mut_ptr() as usize;
+            let mmio_ev = mmio_from_buffer(&mut words_ev).with_write_hook(Arc::clone(&w1c_hook));
+            let mbox_ev = Mailbox::from_mmio(mmio_ev);
+            let ev_waiter = ScriptedWaiter::new(
+                move |_| {
+                    // Hardware sets PENDING=1, COUNT=5 while waiting.
+                    unsafe {
+                        let p = (words_ev_ptr as *mut u32)
+                            .add(platform::MBOX_HPS_NOTIFY as usize / 4);
+                        core::ptr::write_volatile(p, 1);
+                        core::ptr::write_volatile(p.add(1), 5);
+                    }
+                    Ok(())
+                },
+                |_, _| Ok(77),
+            );
+            let ev = mbox_ev
+                .wait_hps_notify(&ev_waiter, Some(Duration::from_millis(100)), true, true)
+                .unwrap();
+            assert!(ev.waited_on_irq);
+            assert_eq!(ev.uio_irq_count, Some(77));
+            assert!(ev.status_before_ack.pending);
+            assert_eq!(ev.status_before_ack.count, 5);
+            assert!(!ev.pending_after_ack);
+            assert_eq!(words_ev[platform::MBOX_HPS_NOTIFY as usize / 4], 0);
+
+            // Race 4 + 7: Timeout on wait_result_irq when no result arrives,
+            // AND boundary completion right as wait_irq returns IrqTimeout.
+            let mut words2 = init_mbox_words();
+            let mmio2 = mmio_from_buffer(&mut words2).with_write_hook(Arc::clone(&w1c_hook));
+            let mbox2 = Mailbox::from_mmio(mmio2.clone());
+            let mmio2_wait = mmio2.clone();
+            let boundary_waiter = ScriptedWaiter::new(
+                |_| Ok(()),
+                move |_, _| {
+                    mmio2_wait
+                        .write64(platform::MBOX_CORE_STATUS as usize, encoded_accepted(8))
+                        .unwrap();
+                    Err(UioError::IrqTimeout)
+                },
+            );
+            let st8 = mbox2.wait_result_irq(8, 100, &boundary_waiter).unwrap();
+            assert_eq!(st8.seq, 8);
+
+            // WaitMode::Auto falls back cleanly to PolledFallback when
+            // waiter.enable_irq() returns IrqNotAvailable or IrqControlUnsupported,
+            // while WaitMode::Irq explicitly refuses without polling!
+            let mut words3 = init_mbox_words();
+            let mmio3 = mmio_from_buffer(&mut words3).with_write_hook(Arc::clone(&w1c_hook));
+            let mbox3 = Mailbox::from_mmio(mmio3.clone());
+            let mmio3_bg = mmio3.clone();
+            let eio_waiter = ScriptedWaiter::new(
+                move |_| {
+                    // Result becomes ready shortly after Auto falls back to poll.
+                    mmio3_bg
+                        .write64(platform::MBOX_CORE_STATUS as usize, encoded_accepted(12))
+                        .unwrap();
+                    Err(UioError::IrqNotAvailable)
+                },
+                |_, _| unreachable!(),
+            );
+            let (st12, strat12) = mbox3
+                .wait_result_with_mode(12, 100, WaitMode::Auto, Some(&eio_waiter))
+                .unwrap();
+            assert_eq!(st12.seq, 12);
+            assert_eq!(strat12, WaitStrategyUsed::PolledFallback);
+
+            // Explicit Irq mode refuses on IrqNotAvailable without falling back.
+            let mut words4 = init_mbox_words();
+            let mmio4 = mmio_from_buffer(&mut words4).with_write_hook(w1c_hook);
+            let mbox4 = Mailbox::from_mmio(mmio4);
+            let no_irq_waiter =
+                ScriptedWaiter::new(|_| Err(UioError::IrqNotAvailable), |_, _| unreachable!());
+            assert!(matches!(
+                mbox4.wait_result_with_mode(13, 100, WaitMode::Irq, Some(&no_irq_waiter)),
+                Err(WaitError::Irq(UioError::IrqNotAvailable))
+            ));
+            let no_ctrl_waiter = ScriptedWaiter::new(
+                |_| Err(UioError::IrqControlUnsupported),
+                |_, _| unreachable!(),
+            );
+            assert!(matches!(
+                mbox4.wait_result_with_mode(13, 100, WaitMode::Irq, Some(&no_ctrl_waiter)),
+                Err(WaitError::Irq(UioError::IrqControlUnsupported))
+            ));
+        }
+
+        // Race 5 & 6 with real UioIrq socketpair: delayed core notification +
+        // spurious stale kernel event filtering in wait_hps_notify().
+        {
+            let mut words = init_mbox_words();
+            let mmio = mmio_from_buffer(&mut words);
+            let mbox = Mailbox::from_mmio(mmio.clone());
+            let (lib_fd, mut kernel_fd) = socketpair();
+            let uio_irq = UioIrq::from_file(lib_fd);
+
+            // Inject a stale kernel event count (10) while HPS_NOTIFY.PENDING == 0.
+            kernel_fd.write_all(&10u32.to_ne_bytes()).unwrap();
+            let ptr_addr = words.as_mut_ptr() as usize;
+            let len_bytes = words.len() * 4;
+            let fired = Arc::new(AtomicBool::new(false));
+            let fired_bg = Arc::clone(&fired);
+
+            let sender = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(20));
+                let bg = unsafe { crate::Mmio::from_raw(ptr_addr as *mut u8, len_bytes) };
+                let notify_val = (3u64 << platform::MBOX_HPS_NOTIFY_COUNT_SHIFT) | 1u64;
+                bg.write64(platform::MBOX_HPS_NOTIFY as usize, notify_val)
+                    .unwrap();
+                fired_bg.store(true, Ordering::SeqCst);
+                kernel_fd.write_all(&11u32.to_ne_bytes()).unwrap();
+                kernel_fd
+            });
+
+            let event = mbox
+                .wait_hps_notify(&uio_irq, Some(Duration::from_secs(2)), false, false)
+                .unwrap();
+            assert!(fired.load(Ordering::SeqCst), "must ignore stale event 10");
+            assert!(event.waited_on_irq);
+            assert_eq!(event.uio_irq_count, Some(11));
+            assert!(event.status_before_ack.pending);
+            assert_eq!(event.status_before_ack.count, 3);
+            assert!(event.pending_after_ack);
+            drop(sender.join().unwrap());
+        }
+
+        // Race 7: Boundary completion right as wait_irq reports IrqTimeout ->
+        // final state re-check catches the published notification!
+        {
+            let mut words = init_mbox_words();
+            let mmio = mmio_from_buffer(&mut words);
+            let mbox = Mailbox::from_mmio(mmio.clone());
+            let mmio_for_wait = mmio.clone();
+            let waiter = ScriptedWaiter::new(
+                |_| Ok(()),
+                move |_, _| {
+                    // Notification arrives right at poll expiry.
+                    mmio_for_wait
+                        .write64(
+                            platform::MBOX_HPS_NOTIFY as usize,
+                            (9u64 << platform::MBOX_HPS_NOTIFY_COUNT_SHIFT) | 1u64,
+                        )
+                        .unwrap();
+                    Err(UioError::IrqTimeout)
+                },
+            );
+            let event = mbox
+                .wait_hps_notify(&waiter, Some(Duration::from_millis(50)), false, false)
+                .unwrap();
+            assert_eq!(event.status_before_ack.count, 9);
+            assert!(event.status_before_ack.pending);
+        }
+    }
+
+    #[test]
+    fn wait_result_with_mode_handles_auto_fallback_irq_refusal_and_poll() {
+        let mut words = init_mbox_words();
+        let mmio = mmio_from_buffer(&mut words);
+        mmio.write64(platform::MBOX_CORE_STATUS as usize, encoded_accepted(7))
+            .unwrap();
+        let mbox = Mailbox::from_mmio(mmio.clone());
+
+        // Poll mode never touches the waiter.
+        let panic_waiter = ScriptedWaiter::new(
+            |_| panic!("poll mode must not call enable_irq"),
+            |_, _| panic!("poll mode must not call wait_irq"),
+        );
+        let (st, used) = mbox
+            .wait_result_with_mode(7, 50, WaitMode::Poll, Some(&panic_waiter))
+            .unwrap();
+        assert_eq!(st.seq, 7);
+        assert_eq!(used, WaitStrategyUsed::Poll);
+
+        // Auto mode with CAPS bit 21 clear falls back to PolledFallback;
+        // explicit Irq mode refuses with HpsNotificationUnsupported.
+        mmio.write64(
+            platform::MBOX_CAPS as usize,
+            platform::MBOX_CAPS_VALUE & !(1u64 << platform::MBOX_CAPS_HPS_NOTIFY_BIT),
+        )
+        .unwrap();
+        let (st, used) = mbox
+            .wait_result_with_mode(7, 50, WaitMode::Auto, Some(&panic_waiter))
+            .unwrap();
+        assert_eq!(st.seq, 7);
+        assert_eq!(used, WaitStrategyUsed::PolledFallback);
+        assert!(matches!(
+            mbox.wait_result_with_mode(7, 50, WaitMode::Irq, Some(&panic_waiter)),
+            Err(WaitError::HpsNotificationUnsupported)
+        ));
+
+        // Explicit Irq mode without waiter refuses with IrqNotAvailable.
+        mmio.write64(platform::MBOX_CAPS as usize, platform::MBOX_CAPS_VALUE)
+            .unwrap();
+        assert!(matches!(
+            mbox.wait_result_with_mode(7, 50, WaitMode::Irq, None),
+            Err(WaitError::Irq(UioError::IrqNotAvailable))
+        ));
+
+        // Auto mode without waiter falls back to PolledFallback.
+        let (st, used) = mbox
+            .wait_result_with_mode(7, 50, WaitMode::Auto, None)
+            .unwrap();
+        assert_eq!(st.seq, 7);
+        assert_eq!(used, WaitStrategyUsed::PolledFallback);
+
+        // wait_hps_notify propagates IrqNotAvailable and IrqControlUnsupported.
+        let no_irq = ScriptedWaiter::new(|_| Err(UioError::IrqNotAvailable), |_, _| unreachable!());
+        assert!(matches!(
+            mbox.wait_hps_notify(&no_irq, Some(Duration::from_millis(20)), false, true),
+            Err(WaitError::Irq(UioError::IrqNotAvailable))
+        ));
+        let no_ctrl =
+            ScriptedWaiter::new(|_| Err(UioError::IrqControlUnsupported), |_, _| unreachable!());
+        assert!(matches!(
+            mbox.wait_hps_notify(&no_ctrl, Some(Duration::from_millis(20)), false, true),
+            Err(WaitError::Irq(UioError::IrqControlUnsupported))
+        ));
+    }
+
+    #[test]
+    fn wait_ready_irq_returns_when_core_ready_is_published() {
+        let mut words = init_mbox_words();
+        let mmio = mmio_from_buffer(&mut words);
+        mmio.write64(
+            platform::MBOX_CORE_STATUS as usize,
+            1u64 << platform::MBOX_CORE_STATUS_READY_BIT,
+        )
+        .unwrap();
+        let mbox = Mailbox::from_mmio(mmio);
+        let waiter = ScriptedWaiter::new(|_| Ok(()), |_, _| Ok(1));
+        let status = mbox.wait_ready_irq(50, &waiter).unwrap();
+        assert!(status.ready);
+    }
+
+    #[test]
+    fn boot_execute_with_mode_orders_doorbell_before_hps_notify_ack() {
+        let mut mbox_words = init_mbox_words();
+        let mut ram_words = vec![0u32; (platform::RAM_SIZE / 4) as usize];
+        {
+            let setup = mmio_from_buffer(&mut mbox_words);
+            setup
+                .write64(platform::MBOX_CORE_STATUS as usize, encoded_accepted(4))
+                .unwrap();
+        }
+        let log = AccessLog::new();
+        let mbox = Mailbox::from_mmio(mmio_from_buffer_logged(&mut mbox_words, &log));
+        let bram = Bram::from_mmio(mmio_from_buffer_logged(&mut ram_words, &log));
+        let waiter = ScriptedWaiter::new(|_| Ok(()), |_, _| Ok(1));
+        let (status, strategy) = boot::execute_with_mode(
+            &mbox,
+            &bram,
+            &[0x13, 0x00, 0x00, 0x00],
+            &BootOptions {
+                base: platform::PAYLOAD_BASE,
+                entry: platform::PAYLOAD_BASE,
+                seq: 4,
+                timeout_ms: 100,
+                cmd: platform::MBOX_CMD_BOOT,
+            },
+            WaitMode::Irq,
+            Some(&waiter),
+        )
+        .unwrap();
+        assert_eq!(status.seq, 4);
+        assert_eq!(strategy, WaitStrategyUsed::Irq);
+
+        let events = log.events();
+        let doorbell_idx = events
+            .iter()
+            .position(|e| e.write && e.offset == platform::MBOX_DOORBELL as usize)
+            .unwrap();
+        let first_notify_idx = events
+            .iter()
+            .position(|e| e.offset == platform::MBOX_HPS_NOTIFY as usize)
+            .unwrap();
+        assert!(
+            first_notify_idx > doorbell_idx,
+            "HPS_NOTIFY ack must occur strictly after DOORBELL"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Goal 2: ingrid_bringup repeatable warm core restart tests
+// ---------------------------------------------------------------------------
+
+mod bringup_restart {
+    use std::cell::RefCell;
+
+    use super::mmio_from_buffer;
+    use crate::error::GhrdError;
+    use crate::ghrd::{
+        BringupBus, BringupControl, BringupFsmState, CoreRestartOptions, DrainStage,
+    };
+    use crate::platform;
+
+    /// Behavioral model of the `ingrid_bringup` register file and restart FSM
+    /// matching the finalized Goal 2 contract (#14).
+    struct FakeBringupHw {
+        state: RefCell<HwState>,
+    }
+
+    struct HwState {
+        restart_capable: bool,
+        control: u32,
+        released: bool,
+        core_held: bool,
+        busy: bool,
+        done: bool,
+        err_timeout: bool,
+        err_overlap: bool,
+        stall_active: bool,
+        fsm_state: BringupFsmState,
+        fault_stage: DrainStage,
+        live_stage: DrainStage,
+        epoch: u32,
+        timeout_cycles: u32,
+        /// Next restart behavior injected by tests.
+        script: RestartScript,
+    }
+
+    #[derive(Clone, Copy)]
+    enum RestartScript {
+        CompleteImmediately,
+        TimeoutAt(DrainStage),
+        StayBusyForever(DrainStage),
+        DoneWithoutEpochAdvance,
+    }
+
+    impl FakeBringupHw {
+        fn new(restart_capable: bool) -> Self {
+            Self {
+                state: RefCell::new(HwState {
+                    restart_capable,
+                    control: 1,
+                    released: true,
+                    core_held: false,
+                    busy: false,
+                    done: false,
+                    err_timeout: false,
+                    err_overlap: false,
+                    stall_active: false,
+                    fsm_state: BringupFsmState::Idle,
+                    fault_stage: DrainStage::Idle,
+                    live_stage: DrainStage::Idle,
+                    epoch: 0,
+                    timeout_cycles: platform::BRINGUP_DEFAULT_TIMEOUT_CYCLES,
+                    script: RestartScript::CompleteImmediately,
+                }),
+            }
+        }
+
+        fn set_script(&self, script: RestartScript) {
+            self.state.borrow_mut().script = script;
+        }
+
+        fn simulate_late_unstall(&self) {
+            let mut st = self.state.borrow_mut();
+            assert_eq!(st.fsm_state, BringupFsmState::Timeout);
+            st.stall_active = false;
+            st.fsm_state = BringupFsmState::Parked;
+            st.live_stage = DrainStage::HoldReset;
+        }
+    }
+
+    impl BringupBus for &FakeBringupHw {
+        fn read_reg(&self, offset: u64) -> Result<u32, GhrdError> {
+            let st = self.state.borrow();
+            let val = match offset {
+                platform::BRINGUP_CONTROL => st.control,
+                platform::BRINGUP_STATUS => {
+                    let mut s = 0u32;
+                    if st.released {
+                        s |= platform::BRINGUP_STATUS_CORE_RELEASED_MASK;
+                    }
+                    if st.restart_capable {
+                        s |= platform::BRINGUP_STATUS_RESTART_CAPABLE_MASK;
+                        if st.busy {
+                            s |= platform::BRINGUP_STATUS_RESTART_BUSY_MASK;
+                        }
+                        if st.done {
+                            s |= platform::BRINGUP_STATUS_RESTART_DONE_MASK;
+                        }
+                        if st.err_timeout {
+                            s |= platform::BRINGUP_STATUS_RESTART_ERR_TIMEOUT_MASK;
+                        }
+                        if st.err_overlap {
+                            s |= platform::BRINGUP_STATUS_RESTART_ERR_OVERLAP_MASK;
+                        }
+                        if st.stall_active {
+                            s |= platform::BRINGUP_STATUS_RESTART_STALL_ACTIVE_MASK;
+                        }
+                        if st.core_held {
+                            s |= platform::BRINGUP_STATUS_CORE_HELD_MASK;
+                        }
+                        s |= (st.fsm_state.code() as u32) << platform::BRINGUP_STATUS_FSM_STATE_SHIFT;
+                        s |= (st.live_stage.code() as u32) << platform::BRINGUP_STATUS_DRAIN_STAGE_SHIFT;
+                    }
+                    s
+                }
+                platform::BRINGUP_RESTART_STATUS => {
+                    let mut r = 0u32;
+                    if st.busy {
+                        r |= platform::BRINGUP_RESTART_STATUS_BUSY_MASK;
+                    }
+                    if st.done {
+                        r |= platform::BRINGUP_RESTART_STATUS_DONE_MASK;
+                    }
+                    if st.err_timeout {
+                        r |= platform::BRINGUP_RESTART_STATUS_ERR_TIMEOUT_MASK;
+                    }
+                    if st.err_overlap {
+                        r |= platform::BRINGUP_RESTART_STATUS_ERR_OVERLAP_MASK;
+                    }
+                    if st.stall_active {
+                        r |= platform::BRINGUP_RESTART_STATUS_STALL_ACTIVE_MASK;
+                    }
+                    if st.core_held {
+                        r |= platform::BRINGUP_RESTART_STATUS_CORE_HELD_MASK;
+                    }
+                    r |= (st.fault_stage.code() as u32)
+                        << platform::BRINGUP_RESTART_STATUS_FAULT_STAGE_SHIFT;
+                    r |= (st.live_stage.code() as u32)
+                        << platform::BRINGUP_RESTART_STATUS_LIVE_STAGE_SHIFT;
+                    r
+                }
+                platform::BRINGUP_RESTART_TIMEOUT => st.timeout_cycles,
+                platform::BRINGUP_RESTART_EPOCH => st.epoch,
+                _ => 0,
+            };
+            Ok(val)
+        }
+
+        fn write_reg(&self, offset: u64, value: u32) -> Result<(), GhrdError> {
+            let mut st = self.state.borrow_mut();
+            match offset {
+                platform::BRINGUP_CONTROL => {
+                    if value & platform::BRINGUP_CONTROL_CORE_RELEASE_MASK != 0 {
+                        if st.busy || st.fsm_state == BringupFsmState::Parked || st.err_timeout {
+                            st.err_overlap = true;
+                        } else {
+                            st.control = 1;
+                            st.released = true;
+                            st.core_held = false;
+                        }
+                    }
+                }
+                platform::BRINGUP_RESTART_TIMEOUT => {
+                    st.timeout_cycles = value;
+                }
+                platform::BRINGUP_RESTART_STATUS => {
+                    if value & platform::BRINGUP_RESTART_STATUS_ERR_OVERLAP_MASK != 0 {
+                        st.err_overlap = false;
+                    }
+                    if value & platform::BRINGUP_RESTART_STATUS_ERR_TIMEOUT_MASK != 0
+                        && !st.stall_active
+                    {
+                        st.err_timeout = false;
+                        st.fault_stage = DrainStage::Idle;
+                    }
+                }
+                platform::BRINGUP_RESTART_CTRL => {
+                    if value & platform::BRINGUP_RESTART_CTRL_RESTART_REQ_MASK == 0 {
+                        return Ok(());
+                    }
+                    if st.busy || st.err_timeout {
+                        st.err_overlap = true;
+                        return Ok(());
+                    }
+                    let auto_resume =
+                        (value & platform::BRINGUP_RESTART_CTRL_AUTO_RESUME_MASK) != 0;
+                    match st.script {
+                        RestartScript::CompleteImmediately => {
+                            st.busy = false;
+                            st.done = true;
+                            st.epoch = st.epoch.wrapping_add(1);
+                            st.fsm_state = BringupFsmState::Idle;
+                            st.live_stage = DrainStage::Idle;
+                            st.control = if auto_resume { 1 } else { 0 };
+                            st.released = auto_resume;
+                            st.core_held = !auto_resume;
+                        }
+                        RestartScript::TimeoutAt(stage) => {
+                            st.busy = false;
+                            st.done = false;
+                            st.err_timeout = true;
+                            st.stall_active = true;
+                            st.fsm_state = BringupFsmState::Timeout;
+                            st.fault_stage = stage;
+                            st.live_stage = stage;
+                        }
+                        RestartScript::StayBusyForever(stage) => {
+                            st.busy = true;
+                            st.done = false;
+                            st.stall_active = true;
+                            st.fsm_state = BringupFsmState::Drain;
+                            st.live_stage = stage;
+                        }
+                        RestartScript::DoneWithoutEpochAdvance => {
+                            st.busy = false;
+                            st.done = true;
+                            st.fsm_state = BringupFsmState::Idle;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn bringup_restart_rejects_non_capable_hardware() {
+        let hw = FakeBringupHw::new(false);
+        let ctrl = BringupControl::new(&hw);
+        let st = ctrl.restart_status().unwrap();
+        assert!(!st.restart_capable);
+        assert!(matches!(
+            ctrl.core_restart(&CoreRestartOptions::default()),
+            Err(GhrdError::RestartUnsupported)
+        ));
+        assert!(matches!(
+            ctrl.clear_restart_errors(true, true),
+            Err(GhrdError::RestartUnsupported)
+        ));
+        assert!(matches!(
+            ctrl.set_restart_timeout_cycles(1000),
+            Err(GhrdError::RestartUnsupported)
+        ));
+        assert!(matches!(
+            ctrl.restart_epoch(),
+            Err(GhrdError::RestartUnsupported)
+        ));
+    }
+
+    #[test]
+    fn bringup_restart_auto_resume_and_hold_then_release() {
+        let hw = FakeBringupHw::new(true);
+        let ctrl = BringupControl::new(&hw);
+
+        // Auto-resume restart advances epoch 0 -> 1 and leaves core running.
+        let r1 = ctrl
+            .core_restart(&CoreRestartOptions {
+                auto_resume: true,
+                hw_timeout_cycles: Some(250_000),
+                poll_timeout_ms: 100,
+            })
+            .unwrap();
+        assert_eq!(r1.epoch_before, 0);
+        assert_eq!(r1.epoch_after, 1);
+        assert!(r1.status.done && !r1.status.busy);
+        assert!(r1.status.released && !r1.status.core_held);
+        assert_eq!(r1.status.timeout_cycles, 250_000);
+
+        // Restart-and-hold (AUTO_RESUME=0) advances epoch 1 -> 2 and parks core.
+        let r2 = ctrl
+            .core_restart(&CoreRestartOptions {
+                auto_resume: false,
+                hw_timeout_cycles: None,
+                poll_timeout_ms: 100,
+            })
+            .unwrap();
+        assert_eq!(r2.epoch_before, 1);
+        assert_eq!(r2.epoch_after, 2);
+        assert!(r2.status.core_held && !r2.status.released && !r2.status.requested);
+
+        // core_release() resumes the held core cleanly.
+        let released = ctrl.core_release().unwrap();
+        assert!(released.requested && released.released);
+        let st = ctrl.restart_status().unwrap();
+        assert!(!st.core_held && st.released);
+    }
+
+    #[test]
+    fn bringup_restart_timeout_stall_and_late_unstall_recovery() {
+        let hw = FakeBringupHw::new(true);
+        let ctrl = BringupControl::new(&hw);
+
+        // 1. Trigger drain timeout at BARRIER_UART with STALL_ACTIVE=1.
+        hw.set_script(RestartScript::TimeoutAt(DrainStage::BarrierUart));
+        match ctrl.core_restart(&CoreRestartOptions::default()) {
+            Err(GhrdError::RestartTimeout {
+                fault_stage,
+                stall_active,
+            }) => {
+                assert_eq!(fault_stage, DrainStage::BarrierUart.code());
+                assert!(stall_active);
+            }
+            other => panic!("expected RestartTimeout, got {other:?}"),
+        }
+
+        // 2. While stalled, clearing ERR_TIMEOUT is refused; new restart &
+        //    core_release are refused.
+        assert!(matches!(
+            ctrl.clear_restart_errors(true, false),
+            Err(GhrdError::RestartStalled { .. })
+        ));
+        assert!(matches!(
+            ctrl.core_restart(&CoreRestartOptions::default()),
+            Err(GhrdError::RestartPendingError {
+                err_timeout: true,
+                stall_active: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            ctrl.core_release(),
+            Err(GhrdError::RestartTimeout {
+                stall_active: true,
+                ..
+            })
+        ));
+
+        // 3. Slow target unstalls -> S_TIMEOUT_PARKED.
+        hw.simulate_late_unstall();
+        let parked = ctrl.restart_status().unwrap();
+        assert!(parked.is_timeout_parked());
+        assert!(!parked.stall_active && parked.err_timeout);
+
+        // 4. HPS clears ERR_TIMEOUT -> S_PARKED_READY.
+        let cleared = ctrl.clear_restart_errors(true, false).unwrap();
+        assert!(cleared.cleared_timeout);
+        assert!(cleared.status.is_parked_ready());
+
+        // 5. core_release() still rejected while parked mid-handshake.
+        assert!(matches!(ctrl.core_release(), Err(GhrdError::RestartOverlap)));
+
+        // 6. Retry core_restart succeeds immediately and advances epoch.
+        hw.set_script(RestartScript::CompleteImmediately);
+        let recovered = ctrl.core_restart(&CoreRestartOptions::default()).unwrap();
+        assert_eq!(recovered.epoch_before, 0);
+        assert_eq!(recovered.epoch_after, 1);
+        assert_eq!(recovered.status.fsm_state, BringupFsmState::Idle);
+    }
+
+    #[test]
+    fn bringup_restart_poll_timeout_and_epoch_unchanged_and_mmio_bus() {
+        let hw = FakeBringupHw::new(true);
+        let ctrl = BringupControl::new(&hw);
+
+        // Infinite HW wait (timeout=0) with permanently stalled target ->
+        // surfaces RestartPollTimeout instead of falsely claiming completion.
+        hw.set_script(RestartScript::StayBusyForever(DrainStage::BarrierBram));
+        assert!(matches!(
+            ctrl.core_restart(&CoreRestartOptions {
+                auto_resume: true,
+                hw_timeout_cycles: Some(0),
+                poll_timeout_ms: 5,
+            }),
+            Err(GhrdError::RestartPollTimeout {
+                busy: true,
+                stall_active: true,
+                live_stage,
+            }) if live_stage == DrainStage::BarrierBram.code()
+        ));
+        assert!(matches!(ctrl.core_release(), Err(GhrdError::RestartBusy)));
+
+        // DONE without epoch increment is caught as RestartEpochUnchanged.
+        let hw2 = FakeBringupHw::new(true);
+        hw2.set_script(RestartScript::DoneWithoutEpochAdvance);
+        let ctrl2 = BringupControl::new(&hw2);
+        assert!(matches!(
+            ctrl2.core_restart(&CoreRestartOptions::default()),
+            Err(GhrdError::RestartEpochUnchanged { epoch: 0 })
+        ));
+
+        // Direct MMIO adapter decodes registers from exact generated offsets.
+        let mut words = vec![0u32; (platform::BRINGUP_HPS_SPAN / 4) as usize];
+        let mmio = mmio_from_buffer(&mut words);
+        mmio.write32(platform::BRINGUP_CONTROL as usize, 1).unwrap();
+        mmio.write32(
+            platform::BRINGUP_STATUS as usize,
+            platform::BRINGUP_STATUS_CORE_RELEASED_MASK
+                | platform::BRINGUP_STATUS_RESTART_CAPABLE_MASK,
+        )
+        .unwrap();
+        mmio.write32(platform::BRINGUP_RESTART_EPOCH as usize, 42)
+            .unwrap();
+        mmio.write32(
+            platform::BRINGUP_RESTART_TIMEOUT as usize,
+            platform::BRINGUP_DEFAULT_TIMEOUT_CYCLES,
+        )
+        .unwrap();
+        let mmio_ctrl = BringupControl::from_mmio(mmio);
+        assert_eq!(mmio_ctrl.restart_epoch().unwrap(), 42);
+        assert_eq!(
+            mmio_ctrl.restart_timeout_cycles().unwrap(),
+            platform::BRINGUP_DEFAULT_TIMEOUT_CYCLES
+        );
     }
 }

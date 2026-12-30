@@ -13,8 +13,8 @@ use ingrid_hps::error::{
 };
 use ingrid_hps::platform;
 use ingrid_hps::{
-    AccessWidth, BootRunOptions, BoundaryConfig, BramSelector, CoreResult, IngridHps, MboxInfo,
-    UioIrqControlResult,
+    AccessWidth, BootRunOptions, BoundaryConfig, BramSelector, CoreRestartOptions, CoreResult,
+    IngridHps, MboxInfo, RestartStatus, UioIrqControlResult, WaitMode,
 };
 
 #[derive(Parser, Debug)]
@@ -163,6 +163,30 @@ enum MboxCommand {
         #[arg(long, default_value = "ingrid-mbox")]
         device: String,
     },
+    /// Inspect core-to-HPS notification pending level and monotonic count.
+    NotifyStatus {
+        #[arg(long, default_value = "ingrid-mbox")]
+        device: String,
+    },
+    /// Acknowledge (W1C) the core-to-HPS notification level with MMIO readback.
+    NotifyAck {
+        #[arg(long, default_value = "ingrid-mbox")]
+        device: String,
+    },
+    /// Wait via UIO for a core-to-HPS notification event (race-free ack/rearm).
+    NotifyWait {
+        #[arg(long, default_value = "ingrid-mbox")]
+        device: String,
+        /// Timeout in milliseconds (0 = non-blocking check; omit to wait indefinitely).
+        #[arg(long, value_name = "MS", value_parser = parse_u64_auto)]
+        timeout: Option<u64>,
+        /// Clear any pre-existing pending notification before waiting.
+        #[arg(long)]
+        clear_first: bool,
+        /// Leave HPS_NOTIFY asserted upon return instead of acknowledging it.
+        #[arg(long)]
+        no_ack: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -178,6 +202,9 @@ enum BootCommand {
         seq: Option<u64>,
         #[arg(long, value_parser = parse_u64_auto)]
         timeout: Option<u64>,
+        /// Result wait strategy: auto (IRQ with polling fallback), irq, or poll.
+        #[arg(long, default_value = "auto", value_parser = parse_wait_mode)]
+        wait_mode: WaitMode,
     },
 }
 
@@ -209,6 +236,51 @@ enum LedCommand {
 enum CoreCommand {
     Release,
     Status,
+    /// Perform an HPS-requested repeatable warm core restart (preserves shared RAM).
+    Restart {
+        /// Hold the restarted core in reset (AUTO_RESUME=0) until 'core release'.
+        #[arg(long, conflicts_with = "auto_resume")]
+        hold: bool,
+        /// Automatically resume the core after restart (AUTO_RESUME=1, default).
+        #[arg(long, conflicts_with = "hold")]
+        auto_resume: bool,
+        /// Software poll timeout in milliseconds (default: 2000).
+        #[arg(long, value_name = "MS", value_parser = parse_u64_auto)]
+        timeout_ms: Option<u64>,
+        /// Optional hardware drain watchdog timeout in clk_0 cycles (0 = infinite).
+        #[arg(long, value_name = "CYCLES", value_parser = parse_u32_auto)]
+        hw_timeout_cycles: Option<u32>,
+    },
+    /// Clear sticky restart error flags (ERR_TIMEOUT / ERR_OVERLAP) via W1C.
+    RestartClear {
+        /// Clear ERR_TIMEOUT (requires STALL_ACTIVE=0).
+        #[arg(long)]
+        timeout: bool,
+        /// Clear ERR_OVERLAP.
+        #[arg(long)]
+        overlap: bool,
+    },
+    /// Inspect or configure the hardware drain watchdog timeout (clk_0 cycles).
+    RestartTimeout {
+        /// New timeout in clk_0 cycles (0 = infinite wait); omit to read current value.
+        #[arg(long, value_name = "CYCLES", value_parser = parse_u32_auto)]
+        cycles: Option<u32>,
+    },
+}
+
+
+fn parse_u32_auto(raw: &str) -> Result<u32, String> {
+    let value = parse_u64_auto(raw)?;
+    u32::try_from(value).map_err(|_| format!("integer '{raw}' exceeds 32-bit unsigned range"))
+}
+
+fn parse_wait_mode(raw: &str) -> Result<WaitMode, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(WaitMode::Auto),
+        "irq" => Ok(WaitMode::Irq),
+        "poll" => Ok(WaitMode::Poll),
+        _ => Err("--wait-mode must be one of: auto, irq, poll".to_string()),
+    }
 }
 
 
@@ -325,13 +397,20 @@ fn report_error(err: &HpsError, device_name: Option<&str>) {
         HpsError::Uio(UioError::IrqTimeout) => {
             eprintln!("Error: timed out waiting for an interrupt on '{name}'");
         }
-        HpsError::Uio(UioError::IrqNotAvailable) => {
+        HpsError::Uio(UioError::IrqNotAvailable)
+        | HpsError::Wait(WaitError::Irq(UioError::IrqNotAvailable)) => {
             eprintln!(
-                "Error: UIO device '{name}' has no interrupt attached (UIO_IRQ_NONE); no HPS IRQ is wired in QSys/DTB for it"
+                "Error: UIO device '{name}' has no interrupt attached (UIO_IRQ_NONE); ensure a matching DTB with an interrupts property is loaded"
+            );
+        }
+        HpsError::Mailbox(MailboxError::HpsNotificationUnsupported)
+        | HpsError::Wait(WaitError::HpsNotificationUnsupported) => {
+            eprintln!(
+                "Error: mailbox '{name}' does not support core-to-HPS notifications (CAPS bit 21 clear)"
             );
         }
         HpsError::Wait(WaitError::Timeout) => {
-            eprintln!("Error: timed out waiting for the core result");
+            eprintln!("Error: timed out waiting for the core result or notification");
         }
         HpsError::Wait(WaitError::StaleResult) => {
             eprintln!("Error: the core published a result for a different sequence");
@@ -680,6 +759,69 @@ fn run_mbox(hps: &IngridHps, cmd: MboxCommand) -> i32 {
                 1
             }
         },
+        MboxCommand::NotifyStatus { device } => match hps.mbox_hps_notify_status(&device) {
+            Ok(status) => {
+                println!("HPS_NOTIFY: 0x{:016x}", status.raw);
+                println!("  PENDING: {}", yes_no(status.pending));
+                println!("  NOTIFY_COUNT: {}", status.count);
+                0
+            }
+            Err(err) => {
+                report_error(&err, Some(&device));
+                1
+            }
+        },
+        MboxCommand::NotifyAck { device } => match hps.mbox_ack_hps_notify(&device) {
+            Ok(still_pending) => {
+                println!(
+                    "HPS notification acknowledged; pending after readback: {}",
+                    yes_no(still_pending)
+                );
+                0
+            }
+            Err(err) => {
+                report_error(&err, Some(&device));
+                1
+            }
+        },
+        MboxCommand::NotifyWait {
+            device,
+            timeout,
+            clear_first,
+            no_ack,
+        } => {
+            let timeout = timeout.map(Duration::from_millis);
+            match hps.mbox_wait_hps_notify(&device, timeout, clear_first, !no_ack) {
+                Ok(event) => {
+                    println!("HPS notification received on '{device}':");
+                    println!(
+                        "  PENDING before ack: {}",
+                        yes_no(event.status_before_ack.pending)
+                    );
+                    println!("  NOTIFY_COUNT:       {}", event.status_before_ack.count);
+                    println!(
+                        "  PENDING after ack:  {}",
+                        yes_no(event.pending_after_ack)
+                    );
+                    println!("  Waited on UIO IRQ:  {}", yes_no(event.waited_on_irq));
+                    if let Some(count) = event.uio_irq_count {
+                        println!("  UIO IRQ count:      {count}");
+                    }
+                    0
+                }
+                Err(err) => {
+                    report_error(&err, Some(&device));
+                    if matches!(
+                        err,
+                        HpsError::Wait(WaitError::Timeout) | HpsError::Uio(UioError::IrqTimeout)
+                    ) {
+                        2
+                    } else {
+                        1
+                    }
+                }
+            }
+        }
         MboxCommand::Status { device } => match hps.mbox_status(&device) {
             Ok(status) => {
                 println!("IRQ_STATUS: 0x{:016x}", status.irq.raw);
@@ -702,6 +844,14 @@ fn run_mbox(hps: &IngridHps, cmd: MboxCommand) -> i32 {
                 );
                 println!("  LAST_SEQ: {}", status.core.seq);
                 println!("DOORBELL_COUNT: {}", status.doorbell_count);
+                match status.hps_notify {
+                    Some(notify) => {
+                        println!("HPS_NOTIFY: 0x{:016x}", notify.raw);
+                        println!("  PENDING: {}", on_off(notify.pending));
+                        println!("  NOTIFY_COUNT: {}", notify.count);
+                    }
+                    None => println!("HPS_NOTIFY: unsupported"),
+                }
                 0
             }
             Err(err) => {
@@ -751,10 +901,18 @@ fn print_mbox_info(hps: &IngridHps, info: &MboxInfo) {
     println!("  OVERRUN flag: {}", on_off(info.caps.overrun_flag));
     println!("  ACK_ERROR flag: {}", on_off(info.caps.ack_error_flag));
     println!("  DOORBELL_COUNT: {}", on_off(info.caps.doorbell_count));
+    println!("  HPS_NOTIFY: {}", on_off(info.caps.hps_notify));
 }
 
 fn run_boot(hps: &IngridHps, cmd: BootCommand) -> i32 {
-    let BootCommand::Run { payload, base, entry, seq, timeout } = cmd;
+    let BootCommand::Run {
+        payload,
+        base,
+        entry,
+        seq,
+        timeout,
+        wait_mode,
+    } = cmd;
     let base = base.unwrap_or(platform::PAYLOAD_BASE);
     let entry = entry.unwrap_or(base);
     let timeout_ms = timeout.unwrap_or(ingrid_hps::protocol::boot::DEFAULT_TIMEOUT_MS);
@@ -764,6 +922,7 @@ fn run_boot(hps: &IngridHps, cmd: BootCommand) -> i32 {
         entry,
         seq,
         timeout_ms,
+        wait_mode,
     };
     match hps.boot_run(&options) {
         Ok(outcome) => {
@@ -791,6 +950,9 @@ fn run_boot(hps: &IngridHps, cmd: BootCommand) -> i32 {
                     }
                     platform::BOOT_REASON_ACK_MISMATCH => "the hardware reported ACK_ERROR",
                     platform::BOOT_REASON_INTERNAL => "internal bootloader error",
+                    platform::BOOT_REASON_PAYLOAD_ACTIVE => {
+                        "a payload is already running; restart the core before booting another image"
+                    }
                     _ => "unknown reject reason",
                 };
                 println!(
@@ -811,8 +973,9 @@ fn run_boot(hps: &IngridHps, cmd: BootCommand) -> i32 {
                 outcome.entry, outcome.seq
             );
             println!(
-                "Doorbell rung; waiting up to {} ms for the core result",
-                outcome.timeout_ms
+                "Doorbell rung; waited up to {} ms (strategy: {})",
+                outcome.timeout_ms,
+                outcome.wait_strategy.name()
             );
             println!(
                 "Core result: {} (seq {}, reason {})",
@@ -967,6 +1130,50 @@ fn run_ghrd(hps: &IngridHps, cmd: GhrdCommand) -> i32 {
     }
 }
 
+fn print_restart_status(status: &RestartStatus) {
+    println!(
+        "CONTROL 0x{:08x}: CORE_RELEASE {}",
+        status.control,
+        yes_no(status.requested)
+    );
+    println!(
+        "STATUS  0x{:08x}: HALTED {}, CORE_RELEASED {}, RESTART_CAPABLE {}",
+        status.status,
+        yes_no(status.halted),
+        yes_no(status.released),
+        yes_no(status.restart_capable)
+    );
+    if status.restart_capable {
+        println!(
+            "RESTART_STATUS 0x{:08x}: BUSY {}, DONE {}, CORE_HELD {}, STALL_ACTIVE {}, ERR_TIMEOUT {}, ERR_OVERLAP {}",
+            status.restart_status_raw,
+            yes_no(status.busy),
+            yes_no(status.done),
+            yes_no(status.core_held),
+            yes_no(status.stall_active),
+            yes_no(status.err_timeout),
+            yes_no(status.err_overlap)
+        );
+        println!(
+            "  FSM_STATE:   {} ({})",
+            status.fsm_state.name(),
+            status.fsm_state.code()
+        );
+        println!(
+            "  LIVE_STAGE:  {} ({})",
+            status.live_stage.name(),
+            status.live_stage.code()
+        );
+        println!(
+            "  FAULT_STAGE: {} ({})",
+            status.fault_stage.name(),
+            status.fault_stage.code()
+        );
+        println!("  RESTART_EPOCH:   {}", status.epoch);
+        println!("  RESTART_TIMEOUT: {} cycles", status.timeout_cycles);
+    }
+}
+
 fn run_core(hps: &IngridHps, cmd: CoreCommand) -> i32 {
     match cmd {
         CoreCommand::Release => match hps.core_release() {
@@ -996,22 +1203,104 @@ fn run_core(hps: &IngridHps, cmd: CoreCommand) -> i32 {
                 1
             }
         },
-        CoreCommand::Status => match hps.core_status() {
-            Ok(state) => {
-                println!(
-                    "CONTROL 0x{:08x}: CORE_RELEASE {}",
-                    state.control, yes_no(state.requested)
-                );
-                println!(
-                    "STATUS  0x{:08x}: HALTED {}, CORE_RELEASED {}",
-                    state.status, yes_no(state.halted), yes_no(state.released)
-                );
+        CoreCommand::Status => match hps.core_restart_status() {
+            Ok(status) => {
+                print_restart_status(&status);
                 0
             }
             Err(err) => {
                 report_error(&err, None);
                 1
             }
+        },
+        CoreCommand::Restart {
+            hold,
+            auto_resume: _,
+            timeout_ms,
+            hw_timeout_cycles,
+        } => {
+            let options = CoreRestartOptions {
+                auto_resume: !hold,
+                hw_timeout_cycles,
+                poll_timeout_ms: timeout_ms
+                    .unwrap_or(ingrid_hps::ghrd::DEFAULT_RESTART_POLL_TIMEOUT_MS),
+            };
+            match hps.core_restart(&options) {
+                Ok(outcome) => {
+                    println!(
+                        "Core restart completed (epoch {} -> {}, mode: {})",
+                        outcome.epoch_before,
+                        outcome.epoch_after,
+                        if outcome.auto_resume {
+                            "auto-resume"
+                        } else {
+                            "held in reset"
+                        }
+                    );
+                    print_restart_status(&outcome.status);
+                    0
+                }
+                Err(err) => {
+                    report_error(&err, None);
+                    1
+                }
+            }
+        }
+        CoreCommand::RestartClear { timeout, overlap } => {
+            let (clear_timeout, clear_overlap) = if !timeout && !overlap {
+                (true, true)
+            } else {
+                (timeout, overlap)
+            };
+            match hps.core_restart_clear_errors(clear_timeout, clear_overlap) {
+                Ok(outcome) => {
+                    println!(
+                        "Restart error flags updated (cleared timeout: {}, cleared overlap: {})",
+                        yes_no(outcome.cleared_timeout),
+                        yes_no(outcome.cleared_overlap)
+                    );
+                    print_restart_status(&outcome.status);
+                    0
+                }
+                Err(err) => {
+                    report_error(&err, None);
+                    1
+                }
+            }
+        }
+        CoreCommand::RestartTimeout { cycles } => match cycles {
+            Some(cycles) => match hps.core_restart_set_timeout(cycles) {
+                Ok(readback) => {
+                    println!(
+                        "RESTART_TIMEOUT set to {} cycles{}",
+                        readback,
+                        if readback == 0 {
+                            " (watchdog disabled / infinite wait)"
+                        } else {
+                            ""
+                        }
+                    );
+                    0
+                }
+                Err(err) => {
+                    report_error(&err, None);
+                    1
+                }
+            },
+            None => match hps.core_restart_status() {
+                Ok(status) => {
+                    if !status.restart_capable {
+                        report_error(&HpsError::Ghrd(GhrdError::RestartUnsupported), None);
+                        return 1;
+                    }
+                    println!("RESTART_TIMEOUT: {} cycles", status.timeout_cycles);
+                    0
+                }
+                Err(err) => {
+                    report_error(&err, None);
+                    1
+                }
+            },
         },
     }
 }

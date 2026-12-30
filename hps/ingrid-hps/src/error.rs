@@ -156,6 +156,7 @@ pub enum MailboxError {
     Io(io::Error),
     Access(AccessError),
     NotIngridMbox,
+    HpsNotificationUnsupported,
     StagingMismatch,
     SequenceOutOfRange,
 }
@@ -191,6 +192,9 @@ impl fmt::Display for MailboxError {
             MailboxError::NotIngridMbox => {
                 f.write_str("the device is not the Ingrid mailbox (ID/CAPS mismatch)")
             }
+            MailboxError::HpsNotificationUnsupported => f.write_str(
+                "mailbox hardware does not support core-to-HPS notifications (CAPS bit 21 clear)",
+            ),
             MailboxError::StagingMismatch => {
                 f.write_str("the staging register readback did not match the request")
             }
@@ -248,6 +252,9 @@ pub enum WaitError {
     DoorbellOverrun,
     AckError,
     SequenceOutOfRange,
+    HpsNotificationUnsupported,
+    NotIngridMbox,
+    Irq(UioError),
     Access(AccessError),
 }
 
@@ -267,6 +274,13 @@ impl fmt::Display for WaitError {
             WaitError::SequenceOutOfRange => {
                 f.write_str("the request sequence does not fit the 32-bit mailbox fields")
             }
+            WaitError::HpsNotificationUnsupported => f.write_str(
+                "mailbox hardware does not support core-to-HPS notifications (CAPS bit 21 clear)",
+            ),
+            WaitError::NotIngridMbox => {
+                f.write_str("the device is not the Ingrid mailbox (ID/CAPS mismatch)")
+            }
+            WaitError::Irq(err) => write!(f, "UIO interrupt wait failed: {err}"),
             WaitError::Access(err) => write!(f, "{err}"),
         }
     }
@@ -277,6 +291,12 @@ impl std::error::Error for WaitError {}
 impl From<AccessError> for WaitError {
     fn from(err: AccessError) -> Self {
         WaitError::Access(err)
+    }
+}
+
+impl From<UioError> for WaitError {
+    fn from(err: UioError) -> Self {
+        WaitError::Irq(err)
     }
 }
 
@@ -424,6 +444,24 @@ pub enum GhrdError {
     LedValueOutOfRange(u8),
     LedReadbackMismatch { actual: u32, expected: u32 },
     CoreReleaseNotEffective { requested: bool, released: bool },
+    RestartUnsupported,
+    RestartBusy,
+    RestartOverlap,
+    RestartTimeout { fault_stage: u8, stall_active: bool },
+    RestartStalled { live_stage: u8 },
+    RestartPendingError {
+        err_timeout: bool,
+        err_overlap: bool,
+        stall_active: bool,
+        fault_stage: u8,
+    },
+    RestartPollTimeout {
+        busy: bool,
+        stall_active: bool,
+        live_stage: u8,
+    },
+    RestartEpochUnchanged { epoch: u32 },
+    RestartAccess(AccessError),
     Io(io::Error),
     IoContext(String, io::Error),
 }
@@ -458,9 +496,58 @@ impl GhrdError {
                 yes_no(*requested),
                 yes_no(*released)
             ),
+            GhrdError::RestartUnsupported => {
+                "ingrid_bringup hardware does not report RESTART_CAPABLE (STATUS bit 2 clear)".to_string()
+            }
+            GhrdError::RestartBusy => {
+                "a core restart is already in progress (RESTART_STATUS.BUSY set)".to_string()
+            }
+            GhrdError::RestartOverlap => {
+                "overlapping restart or core-release request was rejected by hardware (ERR_OVERLAP set)".to_string()
+            }
+            GhrdError::RestartTimeout {
+                fault_stage,
+                stall_active,
+            } => format!(
+                "core restart timed out in drain stage {fault_stage} (STALL_ACTIVE {})",
+                yes_no(*stall_active)
+            ),
+            GhrdError::RestartStalled { live_stage } => format!(
+                "cannot clear ERR_TIMEOUT while bus target remains stalled (STALL_ACTIVE yes, live stage {live_stage})"
+            ),
+            GhrdError::RestartPendingError {
+                err_timeout,
+                err_overlap,
+                stall_active,
+                fault_stage,
+            } => format!(
+                "unacknowledged restart error present (ERR_TIMEOUT {}, ERR_OVERLAP {}, STALL_ACTIVE {}, fault stage {fault_stage}); clear errors first",
+                yes_no(*err_timeout),
+                yes_no(*err_overlap),
+                yes_no(*stall_active)
+            ),
+            GhrdError::RestartPollTimeout {
+                busy,
+                stall_active,
+                live_stage,
+            } => format!(
+                "timed out polling core restart completion (BUSY {}, STALL_ACTIVE {}, live stage {live_stage})",
+                yes_no(*busy),
+                yes_no(*stall_active)
+            ),
+            GhrdError::RestartEpochUnchanged { epoch } => format!(
+                "core restart reported DONE without advancing RESTART_EPOCH (still {epoch})"
+            ),
+            GhrdError::RestartAccess(err) => err.to_string(),
             GhrdError::Io(err) => format!("{err}"),
             GhrdError::IoContext(message, _err) => message.clone(),
         }
+    }
+}
+
+impl From<AccessError> for GhrdError {
+    fn from(err: AccessError) -> Self {
+        GhrdError::RestartAccess(err)
     }
 }
 
