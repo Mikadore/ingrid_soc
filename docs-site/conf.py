@@ -87,7 +87,8 @@ mermaid_init_config = {
         "padding": 14,
         "nodeSpacing": 36,
         "rankSpacing": 48,
-        "wrappingWidth": 240,
+        "wrappingWidth": 260,
+        "subGraphTitleMargin": {"top": 10, "bottom": 16},
         "useMaxWidth": True,
     },
     "state": {
