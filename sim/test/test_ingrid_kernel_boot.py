@@ -64,20 +64,36 @@ STACK_GUARD_MAGIC = 0xA55A_5AA5_C33C_3CC3
 GUARD_STEP_MIX = 0x9E37_79B9_7F4A_7C15
 PANIC_MAGIC = 0x494E_4752_4944_4552  # "INGRIDER"
 
-# M6 IPC constants (matching kernel/src/ipc.zig and kernel/src/mailbox.zig).
+# IPC v2 constants (matching kernel/src/ipc_v2.zig and kernel/src/mailbox.zig).
 IPC_BASE = PLATFORM["ipc"]["base"]
 IPC_MAGIC = 0x494E_4752_4950_4331  # "INGRIPC1"
-IPC_REQ_BASE = IPC_BASE + 0x40
-IPC_RSP_BASE = IPC_BASE + 0x840
+IPC_VERSION = 2
+IPC_H2F_REQ_OFFSET = 0x0080
+IPC_F2H_RSP_OFFSET = 0x0880
+IPC_F2H_REQ_OFFSET = 0x1080
+IPC_H2F_RSP_OFFSET = 0x1880
+IPC_H2F_REQ_BASE = IPC_BASE + IPC_H2F_REQ_OFFSET
+IPC_F2H_RSP_BASE = IPC_BASE + IPC_F2H_RSP_OFFSET
+IPC_F2H_REQ_BASE = IPC_BASE + IPC_F2H_REQ_OFFSET
+IPC_H2F_RSP_BASE = IPC_BASE + IPC_H2F_RSP_OFFSET
 IPC_SLOT_COUNT = 8
 IPC_SLOT_SIZE = 256
 IPC_OWNER_FREE = 0
 IPC_OWNER_READY = 1
-IPC_MSG_PING = 1
-IPC_MSG_ECHO = 2
-IPC_MSG_GET_STATS = 3
+IPC_KIND_REQUEST = 1
+IPC_KIND_RESPONSE = 2
+IPC_KIND_EVENT = 3
+IPC_OP_PING = 0x0001
+IPC_OP_ECHO = 0x0002
+IPC_OP_GET_STATS = 0x0003
+IPC_OP_TEST_CALL_HPS = 0x0004
+IPC_OP_EVT_BOOT_READY = 0x0101
+IPC_OP_EVT_HEARTBEAT = 0x0102
+IPC_OP_EVT_HOST_CALL_DONE = 0x0103
+IPC_OP_HOST_ECHO = 0x0201
 IPC_STATUS_OK = 0
 IPC_STATUS_BAD_SEQ = 1
+IPC_HOST_CALL_OK = 0
 CMD_IPC = 2
 
 
@@ -123,22 +139,41 @@ async def _wait_counter_gt(bench: BootSliceBench, threshold: int, max_ms: int = 
     return bench.responder.mem.read_word64(counter_addr)
 
 
+def _write_u32_bram(bench: BootSliceBench, addr: int, val: int) -> None:
+    bench.responder.mem.data[addr:addr + 4] = struct.pack("<I", val)
+
+
+def _read_u32_bram(bench: BootSliceBench, addr: int) -> int:
+    return struct.unpack("<I", bench.responder.mem.data[addr:addr + 4])[0]
+
+
 def _write_u64_bram(bench: BootSliceBench, addr: int, val: int) -> None:
     bench.responder.mem.data[addr:addr + 8] = struct.pack("<Q", val)
 
 
-def _submit_ipc_req(
-    bench: BootSliceBench, slot: int, seq: int, msg_type: int, payload: bytes = b""
+def _submit_v2_slot(
+    bench: BootSliceBench,
+    ring_base: int,
+    slot: int,
+    ring_seq: int,
+    corr_id: int,
+    opcode: int,
+    kind: int,
+    status: int = 0,
+    payload: bytes = b"",
 ) -> None:
-    base = IPC_REQ_BASE + slot * IPC_SLOT_SIZE
-    assert bench.responder.mem.read_word64(base + 0x00) == IPC_OWNER_FREE
-    _write_u64_bram(bench, base + 0x08, seq)
-    _write_u64_bram(bench, base + 0x10, msg_type)
-    _write_u64_bram(bench, base + 0x18, len(payload))
+    base = ring_base + slot * IPC_SLOT_SIZE
+    assert _read_u32_bram(bench, base + 0x00) == IPC_OWNER_FREE
+    _write_u32_bram(bench, base + 0x04, 0)
+    _write_u32_bram(bench, base + 0x08, ring_seq)
+    _write_u32_bram(bench, base + 0x0C, corr_id)
+    _write_u32_bram(bench, base + 0x10, (opcode & 0xFFFF) | ((kind & 0xFF) << 16))
+    _write_u32_bram(bench, base + 0x14, (status & 0xFFFF) | ((len(payload) & 0xFFFF) << 16))
+    _write_u64_bram(bench, base + 0x18, 0)
     if payload:
         bench.responder.mem.data[base + 0x20:base + 0x20 + len(payload)] = payload
-    # Publish owner LAST after metadata + payload writes.
-    _write_u64_bram(bench, base + 0x00, IPC_OWNER_READY)
+    # Publish atomic 32-bit owner LAST after metadata + payload writes.
+    _write_u32_bram(bench, base + 0x00, IPC_OWNER_READY)
 
 
 async def _ring_ipc_doorbell(bench: BootSliceBench, doorbell_seq: int) -> None:
@@ -146,24 +181,26 @@ async def _ring_ipc_doorbell(bench: BootSliceBench, doorbell_seq: int) -> None:
     await bench.mbox.write32(MBOX["DOORBELL"], 1)
 
 
-async def _wait_ipc_rsp(
-    bench: BootSliceBench, slot: int, max_ms: int = 3
-) -> tuple[int, int, int, bytes]:
-    base = IPC_RSP_BASE + slot * IPC_SLOT_SIZE
+async def _wait_v2_slot(
+    bench: BootSliceBench, ring_base: int, slot: int, max_ms: int = 4
+) -> tuple[int, int, int, int, int, bytes]:
+    base = ring_base + slot * IPC_SLOT_SIZE
     for _ in range(max_ms * 40):
-        if bench.responder.mem.read_word64(base + 0x00) == IPC_OWNER_READY:
-            seq = bench.responder.mem.read_word64(base + 0x08)
-            ts = bench.responder.mem.read_word64(base + 0x10)
-            lf = bench.responder.mem.read_word64(base + 0x18)
-            msg_type = ts & 0xFFFF_FFFF
-            status = (ts >> 32) & 0xFFFF_FFFF
-            length = lf & 0xFFFF_FFFF
+        if _read_u32_bram(bench, base + 0x00) == IPC_OWNER_READY:
+            ring_seq = _read_u32_bram(bench, base + 0x08)
+            corr_id = _read_u32_bram(bench, base + 0x0C)
+            op_kind = _read_u32_bram(bench, base + 0x10)
+            st_len = _read_u32_bram(bench, base + 0x14)
+            opcode = op_kind & 0xFFFF
+            kind = (op_kind >> 16) & 0xFF
+            status = st_len & 0xFFFF
+            length = (st_len >> 16) & 0xFFFF
             payload = bytes(bench.responder.mem.data[base + 0x20:base + 0x20 + length])
-            # Release reply slot ownership back to kernel LAST.
-            _write_u64_bram(bench, base + 0x00, IPC_OWNER_FREE)
-            return seq, msg_type, status, payload
+            # Release 32-bit owner LAST.
+            _write_u32_bram(bench, base + 0x00, IPC_OWNER_FREE)
+            return ring_seq, corr_id, opcode, kind, status, payload
         await Timer(25_000, unit="ns")
-    raise AssertionError(f"timed out waiting for IPC reply in slot {slot}")
+    raise AssertionError(f"timed out waiting for IPC v2 slot {slot} at 0x{ring_base:x}")
 
 
 def _kernel_bytes() -> bytes:
@@ -246,19 +283,48 @@ async def kernel_m6_boots_runs_timers_wfi_uart_irq_and_ipc_protocol(dut):
     assert timer_match is not None and int(timer_match.group(1)) >= 1
 
     assert re.fullmatch(
-        rf"\[\d+\.\d{{3}}s\] INFO\(ipc\): magic=INGRIPC1 slots=8 slot_bytes=256 "
-        rf"req=0x{IPC_REQ_BASE:x} rsp=0x{IPC_RSP_BASE:x}",
+        rf"\[\d+\.\d{{3}}s\] INFO\(ipc\): magic=INGRIPC1 ver=2 slots=8 slot_bytes=256 "
+        rf"h2f_req=0x{IPC_H2F_REQ_BASE:x} f2h_rsp=0x{IPC_F2H_RSP_BASE:x} "
+        rf"f2h_req=0x{IPC_F2H_REQ_BASE:x} h2f_rsp=0x{IPC_H2F_RSP_BASE:x}",
         lines[4],
-    ), f"unexpected M6 ipc log line: {lines[4]!r}"
+    ), f"unexpected IPC v2 log line: {lines[4]!r}"
 
-    # Verify IPC channel header in shared BRAM.
+    # Verify IPC v2 channel header in shared BRAM.
     assert bench.responder.mem.read_word64(IPC_BASE + 0x00) == IPC_MAGIC
-    assert bench.responder.mem.read_word64(IPC_BASE + 0x08) == 1
+    assert bench.responder.mem.read_word64(IPC_BASE + 0x08) == IPC_VERSION
     assert bench.responder.mem.read_word64(IPC_BASE + 0x10) == (IPC_SLOT_COUNT | (IPC_SLOT_SIZE << 32))
+    assert bench.responder.mem.read_word64(IPC_BASE + 0x18) == IPC_H2F_REQ_OFFSET
+    assert bench.responder.mem.read_word64(IPC_BASE + 0x20) == IPC_F2H_RSP_OFFSET
+    assert bench.responder.mem.read_word64(IPC_BASE + 0x28) == IPC_F2H_REQ_OFFSET
+    assert bench.responder.mem.read_word64(IPC_BASE + 0x30) == IPC_H2F_RSP_OFFSET
 
     await bench.wait_result_magic(RESULT["magic"])
     counter_1 = await _wait_counter_gt(bench, 0, max_ms=3)
     assert 0 < counter_1 < 100
+
+    # Flow 2: Drain unsolicited EVT_BOOT_READY and at least one EVT_HEARTBEAT from f2h_req.
+    f2h_req_tail = 0
+    f2h_req_expected_seq = 1
+    ev_seq, ev_cid, ev_op, ev_kind, ev_st, ev_pay = await _wait_v2_slot(
+        bench, IPC_F2H_REQ_BASE, f2h_req_tail
+    )
+    assert (ev_seq, ev_cid, ev_op, ev_kind, ev_st, len(ev_pay)) == (
+        f2h_req_expected_seq, 0, IPC_OP_EVT_BOOT_READY, IPC_KIND_EVENT, IPC_STATUS_OK, 8
+    )
+    assert struct.unpack("<Q", ev_pay)[0] > 0
+    f2h_req_tail = (f2h_req_tail + 1) % IPC_SLOT_COUNT
+    f2h_req_expected_seq += 1
+
+    hb_seq, hb_cid, hb_op, hb_kind, hb_st, hb_pay = await _wait_v2_slot(
+        bench, IPC_F2H_REQ_BASE, f2h_req_tail
+    )
+    assert (hb_seq, hb_cid, hb_op, hb_kind, hb_st, len(hb_pay)) == (
+        f2h_req_expected_seq, 0, IPC_OP_EVT_HEARTBEAT, IPC_KIND_EVENT, IPC_STATUS_OK, 16
+    )
+    hb_uptime, hb_cnt = struct.unpack("<2Q", hb_pay)
+    assert hb_uptime > 0 and hb_cnt >= 1
+    f2h_req_tail = (f2h_req_tail + 1) % IPC_SLOT_COUNT
+    f2h_req_expected_seq += 1
 
     # Wake WFI via UART RX ('Z', '!').
     irq_log_task = cocotb.start_soon(_capture_uart_lines(dut, 2))
@@ -269,78 +335,148 @@ async def kernel_m6_boots_runs_timers_wfi_uart_irq_and_ipc_protocol(dut):
     assert re.fullmatch(r"\[\d+\.\d{3}s\] INFO\(irq\): uart rx=0x21 count=2", irq_lines[1])
     assert int(dut.uart_irq.value) == 0
 
-    # Clear boot HPS_NOTIFY before testing IPC reply notifications.
+    # Clear boot/event HPS_NOTIFY before testing IPC reply notifications.
     await bench.ack_hps_notify()
-    assert int(dut.mailbox_hps_irq.value) == 0
 
-    # M6 IPC Test 1: PING (slot 0, seq 1) -> wakes WFI, asserts HPS_NOTIFY.
-    _submit_ipc_req(bench, 0, 1, IPC_MSG_PING)
+    # Flow 1 Test 1: PING (slot 0, ring_seq=1, corr_id=101).
+    _submit_v2_slot(bench, IPC_H2F_REQ_BASE, 0, 1, 101, IPC_OP_PING, IPC_KIND_REQUEST)
     await _ring_ipc_doorbell(bench, 2)
-    seq, mtype, status, payload = await _wait_ipc_rsp(bench, 0)
-    assert (seq, mtype, status, len(payload)) == (1, IPC_MSG_PING, IPC_STATUS_OK, 8)
+    seq, cid, op, kind, status, payload = await _wait_v2_slot(bench, IPC_F2H_RSP_BASE, 0)
+    assert (seq, cid, op, kind, status, len(payload)) == (
+        1, 101, IPC_OP_PING, IPC_KIND_RESPONSE, IPC_STATUS_OK, 8
+    )
     assert struct.unpack("<Q", payload)[0] > 0
     await bench.wait_hps_irq(1)
     await bench.ack_hps_notify()
 
-    # M6 IPC Test 2: ECHO (slot 1, seq 2).
-    _submit_ipc_req(bench, 1, 2, IPC_MSG_ECHO, b"ingrid-m6-ipc")
+    # Flow 1 Test 2: ECHO (slot 1, ring_seq=2, corr_id=102).
+    _submit_v2_slot(bench, IPC_H2F_REQ_BASE, 1, 2, 102, IPC_OP_ECHO, IPC_KIND_REQUEST, 0, b"ingrid-v2-ipc")
     await _ring_ipc_doorbell(bench, 3)
-    seq, mtype, status, payload = await _wait_ipc_rsp(bench, 1)
-    assert (seq, mtype, status, payload) == (2, IPC_MSG_ECHO, IPC_STATUS_OK, b"ingrid-m6-ipc")
+    seq, cid, op, kind, status, payload = await _wait_v2_slot(bench, IPC_F2H_RSP_BASE, 1)
+    assert (seq, cid, op, kind, status, payload) == (
+        2, 102, IPC_OP_ECHO, IPC_KIND_RESPONSE, IPC_STATUS_OK, b"ingrid-v2-ipc"
+    )
     await bench.wait_hps_irq(1)
     await bench.ack_hps_notify()
 
-    # M6 IPC Test 3: GET_STATS (slot 2, seq 3).
-    _submit_ipc_req(bench, 2, 3, IPC_MSG_GET_STATS)
+    # Flow 1 Test 3: GET_STATS (slot 2, ring_seq=3, corr_id=103).
+    _submit_v2_slot(bench, IPC_H2F_REQ_BASE, 2, 3, 103, IPC_OP_GET_STATS, IPC_KIND_REQUEST)
     await _ring_ipc_doorbell(bench, 4)
-    seq, mtype, status, payload = await _wait_ipc_rsp(bench, 2)
-    assert (seq, mtype, status, len(payload)) == (3, IPC_MSG_GET_STATS, IPC_STATUS_OK, 48)
+    seq, cid, op, kind, status, payload = await _wait_v2_slot(bench, IPC_F2H_RSP_BASE, 2)
+    assert (seq, cid, op, kind, status, len(payload)) == (
+        3, 103, IPC_OP_GET_STATS, IPC_KIND_RESPONSE, IPC_STATUS_OK, 48
+    )
     uptime, hb, heap_used, heap_rem, wfi_wakes, uart_rx = struct.unpack("<6Q", payload)
     assert uptime > 0 and hb >= 1 and heap_used == 0 and heap_rem > 4096
     assert wfi_wakes >= 1 and uart_rx == 2
     await bench.wait_hps_irq(1)
     await bench.ack_hps_notify()
 
-    # M6 IPC Test 4: 7-message burst wrapping past slot 7 back into slots 0..1 (seqs 4..10).
+    # Flow 1 Test 4: 7-message burst wrapping past slot 7 back into slots 0..1 (ring_seqs 4..10).
     for i in range(7):
         slot = (3 + i) % IPC_SLOT_COUNT
         msg = f"wrap-{i}".encode("ascii")
-        _submit_ipc_req(bench, slot, 4 + i, IPC_MSG_ECHO, msg)
+        _submit_v2_slot(bench, IPC_H2F_REQ_BASE, slot, 4 + i, 200 + i, IPC_OP_ECHO, IPC_KIND_REQUEST, 0, msg)
     await _ring_ipc_doorbell(bench, 5)
     for i in range(7):
         slot = (3 + i) % IPC_SLOT_COUNT
-        seq, mtype, status, payload = await _wait_ipc_rsp(bench, slot)
-        assert (seq, mtype, status, payload) == (
-            4 + i, IPC_MSG_ECHO, IPC_STATUS_OK, f"wrap-{i}".encode("ascii")
+        seq, cid, op, kind, status, payload = await _wait_v2_slot(bench, IPC_F2H_RSP_BASE, slot)
+        assert (seq, cid, op, kind, status, payload) == (
+            4 + i, 200 + i, IPC_OP_ECHO, IPC_KIND_RESPONSE, IPC_STATUS_OK, f"wrap-{i}".encode("ascii")
         )
     await bench.wait_hps_irq(1)
     await bench.ack_hps_notify()
 
-    # M6 IPC Test 5: out-of-order seq=99 -> BAD_SEQ, then valid seq=11 succeeds.
-    _submit_ipc_req(bench, 2, 99, IPC_MSG_PING)
+    # Flow 3 Test: Trigger 2 concurrent Kernel->HPS HOST_ECHO requests via TEST_CALL_HPS,
+    # then reply OUT OF ORDER on h2f_rsp and verify EVT_HOST_CALL_DONE for both.
+    _submit_v2_slot(
+        bench, IPC_H2F_REQ_BASE, 2, 11, 301, IPC_OP_TEST_CALL_HPS, IPC_KIND_REQUEST, 0,
+        struct.pack("<I", 50) + b"call-first",
+    )
+    _submit_v2_slot(
+        bench, IPC_H2F_REQ_BASE, 3, 12, 302, IPC_OP_TEST_CALL_HPS, IPC_KIND_REQUEST, 0,
+        struct.pack("<I", 50) + b"call-second",
+    )
     await _ring_ipc_doorbell(bench, 6)
-    seq, mtype, status, payload = await _wait_ipc_rsp(bench, 2)
-    assert (seq, mtype, status, payload) == (99, IPC_MSG_PING, IPC_STATUS_BAD_SEQ, b"")
-    assert bench.responder.mem.read_word64(IPC_BASE + 0x38) == 1  # ERR_COUNT == 1
-    await bench.wait_hps_irq(1)
-    await bench.ack_hps_notify()
 
-    _submit_ipc_req(bench, 3, 11, IPC_MSG_PING)
+    _, cid_a, _, _, st_a, pay_a = await _wait_v2_slot(bench, IPC_F2H_RSP_BASE, 2)
+    _, cid_b, _, _, st_b, pay_b = await _wait_v2_slot(bench, IPC_F2H_RSP_BASE, 3)
+    assert (cid_a, st_a, len(pay_a)) == (301, IPC_STATUS_OK, 4)
+    assert (cid_b, st_b, len(pay_b)) == (302, IPC_STATUS_OK, 4)
+    host_cid_a = struct.unpack("<I", pay_a)[0]
+    host_cid_b = struct.unpack("<I", pay_b)[0]
+    assert host_cid_a != 0 and host_cid_b != 0 and host_cid_a != host_cid_b
+
+    # Drain f2h_req (skipping any interleaved EVT_HEARTBEAT) until both HOST_ECHO requests arrive.
+    seen_host_reqs: dict[int, bytes] = {}
+    while len(seen_host_reqs) < 2:
+        rseq, rcid, rop, rkind, rst, rpay = await _wait_v2_slot(bench, IPC_F2H_REQ_BASE, f2h_req_tail)
+        assert rseq == f2h_req_expected_seq and rst == IPC_STATUS_OK
+        f2h_req_tail = (f2h_req_tail + 1) % IPC_SLOT_COUNT
+        f2h_req_expected_seq += 1
+        if rkind == IPC_KIND_REQUEST:
+            assert rop == IPC_OP_HOST_ECHO
+            seen_host_reqs[rcid] = rpay
+        else:
+            assert rkind == IPC_KIND_EVENT and rop == IPC_OP_EVT_HEARTBEAT
+    assert seen_host_reqs[host_cid_a] == b"call-first"
+    assert seen_host_reqs[host_cid_b] == b"call-second"
+
+    # Reply OUT OF ORDER: host_cid_b first (ring_seq=1), then host_cid_a (ring_seq=2).
+    _submit_v2_slot(
+        bench, IPC_H2F_RSP_BASE, 0, 1, host_cid_b, IPC_OP_HOST_ECHO, IPC_KIND_RESPONSE,
+        IPC_STATUS_OK, b"call-second",
+    )
+    _submit_v2_slot(
+        bench, IPC_H2F_RSP_BASE, 1, 2, host_cid_a, IPC_OP_HOST_ECHO, IPC_KIND_RESPONSE,
+        IPC_STATUS_OK, b"call-first",
+    )
     await _ring_ipc_doorbell(bench, 7)
-    seq, mtype, status, payload = await _wait_ipc_rsp(bench, 3)
-    assert (seq, mtype, status, len(payload)) == (11, IPC_MSG_PING, IPC_STATUS_OK, 8)
+
+    # Collect EVT_HOST_CALL_DONE for both (expecting b before a).
+    done_order: list[tuple[int, int, bytes]] = []
+    while len(done_order) < 2:
+        rseq, rcid, rop, rkind, rst, rpay = await _wait_v2_slot(bench, IPC_F2H_REQ_BASE, f2h_req_tail)
+        assert rseq == f2h_req_expected_seq and rst == IPC_STATUS_OK and rkind == IPC_KIND_EVENT
+        f2h_req_tail = (f2h_req_tail + 1) % IPC_SLOT_COUNT
+        f2h_req_expected_seq += 1
+        if rop == IPC_OP_EVT_HOST_CALL_DONE:
+            d_cid, d_out, d_rem, d_len = struct.unpack("<IHHI", rpay[:12])
+            assert d_rem == IPC_STATUS_OK
+            done_order.append((d_cid, d_out, rpay[12:12 + d_len]))
+        else:
+            assert rop == IPC_OP_EVT_HEARTBEAT
+    assert done_order == [
+        (host_cid_b, IPC_HOST_CALL_OK, b"call-second"),
+        (host_cid_a, IPC_HOST_CALL_OK, b"call-first"),
+    ]
+    await bench.ack_hps_notify()
+
+    # Option A error recovery: out-of-order ring_seq=99 -> BAD_SEQ, then valid ring_seq=13 succeeds.
+    _submit_v2_slot(bench, IPC_H2F_REQ_BASE, 4, 99, 401, IPC_OP_PING, IPC_KIND_REQUEST)
+    await _ring_ipc_doorbell(bench, 8)
+    seq, cid, op, kind, status, payload = await _wait_v2_slot(bench, IPC_F2H_RSP_BASE, 4)
+    assert (cid, op, kind, status, payload) == (401, IPC_OP_PING, IPC_KIND_RESPONSE, IPC_STATUS_BAD_SEQ, b"")
+    assert bench.responder.mem.read_word64(IPC_BASE + 0x48) == 1  # kernel_err_count == 1
     await bench.wait_hps_irq(1)
     await bench.ack_hps_notify()
 
-    # M6 IPC Test 6: stray CMD_BOOT while kernel is active -> PAYLOAD_ACTIVE rejection.
+    _submit_v2_slot(bench, IPC_H2F_REQ_BASE, 5, 13, 402, IPC_OP_PING, IPC_KIND_REQUEST)
+    await _ring_ipc_doorbell(bench, 9)
+    seq, cid, op, kind, status, payload = await _wait_v2_slot(bench, IPC_F2H_RSP_BASE, 5)
+    assert (cid, op, kind, status, len(payload)) == (402, IPC_OP_PING, IPC_KIND_RESPONSE, IPC_STATUS_OK, 8)
+    await bench.wait_hps_irq(1)
+    await bench.ack_hps_notify()
+
+    # Stray CMD_BOOT while kernel is active -> PAYLOAD_ACTIVE rejection.
     await bench.submit(
         entry=PAYLOAD_BASE,
         img_base=PAYLOAD_BASE,
         img_len=len(kernel_img),
-        seq=8,
+        seq=10,
         cmd=CMD_BOOT,
     )
-    boot_rej = await bench.wait_result(8)
+    boot_rej = await bench.wait_result(10)
     assert boot_rej["result"] == RESULT_REJECTED
     assert boot_rej["reason"] == REASONS["PAYLOAD_ACTIVE"]
 

@@ -230,6 +230,18 @@ pub const SharedRegion = struct {
         return self.region.base + offset;
     }
 
+    pub fn readU32(self: SharedRegion, offset: u64) AccessError!u32 {
+        if (!isAligned(offset, 4)) return error.UnalignedOffset;
+        const addr = try self.checkRange(offset, 4);
+        return mmio.read32(addr);
+    }
+
+    pub fn writeU32(self: SharedRegion, offset: u64, value: u32) AccessError!void {
+        if (!isAligned(offset, 4)) return error.UnalignedOffset;
+        const addr = try self.checkRange(offset, 4);
+        mmio.write32(addr, value);
+    }
+
     pub fn readU64(self: SharedRegion, offset: u64) AccessError!u64 {
         if (!isAligned(offset, 8)) return error.UnalignedOffset;
         const addr = try self.checkRange(offset, 8);
@@ -461,6 +473,12 @@ test "SharedRegion enforces bounds, alignment, and exclusive split" {
 
     try ipc.writeU64(0, 0x1122_3344_5566_7788);
     try std.testing.expectEqual(@as(u64, 0x1122_3344_5566_7788), try ipc.readU64(0));
+
+    try ipc.writeU32(4, 0xDEAD_BEEF);
+    try std.testing.expectEqual(@as(u32, 0xDEAD_BEEF), try ipc.readU32(4));
+    try std.testing.expectError(error.UnalignedOffset, ipc.readU32(2));
+    try std.testing.expectError(error.UnalignedOffset, ipc.writeU32(6, 0));
+    try std.testing.expectError(error.OutOfBounds, ipc.readU32(64));
 
     try std.testing.expectError(error.UnalignedOffset, ipc.readU64(4));
     try std.testing.expectError(error.UnalignedOffset, ipc.writeU64(60, 0));

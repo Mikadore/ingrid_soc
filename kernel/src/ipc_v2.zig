@@ -178,8 +178,53 @@ pub const Channel = struct {
     /// zero all 32 slot owners to `FREE`, write metadata/offsets, and publish
     /// `magic` LAST.
     pub fn init(ipc_region: *mem.SharedRegion) IpcError!Channel {
-        _ = ipc_region;
-        return error.NotImplemented;
+        const hdr = try ipc_region.split(header_size);
+        const h2f_req = try ipc_region.split(ring_bytes);
+        const f2h_rsp = try ipc_region.split(ring_bytes);
+        const f2h_req = try ipc_region.split(ring_bytes);
+        const h2f_rsp = try ipc_region.split(ring_bytes);
+
+        // Clear magic first so HPS never observes half-initialized metadata.
+        try hdr.writeU64(hdr_magic, 0);
+        try hdr.writeU64(hdr_version, version);
+        try hdr.writeU64(hdr_ring_spec, slot_count | (slot_size << 32));
+        try hdr.writeU64(hdr_h2f_req_offset, h2f_req_offset);
+        try hdr.writeU64(hdr_f2h_rsp_offset, f2h_rsp_offset);
+        try hdr.writeU64(hdr_f2h_req_offset, f2h_req_offset);
+        try hdr.writeU64(hdr_h2f_rsp_offset, h2f_rsp_offset);
+        try hdr.writeU64(hdr_kernel_rx_count, 0);
+        try hdr.writeU64(hdr_kernel_tx_count, 0);
+        try hdr.writeU64(hdr_kernel_err_count, 0);
+        try hdr.writeU64(hdr_dropped_events, 0);
+        try hdr.writeU64(hdr_late_rsp_count, 0);
+
+        // Zero reserved tail of the 128 B header (0x60..0x7F).
+        var res_off: u64 = 0x60;
+        while (res_off < header_size) : (res_off += 8) {
+            try hdr.writeU64(res_off, 0);
+        }
+
+        // Zero every slot's owner (atomic 32-bit FREE) and sequence/correlation IDs.
+        for ([_]mem.SharedRegion{ h2f_req, f2h_rsp, f2h_req, h2f_rsp }) |ring| {
+            for (0..slot_count) |idx| {
+                const base = @as(u64, @intCast(idx)) * slot_size;
+                try ring.writeU32(base + slot_owner, owner_free);
+                try ring.writeU32(base + slot_flags, 0);
+                try ring.writeU32(base + slot_ring_seq, 0);
+                try ring.writeU32(base + slot_corr_id, 0);
+            }
+        }
+
+        // Publish channel magic LAST after all 4 rings are cleanly FREE.
+        try hdr.writeU64(hdr_magic, magic);
+
+        return .{
+            .hdr = hdr,
+            .h2f_req = h2f_req,
+            .f2h_rsp = f2h_rsp,
+            .f2h_req = f2h_req,
+            .h2f_rsp = h2f_rsp,
+        };
     }
 
     /// Consume and clear the pending HPS-notify flag.
@@ -187,6 +232,277 @@ pub const Channel = struct {
         const pending = self.notify_pending;
         self.notify_pending = false;
         return pending;
+    }
+
+    fn syncCounters(self: *Channel) mem.AccessError!void {
+        try self.hdr.writeU64(hdr_kernel_rx_count, self.kernel_rx_count);
+        try self.hdr.writeU64(hdr_kernel_tx_count, self.kernel_tx_count);
+        try self.hdr.writeU64(hdr_kernel_err_count, self.kernel_err_count);
+        try self.hdr.writeU64(hdr_dropped_events, self.dropped_events);
+        try self.hdr.writeU64(hdr_late_rsp_count, self.late_rsp_count);
+    }
+
+    fn allocCorrId(self: *Channel) u32 {
+        const id = self.next_corr_id;
+        self.next_corr_id +%= 1;
+        if (self.next_corr_id == 0) self.next_corr_id = 1;
+        return id;
+    }
+
+    fn countFreeF2hReqSlots(self: *Channel) mem.AccessError!usize {
+        var free_slots: usize = 0;
+        for (0..slot_count) |idx| {
+            const base = @as(u64, @intCast(idx)) * slot_size;
+            if (try self.f2h_req.readU32(base + slot_owner) == owner_free) {
+                free_slots += 1;
+            }
+        }
+        return free_slots;
+    }
+
+    fn emitHostCallDone(
+        self: *Channel,
+        corr_id: u32,
+        outcome: u16,
+        remote_status: u16,
+        data: []const u8,
+    ) void {
+        const max_data = max_payload_len - 12;
+        const copy_len: usize = @min(data.len, max_data);
+        var buf: [max_payload_len]u8 = undefined;
+        std.mem.writeInt(u32, buf[0..4], corr_id, .little);
+        std.mem.writeInt(u16, buf[4..6], outcome, .little);
+        std.mem.writeInt(u16, buf[6..8], remote_status, .little);
+        std.mem.writeInt(u32, buf[8..12], @intCast(copy_len), .little);
+        if (copy_len > 0) {
+            @memcpy(buf[12 .. 12 + copy_len], data[0..copy_len]);
+        }
+        _ = self.sendEvent(op_evt_host_call_done, buf[0 .. 12 + copy_len]) catch {};
+    }
+
+    fn onTimeoutCallback(_: u64, ctx: usize) void {
+        const slot: *PendingRequest = @ptrFromInt(ctx);
+        if (!slot.active) return;
+        const ch = slot.owner_channel orelse return;
+        const corr_id = slot.corr_id;
+        slot.active = false;
+        slot.owner_channel = null;
+        ch.emitHostCallDone(corr_id, host_call_timeout, status_ok, "");
+    }
+
+    fn pollH2fRspOnce(self: *Channel, timers: *timer.DefaultQueue) IpcError!bool {
+        const rsp_base = @as(u64, @intCast(self.h2f_rsp_tail)) * slot_size;
+        if (try self.h2f_rsp.readU32(rsp_base + slot_owner) != owner_ready) {
+            return false;
+        }
+
+        const ring_seq = try self.h2f_rsp.readU32(rsp_base + slot_ring_seq);
+        const corr_id = try self.h2f_rsp.readU32(rsp_base + slot_corr_id);
+        const op_kind = try self.h2f_rsp.readU32(rsp_base + slot_op_kind);
+        const status_len = try self.h2f_rsp.readU32(rsp_base + slot_status_len);
+
+        const kind: u8 = @truncate(op_kind >> 16);
+        const status: u16 = @truncate(status_len);
+        const payload_len: u16 = @truncate(status_len >> 16);
+
+        self.h2f_rsp_tail = (self.h2f_rsp_tail + 1) % @as(usize, @intCast(slot_count));
+
+        if (ring_seq != self.h2f_rsp_expected_seq) {
+            self.kernel_err_count +%= 1;
+            try self.syncCounters();
+            try self.h2f_rsp.writeU32(rsp_base + slot_owner, owner_free);
+            return true;
+        }
+
+        self.h2f_rsp_expected_seq +%= 1;
+
+        if (kind != kind_response or corr_id == 0 or payload_len > max_payload_len) {
+            self.kernel_err_count +%= 1;
+            try self.syncCounters();
+            try self.h2f_rsp.writeU32(rsp_base + slot_owner, owner_free);
+            return true;
+        }
+
+        var matched: ?*PendingRequest = null;
+        for (&self.pending) |*entry| {
+            if (entry.active and entry.corr_id == corr_id) {
+                matched = entry;
+                break;
+            }
+        }
+
+        if (matched == null) {
+            self.late_rsp_count +%= 1;
+            try self.syncCounters();
+            try self.h2f_rsp.writeU32(rsp_base + slot_owner, owner_free);
+            return true;
+        }
+
+        var payload_buf: [max_payload_len]u8 = undefined;
+        const payload_slice = payload_buf[0..payload_len];
+        if (payload_len > 0) {
+            try self.h2f_rsp.readBytes(rsp_base + slot_payload, payload_slice);
+        }
+
+        const entry = matched.?;
+        _ = timers.cancel(entry.timer_handle);
+        entry.active = false;
+        entry.owner_channel = null;
+
+        self.kernel_rx_count +%= 1;
+        try self.syncCounters();
+
+        // Release h2f_rsp slot LAST after all reads completed.
+        try self.h2f_rsp.writeU32(rsp_base + slot_owner, owner_free);
+
+        const outcome: u16 = if (status == status_ok) host_call_ok else host_call_remote_err;
+        self.emitHostCallDone(corr_id, outcome, status, payload_slice);
+        return true;
+    }
+
+    fn pollH2fReqOnce(
+        self: *Channel,
+        now_ticks: u64,
+        tick_hz: u64,
+        stats: Stats,
+        timers: *timer.DefaultQueue,
+    ) IpcError!bool {
+        const req_base = @as(u64, @intCast(self.h2f_req_tail)) * slot_size;
+        if (try self.h2f_req.readU32(req_base + slot_owner) != owner_ready) {
+            return false;
+        }
+
+        const ring_seq = try self.h2f_req.readU32(req_base + slot_ring_seq);
+        const corr_id = try self.h2f_req.readU32(req_base + slot_corr_id);
+        const op_kind = try self.h2f_req.readU32(req_base + slot_op_kind);
+        const status_len = try self.h2f_req.readU32(req_base + slot_status_len);
+
+        const opcode: u16 = @truncate(op_kind);
+        const kind: u8 = @truncate(op_kind >> 16);
+        const payload_len: u16 = @truncate(status_len >> 16);
+
+        // Non-request message on h2f_req: never reply, free slot and count error.
+        if (kind != kind_request) {
+            if (ring_seq == self.h2f_req_expected_seq) {
+                self.h2f_req_expected_seq +%= 1;
+            }
+            self.kernel_err_count +%= 1;
+            self.h2f_req_tail = (self.h2f_req_tail + 1) % @as(usize, @intCast(slot_count));
+            try self.syncCounters();
+            try self.h2f_req.writeU32(req_base + slot_owner, owner_free);
+            return true;
+        }
+
+        // Backpressure: if HPS has not freed the next f2h_rsp slot, leave the
+        // request untouched until reply space is available.
+        const rsp_base = @as(u64, @intCast(self.f2h_rsp_head)) * slot_size;
+        if (try self.f2h_rsp.readU32(rsp_base + slot_owner) != owner_free) {
+            return false;
+        }
+
+        var reply_status: u16 = status_ok;
+        var reply_len: u16 = 0;
+
+        if (ring_seq != self.h2f_req_expected_seq) {
+            reply_status = status_bad_seq;
+            self.kernel_err_count +%= 1;
+        } else if (corr_id == 0) {
+            reply_status = status_bad_kind;
+            self.kernel_err_count +%= 1;
+            self.h2f_req_expected_seq +%= 1;
+        } else if (payload_len > max_payload_len) {
+            reply_status = status_bad_len;
+            self.kernel_err_count +%= 1;
+            self.h2f_req_expected_seq +%= 1;
+        } else {
+            self.h2f_req_expected_seq +%= 1;
+            switch (opcode) {
+                op_ping => {
+                    if (payload_len != 0) {
+                        reply_status = status_bad_len;
+                        self.kernel_err_count +%= 1;
+                    } else {
+                        try self.f2h_rsp.writeU64(rsp_base + slot_payload, stats.uptime_ticks);
+                        reply_len = 8;
+                        self.kernel_rx_count +%= 1;
+                    }
+                },
+                op_echo => {
+                    var copy_buf: [max_payload_len]u8 = undefined;
+                    const slice = copy_buf[0..payload_len];
+                    if (payload_len > 0) {
+                        try self.h2f_req.readBytes(req_base + slot_payload, slice);
+                        try self.f2h_rsp.writeBytes(rsp_base + slot_payload, slice);
+                    }
+                    reply_len = payload_len;
+                    self.kernel_rx_count +%= 1;
+                },
+                op_get_stats => {
+                    if (payload_len != 0) {
+                        reply_status = status_bad_len;
+                        self.kernel_err_count +%= 1;
+                    } else {
+                        try self.f2h_rsp.writeU64(rsp_base + slot_payload + 0, stats.uptime_ticks);
+                        try self.f2h_rsp.writeU64(rsp_base + slot_payload + 8, stats.heartbeat_count);
+                        try self.f2h_rsp.writeU64(rsp_base + slot_payload + 16, stats.heap_used);
+                        try self.f2h_rsp.writeU64(rsp_base + slot_payload + 24, stats.heap_remaining);
+                        try self.f2h_rsp.writeU64(rsp_base + slot_payload + 32, stats.wfi_wakes);
+                        try self.f2h_rsp.writeU64(rsp_base + slot_payload + 40, stats.uart_rx_total);
+                        reply_len = 48;
+                        self.kernel_rx_count +%= 1;
+                    }
+                },
+                op_test_call_hps => {
+                    if (payload_len < 4) {
+                        reply_status = status_bad_payload;
+                        self.kernel_err_count +%= 1;
+                    } else {
+                        var req_buf: [max_payload_len]u8 = undefined;
+                        const slice = req_buf[0..payload_len];
+                        try self.h2f_req.readBytes(req_base + slot_payload, slice);
+                        const timeout_ms = std.mem.readInt(u32, slice[0..4], .little);
+                        const tag = slice[4..payload_len];
+                        const timeout_ticks = timer.msToTicks(timeout_ms, tick_hz);
+                        if (self.sendRequest(op_host_echo, tag, timeout_ticks, now_ticks, timers)) |assigned_id| {
+                            try self.f2h_rsp.writeU32(rsp_base + slot_payload, assigned_id);
+                            reply_len = 4;
+                            self.kernel_rx_count +%= 1;
+                        } else |err| switch (err) {
+                            error.TooManyInFlight, error.QueueFull => {
+                                reply_status = status_busy;
+                                self.kernel_err_count +%= 1;
+                            },
+                            else => return err,
+                        }
+                    }
+                },
+                else => {
+                    reply_status = status_bad_op;
+                    self.kernel_err_count +%= 1;
+                },
+            }
+        }
+
+        const rsp_seq = self.f2h_rsp_next_seq;
+        self.f2h_rsp_next_seq +%= 1;
+        self.h2f_req_tail = (self.h2f_req_tail + 1) % @as(usize, @intCast(slot_count));
+        self.f2h_rsp_head = (self.f2h_rsp_head + 1) % @as(usize, @intCast(slot_count));
+        self.kernel_tx_count +%= 1;
+
+        try self.syncCounters();
+
+        try self.f2h_rsp.writeU32(rsp_base + slot_flags, 0);
+        try self.f2h_rsp.writeU32(rsp_base + slot_ring_seq, rsp_seq);
+        try self.f2h_rsp.writeU32(rsp_base + slot_corr_id, corr_id);
+        try self.f2h_rsp.writeU32(rsp_base + slot_op_kind, packOpKind(opcode, kind_response));
+        try self.f2h_rsp.writeU32(rsp_base + slot_status_len, packStatusLen(reply_status, reply_len));
+        try self.f2h_rsp.writeU64(rsp_base + slot_reserved1, 0);
+        try self.f2h_rsp.writeU32(rsp_base + slot_owner, owner_ready);
+
+        // Release request slot LAST after all reads and reply publication complete.
+        try self.h2f_req.writeU32(req_base + slot_owner, owner_free);
+        self.notify_pending = true;
+        return true;
     }
 
     /// Drain inbound `h2f_rsp` first (matching pending `corr_id`s, canceling
@@ -201,22 +517,52 @@ pub const Channel = struct {
         stats: Stats,
         timers: *timer.DefaultQueue,
     ) IpcError!bool {
-        _ = self;
-        _ = now_ticks;
-        _ = tick_hz;
-        _ = stats;
-        _ = timers;
-        return error.NotImplemented;
+        var rsp_drained: u32 = 0;
+        while (rsp_drained < slot_count) : (rsp_drained += 1) {
+            if (!try self.pollH2fRspOnce(timers)) break;
+        }
+        var req_drained: u32 = 0;
+        while (req_drained < slot_count) : (req_drained += 1) {
+            if (!try self.pollH2fReqOnce(now_ticks, tick_hz, stats, timers)) break;
+        }
+        return self.takeNotifyPending();
     }
 
     /// Emit an unsolicited `Event` (`kind = Event`, `corr_id = 0`) onto `f2h_req`.
     /// Enforces the 2-slot request reservation: if fewer than 3 slots are FREE,
     /// increments `dropped_events`, updates the header, and returns `false`.
     pub fn sendEvent(self: *Channel, opcode: u16, payload: []const u8) IpcError!bool {
-        _ = self;
-        _ = opcode;
-        _ = payload;
-        return error.NotImplemented;
+        if (payload.len > max_payload_len) return error.PayloadTooLarge;
+
+        const free_slots = try self.countFreeF2hReqSlots();
+        const base = @as(u64, @intCast(self.f2h_req_head)) * slot_size;
+        if (free_slots < event_min_free_slots or
+            try self.f2h_req.readU32(base + slot_owner) != owner_free)
+        {
+            self.dropped_events +%= 1;
+            try self.syncCounters();
+            return false;
+        }
+
+        const seq = self.f2h_req_next_seq;
+        self.f2h_req_next_seq +%= 1;
+        self.f2h_req_head = (self.f2h_req_head + 1) % @as(usize, @intCast(slot_count));
+        self.kernel_tx_count +%= 1;
+
+        if (payload.len > 0) {
+            try self.f2h_req.writeBytes(base + slot_payload, payload);
+        }
+        try self.f2h_req.writeU32(base + slot_flags, 0);
+        try self.f2h_req.writeU32(base + slot_ring_seq, seq);
+        try self.f2h_req.writeU32(base + slot_corr_id, 0);
+        try self.f2h_req.writeU32(base + slot_op_kind, packOpKind(opcode, kind_event));
+        try self.f2h_req.writeU32(base + slot_status_len, packStatusLen(status_ok, @intCast(payload.len)));
+        try self.f2h_req.writeU64(base + slot_reserved1, 0);
+        try self.syncCounters();
+        try self.f2h_req.writeU32(base + slot_owner, owner_ready);
+
+        self.notify_pending = true;
+        return true;
     }
 
     /// Originate a `Kernel -> HPS` `Request` on `f2h_req`.
@@ -231,13 +577,62 @@ pub const Channel = struct {
         now_ticks: u64,
         timers: *timer.DefaultQueue,
     ) IpcError!u32 {
-        _ = self;
-        _ = opcode;
-        _ = payload;
-        _ = timeout_ticks;
-        _ = now_ticks;
-        _ = timers;
-        return error.NotImplemented;
+        if (payload.len > max_payload_len) return error.PayloadTooLarge;
+
+        var pending_slot: ?*PendingRequest = null;
+        for (&self.pending) |*entry| {
+            if (!entry.active) {
+                pending_slot = entry;
+                break;
+            }
+        }
+        const entry = pending_slot orelse return error.TooManyInFlight;
+
+        const base = @as(u64, @intCast(self.f2h_req_head)) * slot_size;
+        if (try self.f2h_req.readU32(base + slot_owner) != owner_free) {
+            return error.QueueFull;
+        }
+
+        const handle = try timers.scheduleAfter(
+            now_ticks,
+            timeout_ticks,
+            &onTimeoutCallback,
+            @intFromPtr(entry),
+        );
+        errdefer _ = timers.cancel(handle);
+
+        const corr_id = self.allocCorrId();
+        entry.* = .{
+            .active = true,
+            .corr_id = corr_id,
+            .opcode = opcode,
+            .timer_handle = handle,
+            .owner_channel = self,
+        };
+        errdefer {
+            entry.active = false;
+            entry.owner_channel = null;
+        }
+
+        if (payload.len > 0) {
+            try self.f2h_req.writeBytes(base + slot_payload, payload);
+        }
+        const seq = self.f2h_req_next_seq;
+        try self.f2h_req.writeU32(base + slot_flags, 0);
+        try self.f2h_req.writeU32(base + slot_ring_seq, seq);
+        try self.f2h_req.writeU32(base + slot_corr_id, corr_id);
+        try self.f2h_req.writeU32(base + slot_op_kind, packOpKind(opcode, kind_request));
+        try self.f2h_req.writeU32(base + slot_status_len, packStatusLen(status_ok, @intCast(payload.len)));
+        try self.f2h_req.writeU64(base + slot_reserved1, 0);
+
+        self.f2h_req_next_seq +%= 1;
+        self.f2h_req_head = (self.f2h_req_head + 1) % @as(usize, @intCast(slot_count));
+        self.kernel_tx_count +%= 1;
+        try self.syncCounters();
+        try self.f2h_req.writeU32(base + slot_owner, owner_ready);
+
+        self.notify_pending = true;
+        return corr_id;
     }
 };
 
@@ -615,4 +1010,58 @@ test "ipc_v2 Option A error recovery: BAD_SEQ, BAD_LEN, BAD_OP, and BAD_KIND" {
     const r_ok = try takeRawSlot(&backing, f2h_rsp_offset, 4, &out);
     try std.testing.expectEqual(@as(u32, 14), r_ok.corr_id);
     try std.testing.expectEqual(status_ok, r_ok.status);
+}
+
+test "ipc_v2 TEST_CALL_HPS triggers HOST_ECHO, reports REMOTE_ERR/BUSY, and wraps 8 slots" {
+    var backing: [12288]u8 align(8) = @splat(0);
+    var ipc_reg = mem.SharedRegion{
+        .region = .{ .base = @intFromPtr(&backing), .size = backing.len },
+    };
+    var ch = try Channel.init(&ipc_reg);
+    var timers = timer.DefaultQueue.init();
+    const stats = sampleStats();
+    var out: [max_payload_len]u8 = undefined;
+
+    // 1. Wrap h2f_req / f2h_rsp cleanly past 8 slots (10 PINGs).
+    for (0..10) |i| {
+        const slot = i % @as(usize, @intCast(slot_count));
+        const seq: u32 = @intCast(i + 1);
+        const cid: u32 = @intCast(100 + i);
+        try submitRawSlot(&backing, h2f_req_offset, slot, seq, cid, op_ping, kind_request, 0, "");
+        try std.testing.expect(try ch.poll(1000 + i, 50_000_000, stats, &timers));
+        const rsp = try takeRawSlot(&backing, f2h_rsp_offset, slot, &out);
+        try std.testing.expectEqual(seq, rsp.ring_seq);
+        try std.testing.expectEqual(cid, rsp.corr_id);
+        try std.testing.expectEqual(status_ok, rsp.status);
+    }
+
+    // 2. TEST_CALL_HPS with timeout_ms=5 + tag="from-hps" -> assigns corr_id and enqueues HOST_ECHO.
+    var trigger_payload: [12]u8 = undefined;
+    std.mem.writeInt(u32, trigger_payload[0..4], 5, .little);
+    @memcpy(trigger_payload[4..12], "from-hps");
+    try submitRawSlot(&backing, h2f_req_offset, 2, 11, 501, op_test_call_hps, kind_request, 0, &trigger_payload);
+    try std.testing.expect(try ch.poll(2000, 50_000_000, stats, &timers));
+
+    const tr_rsp = try takeRawSlot(&backing, f2h_rsp_offset, 2, &out);
+    try std.testing.expectEqual(@as(u32, 501), tr_rsp.corr_id);
+    try std.testing.expectEqual(status_ok, tr_rsp.status);
+    try std.testing.expectEqual(@as(u16, 4), tr_rsp.payload_len);
+    const assigned_cid = std.mem.readInt(u32, out[0..4], .little);
+    try std.testing.expect(assigned_cid != 0);
+
+    // Kernel emitted HOST_ECHO("from-hps") on f2h_req slot 0.
+    const host_req = try takeRawSlot(&backing, f2h_req_offset, 0, &out);
+    try std.testing.expectEqual(kind_request, host_req.kind);
+    try std.testing.expectEqual(op_host_echo, host_req.opcode);
+    try std.testing.expectEqual(assigned_cid, host_req.corr_id);
+    try std.testing.expectEqualStrings("from-hps", out[0..host_req.payload_len]);
+
+    // HPS replies with REMOTE_ERR (status_internal) -> EVT_HOST_CALL_DONE reports host_call_remote_err.
+    try submitRawSlot(&backing, h2f_rsp_offset, 0, 1, assigned_cid, op_host_echo, kind_response, status_internal, "");
+    try std.testing.expect(try ch.poll(2100, 50_000_000, stats, &timers));
+    const done = try takeRawSlot(&backing, f2h_req_offset, 1, &out);
+    try std.testing.expectEqual(op_evt_host_call_done, done.opcode);
+    try std.testing.expectEqual(assigned_cid, std.mem.readInt(u32, out[0..4], .little));
+    try std.testing.expectEqual(host_call_remote_err, std.mem.readInt(u16, out[4..6], .little));
+    try std.testing.expectEqual(status_internal, std.mem.readInt(u16, out[6..8], .little));
 }
