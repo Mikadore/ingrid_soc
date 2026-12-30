@@ -9,7 +9,7 @@ use clap::{Parser, Subcommand};
 use std::time::Duration;
 
 use ingrid_hps::error::{
-    BootError, BramError, GhrdError, HpsError, MailboxError, UioError, WaitError,
+    BootError, BramError, GhrdError, HpsError, IpcError, MailboxError, UioError, WaitError,
 };
 use ingrid_hps::platform;
 use ingrid_hps::{
@@ -449,6 +449,15 @@ fn report_error(err: &HpsError, device_name: Option<&str>) {
         HpsError::Boot(BootError::Mailbox(err)) => eprintln!("Error: {err}"),
         HpsError::Boot(BootError::Wait(err)) => eprintln!("Error: {err}"),
         HpsError::Boot(BootError::Bram(err)) => eprintln!("Error: {err}"),
+        HpsError::Ipc(IpcError::UnsupportedVersion(version)) => {
+            eprintln!(
+                "Error: kernel IPC protocol version {version} is not supported; rebuild the kernel with IPC v2"
+            );
+        }
+        HpsError::Ipc(IpcError::Uninitialized) => {
+            eprintln!("Error: kernel IPC v2 header has not been published yet");
+        }
+        HpsError::Ipc(err) => eprintln!("Error: IPC failure: {err}"),
         _ => eprintln!("Error: {err}"),
     }
 }

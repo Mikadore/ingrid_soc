@@ -497,6 +497,8 @@ def project(root: Path) -> ProjectConfig:
         mailbox_hps_f2h_irq0_slot=3,  # FPGA_IRQ3 -> GIC SPI 43 / GIC ID 75
         mailbox_hps_irq_trigger=4,  # IRQ_TYPE_LEVEL_HIGH
         mailbox_version=1,
+        mailbox_cmd_boot=1,
+        mailbox_cmd_ipc=2,
         mailbox_id=0x494E47524D424F58,  # "INGRMBOX"
         handoff_magic=0x494E47524944484F,  # "INGRIDHO"
         result_magic=0x494E475249444F4B,  # "INGRIDOK"
@@ -774,6 +776,7 @@ def project(root: Path) -> ProjectConfig:
                 "kernel/src/timer.zig",
                 "kernel/src/mailbox.zig",
                 "kernel/src/ipc.zig",
+                "kernel/src/ipc_v2.zig",
             )
         ),
         build_dir=_P("build/kernel"),
@@ -1234,6 +1237,7 @@ def project(root: Path) -> ProjectConfig:
         sources=(
             _P("hps/ingrid-hps/Cargo.toml"),
             _P("hps/ingrid-hps/build.rs"),
+            _P("hps/ingrid-hps/src/async_ipc.rs"),
             _P("hps/ingrid-hps/src/backend.rs"),
             _P("hps/ingrid-hps/src/config.rs"),
             _P("hps/ingrid-hps/src/error.rs"),
@@ -1249,6 +1253,7 @@ def project(root: Path) -> ProjectConfig:
             _P("hps/ingrid-hps/src/mmio.rs"),
             _P("hps/ingrid-hps/src/protocol/boot.rs"),
             _P("hps/ingrid-hps/src/protocol/bram.rs"),
+            _P("hps/ingrid-hps/src/protocol/ipc.rs"),
             _P("hps/ingrid-hps/src/protocol/mailbox.rs"),
             _P("hps/ingrid-hps/src/protocol/mod.rs"),
             _P("hps/ingrid-hps/src/sim/backend.rs"),
@@ -1298,6 +1303,7 @@ def project(root: Path) -> ProjectConfig:
             bootloader.bin,
             payload.bin,
             uart_payload.bin,
+            ingrid_kernel.bin,
         ),
         extra_test_inputs=(_P("build/generated/ingrid_platform.json"),),
     )

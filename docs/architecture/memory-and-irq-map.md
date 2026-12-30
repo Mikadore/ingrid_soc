@@ -34,6 +34,30 @@ divisor:
 | **Reserved / IPC** | `0x0000_4000` – `0x0000_7FFF` | 16 KiB | Handoff record (`0x4000`, 64 B, magic `INGRIDHO`), result area (`0x4040`, 64 B, magic `INGRIDOK`), and kernel-managed HPS↔core shared IPC window (`0x5000` – `0x7FFF`, 12 KiB, 4 KiB-aligned) |
 | **Payload** | `0x0000_8000` – `0x0001_FFFF` | 96 KiB | HPS-staged Zig payload / kernel image (loaded by `ingrid-hps boot run`; kernel-private after boot handoff) |
 
+#### Shared IPC v2 window (`0x5000` – `0x7FFF`, 12 KiB)
+
+The reserved region's upper 12 KiB is the kernel-managed bidirectional IPC v2
+channel, exposed to the HPS through the shared BRAM mapping (not the mailbox):
+
+| IPC offset | Size | Contents |
+|---|---|---|
+| `0x0000` – `0x007F` | 128 B | Channel header: magic `INGRIPC1`, version `2`, ring geometry (`8 × 256 B`), four ring offsets, and kernel-owned counters |
+| `0x0080` – `0x087F` | 2 KiB | `h2f_req`: HPS → kernel requests |
+| `0x0880` – `0x107F` | 2 KiB | `f2h_rsp`: kernel → HPS replies |
+| `0x1080` – `0x187F` | 2 KiB | `f2h_req`: kernel → HPS events and requests |
+| `0x1880` – `0x207F` | 2 KiB | `h2f_rsp`: HPS → kernel replies |
+| `0x2080` – `0x2FFF` | 3968 B | Reserved tail |
+
+Each ring holds 8 slots of 256 bytes (32-byte slot header, 224-byte payload).
+Slot ownership is a single 32-bit `owner` word (`0 = FREE`, `1 = READY`)
+written last by the producer and cleared last by the consumer; `ring_seq`
+starts at 1 and is validated strictly. HPS notifies the kernel by staging
+`REQ_META` with `CMD_IPC = 2` and ringing the mailbox doorbell only when
+`IRQ_STATUS.PENDING` is clear (coalesced wake; pending doorbells are never
+overrun). Kernel-to-HPS notifications pulse `HPS_NOTIFY` / GIC SPI 43.
+Legacy kernels expose the v1 layout (`version = 1`, 64-byte header, two rings,
+64-bit owner); the Rust HPS transport detects and reports this explicitly.
+
 ### Core PMP Boundary (M/U Modes)
 
 The RV64IM core implements eight PMP entries (`pmpcfg0` at `0x3A0`,

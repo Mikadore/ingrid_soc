@@ -109,6 +109,13 @@ Rules:
   Rust library enforces this and the bootloader independently rejects images
   that are not fully inside the payload region. The mailbox itself is not in
   BRAM.
+- The upper 12 KiB of `RESERVED` (`0x5000..0x7FFF`, generated as `IPC_BASE` /
+  `IPC_SIZE`) is the kernel-managed bidirectional IPC v2 window: a 128-byte
+  `INGRIPC1` / version-2 header followed by four 8 × 256-byte rings
+  (`h2f_req`, `f2h_rsp`, `f2h_req`, `h2f_rsp`, 32-byte slot headers, 224-byte
+  payloads, 32-bit atomic `owner` handoff). The Rust transport validates this
+  header and explicitly reports a legacy v1 kernel (`version = 1`, two rings)
+  rather than misinterpreting it; see §9 for the HPS transport/client.
 
 HANDOFF record (little-endian u64 fields, at `HANDOFF_BASE`, 64 bytes):
 
@@ -157,7 +164,7 @@ edge. Unmapped offsets read 0 and ignore writes.
 | `0x10` | `ENTRY_PC` | RW staging | RO shadow | requested entry byte address |
 | `0x18` | `IMG_BASE` | RW staging | RO shadow | image base byte address |
 | `0x20` | `IMG_LEN` | RW staging | RO shadow | image length in bytes |
-| `0x28` | `REQ_META` | RW staging | RO shadow | [63:32] seq, [7:0] cmd (1 = BOOT) |
+| `0x28` | `REQ_META` | RW staging | RO shadow | [63:32] seq, [7:0] cmd (`MBOX_CMD_BOOT = 1`, `MBOX_CMD_IPC = 2`) |
 | `0x30` | `DOORBELL` | WO | RO 0 | writing (any byte enable) latches staging→shadow and sets PENDING when clear |
 | `0x38` | `IRQ_STATUS` | RO/W1C | RO | bit0 PENDING; bit1 OVERRUN (W1C by HPS); bit2 ACK_ERROR (W1C by HPS); [63:32] PENDING_SEQ = seq latched by the last accepted doorbell |
 | `0x40` | `ACK` | RO 0 | WO | core writes data[63:32] = seq; clears PENDING iff it matches PENDING_SEQ |
@@ -559,6 +566,37 @@ Module layout (all under `hps/`, root Cargo workspace, built for
   sysfs/temp-file fixtures and mock MMIO (`test-hps-rust`), while opt-in
   Verilator integration tests (`test-hps-sim`) run the real library and CLI
   against `build/sim/verilator-hps/ingrid_fabric_sim`.
+  - **Bidirectional IPC v2**: `protocol/ipc.rs` provides `IpcTransport`
+    wrapping `Bram` and `Mailbox` with v2 header validation (and clear legacy
+    v1 detection), per-ring cursor/`ring_seq` state, non-blocking
+    `try_push_h2f_req`/`try_push_h2f_rsp` and
+    `try_pop_f2h_rsp`/`try_pop_f2h_req`, 32-bit `owner` handoff ordering,
+    Option A malformed-slot recovery, and coalesced `CMD_IPC` doorbells
+    (`wake_core_if_idle` never rings while `IRQ_STATUS.PENDING` is set, so the
+    sticky `OVERRUN` diagnostic stays clear).
+  - **Tokio single-owner driver**: `async_ipc.rs` adds an async driver task
+    (Tokio features `rt`, `sync`, `time`, `net`; native and
+    `armv7-unknown-linux-musleabihf`) that owns the transport, pending
+    request correlation table (`corr_id` + `oneshot` with deadlines), bounded
+    command/event channels, and host request dispatch. Outbound helpers cover
+    `PING`, `ECHO`, `GET_STATS`, `TEST_CALL_HPS`, and generic requests; late
+    responses after requester timeout are validated/advanced through
+    `f2h_rsp` and discarded. Inbound kernel requests use
+    `HostRequestHandler` with built-in `HOST_ECHO` and `HOST_GET_TIME`
+    replies plus coalesced `CMD_IPC`. `LinuxAsyncIrqWaiter` uses
+    `tokio::io::unix::AsyncFd` on the opaque `/dev/uioN` handle;
+    `SimAsyncIrqWaiter` adapts the blocking `SimIrqWaiter`/`SimWaitClock`
+    simulator RPCs through bounded `spawn_blocking` chunks with cancellation
+    so outbound commands are not stalled behind simulator IRQ waits.
+    `test-hps-rust` exercises transport wire encode/decode, owner ordering,
+    strict sequencing, coalescing/backpressure, mock-backed multi-flow driver
+    behavior (including out-of-order replies, timeouts, late responses, and
+    Option A recovery), and the AsyncFd adapter. `test-hps-sim` boots
+    `build/kernel/kernel.bin` and runs the full v2 flow
+    (`EVT_BOOT_READY`, `EVT_HEARTBEAT`, `PING`/`ECHO`/`GET_STATS`,
+    `TEST_CALL_HPS` → `HOST_ECHO` → `EVT_HOST_CALL_DONE`) when the kernel
+    publishes IPC v2; a legacy v1 kernel is detected and reported explicitly
+    as skipped rather than treated as a v2 pass.
 - `hps/cli` — thin CLI using `clap` for arguments and `tracing` for
   diagnostics. It carries `--sim-socket PATH` (`INGRID_SIM_SOCKET` env
   fallback), `mbox info`, `mbox status`, `boot run --payload FILE [--base BASE]

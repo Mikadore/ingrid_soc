@@ -100,6 +100,12 @@ impl MappingBacking {
     }
 }
 
+// SAFETY: `MappingBacking` owns a process-wide mmap region and an open file
+// descriptor; both may be used and unmapped from any thread. It performs no
+// interior mutation through the raw pointer.
+unsafe impl Send for MappingBacking {}
+unsafe impl Sync for MappingBacking {}
+
 impl fmt::Debug for MappingBacking {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MappingBacking")
@@ -212,6 +218,13 @@ pub struct Mmio {
     #[cfg(test)]
     write_hook: Option<WriteHook>,
 }
+
+// SAFETY: every mapped access is an explicit volatile load/store through a raw
+// pointer into a mapping kept alive by the shared backing owner, and custom
+// backends are already `Send + Sync`. Moving or sharing an `Mmio` view does
+// not create Rust references to the device memory.
+unsafe impl Send for Mmio {}
+unsafe impl Sync for Mmio {}
 
 impl fmt::Debug for Mmio {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

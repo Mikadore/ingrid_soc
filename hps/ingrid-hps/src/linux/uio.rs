@@ -338,6 +338,29 @@ impl UioIrq {
         Ok(Self { file })
     }
 
+    /// Crate-internal raw descriptor access for `AsyncFd` registration; the
+    /// descriptor never leaves the library.
+    pub(crate) fn raw_fd(&self) -> std::os::unix::io::RawFd {
+        self.file.as_raw_fd()
+    }
+
+    /// Ensures the wrapped descriptor is non-blocking before registering it
+    /// with an async reactor.
+    pub(crate) fn ensure_nonblocking(&self) -> Result<(), UioError> {
+        let fd = self.file.as_raw_fd();
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 {
+            return Err(UioError::Io(io::Error::last_os_error()));
+        }
+        if flags & libc::O_NONBLOCK == 0 {
+            let rc = unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+            if rc < 0 {
+                return Err(UioError::Io(io::Error::last_os_error()));
+            }
+        }
+        Ok(())
+    }
+
     fn write_control(&self, value: u32) -> Result<(), UioError> {
         let bytes = value.to_ne_bytes();
         (&self.file).write_all(&bytes).map_err(map_irq_io_error)
@@ -433,7 +456,7 @@ impl UioIrq {
     /// short reads; returns `Ok(None)` if a non-blocking read yields
     /// `WouldBlock` before any byte is read so `wait()` can re-poll within its
     /// deadline; EOF before 4 bytes yields `IrqShortRead`.
-    fn read_count(&self) -> Result<Option<u32>, UioError> {
+    pub(crate) fn read_count(&self) -> Result<Option<u32>, UioError> {
         let mut buf = [0u8; 4];
         let mut filled = 0usize;
         while filled < buf.len() {
