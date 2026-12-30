@@ -4,12 +4,19 @@
 // core-facing DDR Avalon-MM path and the 256-bit (32-byte line) SDRAM-facing
 // Avalon-MM path (`hps_0.f2h_sdram0`, bridged through the platform wrapper).
 //
-// Current implementation: honest pass-through + 64-bit <-> 256-bit little-endian
-// lane adapter with ZERO cache storage, ZERO tag array, and ZERO hidden posted
-// write buffer. A future unified L1 cache (write-through or write-back) can
-// replace the internals behind this exact entity signature without changing the
-// core, platform wrapper address translation, QSys wiring, or maintenance
-// handshakes.
+// Current implementation: 16 KiB direct-mapped unified L1 cache (512 sets x
+// 32-byte lines) behind the stable seam boundary:
+//   * Address split (`core_address[25:0]`):
+//       [25:14] 12-bit tag | [13:5] 9-bit set index | [4:3] 64-bit lane | [2:0] ignored
+//   * Policy: synchronous write-through, no-write-allocate, zero posted write
+//     buffer (`core_waitrequest` only deasserts in `WriteAck` after DDR accepts
+//     the write), preserving platform wrapper `dirty_bank_mask[7:0]` accuracy.
+//   * Storage (portable Spade BRAM, no vendor IP, no byte enables):
+//       - 4 x [uint<64>; 512] lane data RAMs (1-cycle sync read; partial-BE
+//         write hits merge against the `Lookup` word before writing back).
+//       - 1 x [uint<12>; 512] tag RAM (1-cycle sync read).
+//       - 512-bit `valid` FF bitmask so `rst` and `inval_req` clear all entries
+//         in 1 cycle.
 //
 // Port contracts (`waitrequestAllowance = 0`, single-beat transfers):
 //   * Core-facing slave (`core_*`, `AvalonSlaveMM<64, 26>`):
@@ -65,6 +72,7 @@ use ingrid_spade::avalon_mm::{
 
 enum SeamState {
     Idle,
+    Lookup,
     IssueWrite,
     WriteAck,
     IssueRead,
@@ -119,6 +127,8 @@ fn extract_lane(line: uint<256>, lane: uint<2>) -> uint<64> {
     }
 }
 
+// Address field extractors for the 64 MiB DDR offset (`core_address: uint<26>`):
+// [25:14] tag (12b) | [13:5] set index (9b) | [4:3] 64-bit lane (2b) | [2:0] byte.
 fn addr_tag(addr: uint<26>) -> uint<12> {
     trunc(addr >> 14)
 }
@@ -131,11 +141,13 @@ fn addr_lane(addr: uint<26>) -> uint<2> {
     trunc(addr >> 3)
 }
 
+// Reconstruct the 32-byte aligned DDR byte offset `{tag[11:0], index[8:0], 5'b0}`.
 fn make_line_addr(tag: uint<12>, index: uint<9>) -> uint<26> {
     let line_id: uint<21> = concat(tag, index);
     concat(line_id, 0u5)
 }
 
+// Unpack a 256-bit little-endian DDR line into four 64-bit lane words (w0..w3).
 fn unpack_line(line: uint<256>) -> (uint<64>, uint<64>, uint<64>, uint<64>) {
     let lo: uint<128> = trunc(line);
     let hi: uint<128> = trunc(line >> 128);
@@ -161,6 +173,8 @@ fn select_lane(
     }
 }
 
+// Byte-merge `new` over `old` using little-endian `be[7:0]`. Used for partial-BE
+// write hits because Cyclone V M10K inference rejects byte-enabled SDP RAMs.
 fn merge_u64(old: uint<64>, new: uint<64>, be: uint<8>) -> uint<64> {
     let mask: uint<64> =
         (if (be & 0x01u8) != 0u8 { 0x00000000000000FFu64 } else { 0u64 })
@@ -228,11 +242,20 @@ entity ingrid_cache_seam(
         byteenable: ddr_byteenable,
     };
 
+    // Portable simple dual-port BRAM arrays (1-cycle synchronous read, no byte
+    // enables -> Cyclone V M10K inference): 1 tag bank + 4 x 64-bit lane banks.
+    let (tag_rd, tag_wr) = inst std::mem::simple_dual_port_ram::<uint<12>, 512>(clk, clk);
+    let (d0_rd, d0_wr)   = inst std::mem::simple_dual_port_ram::<uint<64>, 512>(clk, clk);
+    let (d1_rd, d1_wr)   = inst std::mem::simple_dual_port_ram::<uint<64>, 512>(clk, clk);
+    let (d2_rd, d2_wr)   = inst std::mem::simple_dual_port_ram::<uint<64>, 512>(clk, clk);
+    let (d3_rd, d3_wr)   = inst std::mem::simple_dual_port_ram::<uint<64>, 512>(clk, clk);
+
     decl next_state;
     reg(clk) state: SeamState reset(rst: SeamState::Idle) = next_state;
 
     let (
         is_idle,
+        is_lookup,
         is_issue_write,
         is_write_ack,
         is_issue_read,
@@ -241,14 +264,15 @@ entity ingrid_cache_seam(
         is_drain_ack,
         is_inval_ack,
     ) = match state {
-        SeamState::Idle           => (true,  false, false, false, false, false, false, false),
-        SeamState::IssueWrite     => (false, true,  false, false, false, false, false, false),
-        SeamState::WriteAck       => (false, false, true,  false, false, false, false, false),
-        SeamState::IssueRead      => (false, false, false, true,  false, false, false, false),
-        SeamState::WaitRead       => (false, false, false, false, true,  false, false, false),
-        SeamState::ReadAckRespond => (false, false, false, false, false, true,  false, false),
-        SeamState::DrainAck       => (false, false, false, false, false, false, true,  false),
-        SeamState::InvalAck       => (false, false, false, false, false, false, false, true),
+        SeamState::Idle           => (true,  false, false, false, false, false, false, false, false),
+        SeamState::Lookup         => (false, true,  false, false, false, false, false, false, false),
+        SeamState::IssueWrite     => (false, false, true,  false, false, false, false, false, false),
+        SeamState::WriteAck       => (false, false, false, true,  false, false, false, false, false),
+        SeamState::IssueRead      => (false, false, false, false, true,  false, false, false, false),
+        SeamState::WaitRead       => (false, false, false, false, false, true,  false, false, false),
+        SeamState::ReadAckRespond => (false, false, false, false, false, false, true,  false, false),
+        SeamState::DrainAck       => (false, false, false, false, false, false, false, true,  false),
+        SeamState::InvalAck       => (false, false, false, false, false, false, false, false, true),
     };
 
     let core_both_rw = core_bus.read && core_bus.write;
@@ -263,11 +287,16 @@ entity ingrid_cache_seam(
     let capture_req = is_idle && !rst && !drain_req && !inval_req && !core_both_rw
         && ((core_bus.write && (core_bus.byteenable != 0u8)) || core_bus.read);
 
-    let req_line_in: uint<26> = core_bus.address & 0x3FFFFE0u26;
-    let req_lane_in: uint<2> = trunc(core_bus.address >> 3);
+    let req_tag_in: uint<12> = addr_tag(core_bus.address);
+    let req_index_in: uint<9> = addr_index(core_bus.address);
+    let req_lane_in: uint<2> = addr_lane(core_bus.address);
 
-    reg(clk) req_line: uint<26> reset(rst: 0u26) =
-        if capture_req { req_line_in } else { req_line };
+    reg(clk) req_tag: uint<12> reset(rst: 0u12) =
+        if capture_req { req_tag_in } else { req_tag };
+    reg(clk) req_index: uint<9> reset(rst: 0u9) =
+        if capture_req { req_index_in } else { req_index };
+    reg(clk) req_is_write: bool reset(rst: false) =
+        if capture_req { core_bus.write } else { req_is_write };
     reg(clk) req_lane: uint<2> reset(rst: 0u2) =
         if capture_req { req_lane_in } else { req_lane };
     reg(clk) req_wdata: uint<64> reset(rst: 0u64) =
@@ -275,13 +304,35 @@ entity ingrid_cache_seam(
     reg(clk) req_be: uint<8> reset(rst: 0u8) =
         if capture_req { core_bus.byteenable } else { req_be };
 
-    reg(clk) saved_rdata: uint<64> reset(rst: 0u64) =
-        if ddr_read_arrived {
-            extract_lane(ddr_bus.readdata, req_lane)
+    // 512-bit valid bitmask in plain FFs so hard `rst` and `InvalAck` clear
+    // every set in 1 cycle; refills set bit `req_index` on `ddr_read_arrived`.
+    let req_index_mask: uint<512> = 1u512 << zext(req_index);
+    reg(clk) valid: uint<512> reset(rst: 0u512) =
+        if is_inval_ack {
+            0u512
+        } else if ddr_read_arrived {
+            valid | req_index_mask
         } else {
-            saved_rdata
+            valid
         };
 
+    // Present incoming `req_index_in` during `Idle` (`capture_req`) so the
+    // 1-cycle synchronous M10K reads are valid on the following `Lookup` cycle.
+    // Pass `Option::Some(rd_idx)` unconditionally (`None` drives `'bx`).
+    // Refill/write-hit writes are separated from the next `Idle` lookup by
+    // `ReadAckRespond` / `WriteAck`, avoiding same-cycle mixed-port hazards.
+    let rd_idx: uint<9> = if capture_req { req_index_in } else { req_index };
+    let tag_rdata = tag_rd.inst(1) read(clk, Option::Some(rd_idx)).unwrap_or_undef();
+    let d0_rdata  = d0_rd.inst(1)  read(clk, Option::Some(rd_idx)).unwrap_or_undef();
+    let d1_rdata  = d1_rd.inst(1)  read(clk, Option::Some(rd_idx)).unwrap_or_undef();
+    let d2_rdata  = d2_rd.inst(1)  read(clk, Option::Some(rd_idx)).unwrap_or_undef();
+    let d3_rdata  = d3_rd.inst(1)  read(clk, Option::Some(rd_idx)).unwrap_or_undef();
+
+    let set_valid: bool = (valid & req_index_mask) != 0u512;
+    let cache_hit: bool = set_valid && (tag_rdata == req_tag);
+    let lookup_word: uint<64> = select_lane(d0_rdata, d1_rdata, d2_rdata, d3_rdata, req_lane);
+    let do_read_hit = !rst && is_lookup && !req_is_write && cache_hit;
+    let do_write_hit = !rst && is_lookup && req_is_write && cache_hit;
     let next_state = match state {
         SeamState::Idle => {
             if drain_req {
@@ -294,12 +345,21 @@ entity ingrid_cache_seam(
                 if core_bus.byteenable == 0u8 {
                     SeamState::WriteAck
                 } else {
-                    SeamState::IssueWrite
+                    SeamState::Lookup
                 }
             } else if core_bus.read {
-                SeamState::IssueRead
+                SeamState::Lookup
             } else {
                 SeamState::Idle
+            }
+        },
+        SeamState::Lookup => {
+            if req_is_write {
+                SeamState::IssueWrite
+            } else if cache_hit {
+                SeamState::ReadAckRespond
+            } else {
+                SeamState::IssueRead
             }
         },
         SeamState::IssueWrite => {
@@ -361,6 +421,66 @@ entity ingrid_cache_seam(
         },
     };
 
+    // Register read response data before entering `ReadAckRespond` so neither
+    // M10K read outputs nor `ddr_readdata` drive `core_readdata` combinationally.
+    reg(clk) saved_rdata: uint<64> reset(rst: 0u64) =
+        if do_read_hit {
+            lookup_word
+        } else if ddr_read_arrived {
+            extract_lane(ddr_bus.readdata, req_lane)
+        } else {
+            saved_rdata
+        };
+
+    // Tag RAM updates only on read-miss refills (write hits keep the existing tag;
+    // write misses are no-write-allocate).
+    tag_wr.write(
+        if ddr_read_arrived { Option::Some((req_index, req_tag)) } else { Option::None }
+    );
+
+    // Data RAM writes: `ddr_read_arrived` (IssueRead/WaitRead) and `do_write_hit`
+    // (Lookup) are mutually exclusive. Refills write all 4 lane banks; write hits
+    // byte-merge into only the targeted lane bank.
+    let (refill_w0, refill_w1, refill_w2, refill_w3) = unpack_line(ddr_bus.readdata);
+    let merged_wdata: uint<64> = merge_u64(lookup_word, req_wdata, req_be);
+
+    d0_wr.write(
+        if ddr_read_arrived {
+            Option::Some((req_index, refill_w0))
+        } else if do_write_hit && req_lane == 0u2 {
+            Option::Some((req_index, merged_wdata))
+        } else {
+            Option::None
+        }
+    );
+    d1_wr.write(
+        if ddr_read_arrived {
+            Option::Some((req_index, refill_w1))
+        } else if do_write_hit && req_lane == 1u2 {
+            Option::Some((req_index, merged_wdata))
+        } else {
+            Option::None
+        }
+    );
+    d2_wr.write(
+        if ddr_read_arrived {
+            Option::Some((req_index, refill_w2))
+        } else if do_write_hit && req_lane == 2u2 {
+            Option::Some((req_index, merged_wdata))
+        } else {
+            Option::None
+        }
+    );
+    d3_wr.write(
+        if ddr_read_arrived {
+            Option::Some((req_index, refill_w3))
+        } else if do_write_hit && req_lane == 3u2 {
+            Option::Some((req_index, merged_wdata))
+        } else {
+            Option::None
+        }
+    );
+
     let zero256 = pack_line(0u64, 0u64, 0u64, 0u64);
 
     // Core-facing slave outputs (registered ack states only; zero combinational
@@ -371,7 +491,7 @@ entity ingrid_cache_seam(
 
     // DDR-facing master outputs (purely from FFs, gated by !rst).
     let ddr_cmd_active = !rst && (is_issue_write || is_issue_read);
-    set ddr_bus.address = if ddr_cmd_active { req_line } else { 0u26 };
+    set ddr_bus.address = if ddr_cmd_active { make_line_addr(req_tag, req_index) } else { 0u26 };
     set ddr_bus.write = !rst && is_issue_write;
     set ddr_bus.read = !rst && is_issue_read;
     set ddr_bus.writedata = if !rst && is_issue_write {
