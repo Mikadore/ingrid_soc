@@ -1,14 +1,12 @@
 # 19 — HPS-controlled boot: interface and memory-layout contract
 
-Status: **implementation contract, written before coding**. This is the single
-agreed interface between the Quartus-initialized RISC-V bootloader, the
-HPS-to-core mailbox/doorbell peripheral, the bootloader-to-payload handoff,
-the BRAM layout, and the HPS Rust boundary library. Every dependent workstream
-(soft-core firmware in Zig, RTL, HPS Rust library/CLI, simulation) consumes
-the constants generated from `build.py`; this document explains the rules
-those constants implement. The HPS library migration is recorded in
-`docs/25-hps-firmware-migration-baseline.md`; the register/mailbox/boot
-contract below is unchanged.
+Status: **living contract**, updated to include core-to-HPS UIO interrupts
+(`HPS_NOTIFY` / `hps_0.f2h_irq0[3]`) and HPS-requested repeatable warm core
+restart (`ingrid_bringup`). Every dependent workstream (soft-core firmware in
+Zig, RTL, HPS Rust library/CLI, simulation) consumes the constants generated
+from `build.py`; this document explains the rules those constants implement.
+The HPS library migration is recorded in
+[25-hps-firmware-migration-baseline](../history/decisions/25-hps-firmware-migration-baseline.md).
 
 Base revision: `3ea3e55` (`master`, M-mode trap/interrupt MVP). All statements
 about the existing system were re-verified against that revision, the staged
@@ -31,14 +29,16 @@ In scope: first HPS-controlled boot milestone.
    on the doorbell, validates a BOOT request, publishes an accepted/rejected
    result, writes a handoff record, and jumps to the payload entry.
 5. A reusable HPS Rust boundary library plus thin CLI examples that stage a
-   raw payload, submit BOOT, and read results. Polling only; HPS-side IRQ
-   notification is a documented extension point.
+   raw payload, submit BOOT, wait via UIO interrupt (`f2h_irq0[3]`, with
+   automatic fallback to polling on legacy bitstreams/DTBs), inspect/ack/wait
+   on core-to-HPS notifications, and perform repeatable warm core restarts.
 6. Payload and result conventions that make execution observable from HPS.
 
 Out of scope (must stay explicit): caches, FENCE.I, S/U modes, DMA, a
-hardware copy engine, a timer implementation, HPS DDR use, mid-run core-only
-reset, SD-card or board programming as a build side effect, and any F2H IRQ
-number that is not verified against the generated handoff metadata.
+hardware copy engine, HPS DDR use, SD-card or board programming as a build
+side effect. Live DE10-Nano hardware verification of Linux `uio_pdrv_genirq`
+SPI 43 interrupt delivery and warm core restart remains pending (simulation,
+QSys generation, and Rust host fixture tests are verified separately).
 
 ## 2. Authoritative source of constants
 
@@ -127,7 +127,8 @@ HANDOFF record (little-endian u64 fields, at `HANDOFF_BASE`, 64 bytes):
 | Core view `s0` | 64-bit data, word-addressed, 16 words, base `0x20000` in the core byte space, shared with `onchip_memory2_0.s2` on the core's single Avalon master |
 | HPS view `s1` | 32-bit data, byte-addressed (`SYMBOLS`), span 0x100, lightweight bridge offset `0x8000` → HPS physical `0xFF208000` |
 | IRQ | level output `irq` = pending, exposed as an Avalon interrupt sender in `clk_0` and connected to the core component's 2-bit `irq_external` receiver vector through `mailbox_irq_crosser` (`altera_irq_clock_crosser`, the single 50→40 MHz CDC owner; bit 0). The UART sender shares this vector on bit 1 in the 40 MHz core domain; the wrapper reduces the vector to scalar `irq_external` (machine external, cause 11). The separate `irq_timer` conduit is unconnected (no PLIC) |
-| HPS IRQ | **not implemented**: no `f2h_irq` connection; polling is the contract. Extension point in §11 |
+| HPS IRQ | active-high level output `irq_hps` = `HPS_NOTIFY[0]` (direct FF output in `clk_0`), wired in `soc_system.qsys` to `hps_0.f2h_irq0` slot `3` (`FPGA_IRQ3`, Cyclone V GIC SPI `43`, GIC ID `75`, DT `<0 43 IRQ_TYPE_LEVEL_HIGH>` via `image/kernel-de10-nano-uio-mbox-irq.patch`, exposed on `ingrid-mbox` UIO device). Independent of HPS→core `irq` |
+| Warm-restart reset | synchronous active-high `soft_reset` from `ingrid_bringup.mbox_soft_rst`: clears all protocol registers (including `HPS_NOTIFY`/`irq_hps`) and suppresses writes while keeping HPS `s1` reads live (`ID`/`CAPS` stay valid) |
 
 The core's 64-bit view crosses the existing 40 MHz→50 MHz handshake crossing
 that Platform Designer inserts for the RAM `s2` path; the mailbox must
@@ -145,7 +146,7 @@ edge. Unmapped offsets read 0 and ignore writes.
 | Off | Name | HPS | Core | Semantics |
 |---:|---|---|---|---|
 | `0x00` | `ID` | RO | RO | `INGRID_MBOX_ID` = `0x494E47524D424F58` ("INGRMBOX") |
-| `0x08` | `CAPS` | RO | RO | [15:0] version = `0x0001`; bit16 STAGE_SHADOW; bit17 SEQ_ACK; bit18 OVERRUN flag; bit19 ACK_ERROR flag; bit20 DOORBELL_COUNT |
+| `0x08` | `CAPS` | RO | RO | [15:0] version = `0x0001`; bit16 STAGE_SHADOW; bit17 SEQ_ACK; bit18 OVERRUN flag; bit19 ACK_ERROR flag; bit20 DOORBELL_COUNT; bit21 HPS_NOTIFY |
 | `0x10` | `ENTRY_PC` | RW staging | RO shadow | requested entry byte address |
 | `0x18` | `IMG_BASE` | RW staging | RO shadow | image base byte address |
 | `0x20` | `IMG_LEN` | RW staging | RO shadow | image length in bytes |
@@ -155,6 +156,7 @@ edge. Unmapped offsets read 0 and ignore writes.
 | `0x40` | `ACK` | RO 0 | WO | core writes data[63:32] = seq; clears PENDING iff it matches PENDING_SEQ |
 | `0x48` | `CORE_STATUS` | RO | RW | core-owned full replace: bit0 CORE_READY, bit1 CORE_BUSY, [5:4] LAST_RESULT (0 none, 1 accepted, 2 rejected), [15:8] LAST_REASON, [63:32] LAST_SEQ |
 | `0x50` | `DOORBELL_COUNT` | RO | RO | count of accepted doorbells since reset |
+| `0x58` | `HPS_NOTIFY` | RO/W1C (lo) / RO (hi) | W1S (lo) / RO (hi) | bit0 `PENDING` (level driving `irq_hps`; core W1S byte 0, HPS W1C low-word byte 0, core set wins on same clock edge); [63:32] 32-bit wrapping monotonic `NOTIFY_COUNT` (RO) incremented on each accepted core W1S |
 
 ### 4.3 Ownership and ordering (hardware-enforced)
 
@@ -174,9 +176,10 @@ edge. Unmapped offsets read 0 and ignore writes.
   never clear a newer request, and a doorbell that arrives while an old
   request is pending is reported instead of silently replacing it.
 - `OVERRUN` and `ACK_ERROR` are W1C from the HPS and reset with the block.
-- Reset (FPGA configuration or `clk_0` reset) clears all state and the IRQ.
+- **Core→HPS notification (`HPS_NOTIFY`, `0x58`):** Core writes bit 0 (`s0_byteenable[0] && s0_writedata[0]`) to set `hps_pending` (`irq_hps = 1`) and increment `NOTIFY_COUNT` (`[63:32]`). Multiple core notifications before HPS clears coalesce into `hps_pending = 1`, while `NOTIFY_COUNT` records every notification. HPS clears `hps_pending` by writing bit 0 to the low word (`!s1_high && s1_byteenable[0] && s1_writedata[0]`). On a simultaneous same-edge core set and HPS clear, **core set wins** (`hps_pending` stays `1`, `NOTIFY_COUNT` increments, and HPS readback sees `1`), guaranteeing no notification can be lost. Writes with `writedata[0] == 0`, `byteenable[0] == 0`, or to the high word (`0x5C`) are ignored.
+- Reset (FPGA configuration, `clk_0` reset, or `ingrid_bringup` warm-restart `soft_reset`) clears all state, both IRQs (`irq` and `irq_hps`), and both counters (`DOORBELL_COUNT` and `NOTIFY_COUNT`). During `soft_reset == 1`, writes are ignored while `s1` reads remain live (`ID`/`CAPS` stay valid and cleared registers read `0`).
 
-### 4.4 IRQ behavior
+### 4.4 Core-side IRQ behavior (`irq`, HPS → core)
 
 `irq = PENDING` level in the 50 MHz domain. It is an Avalon interrupt sender
 feeding the Platform Designer `altera_irq_clock_crosser` instance
@@ -196,6 +199,52 @@ synchronized level has dropped; because the handler's subsequent register
 read is ordered after its own ACK write through the same crossing, the read
 observes `PENDING == 0` and the handler returns without re-processing. This is
 tested (§10 and `sim/test/test_ingrid_uart_irq.py`).
+
+### 4.5 HPS-side IRQ behavior (`irq_hps`, core → HPS via `uio_pdrv_genirq`)
+
+`irq_hps = hps_pending` is a glitch-free registered active-high level output in
+`clk_0`, wired to `hps_0.f2h_irq0[3]` (GIC SPI `43`, GIC ID `75`). The
+incremental DT patch `image/kernel-de10-nano-uio-mbox-irq.patch` attaches
+`interrupts = <0 43 IRQ_TYPE_LEVEL_HIGH>` to `mbox@8000` (`ingrid-mbox`).
+
+Because `IRQ_TYPE_LEVEL_HIGH` (`4`) triggers `IRQ_DISABLE_UNLAZY` in Linux's
+`uio_pdrv_genirq` driver, the kernel handler masks SPI 43 immediately in the
+GIC on delivery and increments `/dev/uioN`'s event counter until userspace
+re-arms it by writing `1u32`. To guarantee **zero lost wakeups** and **zero
+premature GIC re-triggers**, HPS userspace follows two strict protocols
+implemented in `hps/ingrid-hps`:
+
+1. **Condition wait (`Mailbox::wait_result_irq`, `wait_ready_irq`):**
+   1. Open `/dev/uioN` *before* ringing the doorbell so the listener's kernel
+      event counter snapshots prior to any core response.
+   2. On each iteration, W1C `HPS_NOTIFY` (`write32(0x58, 1)` + `dmb sy`) and
+      perform a **mandatory MMIO readback** (`read32(0x58)` + `dmb sy`). The
+      readback drains the posted write through the bridge so `irq_hps` has
+      deasserted well before any kernel unmask syscall, and returns whether a
+      simultaneous/immediate new core event already re-asserted `hps_pending`.
+   3. Read and validate authoritative state (`CORE_STATUS` with torn-read
+      double-read confirmation, `IRQ_STATUS` diagnostics). Because core
+      firmware writes `HANDOFF` → `CORE_STATUS` → `ACK` **before**
+      `HPS_NOTIFY`, any event cleared in step 2 is already visible here.
+   4. If unsatisfied and step 2 readback was `true`, loop immediately (bounded
+      by deadline) without sleeping.
+   5. Otherwise re-arm UIO (`write(fd, 1u32)`) and block in `poll`+`read` for
+      the remaining deadline. If a core notification arrived anywhere after
+      step 2, `hps_pending == 1` is held level-high, so unmasking immediately
+      fires SPI 43 and wakes `wait_irq`. Stale kernel `idev->event` counts
+      simply cause one benign loop iteration.
+2. **Generic event wait (`Mailbox::wait_hps_notify`, `mbox notify-wait`):**
+   Optionally clears a stale pending flag (`--clear-first`), checks
+   `HPS_NOTIFY.PENDING`, and if clear re-arms UIO and loops on `wait_irq`
+   until `HPS_NOTIFY.PENDING == 1` (filtering any stale kernel counter when
+   `PENDING == 0`), optionally acknowledging with readback on return.
+3. **Polling fallback (`WaitMode::{Auto, Irq, Poll}`):** `WaitMode::Auto`
+   (default for `boot run`) uses `wait_result_irq` when `CAPS.hps_notify` and
+   `/dev/uioN` IRQ delivery are available and transparently falls back to
+   `wait_result` polling (`WaitStrategyUsed::PolledFallback`) on legacy
+   bitstreams (`!CAPS.hps_notify`) or IRQ-less DTBs (`UIO_IRQ_NONE` / `EIO` /
+   `POLLERR` / `ENOSYS`). `WaitMode::Irq` fails explicitly without silently
+   polling; `WaitMode::Poll` preserves the original polling contract.
 
 ## 5. Core WFI behavior (implemented contract)
 
@@ -237,15 +286,28 @@ specification's "Wait for Interrupt" rules:
 
 ### 6.1 Bootloader sequence
 
-1. `mtvec` ← handler base (direct mode), `sp` ← `BOOT_STACK_TOP`.
-2. Publish `CORE_STATUS = CORE_READY` (LAST_RESULT = none).
+1. `_start` in `.text.entry` zeroes `[__bss_start, __bss_end)` in 8-byte stores
+   (warm-restart safety), initializes `sp` ← `BOOT_STACK_TOP` and `mtvec` ←
+   `trap_handler`, and calls `bootMain`. Link script + ELF audit
+   (`sw/tools/check_rv64i.py --kind bootloader`) enforce `SIZEOF(.data) == 0`
+   and `SIZEOF(.sdata) == 0` because the bootloader executes in-place from
+   writable BRAM with no ROM backing store.
+2. `bootMain` zeroes shared BRAM `HANDOFF` (`0x4000..0x403F`) and `RESULT`
+   (`0x4040..0x407F`), then publishes `CORE_STATUS = CORE_READY` (LAST_RESULT =
+   none) and calls `mailbox.notifyHps()` to assert `irq_hps`.
 3. `mie.MEIE` ← 1 (machine external).
 4. Wait loop: `mstatus.MIE` ← 1; `wfi`; `j wait_loop` (the loop re-enables
    MIE each pass so the reject/MRET path and the accept path share it).
 
-Ordering note: the core is held in reset by the sticky `CORE_RELEASE` until
-the HPS releases it; the bootloader publishes READY before entering the wait
-loop. No mid-run reassertable reset exists (docs/15 contract retained).
+Ordering & warm-restart note: the core starts held in reset until HPS writes
+`CONTROL.CORE_RELEASE = 1`, and can be cleanly restarted mid-run via
+`ingrid_bringup`'s `RESTART_CTRL` (`AUTO_RESUME=1` or `AUTO_RESUME=0`
+restart-and-hold) without reconfiguring the FPGA. Shared BRAM is preserved
+across warm restarts; the bootloader image in `[0x0000, _bootloader_end)` must
+remain intact (HPS can inspect or restore it while the core is parked with
+`AUTO_RESUME=0`). Zeroing `HANDOFF`/`RESULT` before `publishReady()` ensures
+HPS cannot mistake a previous run's records for the restarted run when
+`DOORBELL_COUNT` resets to `0` and `seq=1` is reused.
 
 ### 6.2 Trap handling
 
@@ -255,15 +317,21 @@ On any trap, the handler distinguishes by `mcause`:
   is clear (spurious/re-entry), `mret`. Otherwise read the shadow request
   fields and validate (§6.3).
 - Any other cause/interrupt: record `LAST_RESULT=rejected`,
-  `LAST_REASON=UNEXPECTED`, then `mret` (no mailbox state is touched).
+  `LAST_REASON=UNEXPECTED`, call `mailbox.notifyHps()`, then `mret` (no
+  mailbox request state is consumed).
 
-Validation result is published as `CORE_STATUS` (READY kept, BUSY set during
-handling, then LAST_RESULT/LAST_REASON/LAST_SEQ) and the HANDOFF record is
-written; then the handler writes `ACK` with the request seq.
+Validation result is published strictly in order: `HANDOFF` record in BRAM →
+`CORE_STATUS` (READY kept, BUSY set during handling, then
+LAST_RESULT/LAST_REASON/LAST_SEQ) → `ACK` with the request seq →
+`mailbox.notifyHps()` (`HPS_NOTIFY = 1`). Future payloads may also call
+`mailbox.notifyHps()` directly at any time without relying on an HPS-generated
+core interrupt (on the current cacheless core, BRAM instruction fetches
+serialize prior RAM writes behind `onchip_memory2_0.s2`; payloads on a future
+cached core should read back their last RAM write before `notifyHps()`).
 
-- Rejected: `CORE_STATUS` and HANDOFF record updated → `ACK` → `mret` back to
+- Rejected: `HANDOFF` → `CORE_STATUS` → `ACK` → `HPS_NOTIFY` → `mret` back to
   the wait loop.
-- Accepted: `CORE_STATUS` and HANDOFF record updated → `ACK` → jump to the
+- Accepted: `HANDOFF` → `CORE_STATUS` → `ACK` → `HPS_NOTIFY` → jump to the
   payload entry.
 
 ### 6.3 Validation rules (overflow-free, all 64-bit unsigned)
@@ -377,10 +445,17 @@ disabled.
   fragment; the HPS CLI can load any raw binary, the example is just the
   demo default.
 - The HPS `ingrid-mbox` UIO binding is added to the pinned kernel DT patch
-  (`image/kernel-*.patch` + `docs/05`): node at lightweight offset
-  `0x8000`, span `0x1000`, `linux,uio-name = "ingrid-mbox"`, no interrupts.
-  On a board whose image lacks the node the Rust library reports the missing
-  device explicitly; it never falls back to guessing `/dev/uioN`.
+  chain (`image/kernel-de10-nano-uio-mbox.patch` +
+  `image/kernel-de10-nano-uio-mbox-irq.patch`, see
+  [Linux & SD Image](../subsystems/hps/linux-and-sd-image.md)): node at
+  lightweight offset `0x8000`, span `0x1000`, `linux,uio-name = "ingrid-mbox"`,
+  `interrupt-parent = <&intc>;`, `interrupts = <0 43 IRQ_TYPE_LEVEL_HIGH>;`
+  matching `ingrid_mailbox.irq_hps -> hps_0.f2h_irq0[3]` (`FPGA_IRQ3`, GIC ID
+  `75`, GIC SPI `43`, active-high level `4`). On a board whose image lacks the
+  node the Rust library reports the missing device explicitly; it never falls
+  back to guessing `/dev/uioN`. If an older DTB omits `interrupts`,
+  `WaitMode::Auto` falls back to bounded polling while `WaitMode::Irq` fails
+  explicitly with `IrqNotAvailable`.
 
 ## 8. Verification contract
 
@@ -395,23 +470,42 @@ Levels are reported separately, never conflated:
    (wake on locally enabled pending with MIE=0, trap on wake with MIE=1 with
    `mepc=pc+4`, no bus traffic while waiting, ECall/EBreak/MRET/reset
    regressions); existing core suites stay green.
-3. **Integration simulation**: `ingrid_boot_slice` — bootloader words loaded
-   into a RAM model, hold-release, READY, WFI, doorbell from a modeled HPS
-   port, trap, validation (accept and each reject class), payload execution
-   observable in the RAM model, ACK/pending drop, second request after
-   completion, and mailbox located at the real core address with the core
-   address decode.
+3. **Integration & torture simulation (Verilator + Questa)**:
+   - `ingrid_boot_slice` (`sim/bringup/ingrid_boot_slice_sim.sv`,
+     `sim/test/test_ingrid_boot_slice.py`): bootloader words loaded into a RAM
+     model across independent `clk40`/`clk50` clocks, hold-release, READY +
+     `irq_hps`, WFI, doorbell from a modeled HPS port, trap, validation (accept
+     and each reject class), `PAYLOAD_ACTIVE` rejection + `irq_hps`,
+     unsolicited payload `HPS_NOTIFY` without an HPS-to-core doorbell,
+     async notify-vs-W1C ack races, and multi-run mixed `AUTO_RESUME=0/1` warm
+     restarts.
+   - `ingrid_restart_qsys_sim` (`sim/bringup/ingrid_restart_qsys_sim.sv`,
+     `sim/test/test_ingrid_restart_torture.py`): instantiates the real
+     QSys-generated `soc_system_mm_interconnect_0` (with all four
+     `altera_avalon_st_handshake_clock_crosser` instances) and
+     `altera_irq_clock_crosser` to torture-test posted-write draining,
+     Avalon-MM stability under stalls, exact-cycle latency-0/delayed read
+     acceptance alignments, all 6 `FAULT_STAGE` timeout + late-unstall
+     recoveries, real Zig firmware under HPS hammering, and multi-clock-ratio
+     randomized consecutive warm restarts.
 4. **Vendor**: `qsys-generate` for the modified system (checked in CI when
    available) and the full `ninja -f build/build.ninja ghrd-bitstream` +
    timing reports; init-file resolution verified through the compile.
 5. **Board**: explicitly manual and out of scope for the implementing
-   change; the doc lists the exact steps and expected observations.
+   change; live DE10-Nano verification of SPI `43` UIO interrupt delivery and
+   warm core restart remains pending.
 
-The GHRD clock-crossing and mailbox CDC constraints are added to the staged
-SDC: a false path from the 50 MHz `clk_0` domain to the Platform Designer
-`mailbox_irq_crosser` synchronizer registers (the single mailbox CDC owner;
-the old wrapper `irq_meta` path is gone), plus the separate `irq_timer`
-wrapper synchronizer path. Nothing relies on an unconstrained CDC.
+The GHRD clock-crossing, mailbox, and warm-restart CDC constraints are added to
+the staged SDC (`platform/ghrd/DE10_NANO_SOC_GHRD.sdc`): `set_false_path` from
+the 50 MHz `clk_0` domain to the Platform Designer `mailbox_irq_crosser`
+synchronizer registers (the single mailbox CDC owner; `irq_timer` and
+`irq_software` are synchronous `core_pll` conduits from `ingrid_clint` with no
+wrapper CDC flops), `set_false_path` for `ingrid_spade_core_wrapper` control
+crossings (`*release_meta*`, `*restart_req_meta*`, `*reset_phase_meta0*`) and
+`ingrid_bringup` status crossings (`halt_meta`, `released_meta`,
+`drain_ack_meta`, `reset_ack_meta`), plus `set_max_delay 20.000` (with
+`set_false_path -hold`) on `*ingrid_bringup*|*capture*` and
+`*drain_stage_gray_meta*`. Nothing relies on an unconstrained CDC.
 
 ## 9. HPS Rust boundary library contract
 
@@ -480,12 +574,19 @@ is not changed until the contract is updated.
   machine timer interrupts (cause 7, `mie.MTIE`); the bootloader handler must
   treat non-external interrupts per §6.2. Clock/reset/address/CDC: same
   pattern as the mailbox; do not share state with the mailbox.
-- **HPS IRQ**: connect an interrupt sender (e.g. the mailbox's `irq` or a
-  dedicated HPS sender) to `hps_0.f2h_irq0` with a free `irqNumber`, then add
-  the `interrupts` property to the DT node using the number verified in the
-  generated `soc_system.sopcinfo`/handoff files. The core-side mailbox/UART
-  `irq_external` vector is not an HPS IRQ; HPS notification remains polling
-  only. Not done here; polling is verified.
+- **HPS IRQ (implemented in RTL/QSys/DT/Rust/Zig; pending live board verification):**
+  `ingrid_mailbox.irq_hps` is wired to `hps_0.f2h_irq0[3]` (GIC SPI 43 / GIC ID
+  75, active-high level), exposed via `image/kernel-de10-nano-uio-mbox-irq.patch`,
+  and consumed by `Mailbox::wait_result_irq`, `wait_ready_irq`,
+  `wait_hps_notify`, `WaitMode::{Auto,Irq,Poll}`, and `ingrid-hps mbox
+  notify-{status,ack,wait}` / `boot run --wait-mode`. Polling remains fully
+  supported and is the automatic fallback on older bitstreams/DTBs.
+- **Repeatable warm core restart (implemented in RTL/QSys/Rust/bootloader; pending live board verification):**
+  `ingrid_bringup` coordinates the cross-clock quiesce + 4-slave barrier-read
+  protocol with `ingrid_spade_core_wrapper`, resetting the core, `ingrid_uart`,
+  `ingrid_clint`, and `ingrid_mailbox` (`soft_reset`) while keeping
+  `mm_interconnect_0` and shared BRAM intact. See
+  [Platform Designer Integration, CDC, and SoC Peripherals](../core-overview/platform-wrapper-and-bus.md).
 
 ## 12. Evidence and status (filled in after implementation)
 

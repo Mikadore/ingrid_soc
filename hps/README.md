@@ -16,12 +16,19 @@ Files:
     behind typed operations; CLI prints returned data.
   - `src/protocol/mailbox.rs` — modular mailbox protocol (docs/19 §4).
     Behaviour preserved: shadow-latched staging, seq-checked ACK, sticky
-    diagnostics, bounded sequence-checked result wait, never `/dev/uioN` by
+    diagnostics, bounded sequence-checked result wait (`WaitMode::{Auto, Irq,
+    Poll}`), core-to-HPS notification status/ack (`HPS_NOTIFY`, `CAPS` bit 21),
+    race-free UIO interrupt waiting with polling fallback, never `/dev/uioN` by
     index. The implementation is isolated so it can be revisited later.
   - `src/protocol/bram.rs` — BRAM staging/readback verification, handoff
     record, RESULT evidence area, bounded handoff wait. Composable with the
     mailbox but not coupled to it.
-  - `src/protocol/boot.rs` — docs/19 §6.5 ordering as one reusable call.
+  - `src/protocol/boot.rs` — docs/19 §6.5 ordering as one reusable call
+    (`execute` and `execute_with_mode`).
+  - `src/ghrd.rs` — `GhrdHardware` bridge/LED/SYSID helpers plus
+    `BringupControl<B>` for `ingrid_bringup` (`0xFF20_7000..0xFF20_703F`)
+    core release, warm restart (`AUTO_RESUME=0/1`), watchdog timeout
+    configuration, and sticky error recovery (`ERR_TIMEOUT`/`ERR_OVERLAP`).
   - `src/linux/` — private Linux adapters: UIO discovery/mmap and interrupt
     control/wait, temporary
     `/dev/mem` GHRD bridge/reset primitives, and read-only FPGA manager/configfs
@@ -44,12 +51,17 @@ The library owns the Ingrid HPS/FPGA boundary API:
   the only raw-pointer constructor (`Mmio::from_raw`) is `unsafe` and
   documents its caller-owned-lifetime invariant;
 - `UioDevice`/`UioMap`/`MapPlan` metadata and planning primitives;
-- `GhrdHardware` bridge/reset/core-control primitives (GHRD-only bring-up
-  facts from repository evidence);
-- composable protocols `Mailbox`, `Bram`, `BootOptions`, `boot_execute`;
+- `GhrdHardware` bridge/reset primitives and `BringupControl<B>`
+  core-release/warm-restart/watchdog primitives (`RestartStatus`,
+  `CoreRestartOptions`, `CoreRestartOutcome`, `RestartClearOutcome`) for the
+  reviewed GHRD bring-up window;
+- composable protocols `Mailbox` (`HpsNotifyStatus`, `HpsNotifyEvent`,
+  `WaitMode`, `WaitStrategyUsed`), `Bram`, `BootOptions`, `boot_execute`,
+  `boot_execute_with_mode`;
 - `IngridHps` facade returning typed results for UIO, BRAM playground,
-  mailbox status/info, boot run, GHRD bridge/LED/core controls, FPGA
-  manager/overlay inspection, and UIO interrupt control/wait.
+  mailbox status/info/notify-wait/ack, boot run (IRQ-assisted or polled), GHRD
+  bridge/LED/core release & warm-restart controls, FPGA manager/overlay
+  inspection, and UIO interrupt control/wait.
 
 Linux UIO, `/dev/mem`, FPGA manager/configfs overlay, bridge controls and
 resets are implemented behind these APIs. The CLI is the first thin client:
@@ -71,7 +83,10 @@ ingrid-hps ... bram write --offset OFFSET --value VALUE [--width 8|16|32|64]
 ingrid-hps ... bram fill --offset OFFSET --count N --value VALUE [--width 8|16|32|64]
 ingrid-hps ... mbox info [--device NAME]
 ingrid-hps ... mbox status [--device NAME]
-ingrid-hps ... boot run --payload FILE [--base BASE] [--entry ENTRY] [--seq N] [--timeout MS]
+ingrid-hps ... mbox notify-status [--device NAME]
+ingrid-hps ... mbox notify-ack [--device NAME]
+ingrid-hps ... mbox notify-wait [--device NAME] [--timeout MS] [--clear-first] [--no-ack]
+ingrid-hps ... boot run --payload FILE [--base BASE] [--entry ENTRY] [--seq N] [--timeout MS] [--wait-mode auto|irq|poll]
 ingrid-hps ghrd status
 ingrid-hps ghrd bridge enable
 ingrid-hps ghrd sysid
@@ -79,6 +94,9 @@ ingrid-hps ghrd led get
 ingrid-hps ghrd led set --value 0..127
 ingrid-hps core release
 ingrid-hps core status
+ingrid-hps core restart [--hold|--auto-resume] [--timeout-ms MS] [--hw-timeout-cycles N]
+ingrid-hps core restart-clear [--timeout] [--overlap]
+ingrid-hps core restart-timeout [--cycles N]
 ```
 
 `--sysfs-root` / `INGRID_SYSFS_ROOT` and `--dev-root` / `INGRID_DEV_ROOT`
@@ -126,16 +144,40 @@ Typed errors: `UioError::IrqTimeout` (CLI exit code 2), `IrqNotAvailable`
 `IrqPollEvent { revents }` (`POLLERR`/`POLLHUP`/`POLLNVAL`), `IrqShortRead`
 (EOF before 4 bytes), and preserved OS errors in `UioError::Io`.
 
-Hardware status: neither `ghrd-bram` nor `ingrid-mbox` has an HPS interrupt
-(`f2h_irq0`) wired in `soc_system.qsys` or an `interrupts` property in the
-DTB, so on the current board image IRQ commands are expected to report
-`IrqNotAvailable`. `qsys-hps-revision-1` stays blocked; no IRQ number, DT
-property, or kernel patch is invented. `Mailbox::wait_result` keeps polling
-as the only wait mode; once an HPS IRQ is confirmed and wired, an IRQ-assisted
-wait can block on an `IrqWaiter` with the remaining deadline and then run the
-same status/sequence checks (see its doc comment). Real DE10-Nano interrupt
-delivery is **unverified**: coverage is pipe/socketpair/FIFO fixture tests
-only.
+Hardware and mailbox IRQ integration:
+
+- `soc_system.qsys` wires `ingrid_mailbox.irq_hps` (direct glitch-free FF for
+  `HPS_NOTIFY.PENDING`, `CAPS` bit 21) to `hps_0.f2h_irq0[3]` (`FPGA_IRQ3`,
+  GIC ID `75`, GIC SPI `43`, active-high level `4`). The incremental DT patch
+  `image/kernel-de10-nano-uio-mbox-irq.patch` adds
+  `interrupt-parent = <&intc>;` and
+  `interrupts = <0 43 IRQ_TYPE_LEVEL_HIGH>;` to `ingrid-mbox`.
+- `Mailbox::acknowledge_hps_notify()` writes `1` to `HPS_NOTIFY` (W1C) and
+  performs a mandatory MMIO readback + `dmb sy` before returning, ensuring
+  the clear reaches the fabric register before any UIO IRQ unmask.
+- Race-free condition waits (`Mailbox::wait_result_irq`,
+  `Mailbox::wait_ready_irq`) and `Mailbox::wait_hps_notify`:
+  1. Open `/dev/uioN` (`open_uio_irq`) **before** ringing the doorbell (for
+     boot runs) so no edge/level transition between doorbell and wait is lost.
+  2. In each loop iteration: acknowledge `HPS_NOTIFY` (W1C + readback + `dmb
+     sy`) and inspect the authoritative register (`CORE_STATUS`/`IRQ_STATUS` or
+     `HPS_NOTIFY.NOTIFY_COUNT`).
+  3. If the condition is met, return immediately. If the W1C readback showed
+     `PENDING == 1` (core re-notified on the same edge), loop without blocking.
+     Otherwise re-enable the UIO IRQ (`enable_irq()`) and block in `wait_irq`
+     for the remaining deadline. Because `HPS_NOTIFY` is level-high, any event
+     arriving between W1C readback and `enable_irq()` immediately fires the
+     GIC upon unmask (zero lost wakeups).
+- `WaitMode::{Auto, Irq, Poll}` preserves the original polling contract:
+  `Poll` uses `Mailbox::wait_result` directly; `Irq` requires `CAPS.hps_notify`
+  and a working UIO IRQ; `Auto` (default) uses IRQ wait and falls back to
+  bounded polling (`WaitStrategyUsed::PolledFallback`) when `CAPS.hps_notify`
+  is absent or the UIO node has no IRQ (`UIO_IRQ_NONE` / `EIO` / `POLLERR` /
+  `ENOSYS`).
+- **Hardware verification status:** real DE10-Nano GIC/`uio_pdrv_genirq`
+  interrupt delivery for SPI `43` is **unverified on live hardware**. Current
+  verification covers `qsys-generate`/`.sopcinfo`/DT patch checks, RTL
+  simulation, and host pipe/socketpair/FIFO + W1C MMIO fixture tests.
 
 ## Build and verification
 
@@ -185,17 +227,39 @@ These steps require a board session and were not executed by this migration:
    `boot run --payload FILE` and read RESULT area. Hardware boot is not
    claimed without this session.
 
-## GHRD `/dev/mem` bring-up commands (temporary)
+## GHRD `/dev/mem` bring-up and warm-restart commands (temporary)
 
 `ghrd` and `core` commands access fixed SoCFPGA/GHRD registers through
 `/dev/mem` (root required) and only work with the matching reviewed GHRD
 loaded. `bridge enable` applies the SoCFPGA lightweight bridge reset and
 L3-remap sequence, refuses to overwrite write-only L3 remap if another bridge
 is out of reset, verifies reset readback and SYSID. LED commands verify SYSID
-before reading/writing the seven-bit PIO. `core release/status` drive the
-`ingrid_bringup` CONTROL/STATUS registers (`0xff207000`/`0xff207004`);
-`release` is sticky-idempotent and verifies synchronized `CORE_RELEASED`;
-`HALTED` is inactive under the trap core.
+before reading/writing the seven-bit PIO.
+
+`core` commands drive the 64-byte `ingrid_bringup` register block
+(`0xff207000..0xff20703f`):
+
+- `core status` reports `CONTROL`/`STATUS`, halt snapshot (`HALTED` is inactive
+  under the trap core), `RESTART_STATUS` (`RESTART_BUSY`, `CORE_HELD`,
+  `ERR_TIMEOUT`, `ERR_OVERLAP`, `STALL_ACTIVE`, `FAULT_STAGE`, `FSM_STATE`),
+  `RESTART_TIMEOUT`, and `RESTART_EPOCH`.
+- `core release` writes `CONTROL.CORE_RELEASE` and verifies synchronized
+  `CORE_RELEASED`; it refuses to release while `RESTART_BUSY` or sticky
+  `ERR_TIMEOUT` is active.
+- `core restart [--hold|--auto-resume] [--timeout-ms MS] [--hw-timeout-cycles N]`
+  performs an HPS-requested warm core restart: quiesces the core's Avalon-MM
+  master and executes the 4-slave write-commit barrier without resetting
+  `mm_interconnect_0` or `onchip_memory2_0`, synchronously soft-resets the
+  core, UART, CLINT, and mailbox, and either holds the core in reset
+  (`--hold`, `AUTO_RESUME=0`) or resumes from PC `0x0000` (`--auto-resume`,
+  `AUTO_RESUME=1`, default). It verifies `RESTART_EPOCH` increments and the
+  expected `CORE_HELD`/`CORE_RELEASED` state is reached within `--timeout-ms`.
+- `core restart-clear [--timeout] [--overlap]` writes W1C bits in
+  `RESTART_STATUS` to clear sticky `ERR_TIMEOUT` (unblocking a stalled
+  sequencer once `STALL_ACTIVE` drops to `0`) and/or `ERR_OVERLAP`.
+- `core restart-timeout [--cycles N]` reads or programs the 50 MHz hardware
+  quiesce watchdog cycle threshold (`0` disables the watchdog; default
+  `5_000_000`, 100 ms).
 
 ## FPGA manager behind the API
 
@@ -210,13 +274,18 @@ command, SSH, networking, or hardware load is added in this migration.
 - Automated coverage: `cargo test --workspace --locked` runs the library's
   hardware-independent behavioral tests (UIO fixtures, temp-file mmap, MMIO
   bounds/ordering, BRAM staging/handoff/result, mailbox sequencing/errors,
-  boot ordering, GHRD helpers, FPGA-manager reporting, UIO interrupt
-  enable/disable/wait/timeout/hangup via pipe, socketpair and FIFO stand-ins).
-  Fixture tests are not hardware.
-- Not verified: live `/sys/class/uio` bindings, real `/dev/mem` bridge/LED
-  transactions, mailbox doorbell IRQ delivery, core boot/result/handoff on
-  the DE10-Nano. Those remain explicit manual board steps.
-- Interrupt waits/source rearm are implemented as UIO library primitives and
-  CLI commands (fixture-tested only); F2H IRQ + DT wiring remains blocked and
-  the mailbox polling contract and protocol are preserved.
+  `HPS_NOTIFY` W1C readback & race-free UIO IRQ wait/fallback, boot ordering,
+  GHRD helpers, `BringupControl` warm-restart/watchdog/error-recovery state
+  machines, FPGA-manager reporting, and UIO interrupt enable/disable/wait/
+  timeout/hangup via pipe, socketpair and FIFO stand-ins). Fixture tests are
+  not hardware.
+- Board-verified previously (2026-12-26 / 2026-12-30): `/sys/class/uio`
+  `ghrd-bram` and polling `ingrid-mbox`, `/dev/mem` bridge/LED/SYSID,
+  `core release`, and end-to-end Zig `uart-payload` boot handoff at 40 MHz and
+  50 MHz.
+- **Not yet verified on DE10-Nano hardware:** live Linux GIC/`uio_pdrv_genirq`
+  interrupt delivery for `ingrid-mbox` SPI `43` (`mbox notify-wait` /
+  `boot run --wait-mode irq`) and live warm core restart (`core restart*`).
+  Those remain explicit manual board steps after rebuilding and deploying the
+  updated DTB and FPGA bitstream.
 - No SD-card writes, FPGA programming, SSH, or networking were added.

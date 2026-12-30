@@ -45,31 +45,46 @@ assert, ELF map/audit checks and `--max-bytes`.
 All constants come from the generated
 `build/generated/ingrid_platform.ld` / `.zig` views (rendered from `build.py`).
 
-## Handoff contract (summary)
+## Handoff and warm-restart contract (summary)
 
-1. `_start` in `.text.entry` sets `sp`/`mtvec`, publishes
-   `CORE_STATUS = CORE_READY`, enables `mie.MEIE`, then sleeps in `wfi`,
-   re-enabling `mstatus.MIE` each pass.
-2. A machine external interrupt (`mcause = 0x8000...0B`) reads `IRQ_STATUS`;
+1. `_start` in `.text.entry` sets `sp`/`mtvec` and zeroes `.bss`
+   (`__bss_start..__bss_end`) before calling `bootMain()`. Both `link.ld`
+   (`ASSERT`) and `sw/tools/check_rv64i.py` enforce zero `.data`/`.sdata` so a
+   warm restart back to PC `0x0000` always begins from identical static state
+   without reloading RAM.
+2. `bootMain()` zeroes the 64-byte `HANDOFF` (`0x4000`) and 64-byte `RESULT`
+   (`0x4040`) regions, publishes `CORE_STATUS = CORE_READY`, raises
+   `HPS_NOTIFY` (`mailbox.notifyHps()`), enables `mie.MEIE`, then sleeps in
+   `wfi`, re-enabling `mstatus.MIE` each pass.
+3. A machine external interrupt (`mcause = 0x8000...0B`) reads `IRQ_STATUS`;
    clear PENDING (stale level) returns immediately without re-processing.
-3. Otherwise the handler latches the shadow request and validates it in the
+4. Otherwise the handler latches the shadow request and validates it in the
    docs/19 §6.3 order — command (1), image bounds (2), entry point (3) — with
    64-bit unsigned, guarded, non-wrapping arithmetic.
-4. Publication order (both outcomes): HANDOFF record, then `CORE_STATUS`
+5. Publication order (both outcomes): `HANDOFF` record, then `CORE_STATUS`
    (READY kept; BUSY only while handling, cleared by the final full-register
-   replace), then `ACK` last, so the result is visible before PENDING drops
-   and a stale ACK can never clear a newer doorbell.
-5. Accepted: `a0 = 0x4000`, `a1 = 0x20000`, `sp = 0x4000`, jump to the
+   replace), then `ACK`, then `mailbox.notifyHps()` last, so all result
+   evidence and status are visible before `PENDING` drops and `irq_hps` rises.
+6. Accepted: `a0 = 0x4000`, `a1 = 0x20000`, `sp = 0x4000`, jump to the
    validated entry. Rejected: `mret` back into the wait loop.
-6. Non-mailbox traps publish `rejected`/`UNEXPECTED` (seq 0) and return;
-   nothing is consumed, so no handoff record and no ACK are written.
+7. Non-mailbox traps publish `rejected`/`UNEXPECTED` (seq 0), call
+   `mailbox.notifyHps()`, and return; nothing is consumed, so no handoff
+   record and no ACK are written.
+8. **Warm-restart image retention:** HPS warm restart (`ingrid-hps core
+   restart`) resets the core, UART, CLINT, and mailbox while leaving shared
+   BRAM intact and restarting execution at PC `0x0000`. The bootloader bytes in
+   `[0x0000, _bootloader_end)` must therefore not be overwritten while
+   restarting between payloads.
 
 ## No-return rule
 
 The bootloader keeps no resume context: a payload that returns, executes
-`mret`, or reuses the boot stack corrupts the machine. The example Zig
-payload never returns — it writes the RESULT magic and then spins writing an
-incrementing counter (`1, 2, 3, ...`) as liveness evidence. The Zig UART demo
-payload (`sw/uart-payload/`) keeps that rule and additionally installs its own
-direct-mode trap handler for the fabric-UART RX IRQ echo and `PAYLOAD_ACTIVE`
-rejection.
+`mret`, or reuses the boot stack corrupts the machine; returning to the
+bootloader for a new payload is performed via HPS-requested warm core restart.
+The example Zig payload never returns — it writes the RESULT magic and then
+spins writing an incrementing counter (`1, 2, 3, ...`) as liveness evidence.
+The Zig UART demo payload (`sw/uart-payload/`) keeps that rule and additionally
+installs its own direct-mode trap handler for the fabric-UART RX IRQ echo and
+`PAYLOAD_ACTIVE` rejection (calling `mailbox.notifyHps()` after each
+`PAYLOAD_ACTIVE` rejection). Payloads may also call `mailbox.notifyHps()`
+unsolicited to wake HPS userspace without an HPS-to-core doorbell.

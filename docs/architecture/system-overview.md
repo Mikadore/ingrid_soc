@@ -12,12 +12,14 @@ flowchart LR
     subgraph HPS["ARM Cortex-A9 HPS (Linux / Rust ingrid-hps)"]
         CLI["ingrid-hps CLI & UIO"]
         LWHPS["h2f_lw_axi_master (0xFF20_0000)"]
+        GIC["GIC f2h_irq0[3] (SPI 43 / ID 75)"]
         CLI --> LWHPS
+        GIC -- "uio_pdrv_genirq (ingrid-mbox)" --> CLI
     end
 
     subgraph CLK50["FPGA Fabric — 50 MHz Domain (clk_0)"]
         MMB["mm_bridge_0"]
-        BRINGUP["ingrid_bringup (0x7000)"]
+        BRINGUP["ingrid_bringup (0x7000, 64 B)"]
         MBOX["ingrid_mailbox (HPS 0x8000 / Core 0x20000)"]
         BRAM["onchip_memory2_0 (128 KiB single-clock dual-port BRAM)"]
         CDC["altera_irq_clock_crosser (clk_0 -> core_pll)"]
@@ -26,6 +28,8 @@ flowchart LR
         MMB --> MBOX
         MMB -- "s1 (HPS 0x20000..0x3FFFF)" --> BRAM
         MBOX -- "mbox_irq" --> CDC
+        MBOX -- "irq_hps (level)" --> GIC
+        BRINGUP -- "mbox_soft_rst" --> MBOX
     end
 
     subgraph CLKCORE["FPGA Fabric — Core PLL Domain (core_pll, 50 MHz default)"]
@@ -40,7 +44,9 @@ flowchart LR
         CDC -- "irq_external[0]" --> CORE
         UART -- "irq_external[1]" --> CORE
         CLINT -- "irq_software / irq_timer" --> CORE
-        BRINGUP -- "core_release / status" --> CORE
+        BRINGUP -- "core_release / restart / status" --> CORE
+        CORE -- "uart_soft_rst" --> UART
+        CORE -- "clint_soft_rst" --> CLINT
     end
 ```
 
@@ -75,15 +81,24 @@ continue to the [Ingrid Core Overview](../core-overview/index.md).
 - **Simulation (Verilator & licensed Questa):** Unit and program-level cocotb
   suites verify the Spade core (`RV64I`, `RV64M`, M-mode traps/interrupts,
   `WFI`, QEMU differential runs), `ingrid_uart`, `ingrid_clint`,
-  `ingrid_mailbox`, `ingrid_dpram`, and the GHRD on-chip RAM IP.
+  `ingrid_mailbox` (including `HPS_NOTIFY`/`irq_hps` and `soft_reset`),
+  `ingrid_bringup` (warm-restart handshake/watchdog/recovery), `ingrid_dpram`,
+  the simplified boot slice (`ingrid_boot_slice_sim`), the real generated QSys
+  interconnect & clock-crosser restart torture bench (`ingrid_restart_qsys_sim`),
+  and the GHRD on-chip RAM IP.
 - **Hardware (DE10-Nano):** Live board verification has confirmed JTAG fabric
-  programming, Rust `ingrid-hps` UIO BRAM and mailbox access, bootloader WFI
-  handoff, Zig `uart-payload.bin` execution, fabric UART `INGRID\r\n` TX on
+  programming, Rust `ingrid-hps` UIO BRAM and polled mailbox access, bootloader
+  WFI handoff, Zig `uart-payload.bin` execution, fabric UART `INGRID\r\n` TX on
   Arduino D0/D1, and `PAYLOAD_ACTIVE` rejection across a cold power cycle
-  ([2026-12-26 board evidence](../history/bringup-log/28-hps-uart-board-evidence.md)).
-- **Explicit non-claims:** A passing lint check or static SD-image build is
-  never evidence of hardware boot. Each milestone records the exact level
-  verified.
+  ([2026-12-26 board evidence](../history/bringup-log/28-hps-uart-board-evidence.md))
+  and 50 MHz single-source clock operation
+  ([2026-12-30 50 MHz evidence](../history/bringup-log/30-50mhz-single-source-clock-bringup.md)).
+  Live DE10-Nano hardware verification of Linux `uio_pdrv_genirq` SPI 43
+  (`f2h_irq0[3]`) interrupt delivery and HPS-requested warm core restart has
+  **not** been performed yet.
+- **Explicit non-claims:** A passing lint check, simulation run, QSys
+  generation, or static SD-image build is never evidence of a physical board
+  run. Each milestone records the exact level verified.
 
 ## Roadmap (Explicitly Deferred)
 
@@ -94,6 +109,6 @@ verification contracts are agreed:
 - Instruction/data caches and `FENCE.I`.
 - `A`, `F`, `D`, and `C` RISC-V extensions.
 - PLIC (current external interrupts use a 2-bit wired vector reduced into
-  `mip.MEIP`) and fabric-to-HPS UIO interrupt delivery (`f2h_irq0`).
+  `mip.MEIP`).
 - Automated board flashing or SD-card writing (both remain explicit manual
   steps).

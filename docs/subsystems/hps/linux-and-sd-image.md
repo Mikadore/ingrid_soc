@@ -2,11 +2,17 @@
 
 > [!NOTE]
 > **Hardware verification status:** The Rust `ingrid-hps` UIO library/CLI,
-> `ghrd-bram` and `ingrid-mbox` device-tree bindings, and end-to-end boot
-> handoff with Zig UART payload have been verified on live DE10-Nano hardware
-> (see [2026-12-26 board evidence](../../history/bringup-log/28-hps-uart-board-evidence.md)).
-> Runtime configfs FPGA overlays and UIO fabric-to-HPS interrupts (`f2h_irq0`)
-> remain unimplemented extension points.
+> `ghrd-bram` and polling `ingrid-mbox` device-tree bindings, and end-to-end
+> boot handoff with Zig UART payload have been verified on live DE10-Nano
+> hardware (see
+> [2026-12-26 board evidence](../../history/bringup-log/28-hps-uart-board-evidence.md)
+> and [2026-12-30 50 MHz bring-up](../../history/bringup-log/30-50mhz-single-source-clock-bringup.md)).
+> Fabric-to-HPS mailbox interrupts (`hps_0.f2h_irq0[3]` → GIC SPI `43`,
+> `image/kernel-de10-nano-uio-mbox-irq.patch`, race-free `ingrid-hps` UIO
+> wait/ack/rearm) and HPS-requested warm core restart (`ingrid-hps core restart`)
+> are implemented and verified in host tests and RTL simulation, but **have not
+> yet been verified on live DE10-Nano hardware**. Runtime configfs FPGA overlays
+> remain unimplemented.
 
 Sources: zangman DE10-Nano guide (referencing 2026-era tags such as U-Boot
 `v2026.07`), plus Intel/Altera SoC FPGA conventions and verified DE10-Nano
@@ -88,14 +94,19 @@ the script survives kernel/U-Boot upgrades).
 - The HPS boot milestone (docs/19-hps-boot-handoff.md) adds the
   `ingrid_mailbox` doorbell at lightweight offset `0x8000` (HPS physical
   `0xff208000`, register span `0x100`, one page claimed in the DT) as a
-  second `uio_pdrv_genirq` node named `ingrid-mbox`, also without an
-  interrupt. Its DT node is in `image/kernel-de10-nano-uio-mbox.patch`
-  (kept separate from the BRAM patch so an existing BRAM-patched kernel
-  tree updates cleanly). The Rust `ingrid-hps` library owns the reusable boot
-  boundary (staging/readback verification, mailbox request/status, timeouts,
-  handoff/result readers) behind one public API; `ingrid-hps mbox ...` and
-  `ingrid-hps boot run --payload FILE` are thin CLI clients built on it. Both
-  devices are discovered by sysfs name; no `/dev/uioN` index is assumed.
+  second `uio_pdrv_genirq` node named `ingrid-mbox`. Its base DT node lives in
+  `image/kernel-de10-nano-uio-mbox.patch` (kept separate from the BRAM patch
+  so an existing BRAM-patched kernel tree updates cleanly), and the
+  incremental patch `image/kernel-de10-nano-uio-mbox-irq.patch` attaches
+  `interrupt-parent = <&intc>;` and `interrupts = <0 43 IRQ_TYPE_LEVEL_HIGH>;`
+  matching `ingrid_mailbox.irq_hps -> hps_0.f2h_irq0[3]` (`FPGA_IRQ3`, GIC ID
+  `75`, GIC SPI `43`, active-high level `4`). The Rust `ingrid-hps` library
+  owns the reusable boot boundary (staging/readback verification, mailbox
+  request/status/notification, race-free UIO interrupt waiting with polling
+  fallback, timeouts, handoff/result readers) behind one public API;
+  `ingrid-hps mbox ...` and `ingrid-hps boot run --payload FILE` are thin CLI
+  clients built on it. Both devices are discovered by sysfs name; no
+  `/dev/uioN` index is assumed.
 - The Rust library's composable primitives provide discovery,
   sysfs-offset-aware map planning, bounds/alignment checks, `/dev/uioN`
   mapping, explicit volatile 8/16/32/64-bit MMIO with ordered 32-bit 64-bit
@@ -105,13 +116,25 @@ the script survives kernel/U-Boot upgrades).
   `UIO_MEM_PHYS` mappings (`build/src/linux/drivers/uio/uio.c`), which both
   nodes use; the Rust library additionally orders MMIO with explicit memory
   barriers.
-- Interrupt wait/source-clear/rearm (`read()`/epoll on the UIO fd) is not
-  implemented yet; it needs a confirmed fabric-to-HPS IRQ assignment and DT
-  binding. The mailbox → `hps_0.f2h_irq0` wiring and the DT `interrupts`
-  property are the documented extension point (docs/19 section 11); the
-  milestone polling path does not need them. The GHRD map confirmation and
-  exact board steps are in `hps/README.md`; the binding has not yet been
-  verified on the board.
+- Interrupt wait, source acknowledgement, and UIO rearm are implemented in
+  `hps/ingrid-hps` (`UioIrq`, `Mailbox::wait_result_irq`,
+  `Mailbox::wait_ready_irq`, `Mailbox::wait_hps_notify`,
+  `Mailbox::wait_result_with_mode`) and exposed via `ingrid-hps uio irq-*`,
+  `ingrid-hps mbox notify-{status,ack,wait}`, and
+  `ingrid-hps boot run --wait-mode auto|irq|poll`. Because Linux
+  `uio_pdrv_genirq` configures `IRQ_DISABLE_UNLAZY` for level-triggered
+  interrupts and masks SPI `43` in the GIC immediately upon delivery, the
+  condition-wait loop opens `/dev/uioN` before ringing the doorbell, clears
+  `HPS_NOTIFY` (W1C) with a mandatory MMIO readback and `dmb sy`, checks the
+  authoritative `CORE_STATUS`/`IRQ_STATUS` condition, and only then re-enables
+  the UIO IRQ and blocks in `poll(POLLIN)` + 4-byte `read()` (see
+  [HPS Boot Handoff §4.5](../../features/hps-boot-handoff.md)). `WaitMode::Auto`
+  falls back cleanly to bounded polling when `CAPS.hps_notify == 0` or the
+  kernel reports no IRQ (`UIO_IRQ_NONE` / `EIO` / `POLLERR` / `ENOSYS`).
+  **Hardware caveat:** live DE10-Nano GIC/`uio_pdrv_genirq` delivery for
+  SPI `43` has not yet been tested on hardware; verification so far covers
+  `qsys-generate` / `.sopcinfo` / DT patch checks, RTL simulation, and host
+  UIO fixture tests.
 
 ## Boot medium layout (implemented — see docs/06)
 
@@ -138,9 +161,10 @@ the legacy Zig-HPS tooling.
 
 The Rust `hps/cli` binary is built by Cargo through the typed Python/Ninja
 build system and links the reusable `hps/ingrid-hps` library. The tool
-provides UIO discovery, dry-run planning, BRAM and mailbox inspection/boot
-commands using `/dev/uioN`; it does not program an FPGA or handle interrupts.
-It discovers UIO devices through sysfs instead of assuming `/dev/uio0`.
+provides UIO discovery, dry-run planning, UIO interrupt control/wait, BRAM and
+mailbox inspection/notification/boot commands using `/dev/uioN`, and temporary
+`/dev/mem` GHRD/core bring-up and warm-restart commands; it does not program an
+FPGA. It discovers UIO devices through sysfs instead of assuming `/dev/uio0`.
 `--dev-root` / `INGRID_DEV_ROOT` adds a fixture override alongside
 `--sysfs-root`.
 
@@ -227,10 +251,10 @@ Cargo's `OUT_DIR`, so native Cargo works from a clean checkout; the
 Python/Ninja flow still generates the same view under `build/generated/`. The
 same source builds both natively and for the ARM HPS target.
 
-Remaining work: hardware verification of the UIO DT binding and BRAM
-read/write values, interrupt wait/source-clear/rearm (`read()`/epoll on the
-UIO fd) once a confirmed IRQ is assigned, and the board inventory facts in
-item D.1 before any `ghrd` hardware run.
+Remaining work: live DE10-Nano hardware verification of the `ingrid-mbox`
+SPI `43` UIO DT binding and `uio_pdrv_genirq` interrupt delivery, live board
+verification of repeatable warm core restart (`ingrid-hps core restart`), and
+the board inventory facts for `qsys-hps-revision-1`.
 
 
 ## Board inventory: current SD-card image (identified 2026-12-19)
