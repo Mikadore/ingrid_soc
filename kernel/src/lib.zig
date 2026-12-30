@@ -5,14 +5,20 @@
 
 pub const platform = @import("platform");
 pub const arch = @import("arch.zig");
+pub const clint = @import("clint.zig");
 pub const mmio = @import("mmio.zig");
 pub const uart = @import("uart.zig");
 pub const handoff = @import("handoff.zig");
 pub const mem = @import("mem.zig");
 pub const fmt = @import("fmt.zig");
+pub const log = @import("log.zig");
+pub const panic = @import("panic.zig");
 
 test {
+    _ = clint;
     _ = handoff;
     _ = mem;
     _ = fmt;
+    _ = log;
+    _ = panic;
 }

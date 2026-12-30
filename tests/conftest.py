@@ -129,10 +129,14 @@ def fake_repo(tmp_path: Path) -> Path:
         "kernel/src/main.zig",
         "kernel/src/lib.zig",
         "kernel/src/arch.zig",
+        "kernel/src/clint.zig",
         "kernel/src/mmio.zig",
         "kernel/src/uart.zig",
         "kernel/src/handoff.zig",
+        "kernel/src/mem.zig",
         "kernel/src/fmt.zig",
+        "kernel/src/log.zig",
+        "kernel/src/panic.zig",
     ):
         _touch(root / path)
     _touch(root / "sw" / "tools" / "bin2hex.py", "#!/usr/bin/env python3\n")

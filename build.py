@@ -762,10 +762,14 @@ def project(root: Path) -> ProjectConfig:
                 "kernel/src/main.zig",
                 "kernel/src/lib.zig",
                 "kernel/src/arch.zig",
+                "kernel/src/clint.zig",
                 "kernel/src/mmio.zig",
                 "kernel/src/uart.zig",
                 "kernel/src/handoff.zig",
+                "kernel/src/mem.zig",
                 "kernel/src/fmt.zig",
+                "kernel/src/log.zig",
+                "kernel/src/panic.zig",
             )
         ),
         build_dir=_P("build/kernel"),
@@ -952,6 +956,14 @@ def project(root: Path) -> ProjectConfig:
                 _P("build/sw/bootloader/bootloader.bin"),
                 _P("build/sw/uart-rx-probe/uart-rx-probe.bin"),
                 _P("build/generated/ingrid_platform.json"),
+            )),
+        ),
+        # Speed up UART-heavy kernel boot/panic simulations by overriding the
+        # simulation-only UART baud divisor to 1 (27x faster TX than 115200);
+        # synthesis and UART contract suites keep INGRID_UART_BAUD_DIVISOR (27).
+        test_params=(
+            ("test_ingrid_kernel_boot", (
+                ("UART_BAUD_DIVISOR", 1),
             )),
         ),
         # Opt-in vendor-IP suite: the saved GHRD system's dual-port on-chip
