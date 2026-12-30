@@ -70,6 +70,76 @@ class TestResolutionOrder:
         r = inventory_factory(tool_env).resolve(ToolId.VSIM)
         assert r.found and "questa_fse" in str(r.path)
 
+    def test_cxx_prefers_gxx_and_falls_back_to_clangxx(
+        self, inventory_factory, tool_env, fake_bin
+    ) -> None:
+        inv = inventory_factory(tool_env)
+        r = inv.resolve(ToolId.CXX)
+        assert r.found and r.origin is ToolOrigin.PATH and r.path == fake_bin / "g++"
+
+        (fake_bin / "g++").unlink()
+        clangxx = fake_bin / "clang++"
+        clangxx.write_text("#!/bin/sh\necho 'clang version 23.1.6'\n")
+        clangxx.chmod(0o755)
+        inv2 = inventory_factory(tool_env)
+        r2 = inv2.resolve(ToolId.CXX)
+        assert r2.found and r2.origin is ToolOrigin.PATH and r2.path == clangxx
+        assert inv2.version(ToolId.CXX).version == "clang version 23.1.6"
+
+    def test_cxx_env_override_selects_clangxx(
+        self, inventory_factory, tool_env, fake_bin
+    ) -> None:
+        clangxx = fake_bin / "clang++"
+        clangxx.write_text("#!/bin/sh\necho 'clang version 23.1.6'\n")
+        clangxx.chmod(0o755)
+        env = dict(tool_env)
+        env["INGRID_TOOL_CXX"] = str(clangxx)
+        r = inventory_factory(env).resolve(ToolId.CXX)
+        assert r.found and r.origin is ToolOrigin.ENV and r.path == clangxx
+
+    def test_conan_repo_local_beats_venv_and_path(
+        self, inventory_factory, tool_env, fake_repo
+    ) -> None:
+        venv_conan = fake_repo / ".venv" / "bin" / "conan"
+        venv_conan.parent.mkdir(parents=True, exist_ok=True)
+        venv_conan.write_text("#!/bin/sh\necho 'Conan version 2.35.0'\n")
+        venv_conan.chmod(0o755)
+        inv = inventory_factory(tool_env)
+        r = inv.resolve(ToolId.CONAN)
+        assert r.found and r.origin is ToolOrigin.REPO and r.path == venv_conan
+
+        repo_conan = fake_repo / "build" / "tools" / "conan" / "bin" / "conan"
+        repo_conan.parent.mkdir(parents=True, exist_ok=True)
+        repo_conan.write_text("#!/bin/sh\necho 'Conan version 2.36.0'\n")
+        repo_conan.chmod(0o755)
+        inv2 = inventory_factory(tool_env)
+        r2 = inv2.resolve(ToolId.CONAN)
+        assert r2.found and r2.origin is ToolOrigin.REPO and r2.path == repo_conan
+
+    def test_cpp_toolchain_and_optional_cppcheck_requirements(
+        self, inventory_factory, tool_env, fake_bin
+    ) -> None:
+        inv = inventory_factory(tool_env)
+        for tid in (
+            ToolId.CXX,
+            ToolId.CMAKE,
+            ToolId.CONAN,
+            ToolId.CLANG_TIDY,
+            ToolId.CLANG_FORMAT,
+        ):
+            assert inv.resolve(tid).found, tid
+            assert inv.requirement(tid, TargetId.HPS).value == "optional"
+        assert not inv.resolve(ToolId.CPPCHECK).found
+        assert inv.requirement(ToolId.CPPCHECK, TargetId.HPS).value == "optional"
+        assert inv.missing_required(TargetId.HPS) == []
+
+        cppcheck = fake_bin / "cppcheck"
+        cppcheck.write_text("#!/bin/sh\necho 'Cppcheck 2.18'\n")
+        cppcheck.chmod(0o755)
+        inv2 = inventory_factory(tool_env)
+        assert inv2.resolve(ToolId.CPPCHECK).found
+        assert inv2.version(ToolId.CPPCHECK).version == "Cppcheck 2.18"
+
 
 class TestMkimagePolicy:
     def test_never_resolved_from_soc_eds_tree(self, inventory_factory, tool_env, fake_home) -> None:

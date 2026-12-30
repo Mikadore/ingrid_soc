@@ -9,10 +9,11 @@
 #     bash -c "cd /work && uv run ingrid doctor && uv run ingrid test"
 #
 # The image provides the ingrid CLI's open-source dependencies (ninja,
-# verilator, qemu, uv, git, the xPack RISC-V GCC). Pinned versions match the
-# validated native baseline:
+# verilator, cmake, conan 2, clang-tidy, clang-format, cppcheck, qemu, uv,
+# git, the xPack RISC-V GCC). Pinned versions match the validated native
+# baseline:
 #   verilator 5.046 (fedora 44 dnf), cocotb 2.0.1, cocotbext-axi 0.1.28,
-#   xPack riscv-none-elf-gcc 15.2.0-1, qemu 10.x, ninja 1.x
+#   conan 2.36.0, xPack riscv-none-elf-gcc 15.2.0-1, qemu 10.x, ninja 1.x
 
 FROM fedora:44
 
@@ -27,11 +28,20 @@ ENV PATH=/opt/venv/bin:${PATH}
 RUN dnf -y install \
         verilator \
         gcc-c++ \
+        cmake \
+        clang-tools-extra \
+        cppcheck \
         ninja-build \
         qemu-system-riscv \
         uv \
         git make which \
         && dnf clean all
+
+# Pinned Conan 2 C++ package manager (kept outside /work/build)
+ARG CONAN_VER=2.36.0
+RUN uv venv /opt/conan \
+    && uv pip install --python /opt/conan/bin/python "conan==${CONAN_VER}"
+ENV PATH=/opt/conan/bin:${PATH}
 
 # xPack RISC-V toolchain (pinned)
 ARG XPACK_VER=15.2.0-1

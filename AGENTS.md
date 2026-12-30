@@ -97,11 +97,34 @@
   RAM implementation. Claim a working system only after the new core and the
   selected memory contract pass functional, program-level verification.
 
+## C++ tooling and style
+
+- Enforce **C++20** (`-std=c++20`, `CMAKE_CXX_STANDARD 20`,
+  `CMAKE_CXX_STANDARD_REQUIRED ON`, `CMAKE_CXX_EXTENSIONS OFF`) for all C++
+  code in the repository (e.g., `sim/verilator/`).
+- Use **`{fmt}`** (`fmt::print`, `fmt::format`) — or **`spdlog`** when
+  structured logging is needed — instead of `<iostream>`, `std::cout`,
+  `std::cerr`, or `std::endl`.
+- Standardize C++ builds and dependency management on **CMake (Ninja
+  generator)** + **Conan 2** (`conanfile.txt` + committed `conan.lock`), kept
+  hidden behind the top-level Python/Ninja build graph (`pybuild/cpp_ops.py`
+  invoked via `uv run ingrid build hps-sim`, `uv run ingrid lint cpp`, and
+  `uv run ingrid test hps-sim`). Do not bypass the top-level Ninja graph with
+  a second standalone entry point, and never hardcode machine-specific paths.
+- Keep Verilator-generated C++ isolated in its own library target with
+  `SYSTEM` include directories so project C++ targets compile cleanly under
+  strict warnings (`-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Werror`).
+- Require every C++ change to pass `uv run ingrid lint cpp` (Ninja target
+  `lint-cpp`): strict C++20 compiler warnings, `clang-tidy` per `.clang-tidy`
+  (`WarningsAsErrors: '*'`, driven by CMake's `compile_commands.json`),
+  `clang-format --dry-run --Werror` per `.clang-format`, and `cppcheck` when
+  installed.
+
 ## Build and verification
 
 - Preserve the `uv` project, `ingrid` CLI, generated Ninja graph, and existing
-  smoke flows. Typical checks are `uv run pytest`, `uv run ingrid test`, and
-  `uv run ingrid build firmware`.
+  smoke flows. Typical checks are `uv run pytest`, `uv run ingrid test`,
+  `uv run ingrid lint cpp`, and `uv run ingrid build firmware`.
 - Keep cocotb tests runnable under Verilator and Questa. Questa remains
   license-gated; report that blocker instead of silently substituting another
   simulator.

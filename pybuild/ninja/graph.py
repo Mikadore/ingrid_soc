@@ -53,6 +53,10 @@ DPRAM_COLLISION_MARKER = "INGRID_DPRAM_COLLISION"
 ALIAS_SOC = "soc"
 ALIAS_FIRMWARE = "firmware"
 ALIAS_LINT = "lint"
+ALIAS_LINT_CPP = "lint-cpp"
+ALIAS_LINT_CPP_TIDY = "lint-cpp-tidy"
+ALIAS_LINT_CPP_FORMAT = "lint-cpp-format"
+ALIAS_LINT_CPP_CPPCHECK = "lint-cpp-cppcheck"
 ALIAS_BITSTREAM = "bitstream"
 ALIAS_RBF = "rbf"
 ALIAS_HELLO = "hello"
@@ -1903,7 +1907,7 @@ def _tests(
 def _hps_sim(
     project: ProjectConfig, inv, flist_registry: set[str] | None = None
 ) -> tuple[list[NinjaEdge], list[NinjaAlias], list[TargetResult]]:
-    """Build the standalone Verilator fabric binary and wire Rust E2E tests."""
+    """Build the standalone Verilator fabric binary, C++20 lint edges, and Rust E2E tests."""
     sim_cfg = project.hps_sim
     if sim_cfg is None:
         return [], [], []
@@ -1913,9 +1917,18 @@ def _hps_sim(
     aliases: list[NinjaAlias] = []
     results: list[TargetResult] = []
 
+    python = inv.resolve(ToolId.PYTHON)
+    assert python.path is not None
     verilator = inv.resolve(ToolId.VERILATOR)
     bender = inv.resolve(ToolId.BENDER)
     swim = inv.resolve(ToolId.SWIM)
+    cxx = inv.resolve(ToolId.CXX)
+    cmake = inv.resolve(ToolId.CMAKE)
+    conan = inv.resolve(ToolId.CONAN)
+    ninja = inv.resolve(ToolId.NINJA)
+    clang_tidy = inv.resolve(ToolId.CLANG_TIDY)
+    clang_format = inv.resolve(ToolId.CLANG_FORMAT)
+    cppcheck = inv.resolve(ToolId.CPPCHECK)
     zig = inv.resolve(ToolId.ZIG)
     cargo = inv.resolve(ToolId.CARGO)
 
@@ -1937,6 +1950,21 @@ def _hps_sim(
                 ToolId.BENDER,
                 "required to resolve the Verilator HPS fabric simulator source set",
             ),
+            _missing_tool_blocker(
+                inv,
+                ToolId.CXX,
+                "required as the host C++20 compiler for the Verilator HPS fabric simulator",
+            ),
+            _missing_tool_blocker(
+                inv,
+                ToolId.CMAKE,
+                "required to configure and build the Verilator HPS fabric simulator (Ninja generator)",
+            ),
+            _missing_tool_blocker(
+                inv,
+                ToolId.CONAN,
+                "required to install pinned C++ dependencies ({fmt}) via sim/verilator/conan.lock",
+            ),
         )
         if b is not None
     ]
@@ -1944,6 +1972,9 @@ def _hps_sim(
     if not sim_blockers:
         assert verilator.path is not None
         assert bender.path is not None
+        assert cxx.path is not None
+        assert cmake.path is not None
+        assert conan.path is not None
         fs = project.filesets[sim_cfg.fileset]
         target = fs.bender_target or fs.name
         flist = _P(f"build/hdl/{target}.f")
@@ -1969,63 +2000,76 @@ def _hps_sim(
             )
             flist_registry.add(target)
 
-        rel_out = os.path.relpath(str(sim_cfg.binary), str(sim_cfg.obj_dir))
-        cflags = " ".join(
-            [
-                *sim_cfg.cxx_flags,
-                *(f"-I{project.root / str(inc)}" for inc in sim_cfg.include_dirs),
-            ]
-        )
-        verilator_argv = [
-            str(verilator.path),
-            "--cc",
-            "--exe",
-            "--build",
-            "--timing",
-            "-Wno-fatal",
-            "--top-module",
-            sim_cfg.top_module,
-            "--Mdir",
-            str(sim_cfg.obj_dir),
-            "-o",
-            rel_out,
-            "-CFLAGS",
-            cflags,
-            "-f",
+        ops_argv = [
+            str(python.path),
+            "-m",
+            "pybuild.cpp_ops",
+            "build-hps-sim",
+            "--root",
+            str(project.root),
+            "--source-dir",
+            str(sim_cfg.source_dir),
+            "--lockfile",
+            str(sim_cfg.conan_lock),
+            "--flist",
             str(flist),
-            *(str(src) for src in sim_cfg.cpp_sources),
+            "--generated-dir",
+            str(sim_cfg.generated_dir),
+            "--build-dir",
+            str(sim_cfg.build_dir),
+            "--cmake-dir",
+            str(sim_cfg.cmake_dir),
+            "--binary",
+            str(sim_cfg.binary),
+            "--compile-commands",
+            str(sim_cfg.compile_commands),
+            "--target",
+            sim_cfg.cmake_target,
+            "--build-type",
+            sim_cfg.build_type,
+            "--cxx",
+            str(cxx.path),
+            "--cmake",
+            str(cmake.path),
+            "--conan",
+            str(conan.path),
+            "--verilator",
+            str(verilator.path),
         ]
-        # Prefer Verilator's own prefix first on PATH (matches pybuild/sim/runner.py)
-        # so its Perl wrapper and helper tools come from the same install tree.
-        verilator_env = f'PATH={shq(str(verilator.path.parent))}:"$PATH" '
-        build_cmd = (
-            f"rm -rf {shq(str(sim_cfg.obj_dir))} {shq(str(sim_cfg.binary))} && "
-            f"mkdir -p {shq(str(sim_cfg.build_dir))} && "
-            f"{verilator_env}{shjoin(verilator_argv)}"
-        )
+        if ninja.found and ninja.path is not None and not ninja.argv_prefix:
+            ops_argv.extend(["--ninja", str(ninja.path)])
+
         edges.append(
             NinjaEdge(
                 rule="VERILATOR_HPS_SIM",
-                outputs=(sim_cfg.binary,),
+                outputs=(sim_cfg.binary, sim_cfg.compile_commands),
                 inputs=(flist, *sim_cfg.cpp_sources),
                 implicit=(
                     *fs.files,
                     *sim_cfg.cpp_headers,
                     *sim_cfg.generated_headers,
+                    sim_cfg.cmake_lists,
+                    sim_cfg.conanfile,
+                    sim_cfg.conan_lock,
+                    _P("pybuild/cpp_ops.py"),
                 ),
-                command=build_cmd,
-                description=f"verilator build {sim_cfg.top_module} -> {sim_cfg.binary}",
+                command=shjoin(ops_argv),
+                description=(
+                    f"cmake+conan build {sim_cfg.top_module} (C++20) -> {sim_cfg.binary}"
+                ),
             )
         )
-        aliases.append(NinjaAlias(ALIAS_HPS_SIM, (str(sim_cfg.binary),)))
+        aliases.append(
+            NinjaAlias(ALIAS_HPS_SIM, (str(sim_cfg.binary), str(sim_cfg.compile_commands)))
+        )
         results.append(
             TargetResult(
                 name=ALIAS_HPS_SIM,
                 group=TargetId.HPS,
-                description="standalone Verilator fabric simulator for Rust HPS E2E testing",
+                description="standalone Verilator fabric simulator (C++20, CMake + Conan 2)",
                 ready=True,
                 in_group_alias=False,
-                outputs=(str(sim_cfg.binary),),
+                outputs=(str(sim_cfg.binary), str(sim_cfg.compile_commands)),
                 ninja_target=ALIAS_HPS_SIM,
             )
         )
@@ -2034,11 +2078,224 @@ def _hps_sim(
             TargetResult(
                 name=ALIAS_HPS_SIM,
                 group=TargetId.HPS,
-                description="standalone Verilator fabric simulator for Rust HPS E2E testing",
+                description="standalone Verilator fabric simulator (C++20, CMake + Conan 2)",
                 ready=False,
                 in_group_alias=False,
-                outputs=(str(sim_cfg.binary),),
+                outputs=(str(sim_cfg.binary), str(sim_cfg.compile_commands)),
                 blockers=tuple(sim_blockers),
+            )
+        )
+
+    # --- C++20 lint edges (clang-tidy, clang-format, optional cppcheck) ---
+    tidy_stamp = _P("build/lint/cpp-tidy.stamp")
+    tidy_blockers = [
+        *sim_blockers,
+        *(
+            b
+            for b in (
+                _missing_tool_blocker(
+                    inv,
+                    ToolId.CLANG_TIDY,
+                    "required for C++20 static analysis (clang-tidy)",
+                ),
+            )
+            if b is not None
+        ),
+    ]
+    if not tidy_blockers:
+        tidy_cmd = shjoin(
+            [
+                *clang_tidy.argv(),
+                "-p",
+                str(sim_cfg.build_dir),
+                f"--config-file={sim_cfg.clang_tidy_config}",
+                *(str(src) for src in sim_cfg.cpp_sources),
+            ]
+        )
+        edges.append(
+            NinjaEdge(
+                rule="CPP_LINT_TIDY",
+                outputs=(tidy_stamp,),
+                inputs=(sim_cfg.compile_commands, *sim_cfg.cpp_sources),
+                implicit=(
+                    *sim_cfg.cpp_headers,
+                    *sim_cfg.generated_headers,
+                    sim_cfg.clang_tidy_config,
+                ),
+                command=f"mkdir -p build/lint && {tidy_cmd} && touch {shq(str(tidy_stamp))}",
+                description="clang-tidy C++20 analysis (sim/verilator/)",
+            )
+        )
+        aliases.append(NinjaAlias(ALIAS_LINT_CPP_TIDY, (str(tidy_stamp),)))
+        results.append(
+            TargetResult(
+                name=ALIAS_LINT_CPP_TIDY,
+                group=TargetId.HPS,
+                description="C++20 clang-tidy static analysis (.clang-tidy, compile_commands.json)",
+                ready=True,
+                in_group_alias=False,
+                outputs=(str(tidy_stamp),),
+                ninja_target=ALIAS_LINT_CPP_TIDY,
+            )
+        )
+    else:
+        results.append(
+            TargetResult(
+                name=ALIAS_LINT_CPP_TIDY,
+                group=TargetId.HPS,
+                description="C++20 clang-tidy static analysis (.clang-tidy, compile_commands.json)",
+                ready=False,
+                in_group_alias=False,
+                outputs=(str(tidy_stamp),),
+                blockers=tuple(tidy_blockers),
+            )
+        )
+
+    format_stamp = _P("build/lint/cpp-format.stamp")
+    format_files = (*sim_cfg.cpp_sources, *sim_cfg.cpp_headers)
+    format_blockers = [
+        b
+        for b in (
+            _missing_tool_blocker(
+                inv,
+                ToolId.CLANG_FORMAT,
+                "required for C++20 format checking (clang-format)",
+            ),
+        )
+        if b is not None
+    ]
+    if not format_blockers:
+        format_cmd = shjoin(
+            [
+                *clang_format.argv(),
+                "--dry-run",
+                "--Werror",
+                f"--style=file:{sim_cfg.clang_format_config}",
+                *(str(p) for p in format_files),
+            ]
+        )
+        edges.append(
+            NinjaEdge(
+                rule="CPP_LINT_FORMAT",
+                outputs=(format_stamp,),
+                inputs=format_files,
+                implicit=(sim_cfg.clang_format_config,),
+                command=f"mkdir -p build/lint && {format_cmd} && touch {shq(str(format_stamp))}",
+                description="clang-format C++20 style check (sim/verilator/)",
+            )
+        )
+        aliases.append(NinjaAlias(ALIAS_LINT_CPP_FORMAT, (str(format_stamp),)))
+        results.append(
+            TargetResult(
+                name=ALIAS_LINT_CPP_FORMAT,
+                group=TargetId.HPS,
+                description="C++20 clang-format style check (.clang-format)",
+                ready=True,
+                in_group_alias=False,
+                outputs=(str(format_stamp),),
+                ninja_target=ALIAS_LINT_CPP_FORMAT,
+            )
+        )
+    else:
+        results.append(
+            TargetResult(
+                name=ALIAS_LINT_CPP_FORMAT,
+                group=TargetId.HPS,
+                description="C++20 clang-format style check (.clang-format)",
+                ready=False,
+                in_group_alias=False,
+                outputs=(str(format_stamp),),
+                blockers=tuple(format_blockers),
+            )
+        )
+
+    cppcheck_stamp = _P("build/lint/cpp-cppcheck.stamp")
+    if cppcheck.found:
+        cppcheck_cmd = shjoin(
+            [
+                *cppcheck.argv(),
+                "--std=c++20",
+                "--language=c++",
+                "--enable=warning,style,performance,portability",
+                "--suppress=missingIncludeSystem",
+                "--suppress=unusedFunction",
+                "--inline-suppr",
+                "--error-exitcode=1",
+                f"-I{sim_cfg.source_dir}",
+                f"-I{sim_cfg.generated_dir}",
+                *(str(p) for p in format_files),
+            ]
+        )
+        edges.append(
+            NinjaEdge(
+                rule="CPP_LINT_CPPCHECK",
+                outputs=(cppcheck_stamp,),
+                inputs=format_files,
+                implicit=sim_cfg.generated_headers,
+                command=f"mkdir -p build/lint && {cppcheck_cmd} && touch {shq(str(cppcheck_stamp))}",
+                description="cppcheck C++20 static analysis (sim/verilator/)",
+            )
+        )
+        aliases.append(NinjaAlias(ALIAS_LINT_CPP_CPPCHECK, (str(cppcheck_stamp),)))
+        results.append(
+            TargetResult(
+                name=ALIAS_LINT_CPP_CPPCHECK,
+                group=TargetId.HPS,
+                description="optional C++20 secondary static analysis via cppcheck",
+                ready=True,
+                in_group_alias=False,
+                outputs=(str(cppcheck_stamp),),
+                ninja_target=ALIAS_LINT_CPP_CPPCHECK,
+            )
+        )
+    else:
+        cppcheck_blocker = _missing_tool_blocker(
+            inv,
+            ToolId.CPPCHECK,
+            "optional secondary C++20 static analyzer (does not block lint-cpp)",
+        )
+        results.append(
+            TargetResult(
+                name=ALIAS_LINT_CPP_CPPCHECK,
+                group=TargetId.HPS,
+                description="optional C++20 secondary static analysis via cppcheck",
+                ready=False,
+                in_group_alias=False,
+                outputs=(str(cppcheck_stamp),),
+                blockers=(cppcheck_blocker,) if cppcheck_blocker is not None else (),
+            )
+        )
+
+    cpp_lint_blockers: list[Blocker] = []
+    for b in (*tidy_blockers, *format_blockers):
+        if b not in cpp_lint_blockers:
+            cpp_lint_blockers.append(b)
+    if not cpp_lint_blockers:
+        lint_cpp_stamps = [str(tidy_stamp), str(format_stamp)]
+        if cppcheck.found:
+            lint_cpp_stamps.append(str(cppcheck_stamp))
+        aliases.append(NinjaAlias(ALIAS_LINT_CPP, tuple(lint_cpp_stamps)))
+        cppcheck_note = " + cppcheck" if cppcheck.found else " (cppcheck optional, absent)"
+        results.append(
+            TargetResult(
+                name=ALIAS_LINT_CPP,
+                group=TargetId.HPS,
+                description="C++20 strict build + clang-tidy + clang-format" + cppcheck_note,
+                ready=True,
+                in_group_alias=False,
+                outputs=tuple(lint_cpp_stamps),
+                ninja_target=ALIAS_LINT_CPP,
+            )
+        )
+    else:
+        results.append(
+            TargetResult(
+                name=ALIAS_LINT_CPP,
+                group=TargetId.HPS,
+                description="C++20 strict build + clang-tidy + clang-format (plus optional cppcheck)",
+                ready=False,
+                in_group_alias=False,
+                blockers=tuple(cpp_lint_blockers),
             )
         )
 
@@ -2759,7 +3016,10 @@ _RULES: tuple[NinjaRule, ...] = (
     NinjaRule("CARGO_TEST", "cargo check/test HPS workspace $out"),
     NinjaRule("CARGO_HPS_SIM_TEST", "cargo HPS <-> Verilator E2E tests $out"),
     NinjaRule("VERILATOR_LINT", "verilator lint $out"),
-    NinjaRule("VERILATOR_HPS_SIM", "verilator build HPS fabric simulator $out"),
+    NinjaRule("VERILATOR_HPS_SIM", "cmake+conan build Verilator HPS fabric simulator $out"),
+    NinjaRule("CPP_LINT_TIDY", "clang-tidy C++20 analysis $out"),
+    NinjaRule("CPP_LINT_FORMAT", "clang-format C++20 style check $out"),
+    NinjaRule("CPP_LINT_CPPCHECK", "cppcheck C++20 analysis $out"),
     NinjaRule("QUARTUS_PROJECT", "quartus_sh project $out"),
     NinjaRule("QUARTUS_COMPILE", "quartus_sh --flow compile [pool: quartus]"),
     NinjaRule("QUARTUS_COMPILE_FAST", "quartus fast dev compile (FAST FIT, no STA) [pool: quartus]"),

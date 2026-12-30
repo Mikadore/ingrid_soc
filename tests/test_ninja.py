@@ -490,13 +490,14 @@ class TestGeneration:
         ):
             assert dep in flist_line, dep
 
-        # VERILATOR_HPS_SIM edge builds build/sim/verilator-hps/ingrid_fabric_sim.
+        # VERILATOR_HPS_SIM edge builds binary + compile_commands.json via pybuild.cpp_ops.
         manifest, _ = graph_gen.build_graph(project, _inv(fake_repo, tool_env))
         sim_edge = next(
             edge for edge in manifest.edges if edge.rule == "VERILATOR_HPS_SIM"
         )
         assert tuple(str(o) for o in sim_edge.outputs) == (
             "build/sim/verilator-hps/ingrid_fabric_sim",
+            "build/sim/verilator-hps/compile_commands.json",
         )
         assert "build/hdl/ingrid_fabric_sim_top.f" in map(str, sim_edge.inputs)
         assert "sim/verilator/ingrid_fabric_sim.cpp" in map(str, sim_edge.inputs)
@@ -505,15 +506,42 @@ class TestGeneration:
             "build/spade.sv",
             "sim/verilator/ingrid_fabric_sim_top.sv",
             "sim/verilator/sim_protocol.hpp",
+            "sim/verilator/CMakeLists.txt",
+            "sim/verilator/conanfile.txt",
+            "sim/verilator/conan.lock",
             "build/generated/ingrid_platform.h",
+            "pybuild/cpp_ops.py",
         ):
             assert dep in implicit, dep
-        assert "--cc --exe --build --timing -Wno-fatal" in sim_edge.command
-        assert "--top-module ingrid_fabric_sim_top" in sim_edge.command
-        assert "--Mdir build/sim/verilator-hps/obj" in sim_edge.command
-        assert "-o ../ingrid_fabric_sim" in sim_edge.command
-        assert f"-I{fake_repo / 'build/generated'}" in sim_edge.command
-        assert "-f build/hdl/ingrid_fabric_sim_top.f" in sim_edge.command
+        assert "-m pybuild.cpp_ops build-hps-sim" in sim_edge.command
+        assert "--source-dir sim/verilator" in sim_edge.command
+        assert "--lockfile sim/verilator/conan.lock" in sim_edge.command
+        assert "--flist build/hdl/ingrid_fabric_sim_top.f" in sim_edge.command
+        assert "--generated-dir build/generated" in sim_edge.command
+        assert "--binary build/sim/verilator-hps/ingrid_fabric_sim" in sim_edge.command
+        assert "--compile-commands build/sim/verilator-hps/compile_commands.json" in sim_edge.command
+        assert "--target ingrid_fabric_sim" in sim_edge.command
+
+        # C++20 lint aliases: tidy + format are ready; optional cppcheck absent does not block.
+        assert "lint-cpp" in result.aliases
+        assert "lint-cpp-tidy" in result.aliases
+        assert "lint-cpp-format" in result.aliases
+        assert "lint-cpp-cppcheck" not in result.aliases
+        assert result.targets["lint-cpp"].ready
+        assert result.targets["lint-cpp-tidy"].ready
+        assert result.targets["lint-cpp-format"].ready
+        assert not result.targets["lint-cpp-cppcheck"].ready
+        tidy_edge = next(edge for edge in manifest.edges if edge.rule == "CPP_LINT_TIDY")
+        assert "build/sim/verilator-hps/compile_commands.json" in map(str, tidy_edge.inputs)
+        assert ".clang-tidy" in map(str, tidy_edge.implicit)
+        assert "sim/verilator/sim_protocol.hpp" in map(str, tidy_edge.implicit)
+        assert "-p build/sim/verilator-hps" in tidy_edge.command
+        assert "--config-file=.clang-tidy" in tidy_edge.command
+        fmt_edge = next(edge for edge in manifest.edges if edge.rule == "CPP_LINT_FORMAT")
+        assert "sim/verilator/ingrid_fabric_sim.cpp" in map(str, fmt_edge.inputs)
+        assert "sim/verilator/sim_protocol.hpp" in map(str, fmt_edge.inputs)
+        assert ".clang-format" in map(str, fmt_edge.implicit)
+        assert "--dry-run --Werror" in fmt_edge.command
 
         # CARGO_HPS_SIM_TEST edge runs both E2E integration tests with abs paths.
         test_edge = next(
@@ -543,7 +571,9 @@ class TestGeneration:
         assert "-p ingrid-hps --test verilator_e2e" in test_edge.command
         assert "-p ingrid-hps-cli --test verilator_cli_e2e" in test_edge.command
 
-    @pytest.mark.parametrize("missing_tool", ["verilator", "swim", "bender"])
+    @pytest.mark.parametrize(
+        "missing_tool", ["verilator", "swim", "bender", "g++", "cmake", "conan"]
+    )
     def test_missing_rtl_sim_tool_blocks_hps_sim_and_test_but_keeps_hps(
         self, fake_repo: Path, tool_env, fake_bin: Path, missing_tool: str
     ) -> None:
@@ -552,8 +582,12 @@ class TestGeneration:
         result = graph_gen.generate(project, _inv(fake_repo, tool_env))
         assert not result.targets["hps-sim"].ready
         assert not result.targets["test-hps-sim"].ready
+        assert not result.targets["lint-cpp-tidy"].ready
+        assert not result.targets["lint-cpp"].ready
+        assert result.targets["lint-cpp-format"].ready
         assert "hps-sim" not in result.aliases
         assert "test-hps-sim" not in result.aliases
+        assert "lint-cpp" not in result.aliases
         assert any(
             b.kind is BlockerKind.MISSING_TOOL
             for b in result.targets["hps-sim"].blockers
@@ -562,6 +596,36 @@ class TestGeneration:
         assert result.targets["hps"].ready
         assert result.targets["test-hps-rust"].ready
         assert "hps" in result.aliases
+
+    def test_cppcheck_joins_lint_cpp_when_installed(
+        self, fake_repo: Path, tool_env, fake_bin: Path
+    ) -> None:
+        cppcheck = fake_bin / "cppcheck"
+        cppcheck.write_text("#!/bin/sh\necho 'Cppcheck 2.18'\n")
+        cppcheck.chmod(0o755)
+        project = load_project(fake_repo)
+        result = graph_gen.generate(project, _inv(fake_repo, tool_env))
+        assert result.targets["lint-cpp-cppcheck"].ready
+        assert "lint-cpp-cppcheck" in result.aliases
+        assert result.targets["lint-cpp"].ready
+        assert "build/lint/cpp-cppcheck.stamp" in result.targets["lint-cpp"].outputs
+        assert "CPP_LINT_CPPCHECK" in result.content
+
+    @pytest.mark.parametrize("missing_linter", ["clang-tidy", "clang-format"])
+    def test_missing_cpp_linter_blocks_lint_cpp_but_keeps_hps_sim(
+        self, fake_repo: Path, tool_env, fake_bin: Path, missing_linter: str
+    ) -> None:
+        (fake_bin / missing_linter).unlink()
+        project = load_project(fake_repo)
+        result = graph_gen.generate(project, _inv(fake_repo, tool_env))
+        assert result.targets["hps-sim"].ready
+        assert not result.targets["lint-cpp"].ready
+        assert "lint-cpp" not in result.aliases
+        assert any(
+            b.kind is BlockerKind.MISSING_TOOL
+            for b in result.targets["lint-cpp"].blockers
+        )
+        assert result.targets["lint"].ready
 
     @pytest.mark.parametrize("missing_tool", ["zig", "cargo"])
     def test_missing_zig_or_cargo_blocks_test_hps_sim_but_keeps_hps_sim(
@@ -839,8 +903,21 @@ class TestRealNinjaParsesIt:
         )
         assert sim_proc.returncode == 0, sim_proc.stderr
         assert "bender script flist -t ingrid_fabric_sim_top" in sim_proc.stdout
-        assert "--top-module ingrid_fabric_sim_top" in sim_proc.stdout
-        assert "-o ../ingrid_fabric_sim" in sim_proc.stdout
+        assert "-m pybuild.cpp_ops build-hps-sim" in sim_proc.stdout
+        assert "--target ingrid_fabric_sim" in sim_proc.stdout
+
+        lint_proc = subprocess.run(
+            ["ninja", "-f", "build/build.ninja", "-n", "-v", "lint-cpp"],
+            cwd=str(fake_repo),
+            capture_output=True,
+            text=True,
+            env={**env},
+        )
+        assert lint_proc.returncode == 0, lint_proc.stderr
+        assert "clang-tidy" in lint_proc.stdout
+        assert "--config-file=.clang-tidy" in lint_proc.stdout
+        assert "clang-format" in lint_proc.stdout
+        assert "--dry-run --Werror" in lint_proc.stdout
 
         test_proc = subprocess.run(
             ["ninja", "-f", "build/build.ninja", "-n", "-v", "test-hps-sim"],

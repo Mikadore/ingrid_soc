@@ -30,7 +30,7 @@ class TestHelpAndVersion:
     def test_help_lists_all_commands(self, tool_env) -> None:
         result = _invoke(tool_env, "--help")
         assert result.exit_code == 0
-        for cmd in ("doctor", "graph", "build", "test", "sources", "deploy", "test-hardware"):
+        for cmd in ("doctor", "graph", "build", "lint", "test", "sources", "deploy", "test-hardware"):
             assert cmd in result.output
 
     def test_version(self, tool_env) -> None:
@@ -40,7 +40,21 @@ class TestHelpAndVersion:
 
 
 class TestDoctor:
-    def test_all_required_present_exits_zero(self, fake_repo: Path, podman_full_env) -> None:
+    def test_all_required_present_exits_zero(
+        self, fake_repo: Path, podman_full_env, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from pybuild.tools.resolve import ResolvedTool, ToolInventory, ToolOrigin
+
+        monkeypatch.setattr(
+            ToolInventory,
+            "_resolve_binfmt",
+            lambda _self, spec: ResolvedTool(
+                spec,
+                Path("/usr/bin/qemu-arm-static"),
+                ToolOrigin.BINFMT,
+                detail="fake binfmt handler",
+            ),
+        )
         env = dict(podman_full_env)
         env["INGRID_ROOT"] = str(fake_repo)
         result = _invoke(env, "doctor")
@@ -87,6 +101,17 @@ class TestDoctor:
         result = _invoke(env, "doctor", "--target", "soc", "--tool", f"verilator={fake}")
         assert result.exit_code == 0
         assert "cli:" in result.output
+
+    def test_doctor_hps_shows_cpp_tools_and_optional_cppcheck(
+        self, fake_repo: Path, tool_env
+    ) -> None:
+        env = dict(tool_env)
+        env["INGRID_ROOT"] = str(fake_repo)
+        result = _invoke(env, "doctor", "--target", "hps")
+        assert result.exit_code == 0, result.output
+        normalized = " ".join(result.output.split())
+        for label in ("host C++20", "CMake", "Conan 2", "clang-tidy", "clang-format", "cppcheck"):
+            assert label in normalized
 
     def test_bad_tool_override_name(self, fake_repo: Path, full_env) -> None:
         env = dict(full_env)
@@ -189,6 +214,72 @@ class TestBuild:
         result = _invoke(env, "graph", "hps")
         assert result.exit_code == 0, result.output
         assert "hps-sim" in result.output
+        assert "lint-cpp" in result.output
+
+
+class TestLint:
+    @pytest.mark.parametrize(
+        ("args", "expected_targets"),
+        [
+            ((), ["lint"]),
+            (("rtl",), ["lint"]),
+            (("cpp",), ["lint-cpp"]),
+            (("all",), ["lint", "lint-cpp"]),
+        ],
+    )
+    def test_lint_routes_scopes_to_expected_ninja_aliases(
+        self,
+        fake_repo: Path,
+        full_env,
+        monkeypatch: pytest.MonkeyPatch,
+        args: tuple[str, ...],
+        expected_targets: list[str],
+    ) -> None:
+        import pybuild.cli as cli_mod
+
+        called: list[tuple[list[str], bool]] = []
+
+        def fake_run_ninja(_root, _manifest, targets, _argv, *, dry_run=False, **_kw):
+            called.append((list(targets), dry_run))
+            return 0
+
+        monkeypatch.setattr(cli_mod, "run_ninja", fake_run_ninja)
+        env = dict(full_env)
+        env["INGRID_ROOT"] = str(fake_repo)
+        result = _invoke(env, "lint", *args, "--dry-run")
+        assert result.exit_code == 0, result.output
+        assert (fake_repo / "build" / "build.ninja").is_file()
+        assert not (fake_repo / "build" / "lint").exists()
+        assert called == [(expected_targets, True)]
+
+    def test_lint_cpp_blocked_without_clang_tidy(
+        self, fake_repo: Path, tmp_path, fake_bin
+    ) -> None:
+        (fake_bin / "clang-tidy").unlink()
+        env = {
+            "PATH": str(fake_bin),
+            "HOME": str(tmp_path),
+            "INGRID_ROOT": str(fake_repo),
+        }
+        result = _invoke(env, "lint", "cpp")
+        assert result.exit_code == 1
+        assert "BLOCKED" in result.output
+        assert "lint-cpp" in result.output
+        assert "clang-tidy" in result.output
+
+    def test_test_lint_cpp_blocked_without_conan(
+        self, fake_repo: Path, tmp_path, fake_bin
+    ) -> None:
+        (fake_bin / "conan").unlink()
+        env = {
+            "PATH": str(fake_bin),
+            "HOME": str(tmp_path),
+            "INGRID_ROOT": str(fake_repo),
+        }
+        result = _invoke(env, "test", "lint-cpp")
+        assert result.exit_code == 1
+        assert "BLOCKED" in result.output
+        assert "Conan 2" in result.output
 
 
 class TestTest:
