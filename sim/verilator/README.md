@@ -1,0 +1,95 @@
+# Verilator HPS-to-Fabric Simulation Harness
+
+Portable open-source Verilator RTL top and standalone C++ HPS-side harness for
+running the real Rust `ingrid-hps` library and CLI against the Ingrid RV64
+fabric (Spade core wrapper, bring-up/warm-restart controller, mailbox, UART,
+CLINT, and 128 KiB shared BRAM) without proprietary Quartus simulation IP.
+
+## Files
+
+- `ingrid_fabric_sim_top.sv`: Portable SystemVerilog top-level exposing the
+  same HPS-facing Avalon-MM slave ports as
+  `sim/bringup/ingrid_restart_qsys_sim.sv`:
+  - `bu_*` (`ingrid_bringup`, `clk_hps`, 64 B, `readLatency=1`)
+  - `mbox_*` (`ingrid_mailbox.s1`, `clk_hps`, 256 B, `readLatency=1`)
+  - `bram_s1_*` (128 KiB dual-port BRAM HPS port, `clk_hps`, `readLatency=1`)
+  - `uart_rx` / `uart_tx`, `dbg_addr` / `dbg_value`, and interrupt/soft-reset
+    observation outputs.
+  - Core-side Avalon-MM interconnect routes `0x0000_0000..0x0001_FFFF` (BRAM
+    `s2`) and `0x0002_0000..0x0002_00FF` (`ingrid_mailbox.s0`) through a
+    2-clock `clk_core` <-> `clk_hps` toggle-handshake bridge, and routes
+    `0x0002_0100..0x0002_01FF` (`ingrid_uart_wrapper`) and
+    `0x0002_0200..0x0002_02FF` (`ingrid_clint_wrapper`) directly in `clk_core`
+    with latency-0 `readdatavalid`/`waitrequest`.
+  - BRAM contents persist across both warm core restarts and hard `base_reset`.
+    The core-side bridge and 3-FF `mailbox_irq` synchronizer are reset only by
+    hard `base_reset`, matching the real `soc_system.qsys` invariant.
+- `sim_protocol.hpp`: Little-endian binary IPC framing definitions shared with
+  `hps/ingrid-hps/src/sim/protocol.rs`.
+- `ingrid_fabric_sim.cpp`: Standalone Verilator C++ server binary modeling the
+  HPS-facing bus, dual clocks, `uio_pdrv_genirq` level-sensitive IRQ semantics,
+  and UART serial bridge over an `AF_UNIX` `SOCK_STREAM` socket.
+
+## Hardware Modeling
+
+- **Dual-clock scheduler**: `clk_hps` runs at 50 MHz (20 ns period); `clk_core`
+  runs at `--core-hz` (default `INGRID_CORE_CLOCK_HZ` from
+  `build/generated/ingrid_platform.h`) with `--core-phase-ps` offset (default
+  `3000` ps) so every cross-clock transaction exercises real two-clock CDC.
+- **HPS Avalon-MM master**: Validates space bounds (`BRAM=0x20000`,
+  `MBOX=0x100`, `BRINGUP=0x40`) and natural alignment (`1`/`2`/`4`-byte widths),
+  drives byte enables and shifted write lanes on `clk_hps` low phase, ticks one
+  rising edge, captures `readLatency=1` read data, and idles the bus.
+- **Linux `uio_pdrv_genirq` IRQ model**: Tracks `irq_available`, `irq_enabled`,
+  and monotonic `irq_count`. On each `clk_hps` posedge (and immediately upon
+  `OP_IRQ_SET_ENABLE(1)` if `mailbox_hps_irq` is already high), an enabled
+  active-high `mailbox_hps_irq` increments `irq_count` and immediately masks
+  `irq_enabled` (`IRQ_DISABLE_UNLAZY`). `OP_SET_IRQ_AVAILABLE(0)` simulates
+  `UIO_IRQ_NONE`, causing `OP_IRQ_SET_ENABLE` and `OP_IRQ_WAIT` to return
+  `STATUS_IRQ_NOT_AVAILABLE`.
+- **UART serial bridge**: Counts `INGRID_UART_BAUD_DIVISOR *
+  INGRID_UART_OVERSAMPLE` `clk_core` cycles per 8N1 bit, decoding `uart_tx`
+  into a host queue (`OP_UART_TAKE_TX`) and serializing host bytes
+  (`OP_UART_PUSH_RX`) onto `uart_rx`.
+
+## CLI Usage
+
+```text
+ingrid_fabric_sim --socket <PATH> [--bootloader <BIN_PATH>]
+                  [--core-hz <HZ>] [--core-phase-ps <PS>] [--trace <VCD_PATH>]
+```
+
+The simulator resets the fabric and preloads `--bootloader` before binding
+`--socket`, then accepts sequential client connections until `OP_SHUTDOWN` or
+`SIGINT`/`SIGTERM`, unlinking the socket on exit.
+
+## Binary IPC Protocol
+
+All fields are little-endian with `magic = 0x4953494D` (`"ISIM"`), `version = 1`.
+
+- **Request** (32 B header + optional payload):
+  `u32 magic`, `u16 version`, `u16 opcode`, `u32 space`, `u32 width_or_len`,
+  `u64 arg0`, `u64 arg1`.
+  Only `OP_LOAD_BRAM` (12) and `OP_UART_PUSH_RX` (14) carry `width_or_len`
+  trailing request bytes.
+- **Response** (24 B header + optional payload):
+  `u32 magic`, `u16 status`, `u16 reserved`, `u32 data_len`, `u32 extra`,
+  `u64 value`.
+  Only `OP_UART_TAKE_TX` (13) carries `data_len` trailing response bytes.
+- **Status codes**: `0=OK`, `1=INVALID_ARG`, `2=OUT_OF_BOUNDS`,
+  `3=IRQ_TIMEOUT`, `4=IRQ_NOT_AVAILABLE`, `5=INTERNAL_ERROR`.
+- **Spaces**: `0=BRAM`, `1=MBOX`, `2=BRINGUP`.
+- **Opcodes**: `1=PING`, `2=READ`, `3=WRITE`, `4=STEP_NS`, `5=GET_TIME_NS`,
+  `6=IRQ_OPEN`, `7=IRQ_SET_ENABLE`, `8=IRQ_WAIT`, `9=IRQ_INFO`,
+  `10=SET_IRQ_AVAILABLE`, `11=RESET` (`space=1` reloads `--bootloader`),
+  `12=LOAD_BRAM`, `13=UART_TAKE_TX`, `14=UART_PUSH_RX`, `15=DBG_READ_REG`,
+  `16=SHUTDOWN`.
+
+## Verification Boundary
+
+This simulator verifies the RV64 Spade core, firmware (`bootloader.bin`,
+`payload.bin`, `uart-payload.bin`), `ingrid_bringup` warm-restart protocol,
+`ingrid_mailbox`, `ingrid_uart`, `ingrid_clint`, shared BRAM, and the Rust
+`ingrid-hps` protocol/CLI logic over the HAL. Hard ARM HPS bridges, Linux
+kernel UIO/GIC/DTB integration, FPGA timing closure, and DE10-Nano board pins
+remain hardware-only checks.
