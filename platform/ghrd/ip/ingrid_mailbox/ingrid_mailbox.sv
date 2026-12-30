@@ -20,22 +20,20 @@
 //   - HPS owns the four STAGING registers (ENTRY_PC, IMG_BASE, IMG_LEN,
 //     REQ_META), the DOORBELL, and the W1C diagnostics in IRQ_STATUS.
 //   - The core reads SHADOW copies, latched atomically when a doorbell is
-//     accepted, and owns CORE_STATUS and the seq-checked ACK.
-//   - HPS writes to CORE_STATUS/ACK are ignored; core writes to the staging
-//     registers, the DOORBELL, IRQ_STATUS, or any RO register are ignored
-//     as well.
-//   - DOORBELL while PENDING is refused: the shadow and PENDING_SEQ stay
-//     put, the sticky OVERRUN diagnostic sets.  An ACK whose seq does not
-//     match PENDING_SEQ (or an ACK with PENDING clear) sets the sticky
-//     ACK_ERROR diagnostic and leaves PENDING alone.
-//   - OVERRUN/ACK_ERROR are W1C from the HPS: the write must enable byte 0
-//     of the low word (`s1_byteenable[0]`, the byte containing the flags);
-//     when it does, writedata[1] clears OVERRUN and writedata[2] clears
-//     ACK_ERROR.  A write with byteenable == 0 is ignored everywhere.
-//
-// `irq` is the level PENDING flag (combinational, not a pulse), exposed as
-// an Avalon interrupt sender in the 50 MHz clk_0 domain; the Platform
-// Designer interrupt clock crosser moves it into the 40 MHz core domain.
+//     accepted, and owns CORE_STATUS, the seq-checked ACK, and the core-to-HPS
+//     notification trigger in HPS_NOTIFY (offset 0x58).
+//   - HPS_NOTIFY: bit 0 is the level-sensitive `hps_pending` flag (drives
+//     `irq_hps` directly from the FF), bits [63:32] hold a 32-bit monotonic
+//     `hps_notify_count` (RO from HPS, incremented on every valid core W1S).
+//     Core W1S (`s0_byteenable[0] && s0_writedata[0]`) sets `hps_pending` and
+//     increments `hps_notify_count`; HPS W1C (`!s1_high && s1_byteenable[0] &&
+//     s1_writedata[0]`) clears `hps_pending`. Simultaneous same-edge core set
+//     wins over HPS W1C so events are never lost.
+//   - `soft_reset` (active-high, synchronous to `clk`, driven by
+//     `ingrid_bringup` during warm core restart): clears all protocol state
+//     (including `hps_pending` and `hps_notify_count`) and suppresses both
+//     `s0_write` and `s1_write`, while keeping the HPS `s1` read path live
+//     (never stalls; `ID`/`CAPS` remain valid, cleared protocol regs read 0).
 //
 // Register offsets are imported from the generated package
 // `ingrid_mbox_map_pkg.sv` (rendered by pybuild.mapgen from build.py) --
@@ -47,12 +45,14 @@
 // `input logic` port as an implicit net (error vlog-2892), so the inputs
 // carry an explicit `wire` net type.  The outputs stay variables
 // (`output logic`): the read-data ports are assigned procedurally and
-// `irq` gets the single continuous assignment below.
+// `irq` / `irq_hps` get single continuous assignments from FFs below.
 import ingrid_mbox_map_pkg::*;
 
 module ingrid_mailbox (
     input  wire logic        clk,
     input  wire logic        reset,
+    // Synchronous warm-restart clear from ingrid_bringup (same clk_0 domain).
+    input  wire logic        soft_reset,
 
     // Core view: 64-bit, WORDS addressing (word index 0..31).
     input  wire logic [4:0]  s0_address,
@@ -70,8 +70,10 @@ module ingrid_mailbox (
     input  wire logic [3:0]  s1_byteenable,
     output logic [31:0] s1_readdata,
 
-    // Level PENDING flag; synchronized by the core wrapper.
-    output logic        irq
+    // Level PENDING flag (HPS -> core); crossed by Platform Designer IRQ crosser.
+    output logic        irq,
+    // Level HPS_NOTIFY flag (core -> HPS); direct FF output to hps_0.f2h_irq0.
+    output logic        irq_hps
 );
 
     // 64-bit register index inside the 256-byte span.  The core word
@@ -88,6 +90,7 @@ module ingrid_mailbox (
     localparam logic [4:0] REG_ACK            = INGRID_MBOX_ACK_OFFSET[7:3];
     localparam logic [4:0] REG_CORE_STATUS    = INGRID_MBOX_CORE_STATUS_OFFSET[7:3];
     localparam logic [4:0] REG_DOORBELL_COUNT = INGRID_MBOX_DOORBELL_COUNT_OFFSET[7:3];
+    localparam logic [4:0] REG_HPS_NOTIFY     = INGRID_MBOX_HPS_NOTIFY_OFFSET[7:3];
 
     // HPS byte-address decode: which 64-bit register, which 32-bit half.
     wire [4:0]  s1_index    = s1_address[7:3];
@@ -114,7 +117,7 @@ module ingrid_mailbox (
     endfunction
 
     // ------------------------------------------------------------------
-    // Protocol state (single clock domain; synchronous reset clears all).
+    // Protocol state (single clock domain; reset or soft_reset clears all).
     // ------------------------------------------------------------------
     // HPS-writable staging registers.
     logic [63:0] stage_entry_pc;
@@ -136,6 +139,17 @@ module ingrid_mailbox (
     logic [63:0] core_status;     // core-owned status word
     logic [63:0] doorbell_count;  // accepted doorbells since reset
 
+    // Core-to-HPS notification state (independent of HPS->core doorbell).
+    logic        hps_pending;      // active-high level flag; drives irq_hps
+    logic [31:0] hps_notify_count; // monotonic count of core W1S events
+
+    // Explicit core-set and HPS-W1C conditions for HPS_NOTIFY (bit 0).
+    wire core_hps_notify_set = s0_write && (s0_address == REG_HPS_NOTIFY)
+        && s0_byteenable[0] && s0_writedata[INGRID_MBOX_HPS_NOTIFY_PENDING_BIT];
+    wire hps_notify_clear = s1_write && (s1_index == REG_HPS_NOTIFY)
+        && !s1_high && s1_byteenable[0]
+        && s1_writedata[INGRID_MBOX_HPS_NOTIFY_PENDING_BIT[4:0]];
+
     // ------------------------------------------------------------------
     // Read data selection (registered in the sequential block below).
     // ------------------------------------------------------------------
@@ -156,6 +170,7 @@ module ingrid_mailbox (
             REG_ACK:            s0_read_data = 64'b0;
             REG_CORE_STATUS:    s0_read_data = core_status;
             REG_DOORBELL_COUNT: s0_read_data = doorbell_count;
+            REG_HPS_NOTIFY:     s0_read_data = {hps_notify_count, 31'b0, hps_pending};
             default:            s0_read_data = 64'b0;
         endcase
     end
@@ -182,34 +197,62 @@ module ingrid_mailbox (
                                                        : core_status[31:0];
             REG_DOORBELL_COUNT: s1_read_data = s1_high ? doorbell_count[63:32]
                                                        : doorbell_count[31:0];
+            REG_HPS_NOTIFY:     s1_read_data = s1_high ? hps_notify_count
+                                                       : {31'b0, hps_pending};
             default:            s1_read_data = 32'b0;
         endcase
     end
 
     // ------------------------------------------------------------------
-    // Register file, doorbell, and acknowledgement logic.
-    // (Extension point docs/19 §11: keep this section focused on the
-    // software-visible register contract; the Avalon decode above is
-    // deliberately separate.)
+    // Register file, doorbell, acknowledgement, and HPS_NOTIFY logic.
     // ------------------------------------------------------------------
     always_ff @(posedge clk) begin
         if (reset) begin
-            stage_entry_pc  <= 64'b0;
-            stage_img_base  <= 64'b0;
-            stage_img_len   <= 64'b0;
-            stage_req_meta  <= 64'b0;
-            shadow_entry_pc <= 64'b0;
-            shadow_img_base <= 64'b0;
-            shadow_img_len  <= 64'b0;
-            shadow_req_meta <= 64'b0;
-            pending         <= 1'b0;
-            pending_seq     <= 32'b0;
-            overrun         <= 1'b0;
-            ack_error       <= 1'b0;
-            core_status     <= 64'b0;
-            doorbell_count  <= 64'b0;
-            s0_readdata     <= 64'b0;
-            s1_readdata     <= 32'b0;
+            stage_entry_pc   <= 64'b0;
+            stage_img_base   <= 64'b0;
+            stage_img_len    <= 64'b0;
+            stage_req_meta   <= 64'b0;
+            shadow_entry_pc  <= 64'b0;
+            shadow_img_base  <= 64'b0;
+            shadow_img_len   <= 64'b0;
+            shadow_req_meta  <= 64'b0;
+            pending          <= 1'b0;
+            pending_seq      <= 32'b0;
+            overrun          <= 1'b0;
+            ack_error        <= 1'b0;
+            core_status      <= 64'b0;
+            doorbell_count   <= 64'b0;
+            hps_pending      <= 1'b0;
+            hps_notify_count <= 32'b0;
+            s0_readdata      <= 64'b0;
+            s1_readdata      <= 32'b0;
+        end else if (soft_reset) begin
+            // Warm core restart: clear all protocol state and suppress all
+            // writes on both ports, while keeping HPS s1 reads live so ID and
+            // CAPS remain valid and cleared registers read 0 immediately.
+            stage_entry_pc   <= 64'b0;
+            stage_img_base   <= 64'b0;
+            stage_img_len    <= 64'b0;
+            stage_req_meta   <= 64'b0;
+            shadow_entry_pc  <= 64'b0;
+            shadow_img_base  <= 64'b0;
+            shadow_img_len   <= 64'b0;
+            shadow_req_meta  <= 64'b0;
+            pending          <= 1'b0;
+            pending_seq      <= 32'b0;
+            overrun          <= 1'b0;
+            ack_error        <= 1'b0;
+            core_status      <= 64'b0;
+            doorbell_count   <= 64'b0;
+            hps_pending      <= 1'b0;
+            hps_notify_count <= 32'b0;
+            s0_readdata      <= 64'b0;
+            if (s1_read) begin
+                case (s1_index)
+                    REG_ID, REG_CAPS: s1_readdata <= s1_read_data;
+                    default:          s1_readdata <= 32'b0;
+                endcase
+            end
         end else begin
             // Registered read path: exactly one-cycle latency; the last read
             // value holds between reads (no readdatavalid).
@@ -225,14 +268,6 @@ module ingrid_mailbox (
                     REG_REQ_META: stage_req_meta <= merge_bytes(stage_req_meta, s1_be64, s1_wdata64);
 
                     REG_DOORBELL: begin
-                        // Doorbell accept (docs/19 §4.3): latch all four
-                        // staging fields into the shadow together, capture
-                        // the staged seq, raise/keep PENDING, and count the
-                        // accepted ring.  While PENDING is already set the
-                        // doorbell is refused -- the shadow and PENDING_SEQ
-                        // stay put -- and the sticky OVERRUN diagnostic
-                        // records the overrun attempt.  Any nonzero byte
-                        // enable rings; the write data is ignored.
                         if (!pending) begin
                             shadow_entry_pc <= stage_entry_pc;
                             shadow_img_base <= stage_img_base;
@@ -247,19 +282,13 @@ module ingrid_mailbox (
                     end
 
                     REG_IRQ_STATUS: begin
-                        // W1C diagnostics: recognized when the write enables
-                        // byte 0 of the LOW word (the byte containing the
-                        // flags; docs/19 section 4.2).  With byteenable[0]
-                        // set, writedata[1] clears OVERRUN and writedata[2]
-                        // clears ACK_ERROR; writes that do not enable that
-                        // byte (including high-word writes) have no effect.
                         if (!s1_high && s1_byteenable[0]) begin
                             if (s1_writedata[1]) overrun   <= 1'b0;
                             if (s1_writedata[2]) ack_error <= 1'b0;
                         end
                     end
 
-                    default: ; // unmapped, RO, or core-owned: ignored
+                    default: ; // unmapped, RO, HPS_NOTIFY (handled below), or core-owned
                 endcase
             end
 
@@ -267,11 +296,6 @@ module ingrid_mailbox (
             if (s0_write && (s0_byteenable != 8'b0)) begin
                 case (s0_address)
                     REG_ACK: begin
-                        // Seq-checked ack (docs/19 §4.3): clears PENDING only
-                        // on an exact match with PENDING_SEQ.  Any other ack
-                        // (wrong seq, or no pending request at all) sets the
-                        // sticky ACK_ERROR diagnostic and leaves PENDING
-                        // alone, so an ack can never close a newer request.
                         if (pending && (s0_writedata[63:32] == pending_seq)) begin
                             pending <= 1'b0;
                         end else begin
@@ -280,19 +304,26 @@ module ingrid_mailbox (
                     end
 
                     REG_CORE_STATUS: begin
-                        // Core-owned; byte-enabled lanes merge, so a full-word
-                        // write replaces the whole register.
                         core_status <= merge_bytes(core_status, s0_byteenable, s0_writedata);
                     end
 
-                    default: ; // staging, doorbell, W1C, RO: ignored
+                    default: ; // staging, doorbell, W1C, HPS_NOTIFY (handled below), RO
                 endcase
+            end
+
+            // ---------------- Core -> HPS notification (set wins W1C) ----
+            if (core_hps_notify_set) begin
+                hps_pending      <= 1'b1;
+                hps_notify_count <= hps_notify_count + 32'd1;
+            end else if (hps_notify_clear) begin
+                hps_pending <= 1'b0;
             end
         end
     end
 
-    // Level IRQ: exactly PENDING, not a pulse.
-    assign irq = pending;
+    // Direct glitch-free FF outputs for both level interrupts.
+    assign irq     = pending;
+    assign irq_hps = hps_pending;
 
 endmodule
 
