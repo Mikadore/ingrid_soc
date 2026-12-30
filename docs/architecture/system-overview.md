@@ -9,7 +9,7 @@ the Spade core implementation, see
 
 ```mermaid
 flowchart TB
-    subgraph HPS["ARM Cortex-A9 HPS (Linux / Rust ingrid-hps)"]
+    subgraph HPS["ARM Cortex-A9 HPS"]
         direction LR
         CLI["ingrid-hps CLI & UIO"]
         LWHPS["h2f_lw_axi_master<br/>0xFF20_0000"]
@@ -18,7 +18,7 @@ flowchart TB
         GIC -- "uio_pdrv_genirq (ingrid-mbox)" --> CLI
     end
 
-    subgraph CLK50["FPGA Fabric — 50 MHz Domain (clk_0)"]
+    subgraph CLK50["50 MHz Fabric Domain (clk_0)"]
         direction LR
         MMB["mm_bridge_0"]
         BRINGUP["ingrid_bringup<br/>0x7000 · 64 B"]
@@ -34,7 +34,7 @@ flowchart TB
         BRINGUP -- "mbox_soft_rst" --> MBOX
     end
 
-    subgraph CLKCORE["FPGA Fabric — Core PLL Domain (core_pll, 50 MHz default)"]
+    subgraph CLKCORE["Core PLL Domain (core_pll)"]
         direction LR
         CORE["ingrid_spade_core<br/>RV64IM + M-mode"]
         UART["ingrid_uart<br/>0x20100"]

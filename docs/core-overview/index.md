@@ -18,7 +18,7 @@ Inside the DE10-Nano Platform Designer system (`platform/ghrd/soc_system.qsys`),
 
 ```mermaid
 flowchart TB
-    subgraph CLK50["50 MHz clk_0 Domain (FPGA_CLK1_50)"]
+    subgraph CLK50["50 MHz clk_0 Domain"]
         direction LR
         HPS["hps_0 (ARM Cortex-A9)<br/>h2f_lw_axi_master"]
         MMB["mm_bridge_0<br/>32-bit · base 0xFF20_0000"]
@@ -39,7 +39,7 @@ flowchart TB
         AVM_CDC["QSys Avalon-MM<br/>Handshake Crosser (core_pll <-> clk_0)"]
     end
 
-    subgraph CLKCORE["Core PLL Domain (core_pll.outclk0, 50 MHz default)"]
+    subgraph CLKCORE["Core PLL Domain (core_pll)"]
         direction LR
         CORE["ingrid_spade_core_wrapper<br/>(ingrid_spade_core)"]
         UART["ingrid_uart<br/>0x20100 · 64-bit · 8N1"]

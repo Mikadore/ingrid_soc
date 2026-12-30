@@ -51,17 +51,25 @@
         };
     }
 
+    function headingText(heading) {
+        var clone = heading.cloneNode(true);
+        clone.querySelectorAll(".headerlink").forEach(function (a) {
+            a.remove();
+        });
+        return clone.textContent.replace(/[¶#]\s*$/, "").trim();
+    }
+
     function findDiagramTitle(el) {
         var node = el;
         while (node && node !== document.body) {
             var prev = node.previousElementSibling;
             while (prev) {
                 if (/^H[1-6]$/.test(prev.tagName)) {
-                    return prev.textContent.replace(/[¶#]\s*$/, "").trim();
+                    return headingText(prev);
                 }
                 var nested = prev.querySelectorAll("h1, h2, h3, h4, h5, h6");
                 if (nested.length > 0) {
-                    return nested[nested.length - 1].textContent.replace(/[¶#]\s*$/, "").trim();
+                    return headingText(nested[nested.length - 1]);
                 }
                 prev = prev.previousElementSibling;
             }
@@ -546,6 +554,19 @@
     }
 
     // --- Upgrade each rendered <pre class="mermaid"> ---
+    function findDirectSvg(pre) {
+        if (!pre || !pre.children) {
+            return null;
+        }
+        for (var i = 0; i < pre.children.length; i++) {
+            var child = pre.children[i];
+            if (child.tagName && child.tagName.toLowerCase() === "svg") {
+                return child;
+            }
+        }
+        return null;
+    }
+
     function computeInlineHeight(viewport, orig) {
         var width = viewport.clientWidth || 860;
         var displayW = Math.min(width, orig.w);
@@ -556,47 +577,66 @@
     }
 
     function upgradeMermaidElement(pre) {
-        if (!pre || pre.getAttribute("data-ingrid-viewer") === "ready") {
+        if (!pre || pre.closest(".ingrid-mermaid-modal")) {
             return;
         }
         if (pre.getAttribute("data-processed") !== "true") {
             return;
         }
-        if (pre.closest(".ingrid-mermaid-modal")) {
+        // Only bind to the FINAL direct-child <svg> written by Mermaid after
+        // render() finishes; ignore Mermaid's temporary scratch container
+        // (<div id="dmermaid-N"><svg ...></div>) created mid-render.
+        var svg = findDirectSvg(pre);
+        if (!svg || svg.getAttribute("data-ingrid-bound") === "true") {
             return;
         }
-        var svg = pre.querySelector("svg");
-        if (!svg) {
+        // Ensure Mermaid finished assigning a valid viewBox
+        var vbRaw = svg.getAttribute("viewBox");
+        if (!vbRaw) {
             return;
         }
 
-        pre.setAttribute("data-ingrid-viewer", "ready");
+        svg.setAttribute("data-ingrid-bound", "true");
+        if (typeof pre._ingridCleanup === "function") {
+            pre._ingridCleanup();
+            pre._ingridCleanup = null;
+        }
+
         var origViewBox = parseViewBox(svg);
         var pristineSvg = svg.cloneNode(true);
+        pristineSvg.removeAttribute("data-ingrid-bound");
         var title = findDiagramTitle(pre);
 
-        var card = document.createElement("div");
-        card.className = "ingrid-mermaid-card";
+        var card = pre.closest(".ingrid-mermaid-card");
+        var toolbar;
+        var viewport;
+        if (!card) {
+            card = document.createElement("div");
+            card.className = "ingrid-mermaid-card";
 
-        var toolbar = document.createElement("div");
-        toolbar.className = "ingrid-mermaid-toolbar";
-        toolbar.innerHTML =
-            '<span class="ingrid-mermaid-hint">Drag to pan · Ctrl+Scroll or +/- to zoom · Double-click to zoom</span>' +
-            '<div class="ingrid-mermaid-controls">' +
-            '  <button type="button" class="ingrid-mermaid-btn" data-action="zoom-out" title="Zoom out" aria-label="Zoom out">&minus;</button>' +
-            '  <button type="button" class="ingrid-mermaid-btn ingrid-mermaid-zoom-readout" data-action="fit" title="Reset view">100%</button>' +
-            '  <button type="button" class="ingrid-mermaid-btn" data-action="zoom-in" title="Zoom in" aria-label="Zoom in">+</button>' +
-            '  <button type="button" class="ingrid-mermaid-btn" data-action="actual" title="Actual 1:1 text scale">1:1</button>' +
-            '  <button type="button" class="ingrid-mermaid-btn ingrid-mermaid-btn-primary" data-action="fullscreen" title="Open interactive fullscreen viewer" aria-label="Open fullscreen">&#x26F6; Fullscreen</button>' +
-            "</div>";
+            toolbar = document.createElement("div");
+            toolbar.className = "ingrid-mermaid-toolbar";
+            toolbar.innerHTML =
+                '<span class="ingrid-mermaid-hint">Drag to pan · Ctrl+Scroll or +/- to zoom · Double-click to zoom</span>' +
+                '<div class="ingrid-mermaid-controls">' +
+                '  <button type="button" class="ingrid-mermaid-btn" data-action="zoom-out" title="Zoom out" aria-label="Zoom out">&minus;</button>' +
+                '  <button type="button" class="ingrid-mermaid-btn ingrid-mermaid-zoom-readout" data-action="fit" title="Reset view">100%</button>' +
+                '  <button type="button" class="ingrid-mermaid-btn" data-action="zoom-in" title="Zoom in" aria-label="Zoom in">+</button>' +
+                '  <button type="button" class="ingrid-mermaid-btn" data-action="actual" title="Actual 1:1 text scale">1:1</button>' +
+                '  <button type="button" class="ingrid-mermaid-btn ingrid-mermaid-btn-primary" data-action="fullscreen" title="Open interactive fullscreen viewer" aria-label="Open fullscreen">&#x26F6; Fullscreen</button>' +
+                "</div>";
 
-        var viewport = document.createElement("div");
-        viewport.className = "ingrid-mermaid-viewport";
+            viewport = document.createElement("div");
+            viewport.className = "ingrid-mermaid-viewport";
 
-        pre.parentNode.insertBefore(card, pre);
-        card.appendChild(toolbar);
-        card.appendChild(viewport);
-        viewport.appendChild(pre);
+            pre.parentNode.insertBefore(card, pre);
+            card.appendChild(toolbar);
+            card.appendChild(viewport);
+            viewport.appendChild(pre);
+        } else {
+            toolbar = card.querySelector(".ingrid-mermaid-toolbar");
+            viewport = card.querySelector(".ingrid-mermaid-viewport");
+        }
 
         viewport.style.height = computeInlineHeight(viewport, origViewBox) + "px";
 
@@ -610,30 +650,59 @@
             },
         });
 
-        toolbar.querySelector('[data-action="zoom-in"]').addEventListener("click", function () {
+        var onZoomIn = function () {
             controller.zoomAt(1.3);
-        });
-        toolbar.querySelector('[data-action="zoom-out"]').addEventListener("click", function () {
+        };
+        var onZoomOut = function () {
             controller.zoomAt(1 / 1.3);
-        });
-        zoomReadout.addEventListener("click", function () {
+        };
+        var onReset = function () {
             controller.reset();
-        });
-        toolbar.querySelector('[data-action="actual"]').addEventListener("click", function () {
+        };
+        var onActual = function () {
             controller.setActualSize();
-        });
+        };
         var fsBtn = toolbar.querySelector('[data-action="fullscreen"]');
-        fsBtn.addEventListener("click", function () {
+        var onFullscreen = function () {
             openFullscreenModal(pristineSvg, origViewBox, title, fsBtn);
-        });
+        };
+
+        var zoomInBtn = toolbar.querySelector('[data-action="zoom-in"]');
+        var zoomOutBtn = toolbar.querySelector('[data-action="zoom-out"]');
+        var actualBtn = toolbar.querySelector('[data-action="actual"]');
+
+        zoomInBtn.addEventListener("click", onZoomIn);
+        zoomOutBtn.addEventListener("click", onZoomOut);
+        zoomReadout.addEventListener("click", onReset);
+        actualBtn.addEventListener("click", onActual);
+        fsBtn.addEventListener("click", onFullscreen);
+
+        pre._ingridCleanup = function () {
+            controller.destroy();
+            zoomInBtn.removeEventListener("click", onZoomIn);
+            zoomOutBtn.removeEventListener("click", onZoomOut);
+            zoomReadout.removeEventListener("click", onReset);
+            actualBtn.removeEventListener("click", onActual);
+            fsBtn.removeEventListener("click", onFullscreen);
+        };
     }
 
+    var scanTimer = null;
+
     function scanAndUpgrade() {
+        scanTimer = null;
         document.querySelectorAll("pre.mermaid").forEach(upgradeMermaidElement);
     }
 
+    function scheduleScan() {
+        if (scanTimer !== null) {
+            return;
+        }
+        scanTimer = setTimeout(scanAndUpgrade, 30);
+    }
+
     function startObserver() {
-        scanAndUpgrade();
+        scheduleScan();
         if (typeof MutationObserver === "undefined" || !document.body) {
             return;
         }
@@ -641,12 +710,12 @@
             for (var i = 0; i < mutations.length; i++) {
                 var target = mutations[i].target;
                 if (target && target.nodeType === 1) {
-                    if (target.matches && target.matches("pre.mermaid")) {
-                        upgradeMermaidElement(target);
-                    } else if (target.closest && target.closest("pre.mermaid")) {
-                        upgradeMermaidElement(target.closest("pre.mermaid"));
-                    } else if (mutations[i].addedNodes && mutations[i].addedNodes.length > 0) {
-                        scanAndUpgrade();
+                    if (
+                        (target.matches && target.matches("pre.mermaid")) ||
+                        (target.closest && target.closest("pre.mermaid"))
+                    ) {
+                        scheduleScan();
+                        return;
                     }
                 }
             }
@@ -665,8 +734,8 @@
         startObserver();
     }
     window.addEventListener("load", function () {
-        // Sweep once more after mermaid.run() resolves
-        setTimeout(scanAndUpgrade, 0);
-        setTimeout(scanAndUpgrade, 250);
+        scheduleScan();
+        setTimeout(scanAndUpgrade, 300);
+        setTimeout(scanAndUpgrade, 1000);
     });
 })();
