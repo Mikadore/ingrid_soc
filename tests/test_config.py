@@ -135,8 +135,16 @@ class TestFilesetsAgainstRealRepo:
         assert sim_cfg is not None
         assert sim_cfg.fileset == "ingrid_fabric_sim_top"
         assert sim_cfg.top_module == "ingrid_fabric_sim_top"
+        assert str(sim_cfg.source_dir) == "sim/verilator"
+        assert str(sim_cfg.cmake_lists) == "sim/verilator/CMakeLists.txt"
+        assert str(sim_cfg.conanfile) == "sim/verilator/conanfile.txt"
+        assert str(sim_cfg.conan_lock) == "sim/verilator/conan.lock"
         assert str(sim_cfg.binary) == "build/sim/verilator-hps/ingrid_fabric_sim"
-        assert str(sim_cfg.obj_dir) == "build/sim/verilator-hps/obj"
+        assert str(sim_cfg.cmake_dir) == "build/sim/verilator-hps/cmake"
+        assert str(sim_cfg.compile_commands) == "build/sim/verilator-hps/compile_commands.json"
+        assert sim_cfg.cmake_target == "ingrid_fabric_sim"
+        assert str(sim_cfg.clang_tidy_config) == ".clang-tidy"
+        assert str(sim_cfg.clang_format_config) == ".clang-format"
         assert str(sim_cfg.test_stamp) == "build/test/hps-sim-e2e.stamp"
         assert sim_cfg.test_targets == (
             ("ingrid-hps", "verilator_e2e"),

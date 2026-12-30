@@ -25,6 +25,12 @@ class ToolId(enum.StrEnum):
     NINJA = "ninja"
     GIT = "git"
     GCC = "gcc"
+    CXX = "cxx"
+    CMAKE = "cmake"
+    CONAN = "conan"
+    CLANG_TIDY = "clang-tidy"
+    CLANG_FORMAT = "clang-format"
+    CPPCHECK = "cppcheck"
     PODMAN = "podman"
     CONTAINER_IMAGE = "container-image"
     VERILATOR = "verilator"
@@ -109,6 +115,7 @@ class ToolSpec:
     id: ToolId
     exe: str
     description: str
+    fallback_exes: tuple[str, ...] = ()
     version_args: tuple[str, ...] | None = None
     required_by: Mapping[TargetId, RequirementKind] = field(default_factory=dict)
     root_env: str | None = None
@@ -213,6 +220,60 @@ SPECS: dict[ToolId, ToolSpec] = {
             description="host GCC -- Kbuild host tools (U-Boot/Linux build machinery)",
             version_args=("--version",),
             required_by=_reqs(((TargetId.LINUX, _R), (TargetId.SD_IMAGE, _R))),
+        ),
+        # --- C++20 simulation & linting toolchain ----------------------------
+        ToolSpec(
+            id=ToolId.CXX,
+            exe="g++",
+            fallback_exes=("clang++",),
+            description="host C++20 compiler (g++, fallback clang++) -- Verilator HPS simulator",
+            version_args=("--version",),
+            required_by=_reqs(((TargetId.HPS, _O),)),
+            missing_hint="dnf install gcc-c++ (or clang).",
+        ),
+        ToolSpec(
+            id=ToolId.CMAKE,
+            exe="cmake",
+            description="CMake -- C++20 build system (Ninja generator) for Verilator HPS simulator",
+            version_args=("--version",),
+            required_by=_reqs(((TargetId.HPS, _O),)),
+            missing_hint="dnf install cmake (or brew install cmake).",
+        ),
+        ToolSpec(
+            id=ToolId.CONAN,
+            exe="conan",
+            description="Conan 2 -- pinned C++ package manager (manages {fmt})",
+            version_args=("--version",),
+            required_by=_reqs(((TargetId.HPS, _O),)),
+            repo_globs=("build/tools/conan/bin/conan", ".venv/bin/conan"),
+            missing_hint="Run toolchain/install-conan.sh (pinned Conan 2.36.0).",
+        ),
+        ToolSpec(
+            id=ToolId.CLANG_TIDY,
+            exe="clang-tidy",
+            description="clang-tidy -- C++20 static analyzer (.clang-tidy)",
+            version_args=("--version",),
+            required_by=_reqs(((TargetId.HPS, _O),)),
+            missing_hint="dnf install clang-tools-extra (or brew install llvm).",
+        ),
+        ToolSpec(
+            id=ToolId.CLANG_FORMAT,
+            exe="clang-format",
+            description="clang-format -- C++20 format checker (.clang-format)",
+            version_args=("--version",),
+            required_by=_reqs(((TargetId.HPS, _O),)),
+            missing_hint="dnf install clang-tools-extra (or brew install clang-format).",
+        ),
+        ToolSpec(
+            id=ToolId.CPPCHECK,
+            exe="cppcheck",
+            description="optional: cppcheck -- secondary C++ static analyzer",
+            version_args=("--version",),
+            required_by=_reqs(((TargetId.HPS, _O),)),
+            missing_hint=(
+                "Optional secondary C++ linter: dnf install cppcheck "
+                "(or brew install cppcheck)."
+            ),
         ),
         # --- simulation ----------------------------------------------------
         ToolSpec(

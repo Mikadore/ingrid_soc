@@ -35,7 +35,8 @@ uv run ingrid --help
 uv run ingrid doctor [--target soc|spade|firmware|hps|linux|sd-image|all]
 uv run ingrid graph [soc|spade|firmware|hps|image|all] [--list] [--no-generate]
 uv run ingrid build [soc|spade|firmware|hps|hps-sim|linux|sd-image|docs] [--dry-run] [-j N]
-uv run ingrid test [smoke|spade|hps|hps-sim|sw|lint|all] [--sim verilator|questa]
+uv run ingrid lint [rtl|cpp|all] [--dry-run]
+uv run ingrid test [smoke|spade|hps|hps-sim|sw|lint|lint-cpp|all] [--sim verilator|questa]
 uv run ingrid sources list | status | fetch [--source NAME] [--dry-run]
 uv run ingrid deploy          # planned; reports blockers, does nothing
 uv run ingrid test-hardware   # planned; reports blockers, does nothing
@@ -53,11 +54,27 @@ uv run ingrid test-hardware   # planned; reports blockers, does nothing
   `firmware`, `hps`, `hps-sim`, ...). If the target is blocked it prints the
   exact blockers and exits 1 **without running Ninja and without downloading
   anything**. `hps-sim` is an explicit opt-in target (`in_group_alias=False`)
-  that compiles `build/sim/verilator-hps/ingrid_fabric_sim` from
-  `Bender.yml` target `ingrid_fabric_sim_top`,
-  `sim/verilator/ingrid_fabric_sim.cpp`, and
-  `build/generated/ingrid_platform.h` without adding Verilator/Swim
-  requirements to `ingrid build hps` or `ingrid build soc`.
+  that delegates through `pybuild.cpp_ops` to **Conan 2** (`sim/verilator/conanfile.txt`
+  + committed `sim/verilator/conan.lock`, providing `{fmt}`) and **CMake
+  (Ninja generator)** (`sim/verilator/CMakeLists.txt`, enforcing C++20 and
+  consuming Verilator's `verilator-config.cmake` + Bender target
+  `ingrid_fabric_sim_top` + `build/generated/ingrid_platform.h`) to emit both
+  `build/sim/verilator-hps/ingrid_fabric_sim` and
+  `build/sim/verilator-hps/compile_commands.json` without adding
+  Verilator/Swim/CMake/Conan requirements to `ingrid build hps` or
+  `ingrid build soc`.
+- `lint` runs RTL and/or C++20 static analysis through the same graph:
+  - `rtl` (default, matching `ingrid test lint`) — Verilator `-Wall -Wno-fatal --lint-only`
+    of the RV64 core and memory tops using Bender-generated source lists (`lint`).
+  - `cpp` (also runnable as `ingrid test lint-cpp`) — runs the Ninja `lint-cpp`
+    alias: builds the C++20 Verilator harness under strict compiler warnings
+    (`-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Werror` on project C++
+    targets while Verilated/external headers are `SYSTEM` includes), runs
+    `clang-tidy` against `.clang-tidy` (`WarningsAsErrors: '*'`) using CMake's
+    `compile_commands.json` (`lint-cpp-tidy`), runs `clang-format --dry-run
+    --Werror` against `.clang-format` (`lint-cpp-format`), and runs `cppcheck`
+    (`lint-cpp-cppcheck`) automatically when `cppcheck` is installed.
+  - `all` — runs both `lint` and `lint-cpp`.
 - `test` runs suites through the same graph:
   - `smoke` — cocotb smoke tests, the portable Avalon-MM fixture, RV64
     ALU/decoder tests, the raw and Avalon-MM RAM tests, and the core-slot
@@ -109,13 +126,16 @@ Resolution order (first hit wins), centralized in
    (`<tool-id> = "/path"`; unknown ids are rejected loudly),
 5. repository-local toolchains (`toolchain/riscv-none-elf-gcc-*/`,
    `toolchain/zig-*/` for firmware) and build outputs (Bender at
-   `build/tools/bender/bin/bender`, Swim at `build/tools/swim/bin/swim`;
+   `build/tools/bender/bin/bender`, Swim at `build/tools/swim/bin/swim`,
+   Conan 2 at `build/tools/conan/bin/conan` or `.venv/bin/conan`,
    U-Boot host tools at
    `build/src/u-boot/tools/mkimage`),
 6. the vendors' default Linux install locations under `$HOME`
    (`~/altera_lite/<ver>/quartus|questa_fse`, `~/intelFPGA/<ver>/...`),
    newest version first,
-7. `PATH` lookup.
+7. `PATH` lookup (for `cxx`, `g++` is preferred with automatic fallback to
+   `clang++` when `g++` is absent; override explicitly with `--tool cxx=...`
+   or `INGRID_TOOL_CXX`).
 
 No user home directory or machine-specific absolute path is hardcoded:
 host-specific values enter through env vars or `ingrid.local.toml`.
@@ -205,8 +225,9 @@ optional for every target** — the documented flow does not require them.
 
 Aliases: `soc`, `firmware`, `hps`, `hps-sim`, `hello`, `rv64-bringup`,
 `bootloader`, `payload`, `uart-payload`, `test-hps-rust`, `test-hps-sim`,
-`lint`, `quartus-project`, `bitstream`, `rbf`, `test-smoke-verilator`,
-`test-smoke-questa`, `test-sw`, `register-map`.
+`lint`, `lint-cpp`, `lint-cpp-tidy`, `lint-cpp-format`, `lint-cpp-cppcheck`
+(when `cppcheck` is installed), `quartus-project`, `bitstream`, `rbf`,
+`test-smoke-verilator`, `test-smoke-questa`, `test-sw`, `register-map`.
 
 ## Source-built SD-card image: implemented
 
@@ -461,6 +482,7 @@ pybuild/              reusable build-system implementation (single package)
   tools/              tool specs, resolution order, version probing
   ninja/              manifest model, emitter, graph generator, runner
   sim/runner.py       cocotb runner
+  cpp_ops.py          Conan 2 + CMake (Ninja) helper for C++20 sim targets
   mapgen.py           register-map view generator (reads ProjectConfig.maps)
   sources_ops.py      explicit pinned-source fetch
 sim/test/             cocotb benches (sim.test.* modules)

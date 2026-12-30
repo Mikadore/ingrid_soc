@@ -4,11 +4,14 @@
 
 ```
 pyproject.toml           single uv project: ingrid CLI + cocotb env (+ optional docs group)
+.clang-tidy              C++20 clang-tidy static analysis rules (WarningsAsErrors: '*')
+.clang-format            C++20 LLVM-based formatting style (100 cols, 4-space indent)
 build.py                 the authoritative project description (loaded by pybuild)
 pybuild/                 the reusable build-system implementation (see build-system.md)
   cli/                     the ingrid CLI (Typer + Rich)
   config/                  typed schema: board/filesets/maps/sources/decisions/
                            project (dataclasses; values come from build.py)
+  cpp_ops.py               Conan 2 + CMake (Ninja) helper invoked by Ninja for C++20 targets
   mapgen.py                generated SV/C/Zig/Rust/ld/JSON/Markdown views of the platform map
   docs_stage.py            pure-Markdown -> Sphinx staging helper (invoked by Ninja)
   tools/                   tool specs + resolution order + version probing
@@ -33,7 +36,7 @@ rtl/                     project SystemVerilog
 sim/                     cocotb benches + standalone Verilator harness
   test/                    unit and single-DUT cocotb benches (sim.test.*)
   ip/                      verification IP + nonsynthesizable helpers
-  verilator/               portable fabric top + C++ Verilator harness for Rust HPS E2E sim
+  verilator/               portable fabric top + C++20 Verilator harness (CMake + Conan 2 + {fmt}) for Rust HPS E2E sim
   run_tests.py             thin wrapper (preserved CLI)
   run_soc.py               reserved whole-chip/stack entry point (not implemented)
 tests/                   pytest: config, tools, ninja graph, CLI behavior
@@ -44,7 +47,7 @@ Bender.yml               ordered HDL source sets; Bender.lock pins HDL dependenc
 quartus/                 headless Quartus project scripts + ported SDC/pins
 platform/                Platform Designer (Qsys) HPS Tcl + reviewed GHRD (`platform/ghrd/`)
 sw/                      Zig soft-core firmware tree (library + apps) + tools
-toolchain/               Zig firmware + legacy xPack RISC-V GCC; Rust HPS install scripts; container recipes
+toolchain/               Zig firmware + legacy xPack RISC-V GCC; Rust, Bender, Swim, Conan 2 install scripts; container recipes
 docs/                    pure GFM Markdown documentation (living + history/)
 docs-site/               standalone Sphinx (Read the Docs theme) wrapper config
 ```
@@ -59,6 +62,7 @@ Ninja graph:
 uv sync                          # python env (uv): cocotb 2.0.1, typer, rich
 toolchain/install-bender.sh      # pinned Bender in ignored build/tools/
 toolchain/install-swim.sh        # pinned Swim in ignored build/tools/
+toolchain/install-conan.sh       # pinned Conan 2 in ignored build/tools/conan/
 toolchain/install-zig.sh         # pinned Zig firmware toolchain (soft core)
 toolchain/install-rust.sh        # Rust + ARM Cortex-A9 musl target for HPS library/CLI
 uv run ingrid doctor             # per-target dependency report (versions, paths, blockers)
@@ -68,7 +72,8 @@ uv run ingrid test smoke --sim questa   # cocotb tests under licensed Questa-Alt
 uv run ingrid build firmware     # Zig soft-core firmware build
 uv run ingrid build hps          # Rust HPS library/CLI ARM Cortex-A9 cross-build
 uv run ingrid test hps           # Rust HPS workspace check + behavioral tests
-uv run ingrid build hps-sim      # Standalone Verilator fabric simulator binary
+uv run ingrid build hps-sim      # Standalone Verilator fabric simulator binary (C++20, CMake + Conan 2)
+uv run ingrid lint cpp           # C++20 strict warnings + clang-tidy + clang-format (+ optional cppcheck)
 uv run ingrid test hps-sim       # End-to-end Rust HPS <-> Verilator fabric tests
 uv run ingrid build soc          # headless Quartus compile -> SOF -> RBF
 uv sync --group docs             # one-time optional Sphinx RTD docs dependencies

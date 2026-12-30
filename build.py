@@ -1193,18 +1193,25 @@ def project(root: Path) -> ProjectConfig:
     )
 
     # --------------------------------------------------------------------
-    # Standalone Verilator fabric simulator + Rust HPS E2E integration tests.
+    # Standalone Verilator fabric simulator + C++20 lint + Rust HPS E2E tests.
+    # CMake (Ninja) + Conan 2 stay hidden behind the top-level Ninja graph.
     # --------------------------------------------------------------------
     hps_sim = HpsSimConfig(
         fileset="ingrid_fabric_sim_top",
         top_module="ingrid_fabric_sim_top",
+        source_dir=_P("sim/verilator"),
+        cmake_lists=_P("sim/verilator/CMakeLists.txt"),
+        conanfile=_P("sim/verilator/conanfile.txt"),
+        conan_lock=_P("sim/verilator/conan.lock"),
         cpp_sources=(_P("sim/verilator/ingrid_fabric_sim.cpp"),),
         cpp_headers=(_P("sim/verilator/sim_protocol.hpp"),),
         generated_headers=(_P("build/generated/ingrid_platform.h"),),
-        include_dirs=(_P("build/generated"),),
+        generated_dir=_P("build/generated"),
         build_dir=_P("build/sim/verilator-hps"),
-        obj_dir=_P("build/sim/verilator-hps/obj"),
+        cmake_dir=_P("build/sim/verilator-hps/cmake"),
         binary=_P("build/sim/verilator-hps/ingrid_fabric_sim"),
+        compile_commands=_P("build/sim/verilator-hps/compile_commands.json"),
+        cmake_target="ingrid_fabric_sim",
         test_stamp=_P("build/test/hps-sim-e2e.stamp"),
         test_targets=(
             ("ingrid-hps", "verilator_e2e"),

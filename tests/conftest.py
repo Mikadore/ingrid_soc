@@ -22,6 +22,11 @@ FAKE_TOOLS: dict[str, str] = {
     "ninja": "1.13.2",
     "git": "git version 2.56.0",
     "gcc": "gcc (GCC) 16.2.1",
+    "g++": "g++ (GCC) 16.2.1",
+    "cmake": "cmake version 4.3.0",
+    "conan": "Conan version 2.36.0",
+    "clang-tidy": "Homebrew LLVM version 23.1.8",
+    "clang-format": "Homebrew clang-format version 23.1.8",
     "bender": "Bender 0.31.0",
     "swim": "swim v0.21.0",
     "cargo": "cargo 1.103.0-nightly (fake)",
@@ -160,11 +165,17 @@ def fake_repo(tmp_path: Path) -> Path:
         "sim/verilator/ingrid_fabric_sim_top.sv",
         "sim/verilator/ingrid_fabric_sim.cpp",
         "sim/verilator/sim_protocol.hpp",
+        "sim/verilator/CMakeLists.txt",
+        "sim/verilator/conanfile.txt",
+        "sim/verilator/conan.lock",
+        ".clang-tidy",
+        ".clang-format",
     ):
         _touch(root / path)
-    # pybuild sources the map/render edges list as explicit inputs; the
+    # pybuild sources the map/render/C++ edges list as explicit inputs; the
     # fixture mirrors the layout so Ninja can resolve them.
     _touch(root / "pybuild" / "mapgen.py", "# fixture\n")
+    _touch(root / "pybuild" / "cpp_ops.py", "# fixture\n")
     _touch(root / "pybuild" / "config" / "platform_map.py", "# fixture\n")
     _touch(root / "quartus" / "scripts" / "create_project.tcl")
     _touch(root / "quartus" / "de10_nano_pins.tcl")

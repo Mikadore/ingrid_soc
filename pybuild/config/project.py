@@ -285,24 +285,32 @@ class HpsToolConfig:
 
 @dataclass(frozen=True)
 class HpsSimConfig:
-    """Standalone Verilator fabric simulator + Rust HPS E2E test schema."""
+    """Standalone Verilator fabric simulator + C++20 lint + Rust HPS E2E schema."""
 
     fileset: str
     top_module: str
+    source_dir: PurePosixPath
+    cmake_lists: PurePosixPath
+    conanfile: PurePosixPath
+    conan_lock: PurePosixPath
     cpp_sources: tuple[PurePosixPath, ...]
     cpp_headers: tuple[PurePosixPath, ...]
     generated_headers: tuple[PurePosixPath, ...]
-    include_dirs: tuple[PurePosixPath, ...]
+    generated_dir: PurePosixPath
     build_dir: PurePosixPath
-    obj_dir: PurePosixPath
+    cmake_dir: PurePosixPath
     binary: PurePosixPath
+    compile_commands: PurePosixPath
+    cmake_target: str
     test_stamp: PurePosixPath
     #: (cargo_package, integration_test_name) pairs executed by `test-hps-sim`.
     test_targets: tuple[tuple[str, str], ...]
     test_sources: tuple[PurePosixPath, ...]
     firmware_inputs: tuple[PurePosixPath, ...]
     extra_test_inputs: tuple[PurePosixPath, ...] = ()
-    cxx_flags: tuple[str, ...] = ("-std=c++17", "-O2")
+    clang_tidy_config: PurePosixPath = _P(".clang-tidy")
+    clang_format_config: PurePosixPath = _P(".clang-format")
+    build_type: str = "Release"
 
 
 @dataclass(frozen=True)

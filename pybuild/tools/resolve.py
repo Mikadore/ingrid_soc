@@ -323,13 +323,17 @@ class ToolInventory:
 
         # 7. PATH lookup
         if spec.path_lookup and spec.exe:
-            p = _which_on(spec.exe, self.env)
-            if p is not None:
-                violation = _policy_violation(p, spec)
-                if violation:
-                    self._policy_note(spec, f"ignored {p} from PATH (policy: must not come from '{violation}')")
-                else:
-                    return ResolvedTool(spec, p, ToolOrigin.PATH, "PATH")
+            for exe in (spec.exe, *spec.fallback_exes):
+                p = _which_on(exe, self.env)
+                if p is not None:
+                    violation = _policy_violation(p, spec)
+                    if violation:
+                        self._policy_note(
+                            spec,
+                            f"ignored {p} from PATH (policy: must not come from '{violation}')",
+                        )
+                    else:
+                        return ResolvedTool(spec, p, ToolOrigin.PATH, "PATH")
             # distrobox boundary: the tool may only exist on the host
             resolved = self._resolve_via_distrobox(spec)
             if resolved.found:
@@ -345,21 +349,22 @@ class ToolInventory:
         wrapper = _which_on("distrobox-host-exec", self.env)
         if wrapper is None:
             return ResolvedTool(spec, None, None)
-        try:
-            probe = subprocess.run(
-                [str(wrapper), spec.exe, *spec.version_args],
-                capture_output=True, text=True, timeout=60, env=dict(self.env),
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            return ResolvedTool(spec, None, None)
-        if probe.returncode == 0 and probe.stdout.strip():
-            version = probe.stdout.strip().splitlines()[0]
-            self._wrapped_versions[spec.id] = version
-            return ResolvedTool(
-                spec, Path(spec.exe), ToolOrigin.DISTROBOX,
-                detail=f"via distrobox-host-exec ({version})",
-                argv_prefix=(str(wrapper),),
-            )
+        for exe in (spec.exe, *spec.fallback_exes):
+            try:
+                probe = subprocess.run(
+                    [str(wrapper), exe, *spec.version_args],
+                    capture_output=True, text=True, timeout=60, env=dict(self.env),
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            if probe.returncode == 0 and probe.stdout.strip():
+                version = probe.stdout.strip().splitlines()[0]
+                self._wrapped_versions[spec.id] = version
+                return ResolvedTool(
+                    spec, Path(exe), ToolOrigin.DISTROBOX,
+                    detail=f"via distrobox-host-exec ({version})",
+                    argv_prefix=(str(wrapper),),
+                )
         return ResolvedTool(spec, None, None)
 
     def _resolve_container_tool(self, spec: ToolSpec) -> ResolvedTool:

@@ -4,7 +4,8 @@ Commands:
     ingrid doctor [--target soc|firmware|linux|sd-image|all]
     ingrid graph [soc|firmware|image|all] [--list]
     ingrid build [soc|spade|firmware|hps|hps-sim|linux|sd-image|docs] [--dry-run] [-j N]
-    ingrid test [smoke|spade|spade-archive-sv|hps|hps-sim|sw|lint|all] [--sim verilator|questa]
+    ingrid lint [rtl|cpp|all]
+    ingrid test [smoke|spade|spade-archive-sv|hps|hps-sim|sw|lint|lint-cpp|all] [--sim verilator|questa]
     ingrid sources list|status|fetch
     ingrid deploy        (planned -- reports blockers, does nothing)
     ingrid test-hardware (planned -- reports blockers, does nothing)
@@ -95,6 +96,12 @@ class BuildTarget(enum.StrEnum):
     DOCS = "docs"
 
 
+class LintScope(enum.StrEnum):
+    RTL = "rtl"
+    CPP = "cpp"
+    ALL = "all"
+
+
 class TestSuite(enum.StrEnum):
     ALL = "all"
     SMOKE = "smoke"
@@ -106,6 +113,7 @@ class TestSuite(enum.StrEnum):
     HPS_SIM = "hps-sim"
     SW = "sw"
     LINT = "lint"
+    LINT_CPP = "lint-cpp"
 
 
 class SimChoice(enum.StrEnum):
@@ -369,6 +377,50 @@ def build(
 
 
 @app.command()
+def lint(
+    scope: Annotated[
+        LintScope,
+        typer.Argument(help="Which lint suite to run (default: rtl)."),
+    ] = LintScope.RTL,
+    dry_run: Annotated[bool, typer.Option("--dry-run", "-n", help="Show the ninja commands without running them.")] = False,
+    tool: ToolOpt = None,
+) -> None:
+    """Run RTL and/or C++20 linters through the generated Ninja graph."""
+    project = _project()
+    inv = _inventory(project, tool)
+    result = _generate(project, inv)
+
+    if scope is LintScope.RTL:
+        aliases = [graph_gen.ALIAS_LINT]
+    elif scope is LintScope.CPP:
+        aliases = [graph_gen.ALIAS_LINT_CPP]
+    else:
+        aliases = [graph_gen.ALIAS_LINT, graph_gen.ALIAS_LINT_CPP]
+
+    missing = [a for a in aliases if a not in result.aliases]
+    if missing:
+        blockers = []
+        for name in missing:
+            target = result.targets.get(name)
+            if target is not None:
+                for b in target.blockers:
+                    if b not in blockers:
+                        blockers.append(b)
+        console.print(_blockers_panel(blockers, f"lint targets not buildable: {', '.join(missing)}\n"))
+        raise typer.Exit(code=1)
+
+    ninja_argv = _require_ninja(inv)
+    rc = run_ninja(
+        project.root,
+        str(project.ninja_file),
+        aliases,
+        ninja_argv,
+        dry_run=dry_run,
+    )
+    raise typer.Exit(code=rc)
+
+
+@app.command()
 def test(
     suite: Annotated[TestSuite, typer.Argument(help="Which test suite to run.")] = TestSuite.ALL,
     sim: Annotated[SimChoice, typer.Option("--sim", help="Simulator for the cocotb smoke tests.")] = SimChoice.VERILATOR,
@@ -398,6 +450,8 @@ def test(
         aliases = [graph_gen.ALIAS_TEST_HPS_SIM]
     elif suite is TestSuite.LINT:
         aliases = ["lint"]
+    elif suite is TestSuite.LINT_CPP:
+        aliases = [graph_gen.ALIAS_LINT_CPP]
     else:
         aliases = [f"test-smoke-{sim.value}", "test-sw", "test-hps-rust", "lint"]
 
