@@ -75,8 +75,8 @@ def _target(pc: int, delta: int) -> int:
     return (pc + delta) & ((1 << 64) - 1)
 
 
-def _format_instruction(word: int, pc: int) -> str:
-    mnemonic = decode_instruction(word)
+def _format_instruction(word: int, pc: int, *, allow_m: bool = False) -> str:
+    mnemonic = decode_instruction(word, allow_m=allow_m)
     opcode = word & 0x7F
     funct3 = (word >> 12) & 0x7
     rd = (word >> 7) & 0x1F
@@ -140,7 +140,7 @@ def _format_instruction(word: int, pc: int) -> str:
     raise UnsupportedInstruction(f"cannot format opcode {opcode:#x}")
 
 
-def render_disassembly(elf: _Elf) -> str:
+def render_disassembly(elf: _Elf, *, allow_m: bool = False) -> str:
     exec_sections = sorted(
         (
             s for s in elf.raw_section_list
@@ -159,7 +159,7 @@ def render_disassembly(elf: _Elf) -> str:
             word = struct.unpack_from("<I", bytes_text, off)[0]
             pc = sec["addr"] + off
             try:
-                formatted = _format_instruction(word, pc)
+                formatted = _format_instruction(word, pc, allow_m=allow_m)
                 lines.append(f"  {pc:#08x}: {word:08x}\t{formatted}\n")
             except UnsupportedInstruction as exc:
                 lines.append(
@@ -252,11 +252,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--region-base", type=lambda s: int(s, 0), default=None)
     ap.add_argument("--region-size", type=lambda s: int(s, 0), default=None)
     ap.add_argument("--end-symbol", default=None)
+    ap.add_argument("--isa", default="rv64i", choices=("rv64i", "rv64im"))
     args = ap.parse_args(argv)
     elf = _Elf(args.elf.read_bytes())
     if args.dis is not None:
         args.dis.parent.mkdir(parents=True, exist_ok=True)
-        args.dis.write_text(render_disassembly(elf))
+        args.dis.write_text(
+            render_disassembly(elf, allow_m=(args.isa == "rv64im"))
+        )
     if args.map is not None:
         if args.region_base is None or args.region_size is None:
             print("--map requires --region-base and --region-size", file=sys.stderr)

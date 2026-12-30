@@ -99,6 +99,7 @@ def fake_repo(tmp_path: Path) -> Path:
         "test_ingrid_uart_irq",
         "test_spade_clint",
         "test_ingrid_clint_irq",
+        "test_ingrid_kernel_boot",
     ):
         _touch(root / "sim" / "test" / f"{name}.py", "# cocotb test module placeholder\n")
     for name in ("hello.zig", "link.ld"):
@@ -118,6 +119,19 @@ def fake_repo(tmp_path: Path) -> Path:
         "uart.zig", "evidence.zig", "pmp.zig",
     ):
         _touch(root / "sw" / "zig" / name)
+    for path in (
+        "kernel/build.zig",
+        "kernel/build.zig.zon",
+        "kernel/link.ld",
+        "kernel/src/main.zig",
+        "kernel/src/lib.zig",
+        "kernel/src/arch.zig",
+        "kernel/src/mmio.zig",
+        "kernel/src/uart.zig",
+        "kernel/src/handoff.zig",
+        "kernel/src/fmt.zig",
+    ):
+        _touch(root / path)
     _touch(root / "sw" / "tools" / "bin2hex.py", "#!/usr/bin/env python3\n")
     _touch(root / "sw" / "tools" / "check_rv64i.py", "#!/usr/bin/env python3\n")
     _touch(root / "sw" / "tools" / "elf_views.py", "#!/usr/bin/env python3\n")

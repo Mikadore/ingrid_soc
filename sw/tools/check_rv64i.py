@@ -56,6 +56,9 @@ SUPPORTED_CSRS = frozenset(
 # Rust lld emitted explicit `$xrv64i...` mapping symbols; Zig emits plain `$x`.
 # Accept plain `$x` and the documented RV64I/RV32I mapping symbol names only.
 RV64I_MAPPING_SYMBOL = re.compile(r"^\$xrv(?:32|64)i[0-9]+p[0-9]+$")
+RV64IM_MAPPING_SYMBOL = re.compile(
+    r"^\$xrv64i[0-9]+p[0-9]+(?:_m[0-9]+p[0-9]+)?(?:_zicsr[0-9]+p[0-9]+)?$"
+)
 
 HELLO_BASE = 0x80000000
 HELLO_RAM_SIZE = 0x4000000
@@ -66,7 +69,7 @@ class UnsupportedInstruction(ValueError):
     """The instruction is outside the Ingrid core's implemented subset."""
 
 
-def _op(word: int) -> str:
+def _op(word: int, *, allow_m: bool = False) -> str:
     opcode = word & 0x7F
     funct3 = (word >> 12) & 0x7
     funct7 = (word >> 25) & 0x7F
@@ -135,6 +138,13 @@ def _op(word: int) -> str:
             (0x00, 5): "srl", (0x20, 5): "sra",
             (0x00, 6): "or", (0x00, 7): "and",
         }
+        if allow_m:
+            names.update({
+                (0x01, 0): "mul", (0x01, 1): "mulh",
+                (0x01, 2): "mulhsu", (0x01, 3): "mulhu",
+                (0x01, 4): "div", (0x01, 5): "divu",
+                (0x01, 6): "rem", (0x01, 7): "remu",
+            })
         if (funct7, funct3) in names:
             return names[(funct7, funct3)]
         raise UnsupportedInstruction(
@@ -146,6 +156,12 @@ def _op(word: int) -> str:
             (0x00, 1): "sllw", (0x00, 5): "srlw",
             (0x20, 5): "sraw",
         }
+        if allow_m:
+            names.update({
+                (0x01, 0): "mulw",
+                (0x01, 4): "divw", (0x01, 5): "divuw",
+                (0x01, 6): "remw", (0x01, 7): "remuw",
+            })
         if (funct7, funct3) in names:
             return names[(funct7, funct3)]
         raise UnsupportedInstruction(
@@ -181,10 +197,15 @@ def _op(word: int) -> str:
     raise UnsupportedInstruction(f"unsupported opcode {opcode:#x}")
 
 
-def decode_instruction(word: int, ignored: str = "instruction") -> str:
+def decode_instruction(
+    word: int,
+    ignored: str = "instruction",
+    *,
+    allow_m: bool = False,
+) -> str:
     """Return the mnemonic for an Ingrid-supported 32-bit instruction."""
     del ignored
-    return _op(word)
+    return _op(word, allow_m=allow_m)
 
 
 class _Elf:
@@ -309,7 +330,7 @@ class _ElfParser:
 
 
 def _audit_regions(platform: dict, kind: str) -> tuple[int, int, str]:
-    if kind == "payload":
+    if kind in ("payload", "kernel"):
         base = int(platform["payload"]["base"])
         size = int(platform["payload"]["size"])
         return base, size, "payload"
@@ -331,7 +352,11 @@ def audit_elf(
     platform: dict,
     bin_path: Path | None = None,
     kind: str = "payload",
+    isa: str = "rv64i",
 ) -> str:
+    if isa not in ("rv64i", "rv64im"):
+        raise ValueError(f"unknown ISA profile '{isa}'")
+    allow_m = isa == "rv64im"
     data = elf_path.read_bytes()
     elf = _Elf(data)
     base, size, region_name = _audit_regions(platform, kind)
@@ -367,7 +392,7 @@ def audit_elf(
             word = struct.unpack_from("<I", bytes_text, off)[0]
             addr = sec["addr"] + off
             try:
-                mnemonic = decode_instruction(word)
+                mnemonic = decode_instruction(word, allow_m=allow_m)
             except UnsupportedInstruction as exc:
                 errors.append(
                     f"unsupported instruction at {addr:#x}: "
@@ -459,6 +484,62 @@ def audit_elf(
                         f".bss end {bss['addr'] + bss['size']:#x} "
                         f"!= __bss_end {bss_end:#x}"
                     )
+    elif kind == "kernel":
+        kernel_end_sym = symbols.get("_kernel_end")
+        if kernel_end_sym is None:
+            errors.append("missing _kernel_end symbol")
+        elif not (base <= kernel_end_sym["value"] <= limit_end):
+            errors.append(
+                f"_kernel_end {kernel_end_sym['value']:#x} outside payload "
+                f"region [{base:#x}, {limit_end:#x})"
+            )
+
+        stack_bot_sym = symbols.get("_kernel_stack_bottom")
+        stack_top_sym = symbols.get("_kernel_stack_top")
+        if stack_bot_sym is None or stack_top_sym is None:
+            errors.append(
+                "missing _kernel_stack_bottom/_kernel_stack_top symbols"
+            )
+        else:
+            stack_bot = stack_bot_sym["value"]
+            stack_top = stack_top_sym["value"]
+            if stack_bot % 16 != 0 or stack_top % 16 != 0:
+                errors.append(
+                    "kernel stack bounds must be 16-byte aligned "
+                    f"[{stack_bot:#x}, {stack_top:#x})"
+                )
+            if not (base <= stack_bot < stack_top <= limit_end):
+                errors.append(
+                    f"kernel stack [{stack_bot:#x}, {stack_top:#x}) must lie "
+                    f"strictly inside payload region [{base:#x}, {limit_end:#x})"
+                )
+
+        bss_start_sym = symbols.get("__bss_start")
+        bss_end_sym = symbols.get("__bss_end")
+        if bss_start_sym is None or bss_end_sym is None:
+            errors.append("missing __bss_start/__bss_end symbols")
+        else:
+            bss_start = bss_start_sym["value"]
+            bss_end = bss_end_sym["value"]
+            if bss_start % 8 != 0 or bss_end % 8 != 0:
+                errors.append("__bss_start/__bss_end are not 8-byte aligned")
+            if bss_start > bss_end:
+                errors.append("__bss_start is after __bss_end")
+            if not (base <= bss_start <= bss_end <= limit_end):
+                errors.append(
+                    f".bss [{bss_start:#x}, {bss_end:#x}) outside payload region"
+                )
+            bss = elf.sections.get(".bss")
+            if bss is not None and bss["size"] > 0:
+                if bss["addr"] != bss_start:
+                    errors.append(
+                        f".bss address {bss['addr']:#x} != __bss_start {bss_start:#x}"
+                    )
+                if bss["addr"] + bss["size"] != bss_end:
+                    errors.append(
+                        f".bss end {bss['addr'] + bss['size']:#x} "
+                        f"!= __bss_end {bss_end:#x}"
+                    )
     elif kind == "bootloader":
         end_sym = symbols.get("_bootloader_end")
         if end_sym is None:
@@ -523,12 +604,13 @@ def audit_elf(
             )
 
     mapping_errors = []
+    mapping_re = RV64IM_MAPPING_SYMBOL if allow_m else RV64I_MAPPING_SYMBOL
     for name in sorted(symbols):
         if not name.startswith("$x"):
             continue
         if name == "$x":
             continue  # Zig default x mapping symbol (no extension suffix)
-        if not RV64I_MAPPING_SYMBOL.match(name):
+        if not mapping_re.match(name):
             mapping_errors.append(
                 f"mapping symbol {name} indicates a non-base ISA region"
             )
@@ -606,6 +688,22 @@ def audit_elf(
             f"raw image: {len(expected_bin)} bytes (region limit {size} bytes, "
             f"end {limit_end:#x})",
         ]
+    elif kind == "kernel":
+        lines += [
+            _section_summary(".text.entry"),
+            _section_summary(".text"),
+            _section_summary(".rodata"),
+            _section_summary(".data"),
+            _section_summary(".bss"),
+            _section_summary(".stack"),
+            f"__bss_start: {symbols.get('__bss_start', {}).get('value', 0):#x}",
+            f"__bss_end: {symbols.get('__bss_end', {}).get('value', 0):#x}",
+            f"_kernel_stack_bottom: {symbols.get('_kernel_stack_bottom', {}).get('value', 0):#x}",
+            f"_kernel_stack_top: {symbols.get('_kernel_stack_top', {}).get('value', 0):#x}",
+            f"_kernel_end: {symbols.get('_kernel_end', {}).get('value', 0):#x}",
+            f"raw image: {len(expected_bin)} bytes (region limit {size} bytes, "
+            f"end {limit_end:#x})",
+        ]
     elif kind == "bootloader":
         lines += [
             _section_summary(".text.entry"),
@@ -637,11 +735,15 @@ def audit_elf(
             f"raw image: {len(expected_bin)} bytes (region limit {size} bytes, "
             f"end {limit_end:#x})",
         ]
+    isa_label = (
+        "RV64IM + documented Zicsr/MRET/WFI subset"
+        if allow_m
+        else "RV32/RV64 base + documented Zicsr/MRET/WFI subset"
+    )
     lines += [
         "instruction histogram: "
         + ", ".join(f"{k}={v}" for k, v in sorted(mnemonics.items())),
-        "ISA audit: PASS (all instructions in the RV32/RV64 base + documented "
-        "Zicsr/MRET/WFI subset)",
+        f"ISA audit: PASS (all instructions in the {isa_label})",
     ]
     helper_names = [
         name for name in sorted(symbols)
@@ -669,12 +771,19 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--kind",
         default="payload",
-        choices=("payload", "bootloader", "bringup", "hello"),
+        choices=("payload", "kernel", "bootloader", "bringup", "hello"),
+    )
+    ap.add_argument(
+        "--isa",
+        default="rv64i",
+        choices=("rv64i", "rv64im"),
     )
     args = ap.parse_args(argv)
     platform = json.loads(args.platform_json.read_text())
     try:
-        report = audit_elf(args.elf, platform, args.bin, kind=args.kind)
+        report = audit_elf(
+            args.elf, platform, args.bin, kind=args.kind, isa=args.isa
+        )
     except (OSError, ValueError) as exc:
         print(f"{args.elf}: ISA audit FAILED:\n{exc}", file=sys.stderr)
         return 1
