@@ -1,6 +1,6 @@
 # Verilator HPS-to-Fabric Simulation Harness
 
-Portable open-source Verilator RTL top and standalone C++ HPS-side harness for
+Portable open-source Verilator RTL top and standalone C++20 HPS-side harness for
 running the real Rust `ingrid-hps` library and CLI against the Ingrid RV64
 fabric (Spade core wrapper, bring-up/warm-restart controller, mailbox, UART,
 CLINT, and 128 KiB shared BRAM) without proprietary Quartus simulation IP.
@@ -24,11 +24,50 @@ CLINT, and 128 KiB shared BRAM) without proprietary Quartus simulation IP.
   - BRAM contents persist across both warm core restarts and hard `base_reset`.
     The core-side bridge and 3-FF `mailbox_irq` synchronizer are reset only by
     hard `base_reset`, matching the real `soc_system.qsys` invariant.
-- `sim_protocol.hpp`: Little-endian binary IPC framing definitions shared with
+- `sim_protocol.hpp`: C++20 (`constexpr`, `enum class`, `std::span`,
+  `std::array`) little-endian binary IPC framing definitions shared with
   `hps/ingrid-hps/src/sim/protocol.rs`.
-- `ingrid_fabric_sim.cpp`: Standalone Verilator C++ server binary modeling the
-  HPS-facing bus, dual clocks, `uio_pdrv_genirq` level-sensitive IRQ semantics,
-  and UART serial bridge over an `AF_UNIX` `SOCK_STREAM` socket.
+- `ingrid_fabric_sim.cpp`: Standalone C++20 Verilator server binary modeling
+  the HPS-facing bus, dual clocks, `uio_pdrv_genirq` level-sensitive IRQ
+  semantics, and UART serial bridge over an `AF_UNIX` `SOCK_STREAM` socket.
+  Uses `{fmt}` (`fmt::print` / `fmt::format`) exclusively for diagnostics — no
+  `<iostream>`, `std::cout`, or `std::cerr`.
+- `CMakeLists.txt`: CMake (Ninja generator) build definition enforcing C++20
+  (`CMAKE_CXX_STANDARD 20`, `CMAKE_CXX_EXTENSIONS OFF`,
+  `CMAKE_EXPORT_COMPILE_COMMANDS ON`). Uses Verilator's
+  `verilator-config.cmake` (`find_package(verilator REQUIRED)` + `verilate(...)`)
+  to build Verilated RTL into a separate `ingrid_fabric_rtl` static library
+  whose include paths are exported as `SYSTEM`, isolating our `ingrid_fabric_sim`
+  executable under strict `-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Werror`.
+  Optional `-DINGRID_SIM_TRACE=ON` enables VCD waveform dumping (`TRACE_VCD` /
+  `VM_TRACE=1`).
+- `conanfile.txt` and `conan.lock`: Pinned Conan 2 dependency manifest and
+  lockfile providing `{fmt}` (`fmt/12.2.1`) via `CMakeDeps`, `CMakeToolchain`,
+  and `cmake_layout`.
+
+## Build, Lint, and Test
+
+All Conan 2 dependency resolution, CMake configuration, Verilator code
+generation, and C++ linting are orchestrated through the repository's top-level
+Python/Ninja build graph:
+
+```bash
+uv run ingrid build hps-sim   # Conan + CMake/Ninja + Verilator -> build/sim/verilator-hps/ingrid_fabric_sim
+uv run ingrid lint cpp        # clang-tidy (.clang-tidy) + clang-format (.clang-format) + optional cppcheck
+uv run ingrid test hps-sim    # End-to-end Rust ingrid-hps & CLI integration tests against the simulator
+```
+
+C++ code in this directory must satisfy:
+
+- **Standard**: ISO C++20 (`-std=c++20`, no GNU extensions).
+- **Formatting / I/O**: `{fmt}` (`fmt::print` / `fmt::format`) rather than
+  `<iostream>` / `std::cout` / `std::cerr`.
+- **Warnings & static analysis**: Zero warnings under
+  `-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Werror`, zero diagnostics
+  under `clang-tidy` (repo-root `.clang-tidy`, `WarningsAsErrors: '*'` using
+  `build/sim/verilator-hps/compile_commands.json`), zero formatting diffs under
+  `clang-format --dry-run --Werror` (repo-root `.clang-format`), and clean
+  `cppcheck` when installed.
 
 ## Hardware Modeling
 
