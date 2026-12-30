@@ -87,3 +87,18 @@ class TestPureMarkdownDocs:
             implicit = {str(p) for p in html_edges[0].implicit}
             assert "docs-site/_static/custom.css" in implicit
             assert "docs-site/_static/mermaid-viewer.js" in implicit
+
+    def test_mermaid_sequence_diagrams_have_no_unescaped_semicolons(self) -> None:
+        """Mermaid 11 treats ';' as a statement separator inside sequenceDiagram text."""
+        fence_re = re.compile(r"```mermaid\n(.*?)```", re.DOTALL)
+        for path in sorted(DOCS_ROOT.rglob("*.md")):
+            text = path.read_text(encoding="utf-8")
+            for idx, match in enumerate(fence_re.finditer(text), start=1):
+                lines = match.group(1).splitlines()
+                if not lines or lines[0].strip() != "sequenceDiagram":
+                    continue
+                for lineno, line in enumerate(lines, start=1):
+                    assert ";" not in line, (
+                        f"{path.relative_to(REPO_ROOT)} mermaid #{idx} line {lineno} "
+                        f"contains ';' inside a sequenceDiagram (breaks Mermaid 11 parser): {line!r}"
+                    )
