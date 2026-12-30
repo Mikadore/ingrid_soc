@@ -1,0 +1,9 @@
+{
+    "version": "0.5",
+    "requires": [
+        "fmt/12.2.1#f6d8f38599598cc17bcce0f19b697e63%1795437675.241"
+    ],
+    "build_requires": [],
+    "python_requires": [],
+    "config_requires": []
+}

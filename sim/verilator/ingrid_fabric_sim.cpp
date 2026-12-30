@@ -1,4 +1,4 @@
-// Standalone Verilator C++ harness for `ingrid_fabric_sim_top`.
+// Standalone Verilator C++20 harness for `ingrid_fabric_sim_top`.
 //
 // Models the HPS-facing side of the Ingrid FPGA fabric over a persistent
 // multi-connection Unix domain socket (`AF_UNIX`, `SOCK_STREAM`):
@@ -17,6 +17,8 @@
 #include "ingrid_platform.h"
 #include "sim_protocol.hpp"
 
+#include <fmt/core.h>
+#include <fmt/format.h>
 #include <verilated.h>
 #if VM_TRACE
 #include <verilated_vcd_c.h>
@@ -24,17 +26,22 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <csignal>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
-#include <cstring>
 #include <deque>
-#include <fstream>
-#include <iostream>
+#include <filesystem>
+#include <iterator>
 #include <limits>
 #include <memory>
+#include <optional>
+#include <span>
 #include <string>
+#include <string_view>
+#include <system_error>
+#include <utility>
 #include <vector>
 
 #include <poll.h>
@@ -44,105 +51,151 @@
 
 namespace {
 
-using namespace ingrid_sim;
+using ingrid_sim::decode_request;
+using ingrid_sim::encode_response;
+using ingrid_sim::kProtocolMagic;
+using ingrid_sim::kProtocolVersion;
+using ingrid_sim::kRequestHeaderBytes;
+using ingrid_sim::Opcode;
+using ingrid_sim::opcode_has_request_payload;
+using ingrid_sim::parse_opcode;
+using ingrid_sim::parse_space;
+using ingrid_sim::RequestBuffer;
+using ingrid_sim::RequestHeader;
+using ingrid_sim::ResponseBuffer;
+using ingrid_sim::ResponseHeader;
+using ingrid_sim::Space;
+using ingrid_sim::Status;
 
-constexpr uint64_t kHpsHalfPeriodPs      = 10000ULL;          // 50 MHz -> 20 ns period
-constexpr uint64_t kDefaultCorePhasePs   = 3000ULL;           // 3 ns CDC offset
-constexpr uint64_t kDefaultMaxIrqWaitNs  = 100000000ULL;      // 100 ms sim time cap for u64::MAX
-constexpr uint32_t kMaxPayloadBytes      = 16u * 1024u * 1024u;
-constexpr uint32_t kMaxUartPushBytes     = 64u * 1024u;
+constexpr std::uint64_t kHpsHalfPeriodPs = 10000ULL;         // 50 MHz -> 20 ns period
+constexpr std::uint64_t kDefaultCorePhasePs = 3000ULL;       // 3 ns CDC offset
+constexpr std::uint64_t kDefaultMaxIrqWaitNs = 100000000ULL; // 100 ms sim time cap for u64::MAX
+constexpr std::uint64_t kMaxCoreHz = 500000000000ULL;
+constexpr std::uint32_t kMaxPayloadBytes = 16U * 1024U * 1024U;
+constexpr std::uint32_t kMaxUartPushBytes = 64U * 1024U;
 
-static volatile sig_atomic_t g_stop_requested = 0;
+volatile std::sig_atomic_t g_stop_requested = 0;
 
-void handle_signal(int) {
-    g_stop_requested = 1;
+void handle_signal(int /*signum*/) noexcept { g_stop_requested = 1; }
+
+[[nodiscard]] bool stop_requested() noexcept { return g_stop_requested != 0; }
+
+[[nodiscard]] std::string errno_message(int err_num) {
+    return std::error_code(err_num, std::generic_category()).message();
 }
 
-uint64_t add_ns_saturating_ps(uint64_t base_ps, uint64_t dur_ns) {
-    constexpr uint64_t kMaxNs = std::numeric_limits<uint64_t>::max() / 1000ULL;
+[[nodiscard]] constexpr std::uint64_t add_ns_saturating_ps(std::uint64_t base_ps,
+                                                           std::uint64_t dur_ns) noexcept {
+    constexpr std::uint64_t kMaxNs = std::numeric_limits<std::uint64_t>::max() / 1000ULL;
     if (dur_ns >= kMaxNs) {
-        return std::numeric_limits<uint64_t>::max();
+        return std::numeric_limits<std::uint64_t>::max();
     }
-    const uint64_t add_ps = dur_ns * 1000ULL;
-    if (std::numeric_limits<uint64_t>::max() - base_ps <= add_ps) {
-        return std::numeric_limits<uint64_t>::max();
+    const std::uint64_t add_ps = dur_ns * 1000ULL;
+    if (std::numeric_limits<std::uint64_t>::max() - base_ps <= add_ps) {
+        return std::numeric_limits<std::uint64_t>::max();
     }
     return base_ps + add_ps;
 }
 
-bool read_exact(int fd, uint8_t* dst, size_t n, bool* clean_eof) {
-    size_t got = 0;
-    while (got < n) {
-        if (g_stop_requested) {
-            if (clean_eof) *clean_eof = (got == 0);
+[[nodiscard]] bool read_exact(int fd, std::span<std::uint8_t> dst, bool* clean_eof = nullptr) {
+    std::size_t got = 0U;
+    std::span<std::uint8_t> remaining = dst;
+    while (!remaining.empty()) {
+        if (stop_requested()) {
+            if (clean_eof != nullptr) {
+                *clean_eof = (got == 0U);
+            }
             return false;
         }
-        const ssize_t r = ::read(fd, dst + got, n - got);
-        if (r == 0) {
-            if (clean_eof) *clean_eof = (got == 0);
+        const ssize_t bytes_read = ::read(fd, remaining.data(), remaining.size());
+        if (bytes_read == 0) {
+            if (clean_eof != nullptr) {
+                *clean_eof = (got == 0U);
+            }
             return false;
         }
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            if (clean_eof) *clean_eof = false;
+        if (bytes_read < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            if (clean_eof != nullptr) {
+                *clean_eof = false;
+            }
             return false;
         }
-        got += static_cast<size_t>(r);
+        const auto count = static_cast<std::size_t>(bytes_read);
+        got += count;
+        remaining = remaining.subspan(count);
     }
-    if (clean_eof) *clean_eof = false;
-    return true;
-}
-
-bool write_exact(int fd, const uint8_t* src, size_t n) {
-    size_t sent = 0;
-    while (sent < n) {
-        const ssize_t w = ::write(fd, src + sent, n - sent);
-        if (w < 0) {
-            if (errno == EINTR) continue;
-            return false;
-        }
-        if (w == 0) {
-            return false;
-        }
-        sent += static_cast<size_t>(w);
-    }
-    return true;
-}
-
-bool send_response(int fd, const ResponseHeader& hdr, const uint8_t* payload = nullptr) {
-    uint8_t raw[kResponseHeaderBytes];
-    encode_response(hdr, raw);
-    if (!write_exact(fd, raw, kResponseHeaderBytes)) {
-        return false;
-    }
-    if (hdr.data_len > 0 && payload != nullptr) {
-        if (!write_exact(fd, payload, hdr.data_len)) {
-            return false;
-        }
+    if (clean_eof != nullptr) {
+        *clean_eof = false;
     }
     return true;
 }
 
-bool load_binary_file(const std::string& path, std::vector<uint8_t>& out, std::string& err) {
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
-    if (!f) {
-        err = "failed to open file: " + path;
+[[nodiscard]] bool write_exact(int fd, std::span<const std::uint8_t> src) {
+    std::span<const std::uint8_t> remaining = src;
+    while (!remaining.empty()) {
+        const ssize_t bytes_sent = ::send(fd, remaining.data(), remaining.size(), MSG_NOSIGNAL);
+        if (bytes_sent < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        if (bytes_sent == 0) {
+            return false;
+        }
+        remaining = remaining.subspan(static_cast<std::size_t>(bytes_sent));
+    }
+    return true;
+}
+
+[[nodiscard]] bool send_response(int fd, const ResponseHeader& hdr,
+                                 std::span<const std::uint8_t> payload = {}) {
+    const ResponseBuffer raw = encode_response(hdr);
+    if (!write_exact(fd, raw)) {
         return false;
     }
-    const std::streamsize sz = f.tellg();
-    if (sz < 0) {
-        err = "failed to determine file size: " + path;
+    if (!payload.empty()) {
+        return write_exact(fd, payload);
+    }
+    return true;
+}
+
+struct FileCloser {
+    void operator()(std::FILE* fp) const noexcept {
+        if (fp != nullptr) {
+            (void)std::fclose(fp);
+        }
+    }
+};
+
+[[nodiscard]] bool load_binary_file(const std::filesystem::path& path,
+                                    std::vector<std::uint8_t>& out, std::string& err) {
+    std::error_code size_ec;
+    const std::uintmax_t file_bytes = std::filesystem::file_size(path, size_ec);
+    if (size_ec) {
+        err = fmt::format("failed to stat file {}: {}", path.string(), size_ec.message());
         return false;
     }
-    if (static_cast<uint64_t>(sz) > static_cast<uint64_t>(INGRID_RAM_SIZE)) {
-        err = "bootloader image exceeds BRAM size (" + std::to_string(sz) + " > " +
-              std::to_string(static_cast<uint64_t>(INGRID_RAM_SIZE)) + "): " + path;
+    const auto ram_size = static_cast<std::uint64_t>(INGRID_RAM_SIZE);
+    if (file_bytes > ram_size) {
+        err = fmt::format("bootloader image exceeds BRAM size ({} > {}): {}", file_bytes, ram_size,
+                          path.string());
         return false;
     }
-    out.resize(static_cast<size_t>(sz));
-    f.seekg(0, std::ios::beg);
-    if (sz > 0 && !f.read(reinterpret_cast<char*>(out.data()), sz)) {
-        err = "failed to read file: " + path;
+
+    const std::unique_ptr<std::FILE, FileCloser> file(std::fopen(path.c_str(), "rb"));
+    if (!file) {
+        err = fmt::format("failed to open file {}: {}", path.string(), errno_message(errno));
+        return false;
+    }
+
+    const auto byte_count = static_cast<std::size_t>(file_bytes);
+    out.resize(byte_count);
+    if (byte_count > 0U && std::fread(out.data(), 1U, byte_count, file.get()) != byte_count) {
+        err = fmt::format("failed to read file: {}", path.string());
         return false;
     }
     return true;
@@ -150,31 +203,21 @@ bool load_binary_file(const std::string& path, std::vector<uint8_t>& out, std::s
 
 struct SimOptions {
     std::string socket_path;
-    std::string bootloader_path;
+    std::filesystem::path bootloader_path;
     std::string trace_path;
-    uint64_t core_hz       = INGRID_CORE_CLOCK_HZ;
-    uint64_t core_phase_ps = kDefaultCorePhasePs;
+    std::uint64_t core_hz = INGRID_CORE_CLOCK_HZ;
+    std::uint64_t core_phase_ps = kDefaultCorePhasePs;
 };
 
 class FabricSimulator {
 public:
-    FabricSimulator(const SimOptions& opts, std::vector<uint8_t> bootloader, bool has_bootloader)
-        : opts_(opts),
-          bootloader_(std::move(bootloader)),
-          has_bootloader_(has_bootloader) {
-        // Compute core clock period in picoseconds (rounded to nearest ps).
-        uint64_t period_ps = (1000000000000ULL + opts_.core_hz / 2ULL) / opts_.core_hz;
-        if (period_ps < 2ULL) {
-            period_ps = 2ULL;
-        }
-        core_low_ps_  = period_ps / 2ULL;
-        core_high_ps_ = period_ps - core_low_ps_;
-
-        // UART bit duration in clk_core cycles, matching ingrid_uart_wrapper.sv.
-        const uint32_t eff_div = (INGRID_UART_BAUD_DIVISOR == 0u) ? 1u : INGRID_UART_BAUD_DIVISOR;
-        uart_clocks_per_bit_ = eff_div * INGRID_UART_OVERSAMPLE;
-
-        contextp_ = std::make_unique<VerilatedContext>();
+    FabricSimulator(SimOptions opts, std::vector<std::uint8_t> bootloader, bool has_bootloader)
+        : opts_(std::move(opts)), bootloader_(std::move(bootloader)),
+          has_bootloader_(has_bootloader),
+          core_low_ps_(compute_core_period_ps(opts_.core_hz) / 2ULL),
+          core_high_ps_(compute_core_period_ps(opts_.core_hz) - core_low_ps_),
+          next_core_edge_ps_(compute_initial_core_edge_ps(opts_.core_hz, opts_.core_phase_ps)),
+          uart_clocks_per_bit_(kUartClocksPerBit), contextp_(std::make_unique<VerilatedContext>()) {
         contextp_->randReset(0);
 #if VM_TRACE
         if (!opts_.trace_path.empty()) {
@@ -191,17 +234,12 @@ public:
 #endif
 
         // Initial pin levels before first edge.
-        dut_->clk_hps    = 0;
-        dut_->clk_core   = 0;
-        dut_->base_reset = 1;
-        dut_->uart_rx    = 1;
-        dut_->dbg_addr   = 0;
+        dut_->clk_hps = 0U;
+        dut_->clk_core = 0U;
+        dut_->base_reset = 1U;
+        dut_->uart_rx = 1U;
+        dut_->dbg_addr = 0U;
         idle_hps_buses();
-
-        now_ps_ = 0;
-        next_hps_edge_ps_ = kHpsHalfPeriodPs;
-        const uint64_t phase = opts_.core_phase_ps % period_ps;
-        next_core_edge_ps_ = (phase == 0ULL) ? core_low_ps_ : phase;
 
         eval_and_dump();
 
@@ -221,35 +259,40 @@ public:
 #endif
     }
 
-    uint64_t sim_time_ns() const {
-        return now_ps_ / 1000ULL;
-    }
+    FabricSimulator(const FabricSimulator&) = delete;
+    FabricSimulator& operator=(const FabricSimulator&) = delete;
+    FabricSimulator(FabricSimulator&&) = delete;
+    FabricSimulator& operator=(FabricSimulator&&) = delete;
 
-    bool irq_available() const { return irq_available_; }
-    uint32_t irq_count() const { return irq_count_; }
-    bool has_bootloader() const { return has_bootloader_; }
+    [[nodiscard]] std::uint64_t sim_time_ns() const noexcept { return now_ps_ / 1000ULL; }
+
+    [[nodiscard]] bool irq_available() const noexcept { return irq_available_; }
+
+    [[nodiscard]] std::uint32_t irq_count() const noexcept { return irq_count_; }
+
+    [[nodiscard]] bool has_bootloader() const noexcept { return has_bootloader_; }
 
     // ------------------------------------------------------------------
     // Clock scheduler
     // ------------------------------------------------------------------
     void step_next_edge() {
-        const uint64_t next_ps = std::min(next_hps_edge_ps_, next_core_edge_ps_);
+        const std::uint64_t next_ps = std::min(next_hps_edge_ps_, next_core_edge_ps_);
         now_ps_ = next_ps;
 
-        bool hps_posedge  = false;
+        bool hps_posedge = false;
         bool core_posedge = false;
 
         if (next_hps_edge_ps_ == next_ps) {
-            const uint8_t next_val = dut_->clk_hps ? 0u : 1u;
+            const std::uint8_t next_val = (dut_->clk_hps != 0U) ? 0U : 1U;
             dut_->clk_hps = next_val;
-            hps_posedge   = (next_val == 1u);
+            hps_posedge = (next_val == 1U);
             next_hps_edge_ps_ += kHpsHalfPeriodPs;
         }
         if (next_core_edge_ps_ == next_ps) {
-            const uint8_t next_val = dut_->clk_core ? 0u : 1u;
+            const std::uint8_t next_val = (dut_->clk_core != 0U) ? 0U : 1U;
             dut_->clk_core = next_val;
-            core_posedge   = (next_val == 1u);
-            next_core_edge_ps_ += next_val ? core_high_ps_ : core_low_ps_;
+            core_posedge = (next_val == 1U);
+            next_core_edge_ps_ += (next_val != 0U) ? core_high_ps_ : core_low_ps_;
         }
 
         eval_and_dump();
@@ -262,16 +305,15 @@ public:
         }
     }
 
-    void step_ns(uint64_t duration_ns) {
+    void step_ns(std::uint64_t duration_ns) {
         if (duration_ns == 0ULL) {
             return;
         }
-        const uint64_t target_ps = add_ns_saturating_ps(now_ps_, duration_ns);
-        while (!g_stop_requested &&
-               std::min(next_hps_edge_ps_, next_core_edge_ps_) <= target_ps) {
+        const std::uint64_t target_ps = add_ns_saturating_ps(now_ps_, duration_ns);
+        while (!stop_requested() && std::min(next_hps_edge_ps_, next_core_edge_ps_) <= target_ps) {
             step_next_edge();
         }
-        if (!g_stop_requested && target_ps > now_ps_) {
+        if (!stop_requested() && target_ps > now_ps_) {
             now_ps_ = target_ps;
             contextp_->time(now_ps_);
         }
@@ -283,9 +325,9 @@ public:
     void hard_reset(bool reload_bootloader) {
         idle_hps_buses();
         reset_uart_bridge();
-        dut_->uart_rx    = 1;
-        dut_->base_reset = 1;
-        irq_enabled_     = false;
+        dut_->uart_rx = 1U;
+        dut_->base_reset = 1U;
+        irq_enabled_ = false;
         eval_and_dump();
 
         // Hold reset across multiple cycles of both clocks.
@@ -293,110 +335,128 @@ public:
             step_until_hps_posedge();
         }
         step_until_hps_low();
-        dut_->base_reset = 0;
+        dut_->base_reset = 0U;
         eval_and_dump();
         for (int i = 0; i < 4; ++i) {
             step_until_hps_posedge();
         }
 
         if (reload_bootloader && !bootloader_.empty()) {
-            load_bram_bytes(0u, bootloader_.data(), bootloader_.size());
+            load_bram_bytes(0ULL, bootloader_);
         }
     }
 
     // ------------------------------------------------------------------
     // HPS Avalon-MM master operations (`clk_hps`, `readLatency=1`)
     // ------------------------------------------------------------------
-    Status avmm_read(uint32_t space, uint32_t width, uint64_t offset, uint64_t& value_out) {
-        const Status chk = validate_access(space, width, offset);
-        if (chk != STATUS_OK) {
+    [[nodiscard]] Status avmm_read(std::uint32_t raw_space, std::uint32_t width,
+                                   std::uint64_t offset, std::uint64_t& value_out) {
+        const std::optional<Space> space = parse_space(raw_space);
+        if (!space.has_value()) {
+            return Status::InvalidArg;
+        }
+        const Status chk = validate_access(*space, width, offset);
+        if (chk != Status::Ok) {
             return chk;
         }
 
-        const uint32_t word_addr = static_cast<uint32_t>(offset & ~3ULL);
-        const uint32_t lane      = static_cast<uint32_t>(offset & 3ULL);
-        const uint8_t  be        = static_cast<uint8_t>(((1u << width) - 1u) << lane);
-        const uint32_t mask      = (width == 4u) ? 0xFFFFFFFFu : ((1u << (8u * width)) - 1u);
+        const auto word_addr = static_cast<std::uint32_t>(offset & ~3ULL);
+        const auto lane = static_cast<std::uint32_t>(offset & 3ULL);
+        const auto be = static_cast<std::uint8_t>(((1U << width) - 1U) << lane);
+        const std::uint32_t mask = (width == 4U) ? 0xFFFFFFFFU : ((1U << (8U * width)) - 1U);
 
         step_until_hps_low();
         idle_hps_buses();
 
-        switch (space) {
-            case SPACE_BRAM:
-                dut_->bram_s1_address    = word_addr & 0x1FFFFu;
-                dut_->bram_s1_byteenable = be;
-                dut_->bram_s1_read       = 1;
-                break;
-            case SPACE_MBOX:
-                dut_->mbox_address    = static_cast<uint8_t>(word_addr & 0xFFu);
-                dut_->mbox_byteenable = be;
-                dut_->mbox_read       = 1;
-                break;
-            case SPACE_BRINGUP:
-                dut_->bu_address    = static_cast<uint8_t>(word_addr & 0x3Fu);
-                dut_->bu_byteenable = be;
-                dut_->bu_read       = 1;
-                break;
-            default:
-                return STATUS_INVALID_ARG;
+        switch (*space) {
+        case Space::Bram:
+            dut_->bram_s1_address = word_addr & 0x1FFFFU;
+            dut_->bram_s1_byteenable = be;
+            dut_->bram_s1_read = 1U;
+            break;
+        case Space::Mbox:
+            dut_->mbox_address = static_cast<std::uint8_t>(word_addr & 0xFFU);
+            dut_->mbox_byteenable = be;
+            dut_->mbox_read = 1U;
+            break;
+        case Space::Bringup:
+            dut_->bu_address = static_cast<std::uint8_t>(word_addr & 0x3FU);
+            dut_->bu_byteenable = be;
+            dut_->bu_read = 1U;
+            break;
         }
 
         eval_and_dump();
         step_until_hps_posedge();
 
-        uint32_t raw = 0u;
-        switch (space) {
-            case SPACE_BRAM:    raw = dut_->bram_s1_readdata; break;
-            case SPACE_MBOX:    raw = dut_->mbox_readdata;    break;
-            case SPACE_BRINGUP: raw = dut_->bu_readdata;      break;
-            default: break;
+        std::uint32_t raw = 0U;
+        switch (*space) {
+        case Space::Bram:
+            raw = dut_->bram_s1_readdata;
+            break;
+        case Space::Mbox:
+            raw = dut_->mbox_readdata;
+            break;
+        case Space::Bringup:
+            raw = dut_->bu_readdata;
+            break;
         }
 
         idle_hps_buses();
         eval_and_dump();
 
-        value_out = static_cast<uint64_t>((raw >> (8u * lane)) & mask);
-        return STATUS_OK;
+        value_out = static_cast<std::uint64_t>((raw >> (8U * lane)) & mask);
+        return Status::Ok;
     }
 
-    Status avmm_write(uint32_t space, uint32_t width, uint64_t offset, uint64_t write_val) {
-        const Status chk = validate_access(space, width, offset);
-        if (chk != STATUS_OK) {
+    [[nodiscard]] Status avmm_write(std::uint32_t raw_space, std::uint32_t width,
+                                    std::uint64_t offset, std::uint64_t write_val) {
+        const std::optional<Space> space = parse_space(raw_space);
+        if (!space.has_value()) {
+            return Status::InvalidArg;
+        }
+        const Status chk = validate_access(*space, width, offset);
+        if (chk != Status::Ok) {
             return chk;
         }
 
-        const uint32_t word_addr = static_cast<uint32_t>(offset & ~3ULL);
-        const uint32_t lane      = static_cast<uint32_t>(offset & 3ULL);
-        const uint8_t  be        = static_cast<uint8_t>(((1u << width) - 1u) << lane);
-        const uint32_t mask      = (width == 4u) ? 0xFFFFFFFFu : ((1u << (8u * width)) - 1u);
-        const uint32_t wdata     = (static_cast<uint32_t>(write_val) & mask) << (8u * lane);
+        const auto word_addr = static_cast<std::uint32_t>(offset & ~3ULL);
+        const auto lane = static_cast<std::uint32_t>(offset & 3ULL);
+        const auto be = static_cast<std::uint8_t>(((1U << width) - 1U) << lane);
+        const std::uint32_t mask = (width == 4U) ? 0xFFFFFFFFU : ((1U << (8U * width)) - 1U);
+        const std::uint32_t wdata = (static_cast<std::uint32_t>(write_val) & mask) << (8U * lane);
 
-        avmm_write_word_raw(space, word_addr, wdata, be);
-        return STATUS_OK;
+        avmm_write_word_raw(*space, word_addr, wdata, be);
+        return Status::Ok;
     }
 
-    void load_bram_bytes(uint64_t base_offset, const uint8_t* data, size_t len) {
-        size_t pos = 0;
-        while (pos < len) {
-            const uint64_t cur_off   = base_offset + pos;
-            const uint32_t word_addr = static_cast<uint32_t>(cur_off & ~3ULL);
-            const uint32_t start_ln  = static_cast<uint32_t>(cur_off & 3ULL);
-            uint8_t  be    = 0u;
-            uint32_t wdata = 0u;
-            for (uint32_t ln = start_ln; ln < 4u && pos < len; ++ln, ++pos) {
-                be |= static_cast<uint8_t>(1u << ln);
-                wdata |= static_cast<uint32_t>(data[pos]) << (8u * ln);
+    void load_bram_bytes(std::uint64_t base_offset, std::span<const std::uint8_t> data) {
+        std::uint64_t cur_off = base_offset;
+        std::span<const std::uint8_t> remaining = data;
+        while (!remaining.empty()) {
+            const auto word_addr = static_cast<std::uint32_t>(cur_off & ~3ULL);
+            const auto start_ln = static_cast<std::uint32_t>(cur_off & 3ULL);
+            const std::size_t chunk_len = std::min<std::size_t>(4U - start_ln, remaining.size());
+            std::uint8_t be = 0U;
+            std::uint32_t wdata = 0U;
+            std::uint32_t ln = start_ln;
+            for (const std::uint8_t byte : remaining.first(chunk_len)) {
+                be |= static_cast<std::uint8_t>(1U << ln);
+                wdata |= static_cast<std::uint32_t>(byte) << (8U * ln);
+                ++ln;
             }
-            avmm_write_word_raw(SPACE_BRAM, word_addr, wdata, be);
+            avmm_write_word_raw(Space::Bram, word_addr, wdata, be);
+            cur_off += static_cast<std::uint64_t>(chunk_len);
+            remaining = remaining.subspan(chunk_len);
         }
     }
 
     // ------------------------------------------------------------------
     // Linux `uio_pdrv_genirq` level-sensitive IRQ model
     // ------------------------------------------------------------------
-    Status irq_set_enable(bool enable) {
+    [[nodiscard]] Status irq_set_enable(bool enable) {
         if (!irq_available_) {
-            return STATUS_IRQ_NOT_AVAILABLE;
+            return Status::IrqNotAvailable;
         }
         irq_enabled_ = enable;
         if (irq_enabled_) {
@@ -405,52 +465,51 @@ public:
             // ARM GIC IRQ_TYPE_LEVEL_HIGH + uio_pdrv_genirq IRQ_DISABLE_UNLAZY).
             check_irq_delivery();
         }
-        return STATUS_OK;
+        return Status::Ok;
     }
 
-    Status irq_wait(uint32_t last_seen_count, uint64_t timeout_ns, uint32_t& count_out) {
+    [[nodiscard]] Status irq_wait(std::uint32_t last_seen_count, std::uint64_t timeout_ns,
+                                  std::uint32_t& count_out) {
         if (!irq_available_) {
             count_out = irq_count_;
-            return STATUS_IRQ_NOT_AVAILABLE;
+            return Status::IrqNotAvailable;
         }
         // Check if an event is already pending or deliverable right now.
         check_irq_delivery();
         if (irq_count_ != last_seen_count) {
             count_out = irq_count_;
-            return STATUS_OK;
+            return Status::Ok;
         }
 
-        const uint64_t effective_timeout_ns =
-            (timeout_ns == std::numeric_limits<uint64_t>::max())
-                ? kDefaultMaxIrqWaitNs
-                : timeout_ns;
+        const std::uint64_t effective_timeout_ns =
+            (timeout_ns == std::numeric_limits<std::uint64_t>::max()) ? kDefaultMaxIrqWaitNs
+                                                                      : timeout_ns;
 
         if (effective_timeout_ns == 0ULL) {
             count_out = irq_count_;
-            return STATUS_IRQ_TIMEOUT;
+            return Status::IrqTimeout;
         }
 
-        const uint64_t deadline_ps = add_ns_saturating_ps(now_ps_, effective_timeout_ns);
-        while (!g_stop_requested &&
-               irq_count_ == last_seen_count &&
+        const std::uint64_t deadline_ps = add_ns_saturating_ps(now_ps_, effective_timeout_ns);
+        while (!stop_requested() && irq_count_ == last_seen_count &&
                std::min(next_hps_edge_ps_, next_core_edge_ps_) <= deadline_ps) {
             step_next_edge();
         }
 
         if (irq_count_ != last_seen_count) {
             count_out = irq_count_;
-            return STATUS_OK;
+            return Status::Ok;
         }
 
-        if (!g_stop_requested && deadline_ps > now_ps_) {
+        if (!stop_requested() && deadline_ps > now_ps_) {
             now_ps_ = deadline_ps;
             contextp_->time(now_ps_);
         }
         count_out = irq_count_;
-        return STATUS_IRQ_TIMEOUT;
+        return Status::IrqTimeout;
     }
 
-    void set_irq_available(bool available) {
+    void set_irq_available(bool available) noexcept {
         irq_available_ = available;
         if (!irq_available_) {
             irq_enabled_ = false;
@@ -460,108 +519,129 @@ public:
     // ------------------------------------------------------------------
     // UART host buffers
     // ------------------------------------------------------------------
-    std::vector<uint8_t> uart_take_tx(uint32_t max_bytes, uint32_t& remaining_out) {
-        const size_t take = (max_bytes == 0u)
-                                ? uart_tx_buf_.size()
-                                : std::min<size_t>(max_bytes, uart_tx_buf_.size());
-        std::vector<uint8_t> out;
+    [[nodiscard]] std::vector<std::uint8_t> uart_take_tx(std::uint32_t max_bytes,
+                                                         std::uint32_t& remaining_out) {
+        const std::size_t take = (max_bytes == 0U)
+                                     ? uart_tx_buf_.size()
+                                     : std::min<std::size_t>(max_bytes, uart_tx_buf_.size());
+        std::vector<std::uint8_t> out;
         out.reserve(take);
-        for (size_t i = 0; i < take; ++i) {
+        for (std::size_t i = 0U; i < take; ++i) {
             out.push_back(uart_tx_buf_.front());
             uart_tx_buf_.pop_front();
         }
-        remaining_out = static_cast<uint32_t>(uart_tx_buf_.size());
+        remaining_out = static_cast<std::uint32_t>(uart_tx_buf_.size());
         return out;
     }
 
-    uint64_t uart_push_rx(const uint8_t* data, size_t len) {
-        for (size_t i = 0; i < len; ++i) {
-            uart_rx_queue_.push_back(data[i]);
+    [[nodiscard]] std::uint64_t uart_push_rx(std::span<const std::uint8_t> data) {
+        for (const std::uint8_t byte : data) {
+            uart_rx_queue_.push_back(byte);
         }
-        return static_cast<uint64_t>(uart_rx_queue_.size());
+        return static_cast<std::uint64_t>(uart_rx_queue_.size());
     }
 
     // ------------------------------------------------------------------
     // Architectural register file observation (`dbg_addr` / `dbg_value`)
     // ------------------------------------------------------------------
-    uint64_t dbg_read_reg(uint32_t reg_idx) {
-        dut_->dbg_addr = static_cast<uint8_t>(reg_idx & 0x1Fu);
+    [[nodiscard]] std::uint64_t dbg_read_reg(std::uint32_t reg_idx) {
+        dut_->dbg_addr = static_cast<std::uint8_t>(reg_idx & 0x1FU);
         eval_and_dump();
         return dut_->dbg_value;
     }
 
 private:
-    static uint64_t space_span(uint32_t space) {
-        switch (space) {
-            case SPACE_BRAM:    return static_cast<uint64_t>(INGRID_RAM_SIZE);
-            case SPACE_MBOX:    return static_cast<uint64_t>(INGRID_MAILBOX_CORE_SPAN);
-            case SPACE_BRINGUP: return static_cast<uint64_t>(INGRID_BRINGUP_HPS_SPAN);
-            default:            return 0ULL;
-        }
+    // UART bit duration in clk_core cycles, matching ingrid_uart_wrapper.sv.
+    static constexpr std::uint32_t kEffectiveUartDiv =
+        (INGRID_UART_BAUD_DIVISOR == 0U) ? 1U : INGRID_UART_BAUD_DIVISOR;
+    static constexpr std::uint32_t kUartClocksPerBit = kEffectiveUartDiv * INGRID_UART_OVERSAMPLE;
+
+    [[nodiscard]] static constexpr std::uint64_t
+    compute_core_period_ps(std::uint64_t core_hz) noexcept {
+        return std::max<std::uint64_t>((1000000000000ULL + (core_hz / 2ULL)) / core_hz, 2ULL);
     }
 
-    static Status validate_access(uint32_t space, uint32_t width, uint64_t offset) {
-        const uint64_t span = space_span(space);
+    [[nodiscard]] static constexpr std::uint64_t
+    compute_initial_core_edge_ps(std::uint64_t core_hz, std::uint64_t core_phase_ps) noexcept {
+        const std::uint64_t period_ps = compute_core_period_ps(core_hz);
+        const std::uint64_t phase = core_phase_ps % period_ps;
+        return (phase == 0ULL) ? (period_ps / 2ULL) : phase;
+    }
+
+    [[nodiscard]] static constexpr std::uint64_t space_span(Space space) noexcept {
+        switch (space) {
+        case Space::Bram:
+            return static_cast<std::uint64_t>(INGRID_RAM_SIZE);
+        case Space::Mbox:
+            return static_cast<std::uint64_t>(INGRID_MAILBOX_CORE_SPAN);
+        case Space::Bringup:
+            return static_cast<std::uint64_t>(INGRID_BRINGUP_HPS_SPAN);
+        }
+        return 0ULL;
+    }
+
+    [[nodiscard]] static constexpr Status validate_access(Space space, std::uint32_t width,
+                                                          std::uint64_t offset) noexcept {
+        const std::uint64_t span = space_span(space);
         if (span == 0ULL) {
-            return STATUS_INVALID_ARG;
+            return Status::InvalidArg;
         }
-        if (width != 1u && width != 2u && width != 4u) {
-            return STATUS_INVALID_ARG;
+        if (width != 1U && width != 2U && width != 4U) {
+            return Status::InvalidArg;
         }
-        if (offset > span || (span - offset) < static_cast<uint64_t>(width)) {
-            return STATUS_OUT_OF_BOUNDS;
+        if (offset > span || (span - offset) < static_cast<std::uint64_t>(width)) {
+            return Status::OutOfBounds;
         }
-        if ((offset % static_cast<uint64_t>(width)) != 0ULL) {
-            return STATUS_INVALID_ARG;
+        if ((offset % static_cast<std::uint64_t>(width)) != 0ULL) {
+            return Status::InvalidArg;
         }
-        return STATUS_OK;
+        return Status::Ok;
     }
 
     void idle_hps_buses() {
-        dut_->bu_address        = 0;
-        dut_->bu_read           = 0;
-        dut_->bu_write          = 0;
-        dut_->bu_writedata      = 0;
-        dut_->bu_byteenable     = 0;
+        dut_->bu_address = 0U;
+        dut_->bu_read = 0U;
+        dut_->bu_write = 0U;
+        dut_->bu_writedata = 0U;
+        dut_->bu_byteenable = 0U;
 
-        dut_->mbox_address      = 0;
-        dut_->mbox_read         = 0;
-        dut_->mbox_write        = 0;
-        dut_->mbox_writedata    = 0;
-        dut_->mbox_byteenable   = 0;
+        dut_->mbox_address = 0U;
+        dut_->mbox_read = 0U;
+        dut_->mbox_write = 0U;
+        dut_->mbox_writedata = 0U;
+        dut_->mbox_byteenable = 0U;
 
-        dut_->bram_s1_address    = 0;
-        dut_->bram_s1_read       = 0;
-        dut_->bram_s1_write      = 0;
-        dut_->bram_s1_writedata  = 0;
-        dut_->bram_s1_byteenable = 0;
+        dut_->bram_s1_address = 0U;
+        dut_->bram_s1_read = 0U;
+        dut_->bram_s1_write = 0U;
+        dut_->bram_s1_writedata = 0U;
+        dut_->bram_s1_byteenable = 0U;
     }
 
-    void avmm_write_word_raw(uint32_t space, uint32_t word_addr, uint32_t wdata, uint8_t be) {
+    void avmm_write_word_raw(Space space, std::uint32_t word_addr, std::uint32_t wdata,
+                             std::uint8_t be) {
         step_until_hps_low();
         idle_hps_buses();
 
         switch (space) {
-            case SPACE_BRAM:
-                dut_->bram_s1_address    = word_addr & 0x1FFFFu;
-                dut_->bram_s1_writedata  = wdata;
-                dut_->bram_s1_byteenable = be;
-                dut_->bram_s1_write      = 1;
-                break;
-            case SPACE_MBOX:
-                dut_->mbox_address    = static_cast<uint8_t>(word_addr & 0xFFu);
-                dut_->mbox_writedata  = wdata;
-                dut_->mbox_byteenable = be;
-                dut_->mbox_write      = 1;
-                break;
-            case SPACE_BRINGUP:
-                dut_->bu_address    = static_cast<uint8_t>(word_addr & 0x3Fu);
-                dut_->bu_writedata  = wdata;
-                dut_->bu_byteenable = be;
-                dut_->bu_write      = 1;
-                break;
-            default:
-                return;
+        case Space::Bram:
+            dut_->bram_s1_address = word_addr & 0x1FFFFU;
+            dut_->bram_s1_writedata = wdata;
+            dut_->bram_s1_byteenable = be;
+            dut_->bram_s1_write = 1U;
+            break;
+        case Space::Mbox:
+            dut_->mbox_address = static_cast<std::uint8_t>(word_addr & 0xFFU);
+            dut_->mbox_writedata = wdata;
+            dut_->mbox_byteenable = be;
+            dut_->mbox_write = 1U;
+            break;
+        case Space::Bringup:
+            dut_->bu_address = static_cast<std::uint8_t>(word_addr & 0x3FU);
+            dut_->bu_writedata = wdata;
+            dut_->bu_byteenable = be;
+            dut_->bu_write = 1U;
+            break;
         }
 
         eval_and_dump();
@@ -571,16 +651,16 @@ private:
     }
 
     void step_until_hps_low() {
-        while (dut_->clk_hps != 0u) {
+        while (dut_->clk_hps != 0U) {
             step_next_edge();
         }
     }
 
     void step_until_hps_posedge() {
         while (true) {
-            const bool was_low = (dut_->clk_hps == 0u);
+            const bool was_low = (dut_->clk_hps == 0U);
             step_next_edge();
-            if (was_low && dut_->clk_hps == 1u) {
+            if (was_low && dut_->clk_hps == 1U) {
                 break;
             }
         }
@@ -597,7 +677,7 @@ private:
     }
 
     void check_irq_delivery() {
-        if (irq_available_ && irq_enabled_ && dut_->mailbox_hps_irq != 0u) {
+        if (irq_available_ && irq_enabled_ && dut_->mailbox_hps_irq != 0U) {
             ++irq_count_;
             irq_enabled_ = false;
         }
@@ -606,117 +686,120 @@ private:
     // ------------------------------------------------------------------
     // UART serial bridge state machines (8N1, LSB-first, idle high)
     // ------------------------------------------------------------------
-    enum class UartLineState : uint8_t { Idle, Start, Data, Stop };
+    enum class UartLineState : std::uint8_t { Idle, Start, Data, Stop };
 
     void reset_uart_bridge() {
         uart_rx_from_dut_state_ = UartLineState::Idle;
-        uart_rx_from_dut_cnt_   = 0u;
-        uart_rx_from_dut_bit_   = 0u;
-        uart_rx_from_dut_byte_  = 0u;
+        uart_rx_from_dut_cnt_ = 0U;
+        uart_rx_from_dut_bit_ = 0U;
+        uart_rx_from_dut_byte_ = 0U;
         uart_tx_buf_.clear();
 
         uart_tx_to_dut_state_ = UartLineState::Idle;
-        uart_tx_to_dut_cnt_   = 0u;
-        uart_tx_to_dut_bit_   = 0u;
-        uart_tx_to_dut_byte_  = 0u;
+        uart_tx_to_dut_cnt_ = 0U;
+        uart_tx_to_dut_bit_ = 0U;
+        uart_tx_to_dut_byte_ = 0U;
         uart_rx_queue_.clear();
     }
 
     void tick_uart_on_core_posedge() {
         // 1) Decode bytes transmitted by DUT on `dut_->uart_tx`.
-        const bool tx_pin = (dut_->uart_tx != 0u);
-        if (dut_->base_reset) {
+        const bool tx_pin = (dut_->uart_tx != 0U);
+        if (dut_->base_reset != 0U) {
             uart_rx_from_dut_state_ = UartLineState::Idle;
-            uart_rx_from_dut_cnt_   = 0u;
+            uart_rx_from_dut_cnt_ = 0U;
         } else {
             switch (uart_rx_from_dut_state_) {
-                case UartLineState::Idle:
+            case UartLineState::Idle:
+                if (!tx_pin) {
+                    uart_rx_from_dut_state_ = UartLineState::Start;
+                    uart_rx_from_dut_cnt_ = std::max<std::uint32_t>(1U, uart_clocks_per_bit_ / 2U);
+                }
+                break;
+            case UartLineState::Start:
+                if (--uart_rx_from_dut_cnt_ == 0U) {
                     if (!tx_pin) {
-                        uart_rx_from_dut_state_ = UartLineState::Start;
-                        uart_rx_from_dut_cnt_   = std::max<uint32_t>(1u, uart_clocks_per_bit_ / 2u);
-                    }
-                    break;
-                case UartLineState::Start:
-                    if (--uart_rx_from_dut_cnt_ == 0u) {
-                        if (!tx_pin) {
-                            uart_rx_from_dut_byte_  = 0u;
-                            uart_rx_from_dut_bit_   = 0u;
-                            uart_rx_from_dut_cnt_   = uart_clocks_per_bit_;
-                            uart_rx_from_dut_state_ = UartLineState::Data;
-                        } else {
-                            uart_rx_from_dut_state_ = UartLineState::Idle;
-                        }
-                    }
-                    break;
-                case UartLineState::Data:
-                    if (--uart_rx_from_dut_cnt_ == 0u) {
-                        if (tx_pin) {
-                            uart_rx_from_dut_byte_ |= static_cast<uint8_t>(1u << uart_rx_from_dut_bit_);
-                        }
-                        ++uart_rx_from_dut_bit_;
+                        uart_rx_from_dut_byte_ = 0U;
+                        uart_rx_from_dut_bit_ = 0U;
                         uart_rx_from_dut_cnt_ = uart_clocks_per_bit_;
-                        if (uart_rx_from_dut_bit_ == 8u) {
-                            uart_rx_from_dut_state_ = UartLineState::Stop;
-                        }
-                    }
-                    break;
-                case UartLineState::Stop:
-                    if (--uart_rx_from_dut_cnt_ == 0u) {
-                        if (tx_pin) {
-                            uart_tx_buf_.push_back(uart_rx_from_dut_byte_);
-                        }
+                        uart_rx_from_dut_state_ = UartLineState::Data;
+                    } else {
                         uart_rx_from_dut_state_ = UartLineState::Idle;
                     }
-                    break;
+                }
+                break;
+            case UartLineState::Data:
+                if (--uart_rx_from_dut_cnt_ == 0U) {
+                    if (tx_pin) {
+                        uart_rx_from_dut_byte_ |=
+                            static_cast<std::uint8_t>(1U << uart_rx_from_dut_bit_);
+                    }
+                    ++uart_rx_from_dut_bit_;
+                    uart_rx_from_dut_cnt_ = uart_clocks_per_bit_;
+                    if (uart_rx_from_dut_bit_ == 8U) {
+                        uart_rx_from_dut_state_ = UartLineState::Stop;
+                    }
+                }
+                break;
+            case UartLineState::Stop:
+                if (--uart_rx_from_dut_cnt_ == 0U) {
+                    if (tx_pin) {
+                        uart_tx_buf_.push_back(uart_rx_from_dut_byte_);
+                    }
+                    uart_rx_from_dut_state_ = UartLineState::Idle;
+                }
+                break;
             }
         }
 
         // 2) Drive host-queued RX bytes onto `dut_->uart_rx`.
-        uint8_t desired_rx = dut_->uart_rx;
-        if (dut_->base_reset) {
+        std::uint8_t desired_rx = dut_->uart_rx;
+        if (dut_->base_reset != 0U) {
             uart_tx_to_dut_state_ = UartLineState::Idle;
-            uart_tx_to_dut_cnt_   = 0u;
-            desired_rx            = 1u;
+            uart_tx_to_dut_cnt_ = 0U;
+            desired_rx = 1U;
         } else {
             switch (uart_tx_to_dut_state_) {
-                case UartLineState::Idle:
-                    desired_rx = 1u;
-                    if (!uart_rx_queue_.empty()) {
-                        uart_tx_to_dut_byte_  = uart_rx_queue_.front();
-                        uart_rx_queue_.pop_front();
-                        uart_tx_to_dut_bit_   = 0u;
-                        uart_tx_to_dut_cnt_   = uart_clocks_per_bit_;
-                        uart_tx_to_dut_state_ = UartLineState::Start;
-                        desired_rx            = 0u;
+            case UartLineState::Idle:
+                desired_rx = 1U;
+                if (!uart_rx_queue_.empty()) {
+                    uart_tx_to_dut_byte_ = uart_rx_queue_.front();
+                    uart_rx_queue_.pop_front();
+                    uart_tx_to_dut_bit_ = 0U;
+                    uart_tx_to_dut_cnt_ = uart_clocks_per_bit_;
+                    uart_tx_to_dut_state_ = UartLineState::Start;
+                    desired_rx = 0U;
+                }
+                break;
+            case UartLineState::Start:
+                if (--uart_tx_to_dut_cnt_ == 0U) {
+                    desired_rx = static_cast<std::uint8_t>(uart_tx_to_dut_byte_ & 1U);
+                    uart_tx_to_dut_bit_ = 0U;
+                    uart_tx_to_dut_cnt_ = uart_clocks_per_bit_;
+                    uart_tx_to_dut_state_ = UartLineState::Data;
+                }
+                break;
+            case UartLineState::Data:
+                if (--uart_tx_to_dut_cnt_ == 0U) {
+                    ++uart_tx_to_dut_bit_;
+                    uart_tx_to_dut_cnt_ = uart_clocks_per_bit_;
+                    if (uart_tx_to_dut_bit_ == 8U) {
+                        desired_rx = 1U;
+                        uart_tx_to_dut_state_ = UartLineState::Stop;
+                    } else {
+                        desired_rx = static_cast<std::uint8_t>(
+                            (static_cast<std::uint32_t>(uart_tx_to_dut_byte_) >>
+                             uart_tx_to_dut_bit_) &
+                            1U);
                     }
-                    break;
-                case UartLineState::Start:
-                    if (--uart_tx_to_dut_cnt_ == 0u) {
-                        desired_rx            = static_cast<uint8_t>((uart_tx_to_dut_byte_ >> 0u) & 1u);
-                        uart_tx_to_dut_bit_   = 0u;
-                        uart_tx_to_dut_cnt_   = uart_clocks_per_bit_;
-                        uart_tx_to_dut_state_ = UartLineState::Data;
-                    }
-                    break;
-                case UartLineState::Data:
-                    if (--uart_tx_to_dut_cnt_ == 0u) {
-                        ++uart_tx_to_dut_bit_;
-                        uart_tx_to_dut_cnt_ = uart_clocks_per_bit_;
-                        if (uart_tx_to_dut_bit_ == 8u) {
-                            desired_rx            = 1u;
-                            uart_tx_to_dut_state_ = UartLineState::Stop;
-                        } else {
-                            desired_rx = static_cast<uint8_t>(
-                                (uart_tx_to_dut_byte_ >> uart_tx_to_dut_bit_) & 1u);
-                        }
-                    }
-                    break;
-                case UartLineState::Stop:
-                    if (--uart_tx_to_dut_cnt_ == 0u) {
-                        desired_rx            = 1u;
-                        uart_tx_to_dut_state_ = UartLineState::Idle;
-                    }
-                    break;
+                }
+                break;
+            case UartLineState::Stop:
+                if (--uart_tx_to_dut_cnt_ == 0U) {
+                    desired_rx = 1U;
+                    uart_tx_to_dut_state_ = UartLineState::Idle;
+                }
+                break;
             }
         }
 
@@ -727,332 +810,373 @@ private:
     }
 
     SimOptions opts_;
-    std::vector<uint8_t> bootloader_;
+    std::vector<std::uint8_t> bootloader_;
     bool has_bootloader_ = false;
 
-    uint64_t core_low_ps_       = 10000ULL;
-    uint64_t core_high_ps_      = 10000ULL;
-    uint64_t now_ps_            = 0ULL;
-    uint64_t next_hps_edge_ps_  = kHpsHalfPeriodPs;
-    uint64_t next_core_edge_ps_ = kDefaultCorePhasePs;
+    std::uint64_t core_low_ps_ = 10000ULL;
+    std::uint64_t core_high_ps_ = 10000ULL;
+    std::uint64_t now_ps_ = 0ULL;
+    std::uint64_t next_hps_edge_ps_ = kHpsHalfPeriodPs;
+    std::uint64_t next_core_edge_ps_ = kDefaultCorePhasePs;
 
-    bool     irq_available_ = true;
-    bool     irq_enabled_   = false;
-    uint32_t irq_count_     = 0u;
+    bool irq_available_ = true;
+    bool irq_enabled_ = false;
+    std::uint32_t irq_count_ = 0U;
 
-    uint32_t            uart_clocks_per_bit_    = 432u;
-    UartLineState       uart_rx_from_dut_state_ = UartLineState::Idle;
-    uint32_t            uart_rx_from_dut_cnt_   = 0u;
-    uint8_t             uart_rx_from_dut_bit_   = 0u;
-    uint8_t             uart_rx_from_dut_byte_  = 0u;
-    std::deque<uint8_t> uart_tx_buf_;
+    std::uint32_t uart_clocks_per_bit_ = 432U;
+    UartLineState uart_rx_from_dut_state_ = UartLineState::Idle;
+    std::uint32_t uart_rx_from_dut_cnt_ = 0U;
+    std::uint8_t uart_rx_from_dut_bit_ = 0U;
+    std::uint8_t uart_rx_from_dut_byte_ = 0U;
+    std::deque<std::uint8_t> uart_tx_buf_;
 
-    UartLineState       uart_tx_to_dut_state_ = UartLineState::Idle;
-    uint32_t            uart_tx_to_dut_cnt_   = 0u;
-    uint8_t             uart_tx_to_dut_bit_   = 0u;
-    uint8_t             uart_tx_to_dut_byte_  = 0u;
-    std::deque<uint8_t> uart_rx_queue_;
+    UartLineState uart_tx_to_dut_state_ = UartLineState::Idle;
+    std::uint32_t uart_tx_to_dut_cnt_ = 0U;
+    std::uint8_t uart_tx_to_dut_bit_ = 0U;
+    std::uint8_t uart_tx_to_dut_byte_ = 0U;
+    std::deque<std::uint8_t> uart_rx_queue_;
 
-    std::unique_ptr<VerilatedContext>       contextp_;
+    std::unique_ptr<VerilatedContext> contextp_;
     std::unique_ptr<Vingrid_fabric_sim_top> dut_;
 #if VM_TRACE
-    std::unique_ptr<VerilatedVcdC>          tfp_;
+    std::unique_ptr<VerilatedVcdC> tfp_;
 #endif
 };
 
 bool handle_client(int client_fd, FabricSimulator& sim, bool& shutdown_requested) {
-    while (!g_stop_requested) {
-        uint8_t hdr_buf[kRequestHeaderBytes];
+    while (!stop_requested()) {
+        RequestBuffer hdr_buf{};
         bool clean_eof = false;
-        if (!read_exact(client_fd, hdr_buf, kRequestHeaderBytes, &clean_eof)) {
+        if (!read_exact(client_fd, hdr_buf, &clean_eof)) {
             return clean_eof;
         }
 
         const RequestHeader req = decode_request(hdr_buf);
-        ResponseHeader resp;
-        resp.magic    = kProtocolMagic;
-        resp.status   = STATUS_OK;
-        resp.reserved = 0u;
-        resp.data_len = 0u;
-        resp.extra    = 0u;
-        resp.value    = 0ULL;
+        ResponseHeader resp{};
+        resp.magic = kProtocolMagic;
+        resp.status = Status::Ok;
 
         if (req.magic != kProtocolMagic || req.version != kProtocolVersion) {
-            resp.status = STATUS_INVALID_ARG;
-            send_response(client_fd, resp);
+            resp.status = Status::InvalidArg;
+            (void)send_response(client_fd, resp);
             return false;
         }
 
-        std::vector<uint8_t> req_payload;
-        if (opcode_has_request_payload(req.opcode)) {
-            if (req.width_or_len > kMaxPayloadBytes) {
-                resp.status = STATUS_OUT_OF_BOUNDS;
-                send_response(client_fd, resp);
+        const std::optional<Opcode> opcode = parse_opcode(req.opcode);
+        if (!opcode.has_value()) {
+            resp.status = Status::InvalidArg;
+            if (!send_response(client_fd, resp)) {
                 return false;
             }
-            if (req.width_or_len > 0u) {
+            continue;
+        }
+
+        std::vector<std::uint8_t> req_payload;
+        if (opcode_has_request_payload(*opcode)) {
+            if (req.width_or_len > kMaxPayloadBytes) {
+                resp.status = Status::OutOfBounds;
+                (void)send_response(client_fd, resp);
+                return false;
+            }
+            if (req.width_or_len > 0U) {
                 req_payload.resize(req.width_or_len);
-                if (!read_exact(client_fd, req_payload.data(), req.width_or_len, nullptr)) {
+                if (!read_exact(client_fd, req_payload)) {
                     return false;
                 }
             }
         }
 
-        std::vector<uint8_t> resp_payload;
+        std::vector<std::uint8_t> resp_payload;
 
-        switch (req.opcode) {
-            case OP_PING:
-                resp.value = sim.sim_time_ns();
-                resp.extra = sim.irq_available() ? 1u : 0u;
-                break;
+        switch (*opcode) {
+        case Opcode::Ping:
+            resp.value = sim.sim_time_ns();
+            resp.extra = sim.irq_available() ? 1U : 0U;
+            break;
 
-            case OP_READ: {
-                uint64_t val = 0ULL;
-                resp.status = sim.avmm_read(req.space, req.width_or_len, req.arg0, val);
-                resp.value  = val;
-                break;
-            }
-
-            case OP_WRITE:
-                resp.status = sim.avmm_write(req.space, req.width_or_len, req.arg0, req.arg1);
-                break;
-
-            case OP_STEP_NS:
-                sim.step_ns(req.arg0);
-                resp.value = sim.sim_time_ns();
-                break;
-
-            case OP_GET_TIME_NS:
-                resp.value = sim.sim_time_ns();
-                break;
-
-            case OP_IRQ_OPEN:
-            case OP_IRQ_INFO:
-                resp.value = static_cast<uint64_t>(sim.irq_count());
-                resp.extra = sim.irq_available() ? 1u : 0u;
-                break;
-
-            case OP_IRQ_SET_ENABLE:
-                if (req.space != 0u && req.space != 1u) {
-                    resp.status = STATUS_INVALID_ARG;
-                } else {
-                    resp.status = sim.irq_set_enable(req.space == 1u);
-                    resp.value  = static_cast<uint64_t>(sim.irq_count());
-                    resp.extra  = sim.irq_available() ? 1u : 0u;
-                }
-                break;
-
-            case OP_IRQ_WAIT: {
-                uint32_t new_count = 0u;
-                resp.status = sim.irq_wait(static_cast<uint32_t>(req.arg0), req.arg1, new_count);
-                resp.value  = static_cast<uint64_t>(new_count);
-                resp.extra  = sim.irq_available() ? 1u : 0u;
-                break;
-            }
-
-            case OP_SET_IRQ_AVAILABLE:
-                if (req.space != 0u && req.space != 1u) {
-                    resp.status = STATUS_INVALID_ARG;
-                } else {
-                    sim.set_irq_available(req.space == 1u);
-                    resp.value = static_cast<uint64_t>(sim.irq_count());
-                    resp.extra = sim.irq_available() ? 1u : 0u;
-                }
-                break;
-
-            case OP_RESET:
-                if (req.space != 0u && req.space != 1u) {
-                    resp.status = STATUS_INVALID_ARG;
-                } else if (req.space == 1u && !sim.has_bootloader()) {
-                    resp.status = STATUS_INVALID_ARG;
-                } else {
-                    sim.hard_reset(req.space == 1u);
-                    resp.value = sim.sim_time_ns();
-                }
-                break;
-
-            case OP_LOAD_BRAM: {
-                const uint64_t ram_size = static_cast<uint64_t>(INGRID_RAM_SIZE);
-                if (req.arg0 > ram_size ||
-                    (ram_size - req.arg0) < static_cast<uint64_t>(req.width_or_len)) {
-                    resp.status = STATUS_OUT_OF_BOUNDS;
-                } else {
-                    if (!req_payload.empty()) {
-                        sim.load_bram_bytes(req.arg0, req_payload.data(), req_payload.size());
-                    }
-                    resp.value = static_cast<uint64_t>(req_payload.size());
-                }
-                break;
-            }
-
-            case OP_UART_TAKE_TX: {
-                uint32_t remaining = 0u;
-                resp_payload  = sim.uart_take_tx(req.width_or_len, remaining);
-                resp.data_len = static_cast<uint32_t>(resp_payload.size());
-                resp.extra    = remaining;
-                resp.value    = static_cast<uint64_t>(resp_payload.size());
-                break;
-            }
-
-            case OP_UART_PUSH_RX:
-                if (req_payload.size() > kMaxUartPushBytes) {
-                    resp.status = STATUS_OUT_OF_BOUNDS;
-                } else {
-                    resp.value = sim.uart_push_rx(req_payload.data(), req_payload.size());
-                }
-                break;
-
-            case OP_DBG_READ_REG:
-                if (req.space >= 32u) {
-                    resp.status = STATUS_INVALID_ARG;
-                } else {
-                    resp.value = sim.dbg_read_reg(req.space);
-                }
-                break;
-
-            case OP_SHUTDOWN:
-                resp.value = sim.sim_time_ns();
-                send_response(client_fd, resp);
-                shutdown_requested = true;
-                return true;
-
-            default:
-                resp.status = STATUS_INVALID_ARG;
-                break;
+        case Opcode::Read: {
+            std::uint64_t val = 0ULL;
+            resp.status = sim.avmm_read(req.space, req.width_or_len, req.arg0, val);
+            resp.value = val;
+            break;
         }
 
-        const uint8_t* payload_ptr = resp_payload.empty() ? nullptr : resp_payload.data();
-        if (!send_response(client_fd, resp, payload_ptr)) {
+        case Opcode::Write:
+            resp.status = sim.avmm_write(req.space, req.width_or_len, req.arg0, req.arg1);
+            break;
+
+        case Opcode::StepNs:
+            sim.step_ns(req.arg0);
+            resp.value = sim.sim_time_ns();
+            break;
+
+        case Opcode::GetTimeNs:
+            resp.value = sim.sim_time_ns();
+            break;
+
+        case Opcode::IrqOpen:
+        case Opcode::IrqInfo:
+            resp.value = static_cast<std::uint64_t>(sim.irq_count());
+            resp.extra = sim.irq_available() ? 1U : 0U;
+            break;
+
+        case Opcode::IrqSetEnable:
+            if (req.space != 0U && req.space != 1U) {
+                resp.status = Status::InvalidArg;
+            } else {
+                resp.status = sim.irq_set_enable(req.space == 1U);
+                resp.value = static_cast<std::uint64_t>(sim.irq_count());
+                resp.extra = sim.irq_available() ? 1U : 0U;
+            }
+            break;
+
+        case Opcode::IrqWait: {
+            std::uint32_t new_count = 0U;
+            resp.status = sim.irq_wait(static_cast<std::uint32_t>(req.arg0), req.arg1, new_count);
+            resp.value = static_cast<std::uint64_t>(new_count);
+            resp.extra = sim.irq_available() ? 1U : 0U;
+            break;
+        }
+
+        case Opcode::SetIrqAvailable:
+            if (req.space != 0U && req.space != 1U) {
+                resp.status = Status::InvalidArg;
+            } else {
+                sim.set_irq_available(req.space == 1U);
+                resp.value = static_cast<std::uint64_t>(sim.irq_count());
+                resp.extra = sim.irq_available() ? 1U : 0U;
+            }
+            break;
+
+        case Opcode::Reset:
+            if ((req.space != 0U && req.space != 1U) ||
+                (req.space == 1U && !sim.has_bootloader())) {
+                resp.status = Status::InvalidArg;
+            } else {
+                sim.hard_reset(req.space == 1U);
+                resp.value = sim.sim_time_ns();
+            }
+            break;
+
+        case Opcode::LoadBram: {
+            const auto ram_size = static_cast<std::uint64_t>(INGRID_RAM_SIZE);
+            if (req.arg0 > ram_size ||
+                (ram_size - req.arg0) < static_cast<std::uint64_t>(req.width_or_len)) {
+                resp.status = Status::OutOfBounds;
+            } else {
+                if (!req_payload.empty()) {
+                    sim.load_bram_bytes(req.arg0, req_payload);
+                }
+                resp.value = static_cast<std::uint64_t>(req_payload.size());
+            }
+            break;
+        }
+
+        case Opcode::UartTakeTx: {
+            std::uint32_t remaining = 0U;
+            resp_payload = sim.uart_take_tx(req.width_or_len, remaining);
+            resp.data_len = static_cast<std::uint32_t>(resp_payload.size());
+            resp.extra = remaining;
+            resp.value = static_cast<std::uint64_t>(resp_payload.size());
+            break;
+        }
+
+        case Opcode::UartPushRx:
+            if (req_payload.size() > kMaxUartPushBytes) {
+                resp.status = Status::OutOfBounds;
+            } else {
+                resp.value = sim.uart_push_rx(req_payload);
+            }
+            break;
+
+        case Opcode::DbgReadReg:
+            if (req.space >= 32U) {
+                resp.status = Status::InvalidArg;
+            } else {
+                resp.value = sim.dbg_read_reg(req.space);
+            }
+            break;
+
+        case Opcode::Shutdown:
+            resp.value = sim.sim_time_ns();
+            (void)send_response(client_fd, resp);
+            shutdown_requested = true;
+            return true;
+        }
+
+        if (!send_response(client_fd, resp, resp_payload)) {
             return false;
         }
     }
     return true;
 }
 
-void print_usage(const char* argv0) {
-    std::cerr << "Usage: " << argv0 << " --socket <PATH> [options]\n"
-              << "Options:\n"
-              << "  --socket <PATH>          Unix domain socket path (required)\n"
-              << "  --bootloader <BIN_PATH>  Preload raw binary into BRAM at offset 0\n"
-              << "  --core-hz <HZ>           Core clock frequency in Hz (default: "
-              << static_cast<unsigned long long>(INGRID_CORE_CLOCK_HZ) << ")\n"
-              << "  --core-phase-ps <PS>     Core clock phase offset in ps (default: "
-              << static_cast<unsigned long long>(kDefaultCorePhasePs) << ")\n"
-              << "  --trace <VCD_PATH>       Dump VCD waveform (requires VM_TRACE build)\n"
-              << "  -h, --help               Show this help\n";
+void print_usage(std::string_view argv0) {
+    fmt::print(stderr,
+               "Usage: {} --socket <PATH> [options]\n"
+               "Options:\n"
+               "  --socket <PATH>          Unix domain socket path (required)\n"
+               "  --bootloader <BIN_PATH>  Preload raw binary into BRAM at offset 0\n"
+               "  --core-hz <HZ>           Core clock frequency in Hz (default: {})\n"
+               "  --core-phase-ps <PS>     Core clock phase offset in ps (default: {})\n"
+               "  --trace <VCD_PATH>       Dump VCD waveform (requires VM_TRACE build)\n"
+               "  -h, --help               Show this help\n",
+               argv0, static_cast<std::uint64_t>(INGRID_CORE_CLOCK_HZ), kDefaultCorePhasePs);
 }
 
-bool parse_u64(const char* text, uint64_t& out) {
-    if (text == nullptr || text[0] == '\0' || text[0] == '-') {
-        return false;
+[[nodiscard]] std::optional<std::uint64_t> parse_u64(std::string_view text) noexcept {
+    if (text.empty()) {
+        return std::nullopt;
     }
-    char* end = nullptr;
-    errno = 0;
-    const unsigned long long v = std::strtoull(text, &end, 0);
-    if (errno != 0 || end == text || *end != '\0') {
-        return false;
+    int base = 10;
+    if (text.starts_with("0x") || text.starts_with("0X")) {
+        base = 16;
+        text.remove_prefix(2U);
+        if (text.empty()) {
+            return std::nullopt;
+        }
     }
-    out = static_cast<uint64_t>(v);
-    return true;
+    std::uint64_t value = 0ULL;
+    const char* const begin = text.data();
+    const char* const end = std::next(begin, static_cast<std::ptrdiff_t>(text.size()));
+    const auto [ptr, ec] = std::from_chars(begin, end, value, base);
+    if (ec != std::errc{} || ptr != end) {
+        return std::nullopt;
+    }
+    return value;
 }
 
-struct SocketCleanup {
-    int fd = -1;
-    std::string path;
-    bool bound = false;
+class SocketCleanup {
+public:
+    SocketCleanup() = default;
 
     ~SocketCleanup() {
-        if (fd >= 0) {
-            ::close(fd);
+        if (fd_ >= 0) {
+            ::close(fd_);
         }
-        if (bound && !path.empty()) {
-            ::unlink(path.c_str());
+        if (bound_ && !path_.empty()) {
+            ::unlink(path_.c_str());
         }
     }
+
+    SocketCleanup(const SocketCleanup&) = delete;
+    SocketCleanup& operator=(const SocketCleanup&) = delete;
+    SocketCleanup(SocketCleanup&&) = delete;
+    SocketCleanup& operator=(SocketCleanup&&) = delete;
+
+    [[nodiscard]] int fd() const noexcept { return fd_; }
+
+    void set_fd(int new_fd) noexcept { fd_ = new_fd; }
+
+    void set_path(std::string new_path) { path_ = std::move(new_path); }
+
+    void mark_bound() noexcept { bound_ = true; }
+
+private:
+    int fd_ = -1;
+    std::string path_;
+    bool bound_ = false;
 };
 
-}  // namespace
+} // namespace
 
 int main(int argc, char** argv) {
+    const std::span<char*> args(argv, static_cast<std::size_t>(std::max(argc, 0)));
+    const std::string_view program_name = args.empty() ? "ingrid_fabric_sim" : args.front();
+
     SimOptions opts;
 
-    for (int i = 1; i < argc; ++i) {
-        const std::string arg = argv[i];
-        auto need_val = [&](const char* flag) -> const char* {
-            if (i + 1 >= argc) {
-                std::cerr << "error: missing argument for " << flag << "\n";
-                return nullptr;
+    auto arg_it = args.empty() ? args.end() : std::next(args.begin());
+    while (arg_it != args.end()) {
+        const std::string_view arg = *arg_it;
+        ++arg_it;
+        auto need_val = [&](std::string_view flag) -> std::optional<std::string_view> {
+            if (arg_it == args.end()) {
+                fmt::print(stderr, "error: missing argument for {}\n", flag);
+                return std::nullopt;
             }
-            return argv[++i];
+            const std::string_view val = *arg_it;
+            ++arg_it;
+            return val;
         };
 
         if (arg == "-h" || arg == "--help") {
-            print_usage(argv[0]);
+            print_usage(program_name);
             return 0;
-        } else if (arg == "--socket") {
-            const char* v = need_val("--socket");
-            if (!v) return 2;
-            opts.socket_path = v;
+        }
+        if (arg == "--socket") {
+            const auto val = need_val("--socket");
+            if (!val.has_value()) {
+                return 2;
+            }
+            opts.socket_path = std::string{*val};
         } else if (arg == "--bootloader") {
-            const char* v = need_val("--bootloader");
-            if (!v) return 2;
-            opts.bootloader_path = v;
+            const auto val = need_val("--bootloader");
+            if (!val.has_value()) {
+                return 2;
+            }
+            opts.bootloader_path = std::filesystem::path{*val};
         } else if (arg == "--core-hz") {
-            const char* v = need_val("--core-hz");
-            if (!v || !parse_u64(v, opts.core_hz) ||
-                opts.core_hz == 0ULL || opts.core_hz > 500000000000ULL) {
-                std::cerr << "error: invalid --core-hz value\n";
+            const auto val = need_val("--core-hz");
+            const auto parsed = val.has_value() ? parse_u64(*val) : std::nullopt;
+            if (!parsed.has_value() || *parsed == 0ULL || *parsed > kMaxCoreHz) {
+                fmt::print(stderr, "error: invalid --core-hz value\n");
                 return 2;
             }
+            opts.core_hz = *parsed;
         } else if (arg == "--core-phase-ps") {
-            const char* v = need_val("--core-phase-ps");
-            if (!v || !parse_u64(v, opts.core_phase_ps)) {
-                std::cerr << "error: invalid --core-phase-ps value\n";
+            const auto val = need_val("--core-phase-ps");
+            const auto parsed = val.has_value() ? parse_u64(*val) : std::nullopt;
+            if (!parsed.has_value()) {
+                fmt::print(stderr, "error: invalid --core-phase-ps value\n");
                 return 2;
             }
+            opts.core_phase_ps = *parsed;
         } else if (arg == "--trace") {
-            const char* v = need_val("--trace");
-            if (!v) return 2;
-            opts.trace_path = v;
+            const auto val = need_val("--trace");
+            if (!val.has_value()) {
+                return 2;
+            }
+            opts.trace_path = std::string{*val};
         } else {
-            std::cerr << "error: unknown option: " << arg << "\n";
-            print_usage(argv[0]);
+            fmt::print(stderr, "error: unknown option: {}\n", arg);
+            print_usage(program_name);
             return 2;
         }
     }
 
     if (opts.socket_path.empty()) {
-        std::cerr << "error: --socket <PATH> is required\n";
-        print_usage(argv[0]);
+        fmt::print(stderr, "error: --socket <PATH> is required\n");
+        print_usage(program_name);
         return 2;
     }
 
 #if !VM_TRACE
     if (!opts.trace_path.empty()) {
-        std::cerr << "error: --trace requested but simulator was compiled without VM_TRACE\n";
+        fmt::print(stderr,
+                   "error: --trace requested but simulator was compiled without VM_TRACE\n");
         return 2;
     }
 #endif
 
-    std::vector<uint8_t> bootloader;
+    std::vector<std::uint8_t> bootloader;
     const bool has_bootloader = !opts.bootloader_path.empty();
     if (has_bootloader) {
         std::string err;
         if (!load_binary_file(opts.bootloader_path, bootloader, err)) {
-            std::cerr << "error: " << err << "\n";
+            fmt::print(stderr, "error: {}\n", err);
             return 1;
         }
     }
 
-    sockaddr_un addr {};
+    sockaddr_un addr{};
     if (opts.socket_path.size() >= sizeof(addr.sun_path)) {
-        std::cerr << "error: socket path too long (max " << (sizeof(addr.sun_path) - 1u)
-                  << " bytes): " << opts.socket_path << "\n";
+        fmt::print(stderr, "error: socket path too long (max {} bytes): {}\n",
+                   sizeof(addr.sun_path) - 1U, opts.socket_path);
         return 2;
     }
 
-    std::signal(SIGPIPE, SIG_IGN);
-    struct sigaction sa {};
+    struct sigaction sa{};
     sa.sa_handler = handle_signal;
     sigemptyset(&sa.sa_mask);
     sa.sa_flags = 0;
@@ -1064,56 +1188,59 @@ int main(int argc, char** argv) {
     FabricSimulator sim(opts, std::move(bootloader), has_bootloader);
 
     SocketCleanup sock;
-    sock.path = opts.socket_path;
-    sock.fd   = ::socket(AF_UNIX, SOCK_STREAM, 0);
-    if (sock.fd < 0) {
-        std::cerr << "error: socket(AF_UNIX) failed: " << std::strerror(errno) << "\n";
+    sock.set_path(opts.socket_path);
+    sock.set_fd(::socket(AF_UNIX, SOCK_STREAM, 0));
+    if (sock.fd() < 0) {
+        fmt::print(stderr, "error: socket(AF_UNIX) failed: {}\n", errno_message(errno));
         return 1;
     }
 
     ::unlink(opts.socket_path.c_str());
     addr.sun_family = AF_UNIX;
-    std::memcpy(addr.sun_path, opts.socket_path.c_str(), opts.socket_path.size() + 1u);
+    std::ranges::copy(opts.socket_path, std::begin(addr.sun_path));
 
-    if (::bind(sock.fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
-        std::cerr << "error: bind(" << opts.socket_path << ") failed: "
-                  << std::strerror(errno) << "\n";
+    if (::bind(sock.fd(), reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) < 0) {
+        fmt::print(stderr, "error: bind({}) failed: {}\n", opts.socket_path, errno_message(errno));
         return 1;
     }
-    sock.bound = true;
+    sock.mark_bound();
 
-    if (::listen(sock.fd, 16) < 0) {
-        std::cerr << "error: listen() failed: " << std::strerror(errno) << "\n";
+    if (::listen(sock.fd(), 16) < 0) {
+        fmt::print(stderr, "error: listen() failed: {}\n", errno_message(errno));
         return 1;
     }
 
     bool shutdown_requested = false;
-    while (!g_stop_requested && !shutdown_requested) {
-        pollfd pfd {};
-        pfd.fd     = sock.fd;
+    while (!stop_requested() && !shutdown_requested) {
+        pollfd pfd{};
+        pfd.fd = sock.fd();
         pfd.events = POLLIN;
 
         const int prc = ::poll(&pfd, 1, 100);
         if (prc < 0) {
-            if (errno == EINTR) continue;
-            std::cerr << "error: poll() failed: " << std::strerror(errno) << "\n";
+            if (errno == EINTR) {
+                continue;
+            }
+            fmt::print(stderr, "error: poll() failed: {}\n", errno_message(errno));
             return 1;
         }
         if (prc == 0) {
             continue;
         }
-        if ((pfd.revents & POLLIN) == 0) {
+        if ((static_cast<std::uint32_t>(pfd.revents) & static_cast<std::uint32_t>(POLLIN)) == 0U) {
             continue;
         }
 
-        const int client_fd = ::accept(sock.fd, nullptr, nullptr);
+        const int client_fd = ::accept(sock.fd(), nullptr, nullptr);
         if (client_fd < 0) {
-            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
-            std::cerr << "error: accept() failed: " << std::strerror(errno) << "\n";
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+                continue;
+            }
+            fmt::print(stderr, "error: accept() failed: {}\n", errno_message(errno));
             return 1;
         }
 
-        handle_client(client_fd, sim, shutdown_requested);
+        (void)handle_client(client_fd, sim, shutdown_requested);
         ::close(client_fd);
     }
 
