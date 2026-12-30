@@ -56,6 +56,16 @@ the default 50 MHz core clock, the derived divisor is `27` (432 clocks per bit,
 - Reset clears both FIFOs, sticky errors, `IRQ_ENABLE`, and returns TX idle
   high; a reset during an active frame drops queued bytes.
 
+The Spade implementation uses the shared `AvalonSlaveMM` reversed view of
+`src/avalon_mm.spade` locally while keeping the exported `no_mangle(all)` ports
+flat with the original `s_*` names, widths, and directions. The shared
+`read_accepted`/`write_accepted` predicates encode reset-gated,
+`waitrequestAllowance = 0` acceptance, while FIFO backpressure, read/write side
+effects, lane-0 semantics, register decode, and interrupt behavior remain local
+to UART. Its 8-byte register-grid decode uses the shared `register_grid_word`
+helper; that grid convention is UART/CLINT-specific and is not a universal
+Avalon-MM address requirement.
+
 ### Address map and generated constants
 
 The single source of truth is `build.py`'s `PlatformMapConfig`:

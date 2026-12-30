@@ -17,6 +17,11 @@
 // Reserved offsets read 0 and ignore writes. irq_timer is the unsigned
 // comparison (mtime >= mtimecmp) && !rst; irq_software is msip && !rst.
 
+use ingrid_spade::avalon_mm::{
+    AvalonMasterMM, AvalonSlaveMM, read_accepted, write_accepted,
+    register_grid_word, require_avalon_width,
+};
+
 fn merge_bytes(old: uint<64>, new: uint<64>, be: uint<8>) -> uint<64> {
     let mask: uint<64> =
         (if (be & 0x01u8) != 0u8 { 0x00000000000000FFu64 } else { 0u64 })
@@ -47,33 +52,50 @@ entity ingrid_clint(
     irq_software: inv bool,
     irq_timer: inv bool,
 ) {
-    let word_offset: uint<32> = s_address & 0xfffffff8u32;
+    require_avalon_width::<64, 8>();
+    // Keep the exported flat ports unchanged; this reversed bundle is local
+    // so the no_mangle(all) interface remains flat with the original names.
+    let bus: AvalonSlaveMM<64, 32> = inv AvalonMasterMM::<64, 32> {
+        address: s_address,
+        read: s_read,
+        write: s_write,
+        writedata: s_writedata,
+        byteenable: s_byteenable,
+        waitrequest: s_waitrequest,
+        readdata: s_readdata,
+        readdatavalid: s_readdatavalid,
+    };
+
+    let word_offset: uint<32> = register_grid_word(bus.address);
     let is_msip = word_offset == 0x00u32;
     let is_mtime = word_offset == 0x08u32;
     let is_mtimecmp = word_offset == 0x10u32;
-    let lane0_enabled = (s_byteenable & 0x01u8) != 0x00u8;
-    let any_lane_enabled = s_byteenable != 0x00u8;
+    let lane0_enabled = (bus.byteenable & 0x01u8) != 0x00u8;
+    let any_lane_enabled = bus.byteenable != 0x00u8;
 
-    let write_valid = s_write && !rst;
-    let read_valid = s_read && !rst;
+    // CLINT stalls only during reset; with waitrequestAllowance = 0 this
+    // gates command acceptance for both writes and reads.
+    let waitrequest_value = rst;
+    let write_valid = write_accepted(bus.write, waitrequest_value, rst);
+    let read_valid = read_accepted(bus.read, waitrequest_value, rst);
 
     reg(clk) msip_reg: bool reset(rst: false) =
         if write_valid && is_msip && lane0_enabled {
-            (s_writedata & 1u64) != 0u64
+            (bus.writedata & 1u64) != 0u64
         } else {
             msip_reg
         };
 
     reg(clk) mtime_reg: uint<64> reset(rst: 0u64) =
         if write_valid && is_mtime && any_lane_enabled {
-            merge_bytes(mtime_reg, s_writedata, s_byteenable)
+            merge_bytes(mtime_reg, bus.writedata, bus.byteenable)
         } else {
             trunc(mtime_reg + 1u64)
         };
 
     reg(clk) mtimecmp_reg: uint<64> reset(rst: 0xFFFFFFFFFFFFFFFFu64) =
         if write_valid && is_mtimecmp && any_lane_enabled {
-            merge_bytes(mtimecmp_reg, s_writedata, s_byteenable)
+            merge_bytes(mtimecmp_reg, bus.writedata, bus.byteenable)
         } else {
             mtimecmp_reg
         };
@@ -88,9 +110,9 @@ entity ingrid_clint(
         0u64
     };
 
-    set s_waitrequest = rst;
-    set s_readdatavalid = read_valid;
-    set s_readdata = if read_valid { read_value } else { 0u64 };
+    set bus.waitrequest = waitrequest_value;
+    set bus.readdatavalid = read_valid;
+    set bus.readdata = if read_valid { read_value } else { 0u64 };
     set irq_software = msip_reg && !rst;
     set irq_timer = (mtime_reg >= mtimecmp_reg) && !rst;
 }

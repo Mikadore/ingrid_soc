@@ -1,8 +1,35 @@
 # Avalon-MM Memory Unit and Bus Contract
 
-**Sources:** `src/memory_unit.spade`, `src/main.spade`, `src/common.spade`
+**Sources:** `src/avalon_mm.spade`, `src/memory_unit.spade`, `src/main.spade`, `src/common.spade`
 
-`ingrid_spade_memory` adapts the core's internal instruction-fetch and data-access ready/valid (`std::rv::Rv`) channels onto a single 64-bit, byte-addressed **Avalon-MM** master (`AvalonMasterMM<64, 32>`). It serializes all bus traffic to one outstanding transaction at a time, steers little-endian byte lanes, extracts and extends sub-word loads, and detects natural-alignment faults locally without emitting a bus command.
+`ingrid_spade_memory` adapts the core's internal instruction-fetch and data-access ready/valid (`std::rv::Rv`) channels onto a single 64-bit, byte-addressed **Avalon-MM** master. The master signal bundle `AvalonMasterMM<DWIDTH, AWIDTH>` lives in the shared `src/avalon_mm.spade` module; the adapter instantiates it with a 64-bit data width and 32-bit address width. It serializes all bus traffic to one outstanding transaction at a time, steers little-endian byte lanes, extracts and extends sub-word loads, and detects natural-alignment faults locally without emitting a bus command.
+
+## 0. Shared Avalon-MM Subset and Helpers (`src/avalon_mm.spade`)
+
+### What the types represent
+
+`AvalonMasterMM<DWIDTH, AWIDTH>` and its reversed view `AvalonSlaveMM<DWIDTH, AWIDTH>` describe only the project's current Avalon-MM subset:
+
+- **Single-beat, byte-enabled transfers** with explicit `readdatavalid`.
+- **`waitrequestAllowance = 0`**: with no waitrequest allowance cycles, a command transfers on the rising edge where its command signal is asserted, `waitrequest` is low, and reset is deasserted.
+- The eight signals `address`, `read`, `write`, `writedata`, `byteenable`, `waitrequest`, `readdata`, and `readdatavalid` for the current widths.
+
+The types **do not** model every Avalon-MM configuration. Burst signals, response codes, multiple outstanding transactions, and optional extension signals are outside this subset. Matching bundle widths and directions also does **not** prove two endpoints are compatible: address units, reset behavior, read/write latency, pending-transaction limits, byte-lane semantics, and register-grid conventions remain explicit endpoint and interconnect contracts.
+
+### Directions and reversed view
+
+- `AvalonMasterMM` is the master-facing bundle. From an endpoint receiving it (`ingrid_spade_memory`, the core wrapper seam, and the standalone adapter test top), `waitrequest`, `readdata`, and `readdatavalid` are inputs, while `address`, `read`, `write`, `writedata`, and `byteenable` are inverted outputs.
+- `AvalonSlaveMM` is the reversed view `inv AvalonMasterMM`. From a slave endpoint receiving it (`UART`, `CLINT`), `address`, `read`, `write`, `writedata`, and `byteenable` are inputs, while `waitrequest`, `readdata`, and `readdatavalid` are inverted outputs. The pinned compiler supports this alias cleanly; UART and CLINT construct the reversed bundle locally from their flat exported ports. Those generated HDL ports remain unchanged, including `s_*` names, widths, and directions.
+
+### Width and byte-lane relationship
+
+`DWIDTH` is the total data width in **bits**: `readdata`/`writedata` are `uint<DWIDTH>` and `byteenable` is `uint<DWIDTH / 8>`, with one byteenable bit per eight-bit byte lane. `DWIDTH` must be positive and divisible by eight. The pinned compiler does not support `where` clauses on struct declarations, so the shared `require_avalon_width<DWIDTH, BYTE_LANES>` guard uses quotient and product constraints (`BYTE_LANES = DWIDTH / 8` and `DWIDTH = BYTE_LANES * 8`, plus `DWIDTH > 0`) at each bundle-using endpoint to reject invalid widths at compile time.
+
+### Shared helpers and local responsibilities
+
+- `read_accepted` and `write_accepted` implement the reset-gated, `waitrequestAllowance = 0` command-acceptance predicates. Reset suppresses acceptance even if `waitrequest` is low. Command acceptance and read response arrival are separate events: `readdatavalid` may arrive on the acceptance edge or later, and a delayed response remains valid on its arrival edge even if a new command is stalled.
+- `register_grid_word` rounds a byte address to its containing 8-byte register-grid word. This is the convention used by the UART and CLINT register windows; it is not a universal Avalon-MM alignment rule for every endpoint or address unit.
+- UART keeps FIFO backpressure, read/write side effects, lane-0 behavior, register decode, and interrupts local. CLINT keeps timer update priority, byte-enabled writes, register decode, interrupts, and its local `merge_bytes` helper local (the byte merge has one consumer). The memory adapter keeps fetch/data arbitration, captured request stability, local alignment/fault checks, one-outstanding-command policy, response tagging, same-edge/delayed read handling, and response buffering local.
 
 ---
 
@@ -87,10 +114,11 @@ Memory faults are split cleanly across `src/main.spade` and `src/memory_unit.spa
 
 ## 4. Avalon-MM Protocol Contract and Reset Guarantees
 
-1. **`waitrequestAllowance = 0`:** a command transfers on the exact rising edge where `(avm_read || avm_write) && !avm_waitrequest && !rst`. While `avm_waitrequest == 1`, `avm_address`, `avm_read`, `avm_write`, `avm_writedata`, and `avm_byteenable` remain constant because they are driven from the registered `pending` struct and `state`.
-2. **Latency-0 and multi-cycle reads:** `read_arrived = (waiting || (issue_accepted && !store)) && avm_readdatavalid && !rst`. Both latency-0 slaves (`ingrid_uart`, `ingrid_clint`, which drive `s_readdatavalid = s_read && !rst` on the acceptance edge) and multi-cycle or clock-crossed slaves (`onchip_memory2_0`, `ingrid_mailbox`, `readLatency = 1` + QSys handshake crosser) are supported seamlessly.
-3. **Stores complete locally on acceptance:** Avalon-MM writes have no write-response channel; when `issue_accepted && store` fires, the adapter moves immediately to `Respond` with `DataResponse { data: 0, fault: false }` so the core observes an explicit completion handshake before advancing `pc`.
+1. **`waitrequestAllowance = 0`:** a command transfers on the exact rising edge where its command signal is asserted, `avm_waitrequest` is low, and `rst` is deasserted. The shared `read_accepted`/`write_accepted` predicates express this contract, and reset suppresses acceptance even if `avm_waitrequest` is low. While `avm_waitrequest == 1`, `avm_address`, `avm_read`, `avm_write`, `avm_writedata`, and `avm_byteenable` remain constant because they are driven from the registered `pending` struct and `state`.
+2. **Latency-0 and multi-cycle reads:** `read_arrived = (waiting || (issue_accepted && !store)) && avm_readdatavalid && !rst`. Read command acceptance is not read-response validity: both latency-0 slaves (`ingrid_uart`, `ingrid_clint`, which drive `s_readdatavalid` on the acceptance edge) and multi-cycle or clock-crossed slaves (`onchip_memory2_0`, `ingrid_mailbox`, `readLatency = 1` + QSys handshake crosser) are supported. A delayed response remains valid on its arrival edge even if a new command is stalled.
+3. **Stores complete locally on acceptance:** Avalon-MM writes have no write-response channel; when a store's acceptance predicate fires, the adapter moves immediately to `Respond` with `DataResponse { data: 0, fault: false }` so the core observes an explicit completion handshake before advancing `pc`.
 4. **Reset responsibility:** synchronous `rst` deasserts `avm_read`/`avm_write` immediately and returns `state` to `Idle`. Because Avalon-MM has no transaction IDs or cancel signal, every connected slave and interconnect bridge must reset together with the core so no stale `avm_readdatavalid` pulse arrives after reset deasserts.
+5. **Flat exported HDL ports:** the shared bundle is internal to Spade. The generated `ingrid_spade_core`, `ingrid_spade_memory_dut`, `ingrid_uart`, and `ingrid_clint` module port lists keep their original flat port names, widths, and directions (`avm_*` or `s_*`); Platform Designer wrappers and their 8-bit-local-address zero-extension conventions are unchanged.
 
 ### Standalone Verification Top
 

@@ -393,3 +393,17 @@ async def parameterized_baud_divisor(dut):
     await tx_task
     await _wait_tx_idle(m)
 
+
+@cocotb.test(skip=not UART_RTL_AVAILABLE)
+async def byte_address_bits_decode_same_register_grid_word(dut):
+    """The UART register decode uses the shared 8-byte register-grid mask:
+    byte-address bits [2:0] select no extra register within a word.
+    """
+    m = await _bench(dut)
+    await lane0_write(m, IRQ_ENABLE + 3, 0x05)
+    assert await lane0_read(m, IRQ_ENABLE + 5) == 0x05
+    assert await lane0_read(m, STATUS + 7) == CONTRACT["status_reset"]
+    await lane0_write(m, IRQ_ENABLE + 6, 0)
+    assert await lane0_read(m, IRQ_ENABLE) == 0
+    await lane0_write(m, 0x2F, 0xFF)
+    assert await lane0_read(m, 0x28) == 0

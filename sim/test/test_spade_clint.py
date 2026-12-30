@@ -211,3 +211,19 @@ async def mtime_mtimecmp_byte_enables_unsigned_compare_and_reset(dut):
     assert int(dut.irq_timer.value) == 0
     assert await avm_read(dut, REG_MTIMECMP) == MAX_U64
     assert await avm_read(dut, REG_MTIME) < 5
+
+
+@cocotb.test()
+async def byte_address_bits_decode_same_register_grid_word(dut):
+    """The CLINT register decode uses the shared 8-byte register-grid mask:
+    byte-address bits [2:0] select no extra register within a word.
+    """
+    await reset_dut(dut)
+    await avm_write(dut, REG_MSIP + 7, 1, byteenable=0x01)
+    assert int(dut.irq_software.value) == 1
+    assert await avm_read(dut, REG_MSIP + 3) == 1
+    await avm_write(dut, REG_MSIP + 2, 0, byteenable=0x01)
+    assert await avm_read(dut, REG_MSIP + 6) == 0
+    # Reserved offsets within the same grid word still ignore writes/read zero.
+    await avm_write(dut, 0x18 + 5, MAX_U64)
+    assert await avm_read(dut, 0x18 + 6) == 0

@@ -20,6 +20,23 @@ vendor IP.
 - Reset clears pending transactions and response state. RAM contents are not
   reset.
 
+## Relationship to the Spade shared bundle
+
+`src/avalon_mm.spade` defines the project's current Spade-side Avalon-MM subset:
+single-beat, byte-enabled transfers with explicit `readdatavalid`,
+`waitrequestAllowance = 0`, and `AvalonMasterMM`/`AvalonSlaveMM` bundles for the
+same eight current signals. It does not model every Avalon-MM configuration or
+prove endpoint compatibility: address units, reset behavior, latency, pending
+limits, byte-lane semantics, and register grids remain separate contracts.
+
+This handwritten fixture deliberately exercises variable `waitrequest` stalls
+and one-to-four-edge read latency while using fixture-specific 32-bit data and a
+10-bit address. It verifies a portable slave-side contract; it is not generated
+Spade HDL, and the Spade bundle definitions do not replace it or imply that all
+Avalon-MM slaves share this fixture's timing or widths. The Spade-side tests
+for the memory adapter, UART, and CLINT separately verify the project subset,
+including reset-gated command acceptance and explicit response validity.
+
 The test is registered in `SimConfig`, resolved to a dedicated typed file set,
 listed as its own Bender target, and emitted as a per-DUT edge in the generated
 Ninja graph. To run only this DUT through that graph:

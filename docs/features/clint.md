@@ -29,6 +29,16 @@ live in `build.py`'s `PlatformMapConfig`:
 Reserved offsets (`0x18..0xF8`) read `0`, ignore writes, and complete
 normally without stalling.
 
+The CLINT register decode rounds byte addresses to the containing 8-byte
+register-grid word with the shared `register_grid_word` helper in
+`src/avalon_mm.spade`; that is the UART/CLINT register-grid convention, not a
+universal Avalon-MM address requirement. The Spade implementation also uses the
+shared `AvalonSlaveMM` reversed bundle locally while preserving the flat
+exported `s_*` ports, and `read_accepted`/`write_accepted` reset-gated
+`waitrequestAllowance = 0` predicates for its reset-only stalls. Timer update
+priority, byte-enabled writes, register decode, interrupt levels, and the local
+`merge_bytes` helper remain local to CLINT.
+
 ### Interrupt levels and core wiring
 
 - `irq_software = msip && !rst` → `ingrid_spade_core.irq_software` →
