@@ -27,7 +27,7 @@ The core implements **RV64I**, **RV64M**, **RV64A (`Zaamo` + `Zalrsc`, single-ha
 | `0b1100011` (`BRANCH`) | B | `000`, `001`, `100`–`111` | — | `BEQ`, `BNE`, `BLT`, `BGE`, `BLTU`, `BGEU` | `Branch` | `BranchOp::*` (`A = PC`, `B = b_imm`) |
 | `0b1101111` (`JAL`) | J | — | — | `JAL` | `Jump` | `AluOp::ADD` (`A = PC`, `B = j_imm`) |
 | `0b1100111` (`JALR`) | I | `000` | — | `JALR` | `JumpRegister` | `AluOp::ADD` (`A = RS1`, `B = i_imm`) |
-| `0b0001111` (`MISC-MEM`) | I | `000` | — | `FENCE` | `Fence` | `AluOp::ADD` (no-op in core) |
+| `0b0001111` (`MISC-MEM`) | I | `000` | — | `FENCE` | `Fence` | Waits for the platform ordering barrier |
 
 ### RV64M Multiply and Divide
 

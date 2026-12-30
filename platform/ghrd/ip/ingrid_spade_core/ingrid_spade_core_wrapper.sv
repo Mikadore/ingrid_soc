@@ -19,6 +19,8 @@
 //        - Automatically runs platform DDR drain before forwarding any core
 //          write to HPS-visible BRAM (`0x0..0x7FFF`) or mailbox (`0x20000..0x200FF`)
 //          whenever `dirty_bank_mask != 0`.
+//        - FENCE and both sides of each RAM atomic request five low-bus
+//          readback barriers followed by the same dirty-bank DDR drain.
 //   3. Dual-clock `ingrid_cache_ctrl` maintenance conduit (`DRAIN`,
 //      `DRAIN_FORCE`, `INVAL_ALL`) serviced cleanly in both `C_HELD` and `C_RUN`.
 //   4. Repeatable HPS-requested warm core restart:
@@ -144,14 +146,16 @@ module ingrid_spade_core_wrapper (
         C_INVAL_DROP        = 4'd11,
         C_MAINT_ACK         = 4'd12,
         C_HOLD_RESET        = 4'd13,
-        C_WAIT_COMPLETE     = 4'd14
+        C_WAIT_COMPLETE     = 4'd14,
+        C_CORE_ORDER_ACK    = 4'd15
     } shim_state_t;
 
-    typedef enum logic [1:0] {
-        OWNER_NONE    = 2'd0,
-        OWNER_AUTO    = 2'd1,
-        OWNER_MAINT   = 2'd2,
-        OWNER_RESTART = 2'd3
+    typedef enum logic [2:0] {
+        OWNER_NONE    = 3'd0,
+        OWNER_AUTO    = 3'd1,
+        OWNER_MAINT   = 3'd2,
+        OWNER_RESTART = 3'd3,
+        OWNER_CORE    = 3'd4
     } op_owner_t;
 
     shim_state_t shim_state;
@@ -200,6 +204,8 @@ module ingrid_spade_core_wrapper (
     logic [63:0] core_avm_readdata;
     logic        core_avm_readdatavalid;
     logic [31:0] core_amo_addr;
+    logic        core_order_req;
+    wire         core_order_ack = (shim_state == C_CORE_ORDER_ACK);
 
     // Spade `ingrid_cache_seam` internal connections.
     logic        seam_core_waitrequest;
@@ -559,6 +565,14 @@ module ingrid_spade_core_wrapper (
                                 shim_state       <= C_INVAL_SEAM;
                             end
                         end
+                    end else if (core_order_req) begin
+                        // The core is quiescent while requesting an ISA ordering
+                        // barrier. Complete all posted low-bus writes, then all
+                        // dirty DDR banks before acknowledging it.
+                        op_owner   <= OWNER_CORE;
+                        bus_gated  <= 1'b1;
+                        barrier_idx <= 3'd0;
+                        shim_state <= C_BARRIER_ISSUE;
                     end else if (auto_drain_needed) begin
                         // Core attempted a write to HPS-visible BRAM or mailbox
                         // while DDR banks have unbarriered writes: drain first.
@@ -673,6 +687,7 @@ module ingrid_spade_core_wrapper (
                                     maint_ack_q <= 1'b1;
                                     shim_state  <= C_MAINT_ACK;
                                 end
+                                OWNER_CORE: shim_state <= C_CORE_ORDER_ACK;
                                 default: begin // OWNER_AUTO
                                     if (restart_req_sync) begin
                                         op_owner    <= OWNER_RESTART;
@@ -708,6 +723,7 @@ module ingrid_spade_core_wrapper (
                                         maint_ack_q <= 1'b1;
                                         shim_state  <= C_MAINT_ACK;
                                     end
+                                    OWNER_CORE: shim_state <= C_CORE_ORDER_ACK;
                                     default: begin // OWNER_AUTO
                                         if (restart_req_sync) begin
                                             op_owner    <= OWNER_RESTART;
@@ -745,6 +761,7 @@ module ingrid_spade_core_wrapper (
                                     maint_ack_q <= 1'b1;
                                     shim_state  <= C_MAINT_ACK;
                                 end
+                                OWNER_CORE: shim_state <= C_CORE_ORDER_ACK;
                                 default: begin // OWNER_AUTO
                                     if (restart_req_sync) begin
                                         op_owner    <= OWNER_RESTART;
@@ -758,6 +775,16 @@ module ingrid_spade_core_wrapper (
                                 end
                             endcase
                         end
+                    end
+                end
+
+                C_CORE_ORDER_ACK: begin
+                    // Four-phase handshake: keep the bus gated until the core
+                    // observes the acknowledgement and drops its request.
+                    if (!core_order_req) begin
+                        op_owner   <= OWNER_NONE;
+                        bus_gated  <= 1'b0;
+                        shim_state <= C_RUN;
                     end
                 end
 
@@ -890,6 +917,7 @@ module ingrid_spade_core_wrapper (
         .irq_external      (core_irq_external),
         .mtime_value       (mtime_value),
         .amo_allowed       (core_amo_allowed),
+        .order_ack         (core_order_ack),
         .dbg_addr          (dbg_addr),
         .avm_address       (core_avm_address),
         .avm_read          (core_avm_read),
@@ -897,6 +925,7 @@ module ingrid_spade_core_wrapper (
         .avm_writedata     (core_avm_writedata),
         .avm_byteenable    (core_avm_byteenable),
         .amo_addr          (core_amo_addr),
+        .order_req         (core_order_req),
         .halt              (core_halt),
         .halt_reason       (core_halt_reason),
         .halt_pc           (core_halt_pc),

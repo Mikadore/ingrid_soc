@@ -156,6 +156,10 @@ translation and ordering so `src/cache_seam.spade` stays portable:
       wrapper drives `seam_ddr_waitrequest_in = 1` and
       `seam_ddr_readdatavalid_in = 0` so `seam.err_protocol` never triggers.
 3. **Automatic ordering triggers:**
+   - **ISA ordering:** `FENCE` and both sides of every atomic request a full
+     platform barrier. The wrapper completes the five low-bus readbacks and
+     drains each dirty DDR bank before acknowledging the core. Atomics are
+     conservatively ordered even when their `aq`/`rl` bits are clear.
    - **Core writes to HPS-visible BRAM (`0x0..0x7FFF`) or mailbox
      (`0x20000..0x200FF`):** whenever `dirty_bank_mask_q != 0`, the wrapper
      holds `core_avm_waitrequest = 1`, runs Platform DDR Drain, and then
@@ -277,7 +281,7 @@ write-through, no-write-allocate** using M10K line RAM + tag/valid RAM):
      `ddr_waitrequest == 0`) before raising `drain_ack`, so the wrapper's
      subsequent bank readbacks observe all evicted lines.
 3. **Instruction synchronization & explicit ISA limitations:**
-   - `FENCE` is a core no-op; **`FENCE.I` (`Zifencei`) is NOT implemented**
+   - `FENCE` waits for the platform barrier; **`FENCE.I` (`Zifencei`) is NOT implemented**
      and traps as Illegal Instruction (`cause 2`). Do not claim `FENCE.I` or
      self-modifying code support without separately adding core decode and a
      dedicated `inval_req` hook.

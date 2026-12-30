@@ -513,6 +513,8 @@ class CoreBench:
             d.mtime_value.value = 0
         if hasattr(d, "amo_allowed"):
             d.amo_allowed.value = 1
+        if hasattr(d, "order_ack"):
+            d.order_ack.value = 1
         d.dbg_addr.value = 0
 
     def set_irqs(

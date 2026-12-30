@@ -227,19 +227,22 @@ class TestIngridIsaWhitelist:
         # inside the 16 KiB boot slice (`0x0000..0x3800`, 14 KiB max).
         assert bin_path.stat().st_size <= (14 * 1024)
 
-    def test_built_ddr_payloads_pass_full_elf_audit_if_present(self) -> None:
+    @pytest.mark.parametrize("payload_name", ["payload", "uart_rx_probe"])
+    def test_built_ddr_payloads_pass_full_elf_audit_if_present(
+        self, payload_name: str
+    ) -> None:
         project = load_project(REPO_ROOT)
+        cfg = getattr(project, payload_name)
+        assert cfg is not None
+        elf = REPO_ROOT / str(cfg.elf)
+        if not elf.is_file():
+            pytest.skip("run `uv run ingrid build firmware` first")
         platform = json.loads(
             (REPO_ROOT / "build/generated/ingrid_platform.json").read_text()
         )
-        for cfg in (project.payload, project.uart_rx_probe):
-            assert cfg is not None
-            elf = REPO_ROOT / str(cfg.elf)
-            if not elf.is_file():
-                pytest.skip("run `uv run ingrid build firmware` first")
-            report = audit_elf(elf, platform, REPO_ROOT / str(cfg.bin), kind="payload")
-            assert "ISA audit: PASS" in report
-            assert "entry: 0x80000000" in report
+        report = audit_elf(elf, platform, REPO_ROOT / str(cfg.bin), kind="payload")
+        assert "ISA audit: PASS" in report
+        assert "entry: 0x80000000" in report
 
 
 def _build_synthetic_bootloader_elf(
