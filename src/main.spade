@@ -24,7 +24,7 @@
 mod alu;
 mod avalon_mm;
 mod bitmanip;
-mod cache_seam;
+mod cache_l1_v0;
 mod clint;
 mod common;
 mod csr;

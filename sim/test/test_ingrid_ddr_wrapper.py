@@ -1,6 +1,6 @@
 """End-to-end DDR3, wrapper isolation, bank-ordering, and cache_ctrl suite.
 
-DUT: ``ingrid_boot_slice_sim`` (real Spade core + real Spade ``ingrid_cache_seam``
+DUT: ``ingrid_boot_slice_sim`` (real Spade core + real Spade ``ingrid_cache_l1_v0``
 + real ``ingrid_spade_core_wrapper`` + real ``ingrid_cache_ctrl`` + real
 ``ingrid_bringup`` + real ``ingrid_mailbox``/UART/CLINT).
 
@@ -23,7 +23,7 @@ Verifies all Phase 2B hardware contracts:
      HPS ``s1`` while core is HELD and while core is actively executing in DDR.
   5. Stalled/delayed DDR warm-restart torture: mid-DDR-stall warm restart
      preserves ``avm_ddr`` Avalon-MM stability, drains dirty banks, invalidates
-     seam, clears ``dirty_bank_mask`` to 0, and preserves DDR contents across
+     L1 cache, clears ``dirty_bank_mask`` to 0, and preserves DDR contents across
      restart.
 """
 

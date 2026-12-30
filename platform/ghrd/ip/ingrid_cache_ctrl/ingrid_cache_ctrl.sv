@@ -19,7 +19,7 @@
 //
 // Register map (authoritative offsets/values from `ingrid_cache_ctrl_map_pkg`):
 //   0x00 ID                RO   64'h494E_4752_4341_4348 ("INGRCACH")
-//   0x08 CAPS              RO   honest capabilities (HAS_CACHE_STORAGE=0 today)
+//   0x08 CAPS              RO   honest capabilities (16 KiB DM WT L1: HAS_CACHE_STORAGE=1)
 //   0x10 CMD               WO   [0] DRAIN, [1] INVAL_ALL, [2] DRAIN_FORCE
 //   0x18 STATUS            RO   [0] BUSY, [1] DRAIN_DONE, [2] INVAL_DONE,
 //                               [3] DDR_DIRTY, [4] ERR_OVERLAP,

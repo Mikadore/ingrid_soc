@@ -3,7 +3,7 @@
 Freestanding Zig images for the HPS-controlled boot contract
 ([HPS Boot Handoff](../../docs/features/hps-boot-handoff.md),
 [Supervisor Mode & Resident M-Monitor](../../docs/features/s-mode-and-monitor.md),
-and [DDR3 Main Memory & Cache Seam](../../docs/features/ddr3-and-cache-seam.md));
+and [DDR3 Main Memory & Unified L1 Cache](../../docs/features/ddr3-and-l1-cache.md));
 this directory owns the resident BRAM bootloader + S-mode M-monitor,
 `sw/payload/` the minimal DDR3 payload, `sw/ddr-proof/` the >128 KiB DDR3
 proof payload, and `sw/zig/` the reusable firmware library all apps link
@@ -74,9 +74,9 @@ All constants come from the generated
    non-wrapping arithmetic.
 5. On acceptance, before publishing the boot result and transferring control,
    the bootloader calls `cache_ctrl.invalidateAll()` (`CACHE_CTRL.CMD.INVAL_ALL`
-   + poll `STATUS.BUSY == 0`) so any future cache behind `ingrid_cache_seam`
-   refills from the newly staged DDR3 image (completes in ~2 cycles on the
-   pass-through seam with zero DDR traffic).
+   + poll `STATUS.BUSY == 0`) so `ingrid_cache_l1_v0` drops any stale cached
+   lines and refills from the newly staged DDR3 image (completes in 1 cycle via
+   its 512-bit valid FF bitmask with zero DDR traffic).
 6. Publication order (both outcomes): `HANDOFF` record, then `CORE_STATUS`
    (READY kept; BUSY only while handling, cleared by the final full-register
    replace), then `ACK`, then `mailbox.notifyHps()` last, so all result
@@ -102,7 +102,7 @@ All constants come from the generated
    record and no ACK are written.
 9. **Warm-restart image retention:** HPS warm restart (`ingrid-hps core
    restart`) runs the 5 low-bus barriers, DDR3 dirty-bank drain, and
-   cache-seam invalidation, then resets the core, UART, CLINT, mailbox, and
+   L1 cache invalidation, then resets the core, UART, CLINT, mailbox, and
    `ingrid_cache_ctrl` while leaving the 32 KiB shared BRAM intact and
    restarting execution at PC `0x0000`. The bootloader bytes in
    `[0x0000, _bootloader_end)` must therefore not be overwritten while

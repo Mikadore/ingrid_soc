@@ -7,7 +7,7 @@
 //! ## Architectural Independence
 //!
 //! This module is intentionally decoupled from:
-//! - Hardware caches (`ingrid_cache_seam` / `ingrid_cache_ctrl`)
+//! - Hardware caches (`ingrid_cache_l1_v0` / `ingrid_cache_ctrl`)
 //! - Virtual memory / MMU (`satp=Bare` today; Sv39 page tables later)
 //! - Hardware peripherals, dynamic heap allocation, and host OS APIs
 //!

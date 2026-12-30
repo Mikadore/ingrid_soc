@@ -2303,7 +2303,9 @@ fn ingrid_hps_facade_reports_uio_ddr_cache_and_mailbox_info_from_fixture() {
     assert_eq!(cache_info.index, 5);
     assert!(cache_info.id_ok);
     assert!(cache_info.caps_ok);
-    assert!(!cache_info.caps.has_cache_storage);
+    assert!(cache_info.caps.has_cache_storage);
+    assert_eq!(cache_info.caps.size_kib, 16);
+    assert_eq!(cache_info.caps.ways, 1);
     assert!(cache_info.caps.unified_i_d);
     assert!(cache_info.caps.has_drain);
     assert!(cache_info.caps.has_inval_all);
@@ -2405,7 +2407,9 @@ fn cache_ctrl_protocol_commands_status_and_error_clear() {
 
     assert_eq!(cache.id().unwrap(), platform::CACHE_CTRL_ID_VALUE);
     let caps = cache.caps().unwrap();
-    assert!(!caps.has_cache_storage);
+    assert!(caps.has_cache_storage);
+    assert_eq!(caps.size_kib, 16);
+    assert_eq!(caps.ways, 1);
     assert!(caps.has_drain && caps.has_inval_all && caps.unified_i_d);
     assert_eq!(caps.line_bytes(), 32);
     assert_eq!(caps.ddr_window_bytes(), platform::DDR_SIZE);
@@ -4648,7 +4652,9 @@ mod hal_and_sim {
         assert_eq!(stats.violation_count, 0);
 
         let cache_info = hps.cache_info(cache_ctrl::DEVICE_NAME).unwrap();
-        assert!(cache_info.id_ok && cache_info.caps_ok && !cache_info.caps.has_cache_storage);
+        assert!(cache_info.id_ok && cache_info.caps_ok && cache_info.caps.has_cache_storage);
+        assert_eq!(cache_info.caps.size_kib, 16);
+        assert_eq!(cache_info.caps.ways, 1);
         let drained = hps
             .cache_drain(cache_ctrl::DEVICE_NAME, false, 100)
             .unwrap();

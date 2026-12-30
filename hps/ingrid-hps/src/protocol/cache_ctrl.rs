@@ -4,10 +4,11 @@
 //! Register offsets, masks, shifts, and expected identity/capability constants
 //! are sourced exclusively from the generated `platform` module.
 //!
-//! Honest capability reporting: on the bypass-only cache seam, `CAPS` reports
-//! `HAS_CACHE_STORAGE = 0`, `HAS_WRITEBACK = 0`, `SIZE_KIB = 0`, `WAYS = 0`,
-//! while `UNIFIED_I_D = 1`, `HAS_DRAIN = 1`, `HAS_INVAL_ALL = 1`,
-//! `LINE_LOG2 = 5` (32 B), `DDR_WINDOW_LOG2 = 26` (64 MiB).
+//! Honest capability reporting: with `ingrid_cache_l1_v0` (16 KiB direct-mapped
+//! write-through unified L1), `CAPS` reports `HAS_CACHE_STORAGE = 1`,
+//! `HAS_WRITEBACK = 0`, `SIZE_KIB = 16`, `WAYS = 1`, `UNIFIED_I_D = 1`,
+//! `HAS_DRAIN = 1`, `HAS_INVAL_ALL = 1`, `LINE_LOG2 = 5` (32 B),
+//! `DDR_WINDOW_LOG2 = 26` (64 MiB).
 
 use std::sync::Arc;
 use std::time::Duration;

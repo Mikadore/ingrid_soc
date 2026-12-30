@@ -2,7 +2,7 @@
 
 Portable open-source Verilator RTL top and standalone C++20 HPS-side harness for
 running the real Rust `ingrid-hps` library and CLI against the Ingrid RV64
-fabric (Spade core wrapper + `ingrid_cache_seam`, bring-up/warm-restart
+fabric (Spade core wrapper + `ingrid_cache_l1_v0`, bring-up/warm-restart
 controller with 4-bit drain stages, `ingrid_cache_ctrl`, mailbox, UART, CLINT,
 32 KiB shared BRAM, and shared 64 MiB behavioral DDR3 SDRAM model) without
 proprietary Quartus simulation IP.
@@ -28,7 +28,7 @@ proprietary Quartus simulation IP.
     `0x0002_0300..0x0002_03FF` (`ingrid_cache_ctrl.s0`) directly in `clk_core`
     with latency-0 `readdatavalid`/`waitrequest`.
   - BRAM and DDR contents persist across both warm core restarts and hard
-    `base_reset`. The core-side bridge, `ingrid_cache_seam`, and 3-FF
+    `base_reset`. The core-side bridge, `ingrid_cache_l1_v0`, and 3-FF
     `mailbox_irq` synchronizer are reset only by hard `base_reset`, matching
     the real `soc_system.qsys` invariant.
 - `sim_protocol.hpp`: C++20 (`constexpr`, `enum class`, `std::span`,

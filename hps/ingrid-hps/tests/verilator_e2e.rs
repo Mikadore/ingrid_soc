@@ -244,11 +244,13 @@ fn e2e_core_release_mbox_ready_bram_ddr_cache_ctrl_and_hw_boundaries() {
     let mbox0 = hps.mbox_status(mailbox::DEVICE_NAME).unwrap();
     assert!(!mbox0.core.ready);
 
-    // Verify ingrid_cache_ctrl identity, honest bypass CAPS, DDR window, and maintenance.
+    // Verify ingrid_cache_ctrl identity, honest L1 CAPS, DDR window, and maintenance.
     let cache_info = hps.cache_info(cache_ctrl::DEVICE_NAME).unwrap();
     assert!(cache_info.id_ok);
     assert!(cache_info.caps_ok);
-    assert!(!cache_info.caps.has_cache_storage);
+    assert!(cache_info.caps.has_cache_storage);
+    assert_eq!(cache_info.caps.size_kib, 16);
+    assert_eq!(cache_info.caps.ways, 1);
     assert!(cache_info.caps.unified_i_d);
     assert!(cache_info.caps.has_drain);
     assert!(cache_info.caps.has_inval_all);
@@ -553,8 +555,11 @@ fn e2e_ddr_proof_gt_128kib_with_wait_states_latency_and_stalled_warm_restart() {
     );
 
     // Verify core-side DDR traffic counts and zero out-of-window / burst violations.
+    // With `ingrid_cache_l1_v0` (16 KiB direct-mapped write-through L1), instruction
+    // fetches and repeated data loads hit in cache (~389 256-bit line refills across
+    // all 11 ddr-proof stages), while write-through stores still drive >1000 DDR writes.
     let stats = ctrl.ddr_stats(false).unwrap();
-    assert!(stats.core_reads > 1000, "too few DDR reads: {stats:?}");
+    assert!(stats.core_reads > 100, "too few DDR reads: {stats:?}");
     assert!(stats.core_writes > 1000, "too few DDR writes: {stats:?}");
     assert_eq!(stats.violation_count, 0, "DDR violations detected: {stats:?}");
 

@@ -108,7 +108,7 @@ def fake_repo(tmp_path: Path) -> Path:
         "test_ingrid_kernel_boot",
         "test_ingrid_uart_rx_probe",
         "test_ingrid_cache_ctrl",
-        "test_spade_cache_seam",
+        "test_spade_cache_l1_v0",
         "test_ingrid_ddr_wrapper",
     ):
         _touch(root / "sim" / "test" / f"{name}.py", "# cocotb test module placeholder\n")
@@ -233,7 +233,7 @@ def fake_repo(tmp_path: Path) -> Path:
     _touch(root / "swim.toml", 'name = "ingrid_spade"\n')
     _touch(root / "swim.lock", '[spade]\ncommit = "fixture"\n')
     for name in (
-        "main", "alu", "avalon_mm", "bitmanip", "cache_seam", "clint", "common",
+        "main", "alu", "avalon_mm", "bitmanip", "cache_l1_v0", "clint", "common",
         "csr", "decode", "decompress", "divider", "memory_unit", "multiplier",
         "pmp", "regfile", "timer", "uart", "util",
     ):

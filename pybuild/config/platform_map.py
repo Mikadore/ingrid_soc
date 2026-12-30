@@ -310,7 +310,7 @@ class PlatformMapConfig:
 
     @property
     def ddr_f2sdram_word_prefix(self) -> int:
-        """High address prefix prepended to ``seam_ddr_address[window-1:line_log2]``."""
+        """High address prefix prepended to ``cache_ddr_address[window-1:line_log2]``."""
         return self.ddr_hps_phys_base >> self.ddr_window_log2
 
     def core_to_hps_ddr(self, core_addr: int, length: int = 1) -> int:

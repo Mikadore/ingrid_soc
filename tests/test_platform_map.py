@@ -618,10 +618,13 @@ class TestRealProjectMap:
         assert pm.cache_ctrl_hps_phys_base == 0xFF20_9000
         assert pm.cache_ctrl_hps_span == 0x1000
         assert pm.cache_ctrl_id == 0x494E4752_43414348
-        assert pm.cache_ctrl_caps == 0x1A00_0000_050E_0001
+        assert pm.cache_ctrl_caps == 0x1A01_0010_050F_0001
         assert pm.cache_ctrl_line_log2 == 5
         assert pm.cache_ctrl_line_bytes == 32
-        assert pm.cache_ctrl_has_cache_storage is False
+        assert pm.cache_ctrl_has_cache_storage is True
+        assert pm.cache_ctrl_size_kib == 16
+        assert pm.cache_ctrl_ways == 1
+        assert pm.cache_ctrl_has_writeback is False
         assert {r.name: (r.offset, r.access) for r in pm.cache_ctrl_regs} == {
             "ID": (0x00, "ro"),
             "CAPS": (0x08, "ro"),
@@ -876,7 +879,7 @@ class TestRealProjectMap:
         assert "#define INGRID_CACHE_CTRL_END 0x00020400" in header
         assert "#define INGRID_CACHE_CTRL_HPS_PHYS_BASE 0xFF209000" in header
         assert "#define INGRID_CACHE_CTRL_ID_VALUE 0x494E475243414348ULL" in header
-        assert "#define INGRID_CACHE_CTRL_CAPS_VALUE 0x1A000000050E0001ULL" in header
+        assert "#define INGRID_CACHE_CTRL_CAPS_VALUE 0x1A010010050F0001ULL" in header
         assert "#define INGRID_CACHE_CTRL_CMD_DRAIN_FORCE_BIT 2" in header
         assert "#define INGRID_CACHE_CTRL_STATUS_ERR_UNMAPPED_BIT 7" in header
         assert "#define INGRID_CACHE_CTRL_STATUS_MAINT_EPOCH_SHIFT 32" in header
@@ -954,7 +957,7 @@ class TestRealProjectMap:
         assert "pub const CACHE_CTRL_END: u64 = 0x20400;" in rust
         assert "pub const CACHE_CTRL_HPS_PHYS_BASE: u64 = 0x00000000ff209000;" in rust
         assert "pub const CACHE_CTRL_ID_VALUE: u64 = 0x494e475243414348;" in rust
-        assert "pub const CACHE_CTRL_CAPS_VALUE: u64 = 0x1a000000050e0001;" in rust
+        assert "pub const CACHE_CTRL_CAPS_VALUE: u64 = 0x1a010010050f0001;" in rust
         assert "pub const CACHE_CTRL_DDR_HPS_PHYS_BASE: u64 = 0x38;" in rust
         assert "pub const CACHE_CTRL_CMD_DRAIN_FORCE_BIT: u32 = 2;" in rust
         assert "pub const CACHE_CTRL_STATUS_DIRTY_BANK_MASK_SHIFT: u32 = 8;" in rust
@@ -996,7 +999,7 @@ class TestRealProjectMap:
         assert "pub const cache_ctrl = struct {" in zig
         assert "pub const base: u64 = 0x20300;" in zig
         assert "pub const end: u64 = 0x20400;" in zig
-        assert "pub const caps_value: u64 = 0x1a000000050e0001;" in zig
+        assert "pub const caps_value: u64 = 0x1a010010050f0001;" in zig
         assert "pub const status_rx_ready_bit: u6 = 0;" in zig
         assert "pub const irq_clear_frame_error_mask: u64 = 0x4;" in zig
         assert "pub const hps_notify: u64 = 0x58;" in zig
@@ -1051,7 +1054,7 @@ class TestRealProjectMap:
         assert "INGRID_CACHE_CTRL_END = 32'h00020400;" in cache_ctrl_pkg
         assert "INGRID_CACHE_CTRL_HPS_PHYS_BASE = 32'hff209000;" in cache_ctrl_pkg
         assert "INGRID_CACHE_CTRL_ID_VALUE = 64'h494e475243414348;" in cache_ctrl_pkg
-        assert "INGRID_CACHE_CTRL_CAPS_VALUE = 64'h1a000000050e0001;" in cache_ctrl_pkg
+        assert "INGRID_CACHE_CTRL_CAPS_VALUE = 64'h1a010010050f0001;" in cache_ctrl_pkg
         assert "INGRID_DDR_CORE_BASE = 64'h0000000080000000;" in cache_ctrl_pkg
         assert "INGRID_DDR_SIZE = 64'h0000000004000000;" in cache_ctrl_pkg
         assert "INGRID_DDR_HPS_PHYS_BASE = 64'h0000000030000000;" in cache_ctrl_pkg
@@ -1158,8 +1161,8 @@ class TestRealProjectMap:
         assert data["cache_ctrl"]["core_end"] == 0x20400
         assert data["cache_ctrl"]["hps_phys_base"] == 0xFF20_9000
         assert data["cache_ctrl"]["id"] == 0x494E4752_43414348
-        assert data["cache_ctrl"]["caps"] == 0x1A00_0000_050E_0001
-        assert data["cache_ctrl"]["has_cache_storage"] is False
+        assert data["cache_ctrl"]["caps"] == 0x1A01_0010_050F_0001
+        assert data["cache_ctrl"]["has_cache_storage"] is True
         assert data["cache_ctrl"]["registers"]["DDR_HPS_PHYS_BASE"] == 0x38
         assert data["cache_ctrl"]["bitfields"]["STATUS"]["ERR_UNMAPPED"] == 7
         assert data["cache_ctrl"]["fields"]["STATUS"]["MAINT_EPOCH"] == {
@@ -1178,7 +1181,7 @@ class TestRealProjectMap:
         assert text == render_platform_rust(project.platform_map)
         assert "pub const PAYLOAD_BASE: u64 = 0x80000000;" in text
         assert "pub const DDR_HPS_PHYS_BASE: u64 = 0x30000000;" in text
-        assert "pub const CACHE_CTRL_CAPS_VALUE: u64 = 0x1a000000050e0001;" in text
+        assert "pub const CACHE_CTRL_CAPS_VALUE: u64 = 0x1a010010050f0001;" in text
         assert "#![allow(dead_code)]" not in text
 
     def test_generated_files_match_the_renderers_when_present(self, project) -> None:

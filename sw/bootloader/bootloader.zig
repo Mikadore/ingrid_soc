@@ -550,8 +550,8 @@ export fn trap_handler() linksection(".text.handler") callconv(.c) noreturn {
                 const reason = mailbox.validateRequest(req);
                 const accepted = reason == @as(u64, platform.boot_reason.none);
                 if (accepted) {
-                    // Invalidate cache seam before jumping to newly staged DDR
-                    // payload (pass-through completes in ~2 cycles with zero DDR traffic).
+                    // Invalidate L1 cache before jumping to newly staged DDR
+                    // payload (clears valid mask with zero DDR traffic).
                     cache_ctrl.invalidateAll();
                     const flags = mailbox.requestFlags(req.req_meta);
                     if ((flags & platform.mbox.boot_flag_smode) != 0) {

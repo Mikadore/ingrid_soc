@@ -4,7 +4,7 @@
 // Exposes the exact HPS-facing Avalon-MM slave boundaries and the direct
 // 256-bit DDR master (`hps_0.f2h_sdram0_data`) without proprietary Quartus IP:
 //   - `ingrid_spade_core_wrapper` (`clk_core`, instantiating real Spade
-//     `ingrid_spade_core` + `ingrid_cache_seam`, pre-interconnect isolation,
+//     `ingrid_spade_core` + `ingrid_cache_l1_v0`, pre-interconnect isolation,
 //     and Cyclone V `dirty_bank_mask[7:0]` ordering)
 //   - `ingrid_bringup`            (`clk_hps`, 4-bit Gray `drain_stage_gray`)
 //   - `ingrid_mailbox`            (`clk_hps`, core s0 bridged from `clk_core`)
@@ -21,7 +21,7 @@
 //
 // Hardware invariants preserved from `soc_system.qsys`:
 //   - The core-side interconnect, 2-clock `clk_core` <-> `clk_hps` handshake
-//     bridge, `ingrid_cache_seam`, and 3-FF IRQ synchronizer receive ONLY hard
+//     bridge, `ingrid_cache_l1_v0`, and 3-FF IRQ synchronizer receive ONLY hard
 //     `base_reset`, never warm-restart soft resets.
 //   - All 5 core-side low-bus slaves respond cleanly to normal transactions
 //     and to `ingrid_spade_core_wrapper`'s 5 sequential warm-restart barrier

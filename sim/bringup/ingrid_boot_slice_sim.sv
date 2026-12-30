@@ -1,6 +1,6 @@
 // Two-clock vertical-slice simulation top for the HPS boot milestone
 // (docs/19), RISC-V-to-HPS mailbox IRQ, repeatable warm core restart, and
-// DDR3 main memory via Spade `ingrid_cache_seam` + `ingrid_cache_ctrl`:
+// DDR3 main memory via Spade `ingrid_cache_l1_v0` + `ingrid_cache_ctrl`:
 // the Spade core wrapper, bring-up block, cache_ctrl, mailbox, UART, and
 // CLINT across independent clk40 and clk50 clocks.
 module ingrid_boot_slice_sim #(

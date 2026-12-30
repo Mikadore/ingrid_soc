@@ -1,6 +1,6 @@
 # Platform Designer component metadata for the Spade core shell.
 # The top-level module wraps the Swim-generated `ingrid_spade_core` and
-# `ingrid_cache_seam` (`build/spade.sv`) with hardware-bounded DDR routing
+# `ingrid_cache_l1_v0` (`build/spade.sv`) with hardware-bounded DDR routing
 # (`avm_ddr` -> `hps_0.f2h_sdram0_data`), low-bus peripheral routing (`avm`),
 # Cyclone V multi-bank DDR ordering barriers, `ingrid_cache_ctrl` maintenance
 # arbitration, and repeatable warm core restart.
@@ -10,7 +10,7 @@ package require -exact qsys 13.0
 set_module_property NAME             ingrid_spade_core
 set_module_property VERSION          1.0
 set_module_property DISPLAY_NAME     "Ingrid Spade Core Shell"
-set_module_property DESCRIPTION      "Sequential RV64IM Spade core with unified cache seam and hardware-bounded DDR master"
+set_module_property DESCRIPTION      "Sequential RV64IM Spade core with unified L1 cache and hardware-bounded DDR master"
 set_module_property GROUP            "Ingrid"
 set_module_property AUTHOR           "Ingrid"
 set_module_property INTERNAL         false

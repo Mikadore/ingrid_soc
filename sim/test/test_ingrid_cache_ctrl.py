@@ -2,7 +2,7 @@
 
 Verifies the dual-clock register file (`clk_core` 40 MHz 64-bit `s0` +
 `clk_hps` 50 MHz 32-bit `s1`) and internal 4-phase CDC:
-  - `ID`, `CAPS` (honest `HAS_CACHE_STORAGE == 0`), `DDR_CORE_BASE`, `DDR_SPAN`,
+  - `ID`, `CAPS` (honest `HAS_CACHE_STORAGE == 1`, 16 KiB direct-mapped WT L1), `DDR_CORE_BASE`, `DDR_SPAN`,
     `DDR_HPS_PHYS_BASE`, and reserved offsets on both `s0` and `s1`;
   - `CMD.DRAIN`, `CMD.DRAIN_FORCE`, `CMD.INVAL_ALL`, and combined
     `DRAIN | INVAL_ALL` from both `s0` and `s1`, verifying zero `CMD -> STATUS`
@@ -214,7 +214,7 @@ class CacheCtrlBench:
 
 @cocotb.test()
 async def test_constants_and_honest_capabilities_both_views(dut):
-    """ID, CAPS (HAS_CACHE_STORAGE=0), and DDR window constants match on s0 and s1."""
+    """ID, CAPS (HAS_CACHE_STORAGE=1, 16 KiB DM WT L1), and DDR window constants match on s0 and s1."""
     bench = CacheCtrlBench(dut)
     try:
         await bench.reset()
@@ -234,13 +234,14 @@ async def test_constants_and_honest_capabilities_both_views(dut):
             assert await bench.s0_read64(off) == exp, f"s0[{off:#x}] mismatch"
             assert await bench.s1_read64(off) == exp, f"s1[{off:#x}] mismatch"
 
-        # Explicitly assert honest CAPS bit 16 (HAS_CACHE_STORAGE == 0).
+        # Explicitly assert honest CAPS fields for v0 16 KiB direct-mapped write-through L1 (`ingrid_cache_l1_v0`).
         caps = await bench.s1_read64(REGS["CAPS"])
-        assert (caps & (1 << 16)) == 0, f"HAS_CACHE_STORAGE must be 0: {caps:#x}"
+        assert (caps & (1 << 16)) != 0, f"HAS_CACHE_STORAGE must be 1: {caps:#x}"
+        assert (caps & (1 << 20)) == 0, f"HAS_WRITEBACK must be 0: {caps:#x}"
         assert (caps & 0xFFFF) == 1
         assert ((caps >> 24) & 0xFF) == 5
-        assert ((caps >> 32) & 0xFFFF) == 0
-        assert ((caps >> 48) & 0xFF) == 0
+        assert ((caps >> 32) & 0xFFFF) == 16
+        assert ((caps >> 48) & 0xFF) == 1
         assert ((caps >> 56) & 0xFF) == 26
     finally:
         bench.stop()
