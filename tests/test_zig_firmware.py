@@ -53,9 +53,16 @@ class TestZigFirmwareConfig:
         cfg = project.uart_payload
         for path in (
             cfg.source, cfg.linker_script, cfg.bin2hex, cfg.library_root,
-            *cfg.library_sources, *cfg.generated_inputs,
+            *cfg.library_sources,
         ):
             assert (REPO_ROOT / str(path)).is_file(), path
+        # Generated views under build/generated/ are produced by the Ninja
+        # `register-map` edge rather than checked into a fresh checkout.
+        assert tuple(str(p) for p in cfg.generated_inputs) == (
+            "build/generated/ingrid_platform.zig",
+            "build/generated/ingrid_platform.ld",
+            "build/generated/ingrid_platform.json",
+        )
         assert project.hello.source == Path("sw/hello/hello.zig")
         assert (REPO_ROOT / str(project.hello.source)).is_file()
         assert "test_ingrid_boot_slice_zig_uart" in {
@@ -67,9 +74,14 @@ class TestZigFirmwareConfig:
         umode = project.umode_payload
         for path in (
             umode.source, umode.linker_script, umode.bin2hex,
-            umode.library_root, *umode.library_sources, *umode.generated_inputs,
+            umode.library_root, *umode.library_sources,
         ):
             assert (REPO_ROOT / str(path)).is_file(), path
+        assert tuple(str(p) for p in umode.generated_inputs) == (
+            "build/generated/ingrid_platform.zig",
+            "build/generated/ingrid_platform.ld",
+            "build/generated/ingrid_platform.json",
+        )
         assert "test_ingrid_boot_slice_umode" in {
             name for name, _ in project.sim.spade_tests
         }

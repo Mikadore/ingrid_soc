@@ -58,6 +58,7 @@ from pybuild.config.platform_map import (
     UartRegister,
 )
 from pybuild.config.project import (
+    HpsSimConfig,
     HpsToolConfig,
     IpTestConfig,
     LinuxFlowConfig,
@@ -210,6 +211,24 @@ def project(root: Path) -> ProjectConfig:
                 _P("sim/bringup/ingrid_boot_slice_sim.sv"),
             ),
             "ingrid_boot_slice_sim",
+        ),
+        "ingrid_fabric_sim_top": FileSet(
+            "ingrid_fabric_sim_top",
+            "portable Verilator fabric top for Rust HPS end-to-end simulation",
+            (
+                _P("build/spade.sv"),
+                _P("build/generated/ingrid_bringup_map_pkg.sv"),
+                _P("platform/ghrd/ip/ingrid_spade_core/ingrid_spade_core_wrapper.sv"),
+                _P("platform/ghrd/ip/ingrid_bringup/ingrid_bringup.sv"),
+                _P("build/generated/ingrid_mbox_map_pkg.sv"),
+                _P("platform/ghrd/ip/ingrid_mailbox/ingrid_mailbox.sv"),
+                _P("build/generated/ingrid_uart_map_pkg.sv"),
+                _P("platform/ghrd/ip/ingrid_uart/ingrid_uart_wrapper.sv"),
+                _P("build/generated/ingrid_clint_map_pkg.sv"),
+                _P("platform/ghrd/ip/ingrid_clint/ingrid_clint_wrapper.sv"),
+                _P("sim/verilator/ingrid_fabric_sim_top.sv"),
+            ),
+            "ingrid_fabric_sim_top",
         ),
         "ingrid_bringup_core_sim": FileSet(
             "ingrid_bringup_core_sim",
@@ -1142,6 +1161,7 @@ def project(root: Path) -> ProjectConfig:
         sources=(
             _P("hps/ingrid-hps/Cargo.toml"),
             _P("hps/ingrid-hps/build.rs"),
+            _P("hps/ingrid-hps/src/backend.rs"),
             _P("hps/ingrid-hps/src/config.rs"),
             _P("hps/ingrid-hps/src/error.rs"),
             _P("hps/ingrid-hps/src/ghrd.rs"),
@@ -1158,6 +1178,9 @@ def project(root: Path) -> ProjectConfig:
             _P("hps/ingrid-hps/src/protocol/bram.rs"),
             _P("hps/ingrid-hps/src/protocol/mailbox.rs"),
             _P("hps/ingrid-hps/src/protocol/mod.rs"),
+            _P("hps/ingrid-hps/src/sim/backend.rs"),
+            _P("hps/ingrid-hps/src/sim/mod.rs"),
+            _P("hps/ingrid-hps/src/sim/protocol.rs"),
             _P("hps/ingrid-hps/src/tests.rs"),
             _P("hps/cli/Cargo.toml"),
             _P("hps/cli/src/main.rs"),
@@ -1167,6 +1190,36 @@ def project(root: Path) -> ProjectConfig:
         out=_P("build/hps/ingrid-hps"),
         cargo_dir=_P("build/hps/cargo"),
         test_stamp=_P("build/test/hps-rust.stamp"),
+    )
+
+    # --------------------------------------------------------------------
+    # Standalone Verilator fabric simulator + Rust HPS E2E integration tests.
+    # --------------------------------------------------------------------
+    hps_sim = HpsSimConfig(
+        fileset="ingrid_fabric_sim_top",
+        top_module="ingrid_fabric_sim_top",
+        cpp_sources=(_P("sim/verilator/ingrid_fabric_sim.cpp"),),
+        cpp_headers=(_P("sim/verilator/sim_protocol.hpp"),),
+        generated_headers=(_P("build/generated/ingrid_platform.h"),),
+        include_dirs=(_P("build/generated"),),
+        build_dir=_P("build/sim/verilator-hps"),
+        obj_dir=_P("build/sim/verilator-hps/obj"),
+        binary=_P("build/sim/verilator-hps/ingrid_fabric_sim"),
+        test_stamp=_P("build/test/hps-sim-e2e.stamp"),
+        test_targets=(
+            ("ingrid-hps", "verilator_e2e"),
+            ("ingrid-hps-cli", "verilator_cli_e2e"),
+        ),
+        test_sources=(
+            _P("hps/ingrid-hps/tests/verilator_e2e.rs"),
+            _P("hps/cli/tests/verilator_cli_e2e.rs"),
+        ),
+        firmware_inputs=(
+            bootloader.bin,
+            payload.bin,
+            uart_payload.bin,
+        ),
+        extra_test_inputs=(_P("build/generated/ingrid_platform.json"),),
     )
 
     # --------------------------------------------------------------------
@@ -1331,6 +1384,7 @@ def project(root: Path) -> ProjectConfig:
         hello=hello,
         rv64_bringup=rv64_bringup,
         hps=hps,
+        hps_sim=hps_sim,
         spade=spade,
         linux=linux,
         image=image,

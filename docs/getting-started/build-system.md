@@ -34,8 +34,8 @@ in the CLI + generated Ninja targets, all validated on this host).
 uv run ingrid --help
 uv run ingrid doctor [--target soc|spade|firmware|hps|linux|sd-image|all]
 uv run ingrid graph [soc|spade|firmware|hps|image|all] [--list] [--no-generate]
-uv run ingrid build [soc|spade|firmware|hps|linux|sd-image] [--dry-run] [-j N]
-uv run ingrid test [smoke|spade|hps|sw|lint|all] [--sim verilator|questa]
+uv run ingrid build [soc|spade|firmware|hps|hps-sim|linux|sd-image|docs] [--dry-run] [-j N]
+uv run ingrid test [smoke|spade|hps|hps-sim|sw|lint|all] [--sim verilator|questa]
 uv run ingrid sources list | status | fetch [--source NAME] [--dry-run]
 uv run ingrid deploy          # planned; reports blockers, does nothing
 uv run ingrid test-hardware   # planned; reports blockers, does nothing
@@ -49,9 +49,15 @@ uv run ingrid test-hardware   # planned; reports blockers, does nothing
   outputs, state, and blockers. `--list` prints a plain
   `name<TAB>state<TAB>outputs` list. Ninja's own introspection also works:
   `ninja -f build/build.ninja -t targets all`, `-t query <target>`.
-- `build` regenerates, then runs Ninja on the group alias (`soc`,
-  `firmware`, ...). If the group is blocked it prints the exact blockers
-  and exits 1 **without running Ninja and without downloading anything**.
+- `build` regenerates, then runs Ninja on the requested target (`soc`,
+  `firmware`, `hps`, `hps-sim`, ...). If the target is blocked it prints the
+  exact blockers and exits 1 **without running Ninja and without downloading
+  anything**. `hps-sim` is an explicit opt-in target (`in_group_alias=False`)
+  that compiles `build/sim/verilator-hps/ingrid_fabric_sim` from
+  `Bender.yml` target `ingrid_fabric_sim_top`,
+  `sim/verilator/ingrid_fabric_sim.cpp`, and
+  `build/generated/ingrid_platform.h` without adding Verilator/Swim
+  requirements to `ingrid build hps` or `ingrid build soc`.
 - `test` runs suites through the same graph:
   - `smoke` — cocotb smoke tests, the portable Avalon-MM fixture, RV64
     ALU/decoder tests, the raw and Avalon-MM RAM tests, and the core-slot
@@ -78,6 +84,13 @@ uv run ingrid test-hardware   # planned; reports blockers, does nothing
     and the Avalon-MM host ports on the idle shell. It stays separate from
     `smoke` until there is a real core.
   - `hps` — Rust HPS workspace `cargo check --all-targets` + `cargo test` (`test-hps-rust`).
+  - `hps-sim` — opt-in end-to-end Rust HPS ↔ Verilator fabric integration suite
+    (`test-hps-sim`). Builds `build/sim/verilator-hps/ingrid_fabric_sim` and
+    the Zig `bootloader.bin`, `payload.bin`, and `uart-payload.bin` images,
+    then runs Cargo integration tests `verilator_e2e` (package `ingrid-hps`)
+    and `verilator_cli_e2e` (package `ingrid-hps-cli`) with `INGRID_SIM_BIN`
+    and `INGRID_ROOT` set. Stays opt-in outside `test all` so `test all` does
+    not require Swim.
   - `all` (default) — lint + smoke + sw + hps.
 - `sources fetch` is the **only** place sources are downloaded, always as
   pinned immutable refs (tags/commits; branch refs are refused by the
@@ -109,7 +122,8 @@ host-specific values enter through env vars or `ingrid.local.toml`.
 
 ## HDL source sets and register-map generation
 
-- `Bender.yml` declares the RV64 core, portable memory, unit-test, and smoke
+- `Bender.yml` declares the RV64 core, portable memory, unit-test, smoke,
+  boot-slice, and standalone Verilator HPS fabric (`ingrid_fabric_sim_top`)
   source sets. `Bender.lock` is committed; it is currently empty because the
   project has no external HDL packages. Add resolved revisions there when an
   external dependency is introduced.
@@ -189,10 +203,10 @@ optional for every target** — the documented flow does not require them.
   `ingrid graph` / the build commands.
 - Default Ninja targets: the ready group aliases (`soc`, `firmware`, `hps`).
 
-Aliases: `soc`, `firmware`, `hps`, `hello`, `rv64-bringup`, `bootloader`,
-`payload`, `uart-payload`, `test-hps-rust`, `lint`, `quartus-project`,
-`bitstream`, `rbf`, `test-smoke-verilator`, `test-smoke-questa`, `test-sw`,
-`register-map`.
+Aliases: `soc`, `firmware`, `hps`, `hps-sim`, `hello`, `rv64-bringup`,
+`bootloader`, `payload`, `uart-payload`, `test-hps-rust`, `test-hps-sim`,
+`lint`, `quartus-project`, `bitstream`, `rbf`, `test-smoke-verilator`,
+`test-smoke-questa`, `test-sw`, `register-map`.
 
 ## Source-built SD-card image: implemented
 

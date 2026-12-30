@@ -62,7 +62,9 @@ ALIAS_PAYLOAD = "payload"
 ALIAS_UART_PAYLOAD = "uart-payload"
 ALIAS_UMODE_PAYLOAD = "umode-payload"
 ALIAS_HPS = "hps"
+ALIAS_HPS_SIM = "hps-sim"
 ALIAS_TEST_HPS = "test-hps-rust"
+ALIAS_TEST_HPS_SIM = "test-hps-sim"
 ALIAS_TEST_SMOKE_VERILATOR = "test-smoke-verilator"
 ALIAS_TEST_SMOKE_QUESTA = "test-smoke-questa"
 ALIAS_TEST_SW = "test-sw"
@@ -1251,6 +1253,9 @@ def _tests(
     # the same Ninja graph. `cargo check --all-targets` retains a clean compile
     # diagnostic; `cargo test` executes the hardware-independent library tests.
     hps = project.hps
+    hps_extra_tests = (
+        project.hps_sim.test_sources if project.hps_sim is not None else ()
+    )
     if cargo.found:
         check_cmd = shjoin(
             [
@@ -1277,16 +1282,22 @@ def _tests(
                 str(hps.cargo_dir),
             ]
         )
+        cargo_test_inputs = tuple(
+            dict.fromkeys(
+                (
+                    hps.manifest,
+                    hps.lockfile,
+                    *hps.sources,
+                    *hps_extra_tests,
+                    *hps.generated_inputs,
+                )
+            )
+        )
         edges.append(
             NinjaEdge(
                 rule="CARGO_TEST",
                 outputs=(hps.test_stamp,),
-                inputs=(
-                    hps.manifest,
-                    hps.lockfile,
-                    *hps.sources,
-                    *hps.generated_inputs,
-                ),
+                inputs=cargo_test_inputs,
                 command=f"mkdir -p build/test && " + check_cmd + " && " + test_cmd
                 + f" && touch {shq(str(hps.test_stamp))}",
                 description="cargo check and tests for the HPS Rust workspace",
@@ -1881,6 +1892,251 @@ def _tests(
                 blockers=tuple(sw_blockers),
             )
         )
+    return edges, aliases, results
+
+
+# ---------------------------------------------------------------------------
+# HPS <-> Verilator standalone fabric simulator + Rust E2E integration tests
+# ---------------------------------------------------------------------------
+
+
+def _hps_sim(
+    project: ProjectConfig, inv, flist_registry: set[str] | None = None
+) -> tuple[list[NinjaEdge], list[NinjaAlias], list[TargetResult]]:
+    """Build the standalone Verilator fabric binary and wire Rust E2E tests."""
+    sim_cfg = project.hps_sim
+    if sim_cfg is None:
+        return [], [], []
+
+    flist_registry = flist_registry if flist_registry is not None else set()
+    edges: list[NinjaEdge] = []
+    aliases: list[NinjaAlias] = []
+    results: list[TargetResult] = []
+
+    verilator = inv.resolve(ToolId.VERILATOR)
+    bender = inv.resolve(ToolId.BENDER)
+    swim = inv.resolve(ToolId.SWIM)
+    zig = inv.resolve(ToolId.ZIG)
+    cargo = inv.resolve(ToolId.CARGO)
+
+    sim_blockers = [
+        b
+        for b in (
+            _missing_tool_blocker(
+                inv,
+                ToolId.VERILATOR,
+                "required to build the standalone Verilator HPS fabric simulator",
+            ),
+            _missing_tool_blocker(
+                inv,
+                ToolId.SWIM,
+                "required to build build/spade.sv for the Verilator HPS fabric simulator",
+            ),
+            _missing_tool_blocker(
+                inv,
+                ToolId.BENDER,
+                "required to resolve the Verilator HPS fabric simulator source set",
+            ),
+        )
+        if b is not None
+    ]
+
+    if not sim_blockers:
+        assert verilator.path is not None
+        assert bender.path is not None
+        fs = project.filesets[sim_cfg.fileset]
+        target = fs.bender_target or fs.name
+        flist = _P(f"build/hdl/{target}.f")
+        if target not in flist_registry:
+            flist_inputs = [_P("Bender.yml"), _P("Bender.lock")]
+            flist_inputs.extend(
+                f for f in fs.files if str(f).startswith("build/generated/")
+            )
+            if any(
+                str(f) == str(project.spade.generated_verilog)
+                for f in fs.files
+            ):
+                flist_inputs.append(project.spade.generated_verilog)
+            flist_cmd = shjoin([str(bender.path), "script", "flist", "-t", target])
+            edges.append(
+                NinjaEdge(
+                    rule="BENDER_FLIST",
+                    outputs=(flist,),
+                    inputs=tuple(flist_inputs),
+                    command=f"mkdir -p build/hdl && {flist_cmd} > {shq(str(flist))}",
+                    description=f"bender sources {target}",
+                )
+            )
+            flist_registry.add(target)
+
+        rel_out = os.path.relpath(str(sim_cfg.binary), str(sim_cfg.obj_dir))
+        cflags = " ".join(
+            [
+                *sim_cfg.cxx_flags,
+                *(f"-I{project.root / str(inc)}" for inc in sim_cfg.include_dirs),
+            ]
+        )
+        verilator_argv = [
+            str(verilator.path),
+            "--cc",
+            "--exe",
+            "--build",
+            "--timing",
+            "-Wno-fatal",
+            "--top-module",
+            sim_cfg.top_module,
+            "--Mdir",
+            str(sim_cfg.obj_dir),
+            "-o",
+            rel_out,
+            "-CFLAGS",
+            cflags,
+            "-f",
+            str(flist),
+            *(str(src) for src in sim_cfg.cpp_sources),
+        ]
+        # Prefer Verilator's own prefix first on PATH (matches pybuild/sim/runner.py)
+        # so its Perl wrapper and helper tools come from the same install tree.
+        verilator_env = f'PATH={shq(str(verilator.path.parent))}:"$PATH" '
+        build_cmd = (
+            f"rm -rf {shq(str(sim_cfg.obj_dir))} {shq(str(sim_cfg.binary))} && "
+            f"mkdir -p {shq(str(sim_cfg.build_dir))} && "
+            f"{verilator_env}{shjoin(verilator_argv)}"
+        )
+        edges.append(
+            NinjaEdge(
+                rule="VERILATOR_HPS_SIM",
+                outputs=(sim_cfg.binary,),
+                inputs=(flist, *sim_cfg.cpp_sources),
+                implicit=(
+                    *fs.files,
+                    *sim_cfg.cpp_headers,
+                    *sim_cfg.generated_headers,
+                ),
+                command=build_cmd,
+                description=f"verilator build {sim_cfg.top_module} -> {sim_cfg.binary}",
+            )
+        )
+        aliases.append(NinjaAlias(ALIAS_HPS_SIM, (str(sim_cfg.binary),)))
+        results.append(
+            TargetResult(
+                name=ALIAS_HPS_SIM,
+                group=TargetId.HPS,
+                description="standalone Verilator fabric simulator for Rust HPS E2E testing",
+                ready=True,
+                in_group_alias=False,
+                outputs=(str(sim_cfg.binary),),
+                ninja_target=ALIAS_HPS_SIM,
+            )
+        )
+    else:
+        results.append(
+            TargetResult(
+                name=ALIAS_HPS_SIM,
+                group=TargetId.HPS,
+                description="standalone Verilator fabric simulator for Rust HPS E2E testing",
+                ready=False,
+                in_group_alias=False,
+                outputs=(str(sim_cfg.binary),),
+                blockers=tuple(sim_blockers),
+            )
+        )
+
+    test_blockers = [
+        *sim_blockers,
+        *(
+            b
+            for b in (
+                _missing_tool_blocker(
+                    inv,
+                    ToolId.ZIG,
+                    "required to build the Zig bootloader and payloads for HPS E2E simulation",
+                ),
+                _missing_tool_blocker(
+                    inv,
+                    ToolId.CARGO,
+                    "required to compile and run the Rust HPS E2E integration tests",
+                ),
+            )
+            if b is not None
+        ),
+    ]
+
+    if not test_blockers:
+        assert cargo.path is not None
+        hps = project.hps
+        sim_bin_abs = str(project.root / str(sim_cfg.binary))
+        root_abs = str(project.root)
+        env_prefix = f"INGRID_SIM_BIN={shq(sim_bin_abs)} INGRID_ROOT={shq(root_abs)} "
+        cargo_cmds = [
+            env_prefix
+            + shjoin(
+                [
+                    str(cargo.path),
+                    "test",
+                    "--locked",
+                    "--manifest-path",
+                    str(hps.manifest),
+                    "--target-dir",
+                    str(hps.cargo_dir),
+                    "-p",
+                    pkg,
+                    "--test",
+                    test_name,
+                ]
+            )
+            for pkg, test_name in sim_cfg.test_targets
+        ]
+        test_inputs = tuple(
+            dict.fromkeys(
+                (
+                    sim_cfg.binary,
+                    *sim_cfg.firmware_inputs,
+                    *sim_cfg.extra_test_inputs,
+                    hps.manifest,
+                    hps.lockfile,
+                    *hps.sources,
+                    *hps.generated_inputs,
+                    *sim_cfg.test_sources,
+                )
+            )
+        )
+        edges.append(
+            NinjaEdge(
+                rule="CARGO_HPS_SIM_TEST",
+                outputs=(sim_cfg.test_stamp,),
+                inputs=test_inputs,
+                command=(
+                    "mkdir -p build/test && "
+                    + " && ".join(cargo_cmds)
+                    + f" && touch {shq(str(sim_cfg.test_stamp))}"
+                ),
+                description="cargo Rust HPS <-> Verilator fabric E2E integration tests",
+            )
+        )
+        aliases.append(NinjaAlias(ALIAS_TEST_HPS_SIM, (str(sim_cfg.test_stamp),)))
+        results.append(
+            TargetResult(
+                name=ALIAS_TEST_HPS_SIM,
+                group=None,
+                description="Rust HPS <-> Verilator fabric end-to-end integration tests",
+                ready=True,
+                outputs=(str(sim_cfg.test_stamp),),
+                ninja_target=ALIAS_TEST_HPS_SIM,
+            )
+        )
+    else:
+        results.append(
+            TargetResult(
+                name=ALIAS_TEST_HPS_SIM,
+                group=None,
+                description="Rust HPS <-> Verilator fabric end-to-end integration tests",
+                ready=False,
+                outputs=(str(sim_cfg.test_stamp),),
+                blockers=tuple(test_blockers),
+            )
+        )
+
     return edges, aliases, results
 
 
@@ -2501,7 +2757,9 @@ _RULES: tuple[NinjaRule, ...] = (
     NinjaRule("CARGO_BUILD", "cargo cross-build $out"),
     NinjaRule("CARGO_CHECK", "cargo compile check $out"),
     NinjaRule("CARGO_TEST", "cargo check/test HPS workspace $out"),
+    NinjaRule("CARGO_HPS_SIM_TEST", "cargo HPS <-> Verilator E2E tests $out"),
     NinjaRule("VERILATOR_LINT", "verilator lint $out"),
+    NinjaRule("VERILATOR_HPS_SIM", "verilator build HPS fabric simulator $out"),
     NinjaRule("QUARTUS_PROJECT", "quartus_sh project $out"),
     NinjaRule("QUARTUS_COMPILE", "quartus_sh --flow compile [pool: quartus]"),
     NinjaRule("QUARTUS_COMPILE_FAST", "quartus fast dev compile (FAST FIT, no STA) [pool: quartus]"),
@@ -2706,6 +2964,7 @@ def build_graph(
     collect((_soc(project, inv, flist_registry),))
     collect((_spade(project, inv),))
     collect((_tests(project, inv, flist_registry),))
+    collect((_hps_sim(project, inv, flist_registry),))
     collect((_linux(project, inv),))
     collect((_sd_image(project, inv),))
     collect((_docs(project, inv),))
@@ -2763,7 +3022,7 @@ def group_ready(targets: Mapping[str, TargetResult], group: TargetId) -> bool:
 def group_blockers(targets: Mapping[str, TargetResult], group: TargetId) -> list[Blocker]:
     out: list[Blocker] = []
     for r in targets.values():
-        if r.group is group:
+        if r.group is group and r.in_group_alias:
             for b in r.blockers:
                 if b not in out:
                     out.append(b)

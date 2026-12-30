@@ -30,9 +30,10 @@ rtl/                     project SystemVerilog
   smoke_axil_periph.sv     AXI4-Lite register block (ID/SCRATCH/COUNT/CTRL)
   smoke_axi_mem.sv         AXI4 slave RAM with W-backpressure + variable R latency
   de10_nano_blinky.sv      board-facing top matching the ported pin constraints
-sim/                     cocotb benches + runners
+sim/                     cocotb benches + standalone Verilator harness
   test/                    unit and single-DUT cocotb benches (sim.test.*)
   ip/                      verification IP + nonsynthesizable helpers
+  verilator/               portable fabric top + C++ Verilator harness for Rust HPS E2E sim
   run_tests.py             thin wrapper (preserved CLI)
   run_soc.py               reserved whole-chip/stack entry point (not implemented)
 tests/                   pytest: config, tools, ninja graph, CLI behavior
@@ -67,6 +68,8 @@ uv run ingrid test smoke --sim questa   # cocotb tests under licensed Questa-Alt
 uv run ingrid build firmware     # Zig soft-core firmware build
 uv run ingrid build hps          # Rust HPS library/CLI ARM Cortex-A9 cross-build
 uv run ingrid test hps           # Rust HPS workspace check + behavioral tests
+uv run ingrid build hps-sim      # Standalone Verilator fabric simulator binary
+uv run ingrid test hps-sim       # End-to-end Rust HPS <-> Verilator fabric tests
 uv run ingrid build soc          # headless Quartus compile -> SOF -> RBF
 uv sync --group docs             # one-time optional Sphinx RTD docs dependencies
 uv run ingrid build docs         # build standalone Sphinx HTML docs under build/docs/html/

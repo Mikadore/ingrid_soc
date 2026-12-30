@@ -284,6 +284,28 @@ class HpsToolConfig:
 
 
 @dataclass(frozen=True)
+class HpsSimConfig:
+    """Standalone Verilator fabric simulator + Rust HPS E2E test schema."""
+
+    fileset: str
+    top_module: str
+    cpp_sources: tuple[PurePosixPath, ...]
+    cpp_headers: tuple[PurePosixPath, ...]
+    generated_headers: tuple[PurePosixPath, ...]
+    include_dirs: tuple[PurePosixPath, ...]
+    build_dir: PurePosixPath
+    obj_dir: PurePosixPath
+    binary: PurePosixPath
+    test_stamp: PurePosixPath
+    #: (cargo_package, integration_test_name) pairs executed by `test-hps-sim`.
+    test_targets: tuple[tuple[str, str], ...]
+    test_sources: tuple[PurePosixPath, ...]
+    firmware_inputs: tuple[PurePosixPath, ...]
+    extra_test_inputs: tuple[PurePosixPath, ...] = ()
+    cxx_flags: tuple[str, ...] = ("-std=c++17", "-O2")
+
+
+@dataclass(frozen=True)
 class SpadeConfig:
     """Swim project at the repository root and its generated output.
 
@@ -399,6 +421,8 @@ class ProjectConfig:
     # SystemVerilog core twin under rtl/archive/spade_sv/): separate build
     # outputs, opt-in historical comparison only (never part of `soc`).
     platform_archive_sv: PlatformDesignerConfig | None = None
+    #: Optional standalone Verilator fabric simulator + Rust HPS E2E test flow.
+    hps_sim: HpsSimConfig | None = None
     #: build-system policy records (pybuild.config.decisions); build.py
     #: passes them explicitly so the description dependency is visible.
     decisions: tuple[Decision, ...] = ALL_DECISIONS
