@@ -21,9 +21,12 @@ The top-level entity `ingrid_spade_core` orchestrates variable-length 16-bit/32-
 | `irq_timer` | Input | `bool` | 1 | Core clock, level-high | Synchronous machine timer interrupt (`mip.MTIP`, bit 7, cause 7). |
 | `irq_external` | Input | `bool` | 1 | Core clock, level-high | Synchronous machine external interrupt (`mip.MEIP`, bit 11, cause 11). |
 | `mtime_value` | Input | `uint<64>` | 64 | Core clock | Live 64-bit CLINT `MTIME` conduit feeding the read-only `Zicntr` `time` CSR (`0xC01`). |
-| `amo_allowed` | Input | `bool` | 1 | Combinational from registered `data_addr_r` | Asserted (`is_bram \|\| is_ddr`) by `ingrid_spade_core_wrapper` for RAM regions; `0` traps `LR` (cause 5) / `SC` & `AMO` (cause 7) pre-bus on MMIO/unmapped addresses. |
+| `amo_allowed` | Input | `bool` | 1 | Combinational from registered `data_addr_r` | Asserted (`is_bram \|\| is_ddr`) by `ingrid_spade_core_wrapper` for RAM regions; `0` traps `LR` (cause 5) / `SC`, `AMO`, and `cbo.*` (cause 7) pre-bus on MMIO/unmapped addresses. |
 | `order_ack` | Input | `bool` | 1 | Core clock | Completes the requested platform ordering barrier. |
 | `order_req` | Output | `inv bool` | 1 | Core clock | Held until acknowledgement for FENCE and before and after each atomic operation. |
+| `cbo_ack` | Input | `bool` | 1 | Core clock | Completes the requested `Zicbom` cache-block management operation (`CboExecute`). |
+| `cbo_req` | Output | `inv bool` | 1 | Core clock | Held in `CboExecute` until `cbo_ack` after all 32-byte block PMP/RAM checks succeed. |
+| `cbo_op` | Output | `inv uint<2>` | 2 | Core clock | Effective CBO operation (`1 = Inval`, `2 = Clean`, `3 = Flush`, including S/U `CBIE = 01` flush override); 32-byte aligned block address is presented on `amo_addr`. |
 | `dbg_addr` | Input | `uint<5>` | 5 | Combinational | Architectural register index (`0`–`31`) for live debug observation. |
 | `avm_address` | Output | `inv uint<32>` | 32 | Core clock | 8-byte-aligned Avalon-MM byte address (`addr & 0xFFFF_FFF8`). |
 | `avm_read` | Output | `inv bool` | 1 | Core clock | Avalon-MM read request; suppressed during `rst` and for misaligned, out-of-range, or PMP-denied fetch/load accesses (a denied access never asserts `avm_read`). |
@@ -46,7 +49,7 @@ The top-level entity `ingrid_spade_core` orchestrates variable-length 16-bit/32-
 
 | Register | Type | Reset Value | Purpose |
 |---|---|---|---|
-| `state` | `CoreState` | `CoreState::FetchRequest` | Current top-level FSM state (18 variants). |
+| `state` | `CoreState` | `CoreState::FetchRequest` | Current top-level FSM state (20 variants). |
 | `pc` | `uint<64>` | `0u64` | Architectural 64-bit program counter; held constant during multi-cycle execution until commit or trap. |
 | `instruction` | `uint<32>` | `0u32` | Registered 32-bit fetched instruction word; decoded combinationally throughout execution and data phases. |
 | `prepared` | `PreparedExec` | Zeroed / `AluOp::ADD` / `None` / `false` | Execution context captured at the end of `Execute` and held stable through `Compute`, `Data*`, and `Mdu*`. |
@@ -87,6 +90,8 @@ Verification harnesses and probe tooling read the declaration-order indices of `
 | 15 | `CsrCommit` | — | — |
 | 16 | `AtomicOrderBefore` | — | — |
 | 17 | `AtomicOrderAfter` | — | — |
+| 18 | `CboCheck` | — | — |
+| 19 | `CboExecute` | — | — |
 
 ---
 
@@ -114,9 +119,15 @@ stateDiagram-v2
     Execute --> FetchRequest : csr_commit (pc <- pc+len, optional rd wr)
     Execute --> Wait : M/S WFI & seq_ok
     Execute --> MduRequest : is_multiply or is_divide
-    Execute --> Compute : ALU / BitManip / Load / Store / Atomic / Branch / Jump / Fence
+    Execute --> Compute : ALU / BitManip / Load / Store / Atomic / Branch / Jump / Fence / CBO
 
-    Compute --> FetchRequest : compute_trap (target/seq 0/1)
+    Compute --> FetchRequest : compute_trap (target/seq 0/1 or CBO priv 2)
+    Compute --> CboCheck : permitted CBO (data_addr_r <= rs1 & ~31)
+    CboCheck --> CboCheck : scanning 4x8B chunks (PMP + RAM)
+    CboCheck --> FetchRequest : range / PMP / !amo_allowed fault (cause 7)
+    CboCheck --> CboExecute : all 32B block checks passed
+    CboExecute --> CboExecute : !cbo_ack
+    CboExecute --> FetchRequest : cbo_ack (clears reservation, retires)
     Compute --> DataRequest : (Load / Store / Atomic) & seq_ok (data_addr_r <= alu.result)
     Compute --> FetchRequest : ALU / BitManip / Branch / Jump commit or FENCE acknowledged
     Compute --> Compute : FENCE waiting for platform barrier
@@ -159,7 +170,9 @@ stateDiagram-v2
 | `FetchResponse` | Holds `fetch_response` readiness high (`awaiting_fetch`); checks Beat-2 range & PMP at `pc + 2` when a 32-bit instruction straddles `pc % 4 == 2`. | `fetch_done && fetch_fault` → cause 1 (`tval = pc`); straddling 32-bit instruction with `!hi_in_range` or `!hi_pmp_ok` → cause 1 (`tval = pc + 2`, zero Beat-2 bus read). | Fault → `FetchRequest`. 32-bit straddle → `FetchHiRequest`. Otherwise latches instruction + `length_bytes` (`2` or `4`), enters `Execute`. |
 | `FetchHiRequest` / `FetchHiResponse` | Issues Beat-2 halfword fetch at `pc + 2` and merges `{hi16, lo16}` into the 32-bit instruction word. | `fetch_fault` → cause 1 (`tval = pc + 2`). | Merges 32-bit instruction (`length_bytes = 4`) and enters `Execute`. |
 | `Execute` | Combinational RV64C decompression + decode, regfile read, CSR query (`csr_check`); M/S/U privilege checks in CSR/Execute. | Priority: `Illegal` (2, `tval = zext(raw16)` or `zext(raw32)`) > `ECALL` (8 in U / 9 in S / 11 in M) > `EBREAK` (3) > `MRET` (S/U illegal 2; M target misalign `(mepc & 1) != 0` 0 > range 1) > `SRET` (U illegal 2; M/S target misalign `(sepc & 1) != 0` 0 > range 1) > `CSR` (illegal/privilege/RO-write 2 > `seq_ok` 1) > `WFI` (U illegal 2; M/S legal > `seq_ok` 1). | Trap/`MRET`/`SRET`/CSR → `FetchRequest`; M/S-mode `WFI` → `Wait`; MDU → captures `prepared`, enters `MduRequest`; others → captures `prepared`, enters `Compute`. |
-| `Compute` | Evaluates `ingrid_alu` and `ingrid_bitmanip` (`Zbb`) on registered `prepared`. | Checks target and sequential PC; FENCE waits for `order_ack`. | Load/store/atomic registers `data_addr_r` and enters `DataRequest`; FENCE commits only after its barrier. |
+| `Compute` | Evaluates `ingrid_alu` and `ingrid_bitmanip` (`Zbb`) on registered `prepared`; evaluates S/U `menvcfg`/`senvcfg` gating for `cbo.*`. | Checks target and sequential PC; FENCE waits for `order_ack`; disallowed S/U `cbo.*` traps Illegal (cause 2). | Load/store/atomic registers `data_addr_r` and enters `DataRequest`; permitted `cbo.*` latches `data_addr_r <= rs1 & ~31`, `cbo_eff_op_r`, and enters `CboCheck`; FENCE commits only after its barrier. |
+| `CboCheck` | Scans all 4 × 8-byte aligned chunks (all 8 × 4-byte PMP granules) of the 32-byte block using the shared 30-bit PMP checker (`PmpAccess::Load`, i.e., `R \|\| W`) and `amo_allowed`. | Any chunk failing 32-bit range, PMP `R \|\| W`, or `!amo_allowed` traps Store/AMO Access Fault (cause 7, `tval = prepared.a` unmasked `rs1`) strictly pre-bus. | All 4 chunks pass → enters `CboExecute` (holding `data_addr_r = rs1 & ~31`). |
+| `CboExecute` | Holds `cbo_req = 1`, `cbo_op = cbo_eff_op_r`, and `amo_addr = rs1 & ~31` until `cbo_ack`. | Interrupt entry suppressed while `cbo_req` is in flight. | On `cbo_ack`, retires (`instret_retire`), clears core-local `Zalrsc` reservation, advances `pc <= pc + length_bytes`, and returns to `FetchRequest`. |
 | `DataRequest` | Shared PMP, range, RAM-only atomic and alignment checks precede any atomic barrier or data command. | Faults trap before issuing the operation. Failed `SC` writes `rd = 1` without a store. | Valid atomics enter `AtomicOrderBefore` once, then return to issue the operation; failed `SC` enters `AtomicOrderAfter`. |
 | `DataResponse` | Holds `data_response` readiness high (`awaiting_data`). | `data_done && data_fault` → cause 4 (load) or 6 (store), `tval = data_addr_r`. | Successful loads/stores enter `FetchRequest`; LR/SC enter `AtomicOrderAfter`. |
 | `AmoReadResponse` / `AmoWriteRequest` / `AmoWriteResponse` | Executes non-interruptible `AMO*.{W,D}` read → ALU compute → write. | Interrupt entry suppressed between read and write. | Commits the result, then waits in `AtomicOrderAfter`. |

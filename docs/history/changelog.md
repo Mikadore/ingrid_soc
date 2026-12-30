@@ -291,6 +291,25 @@ records**. For current behavior, always consult the living docs under
   and Python build-graph tests (`uv run pytest`). Not yet wired into
   `ingrid_spade_core`, synthesized in Quartus, or run on DE10-Nano hardware.
 
+### Phase 13 — RISC-V `Zicbom` (v1.0) Cache-Block Management (2026-12-30)
+- **Core ISA, CSRs, PMP/PMA & targeted L1 line invalidation (`src/decode.spade`, `src/csr.spade`, `src/main.spade`, `src/cache_l1_v0.spade`, `ingrid_spade_core_wrapper.sv`):**
+  Implemented ratified **RISC-V `Zicbom` v1.0** (`cbo.inval`, `cbo.clean`,
+  `cbo.flush` on fixed 32-byte blocks; `cbo.zero` / `Zicboz` explicitly traps
+  Illegal Instruction cause 2), MRW `menvcfg` (`0x30A`) and SRW `senvcfg`
+  (`0x10A`) with `CBIE[5:4]` WARL (`10 -> 00`, `01` flush override) and
+  `CBCFE[6]` M/S/U privilege gating, pre-bus `CboCheck` across all 8 × 4-byte
+  PMP granules (`R || W`, Store/AMO Access Fault cause 7 with exact unmasked
+  `rs1` in `mtval`/`stval` on high-64b, PMP, or non-RAM `!amo_allowed` MMIO
+  faults), core-local `Zalrsc` reservation clearing on `cbo.*`, targeted
+  4-phase single-line invalidation (`inval_line_req/addr/ack`) in
+  `ingrid_cache_l1_v0` (preserving tag mismatches with zero DDR traffic), and
+  wrapper DDR/BRAM dispatch (`cbo.inval` targeted L1 inval, `cbo.clean` DDR
+  bank-drain barrier keeping L1 hits valid, `cbo.flush` bank-drain + targeted
+  L1 inval). Verified across Verilator cocotb (`test_spade_decode`,
+  `test_spade_csr`, `test_spade_cache_l1_v0` 12/12, `test_ingrid_spade_zicbom`
+  5/5, `test_ingrid_ddr_wrapper` 7/7), `pytest`, Rust `ingrid-hps`, and
+  `ingrid test hps-sim` (`verilator_e2e` + `verilator_cli_e2e`).
+
 ---
 
 ## Legacy Document ID Lookup (`docs/01`–`docs/29`)

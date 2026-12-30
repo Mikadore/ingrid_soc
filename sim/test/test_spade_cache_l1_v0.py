@@ -62,6 +62,8 @@ def drive_idle_inputs(dut) -> None:
     dut.ddr_readdatavalid.value = 0
     dut.drain_req.value = 0
     dut.inval_req.value = 0
+    dut.inval_line_req.value = 0
+    dut.inval_line_addr.value = 0
 
 
 async def reset_dut(dut) -> None:
@@ -160,12 +162,15 @@ class Ddr256SlaveBfm:
             d_be = int(dut.ddr_byteenable.value)
             drain_ack = int(dut.drain_ack.value)
             inval_ack = int(dut.inval_ack.value)
+            inval_line_ack = int(dut.inval_line_ack.value)
             core_wrq = int(dut.core_waitrequest.value)
 
             # Global command/maintenance invariants.
             assert not (d_read and d_write), "ddr_read and ddr_write asserted together"
-            assert not (drain_ack and inval_ack), "drain_ack and inval_ack asserted together"
-            if drain_ack or inval_ack:
+            assert (drain_ack + inval_ack + inval_line_ack) <= 1, (
+                "multiple maintenance acks asserted together"
+            )
+            if drain_ack or inval_ack or inval_line_ack:
                 assert core_wrq == 1, "core_waitrequest must stay high during maintenance ack"
                 assert d_read == 0 and d_write == 0, "DDR command active during maintenance ack"
 
@@ -333,6 +338,8 @@ async def test_reset_defaults_and_reset_recovery(dut):
     dut.ddr_readdatavalid.value = 1
     dut.drain_req.value = 1
     dut.inval_req.value = 1
+    dut.inval_line_req.value = 1
+    dut.inval_line_addr.value = 0x123456
     start_clock(dut)
     await step(dut, 2)
 
@@ -346,6 +353,7 @@ async def test_reset_defaults_and_reset_recovery(dut):
     assert int(dut.ddr_byteenable.value) == 0
     assert int(dut.drain_ack.value) == 0
     assert int(dut.inval_ack.value) == 0
+    assert int(dut.inval_line_ack.value) == 0
     assert int(dut.busy.value) == 0
     assert int(dut.err_protocol.value) == 0
 
@@ -1118,5 +1126,209 @@ async def test_cache_write_through_coherence(dut):
         got, _ = await core_read(dut, line_b + 8)
         assert got == 0xABCD_1234_5678_EF01
         assert bfm.read_count == 2
+    finally:
+        bfm.stop()
+
+
+async def run_inval_line_handshake(dut, addr: int) -> None:
+    """Execute one complete 4-phase inval_line_req -> inval_line_ack handshake."""
+    dut.inval_line_addr.value = addr & MAX_U26
+    dut.inval_line_req.value = 1
+    for _ in range(32):
+        await Timer(2, unit="ns")
+        if int(dut.inval_line_ack.value) == 1:
+            break
+        await RisingEdge(dut.clk)
+    else:
+        raise AssertionError(f"inval_line_ack timed out for addr={addr:#x}")
+    await RisingEdge(dut.clk)
+    dut.inval_line_req.value = 0
+    for _ in range(10):
+        await Timer(2, unit="ns")
+        if int(dut.inval_line_ack.value) == 0:
+            await RisingEdge(dut.clk)
+            return
+        await RisingEdge(dut.clk)
+    raise AssertionError(f"inval_line_ack failed to deassert for addr={addr:#x}")
+
+
+@cocotb.test()
+async def test_cache_targeted_line_invalidate_hit_mismatch_and_zero_ddr(dut):
+    """Targeted inval_line clears ONLY matching (tag,index), preserves tag mismatches & other sets, zero DDR traffic."""
+    await reset_dut(dut)
+    bfm = Ddr256SlaveBfm(dut, wait_fn=lambda *_: 1, latency_fn=lambda *_: 2)
+    bfm.start()
+    try:
+        # line_a and line_alias share set index 0x15 with distinct tags (0 vs 1).
+        line_a = 0x000_02A0
+        line_alias = 0x000_42A0
+        line_neighbor = 0x000_02C0  # set 0x16
+        line_lo = 0x000_0000        # set 0, tag 0x000
+        line_lo_alias = 0x000_4000  # set 0, tag 0x001
+        line_hi = 0x3FF_FFE0        # set 511, tag 0xFFF
+        line_hi_alias = 0x3FB_FFE0  # set 511, tag 0xFFE
+
+        cached_lines = (line_a, line_neighbor, line_lo, line_hi)
+        for idx, base in enumerate(cached_lines, start=1):
+            for lane in range(4):
+                bfm.seed_u64(base + lane * 8, (idx << 56) | (base << 8) | lane)
+            got, _ = await core_read(dut, base)
+            assert got == bfm.read_u64(base)
+        assert bfm.read_count == 4
+        assert bfm.write_count == 0
+
+        # Mutate backing DDR for ALL four cached lines (simulating HPS DMA).
+        for idx, base in enumerate(cached_lines, start=1):
+            for lane in range(4):
+                bfm.seed_u64(base + lane * 8, (0x80 | idx) << 56 | (base << 8) | lane)
+
+        # 1. Tag-mismatch targeted invalidations on line_alias, line_lo_alias, line_hi_alias:
+        #    MUST preserve every cached line and generate ZERO DDR traffic!
+        for alias_addr in (line_alias + 7, line_lo_alias + 31, line_hi_alias + 13):
+            await run_inval_line_handshake(dut, alias_addr)
+        assert bfm.read_count == 4 and bfm.write_count == 0
+
+        # All four cached lines must still HIT with their OLD data!
+        for idx, base in enumerate(cached_lines, start=1):
+            got, _ = await core_read(dut, base + 8)
+            assert got == ((idx << 56) | (base << 8) | 1), (
+                f"tag-mismatch inval_line evicted cached line {base:#x}!"
+            )
+        assert bfm.read_count == 4
+
+        # 2. Targeted invalidate of line_a using UNALIGNED offset (+19):
+        #    clears ONLY line_a; neighbor, lo, and hi MUST remain cached hits!
+        await run_inval_line_handshake(dut, line_a + 19)
+        assert bfm.read_count == 4 and bfm.write_count == 0
+
+        # line_neighbor, line_lo, line_hi still hit old data with ZERO DDR reads.
+        for idx, base in ((2, line_neighbor), (3, line_lo), (4, line_hi)):
+            got, _ = await core_read(dut, base + 16)
+            assert got == ((idx << 56) | (base << 8) | 2)
+        assert bfm.read_count == 4
+
+        # line_a misses and refills the NEW backing DDR data across all 4 lanes!
+        for lane in range(4):
+            got, _ = await core_read(dut, line_a + lane * 8)
+            assert got == ((0x81 << 56) | (line_a << 8) | lane)
+        assert bfm.read_count == 5
+
+        # 3. Targeted invalidate of boundary sets (set 0 tag 0, set 511 tag 0xFFF).
+        await run_inval_line_handshake(dut, line_lo + 31)
+        await run_inval_line_handshake(dut, line_hi + 5)
+        assert bfm.read_count == 5 and bfm.write_count == 0
+
+        # line_neighbor still hits old data!
+        got, _ = await core_read(dut, line_neighbor + 24)
+        assert got == ((2 << 56) | (line_neighbor << 8) | 3)
+        assert bfm.read_count == 5
+
+        # line_lo and line_hi refill new DDR data!
+        got_lo, _ = await core_read(dut, line_lo)
+        assert got_lo == ((0x83 << 56) | (line_lo << 8) | 0)
+        got_hi, _ = await core_read(dut, line_hi + 24)
+        assert got_hi == ((0x84 << 56) | (line_hi << 8) | 3)
+        assert bfm.read_count == 7
+        assert bfm.write_count == 0
+    finally:
+        bfm.stop()
+
+
+@cocotb.test()
+async def test_cache_targeted_line_invalidate_mid_flight_and_priority(dut):
+    """Verify drain > inval > inval_line priority and mid-read/mid-write targeted line invalidate ordering."""
+    await reset_dut(dut)
+    bfm = Ddr256SlaveBfm(dut, wait_fn=lambda *_: 1, latency_fn=lambda *_: 3)
+    bfm.start()
+    try:
+        # 1. Priority when drain_req + inval_req + inval_line_req are asserted together:
+        #    drain_ack -> inval_ack -> inval_line_ack.
+        dut.drain_req.value = 1
+        dut.inval_req.value = 1
+        dut.inval_line_req.value = 1
+        dut.inval_line_addr.value = 0x000_0100
+        await step(dut, 1)
+        assert int(dut.drain_ack.value) == 1
+        assert int(dut.inval_ack.value) == 0
+        assert int(dut.inval_line_ack.value) == 0
+        dut.drain_req.value = 0
+        await step(dut, 1)  # DrainAck -> Idle
+        assert int(dut.drain_ack.value) == 0
+        await step(dut, 1)  # Idle -> InvalAck
+        assert int(dut.inval_ack.value) == 1
+        assert int(dut.inval_line_ack.value) == 0
+        dut.inval_req.value = 0
+        await step(dut, 1)  # InvalAck -> Idle
+        assert int(dut.inval_ack.value) == 0
+        await step(dut, 1)  # Idle -> InvalLineLookup
+        assert int(dut.inval_line_ack.value) == 0
+        await step(dut, 1)  # InvalLineLookup -> InvalLineAck
+        assert int(dut.inval_line_ack.value) == 1
+        dut.inval_line_req.value = 0
+        await step(dut, 1)  # InvalLineAck -> Idle
+        assert int(dut.inval_line_ack.value) == 0
+        assert int(dut.busy.value) == 0
+
+        # 2. Mid-refill targeted invalidate on the SAME line: in-flight refill returns
+        #    old data, then InvalLineLookup immediately clears the newly refilled line.
+        mid_line = 0x000_0800
+        bfm.seed_u64(mid_line, 0x1111_2222_3333_4444)
+
+        async def trigger_mid_inval_same():
+            await step(dut, 3)
+            await run_inval_line_handshake(dut, mid_line + 12)
+
+        t1 = cocotb.start_soon(trigger_mid_inval_same())
+        got, _ = await core_read(dut, mid_line)
+        assert got == 0x1111_2222_3333_4444
+        await t1
+
+        bfm.seed_u64(mid_line, 0x5555_6666_7777_8888)
+        reads_before = bfm.read_count
+        got, _ = await core_read(dut, mid_line)
+        assert got == 0x5555_6666_7777_8888
+        assert bfm.read_count == reads_before + 1
+
+        # 3. Mid-refill targeted invalidate on a DIFFERENT tag at the same set:
+        #    in-flight refill completes AND stays valid (not evicted!).
+        mid_line2 = 0x000_0820
+        mid_line2_alias = 0x000_4820
+        bfm.seed_u64(mid_line2, 0xAAAA_0000_BBBB_0000)
+
+        async def trigger_mid_inval_alias():
+            await step(dut, 3)
+            await run_inval_line_handshake(dut, mid_line2_alias)
+
+        t2 = cocotb.start_soon(trigger_mid_inval_alias())
+        got, _ = await core_read(dut, mid_line2)
+        assert got == 0xAAAA_0000_BBBB_0000
+        await t2
+
+        bfm.seed_u64(mid_line2, 0x9999_9999_9999_9999)
+        reads_before = bfm.read_count
+        got, _ = await core_read(dut, mid_line2)
+        assert got == 0xAAAA_0000_BBBB_0000, "mid-refill alias inval_line wrongly cleared target line!"
+        assert bfm.read_count == reads_before
+
+        # 4. Mid-write targeted invalidate: write finishes on DDR and retires cleanly,
+        #    then line is invalidated so next read refills from DDR!
+        writes_before = bfm.write_count
+
+        async def trigger_mid_write_inval():
+            await step(dut, 2)
+            await run_inval_line_handshake(dut, mid_line2)
+
+        t3 = cocotb.start_soon(trigger_mid_write_inval())
+        await core_write(dut, mid_line2, 0xFEED_FACE_CAFE_BEEF, 0xFF)
+        await t3
+        assert bfm.write_count == writes_before + 1
+        assert bfm.read_u64(mid_line2) == 0xFEED_FACE_CAFE_BEEF
+
+        # Mutate DDR after write-through + invalidate -> next read MUST miss and see new DDR!
+        bfm.seed_u64(mid_line2, 0x0BAD_C0DE_1234_5678)
+        reads_before = bfm.read_count
+        got, _ = await core_read(dut, mid_line2)
+        assert got == 0x0BAD_C0DE_1234_5678
+        assert bfm.read_count == reads_before + 1
     finally:
         bfm.stop()

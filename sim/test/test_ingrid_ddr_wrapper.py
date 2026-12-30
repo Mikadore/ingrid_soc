@@ -38,6 +38,9 @@ from cocotb.triggers import RisingEdge, Timer
 
 from sim.test.spade_core_harness import (
     addi,
+    cbo_clean,
+    cbo_flush,
+    cbo_inval,
     csrrs,
     csrrw,
     i_type,
@@ -574,3 +577,332 @@ async def test_ddr_atomics_auto_drain_mmio_rejection_and_clint_rdtime(dut):
     assert any(kind == "read" and pbyte == bank3_barrier for (_t, kind, _w, pbyte, _be, _d) in bench.ddr_responder.trace)
     st = await bench.cache_ctrl.read64(CACHE_CTRL_REGS["STATUS"])
     assert (st & (ST_ERR_PROTOCOL | ST_ERR_UNMAPPED)) == 0
+
+
+@cocotb.test()
+async def test_zicbom_ddr3_coherence_clean_inval_flush_cbie_and_mmio_faults(dut):
+    """End-to-end real wrapper + ingrid_cache_l1_v0 proof of Zicbom v1.0 across DDR3, BRAM, MMIO, and S-mode CBIE=01."""
+    bench = BootSliceBench(dut, clk40_offset_ns=3)
+
+    # Addresses in 64 MiB DDR3 (16 KiB direct-mapped L1 stride = 0x4000):
+    #   line_a        = 0x8001_0000 (set 0, bank 0)
+    #   line_a_alias  = 0x8001_4000 (set 0, DIFFERENT tag -> tag mismatch must NOT evict line_a!)
+    #   line_neighbor = 0x8001_0020 (set 1, bank 0 -> must stay valid when line_a is invalidated!)
+    #   line_clean    = 0x8002_6000 (bank 6 -> cbo.clean drains bank 6 while keeping L1 hit!)
+    #   line_flush    = 0x8002_5000 (bank 5 -> cbo.flush drains bank 5 AND invalidates L1 line!)
+    #   line_cbie_fl  = 0x8002_4000 (bank 4 -> S-mode CBIE=01 cbo.inval drains bank 4 + invalidates!)
+    #   line_cbie_inv = 0x8002_2000 (bank 2 -> S-mode CBIE=11 cbo.inval invalidates ONLY, zero bank-2 drain!)
+    #   bram_slot     = 0x0000_4200 (uncached BRAM -> cbo.inval no-ops on L1, cbo.clean/flush run barrier)
+    line_a = DDR_CORE_BASE + 0x10000
+    line_a_alias = DDR_CORE_BASE + 0x14000
+    line_neighbor = DDR_CORE_BASE + 0x10020
+    line_clean = DDR_CORE_BASE + 0x26000
+    line_flush = DDR_CORE_BASE + 0x25000
+    line_cbie_fl = DDR_CORE_BASE + 0x24000
+    line_cbie_inv = DDR_CORE_BASE + 0x22000
+    bram_slot = 0x0000_4200
+
+    # Sync mailbox slot in BRAM (0x4300) used to coordinate HPS-side DDR mutation
+    # between Phase 1 (warm L1) and Phase 2 (Zicbom ops after HPS writes DDR).
+    # We use UART/CLINT? Even simpler: core writes a phase flag to BRAM RESULT+0x38
+    # (which is outside RESULT.MAGIC!) and loops reading RESULT+0x30 until HPS writes 1!
+    # Wait: writing BRAM triggers auto-drain if dirty_bank_mask!=0, which is actually
+    # helpful between phases so dirty_bank_mask starts clean at 0 before each phase!
+    # Even better: keep Phase 1..4 crystal clear with BRAM sync handshakes!
+    sync_core_ready = 0x0000_4300
+    sync_hps_go = 0x0000_4308
+    handler_pc = PAYLOAD_BASE + 0x600
+    smode_cbie01_pc = PAYLOAD_BASE + 0x700
+    smode_cbie11_pc = PAYLOAD_BASE + 0x780
+
+    # Helper to emit: write `phase` to sync_core_ready, poll sync_hps_go until == `phase`.
+    def _sync_with_hps(phase: int) -> list[int]:
+        out: list[int] = []
+        out.extend(_li_u32(28, sync_core_ready))
+        out.append(addi(phase, 0, 27))
+        out.append(_sd(0, 27, 28))
+        out.extend(_li_u32(28, sync_hps_go))
+        loop_idx = len(out)
+        out.append(_ld(0, 28, 26))
+        # bne x26, x27, -4 (loop back to _ld)
+        out.append(
+            (1 << 31)
+            | (0x3F << 25)
+            | (27 << 20)
+            | (26 << 15)
+            | (1 << 12)
+            | (0xE << 8)
+            | (1 << 7)
+            | 0x63
+        )
+        return out
+
+    insns: list[int] = []
+    insns.extend(_li_u32(10, handler_pc))
+    insns.append(csrrw(0, 0x305, 10))         # mtvec = handler_pc
+    # Allow S-mode full physical access via PMP TOR [0, 0xFFFF_FFFC) RWX.
+    insns.extend(_li_u32(10, 0x3FFFFFFF))
+    insns.append(csrrw(0, 0x3B0, 10))         # pmpaddr0
+    insns.append(addi(0x0F, 0, 10))           # TOR R|W|X
+    insns.append(csrrw(0, 0x3A0, 10))         # pmpcfg0
+    insns.append(addi(0, 0, 29))              # x29 = trap count = 0
+    insns.append(addi(0, 0, 20))              # x20 = packed trap causes
+
+    # --- Phase 1: Warm line_a, line_neighbor, line_clean, line_flush in L1 ---
+    insns.extend(_li_u32(1, line_a))
+    insns.extend(_li_u32(2, line_neighbor))
+    insns.extend(_li_u32(3, line_clean))
+    insns.extend(_li_u32(4, line_flush))
+    insns.append(_ld(0, 1, 11))               # warm line_a (old=0x1111)
+    insns.append(_ld(0, 2, 12))               # warm line_neighbor (old=0x2222)
+    insns.append(_ld(0, 3, 13))               # warm line_clean (old=0x3333)
+    insns.append(_ld(0, 4, 14))               # warm line_flush (old=0x4444)
+    insns.extend(_sync_with_hps(1))           # HPS mutates line_a & line_neighbor behind L1!
+
+    # --- Phase 2: Targeted cbo.inval (tag-mismatch preserves line_a; unaligned match refreshes ONLY line_a!) ---
+    insns.extend(_li_u32(5, line_a_alias + 11))
+    insns.append(cbo_inval(5))                # tag mismatch -> MUST preserve line_a!
+    insns.append(_ld(0, 1, 11))               # x11 MUST still be OLD 0x1111 (hit!)
+    insns.extend(_li_u32(5, line_a + 19))
+    insns.append(cbo_inval(5))                # matching tag/index (unaligned!) -> clears ONLY line_a!
+    insns.append(_ld(0, 1, 12))               # x12 MUST be NEW 0xAAAA (refill!)
+    insns.append(_ld(0, 2, 13))               # x13 MUST still be OLD 0x2222 (neighbor hit!)
+    insns.extend(_sync_with_hps(2))
+
+    # --- Phase 3: DDR3 cbo.clean (drains bank 6, KEEPS L1 hit!) ---
+    insns.extend(_li_u32(5, 0x6666))
+    insns.append(_sd(0, 5, 3))                # write-through hit to line_clean (bank 6 dirty!)
+    insns.extend(_li_u32(6, line_clean + 7))
+    insns.append(cbo_clean(6))                # drains bank 6, keeps line_clean valid in L1!
+    # Check CACHE_CTRL.STATUS right after cbo.clean (no BRAM write yet!):
+    insns.extend(_li_u32(7, CACHE_CTRL["core_base"]))
+    insns.append(_ld(CACHE_CTRL_REGS["STATUS"], 7, 14))  # x14[15:8] dirty_bank_mask MUST be 0!
+    insns.append(_ld(0, 3, 15))               # x15 = 0x6666 (MUST HIT in L1, zero DDR refill!)
+    insns.extend(_sync_with_hps(3))           # HPS verifies zero refill read of line_clean & mutates line_flush!
+
+    # --- Phase 4: DDR3 cbo.flush (drains bank 5 AND invalidates line_flush!) ---
+    insns.extend(_li_u32(5, 0x5555))
+    insns.append(_sd(0, 5, 4))                # write-through hit to line_flush (bank 5 dirty!)
+    insns.extend(_li_u32(6, line_flush + 29))
+    insns.append(cbo_flush(6))                # drains bank 5 AND invalidates line_flush!
+    insns.append(_ld(CACHE_CTRL_REGS["STATUS"], 7, 16))  # x16[15:8] dirty_bank_mask MUST be 0!
+    insns.extend(_sync_with_hps(4))           # HPS mutates line_flush to 0xF5F5 while it is invalidated!
+    insns.append(_ld(0, 4, 17))               # x17 MUST miss & refill 0xF5F5!
+
+    # --- Phase 5: S-mode CBIE=01 (cbo.inval executes as FLUSH -> drains bank 4!) ---
+    # Store return address in x25 for ECALL from S-mode.
+    insns.append(addi(0x10, 0, 5))            # menvcfg = 0x10 (CBIE=01, CBCFE=0)
+    insns.append(csrrw(0, 0x30A, 5))
+    insns.extend(_li_u32(5, 0x0800))          # MPP = S
+    insns.append(csrrw(0, 0x300, 5))
+    insns.extend(_li_u32(5, smode_cbie01_pc))
+    insns.append(csrrw(0, 0x341, 5))          # mepc = smode_cbie01_pc
+    # Placeholder: x25 = return PC right after mret (patched below!).
+    patch_cbie01_idx = len(insns)
+    insns.extend(_li_u32(25, 0))
+    insns.append(mret())
+    after_cbie01_pc = PAYLOAD_BASE + len(insns) * 4
+
+    # --- Phase 6: S-mode CBIE=11 (cbo.inval executes as pure INVAL -> bank 2 stays dirty!) ---
+    insns.append(addi(0x30, 0, 5))            # menvcfg = 0x30 (CBIE=11, CBCFE=0)
+    insns.append(csrrw(0, 0x30A, 5))
+    insns.extend(_li_u32(5, 0x0800))          # MPP = S
+    insns.append(csrrw(0, 0x300, 5))
+    insns.extend(_li_u32(5, smode_cbie11_pc))
+    insns.append(csrrw(0, 0x341, 5))
+    patch_cbie11_idx = len(insns)
+    insns.extend(_li_u32(25, 0))
+    insns.append(mret())
+    after_cbie11_pc = PAYLOAD_BASE + len(insns) * 4
+
+    # --- Phase 7: BRAM cbo.{inval,clean,flush} + MMIO/unmapped PMA faults (cause 7!) ---
+    insns.extend(_li_u32(5, bram_slot + 5))
+    insns.append(cbo_inval(5))                # BRAM inval -> L1 no-op
+    insns.append(cbo_clean(5))                # BRAM clean -> drains dirty bank 2!
+    insns.append(_ld(CACHE_CTRL_REGS["STATUS"], 7, 19))  # x19[15:8] MUST be 0 after BRAM cbo.clean!
+    insns.append(cbo_flush(5))                # BRAM flush -> ordering barrier
+
+    # MMIO & unmapped faults (must trap cause 7 with ZERO bus access & ZERO ERR_UNMAPPED!):
+    insns.extend(_li_u32(5, 0x0002_0108))     # UART
+    insns.append(cbo_inval(5))                # trap 1: cause 7, mtval=0x20108
+    insns.extend(_li_u32(5, 0x0002_0003))     # Mailbox (unaligned)
+    insns.append(cbo_clean(5))                # trap 2: cause 7, mtval=0x20003
+    insns.extend(_li_u32(5, 0x8400_0005))     # Unmapped above DDR
+    insns.append(cbo_flush(5))                # trap 3: cause 7, mtval=0x84000005
+
+    # Publish all results to BRAM RESULT and signal completion!
+    insns.extend(_li_u32(28, RESULT["base"]))
+    insns.append(_sd(0x08, 11, 28))           # line_a after alias inval (0x1111)
+    insns.append(_sd(0x10, 12, 28))           # line_a after true inval (0xAAAA)
+    insns.append(_sd(0x18, 13, 28))           # line_neighbor still cached (0x2222)
+    insns.append(_sd(0x20, 14, 28))           # CACHE_CTRL.STATUS after cbo.clean (dirty_mask==0)
+    insns.append(_sd(0x28, 15, 28))           # line_clean hit value (0x6666)
+    insns.append(_sd(0x30, 16, 28))           # CACHE_CTRL.STATUS after cbo.flush (dirty_mask==0)
+    insns.append(_sd(0x38, 17, 28))           # line_flush refill value (0xF5F5)
+    # Extra telemetry at 0x4100..0x4130 in BRAM!
+    insns.extend(_li_u32(28, 0x0000_4100))
+    insns.append(_sd(0x00, 18, 28))           # S-mode CBIE=01 STATUS (dirty_mask==0!)
+    insns.append(_sd(0x08, 21, 28))           # S-mode CBIE=11 STATUS (dirty_mask[2]==1!)
+    insns.append(_sd(0x10, 19, 28))           # STATUS after BRAM cbo.clean (dirty_mask==0!)
+    insns.append(_sd(0x18, 29, 28))           # trap_count (3)
+    insns.append(_sd(0x20, 20, 28))           # packed causes (7 | (7<<8) | (7<<16))
+    insns.append(_sd(0x28, 22, 28))           # last mtval (0x8400_0005)
+    insns.extend(_li_u32(28, RESULT["base"]))
+    insns.extend(_li_u32(27, 0x43424F31))     # "1OBC"
+    insns.append(_sd(0x00, 27, 28))
+    insns.append(wfi())
+
+    # Patch x25 return addresses for the two M->S hops.
+    insns[patch_cbie01_idx : patch_cbie01_idx + 7] = _li_u32(25, after_cbie01_pc)
+    insns[patch_cbie11_idx : patch_cbie11_idx + 7] = _li_u32(25, after_cbie11_pc)
+    assert len(insns) * 4 <= 0x600, f"main payload overflowed handler_pc: {len(insns)*4:#x}"
+
+    # Pad to handler_pc (0x600):
+    while len(insns) * 4 < 0x600:
+        insns.append(addi(0, 0, 0))
+    # M-mode trap handler:
+    #   If mcause == 9 (S-ECALL), return to M-mode at mepc = x25 (MPP=M)!
+    #   Else pack mcause into x20 |= (mcause << (x29*8)), record mtval in x22, x29++, mepc+=4, MRET!
+    insns.extend([
+        csrrs(23, 0x342, 0),                  # mcause
+        addi(-9, 23, 24),
+        # bne x24, x0, +24 (skip 6 insns to regular trap log)
+        (0 << 31) | (0 << 25) | (0 << 20) | (24 << 15) | (1 << 12) | (0xC << 8) | (0 << 7) | 0x63,
+        # S-ECALL -> return to M-mode at x25!
+        csrrw(0, 0x341, 25),
+        addi(0x600, 0, 24),                   # 0x600 << 2 = 0x1800 (MPP=M)
+        slli(24, 24, 2),
+        csrrw(0, 0x300, 24),
+        mret(),
+        # Regular trap log:
+        csrrs(22, 0x343, 0),                  # mtval
+        slli(24, 29, 3),                      # shift = x29 * 8
+        r_type(0, 24, 23, 0b001, 24, 0x33),   # sll
+        r_type(0, 24, 20, 0b110, 20, 0x33),   # or x20
+        addi(1, 29, 29),
+        csrrs(24, 0x341, 0),
+        addi(4, 24, 24),
+        csrrw(0, 0x341, 24),
+        mret(),
+    ])
+    assert len(insns) * 4 <= 0x700
+
+    # Pad to smode_cbie01_pc (0x700): write DDR bank 4, run cbo.inval (executes as FLUSH!), read STATUS -> x18, ecall!
+    while len(insns) * 4 < 0x700:
+        insns.append(addi(0, 0, 0))
+    insns.extend(_li_u32(8, line_cbie_fl))
+    insns.extend(_li_u32(9, 0x4400))
+    insns.append(_sd(0, 9, 8))                # dirties bank 4!
+    insns.append(cbo_inval(8))                # CBIE=01 -> MUST FLUSH (drain bank 4 + inval)!
+    insns.append(_ld(CACHE_CTRL_REGS["STATUS"], 7, 18))  # x18[15:8] MUST be 0!
+    insns.append(0x00000073)                  # ecall (cause 9 -> back to M!)
+    assert len(insns) * 4 <= 0x780
+
+    # Pad to smode_cbie11_pc (0x780): write DDR bank 2, run cbo.inval (pure INVAL!), read STATUS -> x21, ecall!
+    while len(insns) * 4 < 0x780:
+        insns.append(addi(0, 0, 0))
+    insns.extend(_li_u32(8, line_cbie_inv))
+    insns.extend(_li_u32(9, 0x2200))
+    insns.append(_sd(0, 9, 8))                # dirties bank 2!
+    insns.append(cbo_inval(8))                # CBIE=11 -> pure INVAL (bank 2 stays dirty!)
+    insns.append(_ld(CACHE_CTRL_REGS["STATUS"], 7, 21))  # x21[15:8] MUST have bit 2 set!
+    insns.append(0x00000073)                  # ecall (cause 9 -> back to M!)
+
+    blob = _pack(insns)
+    bench.load_images(payload_bytes=blob)
+    bench.ddr.write_word(line_a, 0x1111)
+    bench.ddr.write_word(line_neighbor, 0x2222)
+    bench.ddr.write_word(line_clean, 0x3333)
+    bench.ddr.write_word(line_flush, 0x4444)
+
+    await bench.reset()
+    await bench.release_core()
+    await bench.submit(PAYLOAD_BASE, PAYLOAD_BASE, len(blob), seq=1)
+    assert (await bench.wait_result(1))["result"] == RESULT_ACCEPTED
+
+    async def wait_phase(p: int) -> None:
+        for _ in range(15000):
+            if bench.responder.mem.read_word64(sync_core_ready) == p:
+                return
+            await RisingEdge(dut.clk40)
+        raise AssertionError(f"timed out waiting for phase {p}")
+
+    # Phase 1 complete: line_a & line_neighbor are warm in L1. Mutate DDR directly!
+    await wait_phase(1)
+    bench.ddr.write_word(line_a, 0xAAAA)
+    bench.ddr.write_word(line_neighbor, 0xBBBB)
+    trace_p1_end = len(bench.ddr_responder.trace)
+    bench.responder.mem.write_word(sync_hps_go, 1)
+
+    # Phase 2 complete: check DDR trace during Phase 2:
+    #   - cbo.inval(line_a_alias) & cbo.inval(line_a) issued ZERO DDR reads/writes themselves;
+    #   - ONLY line_a refilled (1 DDR read at 0x3001_0000), line_neighbor did NOT refill!
+    await wait_phase(2)
+    p2_reads = [
+        pbyte for (_t, kind, _w, pbyte, _be, _d) in bench.ddr_responder.trace[trace_p1_end:]
+        if kind == "read" and pbyte >= DDR_HPS_PHYS_BASE + 0x10000
+    ]
+    assert p2_reads == [DDR_HPS_PHYS_BASE + 0x10000], f"unexpected Phase 2 DDR reads: {[hex(x) for x in p2_reads]}"
+    trace_p2_end = len(bench.ddr_responder.trace)
+    bench.responder.mem.write_word(sync_hps_go, 2)
+
+    # Phase 3 complete: cbo.clean drained bank 6 (0x3000_6000) AND kept line_clean valid in L1!
+    await wait_phase(3)
+    p3_trace = bench.ddr_responder.trace[trace_p2_end:]
+    assert any(kind == "read" and pbyte == DDR_HPS_PHYS_BASE + (6 << 12) for (_t, kind, _w, pbyte, _be, _d) in p3_trace), (
+        "cbo.clean did not issue bank-6 readback barrier!"
+    )
+    assert not any(kind == "read" and pbyte == DDR_HPS_PHYS_BASE + 0x26000 for (_t, kind, _w, pbyte, _be, _d) in p3_trace), (
+        "cbo.clean wrongly invalidated line_clean (caused refill read)!"
+    )
+    trace_p3_end = len(bench.ddr_responder.trace)
+    bench.responder.mem.write_word(sync_hps_go, 3)
+
+    # Phase 4 complete: cbo.flush drained bank 5 (0x3000_5000) AND invalidated line_flush!
+    # Mutate line_flush in DDR now; core will refill 0xF5F5 on next load!
+    await wait_phase(4)
+    p4_trace = bench.ddr_responder.trace[trace_p3_end:]
+    assert any(kind == "read" and pbyte == DDR_HPS_PHYS_BASE + (5 << 12) for (_t, kind, _w, pbyte, _be, _d) in p4_trace), (
+        "cbo.flush did not issue bank-5 readback barrier!"
+    )
+    bench.ddr.write_word(line_flush, 0xF5F5)
+    trace_p4_end = len(bench.ddr_responder.trace)
+    bench.responder.mem.write_word(sync_hps_go, 4)
+
+    # Wait for final RESULT magic "1OBC".
+    for _ in range(20000):
+        if bench.responder.mem.read_word64(RESULT["base"]) == 0x43424F31:
+            break
+        await RisingEdge(dut.clk40)
+    assert bench.responder.mem.read_word64(RESULT["base"]) == 0x43424F31
+
+    # Verify all recorded results!
+    assert bench.responder.mem.read_word64(RESULT["base"] + 0x08) == 0x1111
+    assert bench.responder.mem.read_word64(RESULT["base"] + 0x10) == 0xAAAA
+    assert bench.responder.mem.read_word64(RESULT["base"] + 0x18) == 0x2222
+    st_after_clean = bench.responder.mem.read_word64(RESULT["base"] + 0x20)
+    assert ((st_after_clean >> 8) & 0xFF) == 0, f"dirty_bank_mask non-zero after cbo.clean: {st_after_clean:#x}"
+    assert bench.responder.mem.read_word64(RESULT["base"] + 0x28) == 0x6666
+    st_after_flush = bench.responder.mem.read_word64(RESULT["base"] + 0x30)
+    assert ((st_after_flush >> 8) & 0xFF) == 0, f"dirty_bank_mask non-zero after cbo.flush: {st_after_flush:#x}"
+    assert bench.responder.mem.read_word64(RESULT["base"] + 0x38) == 0xF5F5
+
+    st_cbie01 = bench.responder.mem.read_word64(0x4100)
+    st_cbie11 = bench.responder.mem.read_word64(0x4108)
+    st_bram_clean = bench.responder.mem.read_word64(0x4110)
+    trap_count = bench.responder.mem.read_word64(0x4118)
+    packed_causes = bench.responder.mem.read_word64(0x4120)
+    last_mtval = bench.responder.mem.read_word64(0x4128)
+
+    assert ((st_cbie01 >> 8) & 0xFF) == 0, f"CBIE=01 cbo.inval failed to drain bank 4: {st_cbie01:#x}"
+    assert ((st_cbie11 >> 8) & 0xFF) == (1 << 2), f"CBIE=11 cbo.inval should NOT drain bank 2: {st_cbie11:#x}"
+    assert ((st_bram_clean >> 8) & 0xFF) == 0, f"BRAM cbo.clean failed to drain dirty bank 2: {st_bram_clean:#x}"
+    assert trap_count == 3
+    assert packed_causes == (7 | (7 << 8) | (7 << 16)), f"bad MMIO/unmapped CBO causes: {packed_causes:#x}"
+    assert last_mtval == 0x8400_0005
+
+    # Verify bank-4 barrier fired during Phase 5 (CBIE=01) and zero errors!
+    p5_trace = bench.ddr_responder.trace[trace_p4_end:]
+    assert any(kind == "read" and pbyte == DDR_HPS_PHYS_BASE + (4 << 12) for (_t, kind, _w, pbyte, _be, _d) in p5_trace)
+    st = await bench.cache_ctrl.read64(CACHE_CTRL_REGS["STATUS"])
+    assert (st & (ST_ERR_PROTOCOL | ST_ERR_UNMAPPED)) == 0, f"unexpected cache_ctrl error bits: {st:#x}"

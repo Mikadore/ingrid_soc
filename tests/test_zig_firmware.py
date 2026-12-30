@@ -128,15 +128,21 @@ class TestIngridIsaWhitelist:
             (0x10200073, "sret"),
             (0x10500073, "wfi"),
             (0x0000000F, "fence"),
+            # Zicbom v1.0 (`cbo.inval`, `cbo.clean`, `cbo.flush`, rd=0).
+            (0x0005200F, "cbo.inval"),
+            (0x0015200F, "cbo.clean"),
+            (0x0025200F, "cbo.flush"),
             (0x30001573, "csrrw"),
             (0x30002573, "csrrs"),
-            # S-mode CSRs (`sstatus=0x100`, `stvec=0x105`, `satp=0x180`).
+            # S-mode CSRs (`sstatus=0x100`, `stvec=0x105`, `senvcfg=0x10A`, `satp=0x180`).
             (0x10002573, "csrrs"),
             (0x10501573, "csrrw"),
+            (0x10A02573, "csrrs"),
             (0x18002573, "csrrs"),
-            # Delegation & machine ID CSRs (`medeleg=0x302`, `mideleg=0x303`, `mhartid=0xF14`).
+            # Delegation, envcfg & machine ID CSRs (`medeleg=0x302`, `mideleg=0x303`, `menvcfg=0x30A`, `mhartid=0xF14`).
             (0x30201573, "csrrw"),
             (0x30301573, "csrrw"),
+            (0x30A01573, "csrrw"),
             (0xF1402573, "csrrs"),
             # Zicntr CSRs (`mcounteren=0x306`, `scounteren=0x106`, `mcountinhibit=0x320`,
             # `mcycle=0xB00`, `minstret=0xB02`, `cycle=0xC00`, `time=0xC01`, `instret=0xC02`).
@@ -168,6 +174,12 @@ class TestIngridIsaWhitelist:
             0x00000053,
             # FENCE.I (funct3=1 on MISC-MEM) is explicitly not implemented.
             0x0000100F,
+            # Zicboz (`cbo.zero`, imm12=0x004), reserved CBO imm12, and rd!=0 CBO are rejected.
+            0x0045200F,
+            0x0035200F,
+            0x0005208F,
+            0x0015208F,
+            0x0025208F,
             # SFENCE.VMA is explicitly rejected on satp=Bare (no MMU).
             0x12000073,
             # Zihpm / mhpmcounter3 / hpmcounter3 / RV32 *h counters are rejected.
@@ -915,9 +927,10 @@ class TestStandaloneZigKernel:
         with pytest.raises(ValueError, match="mret"):
             audit_elf(bad_mret, platform, kind="kernel", isa="rv64im")
 
-        # M-mode CSR (`csrr a0, mstatus`) and M-only Zicntr CSR (`mcycle`, `mcounteren`,
-        # `mcountinhibit`, `minstret`) in regular `.text.entry` are rejected.
-        for bad_csr in (0x300, 0x306, 0x320, 0xB00, 0xB02):
+        # M-mode CSR (`csrr a0, mstatus`), M-only `menvcfg` (`0x30A`), and M-only
+        # Zicntr CSR (`mcycle`, `mcounteren`, `mcountinhibit`, `minstret`) in
+        # regular `.text.entry` are rejected.
+        for bad_csr in (0x300, 0x306, 0x30A, 0x320, 0xB00, 0xB02):
             bad_mcsr = tmp_path / f"smode_bad_mcsr_{bad_csr:x}.elf"
             bad_mcsr.write_bytes(
                 _build_synthetic_ddr_payload_elf(
@@ -939,7 +952,7 @@ class TestStandaloneZigKernel:
         with pytest.raises(ValueError, match="read-only CSR"):
             audit_elf(bad_ro, platform, kind="kernel", isa="rv64im")
 
-        # Reading URO `cycle`/`time`/`instret` and SRW `scounteren` passes in S-mode.
+        # Reading URO `cycle`/`time`/`instret` and SRW `scounteren`/`senvcfg` + `cbo.*` passes in S-mode.
         ok_zicntr = tmp_path / "smode_ok_zicntr.elf"
         ok_zicntr.write_bytes(
             _build_synthetic_ddr_payload_elf(
@@ -948,6 +961,10 @@ class TestStandaloneZigKernel:
                     (0xC01 << 20) | (2 << 12) | (10 << 7) | 0x73,
                     (0xC02 << 20) | (2 << 12) | (10 << 7) | 0x73,
                     (0x106 << 20) | (2 << 12) | (10 << 7) | 0x73,
+                    (0x10A << 20) | (2 << 12) | (10 << 7) | 0x73,
+                    0x0005200F,  # cbo.inval (a0)
+                    0x0015200F,  # cbo.clean (a0)
+                    0x0025200F,  # cbo.flush (a0)
                 ),
                 extra_symbols=kernel_syms,
             )

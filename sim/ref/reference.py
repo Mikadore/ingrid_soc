@@ -164,6 +164,14 @@ KIND = {
     "Divide": 11,
     "BitManip": 12,
     "Atomic": 13,
+    "Cbo": 14,
+}
+
+CBO_OP = {
+    "None": 0,
+    "Inval": 1,
+    "Clean": 2,
+    "Flush": 3,
 }
 
 BITMANIP_OP = {
@@ -531,6 +539,7 @@ CSR_SSTATUS = 0x100
 CSR_SIE = 0x104
 CSR_STVEC = 0x105
 CSR_SCOUNTEREN = 0x106
+CSR_SENVCFG = 0x10A
 CSR_SSCRATCH = 0x140
 CSR_SEPC = 0x141
 CSR_SCAUSE = 0x142
@@ -544,6 +553,7 @@ CSR_MIDELEG = 0x303
 CSR_MIE = 0x304
 CSR_MTVEC = 0x305
 CSR_MCOUNTEREN = 0x306
+CSR_MENVCFG = 0x30A
 CSR_MCOUNTINHIBIT = 0x320
 CSR_MSCRATCH = 0x340
 CSR_MEPC = 0x341
@@ -591,6 +601,7 @@ CSR_NAMES = {
     CSR_SIE: "sie",
     CSR_STVEC: "stvec",
     CSR_SCOUNTEREN: "scounteren",
+    CSR_SENVCFG: "senvcfg",
     CSR_SSCRATCH: "sscratch",
     CSR_SEPC: "sepc",
     CSR_SCAUSE: "scause",
@@ -604,6 +615,7 @@ CSR_NAMES = {
     CSR_MIE: "mie",
     CSR_MTVEC: "mtvec",
     CSR_MCOUNTEREN: "mcounteren",
+    CSR_MENVCFG: "menvcfg",
     CSR_MCOUNTINHIBIT: "mcountinhibit",
     CSR_MSCRATCH: "mscratch",
     CSR_MEPC: "mepc",
@@ -637,6 +649,7 @@ SUPERVISOR_CSRS = (
     CSR_SIE,
     CSR_STVEC,
     CSR_SCOUNTEREN,
+    CSR_SENVCFG,
     CSR_SSCRATCH,
     CSR_SEPC,
     CSR_SCAUSE,
@@ -644,6 +657,7 @@ SUPERVISOR_CSRS = (
     CSR_SIP,
     CSR_SATP,
 )
+ENVCFG_CSRS = (CSR_MENVCFG, CSR_SENVCFG)
 ZICNTR_CSRS = (
     CSR_MCYCLE,
     CSR_MINSTRET,
@@ -669,6 +683,7 @@ CSR_RESETS = {
     CSR_SIE: 0,
     CSR_STVEC: 0,
     CSR_SCOUNTEREN: 0,
+    CSR_SENVCFG: 0,
     CSR_SSCRATCH: 0,
     CSR_SEPC: 0,
     CSR_SCAUSE: 0,
@@ -682,6 +697,7 @@ CSR_RESETS = {
     CSR_MIE: 0,
     CSR_MTVEC: 0,
     CSR_MCOUNTEREN: 0,
+    CSR_MENVCFG: 0,
     CSR_MCOUNTINHIBIT: 0,
     CSR_MSCRATCH: 0,
     CSR_MEPC: 0,
@@ -819,6 +835,14 @@ def csr_mepc_warl(value: int) -> int:
 
 def csr_mie_warl(value: int) -> int:
     return value & MIE_MASK
+
+
+def csr_envcfg_warl(value: int) -> int:
+    """Zicbom menvcfg/senvcfg WARL: CBIE[5:4] in {00,01,11} (10->00), CBCFE[6] RW, rest 0."""
+    cbie = value & 0x30
+    if cbie == 0x20:
+        cbie = 0
+    return cbie | (value & 0x40)
 
 
 def csr_mip_read(
@@ -1066,10 +1090,12 @@ class MachineCsrModel:
         self.mideleg = 0
         self.mcounteren = 0
         self.mcountinhibit = 0
+        self.menvcfg = 0
         self.mcycle = 0
         self.minstret = 0
         self.stvec = 0
         self.scounteren = 0
+        self.senvcfg = 0
         self.sscratch = 0
         self.sepc = 0
         self.scause = 0
@@ -1175,6 +1201,8 @@ class MachineCsrModel:
             return self.stvec, False
         if address == CSR_SCOUNTEREN:
             return self.scounteren, False
+        if address == CSR_SENVCFG:
+            return self.senvcfg, False
         if address == CSR_SSCRATCH:
             return self.sscratch, False
         if address == CSR_SEPC:
@@ -1201,6 +1229,8 @@ class MachineCsrModel:
             return self.mtvec, False
         if address == CSR_MCOUNTEREN:
             return self.mcounteren, False
+        if address == CSR_MENVCFG:
+            return self.menvcfg, False
         if address == CSR_MCOUNTINHIBIT:
             return self.mcountinhibit, False
         if address == CSR_MSCRATCH:
@@ -1350,6 +1380,10 @@ class MachineCsrModel:
                 self.mcounteren = new & MCOUNTEREN_MASK
             elif address == CSR_SCOUNTEREN:
                 self.scounteren = new & SCOUNTEREN_MASK
+            elif address == CSR_MENVCFG:
+                self.menvcfg = csr_envcfg_warl(new)
+            elif address == CSR_SENVCFG:
+                self.senvcfg = csr_envcfg_warl(new)
             elif address == CSR_MCOUNTINHIBIT:
                 self.mcountinhibit = new & MCOUNTINHIBIT_MASK
             elif address == CSR_MCYCLE:

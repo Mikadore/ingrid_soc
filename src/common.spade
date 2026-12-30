@@ -163,3 +163,12 @@ pub enum HaltReason {
     AddressFault,
     FetchFault,
 }
+
+// RV64 Zicbom (v1.0) cache-block management operation select.
+// Appended in a dedicated enum so existing enum variant indices stay unchanged.
+pub enum CboOp {
+    None,
+    Inval,
+    Clean,
+    Flush,
+}

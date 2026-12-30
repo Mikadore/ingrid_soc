@@ -101,6 +101,9 @@ entity ingrid_cache_l1_v0(
     drain_ack: inv bool,
     inval_req: bool,
     inval_ack: inv bool,
+    inval_line_req: bool,
+    inval_line_addr: uint<26>,
+    inval_line_ack: inv bool,
     busy: inv bool,
     err_protocol: inv bool,
 )
@@ -132,8 +135,9 @@ entity ingrid_cache_l1_v0(
 | DDR Master | `ddr_read`, `ddr_write` | Out | 1 | Single-beat commands (`waitrequestAllowance = 0`). Held bit-stable across arbitrary `ddr_waitrequest` stalls. |
 | DDR Master | `ddr_writedata`, `ddr_byteenable` | Out | 256 / 32 | Writes place `core_writedata` at `[lane*64 +: 64]` and `core_byteenable` at `[lane*8 +: 8]` (zeros elsewhere). Reads always drive `ddr_byteenable = 32'hFFFF_FFFF`. |
 | DDR Master | `ddr_waitrequest`, `ddr_readdata`, `ddr_readdatavalid` | In | 1 / 256 / 1 | Accepts same-edge (latency 0) or delayed (latency ≥ 1) `ddr_readdatavalid`. Unexpected `ddr_readdatavalid` pulses `err_protocol`. |
-| Maintenance | `drain_req` / `drain_ack` | In / Out | 1 | Level-sensitive 4-phase handshake. Completes any in-flight DDR op (and flushes any future dirty lines) before raising `drain_ack`. Higher priority than `inval_req`. |
+| Maintenance | `drain_req` / `drain_ack` | In / Out | 1 | Level-sensitive 4-phase handshake. Completes any in-flight DDR op (and flushes any future dirty lines) before raising `drain_ack`. Highest maintenance priority (`drain_req > inval_req > inval_line_req`). |
 | Maintenance | `inval_req` / `inval_ack` | In / Out | 1 | Level-sensitive 4-phase handshake. Completes any in-flight DDR op and clears all 512 valid bits in `InvalAck` before raising `inval_ack`. |
+| Maintenance | `inval_line_req`, `inval_line_addr` / `inval_line_ack` | In / In / Out | 1 / 26 / 1 | Level-sensitive 4-phase targeted single-line invalidation for `Zicbom` (`cbo.inval`/`cbo.flush`). Completes any in-flight DDR op, reads `tag_ram[inval_line_addr[13:5]]`, clears `valid[index]` **only** if `tag_rdata == inval_line_addr[25:14]` (preserving unrelated tags at the same set and all other sets), with **zero** DDR traffic. |
 | Status | `busy`, `err_protocol` | Out | 1 | `busy = !rst && (state != Idle)`; `err_protocol` pulses on simultaneous `core_read && core_write` or spurious `ddr_readdatavalid`. |
 
 ---
@@ -170,10 +174,17 @@ translation and ordering so `src/cache_l1_v0.spade` stays portable:
       wrapper drives `cache_ddr_waitrequest_in = 1` and
       `cache_ddr_readdatavalid_in = 0` so `cache_err_protocol` never triggers.
 3. **Automatic ordering triggers:**
-   - **ISA ordering:** `FENCE` and both sides of every atomic request a full
-     platform barrier. The wrapper completes the five low-bus readbacks and
-     drains each dirty DDR bank before acknowledging the core. Atomics are
-     conservatively ordered even when their `aq`/`rl` bits are clear.
+   - **ISA ordering & `Zicbom` v1.0:** `FENCE` and both sides of every atomic
+     request a full platform barrier (five low-bus readbacks + dirty-bank DDR
+     drains; atomics are conservatively ordered even when `aq`/`rl` are clear).
+     `cbo.{inval,clean,flush}` target the 32-byte block `rs1 & ~31`: on DDR3,
+     `cbo.inval` runs targeted single-line L1 invalidation with zero DDR
+     traffic, `cbo.clean` runs Platform DDR Drain while keeping L1 hits valid,
+     and `cbo.flush` (plus S/U `cbo.inval` when `CBIE = 01`) runs Platform DDR
+     Drain followed by targeted single-line L1 invalidation; on uncached BRAM,
+     `cbo.inval` is a no-op while `cbo.clean`/`cbo.flush` run the full low-bus
+     + DDR barrier; MMIO and unmapped addresses trap pre-bus (Store/AMO Access
+     Fault cause 7) with zero bus side effects.
    - **Core writes to HPS-visible BRAM (`0x0..0x7FFF`) or mailbox
      (`0x20000..0x200FF`):** whenever `dirty_bank_mask_q != 0`, the wrapper
      holds `core_avm_waitrequest = 1`, runs Platform DDR Drain, and then
@@ -343,7 +354,7 @@ uv run python -m pybuild.sim.runner --root . --sim questa \
     --dut ingrid_cache_l1_v0 --test-module test_spade_cache_l1_v0
 ```
 
-### Verified Test Suite (`10/10` Tests)
+### Verified Test Suite (`12/12` Tests)
 
 1. `test_reset_defaults_and_reset_recovery` — reset defaults with hostile inputs + mid-stall synchronous reset recovery.
 2. `test_all_lanes_byteenables_boundaries_and_zero_be` — all 4 64-bit lanes, RV64 `SB`/`SH`/`SW`/`SD`, 64 MiB boundaries (`0x000_0000`..`0x3FF_FFE0`), `addr[2:0]` masking, and `core_byteenable == 0` local no-op.
@@ -355,6 +366,8 @@ uv run python -m pybuild.sim.runner --root . --sim questa \
 8. `test_cache_read_hit_avoids_ddr_traffic` — verifies all 4 lanes of a filled 32-byte line hit with zero DDR reads, and verifies direct-mapped same-index conflict eviction refills properly.
 9. `test_cache_invalidate_forces_refill` — verifies `inval_req`→`inval_ack` clears valid bits and observes externally updated DDR (simulating HPS staging), including mid-refill invalidation.
 10. `test_cache_write_through_coherence` — verifies partial-BE write hits update only the targeted lane/bytes in cache + write through to DDR, and verifies write misses do not allocate.
+11. `test_cache_targeted_line_invalidate_hit_mismatch_and_zero_ddr` — verifies `inval_line_req/addr/ack` clears only the matching tag/index (ignoring `addr[4:0]`, preserving same-index tag mismatches and neighboring sets) with zero DDR traffic.
+12. `test_cache_targeted_line_invalidate_mid_flight_and_priority` — verifies mid-write/mid-read deferred capture without breaking Avalon stability and strict `drain_req > inval_req > inval_line_req` priority.
 
 ---
 
@@ -387,15 +400,53 @@ over the existing 64-bit Avalon-MM master, with **zero changes to
 
 ### RAM-Only (`amo_allowed`) Restriction vs. Peripheral MMIO
 
-Atomic instructions are permitted **only on RAM regions** (32 KiB shared BRAM
-`0x0000_0000..0x0000_7FFF` and 64 MiB DDR3 `0x8000_0000..0x83FF_FFFF`).
-`ingrid_spade_core_wrapper` drives a 1-bit combinational `amo_allowed` input
-(`is_bram || is_ddr`) purely from the core's registered `data_addr_r` in
-`DataRequest`. Targeting peripheral MMIO (`ingrid_mailbox`, `ingrid_uart`,
-`ingrid_clint`, `ingrid_cache_ctrl`) or any unmapped address with `!amo_allowed`
-traps **pre-bus** with **Load Access Fault (cause 5)** for `LR` and
-**Store/AMO Access Fault (cause 7)** for `SC`/`AMO` — guaranteeing zero MMIO
-side effects.
+Atomic instructions and `Zicbom` cache-block management instructions
+(`cbo.{inval,clean,flush}`) are permitted **only on RAM regions** (32 KiB
+shared BRAM `0x0000_0000..0x0000_7FFF` and 64 MiB DDR3
+`0x8000_0000..0x83FF_FFFF`). `ingrid_spade_core_wrapper` drives a 1-bit
+combinational `amo_allowed` input (`is_bram || is_ddr`) purely from the core's
+registered `data_addr_r` in `DataRequest` / `CboCheck`. Targeting peripheral
+MMIO (`ingrid_mailbox`, `ingrid_uart`, `ingrid_clint`, `ingrid_cache_ctrl`) or
+any unmapped address with `!amo_allowed` traps **pre-bus** with **Load Access
+Fault (cause 5)** for `LR` and **Store/AMO Access Fault (cause 7)** for `SC`,
+`AMO`, and `cbo.*` (recording exact unmasked `rs1` in `mtval`/`stval` for
+`cbo.*`) — guaranteeing zero MMIO side effects.
+
+---
+
+## 8. RISC-V `Zicbom` (v1.0) Cache-Block Management
+
+`ingrid_spade_core` + `ingrid_spade_core_wrapper` + `ingrid_cache_l1_v0`
+implement the ratified **RISC-V `Zicbom` v1.0** extension with a fixed
+**32-byte cache-block size** matching `ingrid_cache_l1_v0` and `f2h_sdram0`
+(`Zicboz` / `cbo.zero` is **not** implemented and traps Illegal Instruction
+cause 2).
+
+| Instruction | Encoding (`MISC-MEM` `0x0F`, `funct3=010`, `rd=0`) | DDR3 (`0x8000_0000..0x83FF_FFFF`) | Uncached BRAM (`0x0..0x7FFF`) | MMIO / Unmapped |
+|---|---|---|---|---|
+| `cbo.inval (rs1)` | `imm12 = 0x000` | Targeted single-line L1 invalidate (zero DDR traffic); upgrades to `cbo.flush` in S/U when effective `CBIE = 01` | L1 no-op (or ordering barrier when upgraded to flush via `CBIE = 01`) | Store/AMO Access Fault (cause 7, pre-bus, unmasked `tval = rs1`) |
+| `cbo.clean (rs1)` | `imm12 = 0x001` | Platform DDR dirty-bank drain barrier; **keeps line valid in L1** (synchronous write-through has zero dirty lines) | 5 low-bus ordering readbacks + Platform DDR dirty-bank drain | Store/AMO Access Fault (cause 7, pre-bus, unmasked `tval = rs1`) |
+| `cbo.flush (rs1)` | `imm12 = 0x002` | Platform DDR dirty-bank drain barrier + targeted single-line L1 invalidate | 5 low-bus ordering readbacks + Platform DDR dirty-bank drain | Store/AMO Access Fault (cause 7, pre-bus, unmasked `tval = rs1`) |
+
+- **Environment CSR gating (`menvcfg` `0x30A`, `senvcfg` `0x10A`):** Reset `0`.
+  `CBIE[5:4]` is 2-bit WARL (`00` illegal in lower priv, `01` execute
+  `cbo.inval` as flush, `11` execute as inval; reserved `10` normalizes to
+  `00`); `CBCFE[6]` enables `cbo.clean`/`cbo.flush` in lower priv; `CBZE[7]`
+  and all other bits are hardwired `0`. M-mode is always permitted; S-mode is
+  gated by `menvcfg`; U-mode is gated by both `menvcfg` and `senvcfg` (`01`
+  overrides `11` to flush). Disallowed executions trap Illegal Instruction
+  (cause 2).
+- **Address, PMP & reservation semantics:** `rs1` has no alignment restriction
+  (any `rs1[4:0]` operates on `rs1 & ~31`). `CboCheck` validates 32-bit range
+  (`rs1[63:32] == 0`), shared 30-bit PMP `R || W` permission across all
+  8 × 4-byte PMP granules covering `[rs1 & ~31, (rs1 & ~31) + 32)`, and
+  `amo_allowed`; any failure traps Store/AMO Access Fault (cause 7) with exact
+  unmasked `rs1` in `mtval`/`stval`. Every retiring `cbo.*` clears any
+  core-local `Zalrsc` (`LR`/`SC`) reservation and increments `minstret` once.
+- **Verification:** Covered by `sim/test/test_spade_decode.py`,
+  `sim/test/test_spade_csr.py`, `sim/test/test_spade_cache_l1_v0.py` (`12/12`),
+  `sim/test/test_ingrid_spade_zicbom.py` (`5/5`), and end-to-end wrapper + L1 +
+  DDR3 coherence in `sim/test/test_ingrid_ddr_wrapper.py` (`7/7`).
 
 ### HPS / DMA Ownership Boundary & Future Multi-Hart Note
 

@@ -47,11 +47,11 @@ SHF_WRITE = 0x1
 SHN_UNDEF = 0
 
 # CSRs implemented by src/csr.spade:
-#   - Supervisor (satp=Bare, no MMU): sstatus, sie, stvec, scounteren,
+#   - Supervisor (satp=Bare, no MMU): sstatus, sie, stvec, scounteren, senvcfg,
 #     sscratch, sepc, scause, stval, sip, satp
-#   - Machine trap/ISA/delegation/counter-ctrl: mstatus, misa, medeleg,
-#     mideleg, mie, mtvec, mcounteren, mcountinhibit, mscratch, mepc, mcause,
-#     mtval, mip
+#   - Machine trap/ISA/delegation/counter-ctrl/envcfg: mstatus, misa, medeleg,
+#     mideleg, mie, mtvec, mcounteren, menvcfg, mcountinhibit, mscratch, mepc,
+#     mcause, mtval, mip
 #   - PMP (entries 0..7): pmpcfg0, pmpaddr0..pmpaddr7
 #   - Zicntr base counters (NO Zihpm, NO mhpmcounter*, NO RV32 *h):
 #     mcycle, minstret (MRW); cycle, time, instret (URO)
@@ -59,9 +59,9 @@ SHN_UNDEF = 0
 SUPPORTED_CSRS = frozenset(
     {
         # Supervisor CSRs
-        0x100, 0x104, 0x105, 0x106, 0x140, 0x141, 0x142, 0x143, 0x144, 0x180,
-        # Machine trap/ISA/delegation/counter-ctrl CSRs
-        0x300, 0x301, 0x302, 0x303, 0x304, 0x305, 0x306, 0x320,
+        0x100, 0x104, 0x105, 0x106, 0x10A, 0x140, 0x141, 0x142, 0x143, 0x144, 0x180,
+        # Machine trap/ISA/delegation/counter-ctrl/envcfg CSRs
+        0x300, 0x301, 0x302, 0x303, 0x304, 0x305, 0x306, 0x30A, 0x320,
         0x340, 0x341, 0x342, 0x343, 0x344,
         # PMP CSRs
         0x3A0,
@@ -78,10 +78,10 @@ SUPPORTED_CSRS = frozenset(
 # Accept plain `$x` and the documented ISA-profile mapping symbol names only.
 RV64I_MAPPING_SYMBOL = re.compile(r"^\$xrv(?:32|64)i[0-9]+p[0-9]+$")
 RV64IM_MAPPING_SYMBOL = re.compile(
-    r"^\$xrv64i[0-9]+p[0-9]+(?:_(?:m|zicsr|zicntr)[0-9]+p[0-9]+)*$"
+    r"^\$xrv64i[0-9]+p[0-9]+(?:_(?:m|zicsr|zicntr|zicbom)[0-9]+p[0-9]+)*$"
 )
 RV64IMAC_ZBB_MAPPING_SYMBOL = re.compile(
-    r"^\$xrv64i[0-9]+p[0-9]+(?:_(?:m|a|c|zicsr|zicntr|zaamo|zalrsc|zca|zbb|zmmul)[0-9]+p[0-9]+)*$"
+    r"^\$xrv64i[0-9]+p[0-9]+(?:_(?:m|a|c|zicsr|zicntr|zicbom|zaamo|zalrsc|zca|zbb|zmmul)[0-9]+p[0-9]+)*$"
 )
 
 HELLO_BASE = 0x80000000
@@ -374,6 +374,14 @@ def _op(
             return "fence"
         if funct3 == 1:
             raise UnsupportedInstruction("FENCE.I is not implemented")
+        if funct3 == 2:
+            rd = (word >> 7) & 0x1F
+            if rd != 0:
+                raise UnsupportedInstruction(f"CBO requires rd=0 (got rd={rd})")
+            cbo_ops = {0x000: "cbo.inval", 0x001: "cbo.clean", 0x002: "cbo.flush"}
+            if imm12 in cbo_ops:
+                return cbo_ops[imm12]
+            raise UnsupportedInstruction(f"unsupported CBO imm12={imm12:#x}")
         raise UnsupportedInstruction(f"FENCE funct3={funct3}")
     if opcode == 0x73:
         if funct3 == 0:
@@ -668,7 +676,7 @@ def _check_ddr_sign_extension(
                     sext_regs[rd] = (pc, imm20)
                 else:
                     sext_regs.pop(rd, None)
-            elif opcode in (0x03, 0x23, 0x2F, 0x67):  # LOAD, STORE, AMO, JALR
+            elif opcode in (0x03, 0x23, 0x2F, 0x67) or (opcode == 0x0F and funct3 == 2):  # LOAD, STORE, AMO, JALR, CBO
                 if rs1 in sext_regs:
                     lui_pc, imm20 = sext_regs[rs1]
                     errors.append(

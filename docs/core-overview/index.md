@@ -1,6 +1,6 @@
 # Ingrid Core Overview
 
-The **Ingrid Spade Core** (`ingrid_spade_core`) is a sequential, single-hart, in-order **RV64IMAC + `Zbb` + `Zicsr` + `Zicntr`** processor with **M/S/U privilege modes (`satp=Bare`, no MMU)** and an **8-entry PMP**, written in [Spade](https://spade-lang.org/) under `src/` and integrated into the DE10-Nano Cyclone V (`5CSEBA6U23I7`) SoC fabric via Platform Designer.
+The **Ingrid Spade Core** (`ingrid_spade_core`) is a sequential, single-hart, in-order **RV64IMAC + `Zbb` + `Zicsr` + `Zicntr` + `Zicbom`** processor with **M/S/U privilege modes (`satp=Bare`, no MMU)** and an **8-entry PMP**, written in [Spade](https://spade-lang.org/) under `src/` and integrated into the DE10-Nano Cyclone V (`5CSEBA6U23I7`) SoC fabric via Platform Designer.
 
 It executes one instruction at a time with no pipeline and no speculation, backed on the 64 MiB DDR3 window by a 16 KiB direct-mapped write-through unified L1 cache (`ingrid_cache_l1_v0`, leaving the 32 KiB shared BRAM uncached). Architectural registers, the program counter, immediates, and ALU/`Zbb`/MDU datapaths are 64 bits wide (`XLEN = 64`), instructions use variable-length 16-bit (`RV64C`/`Zca`, IALIGN=16) and 32-bit encodings, and physical bus addresses are 32 bits wide (`ADDR_WIDTH = 32`) behind a single 64-bit **Avalon-MM** master interface.
 
@@ -96,9 +96,9 @@ flowchart TD
     ALU["ingrid_alu<br/>src/alu.spade · combinational"]
     MUL["ingrid_multiplier<br/>src/multiplier.spade · 1-cycle"]
     DIV["ingrid_divider<br/>src/divider.spade · 64-step restoring"]
-    CSR["ingrid_machine_csr<br/>src/csr.spade · 8 M-mode CSRs"]
+    CSR["ingrid_machine_csr<br/>src/csr.spade · 44 M/S/PMP/Zicntr/envcfg CSRs"]
     MEM["ingrid_spade_memory<br/>src/memory_unit.spade + avalon_mm.spade · Avalon-MM"]
-    FSM["CoreState FSM<br/>9 states · precise retirement"]
+    FSM["CoreState FSM<br/>20 states · precise retirement"]
 
     PC --> DEC
     DEC --> RF
@@ -126,7 +126,7 @@ flowchart TD
 To meet the 50 MHz Cyclone V timing target cleanly, instruction execution is split across registered stages:
 
 1. **`Execute`** decompresses and decodes the fetched 16-bit (`RV64C`/`Zca`) or 32-bit instruction, reads `rs1`/`rs2` from `regfile`, evaluates branch comparisons and combinational CSR queries, and latches ALU/`Zbb`/MDU operands (`a`, `b`, `write_data`, `rd`, control flags) into `prepared`. System instructions (`ECALL`, `EBREAK`, `MRET`, `SRET`, `Zicsr`/`Zicntr`, `WFI`) and illegal instructions resolve immediately in `Execute` without entering `Compute`.
-2. **`Compute`** evaluates the combinational `ingrid_alu` and `ingrid_bitmanip` (`Zbb`) strictly on the registered `prepared` operands, validates 16-bit-aligned branch/jump targets or sequential `pc + length_bytes` range, and either commits (`ALU`, `BitManip`, `FENCE`, `Branch`, `JAL`/`JALR`) or registers `data_addr_r <= alu.result` into `DataRequest` (loads/stores/atomics, where range, shared 30-bit PMP, and RAM-only `amo_allowed` checks execute pre-bus with zero combinational ALU→PMP path).
+2. **`Compute`** evaluates the combinational `ingrid_alu` and `ingrid_bitmanip` (`Zbb`) strictly on the registered `prepared` operands, validates 16-bit-aligned branch/jump targets or sequential `pc + length_bytes` range, and either commits (`ALU`, `BitManip`, `FENCE`, `Branch`, `JAL`/`JALR`), enters `CboCheck` → `CboExecute` (`Zicbom` `cbo.{inval,clean,flush}` after `menvcfg`/`senvcfg` privilege gating), or registers `data_addr_r <= alu.result` into `DataRequest` (loads/stores/atomics, where range, shared 30-bit PMP, and RAM-only `amo_allowed` checks execute pre-bus with zero combinational ALU→PMP path).
 
 ### CoreState FSM Overview
 
@@ -145,10 +145,16 @@ stateDiagram-v2
     Execute --> FetchRequest : trap / mret / sret / csr_commit
     Execute --> Wait : M/S WFI & seq_ok
     Execute --> MduRequest : Multiply / Divide
-    Execute --> Compute : ALU / BitManip / Load / Store / Atomic / Branch / Jump / Fence
+    Execute --> Compute : ALU / BitManip / Load / Store / Atomic / Branch / Jump / Fence / CBO
 
     Compute --> FetchRequest : trap / ALU / BitManip / Branch / Jump / acknowledged Fence
     Compute --> Compute : Fence waits for platform barrier
+    Compute --> CboCheck : permitted CBO (data_addr_r <= rs1 & ~31)
+    CboCheck --> CboCheck : scanning 4x8B block chunks (PMP + RAM)
+    CboCheck --> FetchRequest : range / PMP / !amo_allowed fault (cause 7)
+    CboCheck --> CboExecute : all 32B block checks passed
+    CboExecute --> CboExecute : !cbo_ack
+    CboExecute --> FetchRequest : cbo_ack (clears reservation, retires)
     Compute --> DataRequest : Load / Store / Atomic & seq_ok (data_addr_r <= alu.result)
 
     DataRequest --> FetchRequest : range / PMP / !amo_allowed / atomic misalign
@@ -315,10 +321,10 @@ All base addresses, spans, and register offsets are declared once in `build.py` 
 
 | Page | Source Files Covered | Summary |
 |---|---|---|
-| [Control Unit and Top-Level FSM](./control-and-fsm.md) | `src/main.spade`, `src/common.spade` | Port list, 9-state FSM, `PreparedExec`, precise retirement, reset, `WFI`, legacy ports |
-| [Decoder and Register File](./decode-and-regfile.md) | `src/decode.spade`, `src/regfile.spade` | RV64IM/Zicsr/MRET/WFI ISA matrix, immediates, illegal detection, triple-read regfile |
+| [Control Unit and Top-Level FSM](./control-and-fsm.md) | `src/main.spade`, `src/common.spade` | Port list, 20-state FSM, `PreparedExec`, precise retirement, reset, `WFI`, `Zicbom`, legacy ports |
+| [Decoder and Register File](./decode-and-regfile.md) | `src/decode.spade`, `src/regfile.spade` | RV64IMAC/Zbb/Zicsr/Zicbom/MRET/SRET/WFI ISA matrix, immediates, illegal detection, triple-read regfile |
 | [ALU and RV64M Multiply/Divide](./alu-and-rv64m.md) | `src/alu.spade`, `src/multiplier.spade`, `src/divider.spade` | Registered ALU boundary, 1-cycle multiplier, 64-step restoring divider, corner cases |
-| [Machine CSRs, Exceptions, and Interrupts](./csr-and-traps.md) | `src/csr.spade`, `src/main.spade` | 8 machine CSRs, WARL masks, Zicsr rules, exception causes/priority, `MRET`, timing |
+| [Machine CSRs, Exceptions, and Interrupts](./csr-and-traps.md) | `src/csr.spade`, `src/main.spade` | 44 M/S/PMP/Zicntr/envcfg CSRs, WARL masks, Zicsr rules, exception causes/priority, `MRET`/`SRET`, timing |
 | [Avalon-MM Memory Unit](./avalon-memory-unit.md) | `src/avalon_mm.spade`, `src/memory_unit.spade` | Shared bundle subset/helpers, single-master arbitration, byte-enable/lane steering, load extension, fault split |
 | [Platform Wrapper, CDC, and Peripherals](./platform-wrapper-and-bus.md) | `platform/ghrd/ip/ingrid_*`, `soc_system.qsys`, `build.py` | QSys wrapper, clock/reset domains, shared BRAM, bringup/mailbox/UART/CLINT |
 

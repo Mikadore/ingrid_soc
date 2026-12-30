@@ -131,23 +131,26 @@ module ingrid_spade_core_wrapper (
     // ------------------------------------------------------------------
     // Wrapper FSM states and maintenance/drain ownership.
     // ------------------------------------------------------------------
-    typedef enum logic [3:0] {
-        C_HELD              = 4'd0,
-        C_RUN               = 4'd1,
-        C_QUIESCE_CMD       = 4'd2,
-        C_WAIT_CORE_RD      = 4'd3,
-        C_BARRIER_ISSUE     = 4'd4,
-        C_BARRIER_WAIT      = 4'd5,
-        C_DDR_DRAIN_CACHE    = 4'd6,
-        C_DDR_DRAIN_DROP    = 4'd7,
-        C_DDR_BANK_ISSUE    = 4'd8,
-        C_DDR_BANK_WAIT     = 4'd9,
-        C_INVAL_CACHE        = 4'd10,
-        C_INVAL_DROP        = 4'd11,
-        C_MAINT_ACK         = 4'd12,
-        C_HOLD_RESET        = 4'd13,
-        C_WAIT_COMPLETE     = 4'd14,
-        C_CORE_ORDER_ACK    = 4'd15
+    typedef enum logic [4:0] {
+        C_HELD              = 5'd0,
+        C_RUN               = 5'd1,
+        C_QUIESCE_CMD       = 5'd2,
+        C_WAIT_CORE_RD      = 5'd3,
+        C_BARRIER_ISSUE     = 5'd4,
+        C_BARRIER_WAIT      = 5'd5,
+        C_DDR_DRAIN_CACHE   = 5'd6,
+        C_DDR_DRAIN_DROP    = 5'd7,
+        C_DDR_BANK_ISSUE    = 5'd8,
+        C_DDR_BANK_WAIT     = 5'd9,
+        C_INVAL_CACHE       = 5'd10,
+        C_INVAL_DROP        = 5'd11,
+        C_MAINT_ACK         = 5'd12,
+        C_HOLD_RESET        = 5'd13,
+        C_WAIT_COMPLETE     = 5'd14,
+        C_CORE_ORDER_ACK    = 5'd15,
+        C_INVAL_LINE_CACHE  = 5'd16,
+        C_INVAL_LINE_DROP   = 5'd17,
+        C_CORE_CBO_ACK      = 5'd18
     } shim_state_t;
 
     typedef enum logic [2:0] {
@@ -155,7 +158,8 @@ module ingrid_spade_core_wrapper (
         OWNER_AUTO    = 3'd1,
         OWNER_MAINT   = 3'd2,
         OWNER_RESTART = 3'd3,
-        OWNER_CORE    = 3'd4
+        OWNER_CORE    = 3'd4,
+        OWNER_CBO     = 3'd5
     } op_owner_t;
 
     shim_state_t shim_state;
@@ -163,6 +167,9 @@ module ingrid_spade_core_wrapper (
     logic        maint_from_held;
     logic        maint_is_inval;
     logic        drain_force_q;
+    logic [1:0]  cbo_op_q;
+    logic        cbo_is_ddr_q;
+    logic [25:0] cbo_ddr_addr_q;
 
     logic        core_soft_rst;
     logic        periph_soft_rst;
@@ -183,6 +190,7 @@ module ingrid_spade_core_wrapper (
     // Cache maintenance handshake & ingrid_cache_ctrl ack outputs.
     logic        cache_drain_req_q;
     logic        cache_inval_req_q;
+    logic        cache_inval_line_req_q;
     logic        maint_ack_q;
 
     logic        status_halt_q;
@@ -206,6 +214,9 @@ module ingrid_spade_core_wrapper (
     logic [31:0] core_amo_addr;
     logic        core_order_req;
     wire         core_order_ack = (shim_state == C_CORE_ORDER_ACK);
+    logic        core_cbo_req;
+    logic [1:0]  core_cbo_op;
+    wire         core_cbo_ack = (shim_state == C_CORE_CBO_ACK);
 
     // Spade `ingrid_cache_l1_v0` internal connections.
     logic        cache_core_waitrequest;
@@ -218,6 +229,7 @@ module ingrid_spade_core_wrapper (
     logic [31:0] cache_ddr_byteenable;
     logic        cache_drain_ack;
     logic        cache_inval_ack;
+    logic        cache_inval_line_ack;
     logic        cache_busy;
     logic        cache_err_protocol;
 
@@ -281,7 +293,9 @@ module ingrid_spade_core_wrapper (
             C_DDR_BANK_ISSUE,
             C_DDR_BANK_WAIT: return INGRID_BRINGUP_DRAIN_STAGE_DRAIN_DDR;
             C_INVAL_CACHE,
-            C_INVAL_DROP:    return INGRID_BRINGUP_DRAIN_STAGE_INVAL_CACHE;
+            C_INVAL_DROP,
+            C_INVAL_LINE_CACHE,
+            C_INVAL_LINE_DROP: return INGRID_BRINGUP_DRAIN_STAGE_INVAL_CACHE;
             C_HOLD_RESET,
             C_WAIT_COMPLETE: return INGRID_BRINGUP_DRAIN_STAGE_HOLD_RESET;
             default:         return INGRID_BRINGUP_DRAIN_STAGE_IDLE;
@@ -434,6 +448,9 @@ module ingrid_spade_core_wrapper (
             maint_from_held    <= 1'b0;
             maint_is_inval     <= 1'b0;
             drain_force_q      <= 1'b0;
+            cbo_op_q           <= 2'd0;
+            cbo_is_ddr_q       <= 1'b0;
+            cbo_ddr_addr_q     <= 26'd0;
 
             core_soft_rst      <= 1'b1;
             periph_soft_rst    <= 1'b0;
@@ -449,9 +466,10 @@ module ingrid_spade_core_wrapper (
             bank_todo_q        <= 8'h00;
             drain_bank_idx_q   <= 3'd0;
             ddr_wrapper_own_q  <= 1'b0;
-            cache_drain_req_q   <= 1'b0;
-            cache_inval_req_q   <= 1'b0;
-            maint_ack_q        <= 1'b0;
+            cache_drain_req_q      <= 1'b0;
+            cache_inval_req_q      <= 1'b0;
+            cache_inval_line_req_q <= 1'b0;
+            maint_ack_q            <= 1'b0;
 
             status_halt_q      <= 1'b0;
             status_reason_q    <= 3'b000;
@@ -493,10 +511,11 @@ module ingrid_spade_core_wrapper (
                     outstanding_low_read <= 1'b0;
                     drain_ack_q          <= 1'b0;
                     reset_ack_q          <= 1'b0;
-                    ddr_wrapper_own_q    <= 1'b0;
-                    cache_drain_req_q     <= 1'b0;
-                    cache_inval_req_q     <= 1'b0;
-                    maint_ack_q          <= 1'b0;
+                    ddr_wrapper_own_q      <= 1'b0;
+                    cache_drain_req_q      <= 1'b0;
+                    cache_inval_req_q      <= 1'b0;
+                    cache_inval_line_req_q <= 1'b0;
+                    maint_ack_q            <= 1'b0;
                     op_owner             <= OWNER_NONE;
 
                     if (restart_req_sync) begin
@@ -525,10 +544,11 @@ module ingrid_spade_core_wrapper (
 
                 C_RUN: begin
                     op_owner             <= OWNER_NONE;
-                    ddr_wrapper_own_q    <= 1'b0;
-                    cache_drain_req_q     <= 1'b0;
-                    cache_inval_req_q     <= 1'b0;
-                    maint_ack_q          <= 1'b0;
+                    ddr_wrapper_own_q      <= 1'b0;
+                    cache_drain_req_q      <= 1'b0;
+                    cache_inval_req_q      <= 1'b0;
+                    cache_inval_line_req_q <= 1'b0;
+                    maint_ack_q            <= 1'b0;
                     outstanding_low_read <= next_outstanding_low_read;
 
                     if (restart_req_sync) begin
@@ -573,6 +593,36 @@ module ingrid_spade_core_wrapper (
                         bus_gated  <= 1'b1;
                         barrier_idx <= 3'd0;
                         shim_state <= C_BARRIER_ISSUE;
+                    end else if (core_cbo_req) begin
+                        // Zicbom (v1.0) cache-block management (core_cbo_op:
+                        // 1=inval, 2=clean, 3=flush; address pre-validated RAM).
+                        op_owner       <= OWNER_CBO;
+                        bus_gated      <= 1'b1;
+                        drain_force_q  <= 1'b0;
+                        cbo_op_q       <= core_cbo_op;
+                        cbo_is_ddr_q   <= amo_is_ddr;
+                        cbo_ddr_addr_q <= {core_amo_addr[25:5], 5'b0};
+                        if (amo_is_ddr) begin
+                            if (core_cbo_op == 2'd1) begin
+                                // DDR cbo.inval: targeted L1 line inval only (zero DDR traffic).
+                                cache_inval_line_req_q <= 1'b1;
+                                shim_state             <= C_INVAL_LINE_CACHE;
+                            end else begin
+                                // DDR cbo.clean (2) / cbo.flush (3): drain dirty DDR banks first;
+                                // cbo.flush follows drain with targeted L1 line inval.
+                                cache_drain_req_q <= 1'b1;
+                                shim_state        <= C_DDR_DRAIN_CACHE;
+                            end
+                        end else begin
+                            if (core_cbo_op == 2'd1) begin
+                                // Uncached BRAM cbo.inval: L1 no-op.
+                                shim_state <= C_CORE_CBO_ACK;
+                            end else begin
+                                // Uncached BRAM cbo.clean / cbo.flush: platform ordering barrier.
+                                barrier_idx <= 3'd0;
+                                shim_state  <= C_BARRIER_ISSUE;
+                            end
+                        end
                     end else if (auto_drain_needed) begin
                         // Core attempted a write to HPS-visible BRAM or mailbox
                         // while DDR banks have unbarriered writes: drain first.
@@ -688,6 +738,14 @@ module ingrid_spade_core_wrapper (
                                     shim_state  <= C_MAINT_ACK;
                                 end
                                 OWNER_CORE: shim_state <= C_CORE_ORDER_ACK;
+                                OWNER_CBO: begin
+                                    if (cbo_is_ddr_q && (cbo_op_q == 2'd3)) begin
+                                        cache_inval_line_req_q <= 1'b1;
+                                        shim_state             <= C_INVAL_LINE_CACHE;
+                                    end else begin
+                                        shim_state <= C_CORE_CBO_ACK;
+                                    end
+                                end
                                 default: begin // OWNER_AUTO
                                     if (restart_req_sync) begin
                                         op_owner    <= OWNER_RESTART;
@@ -724,6 +782,14 @@ module ingrid_spade_core_wrapper (
                                         shim_state  <= C_MAINT_ACK;
                                     end
                                     OWNER_CORE: shim_state <= C_CORE_ORDER_ACK;
+                                    OWNER_CBO: begin
+                                        if (cbo_is_ddr_q && (cbo_op_q == 2'd3)) begin
+                                            cache_inval_line_req_q <= 1'b1;
+                                            shim_state             <= C_INVAL_LINE_CACHE;
+                                        end else begin
+                                            shim_state <= C_CORE_CBO_ACK;
+                                        end
+                                    end
                                     default: begin // OWNER_AUTO
                                         if (restart_req_sync) begin
                                             op_owner    <= OWNER_RESTART;
@@ -762,6 +828,14 @@ module ingrid_spade_core_wrapper (
                                     shim_state  <= C_MAINT_ACK;
                                 end
                                 OWNER_CORE: shim_state <= C_CORE_ORDER_ACK;
+                                OWNER_CBO: begin
+                                    if (cbo_is_ddr_q && (cbo_op_q == 2'd3)) begin
+                                        cache_inval_line_req_q <= 1'b1;
+                                        shim_state             <= C_INVAL_LINE_CACHE;
+                                    end else begin
+                                        shim_state <= C_CORE_CBO_ACK;
+                                    end
+                                end
                                 default: begin // OWNER_AUTO
                                     if (restart_req_sync) begin
                                         op_owner    <= OWNER_RESTART;
@@ -782,6 +856,31 @@ module ingrid_spade_core_wrapper (
                     // Four-phase handshake: keep the bus gated until the core
                     // observes the acknowledgement and drops its request.
                     if (!core_order_req) begin
+                        op_owner   <= OWNER_NONE;
+                        bus_gated  <= 1'b0;
+                        shim_state <= C_RUN;
+                    end
+                end
+
+                // Targeted 4-phase L1 cache single-line invalidate (Zicbom).
+                C_INVAL_LINE_CACHE: begin
+                    cache_inval_line_req_q <= 1'b1;
+                    if (cache_inval_line_ack) begin
+                        cache_inval_line_req_q <= 1'b0;
+                        shim_state             <= C_INVAL_LINE_DROP;
+                    end
+                end
+
+                C_INVAL_LINE_DROP: begin
+                    cache_inval_line_req_q <= 1'b0;
+                    if (!cache_inval_line_ack) begin
+                        shim_state <= C_CORE_CBO_ACK;
+                    end
+                end
+
+                C_CORE_CBO_ACK: begin
+                    // Four-phase handshake for Zicbom cbo.{inval,clean,flush}.
+                    if (!core_cbo_req) begin
                         op_owner   <= OWNER_NONE;
                         bus_gated  <= 1'b0;
                         shim_state <= C_RUN;
@@ -918,6 +1017,7 @@ module ingrid_spade_core_wrapper (
         .mtime_value       (mtime_value),
         .amo_allowed       (core_amo_allowed),
         .order_ack         (core_order_ack),
+        .cbo_ack           (core_cbo_ack),
         .dbg_addr          (dbg_addr),
         .avm_address       (core_avm_address),
         .avm_read          (core_avm_read),
@@ -926,6 +1026,8 @@ module ingrid_spade_core_wrapper (
         .avm_byteenable    (core_avm_byteenable),
         .amo_addr          (core_amo_addr),
         .order_req         (core_order_req),
+        .cbo_req           (core_cbo_req),
+        .cbo_op            (core_cbo_op),
         .halt              (core_halt),
         .halt_reason       (core_halt_reason),
         .halt_pc           (core_halt_pc),
@@ -955,6 +1057,9 @@ module ingrid_spade_core_wrapper (
         .drain_ack          (cache_drain_ack),
         .inval_req          (cache_inval_req_q),
         .inval_ack          (cache_inval_ack),
+        .inval_line_req     (cache_inval_line_req_q),
+        .inval_line_addr    (cbo_ddr_addr_q),
+        .inval_line_ack     (cache_inval_line_ack),
         .busy               (cache_busy),
         .err_protocol       (cache_err_protocol)
     );
