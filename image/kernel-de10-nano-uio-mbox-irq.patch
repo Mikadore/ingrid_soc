@@ -1,0 +1,30 @@
+From: Ingrid SoC project
+Subject: arm: dts: wire ingrid-mbox UIO interrupt to Cyclone V f2h_irq0[3]
+
+Connect the ingrid-mbox UIO device (mbox@8000) to the Cyclone V HPS
+fabric-to-HPS interrupt hps_0.f2h_irq0 slot 3 (FPGA_IRQ3, GIC ID 75,
+GIC SPI 43, active-high level-sensitive).
+
+Verified against soc_system.qsys / soc_system.sopcinfo (f2h_irq0
+embeddedsw.dts.irq.rx_offset = 40, interruptNumber = 3 -> SPI 43), the
+Cyclone V HPS TRM (f2h_irq0[31:0] = GIC IDs 72..103 = SPIs 40..71), and
+Linux v6.18.68 drivers/irqchip/irq-gic.c + drivers/uio/uio_pdrv_genirq.c
+(IRQ_TYPE_LEVEL_HIGH sets IRQ_DISABLE_UNLAZY so the line is immediately
+masked in the GIC on delivery until userspace acknowledges HPS_NOTIFY
+and re-arms via /dev/uioN).
+
+This patch is separate from kernel-de10-nano-uio-mbox.patch so it applies
+cleanly both to a fresh pinned tree (after the mailbox node patch) and to
+an existing checkout that already has the earlier IRQ-less mailbox node.
+
+--- a/arch/arm/boot/dts/intel/socfpga/socfpga_cyclone5_de10nano.dts
++++ b/arch/arm/boot/dts/intel/socfpga/socfpga_cyclone5_de10nano.dts
+@@ -43,6 +43,8 @@
+ 				compatible = "uio_pdrv_genirq";
+ 				linux,uio-name = "ingrid-mbox";
+ 				reg = <0x00008000 0x00001000>;
++				interrupt-parent = <&intc>;
++				interrupts = <0 43 IRQ_TYPE_LEVEL_HIGH>;
+ 			};
+ 			/*
+ 			 * Here the devices will appear if an FPGA image is

@@ -1029,6 +1029,7 @@ def _tests(
         _P("build/generated/ingrid_platform.rs"),
         _P("build/generated/ingrid_platform.zig"),
         _P("build/generated/ingrid_mbox_map_pkg.sv"),
+        _P("build/generated/ingrid_bringup_map_pkg.sv"),
         _P("build/generated/ingrid_uart_map_pkg.sv"),
         _P("build/generated/ingrid_clint_map_pkg.sv"),
         _P("build/generated/ingrid_platform.json"),
@@ -1465,53 +1466,56 @@ def _tests(
     )
 
     # Opt-in vendor-IP cocotb suites (SimConfig.ip_tests, IpTestConfig):
-    # each DUT combines a simulation-only wrapper (sim/ip/) with generated
-    # vendor HDL from another edge (for the GHRD on-chip RAM: a
-    # platform-generate byproduct).  The generated source is an explicit
-    # restat output of the QSYS_BASELINE edge (see _soc), so it has a
-    # producer on a clean checkout and the suite reruns when the generated
-    # HDL content changes.  The vendor model has no in-tree Verilator
-    # equivalent (altera_mf altsyncram), so these suites are Questa-only
-    # and never join the smoke aliases: like the Spade suite they stay
-    # explicit and license-gated.
+    # each DUT combines a simulation-only wrapper (sim/ip/ or sim/bringup/)
+    # with generated vendor HDL from another edge (for the GHRD on-chip RAM
+    # and soc_system_mm_interconnect_0: platform-generate byproducts). The
+    # generated sources are explicit outputs of the QSYS_BASELINE edge (see
+    # _soc), so they have a producer on a clean checkout and suites rerun when
+    # generated HDL changes. Suites declare which simulators they support
+    # (e.g. Questa-only for altera_mf RAM; Verilator + Questa for the portable
+    # real-interconnect restart torture bench) and never join the smoke aliases.
     if project.sim.ip_tests:
-        # A generated HDL input only has a producer when the baseline Qsys
-        # edge is available. Keep this opt-in target blocked if either tool
-        # is missing so Ninja cannot advertise a clean-checkout test whose
-        # generated RAM source has no rule to make it.
-        generator_ready = (inv.resolve(ToolId.QSYS_GENERATE).found
-                           and inv.resolve(ToolId.SWIM).found)
-        # Questa only: vendor sim models resolve from precompiled vendor
-        # libraries, not from the repository source sets.
-        tool = inv.resolve(ToolId.VSIM)
-        sim_name = "questa"
-        ip_stamps: list[str] = []
-        ip_blockers: list[Blocker] = []
-        if not tool.found:
-            b = _missing_tool_blocker(inv, ToolId.VSIM,
-                                      "optional (license-gated) simulator for the vendor-IP cocotb suites")
-            if b is not None:
-                ip_blockers.append(b)
-        if not generator_ready:
+        qsys_gen = inv.resolve(ToolId.QSYS_GENERATE)
+        swim_tool = inv.resolve(ToolId.SWIM)
+        zig_tool = inv.resolve(ToolId.ZIG)
+        generator_ready = qsys_gen.found and swim_tool.found
+
+        def _ip_gen_blockers(needs_zig: bool) -> list[Blocker]:
+            blks: list[Blocker] = []
             for tool_id, context in (
                 (ToolId.QSYS_GENERATE, "needed to generate the vendor-IP simulation HDL"),
                 (ToolId.SWIM, "needed by the Platform Designer generation edge"),
             ):
-                b = _missing_tool_blocker(inv, tool_id, context)
+                if not inv.resolve(tool_id).found:
+                    b = _missing_tool_blocker(inv, tool_id, context)
+                    if b is not None:
+                        blks.append(b)
+            if needs_zig and not zig_tool.found:
+                b = _missing_tool_blocker(inv, ToolId.ZIG, "needed to build firmware images for the bench")
                 if b is not None:
-                    ip_blockers.append(b)
+                    blks.append(b)
+            return blks
 
-        if not ip_blockers:
-            for cfg in project.sim.ip_tests:
-                flist = _P(f"build/hdl/{cfg.dut}.f")
-                stamp = _P(f"build/test/{cfg.dut}-{sim_name}.stamp")
-                results_xml = (
-                    project.sim.build_path(cfg.dut, cfg.test_module, sim_name)
-                    / project.sim.results_name
-                )
-                tb = project.sim.test_path(cfg.test_module)
-                listing = " ".join(shq(str(project.root / str(p)))
-                                   for p in cfg.sources)
+        # Emit each IP DUT's SIM_SOURCES flist edge at most once (shared across
+        # simulators that support that DUT).
+        flist_emitted: set[str] = set()
+        quartus_install_root = (
+            qsys_gen.path.parents[3]
+            if (qsys_gen.found and qsys_gen.path is not None and len(qsys_gen.path.parents) >= 4)
+            else None
+        )
+
+        def _ensure_ip_flist(cfg) -> PurePosixPath:
+            flist = _P(f"build/hdl/{cfg.dut}.f")
+            if cfg.dut not in flist_emitted:
+                flist_emitted.add(cfg.dut)
+                resolved_paths: list[str] = []
+                if cfg.quartus_ip_sources and quartus_install_root is not None:
+                    for qp in cfg.quartus_ip_sources:
+                        resolved_paths.append(str(quartus_install_root / str(qp)))
+                for p in cfg.sources:
+                    resolved_paths.append(str(project.root / str(p)))
+                listing = " ".join(shq(item) for item in resolved_paths)
                 edges.append(
                     NinjaEdge(
                         rule="SIM_SOURCES",
@@ -1521,63 +1525,131 @@ def _tests(
                         description=f"simulation sources {cfg.dut}",
                     )
                 )
-                implicit = [*cfg.sources, tb, *([runner_dep] if runner_dep else [])]
-                run_cmd = shjoin(
-                    [
-                        py,
-                        "-m",
-                        "pybuild.sim.runner",
-                        "--root",
-                        str(project.root),
-                        "--dut",
-                        cfg.dut,
-                        "--sources-file",
-                        str(flist),
-                        "--sim",
-                        sim_name,
-                        "--test-module",
-                        cfg.test_module,
-                        *chain.from_iterable(
-                            ("--vsim-lib", lib) for lib in cfg.vsim_libs
-                        ),
-                        "--stamp",
-                        str(stamp),
-                    ]
-                )
-                edges.append(
-                    NinjaEdge(
-                        rule="COCOTB_RUN",
-                        outputs=(stamp,),
-                        inputs=(flist,),
-                        implicit=tuple(implicit),
-                        pool=POOL_QUESTA,
-                        command=run_cmd,
-                        description=f"cocotb {sim_name}: {cfg.test_module} [{cfg.dut}] -> {results_xml}",
+            return flist
+
+        # Per-simulator emission: Questa (owns `test-ip-questa` + any alias_stem)
+        # and Verilator (owns any alias_stem for suites supporting Verilator).
+        for sim_name, tool_id, tool_ctx, pool_name in (
+            ("questa", ToolId.VSIM, "optional (license-gated) simulator for the vendor-IP cocotb suites", POOL_QUESTA),
+            ("verilator", ToolId.VERILATOR, "simulator for portable QSys-IP cocotb suites", None),
+        ):
+            sim_cfgs = [cfg for cfg in project.sim.ip_tests if sim_name in cfg.simulators]
+            if not sim_cfgs:
+                continue
+            tool = inv.resolve(tool_id)
+            ip_stamps: list[str] = []
+            sim_blockers: list[Blocker] = []
+            if not tool.found:
+                b = _missing_tool_blocker(inv, tool_id, tool_ctx)
+                if b is not None:
+                    sim_blockers.append(b)
+            needs_zig_all = any(bool(cfg.extra_inputs) for cfg in sim_cfgs)
+            if not generator_ready:
+                sim_blockers.extend(_ip_gen_blockers(needs_zig=False))
+
+            for cfg in sim_cfgs:
+                cfg_blockers = list(sim_blockers)
+                if cfg.extra_inputs and not zig_tool.found:
+                    cfg_blockers.extend(_ip_gen_blockers(needs_zig=True))
+                if not cfg_blockers:
+                    flist = _ensure_ip_flist(cfg)
+                    stamp = _P(f"build/test/{cfg.dut}-{sim_name}.stamp")
+                    results_xml = (
+                        project.sim.build_path(cfg.dut, cfg.test_module, sim_name)
+                        / project.sim.results_name
                     )
-                )
-                ip_stamps.append(str(stamp))
-            alias = f"test-ip-{sim_name}"
-            aliases.append(NinjaAlias(alias, tuple(ip_stamps)))
-            results.append(
-                TargetResult(
-                    name=alias,
-                    group=None,
-                    description=f"cocotb vendor-IP suites under {sim_name}",
-                    ready=True,
-                    outputs=tuple(ip_stamps),
-                    ninja_target=alias,
-                )
-            )
-        else:
-            results.append(
-                TargetResult(
-                    name=f"test-ip-{sim_name}",
-                    group=None,
-                    description=f"cocotb vendor-IP suites under {sim_name}",
-                    ready=False,
-                    blockers=tuple(ip_blockers),
-                )
-            )
+                    tb = project.sim.test_path(cfg.test_module)
+                    implicit = [
+                        *cfg.sources,
+                        *cfg.extra_inputs,
+                        tb,
+                        *([runner_dep] if runner_dep else []),
+                    ]
+                    run_cmd = shjoin(
+                        [
+                            py,
+                            "-m",
+                            "pybuild.sim.runner",
+                            "--root",
+                            str(project.root),
+                            "--dut",
+                            cfg.dut,
+                            "--sources-file",
+                            str(flist),
+                            "--sim",
+                            sim_name,
+                            "--test-module",
+                            cfg.test_module,
+                            *chain.from_iterable(
+                                ("--vsim-lib", lib) for lib in cfg.vsim_libs
+                            ),
+                            "--stamp",
+                            str(stamp),
+                        ]
+                    )
+                    edges.append(
+                        NinjaEdge(
+                            rule="COCOTB_RUN",
+                            outputs=(stamp,),
+                            inputs=(flist,),
+                            implicit=tuple(implicit),
+                            pool=pool_name,
+                            command=run_cmd,
+                            description=f"cocotb {sim_name}: {cfg.test_module} [{cfg.dut}] -> {results_xml}",
+                        )
+                    )
+                    ip_stamps.append(str(stamp))
+                    if cfg.alias_stem:
+                        cfg_alias = f"{cfg.alias_stem}-{sim_name}"
+                        aliases.append(NinjaAlias(cfg_alias, (str(stamp),)))
+                        results.append(
+                            TargetResult(
+                                name=cfg_alias,
+                                group=None,
+                                description=f"cocotb {cfg.test_module} [{cfg.dut}] under {sim_name}",
+                                ready=True,
+                                outputs=(str(stamp),),
+                                ninja_target=cfg_alias,
+                            )
+                        )
+                elif cfg.alias_stem:
+                    results.append(
+                        TargetResult(
+                            name=f"{cfg.alias_stem}-{sim_name}",
+                            group=None,
+                            description=f"cocotb {cfg.test_module} [{cfg.dut}] under {sim_name}",
+                            ready=False,
+                            blockers=tuple(cfg_blockers),
+                        )
+                    )
+
+            if sim_name == "questa":
+                questa_all_blockers = list(sim_blockers)
+                if needs_zig_all and not zig_tool.found:
+                    questa_all_blockers.extend(_ip_gen_blockers(needs_zig=True))
+                if not questa_all_blockers and ip_stamps:
+                    alias = f"test-ip-{sim_name}"
+                    aliases.append(NinjaAlias(alias, tuple(ip_stamps)))
+                    results.append(
+                        TargetResult(
+                            name=alias,
+                            group=None,
+                            description=f"cocotb vendor-IP suites under {sim_name}",
+                            ready=True,
+                            outputs=tuple(ip_stamps),
+                            ninja_target=alias,
+                        )
+                    )
+                else:
+                    results.append(
+                        TargetResult(
+                            name=f"test-ip-{sim_name}",
+                            group=None,
+                            description=f"cocotb vendor-IP suites under {sim_name}",
+                            ready=False,
+                            blockers=tuple(questa_all_blockers),
+                        )
+                    )
 
     # QEMU smoke run of the built hello (exits 0 via the sifive-test finisher)
     hello = project.hello
@@ -1856,6 +1928,11 @@ def _linux(
         f"else patch --batch --forward -p1 -d /work/{linux.dest} "
         f"< /work/{k.kernel_uio_mbox_patch}; fi && "
         f"if patch --dry-run --reverse -p1 -d /work/{linux.dest} "
+        f"< /work/{k.kernel_uio_mbox_irq_patch} >/dev/null 2>&1; then "
+        f"echo 'DE10-Nano mailbox UIO IRQ device-tree patch already applied'; "
+        f"else patch --batch --forward -p1 -d /work/{linux.dest} "
+        f"< /work/{k.kernel_uio_mbox_irq_patch}; fi && "
+        f"if patch --dry-run --reverse -p1 -d /work/{linux.dest} "
         f"< /work/{k.kernel_serial_patch} >/dev/null 2>&1; then "
         f"echo 'DE10-Nano serial console settings already present'; "
         f"else patch --batch --forward -p1 -d /work/{linux.dest} "
@@ -1871,7 +1948,7 @@ def _linux(
     edges.append(NinjaEdge(
         rule="KERNEL_CONFIG",
         outputs=(k.kernel_build_dir / ".config",),
-        implicit=(_source_stamp_path(linux), frag, k.kernel_source_patch, k.kernel_serial_patch, k.kernel_uio_patch, k.kernel_uio_mbox_patch),
+        implicit=(_source_stamp_path(linux), frag, k.kernel_source_patch, k.kernel_serial_patch, k.kernel_uio_patch, k.kernel_uio_mbox_patch, k.kernel_uio_mbox_irq_patch),
         command=merge_cmd,
         description=f"kernel {k.kernel_defconfig} + fragment ({frag})",
         pool=POOL_KBUILD,
@@ -1881,7 +1958,7 @@ def _linux(
         rule="KERNEL_BUILD",
         outputs=(k.kernel_build_dir / "arch/arm/boot/zImage", dtb_out),
         inputs=(k.kernel_build_dir / ".config",),
-        implicit=(_source_stamp_path(linux), k.kernel_source_patch, k.kernel_serial_patch, k.kernel_uio_patch, k.kernel_uio_mbox_patch),
+        implicit=(_source_stamp_path(linux), k.kernel_source_patch, k.kernel_serial_patch, k.kernel_uio_patch, k.kernel_uio_mbox_patch, k.kernel_uio_mbox_irq_patch),
         # `dtbs` (not per-file targets): subdir DTBs have no top-level rule
         command=kern_make("zImage", "dtbs"),
         description="kernel zImage + socfpga_cyclone5_de10nano.dtb",
@@ -1893,7 +1970,7 @@ def _linux(
         rule="KERNEL_MODULES",
         outputs=(k.modules_dir / "modules.ok",),
         inputs=(k.kernel_build_dir / ".config",),
-        implicit=(_source_stamp_path(linux), k.kernel_source_patch, k.kernel_serial_patch, k.kernel_uio_patch, k.kernel_uio_mbox_patch),
+        implicit=(_source_stamp_path(linux), k.kernel_source_patch, k.kernel_serial_patch, k.kernel_uio_patch, k.kernel_uio_mbox_patch, k.kernel_uio_mbox_irq_patch),
         command=kern_make("modules") + " && " + _container_run(project, inv, [
             "bash", "-c",
             f"cd /work/{k.kernel_build_dir} && make -f /work/{linux.dest}/Makefile "
@@ -2188,6 +2265,7 @@ def _write_image_info(project: ProjectConfig, inv) -> None:
         f"kernel board DT patch: {k.kernel_source_patch} (DE10-Nano lightweight H2F bridge)",
         f"kernel UIO BRAM patch: {k.kernel_uio_patch} (GHRD BRAM UIO node, 0xff220000-0xff23ffff)",
         f"kernel UIO mailbox patch: {k.kernel_uio_mbox_patch} (GHRD mailbox UIO node, 0xff208000)",
+        f"kernel UIO mailbox IRQ patch: {k.kernel_uio_mbox_irq_patch} (f2h_irq0[3] / GIC SPI 43 / level-high)",
         f"kernel serial recovery patch: {k.kernel_serial_patch}",
         "",
         "[debian]",

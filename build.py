@@ -44,6 +44,10 @@ from pybuild.config.image import (
 from pybuild.config.image import PartitionType
 from pybuild.config.maps import MapsConfig, MemoryRegionSpec, RegisterSpec
 from pybuild.config.platform_map import (
+    BringupBitfield,
+    BringupEnum,
+    BringupField,
+    BringupRegister,
     ClintBitfield,
     ClintRegister,
     MboxRegister,
@@ -170,8 +174,11 @@ def project(root: Path) -> ProjectConfig:
         ),
         "ingrid_bringup": FileSet(
             "ingrid_bringup",
-            "HPS core bring-up register block with status CDC",
-            (_P("platform/ghrd/ip/ingrid_bringup/ingrid_bringup.sv"),),
+            "HPS core bring-up register block with status CDC and warm restart",
+            (
+                _P("build/generated/ingrid_bringup_map_pkg.sv"),
+                _P("platform/ghrd/ip/ingrid_bringup/ingrid_bringup.sv"),
+            ),
             "ingrid_bringup",
         ),
         # HPS <-> core doorbell mailbox (docs/19). The generated register-map
@@ -191,6 +198,7 @@ def project(root: Path) -> ProjectConfig:
             "two-clock HPS boot vertical slice (core wrapper + bring-up + mailbox + RAM model)",
             (
                 _P("build/spade.sv"),
+                _P("build/generated/ingrid_bringup_map_pkg.sv"),
                 _P("platform/ghrd/ip/ingrid_spade_core/ingrid_spade_core_wrapper.sv"),
                 _P("platform/ghrd/ip/ingrid_bringup/ingrid_bringup.sv"),
                 _P("build/generated/ingrid_mbox_map_pkg.sv"),
@@ -208,6 +216,7 @@ def project(root: Path) -> ProjectConfig:
             "two-clock simulation top for bring-up controls + Spade core wrapper",
             (
                 _P("build/spade.sv"),
+                _P("build/generated/ingrid_bringup_map_pkg.sv"),
                 _P("platform/ghrd/ip/ingrid_spade_core/ingrid_spade_core_wrapper.sv"),
                 _P("platform/ghrd/ip/ingrid_bringup/ingrid_bringup.sv"),
                 _P("sim/bringup/ingrid_bringup_core_sim.sv"),
@@ -456,7 +465,10 @@ def project(root: Path) -> ProjectConfig:
             MboxRegister("ACK", 0x40),
             MboxRegister("CORE_STATUS", 0x48),
             MboxRegister("DOORBELL_COUNT", 0x50),
+            MboxRegister("HPS_NOTIFY", 0x58),
         ),
+        mailbox_hps_f2h_irq0_slot=3,  # FPGA_IRQ3 -> GIC SPI 43 / GIC ID 75
+        mailbox_hps_irq_trigger=4,  # IRQ_TYPE_LEVEL_HIGH
         mailbox_version=1,
         mailbox_id=0x494E47524D424F58,  # "INGRMBOX"
         handoff_magic=0x494E47524944484F,  # "INGRIDHO"
@@ -528,6 +540,66 @@ def project(root: Path) -> ProjectConfig:
         ),
         clint_bitfields=(
             ClintBitfield("MSIP", "PENDING", 0),
+        ),
+        # HPS-facing core bring-up & repeatable warm-restart control block
+        # at lightweight bridge offset 0x7000 (HPS physical 0xFF20_7000).
+        bringup_hps_page=0x7000,
+        bringup_hps_span=0x40,
+        bringup_default_timeout_cycles=5_000_000,  # 100 ms @ 50 MHz clk_0
+        bringup_regs=(
+            BringupRegister("CONTROL", 0x00, "rw"),
+            BringupRegister("STATUS", 0x04, "ro"),
+            BringupRegister("HALT_REASON", 0x08, "ro"),
+            BringupRegister("HALT_PC_LO", 0x0C, "ro"),
+            BringupRegister("HALT_PC_HI", 0x10, "ro"),
+            BringupRegister("RESTART_CTRL", 0x14, "wo"),
+            BringupRegister("RESTART_STATUS", 0x18, "rw1c"),
+            BringupRegister("RESTART_TIMEOUT", 0x1C, "rw"),
+            BringupRegister("RESTART_EPOCH", 0x20, "ro"),
+        ),
+        bringup_bitfields=(
+            BringupBitfield("CONTROL", "CORE_RELEASE", 0),
+            BringupBitfield("STATUS", "HALTED", 0),
+            BringupBitfield("STATUS", "CORE_RELEASED", 1),
+            BringupBitfield("STATUS", "RESTART_CAPABLE", 2),
+            BringupBitfield("STATUS", "RESTART_BUSY", 3),
+            BringupBitfield("STATUS", "RESTART_DONE", 4),
+            BringupBitfield("STATUS", "RESTART_ERR_TIMEOUT", 5),
+            BringupBitfield("STATUS", "RESTART_ERR_OVERLAP", 6),
+            BringupBitfield("STATUS", "RESTART_STALL_ACTIVE", 7),
+            BringupBitfield("STATUS", "CORE_HELD", 8),
+            BringupBitfield("RESTART_CTRL", "RESTART_REQ", 0),
+            BringupBitfield("RESTART_CTRL", "AUTO_RESUME", 1),
+            BringupBitfield("RESTART_STATUS", "BUSY", 0),
+            BringupBitfield("RESTART_STATUS", "DONE", 1),
+            BringupBitfield("RESTART_STATUS", "ERR_TIMEOUT", 2),
+            BringupBitfield("RESTART_STATUS", "ERR_OVERLAP", 3),
+            BringupBitfield("RESTART_STATUS", "STALL_ACTIVE", 4),
+            BringupBitfield("RESTART_STATUS", "CORE_HELD", 5),
+        ),
+        bringup_fields=(
+            BringupField("STATUS", "FSM_STATE", 9, 0x7),
+            BringupField("STATUS", "DRAIN_STAGE", 12, 0x7),
+            BringupField("RESTART_STATUS", "FAULT_STAGE", 8, 0x7),
+            BringupField("RESTART_STATUS", "LIVE_STAGE", 12, 0x7),
+        ),
+        bringup_enums=(
+            BringupEnum("DRAIN_STAGE", "IDLE", 0),
+            BringupEnum("DRAIN_STAGE", "QUIESCE_CMD", 1),
+            BringupEnum("DRAIN_STAGE", "WAIT_CORE_RD", 2),
+            BringupEnum("DRAIN_STAGE", "BARRIER_BRAM", 3),
+            BringupEnum("DRAIN_STAGE", "BARRIER_MBOX", 4),
+            BringupEnum("DRAIN_STAGE", "BARRIER_UART", 5),
+            BringupEnum("DRAIN_STAGE", "BARRIER_CLINT", 6),
+            BringupEnum("DRAIN_STAGE", "HOLD_RESET", 7),
+            BringupEnum("FSM_STATE", "IDLE", 0),
+            BringupEnum("FSM_STATE", "DRAIN", 1),
+            BringupEnum("FSM_STATE", "MBOX_RESET", 2),
+            BringupEnum("FSM_STATE", "CORE_FLUSH", 3),
+            BringupEnum("FSM_STATE", "MBOX_RELEASE", 4),
+            BringupEnum("FSM_STATE", "WAIT_CLOSE", 5),
+            BringupEnum("FSM_STATE", "TIMEOUT", 6),
+            BringupEnum("FSM_STATE", "PARKED", 7),
         ),
     )
 
@@ -663,10 +735,14 @@ def project(root: Path) -> ProjectConfig:
             "ip/ingrid_clint/ingrid_clint_hw.tcl",
             "ip/ingrid_clint/ingrid_clint_wrapper.sv",
         )),
-        # Generated component inputs: the mailbox, UART, and CLINT register-map
-        # packages are rendered from the platform map (build.py) and staged
-        # next to their components before qsys-generate.
+        # Generated component inputs: the bring-up, mailbox, UART, and CLINT
+        # register-map packages are rendered from the platform map (build.py)
+        # and staged next to their components before qsys-generate.
         extra_staged=(
+            (_P("build/generated/ingrid_bringup_map_pkg.sv"),
+             _P("ip/ingrid_bringup/ingrid_bringup_map_pkg.sv")),
+            (_P("build/generated/ingrid_bringup_map_pkg.sv"),
+             _P("ip/ingrid_spade_core/ingrid_bringup_map_pkg.sv")),
             (_P("build/generated/ingrid_mbox_map_pkg.sv"),
              _P("ip/ingrid_mailbox/ingrid_mbox_map_pkg.sv")),
             (_P("build/generated/ingrid_uart_map_pkg.sv"),
@@ -810,6 +886,81 @@ def project(root: Path) -> ProjectConfig:
                        "/synthesis/submodules/altera_std_synchronizer_nocut.v"),
                     _P("sim/ip/ghrd_clock_crosser_sim.sv"),
                 ),
+            ),
+            IpTestConfig(
+                test_module="test_ingrid_restart_torture",
+                dut="ingrid_restart_qsys_sim",
+                # Real QSys-generated soc_system_mm_interconnect_0 (with its 4
+                # handshake clock crossers) + altera_irq_clock_crosser + Spade
+                # core/peripherals + 128 KB dual-port BRAM model (Verilator & Questa).
+                sources=(
+                    _P("build/generated/ingrid_mbox_map_pkg.sv"),
+                    _P("build/generated/ingrid_uart_map_pkg.sv"),
+                    _P("build/generated/ingrid_clint_map_pkg.sv"),
+                    _P("build/generated/ingrid_bringup_map_pkg.sv"),
+                    _P("build/spade.sv"),
+                    _P("platform/ghrd/ip/ingrid_spade_core/ingrid_spade_core_wrapper.sv"),
+                    _P("platform/ghrd/ip/ingrid_bringup/ingrid_bringup.sv"),
+                    _P("platform/ghrd/ip/ingrid_mailbox/ingrid_mailbox.sv"),
+                    _P("platform/ghrd/ip/ingrid_uart/ingrid_uart_wrapper.sv"),
+                    _P("platform/ghrd/ip/ingrid_clint/ingrid_clint_wrapper.sv"),
+                    _P(f"{platform.baseline_build_dir}/{platform.baseline_system}"
+                       "/synthesis/submodules/altera_std_synchronizer_nocut.v"),
+                    _P(f"{platform.baseline_build_dir}/{platform.baseline_system}"
+                       "/synthesis/submodules/altera_irq_clock_crosser.sv"),
+                    _P(f"{platform.baseline_build_dir}/{platform.baseline_system}"
+                       "/synthesis/submodules/altera_avalon_sc_fifo.v"),
+                    _P(f"{platform.baseline_build_dir}/{platform.baseline_system}"
+                       "/synthesis/submodules/altera_avalon_st_pipeline_base.v"),
+                    _P(f"{platform.baseline_build_dir}/{platform.baseline_system}"
+                       "/synthesis/submodules/altera_avalon_st_pipeline_stage.sv"),
+                    _P(f"{platform.baseline_build_dir}/{platform.baseline_system}"
+                       "/synthesis/submodules/altera_avalon_st_clock_crosser.v"),
+                    _P(f"{platform.baseline_build_dir}/{platform.baseline_system}"
+                       "/synthesis/submodules/altera_avalon_st_handshake_clock_crosser.v"),
+                    _P(f"{platform.baseline_build_dir}/{platform.baseline_system}"
+                       "/synthesis/submodules/altera_merlin_arbitrator.sv"),
+                    _P(f"{platform.baseline_build_dir}/{platform.baseline_system}"
+                       "/synthesis/submodules/altera_merlin_burst_uncompressor.sv"),
+                    _P(f"{platform.baseline_build_dir}/{platform.baseline_system}"
+                       "/synthesis/submodules/altera_merlin_master_agent.sv"),
+                    _P(f"{platform.baseline_build_dir}/{platform.baseline_system}"
+                       "/synthesis/submodules/altera_merlin_master_translator.sv"),
+                    _P(f"{platform.baseline_build_dir}/{platform.baseline_system}"
+                       "/synthesis/submodules/altera_merlin_slave_agent.sv"),
+                    _P(f"{platform.baseline_build_dir}/{platform.baseline_system}"
+                       "/synthesis/submodules/altera_merlin_slave_translator.sv"),
+                    _P(f"{platform.baseline_build_dir}/{platform.baseline_system}"
+                       "/synthesis/submodules/soc_system_mm_interconnect_0_avalon_st_adapter_error_adapter_0.sv"),
+                    _P(f"{platform.baseline_build_dir}/{platform.baseline_system}"
+                       "/synthesis/submodules/soc_system_mm_interconnect_0_avalon_st_adapter.v"),
+                    _P(f"{platform.baseline_build_dir}/{platform.baseline_system}"
+                       "/synthesis/submodules/soc_system_mm_interconnect_0_cmd_demux.sv"),
+                    _P(f"{platform.baseline_build_dir}/{platform.baseline_system}"
+                       "/synthesis/submodules/soc_system_mm_interconnect_0_cmd_mux.sv"),
+                    _P(f"{platform.baseline_build_dir}/{platform.baseline_system}"
+                       "/synthesis/submodules/soc_system_mm_interconnect_0_router.sv"),
+                    _P(f"{platform.baseline_build_dir}/{platform.baseline_system}"
+                       "/synthesis/submodules/soc_system_mm_interconnect_0_router_001.sv"),
+                    _P(f"{platform.baseline_build_dir}/{platform.baseline_system}"
+                       "/synthesis/submodules/soc_system_mm_interconnect_0_rsp_demux.sv"),
+                    _P(f"{platform.baseline_build_dir}/{platform.baseline_system}"
+                       "/synthesis/submodules/soc_system_mm_interconnect_0_rsp_mux.sv"),
+                    _P(f"{platform.baseline_build_dir}/{platform.baseline_system}"
+                       "/synthesis/submodules/soc_system_mm_interconnect_0.v"),
+                    _P("sim/bringup/ingrid_restart_qsys_sim.sv"),
+                ),
+                simulators=("verilator", "questa"),
+                quartus_ip_sources=(
+                    _P("ip/altera/primitives/altera_std_synchronizer/altera_std_synchronizer.v"),
+                    _P("ip/altera/primitives/altera_std_synchronizer/altera_std_synchronizer_bundle.v"),
+                ),
+                extra_inputs=(
+                    _P("build/sw/bootloader/bootloader.bin"),
+                    _P("build/sw/payload/payload.bin"),
+                    _P("build/generated/ingrid_platform.json"),
+                ),
+                alias_stem="test-restart-torture",
             ),
         ),
     )
@@ -1005,6 +1156,7 @@ def project(root: Path) -> ProjectConfig:
         kernel_serial_patch=_P("image/kernel-serial-console.patch"),
         kernel_uio_patch=_P("image/kernel-de10-nano-uio-bram.patch"),
         kernel_uio_mbox_patch=_P("image/kernel-de10-nano-uio-mbox.patch"),
+        kernel_uio_mbox_irq_patch=_P("image/kernel-de10-nano-uio-mbox-irq.patch"),
         kernel_dtb="socfpga_cyclone5_de10nano.dtb",  # kernel-built name
         uboot_build_dir=_P("build/uboot"),
         kernel_build_dir=_P("build/linux"),
