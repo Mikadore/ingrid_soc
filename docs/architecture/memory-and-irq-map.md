@@ -31,8 +31,8 @@ divisor:
 | Region | Core Byte Range | Size | Purpose |
 |---|---|---|---|
 | **Bootloader** | `0x0000_0000` – `0x0000_3FFF` | 16 KiB | Quartus-initialized Zig bootloader (`sw/bootloader/`); boot stack grows down from `0x0000_4000` |
-| **Reserved / IPC** | `0x0000_4000` – `0x0000_7FFF` | 16 KiB | Handoff record (`0x4000`, 64 B, magic `INGRIDHO`) and example result area (`0x4040`, 64 B, magic `INGRIDOK`) |
-| **Payload** | `0x0000_8000` – `0x0001_FFFF` | 96 KiB | HPS-staged Zig payload binary (loaded by `ingrid-hps boot run`) |
+| **Reserved / IPC** | `0x0000_4000` – `0x0000_7FFF` | 16 KiB | Handoff record (`0x4000`, 64 B, magic `INGRIDHO`), result area (`0x4040`, 64 B, magic `INGRIDOK`), and kernel-managed HPS↔core shared IPC window (`0x5000` – `0x7FFF`, 12 KiB, 4 KiB-aligned) |
+| **Payload** | `0x0000_8000` – `0x0001_FFFF` | 96 KiB | HPS-staged Zig payload / kernel image (loaded by `ingrid-hps boot run`; kernel-private after boot handoff) |
 
 ### Core PMP Boundary (M/U Modes)
 

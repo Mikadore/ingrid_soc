@@ -474,6 +474,7 @@ def project(root: Path) -> ProjectConfig:
         payload=Region("payload", 0x8000, 0x18000),
         handoff=Region("handoff", 0x4000, 0x40),
         result=Region("result", 0x4040, 0x40),
+        ipc=Region("ipc", 0x5000, 0x3000),
         mailbox_core_base=0x20000,
         mailbox_core_span=0x100,
         mailbox_hps_page=0x8000,  # lightweight-bridge byte offset

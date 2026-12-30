@@ -8,9 +8,11 @@ pub const arch = @import("arch.zig");
 pub const mmio = @import("mmio.zig");
 pub const uart = @import("uart.zig");
 pub const handoff = @import("handoff.zig");
+pub const mem = @import("mem.zig");
 pub const fmt = @import("fmt.zig");
 
 test {
     _ = handoff;
+    _ = mem;
     _ = fmt;
 }
