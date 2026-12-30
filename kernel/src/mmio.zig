@@ -9,6 +9,10 @@ pub inline fn write64(address: u64, value: u64) void {
     @as(*volatile u64, @ptrFromInt(address)).* = value;
 }
 
+pub inline fn read8(address: u64) u8 {
+    return @as(*volatile u8, @ptrFromInt(address)).*;
+}
+
 pub inline fn write8(address: u64, value: u8) void {
     @as(*volatile u8, @ptrFromInt(address)).* = value;
 }

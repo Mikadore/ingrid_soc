@@ -87,6 +87,14 @@ class TestPlatformMapValidation:
         with pytest.raises(ValueError):
             PlatformMapConfig(**_base_config(result=Region("result", 0x4020, 0x40)))
 
+    def test_ipc_must_lie_in_reserved_and_not_overlap_result(self) -> None:
+        with pytest.raises(ValueError):
+            PlatformMapConfig(**_base_config(ipc=Region("ipc", 0x4060, 0x1000)))
+        with pytest.raises(ValueError):
+            PlatformMapConfig(**_base_config(ipc=Region("ipc", 0x7000, 0x2000)))
+        with pytest.raises(ValueError):
+            PlatformMapConfig(**_base_config(ipc=Region("ipc", 0x5004, 0x1000)))
+
     def test_mailbox_core_view_must_not_overlap_ram(self) -> None:
         with pytest.raises(ValueError):
             PlatformMapConfig(**_base_config(mailbox_core_base=0x10000))

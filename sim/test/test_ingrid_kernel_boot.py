@@ -1,21 +1,25 @@
-"""Vertical-slice simulation of the standalone Zig RV64IM kernel (Milestone 1).
+"""Vertical-slice simulation of the standalone Zig RV64IM kernel (Milestone 2).
 
 DUT: ``ingrid_boot_slice_sim`` (bootloader embedded in [0x0000, 0x4000); HPS
-stages ``build/kernel/kernel.bin`` into the 96 KiB payload region).
+stages ``build/kernel/kernel.bin`` into the 96 KiB kernel-private payload
+region).
 
 Verifies:
   1. Bootloader handoff succeeds with magic ``INGRIDHO`` and accepted state.
-  2. Kernel switches ``sp`` off the bootloader stack (``0x4000``) into its own
-     stack inside ``[PAYLOAD_BASE, PAYLOAD_END)``, leaving ``[0x0000, 0x4000)``
-     unmodified for repeatable warm restarts.
-  3. Kernel zeroes ``.bss`` despite prefilled ``0xAA`` sentinel RAM.
-  4. Kernel formats and emits the exact M1 UART boot banner (exercising RV64M
-     division/remainder for decimal formatting) over the real UART TX slave.
+  2. Kernel switches ``sp`` to the top of ``[PAYLOAD_BASE, PAYLOAD_END)``
+     (``0x20000``), inside its dedicated 8 KiB stack ``[0x1E000, 0x20000)``,
+     leaving ``[0x0000, 0x4000)`` unmodified for repeatable warm restarts.
+  3. Kernel zeroes ``.bss`` despite prefilled ``0xAA`` sentinel RAM, arms the
+     64 B stack guard canary at ``[0x1DFC0, 0x1E000)``, exercises its
+     ``FixedBufferAllocator`` heap and volatile ``ipc`` region ``[0x5000, 0x8000)``.
+  4. Kernel emits the M2 UART boot banner + memory map summary line over the
+     real UART TX slave (exercising RV64M division/remainder).
   5. Kernel publishes ``RESULT`` magic ``INGRIDOK`` and advances the counter.
 """
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import cocotb
@@ -33,13 +37,20 @@ from sim.test.test_ingrid_boot_slice import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+STACK_SIZE = 8192
+STACK_GUARD_SIZE = 64
+STACK_BOTTOM = PAYLOAD_END - STACK_SIZE
+STACK_GUARD_BOTTOM = STACK_BOTTOM - STACK_GUARD_SIZE
+STACK_GUARD_MAGIC = 0xA55A_5AA5_C33C_3CC3
+GUARD_STEP_MIX = 0x9E37_79B9_7F4A_7C15
 
 
-async def _capture_uart_bytes(dut, count: int) -> bytes:
-    """Decode ``count`` 8N1 frames from the fabric UART TX pin."""
+async def _capture_uart_lines(dut, line_count: int) -> bytes:
+    """Decode ``line_count`` CRLF-terminated lines from the fabric UART TX pin."""
     tx = dut.uart_tx
     received = bytearray()
-    for _ in range(count):
+    lines = 0
+    while lines < line_count:
         await FallingEdge(tx)
         await Timer((3 * UART_BIT_PERIOD_PS) // 2, unit="ps")
         value = 0
@@ -49,6 +60,8 @@ async def _capture_uart_bytes(dut, count: int) -> bytes:
             await Timer(UART_BIT_PERIOD_PS, unit="ps")
         assert int(tx.value) == 1, "UART TX stop bit was not high"
         received.append(value)
+        if value == ord("\n"):
+            lines += 1
     return bytes(received)
 
 
@@ -57,10 +70,11 @@ def _kernel_bytes() -> bytes:
 
 
 @cocotb.test()
-async def kernel_m1_boots_prints_banner_and_protects_boot_region(dut):
+async def kernel_m2_boots_verifies_memory_ownership_and_stack_guard(dut):
     kernel_img = _kernel_bytes()
-    expected_banner = (
-        f"INGRID KERNEL M1\r\n"
+    ipc = PLATFORM["ipc"]
+    expected_prefix = (
+        f"INGRID KERNEL M2\r\n"
         f"seq=1 entry=0x{PAYLOAD_BASE:x} len={len(kernel_img)} "
         f"clk={int(PLATFORM['core_clock_hz'])}\r\n"
     ).encode("ascii")
@@ -69,18 +83,16 @@ async def kernel_m1_boots_prints_banner_and_protects_boot_region(dut):
     bench.load_images(payload_bytes=kernel_img)
     await bench.reset()
 
-    # Prefill payload RAM after the staged image (including .bss and .stack)
-    # with 0xAA to prove startup zeroes .bss before advancing the counter.
+    # Prefill payload RAM after the staged image (including .bss, heap, guard,
+    # and stack) with 0xAA to prove startup zeroes .bss and initializes guard.
     bench.responder.mem.data[PAYLOAD_BASE + len(kernel_img):PAYLOAD_END] = (
         b"\xaa" * (PAYLOAD_END - PAYLOAD_BASE - len(kernel_img))
     )
     # Snapshot the bootloader region before running the kernel so we can verify
-    # the kernel's stack never writes into [0x0000, 0x3F00) (bootloader code).
+    # the kernel never writes into [0x0000, 0x3000) (bootloader code).
     boot_code_snapshot = bytes(bench.responder.mem.data[0:0x3000])
 
-    banner_task = cocotb.start_soon(
-        _capture_uart_bytes(dut, len(expected_banner))
-    )
+    banner_task = cocotb.start_soon(_capture_uart_lines(dut, 3))
     await bench.release_core()
 
     await bench.submit(
@@ -102,10 +114,21 @@ async def kernel_m1_boots_prints_banner_and_protects_boot_region(dut):
     assert handoff["entry_pc"] == PAYLOAD_BASE
     assert handoff["img_len"] == len(kernel_img)
 
-    banner = await with_timeout(banner_task, 10_000_000, "ns")
-    assert banner == expected_banner, (
-        f"unexpected kernel M1 UART banner: {banner!r} != {expected_banner!r}"
+    uart_out = await with_timeout(banner_task, 20_000_000, "ns")
+    assert uart_out.startswith(expected_prefix), (
+        f"unexpected kernel M2 UART banner prefix: {uart_out!r}"
     )
+    mem_line = uart_out[len(expected_prefix):].decode("ascii")
+    match = re.fullmatch(
+        rf"heap=0x([0-9a-f]+)\.\.0x{STACK_GUARD_BOTTOM:x} "
+        rf"stack=0x{STACK_BOTTOM:x}\.\.0x{PAYLOAD_END:x} "
+        rf"ipc=0x{ipc['base']:x}\.\.0x{ipc['end']:x} guard=ok\r\n",
+        mem_line,
+    )
+    assert match is not None, f"unexpected M2 memory summary line: {mem_line!r}"
+    heap_base = int(match.group(1), 16)
+    assert PAYLOAD_BASE < heap_base < STACK_GUARD_BOTTOM
+    assert (heap_base % 16) == 0
 
     await bench.wait_result_magic(RESULT["magic"])
     counter_1 = 0
@@ -128,13 +151,21 @@ async def kernel_m1_boots_prints_banner_and_protects_boot_region(dut):
         f"kernel heartbeat counter did not advance ({counter_1:#x} -> {counter_2:#x})"
     )
 
-    # Kernel sp must live strictly inside the payload region (off 0x4000).
+    # Verify all 8 sentinel words of the 64 B stack guard band in BRAM.
+    for idx in range(STACK_GUARD_SIZE // 8):
+        got = bench.responder.mem.read_word64(STACK_GUARD_BOTTOM + idx * 8)
+        expected = (STACK_GUARD_MAGIC ^ ((idx * GUARD_STEP_MIX) & 0xFFFF_FFFF_FFFF_FFFF))
+        assert got == expected, (
+            f"stack guard word {idx} mismatch: got {got:#x}, expected {expected:#x}"
+        )
+
+    # Kernel sp must live inside its dedicated top-of-payload stack [0x1E000, 0x20000].
     dut.dbg_addr.value = 2  # x2 = sp
     await Timer(1, unit="ns")
     sp_val = int(dut.dbg_value.value)
-    assert PAYLOAD_BASE <= sp_val <= PAYLOAD_END, (
-        f"kernel sp {sp_val:#x} is outside payload region "
-        f"[{PAYLOAD_BASE:#x}, {PAYLOAD_END:#x}]"
+    assert STACK_BOTTOM <= sp_val <= PAYLOAD_END, (
+        f"kernel sp {sp_val:#x} is outside M2 stack "
+        f"[{STACK_BOTTOM:#x}, {PAYLOAD_END:#x}]"
     )
     assert (sp_val % 16) == 0, f"kernel sp {sp_val:#x} is not 16-byte aligned"
 

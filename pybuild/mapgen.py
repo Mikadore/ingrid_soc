@@ -115,6 +115,9 @@ def render_platform_header(cfg: PlatformMapConfig) -> str:
         f"#define INGRID_RESULT_BASE {_h(cfg.result.base)}",
         f"#define INGRID_RESULT_SIZE {_h(cfg.result.size)}",
         f"#define INGRID_RESULT_MAGIC {_h(cfg.result_magic, 16)}",
+        f"#define INGRID_IPC_BASE {_h(cfg.ipc.base)}",
+        f"#define INGRID_IPC_SIZE {_h(cfg.ipc.size)}",
+        f"#define INGRID_IPC_END {_h(cfg.ipc.end)}",
     ]
     for field in cfg.handoff_fields:
         lines.append(f"#define INGRID_HANDOFF_{field.name}_OFFSET {_h(field.offset)}")
@@ -231,6 +234,9 @@ def render_linker_fragment(cfg: PlatformMapConfig) -> str:
         f"INGRID_BOOT_STACK_TOP = {_h(cfg.boot_stack_top)};",
         f"INGRID_RESERVED_BASE = {_h(cfg.reserved.base)};",
         f"INGRID_RESERVED_SIZE = {_h(cfg.reserved.size)};",
+        f"INGRID_IPC_BASE = {_h(cfg.ipc.base)};",
+        f"INGRID_IPC_SIZE = {_h(cfg.ipc.size)};",
+        f"INGRID_IPC_END = {_h(cfg.ipc.end)};",
         f"INGRID_PAYLOAD_BASE = {_h(cfg.payload.base)};",
         f"INGRID_PAYLOAD_SIZE = {_h(cfg.payload.size)};",
         f"INGRID_PAYLOAD_END = {_h(cfg.payload.end)};",
@@ -277,6 +283,12 @@ def render_platform_zig(cfg: PlatformMapConfig) -> str:
     for field in cfg.result_fields:
         lines.append(f"    pub const {field.name.lower()}_offset: u64 = 0x{field.offset:x};")
     lines += [
+        "};",
+        "",
+        "pub const ipc = struct {",
+        f"    pub const base: u64 = {u64(cfg.ipc.base)};",
+        f"    pub const size: u64 = {u64(cfg.ipc.size)};",
+        f"    pub const end: u64 = {u64(cfg.ipc.end)};",
         "};",
         "",
         "pub const mbox = struct {",
@@ -423,6 +435,10 @@ def render_platform_rust(cfg: PlatformMapConfig) -> str:
             f"0x{field.offset:x};"
         )
     lines += [
+        "",
+        f"pub const IPC_BASE: u64 = {u64(cfg.ipc.base)};",
+        f"pub const IPC_SIZE: u64 = {u64(cfg.ipc.size)};",
+        f"pub const IPC_END: u64 = {u64(cfg.ipc.end)};",
         "",
         f"pub const MAILBOX_BASE: u64 = {u64(cfg.mailbox_core_base)};",
         f"pub const MAILBOX_CORE_SPAN: u64 = {u64(cfg.mailbox_core_span)};",
@@ -649,6 +665,11 @@ def render_platform_json(cfg: PlatformMapConfig) -> str:
             "magic": cfg.result_magic,
             "fields": {f.name: f.offset for f in cfg.result_fields},
         },
+        "ipc": {
+            "base": cfg.ipc.base,
+            "size": cfg.ipc.size,
+            "end": cfg.ipc.end,
+        },
         "mailbox": {
             "core_base": cfg.mailbox_core_base,
             "core_span": cfg.mailbox_core_span,
@@ -759,7 +780,7 @@ def render_platform_markdown(cfg: PlatformMapConfig) -> str:
         "| Region | Base | End (excl.) | Size (bytes) |",
         "|---|---|---|---|",
     ]
-    for region in (cfg.ram, cfg.boot, cfg.reserved, cfg.payload, cfg.handoff, cfg.result):
+    for region in (cfg.ram, cfg.boot, cfg.reserved, cfg.payload, cfg.handoff, cfg.result, cfg.ipc):
         lines.append(
             f"| `{region.name}` | `{_h(region.base)}` | `{_h(region.end)}` | `{region.size}` (`{_h(region.size)}`) |"
         )

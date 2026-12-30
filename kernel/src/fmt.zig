@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const handoff = @import("handoff.zig");
+const mem = @import("mem.zig");
 const platform = @import("platform");
 
 pub const FixedWriter = struct {
@@ -66,7 +67,7 @@ pub const FixedWriter = struct {
 
 pub fn formatBootBanner(buf: []u8, rec: ?handoff.Record, clock_hz: u64) []const u8 {
     var w = FixedWriter.init(buf);
-    w.writeStr("INGRID KERNEL M1\r\n");
+    w.writeStr("INGRID KERNEL M2\r\n");
     if (rec) |r| {
         w.writeStr("seq=");
         w.writeDecU64(r.seq);
@@ -80,6 +81,26 @@ pub fn formatBootBanner(buf: []u8, rec: ?handoff.Record, clock_hz: u64) []const 
     } else {
         w.writeStr("handoff=invalid\r\n");
     }
+    return w.slice();
+}
+
+pub fn formatMemorySummary(buf: []u8, layout: mem.Layout, guard_ok: bool) []const u8 {
+    var w = FixedWriter.init(buf);
+    w.writeStr("heap=");
+    w.writeHexU64(layout.heap.base);
+    w.writeStr("..");
+    w.writeHexU64(layout.heap.end());
+    w.writeStr(" stack=");
+    w.writeHexU64(layout.stack.base);
+    w.writeStr("..");
+    w.writeHexU64(layout.stack.end());
+    w.writeStr(" ipc=");
+    w.writeHexU64(layout.ipc.base);
+    w.writeStr("..");
+    w.writeHexU64(layout.ipc.end());
+    w.writeStr(" guard=");
+    w.writeStr(if (guard_ok) "ok" else "BAD");
+    w.writeStr("\r\n");
     return w.slice();
 }
 
@@ -117,13 +138,32 @@ test "formatBootBanner renders expected valid and invalid banners" {
     };
     const valid = formatBootBanner(&buf, rec, 50_000_000);
     try std.testing.expectEqualStrings(
-        "INGRID KERNEL M1\r\nseq=1 entry=0x8000 len=1234 clk=50000000\r\n",
+        "INGRID KERNEL M2\r\nseq=1 entry=0x8000 len=1234 clk=50000000\r\n",
         valid,
     );
 
     const invalid = formatBootBanner(&buf, null, 50_000_000);
     try std.testing.expectEqualStrings(
-        "INGRID KERNEL M1\r\nhandoff=invalid\r\n",
+        "INGRID KERNEL M2\r\nhandoff=invalid\r\n",
         invalid,
+    );
+}
+
+test "formatMemorySummary renders heap, stack, ipc, and guard status" {
+    var buf: [160]u8 = undefined;
+    const layout = mem.Layout{
+        .boot = .{ .base = platform.boot_base, .size = platform.boot_size },
+        .handoff = .{ .base = platform.handoff.base, .size = platform.handoff.size },
+        .result = .{ .base = platform.result.base, .size = platform.result.size },
+        .ipc = .{ .base = platform.ipc.base, .size = platform.ipc.size },
+        .image = .{ .base = platform.payload_base, .size = 0x1000 },
+        .heap = .{ .base = 0x9000, .size = 0x14FC0 },
+        .stack_guard = .{ .base = 0x1DFC0, .size = 64 },
+        .stack = .{ .base = 0x1E000, .size = 8192 },
+    };
+    const line = formatMemorySummary(&buf, layout, true);
+    try std.testing.expectEqualStrings(
+        "heap=0x9000..0x1dfc0 stack=0x1e000..0x20000 ipc=0x5000..0x8000 guard=ok\r\n",
+        line,
     );
 }

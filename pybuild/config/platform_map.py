@@ -167,6 +167,8 @@ class PlatformMapConfig:
     #: little-endian u64 field offsets inside the handoff record / result area.
     handoff_fields: tuple[MboxRegister, ...] = ()
     result_fields: tuple[MboxRegister, ...] = ()
+    #: Kernel-managed HPS<->core shared IPC window inside ``reserved``.
+    ipc: Region = Region("ipc", 0x5000, 0x3000)
 
     def __post_init__(self) -> None:
         validate_platform_map(self)
@@ -336,13 +338,17 @@ def validate_platform_map(cfg: PlatformMapConfig) -> None:
         if region.size <= 0:
             raise ValueError(f"{region.name} region must be non-empty")
 
-    for region in (cfg.handoff, cfg.result):
+    for region in (cfg.handoff, cfg.result, cfg.ipc):
+        if region.size <= 0:
+            raise ValueError(f"{region.name} region must be non-empty")
         if region.base < reserved.base or region.end > reserved.end:
             raise ValueError(f"{region.name} must lie inside the reserved region")
         if not _aligned(region.base, 8) or not _aligned(region.size, 8):
             raise ValueError(f"{region.name} must be 8-byte aligned")
     if cfg.handoff.end > cfg.result.base:
         raise ValueError("handoff and result areas must not overlap")
+    if cfg.result.end > cfg.ipc.base:
+        raise ValueError("result and ipc areas must not overlap")
     for region, fields in ((cfg.handoff, cfg.handoff_fields), (cfg.result, cfg.result_fields)):
         for field in fields:
             if not _aligned(field.offset, 8) or field.offset + 8 > region.size:
