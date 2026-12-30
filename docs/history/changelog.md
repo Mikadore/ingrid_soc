@@ -276,6 +276,21 @@ records**. For current behavior, always consult the living docs under
   and `2.21×` end-to-end 32×256 B pipeline speedup
   ([34-l1-cache-v0-board-results](experiments/34-l1-cache-v0-board-results.md)).
 
+### Phase 12 — Standalone RV64 Sv39 MMU Unit (`src/mmu.spade`) (2026-12-30)
+- **Standalone Sv39 + Bare MMU (`src/mmu.spade`, `sim/test/test_spade_mmu.py`):**
+  Implemented `ingrid_spade_mmu` (with `ingrid_spade_mmu_dut` simulation
+  boundary) supporting Bare / M-mode bypass (with `mstatus.MPRV` for data
+  accesses), Sv39 canonical VA checks, 3-level radix-512 Svade page-table walks
+  (4 KiB / 2 MiB / 1 GiB), shared-PMP PTE checks, 32-bit physical-address range
+  checks with architectural PageFault-before-AccessFault priority, latency-≥-0
+  PTW responses, and a 16-entry unified FF TLB (4-level balanced lookup tree,
+  round-robin replacement, 1-cycle `SFENCE.VMA` across all 4 modes + propagated
+  non-leaf `G` bit + superpage invalidation).
+- **Verification boundary:** Verified via Spade compile (`uv run ingrid build spade`),
+  standalone Verilator cocotb contract suite (`test_spade_mmu`, `12/12` pass),
+  and Python build-graph tests (`uv run pytest`). Not yet wired into
+  `ingrid_spade_core`, synthesized in Quartus, or run on DE10-Nano hardware.
+
 ---
 
 ## Legacy Document ID Lookup (`docs/01`–`docs/29`)
