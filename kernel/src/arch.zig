@@ -103,6 +103,16 @@ pub inline fn clearMieBits(mask: u64) void {
     }
 }
 
+/// Park the hart in `CoreState::Wait` until any enabled interrupt (`mie & mip`)
+/// becomes pending. Wakes even when `mstatus.MIE == 0`, enabling the standard
+/// race-free `disableGlobalInterrupts -> check -> wfi -> enableGlobalInterrupts`
+/// idle sequence.
+pub inline fn wfi() void {
+    if (builtin.cpu.arch == .riscv64) {
+        asm volatile ("wfi" ::: .{ .memory = true });
+    }
+}
+
 /// Capture the current stack pointer (`sp` / `x2`) for diagnostics and panic
 /// reports. Returns 0 when compiled for non-RISC-V host unit tests.
 pub inline fn readSp() u64 {
