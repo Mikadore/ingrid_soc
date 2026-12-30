@@ -33,18 +33,10 @@ module ingrid_svc_core #(
     output logic [63:0] halt_pc,
     output logic [63:0] dbg_value
 );
-    // Elaboration-time boundary checks; standalone canaries validate Quartus.
-    generate
-        if (ADDR_WIDTH != 32) begin : gen_addr_width_error
-            $error("ingrid_svc_core drop-in boundary requires ADDR_WIDTH = 32");
-        end
-        if (XLEN != 64) begin : gen_xlen_error
-            $error("ingrid_svc_core requires XLEN = 64");
-        end
-        if (INSTR_WIDTH != 32) begin : gen_instr_error
-            $error("ingrid_svc_core requires INSTR_WIDTH = 32");
-        end
-    endgenerate
+    // Boundary width parameters are fixed by docs/30 section 1 (XLEN=64,
+    // INSTR_WIDTH=32, ADDR_WIDTH=32). Elaboration-time $error checks were
+    // removed for Quartus Prime parser compatibility (docs/30 section 5);
+    // non-default instantiations remain outside the supported boundary.
 
     state_e      state_q, next_state_v;
     logic [63:0] pc_q, next_pc_v;
