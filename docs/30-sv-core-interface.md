@@ -224,3 +224,388 @@ functional or synthesis-quality check. The trivial opt-in test
 `test_svc_decode.addi_decodes_as_alu` passed under Verilator 5.054.
 
 ---
+## 4. Microarchitecture, FSM, and verification results
+
+This section records the implemented structure. §5 records deviations from
+the recommended skeleton; §6 records the executed verification. The reference
+material list in §1 was consulted only as behavioral documentation; the RTL
+under `rtl/sv_core/` is original and does not copy `rtl/archive/spade_sv/`.
+
+### 4.1 Modules and typed representation
+
+| Module/file | Responsibility / structure |
+|---|---|
+| `ingrid_svc_pkg.sv` | Package with typed enums (`alu_op_e`, `mul_op_e`, `div_op_e`, `mem_op_e`, `branch_op_e`, `sys_op_e`, `kind_e`, address/operand selects, FSM `state_e`) encoded in declaration order exactly matching `sim/ref/reference.py` numeric constants; packed `uop_t` bundle; trap/interrupt/CSR constants; combinational immediate/fetch/lane helper functions. Package constants carry a Verilator unused-parameter lint waiver only because partial top compilations do not reference every exposed constant. |
+| `ingrid_svc_decode.sv` | Purely combinational whitelist decoder. All nested `priority case` arms carry explicit defaults (Verilator evaluates unmatched `priority case` arms as runtime assertions). Exact SYSTEM funct3=000 encodings, FENCE funct3=0 only, OP/OP-32 RV64M whitelists including reserved OP-32 M-space funct3 illegal. `uop_t` fields carry raw encoded register fields plus zero-extended zimm/shift immediates as documented in `ingrid_svc_pkg`. |
+| `ingrid_svc_regfile.sv` | 32 x 64 register file: synchronous write on the rising edge, three independent asynchronous read ports (`rs1`, `rs2`, `dbg_addr`), hardwired x0 and reset reads-zero behavior. Parameter `REGFILE_STYLE` selects `"flops"` (reset flop array) or `"mlab"` (three replicated synchronous-write/asynchronous-read arrays with `(* ramstyle = "MLAB, no_rw_check" *)`; a 31-bit written-since-reset mask maps x1..x31 to bits 0..30 and masks unwritten/x0 reads). Core instantiates the synthesis winner `"mlab"` (§4.6). |
+| `ingrid_svc_alu.sv` | Shared 65-bit adder/subtractor with W-op preconditioning for ADD/SUB/ADDW/SUBW/SLT/SLTU; one barrel shifter for SLL/SRL/SRA and preconditioned/sign-extended SLLW/SRLW/SRAW; bitwise logic; separate branch comparator datapath; separate PC+imm adder and separate 65-bit PC+4 adder. Branch/JAL target validation uses `pc_plus_imm` outside the ALU result path; JALR target uses ALU `rs1+imm` with bit 0 cleared. |
+| `ingrid_svc_mul.sv` | `(* multstyle = "dsp" *)` pipelined signed 65 x 65 multiplier. Operands are sign/zero extended per `MUL/MULH/MULHU/MULHSU/MULW`; register stages s0 capture, s1 product register and response register allow Cyclone V DSP inference. Response latency is 2 edges after request acceptance. One request slot; `request_ready` accepts idle or consumed-response cycles; response valid/result hold under backpressure; reset clears all state. |
+| `ingrid_svc_div.sv` | Iterative radix-2 restoring divider. Magnitude normalization/negation handles signed DIV/REM and W forms; quotient/remainder select according to instruction. Normal operations execute 32 iterations for W forms and 64 for 64-bit forms; divide-by-zero and signed overflow use a zero-iteration fast path entering `DIV_RESP` immediately after acceptance. One request slot, result held under backpressure, reset clears mid-operation. Restoring invariant proves the stored remainder fits 64 bits; the 65-bit `shifted_remainder_v` internal width is retained for the pre-subtraction comparison. |
+| `ingrid_svc_csr.sv` | Eight machine CSR registers with combinational query outputs and clocked updates priority `rst > trap_valid > mret_valid > csr_commit`. Query outputs expose all CSR values for internal tests; core connects the needed query outputs and intentionally leaves other query wires unused under a targeted lint waiver. `mip` is a live combinational view of the three synchronous IRQ inputs. Trap entry writes pre-trap CSR values, MRET updates `mstatus` only on a valid aligned/in-range `mepc`, CSR commit applies WARL masks/zero-source/x0 rules and commits only when checked and accepted. Enabled-pending interrupt priority is external (11) > software (3) > timer (7); vectored `mtvec` applies only when `mcause[63]` is set. |
+| `ingrid_svc_core.sv` | Integration FSM with registered state/transactions/Avalon outputs, exact §1 boundary ports, a single combinational trap-selection block and a combinational next-state block, sequential edge update, guarded SVA (`ifndef SYNTHESIS`, `translate_off`/`translate_on`). Legacy halt/reason/PC outputs are constants 0. |
+| `ingrid_svc_spade_alias.sv` | Logic-free alias named `ingrid_spade_core` instantiating `ingrid_svc_core`; used only inside SV-core variant bundles and never compiled beside the generated Spade core. Verilator DECLFILENAME waiver is intentional for the alias filename. |
+
+Internal flat-port DUT tops under `sim/sv_core/` isolate decode, ALU, both
+regfile styles, multiplier, divider, CSR and a hierarchical probe wrapper of
+core internals. The existing black-box benches (`sim/test/test_ingrid_spade_*.py`
+and `sim/test/test_spade_core_reference.py`) are registered against
+`ingrid_svc_core`; they were not modified to weaken assertions.
+
+### 4.2 Core FSM and cycle behavior
+
+FSM state names and transitions are explicit. `Execute` and `Compute` are
+merged into `ST_EXECUTE`; the §3 recommended skeleton names are otherwise
+kept. Registered normal outputs are normally driven from registers and
+combinationally suppressed while `rst` is high (`rst ? 0 : q`) so reset also
+suppresses commands before the first reset clock edge.
+
+| State | Actions / outgoing behavior |
+|---|---|
+| `ST_BOUNDARY` | Instruction boundary. If an interrupt is pending and enabled (`mstatus.MIE && (mie & mip) != 0`), trap selection writes CSR state and redirects PC to `trap_target`; no bus command is asserted. Otherwise, if `rst` is low, transition to `ST_FETCH`. |
+| `ST_FETCH` | Validate PC alignment (cause 0) and 32-bit physical range (cause 1) before any command, with `mtval = pc`. On trap, redirect boundary with no command; else register an 8-byte-aligned fetch command (`read=1`, byteenable `0x0F` when `pc[2]=0`, `0xF0` when `pc[2]=1`) and transition `ST_FETCH_WAIT`. |
+| `ST_FETCH_WAIT` | Command payload holds through `avm_waitrequest`. When accepted, the read data half selected by `pc[2]` is captured if `avm_readdatavalid` is present on the acceptance edge; otherwise wait for subsequent `avm_readdatavalid` edges and capture into `instruction_q`. Transition to `ST_DECODE` after captured instruction. |
+| `ST_DECODE` | Latch decoded `uop_t` and asynchronous regfile reads `rs1`/`rs2`; transition to `ST_EXECUTE`. No bus command. |
+| `ST_EXECUTE` | Trap selection (priority in §4.4) or commit/writeback. CSR commit commits CSR changes and writes CSR read value to `rd` if non-x0; MRET redirects to mepc; ALU jumps/branches update PC/target and write link/alu result; load/store transition to `ST_MEM`; MUL/DIV transition to `ST_MDU_REQ`; WFI transitions to `ST_WFI`; non-taken sequential classes advance PC to `pc+4`. Faulting instruction writes nothing and does not advance PC. |
+| `ST_MEM` | Validate 32-bit address range first (causes 5/7) then natural alignment within range (causes 4/6), with full 64-bit effective `mtval`. On trap redirect boundary with no command; else transition `ST_MEM_ISSUE`. |
+| `ST_MEM_ISSUE` | Register one aligned data command, with shifted byte-enable mask and shifted store data for stores; transition `ST_MEM_WAIT`. |
+| `ST_MEM_WAIT` | Hold registered command under `avm_waitrequest`. Accept writes and latch `mem_store_accepted_q`; accept loads and latch `avm_readdatavalid` data into `mem_rsp_data_q`/`mem_rsp_valid_q`, allowing response on acceptance edge or later. A one-cycle completion latch retires to `ST_BOUNDARY` on the cycle after completion; loads write back lane-extended data (`rd != x0`) on retirement. |
+| `ST_MDU_REQ` | Check 65-bit `pc+4` range before launching request. Trap cause 1 with `mtval = pc+4` and no request if overflow; otherwise assert MUL/DIV request until accepted, then transition `ST_MDU_RESP`. |
+| `ST_MDU_RESP` | Wait for selected MDU `response_valid`; on result, retire to boundary, advance PC to `pc+4` and write `rd` if non-x0. No bus commands. |
+| `ST_WFI` | No commands, no writeback, no trap-commit while waiting. Wake when `(csr_mie & csr_mip) != 0` independent of global `mstatus.MIE`. With global MIE set, wake takes interrupt trap cause (`bit63 | code`), `mepc = pc+4`, `mtval = 0`, redirect boundary; with MIE clear, wake resumes boundary at `pc+4` without trap updates and interrupt remains pending. Reset during wait returns boundary PC=0. |
+
+```mermaid
+stateDiagram-v2
+    [*] --> ST_BOUNDARY : rst
+    ST_BOUNDARY --> ST_BOUNDARY : "IRQ pending & MIE (trap)"
+    ST_BOUNDARY --> ST_FETCH : "no IRQ"
+    ST_FETCH --> ST_BOUNDARY : "PC misaligned / range trap"
+    ST_FETCH --> ST_FETCH_WAIT : "register fetch read"
+    ST_FETCH_WAIT --> ST_FETCH_WAIT : "waitrequest or awaiting readdatavalid"
+    ST_FETCH_WAIT --> ST_DECODE : "instruction captured"
+    ST_DECODE --> ST_EXECUTE : "latch uop, rs1, rs2"
+    ST_EXECUTE --> ST_BOUNDARY : "ALU / FENCE / Branch / Jump / CSR / MRET / sync trap"
+    ST_EXECUTE --> ST_MEM : "Load / Store"
+    ST_EXECUTE --> ST_MDU_REQ : "MUL / DIV"
+    ST_EXECUTE --> ST_WFI : "WFI (pc+4 ok)"
+    ST_MEM --> ST_BOUNDARY : "addr range / align trap"
+    ST_MEM --> ST_MEM_ISSUE : "addr valid"
+    ST_MEM_ISSUE --> ST_MEM_WAIT : "register data read/write"
+    ST_MEM_WAIT --> ST_MEM_WAIT : "stall / await response / latch completion"
+    ST_MEM_WAIT --> ST_BOUNDARY : "completion cycle (retire + load wb)"
+    ST_MDU_REQ --> ST_BOUNDARY : "pc+4 range trap"
+    ST_MDU_REQ --> ST_MDU_REQ : "await MDU ready"
+    ST_MDU_REQ --> ST_MDU_RESP : "MDU request accepted"
+    ST_MDU_RESP --> ST_MDU_RESP : "await MDU response_valid"
+    ST_MDU_RESP --> ST_BOUNDARY : "MDU result writeback"
+    ST_WFI --> ST_WFI : "(mie & mip) == 0"
+    ST_WFI --> ST_BOUNDARY : "wake (trap if MIE else resume pc+4)"
+```
+
+Per-instruction cycle count table (`W_f` = fetch `waitrequest` stall cycles,
+`L_f` = fetch read-response cycles after acceptance edge with `L_f = 0` for
+same-edge response, `W_m` = data `waitrequest` stall cycles, `L_m` = load
+read-response cycles after acceptance edge, `W_wfi` = idle cycles spent waiting
+in `ST_WFI` before `(mie & mip) != 0`):
+
+| Instruction class / path | State sequence (`ST_BOUNDARY` to next `ST_BOUNDARY`) | Cycles (zero stall, `L=0`) | Formula with bus/wait latency |
+|---|---|---:|---|
+| Boundary interrupt | `BOUNDARY` (trap edge) | 1 | `1` |
+| Fetch trap (cause 0 / 1) | `BOUNDARY -> FETCH` | 2 | `2` |
+| ALU / FENCE / Branch / JAL / JALR / CSR / MRET (non-faulting) | `BOUNDARY -> FETCH -> FETCH_WAIT -> DECODE -> EXECUTE` | 5 | `5 + W_f + L_f` |
+| Execute synchronous trap (illegal, ECALL, EBREAK, bad target, CSR illegal, seq `pc+4` overflow) | `BOUNDARY -> FETCH -> FETCH_WAIT -> DECODE -> EXECUTE` | 5 | `5 + W_f + L_f` |
+| Load/Store address trap (cause 4/5/6/7) | `... -> EXECUTE -> MEM` | 6 | `6 + W_f + L_f` |
+| MDU `pc+4` overflow trap (cause 1) | `... -> EXECUTE -> MDU_REQ` | 6 | `6 + W_f + L_f` |
+| Load (non-faulting) | `... -> EXECUTE -> MEM -> MEM_ISSUE -> MEM_WAIT (accept+rsp) -> MEM_WAIT (retire)` | 9 | `9 + W_f + L_f + W_m + L_m` |
+| Store (non-faulting) | `... -> EXECUTE -> MEM -> MEM_ISSUE -> MEM_WAIT (accept) -> MEM_WAIT (retire)` | 9 | `9 + W_f + L_f + W_m` |
+| RV64M Multiply (`MUL*`) | `... -> EXECUTE -> MDU_REQ -> MDU_RESP (3 cycles)` | 9 | `9 + W_f + L_f` |
+| RV64M Divide/Rem fast path (div-by-0 or signed overflow) | `... -> EXECUTE -> MDU_REQ -> MDU_RESP (1 cycle)` | 7 | `7 + W_f + L_f` |
+| RV64M Divide/Rem W forms (`DIVW/DIVUW/REMW/REMUW`, normal) | `... -> EXECUTE -> MDU_REQ -> MDU_RESP (32 calc + 1 resp)` | 39 | `39 + W_f + L_f` |
+| RV64M Divide/Rem 64-bit forms (`DIV/DIVU/REM/REMU`, normal) | `... -> EXECUTE -> MDU_REQ -> MDU_RESP (64 calc + 1 resp)` | 71 | `71 + W_f + L_f` |
+| WFI (non-faulting) | `... -> EXECUTE -> WFI (W_wfi idle + 1 wake)` | 6 (`W_wfi = 0`) | `6 + W_f + L_f + W_wfi` |
+
+Cycle latency is intentionally free per §2/§3 and is not asserted equal to
+Spade CPI.
+
+### 4.3 Bus sequencing, command stability, and reset
+
+One instruction is in flight. The core owns one single-outstanding Avalon-MM
+command slot; fetch and data commands never overlap because the sequencer
+reaches one command state at a time. Command payload is registered and copied
+unchanged on every stalled edge while `avm_waitrequest` is high. No command is
+issued from trap selection, WFI wait, reset, FENCE (no-op), or a faulting
+load/store/branch/MDU overflow. No speculative prefetch exists: every fetch is
+on the architectural path and data commands are issued only after `ST_MEM`
+validation.
+
+Read latency contract: a read response may arrive on the acceptance edge
+(`avm_readdatavalid` seen while accepted) or any later edge; the second wait
+branch captures late responses and clears command registered outputs. Writes
+complete on acceptance. Read-during-write and memory collision are owned by
+the external Avalon memory/target as documented in §2; `sim/ref` memory model
+uses the same lane/address contract. The command register is reset to zero and
+SVA checks at-most-one command, reset suppression, WFI quiescence, stall
+stability and no-command-on-trap-redirect.
+
+### 4.4 Trap and interrupt selection priority
+
+Trap selection is one combinational block driven by current state and
+instruction/uop plus CSR queries. Priority from top to bottom at each stage:
+
+1. **Reset**: synchronous edge reset has highest priority for state, PC,
+   transactions, regfile and CSRs. Outputs are also combinationally
+   reset-gated while `rst` is high.
+2. **Boundary interrupt**: at `ST_BOUNDARY`, enabled pending interrupt beats
+   starting fetch; trap writes architectural boundary PC to `mepc`, cause
+   `mcause[63]|code`, `mtval=0`, clears MIE/sets MPIE via trap entry and redirects
+   to pre-trap vectored/direct target with no bus command.
+3. **Fetch**: misaligned PC cause 0 before physical out-of-range cause 1;
+   `mtval=pc`, no command.
+4. **Execute synchronous exceptions**: illegal/dead instruction cause 2
+   (`mtval={32'b0,instr}`) > ECALL cause 11 (`mtval=0`) > EBREAK cause 3
+   (`mtval=0`) > MRET target alignment cause 0/range cause 1 (bad target no
+   `mstatus` update) > CSR illegal encoding/address cause 2 vs CSR `pc+4`
+   access overflow cause1 > WFI `pc+4` overflow cause1 > taken branch/JAL/JALR
+   target alignment/range cause0/1 (bad target writes no link) > untaken
+   branch/ALU/FENCE/load/store sequential `pc+4` range cause1. `pc+4` check is
+   computed in 65 bits so `0xFFFFFFFFFFFFFFFC+4` traps cause1 with `mtval=0x1_0000_0000`.
+5. **Memory validation**: out-of-range memory cause 5 (load)/7
+   (store) beats in-range misalignment cause 4/6; full effective address in
+   `mtval`; no command on trap edge; store/load destination untouched.
+6. **MDU request**: `pc+4` 65-bit overflow cause1 occurs before request launch;
+   `mtval=pc+4`; no request is accepted.
+7. **WFI wake**: `mstatus.MIE` set selects interrupt trap cause; `MIE` clear
+   resumes without trap updates; `pc+4` overflow checked before entering wait.
+8. **Interrupt priority when multiple pending enabled**: external cause bit|11 >
+   software bit|3 > timer bit|7. `mip` live bits 3/7/11, `mie` bits store
+   masked to those positions; `mstatus` reset/WARL/trap/MRET semantics follow
+   docs/18 §5; `mepc` masked to 64-bit address mask; vector offset applies only
+   for interrupt bit63.
+
+### 4.5 MDU latencies and backpressure
+
+- **MUL**: accepted request registers `s0` on the acceptance edge, computes and
+  registers `product_q` (`s1`) on the next edge, and asserts `response_valid`
+  with `response_result` two edges after acceptance (3 total cycles from
+  acceptance to retirement across `ST_MDU_RESP`). Backpressure holds valid and
+  result stable and suppresses new acceptance until consumed. Reset clears
+  pipelines.
+- **DIV**: divide-by-zero/signed-overflow fast path returns
+  `response_valid` immediately in `DIV_RESP` after acceptance (zero `DIV_CALC`
+  iterations); normalized 64-bit operations execute 32 (W forms) or 64
+  (64-bit forms) radix-2 iterations and hold response under backpressure.
+  Reset clears mid-operation. Iteration counts and all 8 RV64M divide/remainder
+  operations are checked in `sv_core.test_svc_div`.
+- **Core MDU sequencing**: ST_MDU_REQ checks overflow, then holds request until
+  acceptance; ST_MDU_RESP waits for selected unit response. MDU request valid
+  is suppressed during reset and when overflow.
+
+### 4.6 Register-file style synthesis comparison and default
+
+Both styles were synthesized as standalone wrappers (`build/canary/regfile_flops`
+and `regfile_mlab`) with Quartus Prime Lite 25.1std.0 Build 1129, Cyclone V
+`5CSEBA6U23I7` (`quartus_map` Analysis & Synthesis; estimates before fit, not
+physical hardware claims). `ingrid_svc_regfile_dut` verifies identical
+architectural behavior for both styles.
+
+| Resource (standalone wrapper) | `flops` style | `mlab` style |
+|---|---:|---:|
+| Estimate of ALMs needed | 2552 | **216** |
+| Combinational ALUTs (logic) | 2354 | **264** |
+| Memory ALUTs (MLAB) | 0 | 192 |
+| Dedicated logic registers | 1984 | **31** |
+| Total MLAB memory bits | 0 | 6144 |
+| Total block memory bits | 0 | 0 |
+| DSP blocks | 0 | 0 |
+| Logic cells reported in map log | 4338 | 264 |
+
+**Winner/default**: replicated MLAB style wins clearly on both ALM/logic
+utilisation and register count, while the 31-bit written-since-reset mask
+preserves reset-read-zero semantics without resetting inferred memories. Default
+instantiation in `ingrid_svc_core` is `#(.REGFILE_STYLE("mlab"))`;
+`REGFILE_STYLE` remains parameterized so the `"flops"` alternative is covered by
+internal tests and documented as the comparison loser. Synthesis reports are in
+`build/canary/regfile_{flops,mlab}/output_files/*.map.rpt` (generated outputs,
+not repository source).
+
+### 4.7 Synthesis and lint results
+
+- **Verilator `-Wall` lint**: zero warnings/errors for `ingrid_svc_core` and
+  `ingrid_spade_core` alias, and zero warnings/errors for every internal DUT
+  top (`ingrid_svc_decode_dut`, `ingrid_svc_alu_dut`, `ingrid_svc_regfile_dut`,
+  `ingrid_svc_mul_dut`, `ingrid_svc_div_dut`, `ingrid_svc_csr_dut`,
+  `ingrid_svc_core_probe`) after replacing star imports with explicit imports,
+  adding explicit `wire` net types, using bit-vector enum ports for Quartus
+  parser compatibility and adding targeted lint waivers described in this
+  section/§5.
+- **Verilator compile/run**: Verilator 5.054-695-gbc9a26663, all 12 registered
+  SV-core DUT edges (20 Ninja build steps including Bender fileset manifests)
+  green with 100/100 Cocotb tests.
+- **Questa**: Questa Altera Starter FPGA Edition 2025.1/2025.2 compiler and
+  simulator (`vlog` 2025.2) passed all 12 registered SV-core DUT edges (20 Ninja
+  build steps) with 100/100 Cocotb tests. The node-locked license was sourced
+  via `toolchain/env-quartus.sh`; no license blocker remained. Errors count 0
+  per edge; simulator warning count 2 per log is the vendor model warning
+  counter, not compile errors.
+- **Quartus standalone A&S of full `ingrid_svc_core`**: `quartus_map
+  ingrid_svc_core` in `build/canary` succeeded with **0 errors** (74 warnings,
+  dominated by intentional stuck-at-GND legacy `halt`/`halt_reason` output pins
+  and stuck-low address lane bits; decode case completeness warning). Resource
+  usage summary: estimate **2875 ALMs**, **4189 combinational ALUTs**, **192
+  memory ALUTs**, **1505 dedicated logic registers**, **314 I/O pins**,
+  **6144 MLAB memory bits**, **0 block memory bits**, **9 DSP blocks**; map log
+  reported 4967 logic cells. This is Quartus standalone Analysis & Synthesis
+  (no fit, timing/STA or hardware boot claim). System-level GHRD compile/STA is
+  owned by Subagent B and was last verified on pre-lint commit `bbe32e9`; B was
+  notified to rebase/rerun on final lint RTL commit.
+
+## 5. Deviations, justified adaptations, and boundaries
+
+1. **Execute/Compute merged (`ST_EXECUTE`)**: §3 recommended separate Compute
+   state. The ALU/compare is combinational and committed in `ST_EXECUTE`; no
+   observable contract in §1–§2 depends on internal state names. Explicitly
+   allowed by §2/§3 free internal structure.
+2. **Memory states split `ST_MEM` (validation), `ST_MEM_ISSUE`, `ST_MEM_WAIT`
+   with a one-cycle completion latch**: validates before commanding and gives
+   precise no-command trap edges; completion latch ensures same-edge response
+   retirement occurs at the next boundary, preserving interrupt sampling at a
+   clean instruction boundary without abandoning in-flight transactions. Cycle
+   counts are free per §2.
+3. **Combinational reset suppression on registered boundary outputs**: outputs
+   are registered normally, but while `rst=1` assignment selects zero before
+   the first reset edge (stronger than waiting for the synchronous reset edge)
+   so no bus command/halt legacy values appear while reset is high. Synchronous
+   reset still clears all state on the edge.
+4. **Enum-valued module boundary ports encoded as raw bit vectors**: Questa
+   requires explicit net types under `default_nettype`; Quartus parser rejects
+   `input wire <typedef>` syntax. Internal package enums remain typed and
+   explicit enum casts/aliases are made at module boundaries (`input ... logic
+   [3:0] op`, `[2:0] branch_op`, `sys_op`, MDU request ops). Numeric encoding is
+   identical to package declaration-order enums. Required only for port
+   syntax, no architectural behavior change; internal unit DUTs expose typed
+   or numeric signals for Python benches.
+5. **Boundary width parameters fixed with no elaboration checks**: core module
+   keeps `XLEN=64`, `INSTR_WIDTH=32`, `ADDR_WIDTH=32` parameters for internal
+   declaration sizing; boundary ports remain literal §1 widths. Generate-time
+   `$error` checks originally added were removed because Quartus Prime parser
+   rejects them; non-default parameter instantiations are documented outside
+   the supported §1 boundary rather than checked at elaboration.
+6. **Separated branch/JAL target datapath**: adopted recommended separate
+   PC+imm datapath (`pc_plus_imm` output of ALU used outside ALU result for
+   branch/JAL) while JALR uses shared ALU addition masked bit0; satisfies §3
+   recommendation and avoids branch target sharing the ALU writeback path.
+7. **MDU implementation choices**: multiplier uses normalized 65 x 65 signed
+   operands and a pipelined DSP-style product register (response 2 edges after
+   acceptance; high product bits 129:128 are sign-extension-only and flagged
+   with targeted lint waiver); divider uses a 65-bit shifted remainder for
+   pre-subtraction comparison while storing 64-bit remainder by restoring
+   invariant, and fast divide-by-zero/overflow returns immediate response with
+   zero CALC iterations. W forms 32 iterations, 64-bit forms 64 iterations:
+   matches implementation brief.
+8. **Lint waivers are explicit and local**: `import` star removed; explicit
+   imports and Verilator directives cover (a) exposed package constants unused
+   in partial-top compilations, (b) unused CSR query wires that remain needed
+   by internal CSR unit tests, (c) high sign bits of 130-bit multiplier product,
+   (d) alias filename mismatch. No `casex`; no initial/vendor primitives;
+   `default_nettype none` and explicit wire net types on every module port;
+   `wire` restored via `default_nettype wire` at EOF.
+9. **No Spade-timing-only assertion failures remained**: existing black-box
+   suites (`test_ingrid_spade_core`, traps, interrupts, WFI, QEMU reference)
+   passed unchanged on the final RTL. Earlier debug fixes were real RTL defects
+   (missing SLL/SLLW shift datapath, missing nested decode defaults for
+   reserved encodings, CSR 64-bit bit-test conditions) and are fixed in RTL;
+   the Spade suites were never weakened. No SV-specific equivalent assertions
+   were needed beyond core internals/probe tests; §2.4/§6 contract checks cover
+   the same declared semantics if a timing-only assertion is later isolated.
+10. **No vendor IP behind core contract**: memory remains external Avalon-MM
+    target via harness/model; memory maps and memory itself are unchanged and
+    owned by integration build. No vendor primitives or initial blocks are used
+    in the SV core.
+
+## 6. Executed verification at final lint commit `d6daa4d`
+
+Commands were executed without hardware programming or SD-card operations.
+Tool versions: Verilator 5.054-695-gbc9a26663, Questa Altera Starter / vlog
+2025.2, Quartus Prime Lite 25.1std.0 Build 1129, QEMU qemu-riscv64 11.1.3
+(cocotb QEMU test reports it), Python 3.12.16 `.venv` via `uv`.
+
+### 6.1 Opt-in SV-core suite (Verilator and Questa)
+
+`uv run ingrid test sv-core --sim verilator` and (after `source
+toolchain/env-quartus.sh`) `uv run ingrid test sv-core --sim questa` both exited
+0 with identical per-top summaries: **12/12 registered DUT test edges** (20
+Ninja build steps including Bender filesets), **100/100 Cocotb tests**.
+
+| DUT edge / suite | Tests | Verilator | Questa |
+|---|---:|---|---|
+| `sv_core.test_svc_decode` (`ingrid_svc_decode_dut`) | 9 | PASS 9 | PASS 9 |
+| `sv_core.test_svc_alu` (`ingrid_svc_alu_dut`) | 3 | PASS 3 | PASS 3 |
+| `sv_core.test_svc_regfile` (`ingrid_svc_regfile_dut`, both styles) | 1 | PASS 1 | PASS 1 |
+| `sv_core.test_svc_mul` (`ingrid_svc_mul_dut`) | 2 | PASS 2 | PASS 2 |
+| `sv_core.test_svc_div` (`ingrid_svc_div_dut`) | 2 | PASS 2 | PASS 2 |
+| `sv_core.test_svc_csr` (`ingrid_svc_csr_dut`) | 10 | PASS 10 | PASS 10 |
+| `sv_core.test_svc_core_internals` (`ingrid_svc_core_probe`) | 7 | PASS 7 | PASS 7 |
+| `test_ingrid_spade_core` (`ingrid_svc_core`) | 23 | PASS 23 | PASS 23 |
+| `test_ingrid_spade_traps` (`ingrid_svc_core`) | 19 | PASS 19 | PASS 19 |
+| `test_ingrid_spade_interrupts` (`ingrid_svc_core`) | 13 | PASS 13 | PASS 13 |
+| `test_ingrid_spade_wfi` (`ingrid_svc_core`) | 10 | PASS 10 | PASS 10 |
+| `test_spade_core_reference` (QEMU differential against `ingrid_svc_core`) | 1 | PASS 1 | PASS 1 |
+| **Total** | **100** | **100 PASS / 0 FAIL** | **100 PASS / 0 FAIL** |
+
+Internal suite details:
+- `test_svc_decode`: 9 tests including canonical encoding anchors, all supported
+  mnemonics, seeded cases, legal/illegal boundary encodings, WFI decode,
+  reserved OP/OP-32/FENCE/system encodings, x0 format-level semantics and
+  **100,005** random raw words matched against an independent vendored
+  riscv-opcodes fixed-pattern oracle and explicit `EXPECTED_CONTROL` semantic
+  table (not the DUT implementation).
+- `test_svc_alu`: all 15 ALU operations plus W sign-extension corners/random
+  64-bit; separate PC+imm and 65-bit PC+4 adders; all branch comparator forms
+  and independence from ALU.
+- `test_svc_regfile`: identical architectural checks for both `flops` and
+  `mlab` styles across reset, writes, x0, disabled writes, read ports and
+  read-during-write visibility.
+- `test_svc_mul`: MUL/MULH/MULHU/MULHSU/MULW boundaries/random; protocol hold
+  under backpressure and reset mid-operation.
+- `test_svc_div`: all 8 DIV/REM/DIVW/REMUW forms/corners/random; divide-by-zero
+  and signed overflow fast path; exact 32/64 iteration counts; backpressure/
+  reset.
+- `test_svc_csr`: copied/adapted existing Spade CSR contract suite (10 tests):
+  reset/WARL/masks/all eight CSRs/all six Zicsr operations, illegal ops/addresses,
+  live `mip`, interrupt tables/priority, direct/vectored/wrap trap targets,
+  trap-entry/MRET updates, commit priority and model cross-check.
+- `test_svc_core_internals`: probe tests cover reset/bus sequencing transitions,
+  illegal over pending IRQ with no trap command, CSR illegal vs pc+4 overflow,
+  MDU request overflow before launch, fetch-invalid trap loop commands, WFI
+  quiescence/wake-with-MIE/reset and wake with MIE clear independent of global
+  MIE.
+- Black-box suites: existing `test_ingrid_spade_core` (23), traps (19),
+  interrupts (13), WFI (10), and QEMU reference (1) passed with no assertion
+  weakening; test counts match the active Spade baseline documentation.
+
+### 6.2 Default repository checks (must remain unchanged)
+
+- `uv run pytest`: verified on `d6daa4d` in the RTL worktree (**182 passed, 4
+  skipped** — the 4 skips are host-optional SD-image, `patch`, and unbuilt
+  firmware checks); existing suite unchanged from baseline.
+- `uv run ingrid test spade --sim verilator` and `uv run ingrid test smoke
+  --sim verilator`: existing Spade and smoke suites remain active and exclude
+  opt-in `sv_core_tests`; full integration regression results are recorded in
+  `docs/31-sv-core-integration-and-comparison.md` §5.3.
+- Lint clean verification: `verilator --lint-only -Wall --sv --top-module
+  $top ...` zero warnings for core, alias and internal DUT tops.
+
+### 6.3 Open issues/limitations
+
+- Questa license is node-locked and expires 2027-11-29; current 2025.2 Starter
+  run had no blocker. Questa compile and simulation warnings are vendor
+  warnings (2 per sim log) not SV errors.
+- Quartus standalone A&S is analysis & synthesis only; full GHRD FIT/STA/Fmax
+  and differential CPI verification are recorded in
+  `docs/31-sv-core-integration-and-comparison.md`. No DE10-Nano hardware boot
+  claim is made.
+- Internal module ports encode enum values as bit vectors to satisfy Quartus
+  parser syntax; explicit casts retain enum semantics and were verified by unit
+  suites in both simulators.
+- No caches, privileged Linux execution features beyond tested M-mode CSR/trap/
+  WFI/IRQ behavior; they remain roadmap items per AGENTS.md. No hardware/SD
+  operations performed.
