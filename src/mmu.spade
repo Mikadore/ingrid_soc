@@ -140,11 +140,12 @@ pub struct MmuResult {
     busy: bool,
 }
 
-/// Internal FSM states for the Bare + Sv39 page-table walker.
+/// Internal FSM states for the Bare + Sv39 page-table walker and unified TLB.
 enum MmuState {
     /// Waiting for an `SFENCE.VMA` or translation request.
     Idle,
-    // Milestone 2 inserts `TlbLookup` here.
+    /// Checking the 16-entry unified FF TLB against the registered canonical virtual address.
+    TlbLookup,
     /// Querying the shared PMP checker on registered `ptw_addr_r` before issuing a bus read.
     PtwPmpCheck,
     /// Driving a 64-bit physical read on `ptw_req_*` until `ptw_req_ready` (also accepts latency-0 response).
@@ -181,6 +182,30 @@ struct DecodedPte {
     ppn_hi_nonzero: bool,
     // True if Sv39 reserved bits `pte[63:54]` are non-zero (`PageFault`).
     res_hi_nonzero: bool,
+}
+
+/// Single entry in the 16-entry unified FF TLB (stores validated non-faulting leaves only; `A == 1` is implicit).
+struct TlbEntry {
+    // Entry valid flag (cleared on synchronous reset and matching `SFENCE.VMA`).
+    valid: bool,
+    // Cached 27-bit virtual page number (`va[38:12]`); lower 9 or 18 bits are masked for 2 MiB / 1 GiB superpages.
+    vpn: uint<27>,
+    // Cached 20-bit physical page number (`pte[29:10]`) within the 32-bit physical address space.
+    ppn20: uint<20>,
+    // Page size tag matching the PTW leaf level: `0` = 4 KiB, `1` = 2 MiB, `2` = 1 GiB.
+    level: uint<2>,
+    // Cached readable permission (`pte[1]`).
+    r: bool,
+    // Cached writable permission (`pte[2]`).
+    w: bool,
+    // Cached executable permission (`pte[3]`).
+    x: bool,
+    // Cached user-mode bit (`pte[4]`), rechecked dynamically against `eff_priv` and `mstatus.SUM`.
+    u: bool,
+    // Effective global bit (`walk_g || pte[5]`); preserved by non-global `SFENCE.VMA` (`sfence_flush_global == false`).
+    g: bool,
+    // Cached Svade dirty bit (`pte[7]`), rechecked dynamically on `Store` hits.
+    d: bool,
 }
 
 fn is_fetch(access: MmuAccess) -> bool {
@@ -312,6 +337,100 @@ fn assemble_pa(ppn20: uint<20>, va39: uint<39>, level: uint<2>) -> uint<32> {
     }
 }
 
+/// Returns an invalid, zero-initialized `TlbEntry` for reset and invalidation.
+fn empty_tlb_entry() -> TlbEntry {
+    TlbEntry {
+        valid: false,
+        vpn: 0u27,
+        ppn20: 0u20,
+        level: 0u2,
+        r: false,
+        w: false,
+        x: false,
+        u: false,
+        g: false,
+        d: false,
+    }
+}
+
+/// Superpage-aware VPN comparison between a cached `TlbEntry` and a 27-bit query VPN (`va[38:12]`):
+/// - `level == 2` (1 GiB): compares `vpn[26:18]` (9 bits)
+/// - `level == 1` (2 MiB): compares `vpn[26:9]`  (18 bits)
+/// - `level == 0` (4 KiB): compares `vpn[26:0]`  (27 bits)
+fn tlb_entry_matches_vpn(e: TlbEntry, vpn: uint<27>) -> bool {
+    let vpn2_e: uint<9> = trunc(e.vpn >> 18);
+    let vpn2_q: uint<9> = trunc(vpn >> 18);
+    let vpn21_e: uint<18> = trunc(e.vpn >> 9);
+    let vpn21_q: uint<18> = trunc(vpn >> 9);
+    match e.level {
+        2u2 => vpn2_e == vpn2_q,
+        1u2 => vpn21_e == vpn21_q,
+        _ => e.vpn == vpn,
+    }
+}
+
+/// Balanced 2:1 priority reduction node for the TLB lookup tree (lower index wins).
+fn tlb_merge(h_lo: bool, e_lo: TlbEntry, h_hi: bool, e_hi: TlbEntry) -> (bool, TlbEntry) {
+    (h_lo || h_hi, if h_lo { e_lo } else { e_hi })
+}
+
+/// Fully-associative 16-entry TLB lookup using a 4-level balanced binary reduction tree
+/// for 50 MHz Cyclone V timing closure.
+fn tlb_lookup(entries: [TlbEntry; 16], vpn: uint<27>) -> (bool, TlbEntry) {
+    let m0  = entries[0].valid  && tlb_entry_matches_vpn(entries[0],  vpn);
+    let m1  = entries[1].valid  && tlb_entry_matches_vpn(entries[1],  vpn);
+    let m2  = entries[2].valid  && tlb_entry_matches_vpn(entries[2],  vpn);
+    let m3  = entries[3].valid  && tlb_entry_matches_vpn(entries[3],  vpn);
+    let m4  = entries[4].valid  && tlb_entry_matches_vpn(entries[4],  vpn);
+    let m5  = entries[5].valid  && tlb_entry_matches_vpn(entries[5],  vpn);
+    let m6  = entries[6].valid  && tlb_entry_matches_vpn(entries[6],  vpn);
+    let m7  = entries[7].valid  && tlb_entry_matches_vpn(entries[7],  vpn);
+    let m8  = entries[8].valid  && tlb_entry_matches_vpn(entries[8],  vpn);
+    let m9  = entries[9].valid  && tlb_entry_matches_vpn(entries[9],  vpn);
+    let m10 = entries[10].valid && tlb_entry_matches_vpn(entries[10], vpn);
+    let m11 = entries[11].valid && tlb_entry_matches_vpn(entries[11], vpn);
+    let m12 = entries[12].valid && tlb_entry_matches_vpn(entries[12], vpn);
+    let m13 = entries[13].valid && tlb_entry_matches_vpn(entries[13], vpn);
+    let m14 = entries[14].valid && tlb_entry_matches_vpn(entries[14], vpn);
+    let m15 = entries[15].valid && tlb_entry_matches_vpn(entries[15], vpn);
+
+    // Level 1: 16 -> 8
+    let (h01,   e01)   = tlb_merge(m0,  entries[0],  m1,  entries[1]);
+    let (h23,   e23)   = tlb_merge(m2,  entries[2],  m3,  entries[3]);
+    let (h45,   e45)   = tlb_merge(m4,  entries[4],  m5,  entries[5]);
+    let (h67,   e67)   = tlb_merge(m6,  entries[6],  m7,  entries[7]);
+    let (h89,   e89)   = tlb_merge(m8,  entries[8],  m9,  entries[9]);
+    let (h1011, e1011) = tlb_merge(m10, entries[10], m11, entries[11]);
+    let (h1213, e1213) = tlb_merge(m12, entries[12], m13, entries[13]);
+    let (h1415, e1415) = tlb_merge(m14, entries[14], m15, entries[15]);
+
+    // Level 2: 8 -> 4
+    let (h03,   e03)   = tlb_merge(h01,   e01,   h23,   e23);
+    let (h47,   e47)   = tlb_merge(h45,   e45,   h67,   e67);
+    let (h811,  e811)  = tlb_merge(h89,   e89,   h1011, e1011);
+    let (h1215, e1215) = tlb_merge(h1213, e1213, h1415, e1415);
+
+    // Level 3: 4 -> 2
+    let (h07,  e07)  = tlb_merge(h03,  e03,  h47,   e47);
+    let (h815, e815) = tlb_merge(h811, e811, h1215, e1215);
+
+    // Level 4: 2 -> 1
+    tlb_merge(h07, e07, h815, e815)
+}
+
+/// Unified `SFENCE.VMA` invalidation predicate covering all 4 modes
+/// (`vaddr_valid` x `flush_global`), superpage coverage, and the propagated `G` bit.
+fn tlb_should_inval(
+    e: TlbEntry,
+    vaddr_valid: bool,
+    flush_global: bool,
+    sfence_vpn: uint<27>,
+) -> bool {
+    e.valid
+        && (flush_global || !e.g)
+        && (!vaddr_valid || tlb_entry_matches_vpn(e, sfence_vpn))
+}
+
 pub entity ingrid_spade_mmu(
     clk: clock,
     rst: bool,
@@ -346,18 +465,20 @@ pub entity ingrid_spade_mmu(
 
     let (
         is_idle,
+        is_tlb_lookup,
         is_ptw_pmp,
         is_ptw_issue,
         is_ptw_wait,
         is_ptw_decode,
         is_respond,
     ) = match state {
-        MmuState::Idle        => (true,  false, false, false, false, false),
-        MmuState::PtwPmpCheck => (false, true,  false, false, false, false),
-        MmuState::PtwIssueReq => (false, false, true,  false, false, false),
-        MmuState::PtwWaitRsp  => (false, false, false, true,  false, false),
-        MmuState::PtwDecode   => (false, false, false, false, true,  false),
-        MmuState::Respond     => (false, false, false, false, false, true),
+        MmuState::Idle        => (true,  false, false, false, false, false, false),
+        MmuState::TlbLookup   => (false, true,  false, false, false, false, false),
+        MmuState::PtwPmpCheck => (false, false, true,  false, false, false, false),
+        MmuState::PtwIssueReq => (false, false, false, true,  false, false, false),
+        MmuState::PtwWaitRsp  => (false, false, false, false, true,  false, false),
+        MmuState::PtwDecode   => (false, false, false, false, false, true,  false),
+        MmuState::Respond     => (false, false, false, false, false, false, true),
     };
 
     let req_accept = is_idle && !rst && !sfence_valid && req_valid;
@@ -495,6 +616,7 @@ pub entity ingrid_spade_mmu(
         MmuState::Idle => if req_accept {
             if do_respond_now { MmuState::Respond } else { MmuState::PtwPmpCheck }
         } else { MmuState::Idle },
+        MmuState::TlbLookup => MmuState::PtwPmpCheck,
         MmuState::PtwPmpCheck => {
             if ptw_pmp_ok {
                 MmuState::PtwIssueReq
