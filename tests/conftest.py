@@ -147,6 +147,8 @@ def fake_repo(tmp_path: Path) -> Path:
         "kernel/src/uart.zig",
         "kernel/src/handoff.zig",
         "kernel/src/mem.zig",
+        "kernel/src/frame_alloc.zig",
+        "kernel/src/frame_alloc_test.zig",
         "kernel/src/fmt.zig",
         "kernel/src/log.zig",
         "kernel/src/panic.zig",

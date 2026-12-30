@@ -81,6 +81,7 @@ pages = [
     "features/hps-boot-handoff.md",
     "features/s-mode-and-monitor.md",
     "features/ddr3-and-cache-seam.md",
+    "features/frame-allocator-exercise.md",
     "features/fabric-uart.md",
     "features/clint.md",
 ]

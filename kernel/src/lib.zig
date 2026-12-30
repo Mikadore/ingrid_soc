@@ -12,6 +12,7 @@ pub const mmio = @import("mmio.zig");
 pub const uart = @import("uart.zig");
 pub const handoff = @import("handoff.zig");
 pub const mem = @import("mem.zig");
+pub const frame_alloc = @import("frame_alloc.zig");
 pub const fmt = @import("fmt.zig");
 pub const log = @import("log.zig");
 pub const panic = @import("panic.zig");
@@ -26,6 +27,7 @@ test {
     _ = m2s_events;
     _ = handoff;
     _ = mem;
+    _ = frame_alloc;
     _ = fmt;
     _ = log;
     _ = panic;
