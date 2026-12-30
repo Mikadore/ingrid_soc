@@ -131,10 +131,10 @@ impl RawInstruction {
 }
 
 impl DecodedInstruction {
-    // Decode a canonical 32-bit RV64IMACSU + Zbb instruction into control
-    // information (compressed 16-bit RV64C instructions are expanded upstream
-    // in src/decompress.spade). CSR storage, privilege checks, and traps live
-    // in src/csr.spade and src/main.spade.
+    // Decode a canonical 32-bit RV64IMACSU + Zba + Zbb + Zbs instruction into
+    // control information (compressed 16-bit RV64C instructions are expanded
+    // upstream in src/decompress.spade). CSR storage, privilege checks, and
+    // traps live in src/csr.spade and src/main.spade.
     pub fn decode(raw: RawInstruction) -> DecodedInstruction {
         let opcode = raw.opcode();
         let funct3 = raw.funct3();
@@ -179,9 +179,9 @@ impl DecodedInstruction {
             }
         } else { DivOp::None };
 
-        // RV64 Zbb (24 ops) across OP, OP-32, OP-IMM, OP-IMM-32.
-        // RV32-only encodings (zext.h on OP 0110011, rev8 with shamt=0x18)
-        // and all Zba/Zbc/Zbs encodings are explicitly NOT matched (Illegal).
+        // RV64 Zba (8 ops) + Zbb (24 ops) + Zbs (8 ops) across OP, OP-32,
+        // OP-IMM, OP-IMM-32. RV32-only encodings (zext.h on OP 0110011, rev8
+        // with shamt=0x18) and Zbc (clmul*) are explicitly NOT matched (Illegal).
         let bitmanip_op = match opcode {
             0b0110011 => match (funct7, funct3) {
                 (0b0100000, 0b111) => BitManipOp::ANDN,
@@ -193,6 +193,13 @@ impl DecodedInstruction {
                 (0b0000101, 0b111) => BitManipOp::MAXU,
                 (0b0110000, 0b001) => BitManipOp::ROL,
                 (0b0110000, 0b101) => BitManipOp::ROR,
+                (0b0010000, 0b010) => BitManipOp::SH1ADD,
+                (0b0010000, 0b100) => BitManipOp::SH2ADD,
+                (0b0010000, 0b110) => BitManipOp::SH3ADD,
+                (0b0100100, 0b001) => BitManipOp::BCLR,
+                (0b0100100, 0b101) => BitManipOp::BEXT,
+                (0b0110100, 0b001) => BitManipOp::BINV,
+                (0b0010100, 0b001) => BitManipOp::BSET,
                 _ => BitManipOp::None,
             },
             0b0111011 => if funct7 == 0b0000100 && rs2_raw == 0u5 && funct3 == 0b100 {
@@ -201,20 +208,34 @@ impl DecodedInstruction {
                 match (funct7, funct3) {
                     (0b0110000, 0b001) => BitManipOp::ROLW,
                     (0b0110000, 0b101) => BitManipOp::RORW,
+                    (0b0000100, 0b000) => BitManipOp::ADDUW,
+                    (0b0010000, 0b010) => BitManipOp::SH1ADDUW,
+                    (0b0010000, 0b100) => BitManipOp::SH2ADDUW,
+                    (0b0010000, 0b110) => BitManipOp::SH3ADDUW,
                     _ => BitManipOp::None,
                 }
             },
             0b0010011 => match funct3 {
-                0b001 => match imm12_raw {
-                    0x600 => BitManipOp::CLZ,
-                    0x601 => BitManipOp::CTZ,
-                    0x602 => BitManipOp::CPOP,
-                    0x604 => BitManipOp::SEXTB,
-                    0x605 => BitManipOp::SEXTH,
-                    _ => BitManipOp::None,
+                0b001 => if funct6 == 0b010010 {
+                    BitManipOp::BCLRI
+                } else if funct6 == 0b011010 {
+                    BitManipOp::BINVI
+                } else if funct6 == 0b001010 {
+                    BitManipOp::BSETI
+                } else {
+                    match imm12_raw {
+                        0x600 => BitManipOp::CLZ,
+                        0x601 => BitManipOp::CTZ,
+                        0x602 => BitManipOp::CPOP,
+                        0x604 => BitManipOp::SEXTB,
+                        0x605 => BitManipOp::SEXTH,
+                        _ => BitManipOp::None,
+                    }
                 },
                 0b101 => if funct6 == 0b011000 {
                     BitManipOp::RORI
+                } else if funct6 == 0b010010 {
+                    BitManipOp::BEXTI
                 } else if imm12_raw == 0x287u12 {
                     BitManipOp::ORCB
                 } else if imm12_raw == 0x6B8u12 {
@@ -225,11 +246,15 @@ impl DecodedInstruction {
                 _ => BitManipOp::None,
             },
             0b0011011 => match funct3 {
-                0b001 => match imm12_raw {
-                    0x600 => BitManipOp::CLZW,
-                    0x601 => BitManipOp::CTZW,
-                    0x602 => BitManipOp::CPOPW,
-                    _ => BitManipOp::None,
+                0b001 => if funct6 == 0b000010 {
+                    BitManipOp::SLLIUW
+                } else {
+                    match imm12_raw {
+                        0x600 => BitManipOp::CLZW,
+                        0x601 => BitManipOp::CTZW,
+                        0x602 => BitManipOp::CPOPW,
+                        _ => BitManipOp::None,
+                    }
                 },
                 0b101 => if funct7 == 0b0110000 {
                     BitManipOp::RORIW
@@ -296,6 +321,14 @@ impl DecodedInstruction {
         let is_lr_op = match atomic_op { AtomicOp::LrW => true, AtomicOp::LrD => true, _ => false };
         let is_rori_op = match bitmanip_op { BitManipOp::RORI => true, _ => false };
         let is_roriw_op = match bitmanip_op { BitManipOp::RORIW => true, _ => false };
+        let is_slliuw_op = match bitmanip_op { BitManipOp::SLLIUW => true, _ => false };
+        let is_zbs_imm_op = match bitmanip_op {
+            BitManipOp::BCLRI => true,
+            BitManipOp::BEXTI => true,
+            BitManipOp::BINVI => true,
+            BitManipOp::BSETI => true,
+            _ => false,
+        };
 
         let (kind, alu_op, memory_op, branch_op, system_op) = match opcode {
             0b0110011 => {
@@ -489,13 +522,16 @@ impl DecodedInstruction {
         };
         let immediate: uint<64> = if !valid { 0 } else {
             match opcode {
-                0b0010011 => if is_rori_op || (!is_bitmanip_op && (funct3 == 0b001 || funct3 == 0b101)) {
+                0b0010011 => if is_rori_op || is_zbs_imm_op || (!is_bitmanip_op && (funct3 == 0b001 || funct3 == 0b101)) {
                     let shamt: uint<6> = trunc(raw >> 20);
                     zext(shamt)
                 } else if is_bitmanip_op {
                     0u64
                 } else { raw.i_imm() },
-                0b0011011 => if is_roriw_op || (!is_bitmanip_op && (funct3 == 0b001 || funct3 == 0b101)) {
+                0b0011011 => if is_slliuw_op {
+                    let shamt: uint<6> = trunc(raw >> 20);
+                    zext(shamt)
+                } else if is_roriw_op || (!is_bitmanip_op && (funct3 == 0b001 || funct3 == 0b101)) {
                     let shamt: uint<5> = trunc(raw >> 20);
                     zext(shamt)
                 } else if is_bitmanip_op {

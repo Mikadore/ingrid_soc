@@ -83,6 +83,9 @@ RV64IM_MAPPING_SYMBOL = re.compile(
 RV64IMAC_ZBB_MAPPING_SYMBOL = re.compile(
     r"^\$xrv64i[0-9]+p[0-9]+(?:_(?:m|a|c|zicsr|zicntr|zicbom|zaamo|zalrsc|zca|zbb|zmmul)[0-9]+p[0-9]+)*$"
 )
+RV64IMAC_ZBA_ZBB_ZBS_MAPPING_SYMBOL = re.compile(
+    r"^\$xrv64i[0-9]+p[0-9]+(?:_(?:m|a|c|b|zicsr|zicntr|zaamo|zalrsc|zca|zba|zbb|zbs|zmmul)[0-9]+p[0-9]+)*$"
+)
 
 HELLO_BASE = 0x80000000
 HELLO_RAM_SIZE = 0x4000000
@@ -205,6 +208,8 @@ def _op(
     allow_m: bool = False,
     allow_a: bool = False,
     allow_zbb: bool = False,
+    allow_zba: bool = False,
+    allow_zbs: bool = False,
 ) -> str:
     opcode = word & 0x7F
     funct3 = (word >> 12) & 0x7
@@ -248,6 +253,14 @@ def _op(
         if funct3 == 1:
             if funct6 == 0b000000:
                 return "slli"
+            if allow_zbs:
+                zbs_imm = {
+                    0b001010: "bseti",
+                    0b010010: "bclri",
+                    0b011010: "binvi",
+                }
+                if funct6 in zbs_imm:
+                    return zbs_imm[funct6]
             if allow_zbb:
                 zbb_unary = {
                     0x600: "clz",
@@ -264,6 +277,8 @@ def _op(
                 return "srli"
             if funct6 == 0b010000:
                 return "srai"
+            if allow_zbs and funct6 == 0b010010:
+                return "bexti"
             if allow_zbb:
                 if funct6 == 0b011000:
                     return "rori"
@@ -279,6 +294,8 @@ def _op(
         if funct3 == 1:
             if funct7 == 0:
                 return "slliw"
+            if allow_zba and funct6 == 0b000010:
+                return "slli.uw"
             if allow_zbb:
                 zbb_unary_w = {0x600: "clzw", 0x601: "ctzw", 0x602: "cpopw"}
                 if imm12 in zbb_unary_w:
@@ -308,12 +325,21 @@ def _op(
                 (0x01, 4): "div", (0x01, 5): "divu",
                 (0x01, 6): "rem", (0x01, 7): "remu",
             })
+        if allow_zba:
+            names.update({
+                (0x10, 2): "sh1add", (0x10, 4): "sh2add", (0x10, 6): "sh3add",
+            })
         if allow_zbb:
             names.update({
                 (0x20, 7): "andn", (0x20, 6): "orn", (0x20, 4): "xnor",
                 (0x05, 4): "min", (0x05, 5): "minu",
                 (0x05, 6): "max", (0x05, 7): "maxu",
                 (0x30, 1): "rol", (0x30, 5): "ror",
+            })
+        if allow_zbs:
+            names.update({
+                (0x24, 1): "bclr", (0x24, 5): "bext",
+                (0x34, 1): "binv", (0x14, 1): "bset",
             })
         if (funct7, funct3) in names:
             return names[(funct7, funct3)]
@@ -331,6 +357,11 @@ def _op(
                 (0x01, 0): "mulw",
                 (0x01, 4): "divw", (0x01, 5): "divuw",
                 (0x01, 6): "remw", (0x01, 7): "remuw",
+            })
+        if allow_zba:
+            names.update({
+                (0x04, 0): "add.uw",
+                (0x10, 2): "sh1add.uw", (0x10, 4): "sh2add.uw", (0x10, 6): "sh3add.uw",
             })
         if allow_zbb:
             names.update({
@@ -415,10 +446,19 @@ def decode_instruction(
     allow_m: bool = False,
     allow_a: bool = False,
     allow_zbb: bool = False,
+    allow_zba: bool = False,
+    allow_zbs: bool = False,
 ) -> str:
     """Return the mnemonic for an Ingrid-supported 32-bit instruction."""
     del ignored
-    return _op(word, allow_m=allow_m, allow_a=allow_a, allow_zbb=allow_zbb)
+    return _op(
+        word,
+        allow_m=allow_m,
+        allow_a=allow_a,
+        allow_zbb=allow_zbb,
+        allow_zba=allow_zba,
+        allow_zbs=allow_zbs,
+    )
 
 
 class _Elf:
@@ -713,16 +753,18 @@ def audit_elf(
     isa: str = "rv64i",
     privilege: str | None = None,
 ) -> str:
-    if isa not in ("rv64i", "rv64im", "rv64imac_zbb"):
+    if isa not in ("rv64i", "rv64im", "rv64imac_zbb", "rv64imac_zba_zbb_zbs"):
         raise ValueError(f"unknown ISA profile '{isa}'")
     if privilege is None:
         privilege = "s" if kind == "kernel" else "m"
     if privilege not in ("m", "s", "any"):
         raise ValueError(f"unknown privilege audit mode '{privilege}'")
-    allow_m = isa in ("rv64im", "rv64imac_zbb")
-    allow_a = isa == "rv64imac_zbb"
-    allow_c = isa == "rv64imac_zbb"
-    allow_zbb = isa == "rv64imac_zbb"
+    allow_m = isa in ("rv64im", "rv64imac_zbb", "rv64imac_zba_zbb_zbs")
+    allow_a = isa in ("rv64imac_zbb", "rv64imac_zba_zbb_zbs")
+    allow_c = isa in ("rv64imac_zbb", "rv64imac_zba_zbb_zbs")
+    allow_zbb = isa in ("rv64imac_zbb", "rv64imac_zba_zbb_zbs")
+    allow_zba = isa == "rv64imac_zba_zbb_zbs"
+    allow_zbs = isa == "rv64imac_zba_zbb_zbs"
     data = elf_path.read_bytes()
     elf = _Elf(data)
     base, size, region_name = _audit_regions(platform, kind)
@@ -792,7 +834,12 @@ def audit_elf(
             off += 4
             try:
                 mnemonic = decode_instruction(
-                    word, allow_m=allow_m, allow_a=allow_a, allow_zbb=allow_zbb
+                    word,
+                    allow_m=allow_m,
+                    allow_a=allow_a,
+                    allow_zbb=allow_zbb,
+                    allow_zba=allow_zba,
+                    allow_zbs=allow_zbs,
                 )
             except UnsupportedInstruction as exc:
                 errors.append(
@@ -1070,7 +1117,9 @@ def audit_elf(
             )
 
     mapping_errors = []
-    if isa == "rv64imac_zbb":
+    if isa == "rv64imac_zba_zbb_zbs":
+        mapping_re = RV64IMAC_ZBA_ZBB_ZBS_MAPPING_SYMBOL
+    elif isa == "rv64imac_zbb":
         mapping_re = RV64IMAC_ZBB_MAPPING_SYMBOL
     elif allow_m:
         mapping_re = RV64IM_MAPPING_SYMBOL
@@ -1212,7 +1261,9 @@ def audit_elf(
             f"raw image: {len(expected_bin)} bytes (region limit {size} bytes, "
             f"end {limit_end:#x})",
         ]
-    if isa == "rv64imac_zbb":
+    if isa == "rv64imac_zba_zbb_zbs":
+        isa_label = "RV64IMAC + Zba + Zbb + Zbs + Zicntr + documented Zicsr/MRET/SRET/WFI subset"
+    elif isa == "rv64imac_zbb":
         isa_label = "RV64IMAC + Zbb + Zicntr + documented Zicsr/MRET/SRET/WFI subset"
     elif allow_m:
         isa_label = "RV64IM + documented Zicsr/MRET/SRET/WFI subset"
@@ -1254,7 +1305,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--isa",
         default="rv64i",
-        choices=("rv64i", "rv64im", "rv64imac_zbb"),
+        choices=("rv64i", "rv64im", "rv64imac_zbb", "rv64imac_zba_zbb_zbs"),
     )
     ap.add_argument(
         "--privilege",

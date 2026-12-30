@@ -181,6 +181,12 @@ BITMANIP_OP = {
     "SEXTB": 14, "SEXTH": 15, "ZEXTH": 16,
     "ROL": 17, "ROLW": 18, "ROR": 19, "RORW": 20, "RORI": 21, "RORIW": 22,
     "ORCB": 23, "REV8": 24,
+    # RV64 Zba (8 ops)
+    "ADDUW": 25, "SH1ADD": 26, "SH2ADD": 27, "SH3ADD": 28,
+    "SH1ADDUW": 29, "SH2ADDUW": 30, "SH3ADDUW": 31, "SLLIUW": 32,
+    # RV64 Zbs (8 ops)
+    "BCLR": 33, "BCLRI": 34, "BEXT": 35, "BEXTI": 36,
+    "BINV": 37, "BINVI": 38, "BSET": 39, "BSETI": 40,
 }
 
 ATOMIC_OP = {

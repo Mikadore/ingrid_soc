@@ -291,8 +291,8 @@ records**. For current behavior, always consult the living docs under
   and Python build-graph tests (`uv run pytest`). Not yet wired into
   `ingrid_spade_core`, synthesized in Quartus, or run on DE10-Nano hardware.
 
-### Phase 13 — RISC-V `Zicbom` (v1.0) Cache-Block Management (2026-12-30)
-- **Core ISA, CSRs, PMP/PMA & targeted L1 line invalidation (`src/decode.spade`, `src/csr.spade`, `src/main.spade`, `src/cache_l1_v0.spade`, `ingrid_spade_core_wrapper.sv`):**
+### Phase 13 — RISC-V ISA Extensions Bundle (2026-12-30)
+- **RISC-V `Zicbom` (v1.0) cache-block management (`src/decode.spade`, `src/csr.spade`, `src/main.spade`, `src/cache_l1_v0.spade`, `ingrid_spade_core_wrapper.sv`):**
   Implemented ratified **RISC-V `Zicbom` v1.0** (`cbo.inval`, `cbo.clean`,
   `cbo.flush` on fixed 32-byte blocks; `cbo.zero` / `Zicboz` explicitly traps
   Illegal Instruction cause 2), MRW `menvcfg` (`0x30A`) and SRW `senvcfg`
@@ -305,10 +305,18 @@ records**. For current behavior, always consult the living docs under
   `ingrid_cache_l1_v0` (preserving tag mismatches with zero DDR traffic), and
   wrapper DDR/BRAM dispatch (`cbo.inval` targeted L1 inval, `cbo.clean` DDR
   bank-drain barrier keeping L1 hits valid, `cbo.flush` bank-drain + targeted
-  L1 inval). Verified across Verilator cocotb (`test_spade_decode`,
-  `test_spade_csr`, `test_spade_cache_l1_v0` 12/12, `test_ingrid_spade_zicbom`
-  5/5, `test_ingrid_ddr_wrapper` 7/7), `pytest`, Rust `ingrid-hps`, and
-  `ingrid test hps-sim` (`verilator_e2e` + `verilator_cli_e2e`).
+  L1 inval).
+- **RV64 `Zba` (8 ops) + `Zbs` (8 ops) bit-manipulation (`src/common.spade`, `src/decode.spade`, `src/bitmanip.spade`):**
+  Extended `BitManipOp`, `DecodedInstruction::decode`, and `ingrid_bitmanip`
+  (purely on registered `prepared` operands in `Compute`, with zero changes to
+  the `state -> PMP -> writeback -> regfile` path) to implement all 8 RV64
+  `Zba` address-generation instructions (`add.uw`/`zext.w`, `sh1add`, `sh2add`,
+  `sh3add`, `sh1add.uw`, `sh2add.uw`, `sh3add.uw`, `slli.uw`) using one shared
+  64-bit shift-and-add adder and sharing the 64-bit left shifter with `rol`,
+  plus all 8 RV64 `Zbs` single-bit instructions (`bclr`/`bclri`, `bext`/`bexti`,
+  `binv`/`binvi`, `bset`/`bseti`) sharing the 64-bit right shifter with `ror`.
+  `Zbc` (`clmul*`) and non-matching neighboring encodings continue to trap
+  Illegal Instruction (cause 2).
 
 ---
 

@@ -1,7 +1,9 @@
-"""Standalone Cocotb bench for the RV64 Zbb bit-manipulation unit (`ingrid_spade_bitmanip_dut`).
+"""Standalone Cocotb bench for the RV64 Zba + Zbb + Zbs bit-manipulation unit (`ingrid_spade_bitmanip_dut`).
 
-Cross-checks all 24 RV64 Zbb operations against an independent Python reference
-across edge cases (0, -1, sign boundaries, shamt=0/31/32/63) and random vectors.
+Cross-checks all 40 RV64 B operations (8 Zba + 24 Zbb + 8 Zbs) against an
+independent Python reference across edge cases (0, -1, sign boundaries,
+negative upper 32 bits for *.uw, zext.w, shamt=0/31/32/63, rs2>=64 wraparound)
+and random vectors.
 """
 
 from __future__ import annotations
@@ -74,11 +76,14 @@ def _ror32(a: int, s: int) -> int:
     return _sext32(r)
 
 
-def ref_zbb(name: str, a: int, b: int) -> int:
+def ref_bitmanip(name: str, a: int, b: int) -> int:
     a &= MASK64
     b &= MASK64
+    a_uw = a & MASK32
+    idx = b & 63
     if name == "None":
         return 0
+    # RV64 Zbb (24 ops)
     if name == "ANDN":
         return a & (~b & MASK64)
     if name == "ORN":
@@ -96,7 +101,7 @@ def ref_zbb(name: str, a: int, b: int) -> int:
     if name == "CPOP":
         return a.bit_count()
     if name == "CPOPW":
-        return (a & MASK32).bit_count()
+        return a_uw.bit_count()
     if name == "MAX":
         return a if _s64(a) >= _s64(b) else b
     if name == "MAXU":
@@ -130,6 +135,32 @@ def ref_zbb(name: str, a: int, b: int) -> int:
         for i in range(8):
             out |= ((a >> (8 * i)) & 0xFF) << (8 * (7 - i))
         return out
+    # RV64 Zba (8 ops)
+    if name == "ADDUW":
+        return (a_uw + b) & MASK64
+    if name == "SH1ADD":
+        return (((a << 1) & MASK64) + b) & MASK64
+    if name == "SH2ADD":
+        return (((a << 2) & MASK64) + b) & MASK64
+    if name == "SH3ADD":
+        return (((a << 3) & MASK64) + b) & MASK64
+    if name == "SH1ADDUW":
+        return (((a_uw << 1) & MASK64) + b) & MASK64
+    if name == "SH2ADDUW":
+        return (((a_uw << 2) & MASK64) + b) & MASK64
+    if name == "SH3ADDUW":
+        return (((a_uw << 3) & MASK64) + b) & MASK64
+    if name == "SLLIUW":
+        return (a_uw << idx) & MASK64
+    # RV64 Zbs (8 ops)
+    if name in ("BCLR", "BCLRI"):
+        return a & (~(1 << idx) & MASK64)
+    if name in ("BEXT", "BEXTI"):
+        return (a >> idx) & 1
+    if name in ("BINV", "BINVI"):
+        return (a ^ (1 << idx)) & MASK64
+    if name in ("BSET", "BSETI"):
+        return (a | (1 << idx)) & MASK64
     raise ValueError(name)
 
 
@@ -149,18 +180,38 @@ EDGES = (
     0x1_0000_0000,
     0x7FFF_FFFF_FFFF_FFFF,
     0x8000_0000_0000_0000,
+    0xFFFF_FFFF_8000_0000,
+    0xFFFF_FFFF_8000_0001,
+    0xDEAD_BEEF_FFFF_FFFF,
     0xFFFF_FFFF_FFFF_FFFF,
     0x0100_80FF_00AA_5500,
     0xFEDC_BA98_7654_3210,
 )
 
+B_EDGES = (
+    0,
+    1,
+    7,
+    31,
+    32,
+    63,
+    64,
+    65,
+    95,
+    96,
+    127,
+    0x8000_0000_0000_0000,
+    0xFFFF_FFFF_FFFF_FFFF,
+)
+
 
 @cocotb.test()
-async def all_24_zbb_ops_match_reference_on_edges_and_random(dut):
-    rng = random.Random(0x2BB64)
+async def all_40_bitmanip_ops_match_reference_on_edges_and_random(dut):
+    assert len(BITMANIP_OP) == 41  # None + 24 Zbb + 8 Zba + 8 Zbs
+    rng = random.Random(0x2BA2BB2B5)
     for name, op_idx in BITMANIP_OP.items():
         dut.op.value = op_idx
-        pairs = [(a, b) for a in EDGES[:10] for b in (0, 1, 7, 31, 32, 63, EDGES[14], EDGES[15])]
+        pairs = [(a, b) for a in EDGES for b in B_EDGES]
         pairs += [(a, rng.getrandbits(64)) for a in EDGES]
         pairs += [(rng.getrandbits(64), rng.getrandbits(64)) for _ in range(120)]
         for a, b in pairs:
@@ -168,5 +219,5 @@ async def all_24_zbb_ops_match_reference_on_edges_and_random(dut):
             dut.b.value = b
             await Timer(1, unit="ns")
             got = int(dut.result.value) & MASK64
-            exp = ref_zbb(name, a, b)
+            exp = ref_bitmanip(name, a, b)
             assert got == exp, f"{name}({a:#018x}, {b:#018x}): got {got:#018x}, exp {exp:#018x}"

@@ -289,7 +289,7 @@ def project(root: Path) -> ProjectConfig:
         ),
         "ingrid_spade_bitmanip_dut": FileSet(
             "ingrid_spade_bitmanip_dut",
-            "generated Spade RV64 Zbb bitmanip Cocotb top",
+            "generated Spade RV64 Zba/Zbb/Zbs bitmanip Cocotb top",
             (_P("build/spade.sv"),),
             "ingrid_spade_core",
         ),
@@ -1017,6 +1017,7 @@ def project(root: Path) -> ProjectConfig:
             ("test_ingrid_spade_smode", "ingrid_spade_core"),
             ("test_ingrid_spade_zicntr", "ingrid_spade_core"),
             ("test_ingrid_spade_czbb", "ingrid_spade_core"),
+            ("test_ingrid_spade_zba_zbs", "ingrid_spade_core"),
             ("test_ingrid_spade_atomics", "ingrid_spade_core"),
             ("test_ingrid_spade_zicbom", "ingrid_spade_core"),
             ("test_spade_core_reference", "ingrid_spade_core"),

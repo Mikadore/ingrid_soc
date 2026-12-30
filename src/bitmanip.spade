@@ -1,11 +1,14 @@
-// Combinational RV64 Zbb (Basic Bit-Manipulation) execution unit covering all
-// 24 architectural RV64 Zbb instructions (PR #72 Decision D):
-//   andn, orn, xnor,
-//   clz, clzw, ctz, ctzw, cpop, cpopw,
-//   max, maxu, min, minu,
-//   sext.b, sext.h, zext.h,
-//   rol, rolw, ror, rorw, rori, roriw,
-//   orc.b, rev8.
+// Combinational RV64 Zba + Zbb + Zbs (Bit-Manipulation) execution unit
+// covering all 40 architectural RV64 B instructions:
+//   Zba (8):  add.uw, sh1add, sh2add, sh3add, sh1add.uw, sh2add.uw, sh3add.uw,
+//             slli.uw
+//   Zbb (24): andn, orn, xnor,
+//             clz, clzw, ctz, ctzw, cpop, cpopw,
+//             max, maxu, min, minu,
+//             sext.b, sext.h, zext.h,
+//             rol, rolw, ror, rorw, rori, roriw,
+//             orc.b, rev8
+//   Zbs (8):  bclr, bclri, bext, bexti, binv, binvi, bset, bseti.
 //
 // Evaluated in parallel with ingrid_alu in the Compute state on registered
 // operands (prepared.a = rs1, prepared.b = rs2 or shamt).
@@ -140,6 +143,7 @@ pub entity ingrid_bitmanip(
     b: uint<64>,
 ) -> uint<64> {
     let a_w: uint<32> = trunc(a);
+    let a_uw: uint<64> = zext(a_w);
     let sh6: uint<6> = trunc(b);
     let sh5: uint<5> = trunc(b);
     let sh6_7: uint<7> = zext(sh6);
@@ -149,10 +153,43 @@ pub entity ingrid_bitmanip(
     let inv_sh5_wide: uint<6> = trunc(32u6 - sh5_6);
     let inv_sh5: uint<5> = trunc(inv_sh5_wide);
 
-    let rol64 = if sh6 == 0u6 { a } else { (a << zext(sh6)) | (a >> zext(inv_sh6)) };
-    let ror64 = if sh6 == 0u6 { a } else { (a >> zext(sh6)) | (a << zext(inv_sh6)) };
+    // Share the 64-bit left shifter between ROL and Zba SLLI.UW, and share
+    // the 64-bit right shifter between ROR/RORI and Zbs BEXT/BEXTI.
+    let is_slliuw = match op { BitManipOp::SLLIUW => true, _ => false };
+    let lshift_in: uint<64> = if is_slliuw { a_uw } else { a };
+    let lshift64: uint<64> = lshift_in << zext(sh6);
+    let rshift64: uint<64> = a >> zext(sh6);
+
+    let rol64 = if sh6 == 0u6 { a } else { lshift64 | (a >> zext(inv_sh6)) };
+    let ror64 = if sh6 == 0u6 { a } else { rshift64 | (a << zext(inv_sh6)) };
     let rol32: uint<32> = if sh5 == 0u5 { a_w } else { (a_w << zext(sh5)) | (a_w >> zext(inv_sh5)) };
     let ror32: uint<32> = if sh5 == 0u5 { a_w } else { (a_w >> zext(sh5)) | (a_w << zext(inv_sh5)) };
+
+    // Single shared 64-bit shift-and-add datapath for all 7 Zba add ops.
+    let zba_base: uint<64> = match op {
+        BitManipOp::ADDUW => a_uw,
+        BitManipOp::SH1ADDUW => a_uw,
+        BitManipOp::SH2ADDUW => a_uw,
+        BitManipOp::SH3ADDUW => a_uw,
+        _ => a,
+    };
+    let zba_lhs: uint<64> = match op {
+        BitManipOp::SH1ADD => zba_base << 1,
+        BitManipOp::SH1ADDUW => zba_base << 1,
+        BitManipOp::SH2ADD => zba_base << 2,
+        BitManipOp::SH2ADDUW => zba_base << 2,
+        BitManipOp::SH3ADD => zba_base << 3,
+        BitManipOp::SH3ADDUW => zba_base << 3,
+        _ => zba_base,
+    };
+    let zba_sum: uint<64> = trunc(zba_lhs + b);
+
+    // Zbs single-bit one-hot mask and bit extract.
+    let bit_mask: uint<64> = 1u64 << zext(sh6);
+    let bclr_res: uint<64> = a & (bit_mask ^ 0xFFFFFFFFFFFFFFFFu64);
+    let binv_res: uint<64> = a ^ bit_mask;
+    let bset_res: uint<64> = a | bit_mask;
+    let bext_res: uint<64> = rshift64 & 1u64;
 
     let a_b: uint<8> = trunc(a);
     let a_h: uint<16> = trunc(a);
@@ -182,11 +219,27 @@ pub entity ingrid_bitmanip(
         BitManipOp::RORIW => sext_w64(ror32),
         BitManipOp::ORCB => orcb64(a),
         BitManipOp::REV8 => rev8_64(a),
+        BitManipOp::ADDUW => zba_sum,
+        BitManipOp::SH1ADD => zba_sum,
+        BitManipOp::SH2ADD => zba_sum,
+        BitManipOp::SH3ADD => zba_sum,
+        BitManipOp::SH1ADDUW => zba_sum,
+        BitManipOp::SH2ADDUW => zba_sum,
+        BitManipOp::SH3ADDUW => zba_sum,
+        BitManipOp::SLLIUW => lshift64,
+        BitManipOp::BCLR => bclr_res,
+        BitManipOp::BCLRI => bclr_res,
+        BitManipOp::BEXT => bext_res,
+        BitManipOp::BEXTI => bext_res,
+        BitManipOp::BINV => binv_res,
+        BitManipOp::BINVI => binv_res,
+        BitManipOp::BSET => bset_res,
+        BitManipOp::BSETI => bset_res,
         BitManipOp::None => 0u64,
     }
 }
 
-// Flattened unit-test top for the RV64 Zbb bit-manipulation unit.
+// Flattened unit-test top for the RV64 Zba + Zbb + Zbs bit-manipulation unit.
 #[no_mangle(all)]
 entity ingrid_spade_bitmanip_dut(
     op: BitManipOp,

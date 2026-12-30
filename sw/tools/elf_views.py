@@ -117,9 +117,16 @@ def _format_instruction(
     allow_m: bool = False,
     allow_a: bool = False,
     allow_zbb: bool = False,
+    allow_zba: bool = False,
+    allow_zbs: bool = False,
 ) -> str:
     mnemonic = decode_instruction(
-        word, allow_m=allow_m, allow_a=allow_a, allow_zbb=allow_zbb
+        word,
+        allow_m=allow_m,
+        allow_a=allow_a,
+        allow_zbb=allow_zbb,
+        allow_zba=allow_zba,
+        allow_zbs=allow_zbs,
     )
     opcode = word & 0x7F
     funct3 = (word >> 12) & 0x7
@@ -165,6 +172,7 @@ def _format_instruction(
         imm = _simm((word >> 20) & 0xFFF, 12)
         if opcode in (0x13, 0x1B) and mnemonic in (
             "slli", "srli", "srai", "slliw", "srliw", "sraiw", "rori", "roriw",
+            "slli.uw", "bclri", "bexti", "binvi", "bseti",
         ):
             return f"{mnemonic}\t{_reg(rd)}, {_reg(rs1)}, {_shamt(word)}"
         if opcode in (0x13, 0x1B) and mnemonic in (
@@ -207,6 +215,8 @@ def render_disassembly(
     allow_a: bool = False,
     allow_c: bool = False,
     allow_zbb: bool = False,
+    allow_zba: bool = False,
+    allow_zbs: bool = False,
 ) -> str:
     exec_sections = sorted(
         (
@@ -244,7 +254,13 @@ def render_disassembly(
             off += 4
             try:
                 formatted = _format_instruction(
-                    word, pc, allow_m=allow_m, allow_a=allow_a, allow_zbb=allow_zbb
+                    word,
+                    pc,
+                    allow_m=allow_m,
+                    allow_a=allow_a,
+                    allow_zbb=allow_zbb,
+                    allow_zba=allow_zba,
+                    allow_zbs=allow_zbs,
                 )
                 lines.append(f"  {pc:#08x}: {word:08x}\t{formatted}\n")
             except UnsupportedInstruction as exc:
@@ -338,7 +354,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--region-base", type=lambda s: int(s, 0), default=None)
     ap.add_argument("--region-size", type=lambda s: int(s, 0), default=None)
     ap.add_argument("--end-symbol", default=None)
-    ap.add_argument("--isa", default="rv64i", choices=("rv64i", "rv64im", "rv64imac_zbb"))
+    ap.add_argument(
+        "--isa",
+        default="rv64i",
+        choices=("rv64i", "rv64im", "rv64imac_zbb", "rv64imac_zba_zbb_zbs"),
+    )
     args = ap.parse_args(argv)
     elf = _Elf(args.elf.read_bytes())
     if args.dis is not None:
@@ -346,10 +366,12 @@ def main(argv: list[str] | None = None) -> int:
         args.dis.write_text(
             render_disassembly(
                 elf,
-                allow_m=(args.isa in ("rv64im", "rv64imac_zbb")),
-                allow_a=(args.isa == "rv64imac_zbb"),
-                allow_c=(args.isa == "rv64imac_zbb"),
-                allow_zbb=(args.isa == "rv64imac_zbb"),
+                allow_m=(args.isa in ("rv64im", "rv64imac_zbb", "rv64imac_zba_zbb_zbs")),
+                allow_a=(args.isa in ("rv64imac_zbb", "rv64imac_zba_zbb_zbs")),
+                allow_c=(args.isa in ("rv64imac_zbb", "rv64imac_zba_zbb_zbs")),
+                allow_zbb=(args.isa in ("rv64imac_zbb", "rv64imac_zba_zbb_zbs")),
+                allow_zba=(args.isa == "rv64imac_zba_zbb_zbs"),
+                allow_zbs=(args.isa == "rv64imac_zba_zbb_zbs"),
             )
         )
     if args.map is not None:

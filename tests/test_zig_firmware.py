@@ -1165,3 +1165,123 @@ class TestStep2IsaExtensionsAudit:
         # Same stream MUST be rejected under strict rv64im!
         with pytest.raises(ValueError, match="unsupported instruction"):
             audit_elf(elf, platform, kind="kernel", isa="rv64im")
+
+    @pytest.mark.parametrize(
+        ("word", "mnemonic"),
+        [
+            # All 8 RV64 Zba instructions (rd=x1, rs1=x2, rs2=x3 or shamt)
+            (0x083100BB, "add.uw"),
+            (0x080100BB, "add.uw"),   # zext.w
+            (0x203120B3, "sh1add"),
+            (0x203140B3, "sh2add"),
+            (0x203160B3, "sh3add"),
+            (0x203120BB, "sh1add.uw"),
+            (0x203140BB, "sh2add.uw"),
+            (0x203160BB, "sh3add.uw"),
+            (0x0801109B, "slli.uw"),  # shamt=0
+            (0x0A01109B, "slli.uw"),  # shamt=32 (6-bit shamt)
+            (0x0BF1109B, "slli.uw"),  # shamt=63
+        ],
+    )
+    def test_all_8_rv64_zba_instructions_accepted_when_enabled(
+        self, word: int, mnemonic: str
+    ) -> None:
+        assert decode_instruction(word, allow_zba=True) == mnemonic
+        with pytest.raises(UnsupportedInstruction):
+            decode_instruction(word, allow_zba=False)
+
+    @pytest.mark.parametrize(
+        ("word", "mnemonic"),
+        [
+            # All 8 RV64 Zbs instructions (rd=x1, rs1=x2, rs2=x3 or shamt)
+            (0x483110B3, "bclr"),
+            (0x48011093, "bclri"),
+            (0x4BF11093, "bclri"),
+            (0x483150B3, "bext"),
+            (0x48015093, "bexti"),
+            (0x4BF15093, "bexti"),
+            (0x683110B3, "binv"),
+            (0x68011093, "binvi"),
+            (0x6BF11093, "binvi"),
+            (0x283110B3, "bset"),
+            (0x28011093, "bseti"),
+            (0x2BF11093, "bseti"),
+        ],
+    )
+    def test_all_8_rv64_zbs_instructions_accepted_when_enabled(
+        self, word: int, mnemonic: str
+    ) -> None:
+        assert decode_instruction(word, allow_zbs=True) == mnemonic
+        with pytest.raises(UnsupportedInstruction):
+            decode_instruction(word, allow_zbs=False)
+
+    @pytest.mark.parametrize(
+        "bad_word",
+        [
+            0x0A3110B3,  # Zbc clmul
+            0x0A3120B3,  # Zbc clmulr
+            0x0A3130B3,  # Zbc clmulh
+            0x203100B3,  # OP f7=0x10 f3=0 (not sh*add)
+            0x203110B3,  # OP f7=0x10 f3=1
+            0x203130B3,  # OP f7=0x10 f3=3
+            0x083110BB,  # OP-32 f7=0x04 f3=1
+            0x203100BB,  # OP-32 f7=0x10 f3=0
+            0x0851509B,  # OP-IMM-32 f6=0x02 f3=5
+            0x283150B3,  # OP f7=0x14 f3=5 (bset has f3=1)
+            0x683150B3,  # OP f7=0x34 f3=5 (binv has f3=1)
+            0x28015093,  # OP-IMM f6=0x0A f3=5 shamt=0 (not orc.b)
+            0x68015093,  # OP-IMM f6=0x1A f3=5 shamt=0 (not rev8)
+        ],
+    )
+    def test_invalid_zba_zbs_and_zbc_encodings_rejected(self, bad_word: int) -> None:
+        with pytest.raises(UnsupportedInstruction):
+            decode_instruction(bad_word, allow_zba=True, allow_zbb=True, allow_zbs=True)
+
+    def test_mixed_zba_zbb_zbs_stream_audits_and_disassembles_cleanly(
+        self, tmp_path: Path
+    ) -> None:
+        from sw.tools.elf_views import _format_instruction
+
+        platform = {
+            "bram": {"base": 0x0, "size": 0x8000},
+            "ram": {"base": 0x0, "size": 0x8000},
+            "boot": {"base": 0x0, "size": 0x4000},
+            "boot_stack_top": 0x4000,
+            "payload": {"base": 0x8000_0000, "size": 0x0400_0000},
+            "result": {"base": 0x4040, "magic": 0x494E475249444F4B},
+        }
+        kernel_syms = (
+            ("_kernel_stack_bottom", 0x83FF_E000, 0xFFF1),
+            ("_kernel_stack_top", 0x8400_0000, 0xFFF1),
+            ("_kernel_end", 0x8400_0000, 0xFFF1),
+        )
+        # c.addi (2 B) + add.uw + slli.uw shamt=32 + bseti shamt=63 + bext + c.nop (2 B) = 20 B
+        raw = struct.pack(
+            "<HIIIIH",
+            0x051D,
+            0x083100BB,
+            0x0A01109B,
+            0x2BF11093,
+            0x483150B3,
+            0x0001,
+        )
+        words = struct.unpack("<IIIII", raw)
+        elf = tmp_path / "mixed_zbabs.elf"
+        elf.write_bytes(
+            _build_synthetic_ddr_payload_elf(insns=words, extra_symbols=kernel_syms)
+        )
+        report = audit_elf(elf, platform, kind="kernel", isa="rv64imac_zba_zbb_zbs")
+        assert "ISA audit: PASS" in report
+        assert "add.uw=1" in report
+        assert "slli.uw=1" in report
+        assert "bseti=1" in report
+        assert "bext=1" in report
+        assert "RV64IMAC + Zba + Zbb + Zbs + Zicntr" in report
+        # Same stream MUST be rejected under strict rv64imac_zbb!
+        with pytest.raises(ValueError, match="unsupported instruction"):
+            audit_elf(elf, platform, kind="kernel", isa="rv64imac_zbb")
+        # Disassembler formats 6-bit immediate shamt accurately for slli.uw and bseti.
+        assert _format_instruction(0x0A01109B, 0, allow_zba=True) == "slli.uw\tra, sp, 32"
+        assert _format_instruction(0x2BF11093, 0, allow_zbs=True) == "bseti\tra, sp, 63"
+        assert _format_instruction(0x083100BB, 0, allow_zba=True) == "add.uw\tra, sp, gp"
+        assert _format_instruction(0x483150B3, 0, allow_zbs=True) == "bext\tra, sp, gp"
