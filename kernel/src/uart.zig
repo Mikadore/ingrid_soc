@@ -18,8 +18,33 @@ pub fn initPolled() void {
     );
 }
 
+pub inline fn readStatus() u64 {
+    return mmio.read64(base + platform.uart.status);
+}
+
+pub inline fn readIrqEnable() u64 {
+    return mmio.read64(base + platform.uart.irq_enable);
+}
+
+pub inline fn setIrqEnable(mask: u64) void {
+    mmio.write64(base + platform.uart.irq_enable, mask);
+}
+
+pub inline fn readIrqPending() u64 {
+    return mmio.read64(base + platform.uart.irq_pending);
+}
+
+pub inline fn clearIrqErrors(mask: u64) void {
+    mmio.write64(base + platform.uart.irq_clear, mask);
+}
+
+pub inline fn readByteIfReady() ?u8 {
+    if ((readStatus() & platform.uart.status_rx_ready_mask) == 0) return null;
+    return @truncate(mmio.read64(base + platform.uart.data));
+}
+
 pub inline fn waitTxSpace() void {
-    while ((mmio.read64(base + platform.uart.status) & platform.uart.status_tx_space_mask) == 0) {}
+    while ((readStatus() & platform.uart.status_tx_space_mask) == 0) {}
 }
 
 pub fn writeByte(byte: u8) void {

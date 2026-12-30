@@ -13,6 +13,7 @@ pub const mem = @import("mem.zig");
 pub const fmt = @import("fmt.zig");
 pub const log = @import("log.zig");
 pub const panic = @import("panic.zig");
+pub const trap = @import("trap.zig");
 
 test {
     _ = clint;
@@ -21,4 +22,5 @@ test {
     _ = fmt;
     _ = log;
     _ = panic;
+    _ = trap;
 }
