@@ -222,6 +222,35 @@ fn cli_e2e_sequential_commands_against_persistent_verilator_simulator() {
     assert!(boot1.contains("Core result: accepted"), "{boot1}");
     assert!(boot1.contains("advancing"), "{boot1}");
 
+    // 5b. Attempting a second boot without `core restart` or `--force-restage`
+    //     is refused before touching BRAM or ringing the doorbell.
+    let blocked = sim.run_cli_flag(&[
+        "boot",
+        "run",
+        "--payload",
+        uart_payload.to_str().unwrap(),
+        "--wait-mode",
+        "irq",
+    ]);
+    assert!(
+        !blocked.status.success(),
+        "second boot without core restart must fail"
+    );
+    let blocked_err = String::from_utf8_lossy(&blocked.stderr);
+    assert!(
+        blocked_err.contains("already active"),
+        "expected active-payload message, got: {blocked_err}"
+    );
+    assert!(
+        blocked_err.contains("ingrid-hps core restart"),
+        "expected restart hint, got: {blocked_err}"
+    );
+    let mbox_after_blocked = assert_ok("mbox status after blocked", &sim.run_cli_flag(&["mbox", "status"]));
+    assert!(
+        mbox_after_blocked.contains("DOORBELL_COUNT: 1"),
+        "{mbox_after_blocked}"
+    );
+
     // 6. Warm restart --auto-resume against the same persistent simulator.
     let restart = assert_ok(
         "core restart --auto-resume",

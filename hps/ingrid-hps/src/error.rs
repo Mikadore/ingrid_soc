@@ -3,6 +3,8 @@
 use std::fmt;
 use std::io;
 
+use crate::protocol::mailbox::CoreStatus;
+
 /// Hardware access failures reported by [`crate::mmio::Mmio`] before touching memory
 /// or when a custom [`crate::mmio::MmioBackend`] transport fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -391,6 +393,9 @@ pub enum BootError {
     Wait(WaitError),
     Bram(BramError),
     Handoff(HandoffWaitError),
+    /// Refused to stage into BRAM because `CORE_STATUS` indicates a payload is
+    /// already active (`LAST_RESULT == accepted` or `LAST_REASON == PAYLOAD_ACTIVE`).
+    PayloadActive(CoreStatus),
     PayloadTooLarge(u64),
     PayloadRead(io::ErrorKind, String),
 }
@@ -402,6 +407,15 @@ impl fmt::Display for BootError {
             BootError::Wait(err) => write!(f, "{err}"),
             BootError::Bram(err) => write!(f, "{err}"),
             BootError::Handoff(err) => write!(f, "{err}"),
+            BootError::PayloadActive(status) => write!(
+                f,
+                "refusing to stage payload into BRAM: a payload is already active \
+                 (CORE_STATUS result={}, reason={}, seq={}); run 'ingrid-hps core restart' first \
+                 (or pass --force-restage to overwrite deliberately)",
+                status.result_name(),
+                status.reason_name(),
+                status.seq,
+            ),
             BootError::PayloadTooLarge(size) => write!(
                 f,
                 "payload file is larger than the payload region ({size} bytes)"

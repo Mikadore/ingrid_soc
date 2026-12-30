@@ -103,7 +103,7 @@ ingrid-hps ... mbox status [--device NAME]
 ingrid-hps ... mbox notify-status [--device NAME]
 ingrid-hps ... mbox notify-ack [--device NAME]
 ingrid-hps ... mbox notify-wait [--device NAME] [--timeout MS] [--clear-first] [--no-ack]
-ingrid-hps ... boot run --payload FILE [--base BASE] [--entry ENTRY] [--seq N] [--timeout MS] [--wait-mode auto|irq|poll]
+ingrid-hps ... boot run --payload FILE [--base BASE] [--entry ENTRY] [--seq N] [--timeout MS] [--wait-mode auto|irq|poll] [--force-restage]
 ingrid-hps ghrd status
 ingrid-hps ghrd bridge enable
 ingrid-hps ghrd sysid
@@ -127,13 +127,40 @@ never guessed by `/dev/uioN` index. `bram` defaults to `ghrd-bram` map 0;
 `mbox` defaults to `ingrid-mbox`. BRAM commands verify the reviewed GHRD
 window (`0xff220000..0xff23ffff`, 128 KiB) before mapping.
 
-Mailbox-preserved ordering rules (docs/19 §6.5): stage/verify image readback
-through the same UIO mapping; write staging fields (two ordered 32-bit stores
-each) and verify readback; ring doorbell last (one 32-bit store); wait with a
-real mandatory deadline and sequence match; surface sticky OVERRUN/ACK_ERROR.
+Mailbox-preserved ordering rules (docs/19 §6.5): verify mailbox identity;
+guard against re-staging while a payload is already active (refusing before
+any BRAM write when `CORE_STATUS.LAST_RESULT == accepted` or
+`CORE_STATUS.LAST_REASON == PAYLOAD_ACTIVE`, unless `--force-restage` is
+passed); stage/verify image readback through the same UIO mapping; write
+staging fields (two ordered 32-bit stores each) and verify readback; ring
+doorbell last (one 32-bit store); wait with a real mandatory deadline and
+sequence match; surface sticky OVERRUN/ACK_ERROR.
 All accesses go through bounded volatile MMIO; mapping is `MAP_SHARED`,
 device memory is non-cached via the kernel UIO `pgprot_noncached` path, and
 the library adds explicit memory barriers.
+
+### Active-payload restage guard (`boot run`)
+
+Because the shared BRAM payload region `[0x8000, 0x20000)` is kernel/payload-private
+after handoff and the core's PMP cannot block writes from the HPS Avalon-MM
+port, `boot::execute_with_mode` and `ingrid-hps boot run` inspect `CORE_STATUS`
+before writing a single byte to BRAM:
+
+- **Guard rule (mailbox state only, no new hardware):** a payload is treated as
+  active when `CORE_STATUS.LAST_RESULT == accepted` (the bootloader jumped to a
+  payload and has no return path) **or** `CORE_STATUS.LAST_REASON ==
+  PAYLOAD_ACTIVE` (a running payload rejected a later `CMD_BOOT`, which
+  rewrites `CORE_STATUS.LAST_RESULT` and BRAM `HANDOFF.state` to `rejected`).
+- When active, `boot_run` returns `BootError::PayloadActive` with **zero** BRAM
+  writes and **no** doorbell, instructing the caller to run
+  `ingrid-hps core restart` first.
+- Cold boot, `ingrid-hps core restart` (`CORE_READY` with `LAST_RESULT == none`),
+  and bootloader-side validation rejections (`BAD_COMMAND`, `BAD_IMAGE`,
+  `BAD_ENTRY`, `UNEXPECTED`) leave the bootloader waiting and proceed normally.
+- `--force-restage` (`BootOptions::force_restage` / `BootRunOptions::force_restage`)
+  explicitly bypasses this guard for deliberate overwrite testing; overwriting
+  BRAM while a payload or kernel is executing can corrupt its live code and
+  data.
 
 ## UIO interrupts behind the API
 

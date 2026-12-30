@@ -1,9 +1,10 @@
 //! Composable boot sequence built from the Mailbox and BRAM protocol modules.
 //! This is the docs/19 §6.5 ordering in one reusable call:
-//! verify mailbox identity -> stage+verify image -> stage+verify request ->
+//! verify mailbox identity -> guard against active payload ->
+//! stage+verify image -> stage+verify request ->
 //! ring doorbell last -> wait for the sequence-matched core result.
 
-use crate::error::{BootError, UioError, WaitError};
+use crate::error::{BootError, MailboxError, UioError, WaitError};
 use crate::irq::IrqWaiter;
 use crate::platform;
 use crate::protocol::bram::Bram;
@@ -18,6 +19,10 @@ pub struct BootOptions {
     pub seq: u64,
     pub timeout_ms: u64,
     pub cmd: u64,
+    /// Bypass the active-payload guard and stage into BRAM even when
+    /// `CORE_STATUS` reports an already running payload (`LAST_RESULT ==
+    /// accepted` or `LAST_REASON == PAYLOAD_ACTIVE`).
+    pub force_restage: bool,
 }
 
 impl Default for BootOptions {
@@ -28,6 +33,7 @@ impl Default for BootOptions {
             seq: 1,
             timeout_ms: DEFAULT_TIMEOUT_MS,
             cmd: platform::MBOX_CMD_BOOT,
+            force_restage: false,
         }
     }
 }
@@ -46,12 +52,16 @@ pub fn execute(
 
 /// Executes the ordered boot request using the requested [`WaitMode`].
 ///
-/// The mailbox identity is verified before any device writes; image staging
-/// verifies readback before staging fields, staging fields verify readback
-/// before the doorbell, and the doorbell is the last write of the request
-/// sequence. Callers supplying an [`IrqWaiter`] should open `/dev/uioN`
-/// *before* calling this function so the kernel listener counter snapshots
-/// before the doorbell is rung.
+/// The mailbox identity is verified before any device writes. Unless
+/// `options.force_restage` is set, `CORE_STATUS` is checked before any BRAM
+/// write: if a payload is already active (`CoreStatus::is_payload_active`),
+/// the call returns [`BootError::PayloadActive`] without touching BRAM,
+/// staging registers, or the doorbell. Otherwise image staging verifies
+/// readback before staging fields, staging fields verify readback before the
+/// doorbell, and the doorbell is the last write of the request sequence.
+/// Callers supplying an [`IrqWaiter`] should open `/dev/uioN` *before* calling
+/// this function so the kernel listener counter snapshots before the doorbell
+/// is rung.
 pub fn execute_with_mode(
     mailbox: &Mailbox,
     bram: &Bram,
@@ -66,9 +76,23 @@ pub fn execute_with_mode(
         entry = options.entry,
         seq = options.seq,
         wait_mode = wait_mode.name(),
+        force_restage = options.force_restage,
         "starting ordered boot sequence"
     );
     mailbox.id()?;
+    if !options.force_restage {
+        let status = mailbox.core_status().map_err(MailboxError::Access)?;
+        if status.is_payload_active() {
+            tracing::warn!(
+                core_status = format_args!("0x{:016x}", status.raw),
+                result = status.result_name(),
+                reason = status.reason_name(),
+                seq = status.seq,
+                "refusing to stage payload into BRAM while a payload is already active"
+            );
+            return Err(BootError::PayloadActive(status));
+        }
+    }
     if wait_mode == WaitMode::Irq {
         if waiter.is_none() {
             return Err(BootError::Wait(WaitError::Irq(UioError::IrqNotAvailable)));

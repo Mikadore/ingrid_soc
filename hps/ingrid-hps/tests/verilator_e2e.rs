@@ -519,3 +519,134 @@ fn e2e_warm_restart_hold_preserves_bram_and_auto_resume_boots_uart_payload() {
         String::from_utf8_lossy(&tx_bytes)
     );
 }
+
+#[test]
+fn e2e_boot_restage_guard_protects_running_payload_and_force_restage_overrides() {
+    let Some(env) = require_sim_env() else {
+        return;
+    };
+    let sim = RunningSim::spawn(&env, "restage-guard");
+    let hps = &sim.hps;
+    let sel = BramSelector::default();
+
+    hps.core_release().unwrap();
+    assert!(hps.mbox_status(mailbox::DEVICE_NAME).unwrap().core.ready);
+
+    // Boot `uart-payload.bin` (which handles later CMD_BOOT with PAYLOAD_ACTIVE).
+    let boot1 = hps
+        .boot_run(&BootRunOptions {
+            payload_path: path_string(&env.uart_payload),
+            wait_mode: WaitMode::Irq,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(boot1.status.result, CoreResult::Accepted);
+    assert_eq!(boot1.status.seq, 1);
+
+    let first_word_before = hps
+        .bram_read(&sel, platform::PAYLOAD_BASE, AccessWidth::W64, 1)
+        .unwrap()[0]
+        .value;
+
+    // Attempting to boot a different payload while uart-payload is active must
+    // fail BEFORE touching BRAM or ringing the doorbell.
+    let err1 = hps
+        .boot_run(&BootRunOptions {
+            payload_path: path_string(&env.payload),
+            wait_mode: WaitMode::Irq,
+            ..Default::default()
+        })
+        .expect_err("expected PayloadActive guard to block restaging");
+    assert!(
+        matches!(
+            err1,
+            HpsError::Boot(BootError::PayloadActive(st))
+                if st.result == CoreResult::Accepted && st.seq == 1
+        ),
+        "unexpected error: {err1:?}"
+    );
+    assert_eq!(
+        hps.bram_read(&sel, platform::PAYLOAD_BASE, AccessWidth::W64, 1)
+            .unwrap()[0]
+            .value,
+        first_word_before,
+        "BRAM payload region must not be modified when guard refuses restaging"
+    );
+    assert_eq!(
+        hps.mbox_status(mailbox::DEVICE_NAME)
+            .unwrap()
+            .doorbell_count,
+        1,
+        "doorbell must not be rung when guard refuses restaging"
+    );
+
+    // Explicit `--force-restage` with the same image bypasses the guard, rings
+    // the doorbell, and observes uart-payload's PAYLOAD_ACTIVE rejection.
+    let forced = hps
+        .boot_run(&BootRunOptions {
+            payload_path: path_string(&env.uart_payload),
+            wait_mode: WaitMode::Irq,
+            force_restage: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(forced.status.result, CoreResult::Rejected);
+    assert_eq!(forced.status.reason, platform::BOOT_REASON_PAYLOAD_ACTIVE);
+    assert_eq!(forced.status.seq, 2);
+    assert_eq!(
+        hps.mbox_status(mailbox::DEVICE_NAME)
+            .unwrap()
+            .doorbell_count,
+        2
+    );
+
+    // Even after PAYLOAD_ACTIVE rewrote CORE_STATUS.LAST_RESULT and HANDOFF to
+    // rejected, the guard must STILL refuse unforced restaging.
+    let err2 = hps
+        .boot_run(&BootRunOptions {
+            payload_path: path_string(&env.payload),
+            wait_mode: WaitMode::Irq,
+            ..Default::default()
+        })
+        .expect_err("guard must still block after PAYLOAD_ACTIVE rejection");
+    assert!(
+        matches!(
+            err2,
+            HpsError::Boot(BootError::PayloadActive(st))
+                if st.result == CoreResult::Rejected
+                    && st.reason == platform::BOOT_REASON_PAYLOAD_ACTIVE
+                    && st.seq == 2
+        ),
+        "unexpected error after PAYLOAD_ACTIVE: {err2:?}"
+    );
+    assert_eq!(
+        hps.bram_read(&sel, platform::PAYLOAD_BASE, AccessWidth::W64, 1)
+            .unwrap()[0]
+            .value,
+        first_word_before
+    );
+    assert_eq!(
+        hps.mbox_status(mailbox::DEVICE_NAME)
+            .unwrap()
+            .doorbell_count,
+        2
+    );
+
+    // Warm restart returns cleanly to the bootloader, after which normal boot
+    // without `force_restage` succeeds.
+    hps.core_restart(&CoreRestartOptions {
+        auto_resume: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let boot2 = hps
+        .boot_run(&BootRunOptions {
+            payload_path: path_string(&env.payload),
+            wait_mode: WaitMode::Irq,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(boot2.status.result, CoreResult::Accepted);
+    let ev2 = boot2.evidence.expect("payload evidence missing");
+    assert!(ev2.published && ev2.advancing);
+}

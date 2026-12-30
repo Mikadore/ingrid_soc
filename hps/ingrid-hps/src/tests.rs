@@ -1397,21 +1397,43 @@ fn boot_orders_identity_image_staging_readback_doorbell_then_polling() {
     let ram_base = ram_words.as_mut_ptr() as usize;
 
     // Pre-populate contract registers before attaching the recording views.
+    // Core starts idle (CORE_READY, LAST_RESULT=none) and publishes Accepted
+    // when the doorbell is rung.
+    let accepted = (5u64 << platform::MBOX_CORE_STATUS_SEQ_SHIFT)
+        | (platform::MBOX_RESULT_ACCEPTED << platform::MBOX_CORE_STATUS_RESULT_SHIFT)
+        | (1u64 << platform::MBOX_CORE_STATUS_READY_BIT);
     {
         let setup = mmio_from_buffer(&mut mbox_words);
         setup
             .write64(platform::MBOX_ID as usize, platform::MBOX_ID_VALUE)
             .unwrap();
-        let accepted = (5u64 << platform::MBOX_CORE_STATUS_SEQ_SHIFT)
-            | (platform::MBOX_RESULT_ACCEPTED << platform::MBOX_CORE_STATUS_RESULT_SHIFT)
-            | (1u64 << platform::MBOX_CORE_STATUS_READY_BIT);
+        let ready = 1u64 << platform::MBOX_CORE_STATUS_READY_BIT;
         setup
-            .write64(platform::MBOX_CORE_STATUS as usize, accepted)
+            .write64(platform::MBOX_CORE_STATUS as usize, ready)
             .unwrap();
     }
 
     let log = AccessLog::new();
-    let mailbox_mmio = mmio_from_buffer_logged(&mut mbox_words, &log);
+    let mailbox_mmio = mmio_from_buffer_logged(&mut mbox_words, &log).with_write_hook(
+        std::sync::Arc::new(move |base, offset, _width, _value| {
+            if offset == platform::MBOX_DOORBELL as usize {
+                unsafe {
+                    let lo = accepted as u32;
+                    let hi = (accepted >> 32) as u32;
+                    core::ptr::write_volatile(
+                        base.add(platform::MBOX_CORE_STATUS as usize).cast::<u32>(),
+                        lo,
+                    );
+                    core::ptr::write_volatile(
+                        base.add(platform::MBOX_CORE_STATUS as usize + 4)
+                            .cast::<u32>(),
+                        hi,
+                    );
+                }
+            }
+            false
+        }),
+    );
     let bram_mmio = mmio_from_buffer_logged(&mut ram_words, &log);
     let mailbox = Mailbox::from_mmio(mailbox_mmio);
     let bram = Bram::from_mmio(bram_mmio);
@@ -1427,6 +1449,7 @@ fn boot_orders_identity_image_staging_readback_doorbell_then_polling() {
             seq: 5,
             timeout_ms: 100,
             cmd: platform::MBOX_CMD_BOOT,
+            force_restage: false,
         },
     )
     .unwrap();
@@ -1595,6 +1618,7 @@ fn boot_refuses_bad_mailbox_before_touching_ram_or_staging() {
                 seq: 1,
                 timeout_ms: 10,
                 cmd: platform::MBOX_CMD_BOOT,
+                force_restage: false,
             }
         ),
         Err(BootError::Mailbox(MailboxError::NotIngridMbox))
@@ -1650,6 +1674,7 @@ fn boot_execute_irq_mode_fails_fast_before_touching_bram_or_doorbell() {
         seq: 1,
         timeout_ms: 10,
         cmd: platform::MBOX_CMD_BOOT,
+        force_restage: false,
     };
 
     // Case 1: legacy bitstream (CAPS.hps_notify == 0) with WaitMode::Irq.
@@ -1736,6 +1761,8 @@ fn ingrid_hps_boot_run_stages_and_accepts_a_fixture_handoff() {
     let payload_path = fixture.temp.path().join("payload.bin");
     fs::write(&payload_path, payload).unwrap();
 
+    // Static UIO file fixture pre-populates the post-boot Accepted status so
+    // `force_restage` is needed to bypass the active-payload pre-flight guard.
     let hps = IngridHps::new(fixture.config());
     let outcome = hps
         .boot_run(&BootRunOptions {
@@ -1745,6 +1772,7 @@ fn ingrid_hps_boot_run_stages_and_accepts_a_fixture_handoff() {
             seq: Some(5),
             timeout_ms: 100,
             wait_mode: crate::WaitMode::Auto,
+            force_restage: true,
         })
         .unwrap();
     assert_eq!(outcome.payload_len, payload.len());
@@ -1810,6 +1838,7 @@ fn ingrid_hps_boot_run_handles_rejection_timeout_and_bad_inputs() {
             seq: Some(6),
             timeout_ms: 100,
             wait_mode: crate::WaitMode::Auto,
+            force_restage: false,
         })
         .unwrap();
     assert_eq!(outcome.status.result, CoreResult::Rejected);
@@ -1832,6 +1861,7 @@ fn ingrid_hps_boot_run_handles_rejection_timeout_and_bad_inputs() {
             seq: Some(7),
             timeout_ms: 1,
             wait_mode: crate::WaitMode::Auto,
+            force_restage: false,
         }),
         Err(HpsError::Boot(BootError::Wait(WaitError::Timeout)))
     ));
@@ -1894,6 +1924,366 @@ fn ingrid_hps_boot_run_refuses_wrong_mailbox_identity_before_writes() {
         vec![0, 0, 0, 0]
     );
     assert_eq!(fixture.read_u64(0, platform::MBOX_ENTRY_PC), 0);
+}
+
+#[test]
+fn core_status_is_payload_active_matches_bootloader_and_payload_contract() {
+    let encode = |ready: bool, busy: bool, result: u64, reason: u64, seq: u64| -> CoreStatus {
+        let mut raw = 0u64;
+        if ready {
+            raw |= 1u64 << platform::MBOX_CORE_STATUS_READY_BIT;
+        }
+        if busy {
+            raw |= 1u64 << platform::MBOX_CORE_STATUS_BUSY_BIT;
+        }
+        raw |= (result & platform::MBOX_CORE_STATUS_RESULT_MASK)
+            << platform::MBOX_CORE_STATUS_RESULT_SHIFT;
+        raw |= (reason & platform::MBOX_CORE_STATUS_REASON_MASK)
+            << platform::MBOX_CORE_STATUS_REASON_SHIFT;
+        raw |= seq << platform::MBOX_CORE_STATUS_SEQ_SHIFT;
+        CoreStatus::decode(raw)
+    };
+
+    // Cold reset, idle bootloader READY, and bootloader BUSY are NOT payload-active.
+    assert!(!encode(false, false, platform::MBOX_RESULT_NONE, platform::BOOT_REASON_NONE, 0).is_payload_active());
+    assert!(!encode(true, false, platform::MBOX_RESULT_NONE, platform::BOOT_REASON_NONE, 0).is_payload_active());
+    assert!(!encode(true, true, platform::MBOX_RESULT_NONE, platform::BOOT_REASON_NONE, 0).is_payload_active());
+
+    // Bootloader-side validation rejections return to the bootloader wait loop.
+    for reason in [
+        platform::BOOT_REASON_BAD_COMMAND,
+        platform::BOOT_REASON_BAD_IMAGE,
+        platform::BOOT_REASON_BAD_ENTRY,
+        platform::BOOT_REASON_UNEXPECTED,
+        platform::BOOT_REASON_ACK_MISMATCH,
+        platform::BOOT_REASON_INTERNAL,
+    ] {
+        assert!(
+            !encode(true, false, platform::MBOX_RESULT_REJECTED, reason, 1).is_payload_active(),
+            "bootloader rejection reason {reason} must not be classified as payload-active"
+        );
+    }
+
+    // Accepted boot handoff -> payload is active.
+    assert!(encode(true, false, platform::MBOX_RESULT_ACCEPTED, platform::BOOT_REASON_NONE, 1).is_payload_active());
+
+    // Payload-side PAYLOAD_ACTIVE rejection (even though LAST_RESULT became rejected) -> still active.
+    assert!(encode(
+        true,
+        false,
+        platform::MBOX_RESULT_REJECTED,
+        platform::BOOT_REASON_PAYLOAD_ACTIVE,
+        2
+    )
+    .is_payload_active());
+}
+
+#[test]
+fn boot_guard_blocks_restage_when_payload_active_with_zero_bram_writes_and_no_doorbell() {
+    let cases = [
+        (
+            "accepted",
+            (1u64 << platform::MBOX_CORE_STATUS_SEQ_SHIFT)
+                | (platform::MBOX_RESULT_ACCEPTED << platform::MBOX_CORE_STATUS_RESULT_SHIFT)
+                | (1u64 << platform::MBOX_CORE_STATUS_READY_BIT),
+            CoreResult::Accepted,
+            platform::BOOT_REASON_NONE,
+            1u64,
+        ),
+        (
+            "payload_active_rejection",
+            (2u64 << platform::MBOX_CORE_STATUS_SEQ_SHIFT)
+                | (platform::MBOX_RESULT_REJECTED << platform::MBOX_CORE_STATUS_RESULT_SHIFT)
+                | (platform::BOOT_REASON_PAYLOAD_ACTIVE << platform::MBOX_CORE_STATUS_REASON_SHIFT)
+                | (1u64 << platform::MBOX_CORE_STATUS_READY_BIT),
+            CoreResult::Rejected,
+            platform::BOOT_REASON_PAYLOAD_ACTIVE,
+            2u64,
+        ),
+    ];
+
+    for (label, status_raw, expected_result, expected_reason, expected_seq) in cases {
+        let mut mbox_words = vec![0u32; (platform::MAILBOX_CORE_SPAN / 4) as usize];
+        let mut ram_words = vec![0xAAAAAAAAu32; (platform::RAM_SIZE / 4) as usize];
+        let ram_base = ram_words.as_mut_ptr() as usize;
+
+        {
+            let setup = mmio_from_buffer(&mut mbox_words);
+            setup
+                .write64(platform::MBOX_ID as usize, platform::MBOX_ID_VALUE)
+                .unwrap();
+            setup
+                .write64(platform::MBOX_CAPS as usize, platform::MBOX_CAPS_VALUE)
+                .unwrap();
+            setup
+                .write64(platform::MBOX_CORE_STATUS as usize, status_raw)
+                .unwrap();
+        }
+
+        let log = AccessLog::new();
+        let mailbox = Mailbox::from_mmio(mmio_from_buffer_logged(&mut mbox_words, &log));
+        let bram = Bram::from_mmio(mmio_from_buffer_logged(&mut ram_words, &log));
+
+        let image = [0x13u8, 0x05, 0x00, 0x00, 0x6F, 0x00, 0x00, 0x00];
+        let err = boot::execute(
+            &mailbox,
+            &bram,
+            &image,
+            &BootOptions {
+                base: platform::PAYLOAD_BASE,
+                entry: platform::PAYLOAD_BASE,
+                seq: 3,
+                timeout_ms: 100,
+                cmd: platform::MBOX_CMD_BOOT,
+                force_restage: false,
+            },
+        )
+        .expect_err(&format!("{label}: expected PayloadActive error"));
+
+        match &err {
+            BootError::PayloadActive(st) => {
+                assert_eq!(st.result, expected_result, "{label}");
+                assert_eq!(st.reason, expected_reason, "{label}");
+                assert_eq!(st.seq, expected_seq, "{label}");
+            }
+            other => panic!("{label}: expected BootError::PayloadActive, got {other:?}"),
+        }
+
+        let msg = err.to_string();
+        assert!(msg.contains("ingrid-hps core restart"), "{label}: {msg}");
+        assert!(msg.contains("--force-restage"), "{label}: {msg}");
+
+        // Zero BRAM accesses of any kind and zero writes to mailbox/doorbell.
+        let events = log.events();
+        assert!(
+            events.iter().all(|ev| ev.base != ram_base),
+            "{label}: BRAM was touched despite active-payload guard: {events:?}"
+        );
+        assert!(
+            events.iter().all(|ev| !ev.write),
+            "{label}: device write occurred despite active-payload guard: {events:?}"
+        );
+        assert!(ram_words.iter().all(|w| *w == 0xAAAAAAAA), "{label}");
+        assert_eq!(
+            mailbox.mmio.read64(platform::MBOX_ENTRY_PC as usize).unwrap(),
+            0,
+            "{label}"
+        );
+        assert_eq!(
+            mailbox.mmio.read32(platform::MBOX_DOORBELL as usize).unwrap(),
+            0,
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn boot_guard_allows_idle_and_bootloader_rejections_and_force_restage_overrides() {
+    // 1. Idle bootloader (CORE_READY, result=none) -> staging proceeds.
+    let mut mbox_words = vec![0u32; (platform::MAILBOX_CORE_SPAN / 4) as usize];
+    let mut ram_words = vec![0x55555555u32; (platform::RAM_SIZE / 4) as usize];
+    let accepted_seq1 = (1u64 << platform::MBOX_CORE_STATUS_SEQ_SHIFT)
+        | (platform::MBOX_RESULT_ACCEPTED << platform::MBOX_CORE_STATUS_RESULT_SHIFT)
+        | (1u64 << platform::MBOX_CORE_STATUS_READY_BIT);
+    {
+        let setup = mmio_from_buffer(&mut mbox_words);
+        setup
+            .write64(platform::MBOX_ID as usize, platform::MBOX_ID_VALUE)
+            .unwrap();
+        setup
+            .write64(
+                platform::MBOX_CORE_STATUS as usize,
+                1u64 << platform::MBOX_CORE_STATUS_READY_BIT,
+            )
+            .unwrap();
+    }
+    let mailbox_mmio = unsafe {
+        Mmio::from_raw(
+            mbox_words.as_mut_ptr().cast::<u8>(),
+            platform::MAILBOX_CORE_SPAN as usize,
+        )
+    }
+    .with_write_hook(std::sync::Arc::new(move |base, offset, _width, _val| {
+        if offset == platform::MBOX_DOORBELL as usize {
+            unsafe {
+                core::ptr::write_volatile(
+                    base.add(platform::MBOX_CORE_STATUS as usize).cast::<u32>(),
+                    accepted_seq1 as u32,
+                );
+                core::ptr::write_volatile(
+                    base.add(platform::MBOX_CORE_STATUS as usize + 4).cast::<u32>(),
+                    (accepted_seq1 >> 32) as u32,
+                );
+            }
+        }
+        false
+    }));
+    let mailbox = Mailbox::from_mmio(mailbox_mmio);
+    let bram = Bram::from_mmio(mmio_from_buffer(&mut ram_words));
+    let image = [0x11u8, 0x22, 0x33, 0x44];
+    let status = boot::execute(
+        &mailbox,
+        &bram,
+        &image,
+        &BootOptions {
+            seq: 1,
+            timeout_ms: 100,
+            ..BootOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(status.result, CoreResult::Accepted);
+    assert_eq!(
+        fixture_slice(&ram_words, (platform::PAYLOAD_BASE / 4) as usize, 4),
+        image
+    );
+
+    // 2. Now payload is active (Accepted): normal boot::execute refuses, while
+    //    force_restage=true overwrites BRAM and rings doorbell.
+    let image2 = [0xAAu8, 0xBB, 0xCC, 0xDD];
+    assert!(matches!(
+        boot::execute(
+            &mailbox,
+            &bram,
+            &image2,
+            &BootOptions {
+                seq: 2,
+                timeout_ms: 100,
+                ..BootOptions::default()
+            },
+        ),
+        Err(BootError::PayloadActive(st)) if st.result == CoreResult::Accepted
+    ));
+    assert_eq!(
+        fixture_slice(&ram_words, (platform::PAYLOAD_BASE / 4) as usize, 4),
+        image
+    );
+
+    // Attach a hook that publishes PAYLOAD_ACTIVE on doorbell for seq=2.
+    let rejected_pa_seq2 = (2u64 << platform::MBOX_CORE_STATUS_SEQ_SHIFT)
+        | (platform::MBOX_RESULT_REJECTED << platform::MBOX_CORE_STATUS_RESULT_SHIFT)
+        | (platform::BOOT_REASON_PAYLOAD_ACTIVE << platform::MBOX_CORE_STATUS_REASON_SHIFT)
+        | (1u64 << platform::MBOX_CORE_STATUS_READY_BIT);
+    let mailbox_force = Mailbox::from_mmio(
+        unsafe {
+            Mmio::from_raw(
+                mbox_words.as_mut_ptr().cast::<u8>(),
+                platform::MAILBOX_CORE_SPAN as usize,
+            )
+        }
+        .with_write_hook(std::sync::Arc::new(move |base, offset, _width, _val| {
+            if offset == platform::MBOX_DOORBELL as usize {
+                unsafe {
+                    core::ptr::write_volatile(
+                        base.add(platform::MBOX_CORE_STATUS as usize).cast::<u32>(),
+                        rejected_pa_seq2 as u32,
+                    );
+                    core::ptr::write_volatile(
+                        base.add(platform::MBOX_CORE_STATUS as usize + 4).cast::<u32>(),
+                        (rejected_pa_seq2 >> 32) as u32,
+                    );
+                }
+            }
+            false
+        })),
+    );
+    let forced = boot::execute(
+        &mailbox_force,
+        &bram,
+        &image2,
+        &BootOptions {
+            seq: 2,
+            timeout_ms: 100,
+            force_restage: true,
+            ..BootOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(forced.result, CoreResult::Rejected);
+    assert_eq!(forced.reason, platform::BOOT_REASON_PAYLOAD_ACTIVE);
+    assert_eq!(
+        fixture_slice(&ram_words, (platform::PAYLOAD_BASE / 4) as usize, 4),
+        image2
+    );
+}
+
+#[test]
+fn ingrid_hps_boot_run_refuses_active_payload_before_bram_write_and_allows_force_restage() {
+    let fixture = Fixture::new("hps-boot-active-guard");
+    fixture.add_mbox_device(0);
+    fixture.add_bram_device(1);
+    fixture.populate_identity(0);
+
+    // Pre-fill BRAM payload region with sentinel bytes representing running kernel.
+    let sentinel = [0xDEu8, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE, 0xBA, 0xBE];
+    fixture.write_file(1, platform::PAYLOAD_BASE, &sentinel);
+
+    let new_payload = [0x13u8, 0x05, 0x00, 0x00, 0x6F, 0x00, 0x00, 0x00];
+    let payload_path = fixture.temp.path().join("kernel.bin");
+    fs::write(&payload_path, new_payload).unwrap();
+
+    let hps = IngridHps::new(fixture.config());
+
+    // Case 1: CORE_STATUS reports Accepted -> blocked with zero BRAM/doorbell writes.
+    let accepted = (1u64 << platform::MBOX_CORE_STATUS_SEQ_SHIFT)
+        | (platform::MBOX_RESULT_ACCEPTED << platform::MBOX_CORE_STATUS_RESULT_SHIFT)
+        | (1u64 << platform::MBOX_CORE_STATUS_READY_BIT);
+    fixture.write_u64(0, platform::MBOX_CORE_STATUS, accepted);
+    let err = hps
+        .boot_run(&BootRunOptions {
+            payload_path: payload_path.to_str().unwrap().to_string(),
+            seq: Some(2),
+            timeout_ms: 100,
+            ..BootRunOptions::default()
+        })
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        HpsError::Boot(BootError::PayloadActive(st))
+            if st.result == CoreResult::Accepted && st.seq == 1
+    ));
+    assert_eq!(fixture.read_file(1, platform::PAYLOAD_BASE, 8), sentinel);
+    assert_eq!(fixture.read_file(0, platform::MBOX_DOORBELL, 4), [0, 0, 0, 0]);
+    assert_eq!(fixture.read_u64(0, platform::MBOX_ENTRY_PC), 0);
+
+    // Case 2: CORE_STATUS reports Rejected/PAYLOAD_ACTIVE -> still blocked.
+    let payload_active_rej = (2u64 << platform::MBOX_CORE_STATUS_SEQ_SHIFT)
+        | (platform::MBOX_RESULT_REJECTED << platform::MBOX_CORE_STATUS_RESULT_SHIFT)
+        | (platform::BOOT_REASON_PAYLOAD_ACTIVE << platform::MBOX_CORE_STATUS_REASON_SHIFT)
+        | (1u64 << platform::MBOX_CORE_STATUS_READY_BIT);
+    fixture.write_u64(0, platform::MBOX_CORE_STATUS, payload_active_rej);
+    let err = hps
+        .boot_run(&BootRunOptions {
+            payload_path: payload_path.to_str().unwrap().to_string(),
+            seq: Some(3),
+            timeout_ms: 100,
+            ..BootRunOptions::default()
+        })
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        HpsError::Boot(BootError::PayloadActive(st))
+            if st.result == CoreResult::Rejected
+                && st.reason == platform::BOOT_REASON_PAYLOAD_ACTIVE
+                && st.seq == 2
+    ));
+    assert_eq!(fixture.read_file(1, platform::PAYLOAD_BASE, 8), sentinel);
+    assert_eq!(fixture.read_file(0, platform::MBOX_DOORBELL, 4), [0, 0, 0, 0]);
+
+    // Case 3: force_restage=true bypasses the guard and stages into BRAM.
+    let outcome = hps
+        .boot_run(&BootRunOptions {
+            payload_path: payload_path.to_str().unwrap().to_string(),
+            seq: Some(2),
+            timeout_ms: 100,
+            force_restage: true,
+            ..BootRunOptions::default()
+        })
+        .unwrap();
+    assert_eq!(outcome.status.result, CoreResult::Rejected);
+    assert_eq!(outcome.status.reason, platform::BOOT_REASON_PAYLOAD_ACTIVE);
+    assert_eq!(fixture.read_file(1, platform::PAYLOAD_BASE, 8), new_payload);
+    assert_eq!(fixture.read_file(0, platform::MBOX_DOORBELL, 4), [1, 0, 0, 0]);
 }
 
 #[test]
@@ -2893,14 +3283,36 @@ mod mbox_hps_irq {
     fn boot_execute_with_mode_orders_doorbell_before_hps_notify_ack() {
         let mut mbox_words = init_mbox_words();
         let mut ram_words = vec![0u32; (platform::RAM_SIZE / 4) as usize];
+        let accepted = encoded_accepted(4);
         {
             let setup = mmio_from_buffer(&mut mbox_words);
             setup
-                .write64(platform::MBOX_CORE_STATUS as usize, encoded_accepted(4))
+                .write64(
+                    platform::MBOX_CORE_STATUS as usize,
+                    1u64 << platform::MBOX_CORE_STATUS_READY_BIT,
+                )
                 .unwrap();
         }
         let log = AccessLog::new();
-        let mbox = Mailbox::from_mmio(mmio_from_buffer_logged(&mut mbox_words, &log));
+        let mbox_mmio = mmio_from_buffer_logged(&mut mbox_words, &log).with_write_hook(
+            std::sync::Arc::new(move |base, offset, _width, _value| {
+                if offset == platform::MBOX_DOORBELL as usize {
+                    unsafe {
+                        core::ptr::write_volatile(
+                            base.add(platform::MBOX_CORE_STATUS as usize).cast::<u32>(),
+                            accepted as u32,
+                        );
+                        core::ptr::write_volatile(
+                            base.add(platform::MBOX_CORE_STATUS as usize + 4)
+                                .cast::<u32>(),
+                            (accepted >> 32) as u32,
+                        );
+                    }
+                }
+                false
+            }),
+        );
+        let mbox = Mailbox::from_mmio(mbox_mmio);
         let bram = Bram::from_mmio(mmio_from_buffer_logged(&mut ram_words, &log));
         let waiter = ScriptedWaiter::new(|_| Ok(()), |_, _| Ok(1));
         let (status, strategy) = boot::execute_with_mode(
@@ -2913,6 +3325,7 @@ mod mbox_hps_irq {
                 seq: 4,
                 timeout_ms: 100,
                 cmd: platform::MBOX_CMD_BOOT,
+                force_restage: false,
             },
             WaitMode::Irq,
             Some(&waiter),

@@ -210,6 +210,12 @@ enum BootCommand {
         /// Result wait strategy: auto (IRQ with polling fallback), irq, or poll.
         #[arg(long, default_value = "auto", value_parser = parse_wait_mode)]
         wait_mode: WaitMode,
+        /// Bypass the active-payload guard and stage into BRAM even if a payload
+        /// is already running. WARNING: overwriting BRAM while a payload/kernel
+        /// is executing can corrupt its live code and data; run
+        /// `ingrid-hps core restart` first for normal re-boots.
+        #[arg(long)]
+        force_restage: bool,
     },
 }
 
@@ -439,6 +445,19 @@ fn report_error(err: &HpsError, device_name: Option<&str>) {
         }
         HpsError::Boot(BootError::Handoff(handoff_error)) => {
             eprintln!("Error: cannot read the handoff record: {handoff_error}");
+        }
+        HpsError::Boot(BootError::PayloadActive(status)) => {
+            eprintln!(
+                "Error: refusing to stage payload into BRAM: a payload is already active \
+                 (CORE_STATUS result={}, reason={}, seq={})",
+                status.result_name(),
+                status.reason_name(),
+                status.seq
+            );
+            eprintln!(
+                "Hint: run 'ingrid-hps core restart' first to return to the bootloader, \
+                 or pass --force-restage to overwrite BRAM deliberately."
+            );
         }
         HpsError::Boot(BootError::PayloadTooLarge(size)) => {
             eprintln!("Error: payload file is larger than the payload region ({size} bytes)");
@@ -938,6 +957,7 @@ fn run_boot(hps: &IngridHps, cmd: BootCommand) -> i32 {
         seq,
         timeout,
         wait_mode,
+        force_restage,
     } = cmd;
     let base = base.unwrap_or(platform::PAYLOAD_BASE);
     let entry = entry.unwrap_or(base);
@@ -949,6 +969,7 @@ fn run_boot(hps: &IngridHps, cmd: BootCommand) -> i32 {
         seq,
         timeout_ms,
         wait_mode,
+        force_restage,
     };
     match hps.boot_run(&options) {
         Ok(outcome) => {
@@ -1328,5 +1349,59 @@ fn run_core(hps: &IngridHps, cmd: CoreCommand) -> i32 {
                 }
             },
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+    use ingrid_hps::CoreStatus;
+
+    #[test]
+    fn boot_run_force_restage_flag_defaults_false_and_parses() {
+        let cli_default =
+            Cli::try_parse_from(["ingrid-hps", "boot", "run", "--payload", "kernel.bin"]).unwrap();
+        match cli_default.command {
+            Command::Boot(BootCommand::Run { force_restage, .. }) => assert!(!force_restage),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli_forced = Cli::try_parse_from([
+            "ingrid-hps",
+            "boot",
+            "run",
+            "--payload",
+            "kernel.bin",
+            "--force-restage",
+        ])
+        .unwrap();
+        match cli_forced.command {
+            Command::Boot(BootCommand::Run { force_restage, .. }) => assert!(force_restage),
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn boot_run_help_warns_about_force_restage_and_recommends_core_restart() {
+        let mut root = Cli::command();
+        let boot_cmd = root.find_subcommand_mut("boot").unwrap();
+        let run_cmd = boot_cmd.find_subcommand_mut("run").unwrap();
+        let help = run_cmd.render_long_help().to_string();
+        assert!(help.contains("--force-restage"), "{help}");
+        assert!(help.contains("WARNING"), "{help}");
+        assert!(help.contains("core restart"), "{help}");
+    }
+
+    #[test]
+    fn payload_active_error_display_recommends_core_restart() {
+        let raw = (1u64 << platform::MBOX_CORE_STATUS_SEQ_SHIFT)
+            | (platform::MBOX_RESULT_ACCEPTED << platform::MBOX_CORE_STATUS_RESULT_SHIFT)
+            | (1u64 << platform::MBOX_CORE_STATUS_READY_BIT);
+        let status = CoreStatus::decode(raw);
+        let msg = HpsError::Boot(BootError::PayloadActive(status)).to_string();
+        assert!(msg.contains("ingrid-hps core restart"), "{msg}");
+        assert!(msg.contains("--force-restage"), "{msg}");
+        assert!(msg.contains("result=accepted"), "{msg}");
     }
 }

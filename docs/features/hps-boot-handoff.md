@@ -107,8 +107,11 @@ Rules:
   read it back; nothing enforces payloads to use it.
 - HPS software must not write outside `[PAYLOAD_BASE, PAYLOAD_END)`; the
   Rust library enforces this and the bootloader independently rejects images
-  that are not fully inside the payload region. The mailbox itself is not in
-  BRAM.
+  that are not fully inside the payload region. Once a payload is running, the
+  payload region `[PAYLOAD_BASE, PAYLOAD_END)` is payload/kernel-private by
+  convention that HPS software must honour (the core's PMP only filters
+  core-side accesses and cannot block writes arriving from the HPS Avalon-MM
+  port). The mailbox itself is not in BRAM.
 
 HANDOFF record (little-endian u64 fields, at `HANDOFF_BASE`, 64 bytes):
 
@@ -391,9 +394,25 @@ disabled.
   fetches read the shared RAM directly through the same Avalon path.
 - HPS writes to the payload image are committed to the RAM before the core
   can observe the doorbell *only if HPS software enforces it*. The contract:
-  1. write the image; 2. **read it back through the same UIO mapping and
-  verify** (the library does this by default); 3. write the staging fields
-  and read them back; 4. ring the doorbell. The doorbell write is ordered
+  1. verify mailbox identity (`ID`) and check `CORE_STATUS` for an already
+     active payload **before any BRAM write** (`CoreStatus::is_payload_active`:
+     active if `LAST_RESULT == accepted` or `LAST_REASON == PAYLOAD_ACTIVE`).
+     If active, refuse with `BootError::PayloadActive` (directing the user to
+     run `ingrid-hps core restart` first) unless `--force-restage` is
+     explicitly supplied. Cold boot, warm restart (`CORE_READY` with
+     `LAST_RESULT == none`), and bootloader-side rejections (`BAD_COMMAND`,
+     `BAD_IMAGE`, `BAD_ENTRY`, `UNEXPECTED`) leave the bootloader idle and
+     proceed normally. Checking `HANDOFF.state` alone is insufficient because a
+     payload-side `PAYLOAD_ACTIVE` rejection rewrites `HANDOFF.state` (and
+     `CORE_STATUS.LAST_RESULT`) to `rejected`. Edge-case limits (no new
+     hardware state): this guard assumes single-writer HPS boot control and
+     cannot detect a custom payload that clears `CORE_STATUS`, a payload
+     launched outside the mailbox flow, or a second concurrent HPS caller
+     racing with the narrow `markPayloadActiveBusy` window in
+     `sw/zig/mailbox.zig`;
+  2. write the image; 3. **read it back through the same UIO mapping and
+  verify** (the library does this by default); 4. write the staging fields
+  and read them back; 5. ring the doorbell. The doorbell write is ordered
   after the field writes because both are writes from the same master to the
   same slave and the interleaved readback completes on that slave.
 - A RISC-V `FENCE` in payload/bootloader code orders local accesses through
@@ -562,9 +581,9 @@ Module layout (all under `hps/`, root Cargo workspace, built for
 - `hps/cli` — thin CLI using `clap` for arguments and `tracing` for
   diagnostics. It carries `--sim-socket PATH` (`INGRID_SIM_SOCKET` env
   fallback), `mbox info`, `mbox status`, `boot run --payload FILE [--base BASE]
-  [--entry ENTRY] [--timeout MS] [--wait-mode auto|irq|poll]`, existing
-  UIO/BRAM/GHRD/core commands, and prints returned data from the library
-  rather than implementing Linux mechanisms itself.
+  [--entry ENTRY] [--timeout MS] [--wait-mode auto|irq|poll] [--force-restage]`,
+  existing UIO/BRAM/GHRD/core commands, and prints returned data from the
+  library rather than implementing Linux mechanisms itself.
 
 Timeouts are mandatory for every poll (no unbounded spin). No hard-coded
 `/dev/uio0`: devices are found by sysfs name. 64-bit register fields are two

@@ -124,6 +124,9 @@ pub struct BootRunOptions {
     pub seq: Option<u64>,
     pub timeout_ms: u64,
     pub wait_mode: WaitMode,
+    /// Bypass the active-payload guard and overwrite BRAM even if a payload is
+    /// already running.
+    pub force_restage: bool,
 }
 
 impl Default for BootRunOptions {
@@ -135,6 +138,7 @@ impl Default for BootRunOptions {
             seq: None,
             timeout_ms: BOOT_DEFAULT_TIMEOUT_MS,
             wait_mode: WaitMode::Auto,
+            force_restage: false,
         }
     }
 }
@@ -549,6 +553,7 @@ impl IngridHps {
             seq,
             timeout_ms: options.timeout_ms,
             cmd: platform::MBOX_CMD_BOOT,
+            force_restage: options.force_restage,
         };
         // Open the UIO IRQ handle *before* ringing the doorbell so the kernel
         // listener event counter snapshots prior to any core response.

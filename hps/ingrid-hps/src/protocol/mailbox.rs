@@ -150,6 +150,27 @@ impl CoreStatus {
     pub fn reason_name(&self) -> &'static str {
         boot_reason_name(self.reason)
     }
+
+    /// Returns `true` when `CORE_STATUS` indicates that a payload/kernel is
+    /// already running and owns the payload BRAM region.
+    ///
+    /// Derived solely from mailbox register state (no new hardware):
+    /// - `LAST_RESULT == accepted`: the bootloader accepted a boot request and
+    ///   jumped to the payload (there is no return path to the bootloader
+    ///   without a core restart); or
+    /// - `LAST_REASON == PAYLOAD_ACTIVE`: a running payload rejected a later
+    ///   `CMD_BOOT` doorbell (which rewrites `CORE_STATUS.LAST_RESULT` and
+    ///   `HANDOFF.state` to `rejected`, so `HANDOFF` alone is not reliable).
+    ///
+    /// Cold boot and `ingrid-hps core restart` reset `CORE_STATUS` and leave
+    /// the bootloader publishing `CORE_READY` with `LAST_RESULT == none` and
+    /// `LAST_REASON == none`. Bootloader-side validation rejections use other
+    /// reason codes (`BAD_COMMAND`, `BAD_IMAGE`, `BAD_ENTRY`, `UNEXPECTED`)
+    /// and return to the bootloader wait loop.
+    pub fn is_payload_active(&self) -> bool {
+        self.result == CoreResult::Accepted
+            || self.reason == platform::BOOT_REASON_PAYLOAD_ACTIVE
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
