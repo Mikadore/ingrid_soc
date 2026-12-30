@@ -12,6 +12,26 @@ pub const machine_software_cause: u64 = 0x8000000000000003;
 pub const machine_timer_cause: u64 = 0x8000000000000007;
 pub const machine_external_cause: u64 = 0x800000000000000B;
 
+/// Synchronous exception cause codes implemented by the core.
+pub const cause_instruction_access_fault: u64 = 1;
+pub const cause_illegal_instruction: u64 = 2;
+pub const cause_load_access_fault: u64 = 5;
+pub const cause_store_access_fault: u64 = 7;
+pub const cause_ecall_from_u_mode: u64 = 8;
+pub const cause_ecall_from_m_mode: u64 = 11;
+
+/// Privilege encodings used in mstatus.MPP (M=3, U=0).
+pub const privilege_mode_u: u64 = 0;
+pub const privilege_mode_m: u64 = 3;
+
+/// mstatus bit positions/masks for the implemented fields.
+pub const mstatus_mie_shift: u6 = 3;
+pub const mstatus_mpie_shift: u6 = 7;
+pub const mstatus_mpp_shift: u6 = 11;
+pub const mstatus_mie_mask: u64 = 1 << 3;
+pub const mstatus_mpie_mask: u64 = 1 << 7;
+pub const mstatus_mpp_mask: u64 = 3 << 11;
+
 /// Bit masks for `mie` / `mip` machine interrupt sources.
 pub const mie_msie_mask: u64 = 1 << 3;
 pub const mie_mtie_mask: u64 = 1 << 7;
@@ -45,6 +65,52 @@ pub inline fn readMip() u64 {
     var out: u64 = undefined;
     asm volatile ("csrr %[out], mip" : [out] "=r" (out));
     return out;
+}
+
+pub inline fn readMstatus() u64 {
+    var out: u64 = undefined;
+    asm volatile ("csrr %[out], mstatus" : [out] "=r" (out));
+    return out;
+}
+
+pub inline fn writeMstatus(value: u64) void {
+    asm volatile ("csrw mstatus, %[value]" : : [value] "r" (value));
+}
+
+pub inline fn readMie() u64 {
+    var out: u64 = undefined;
+    asm volatile ("csrr %[out], mie" : [out] "=r" (out));
+    return out;
+}
+
+pub inline fn writeMie(value: u64) void {
+    asm volatile ("csrw mie, %[value]" : : [value] "r" (value));
+}
+
+pub inline fn readMepc() u64 {
+    var out: u64 = undefined;
+    asm volatile ("csrr %[out], mepc" : [out] "=r" (out));
+    return out;
+}
+
+pub inline fn writeMepc(value: u64) void {
+    asm volatile ("csrw mepc, %[value]" : : [value] "r" (value));
+}
+
+pub inline fn readMtval() u64 {
+    var out: u64 = undefined;
+    asm volatile ("csrr %[out], mtval" : [out] "=r" (out));
+    return out;
+}
+
+pub inline fn readMscratch() u64 {
+    var out: u64 = undefined;
+    asm volatile ("csrr %[out], mscratch" : [out] "=r" (out));
+    return out;
+}
+
+pub inline fn writeMscratch(value: u64) void {
+    asm volatile ("csrw mscratch, %[value]" : : [value] "r" (value));
 }
 
 pub inline fn setTrapVector(address: u64) void {
@@ -82,6 +148,38 @@ pub inline fn enableMstatusMie() void {
 
 pub inline fn wfi() void {
     asm volatile ("wfi");
+}
+
+/// Enter U-mode at `entry`: clears mstatus.MPP to U and clears MIE, then
+/// executes MRET (which sets privilege from MPP=U, MPP<=U, MIE<=MPIE,
+/// MPIE<=1). Never returns to the caller.
+pub inline fn enterUserMode(entry: u64) noreturn {
+    asm volatile (
+        "csrw mepc, %[entry]\n"
+        ++ "csrc mstatus, %[mpp_mask]\n"
+        ++ "csrci mstatus, 8\n"
+        ++ "mret"
+        :
+        : [entry] "r" (entry),
+          [mpp_mask] "r" (@as(u64, mstatus_mpp_mask))
+        : .{ .memory = true }
+    );
+    unreachable;
+}
+
+/// Mask all interrupts and sleep in WFI forever (no bus traffic in Wait).
+pub inline fn sleepForever() noreturn {
+    asm volatile (
+        "csrw mie, zero\n"
+        ++ "csrw mstatus, zero\n"
+        ++ "wfi\n"
+        ++ "1:\n"
+        ++ "j 1b"
+        :
+        :
+        : .{ .memory = true }
+    );
+    unreachable;
 }
 
 pub inline fn resetSp() void {

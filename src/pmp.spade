@@ -1,0 +1,321 @@
+// Physical Memory Protection (PMP) matcher and CSR helper logic for the
+// RV64IM core. This milestone implements the RV64 PMP CSRs pmpcfg0 (0x3A0)
+// and pmpaddr0..pmpaddr7 (0x3B0..0x3B7): eight entries fit one 64-bit
+// pmpcfg0 register, with 4-byte minimum granule (G=0) and the 32-bit
+// physical address width encoded in pmpaddr[29:0] (physical addr[31:2]).
+// Upper pmpaddr bits are WARL zero.
+//
+// Address modes: OFF (0), TOR (1), NA4 (2), NAPOT (3). The lowest-numbered
+// matching entry wins. No match allows M-mode and denies U-mode. A matching
+// unlocked (L=0) entry checks R/W/X only for U-mode; M-mode bypasses unlocked
+// entries. A matching locked (L=1) entry enforces R/W/X for both M and U.
+//
+// Because every PMP region boundary is 4-byte aligned (G=0), permissions are
+// constant across each aligned 4-byte granule. An access of 1..8 bytes spans
+// at most three granules, so checking the first, the optional middle, and the
+// last granule is equivalent to checking every byte of the span, while keeping
+// the combinational matcher small enough for the Cyclone V clock target.
+
+// Access kind for permission checks. Variant order is exposed by the unit
+// test adapter below (0=Fetch, 1=Load, 2=Store).
+pub enum PmpAccess {
+    Fetch,
+    Load,
+    Store,
+}
+
+// WARL normalization for one pmpcfg byte: reserved bits [6:5] are hardwired
+// zero, and the reserved R=0, W=1 combination is forced to R=0, W=0.
+pub fn pmp_cfg_warl_byte(raw: uint<8>) -> uint<8> {
+    let masked: uint<8> = raw & 0x9Fu8;
+    if (masked & 0x01u8) == 0u8 {
+        masked & 0xFDu8
+    } else {
+        masked
+    }
+}
+
+fn cfg_locked(byte: uint<8>) -> bool {
+    (byte & 0x80u8) != 0u8
+}
+
+fn cfg_mode(byte: uint<8>) -> uint<2> {
+    trunc(byte >> 3)
+}
+
+pub fn pmp_cfg_byte(cfg0: uint<64>, index: uint<3>) -> uint<8> {
+    let bytes: [uint<8>; 8] = [
+        trunc(cfg0),
+        trunc(cfg0 >> 8),
+        trunc(cfg0 >> 16),
+        trunc(cfg0 >> 24),
+        trunc(cfg0 >> 32),
+        trunc(cfg0 >> 40),
+        trunc(cfg0 >> 48),
+        trunc(cfg0 >> 56),
+    ];
+    bytes[index]
+}
+
+// Apply a write to pmpcfg0. Per-byte lock bits (L) freeze that entry's cfg
+// byte until reset; unlocked bytes receive WARL normalization.
+pub fn pmp_cfg_apply_write(cfg0: uint<64>, write_value: uint<64>) -> uint<64> {
+    let old0: uint<8> = trunc(cfg0);
+    let old1: uint<8> = trunc(cfg0 >> 8);
+    let old2: uint<8> = trunc(cfg0 >> 16);
+    let old3: uint<8> = trunc(cfg0 >> 24);
+    let old4: uint<8> = trunc(cfg0 >> 32);
+    let old5: uint<8> = trunc(cfg0 >> 40);
+    let old6: uint<8> = trunc(cfg0 >> 48);
+    let old7: uint<8> = trunc(cfg0 >> 56);
+
+    let new0: uint<8> = if cfg_locked(old0) { old0 } else { pmp_cfg_warl_byte(trunc(write_value)) };
+    let new1: uint<8> = if cfg_locked(old1) { old1 } else { pmp_cfg_warl_byte(trunc(write_value >> 8)) };
+    let new2: uint<8> = if cfg_locked(old2) { old2 } else { pmp_cfg_warl_byte(trunc(write_value >> 16)) };
+    let new3: uint<8> = if cfg_locked(old3) { old3 } else { pmp_cfg_warl_byte(trunc(write_value >> 24)) };
+    let new4: uint<8> = if cfg_locked(old4) { old4 } else { pmp_cfg_warl_byte(trunc(write_value >> 32)) };
+    let new5: uint<8> = if cfg_locked(old5) { old5 } else { pmp_cfg_warl_byte(trunc(write_value >> 40)) };
+    let new6: uint<8> = if cfg_locked(old6) { old6 } else { pmp_cfg_warl_byte(trunc(write_value >> 48)) };
+    let new7: uint<8> = if cfg_locked(old7) { old7 } else { pmp_cfg_warl_byte(trunc(write_value >> 56)) };
+
+    let b0: uint<64> = zext(new0);
+    let b1: uint<64> = zext(new1) << 8;
+    let b2: uint<64> = zext(new2) << 16;
+    let b3: uint<64> = zext(new3) << 24;
+    let b4: uint<64> = zext(new4) << 32;
+    let b5: uint<64> = zext(new5) << 40;
+    let b6: uint<64> = zext(new6) << 48;
+    let b7: uint<64> = zext(new7) << 56;
+    b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7
+}
+
+// Is pmpaddr[idx] locked? Entry idx is locked by its own L bit, and also by
+// entry idx+1 when that entry is locked and configured for TOR (the next
+// entry's TOR lower bound is pmpaddr[idx]).
+pub fn pmp_addr_locked(cfg0: uint<64>, index: uint<3>) -> bool {
+    let own: uint<8> = pmp_cfg_byte(cfg0, index);
+    let own_lock = cfg_locked(own);
+    if index == 7u3 {
+        own_lock
+    } else {
+        let next_index: uint<3> = trunc(index + 1u3);
+        let next_byte: uint<8> = pmp_cfg_byte(cfg0, next_index);
+        own_lock || (cfg_locked(next_byte) && cfg_mode(next_byte) == 1u2)
+    }
+}
+
+// Apply a write to pmpaddr[idx]: mask to the 32-bit physical address width
+// (bits [31:2] in pmpaddr[29:0], G=0) unless the address register is locked.
+pub fn pmp_addr_apply_write(
+    cfg0: uint<64>,
+    index: uint<3>,
+    old_addr: uint<64>,
+    write_value: uint<64>,
+) -> uint<64> {
+    if pmp_addr_locked(cfg0, index) {
+        old_addr
+    } else {
+        write_value & 0x3FFFFFFFu64
+    }
+}
+
+fn pmp_entry(
+    cfg: uint<8>,
+    addr: uint<64>,
+    entry_addr: uint<64>,
+    prev_addr: uint<64>,
+    is_m_mode: bool,
+    access: PmpAccess,
+) -> (bool, bool) {
+    let mode: uint<2> = cfg_mode(cfg);
+    let matches: bool = match mode {
+        0 => false, // OFF
+        1 => {
+            // TOR: [pmpaddr[i-1] << 2, pmpaddr[i] << 2); entry 0 lower is 0.
+            let lower: uint<64> = prev_addr << 2;
+            let upper: uint<64> = entry_addr << 2;
+            addr >= lower && addr < upper
+        },
+        2 => {
+            // NA4: 4-byte naturally aligned region starting at pmpaddr[i]<<2.
+            let base: uint<64> = entry_addr << 2;
+            let base_end: uint<64> = trunc(base + 4u64);
+            addr >= base && addr < base_end
+        },
+        3 => {
+            // NAPOT: trailing ones k in pmpaddr encode a 2^(k+3)-byte region.
+            // x = single bit at the first zero bit of pmpaddr (or bit 30 when
+            // all 30 address bits are one), so low_mask = (x << 1) - 1 is the
+            // in-region bit mask and all higher address bits must match.
+            let a: uint<64> = entry_addr & 0x3FFFFFFFu64;
+            let a_plus_one: uint<64> = trunc(a + 1u64);
+            let x: uint<64> = (a ^ 0x7FFFFFFFu64) & a_plus_one;
+            let shifted: uint<64> = x << 1;
+            let low_mask: uint<64> = trunc(shifted - 1u64);
+            let high_mask: uint<64> = low_mask ^ 0xFFFFFFFFFFFFFFFFu64;
+            let unit: uint<64> = addr >> 2;
+            ((unit ^ a) & high_mask) == 0u64
+        },
+        _ => false,
+    };
+
+    let r: bool = (cfg & 0x01u8) != 0u8;
+    let w: bool = (cfg & 0x02u8) != 0u8;
+    let x: bool = (cfg & 0x04u8) != 0u8;
+    // Reserved R=0, W=1 is normalized so W never grants permission without R.
+    let store_perm: bool = w && r;
+    let perm: bool = match access {
+        PmpAccess::Fetch => x,
+        PmpAccess::Load => r,
+        PmpAccess::Store => store_perm,
+    };
+    let locked: bool = cfg_locked(cfg);
+    let allowed: bool = if !matches {
+        false
+    } else if !is_m_mode || locked {
+        perm
+    } else {
+        true
+    };
+    (matches, allowed)
+}
+
+fn pmp_select_first(found: bool, allow: bool, hit: bool, hit_allow: bool) -> (bool, bool) {
+    if found {
+        (true, allow)
+    } else if hit {
+        (true, hit_allow)
+    } else {
+        (false, allow)
+    }
+}
+
+// Byte-level PMP allowance. Because regions are aligned to at least 4 bytes,
+// any address inside one 4-byte granule has the same matching entry and
+// permissions.
+pub fn pmp_byte_allowed(
+    cfg0: uint<64>,
+    pmpaddr0: uint<64>,
+    pmpaddr1: uint<64>,
+    pmpaddr2: uint<64>,
+    pmpaddr3: uint<64>,
+    pmpaddr4: uint<64>,
+    pmpaddr5: uint<64>,
+    pmpaddr6: uint<64>,
+    pmpaddr7: uint<64>,
+    addr: uint<64>,
+    is_m_mode: bool,
+    access: PmpAccess,
+) -> bool {
+    let c0: uint<8> = trunc(cfg0);
+    let c1: uint<8> = trunc(cfg0 >> 8);
+    let c2: uint<8> = trunc(cfg0 >> 16);
+    let c3: uint<8> = trunc(cfg0 >> 24);
+    let c4: uint<8> = trunc(cfg0 >> 32);
+    let c5: uint<8> = trunc(cfg0 >> 40);
+    let c6: uint<8> = trunc(cfg0 >> 48);
+    let c7: uint<8> = trunc(cfg0 >> 56);
+
+    let (m0, a0) = pmp_entry(c0, addr, pmpaddr0, 0u64, is_m_mode, access);
+    let (m1, a1) = pmp_entry(c1, addr, pmpaddr1, pmpaddr0, is_m_mode, access);
+    let (m2, a2) = pmp_entry(c2, addr, pmpaddr2, pmpaddr1, is_m_mode, access);
+    let (m3, a3) = pmp_entry(c3, addr, pmpaddr3, pmpaddr2, is_m_mode, access);
+    let (m4, a4) = pmp_entry(c4, addr, pmpaddr4, pmpaddr3, is_m_mode, access);
+    let (m5, a5) = pmp_entry(c5, addr, pmpaddr5, pmpaddr4, is_m_mode, access);
+    let (m6, a6) = pmp_entry(c6, addr, pmpaddr6, pmpaddr5, is_m_mode, access);
+    let (m7, a7) = pmp_entry(c7, addr, pmpaddr7, pmpaddr6, is_m_mode, access);
+
+    let (f0, al0) = pmp_select_first(false, false, m0, a0);
+    let (f1, al1) = pmp_select_first(f0, al0, m1, a1);
+    let (f2, al2) = pmp_select_first(f1, al1, m2, a2);
+    let (f3, al3) = pmp_select_first(f2, al2, m3, a3);
+    let (f4, al4) = pmp_select_first(f3, al3, m4, a4);
+    let (f5, al5) = pmp_select_first(f4, al4, m5, a5);
+    let (f6, al6) = pmp_select_first(f5, al5, m6, a6);
+    let (found, allow) = pmp_select_first(f6, al6, m7, a7);
+    if found { allow } else { is_m_mode }
+}
+
+// Full-byte-span PMP check for a naturally aligned or misaligned access of
+// 1..8 bytes. With 4-byte minimum granularity the span covers at most three
+// 4-byte granules; checking the first, optional middle, and last granule
+// covers every accessed byte.
+pub fn pmp_access_allowed(
+    cfg0: uint<64>,
+    pmpaddr0: uint<64>,
+    pmpaddr1: uint<64>,
+    pmpaddr2: uint<64>,
+    pmpaddr3: uint<64>,
+    pmpaddr4: uint<64>,
+    pmpaddr5: uint<64>,
+    pmpaddr6: uint<64>,
+    pmpaddr7: uint<64>,
+    addr: uint<64>,
+    access_size: uint<4>,
+    is_m_mode: bool,
+    access: PmpAccess,
+) -> bool {
+    if access_size == 0u4 || access_size > 8u4 {
+        false
+    } else {
+        let size64: uint<64> = zext(access_size);
+        let span_end_addr: uint<64> = trunc(addr + size64);
+        let last_addr: uint<64> = trunc(span_end_addr - 1u64);
+        let offset: uint<64> = addr & 3u64;
+        let span_end: uint<65> = offset + zext(access_size);
+        let needs_middle: bool = span_end > 4u65;
+        let granule_base: uint<64> = addr & 0xFFFFFFFFFFFFFFFCu64;
+        let middle_addr: uint<64> = trunc(granule_base + 4u64);
+
+        let first_ok = pmp_byte_allowed(
+            cfg0, pmpaddr0, pmpaddr1, pmpaddr2, pmpaddr3,
+            pmpaddr4, pmpaddr5, pmpaddr6, pmpaddr7,
+            addr, is_m_mode, access,
+        );
+        let last_ok = pmp_byte_allowed(
+            cfg0, pmpaddr0, pmpaddr1, pmpaddr2, pmpaddr3,
+            pmpaddr4, pmpaddr5, pmpaddr6, pmpaddr7,
+            last_addr, is_m_mode, access,
+        );
+        let middle_ok = if needs_middle {
+            pmp_byte_allowed(
+                cfg0, pmpaddr0, pmpaddr1, pmpaddr2, pmpaddr3,
+                pmpaddr4, pmpaddr5, pmpaddr6, pmpaddr7,
+                middle_addr, is_m_mode, access,
+            )
+        } else {
+            true
+        };
+        first_ok && middle_ok && last_ok
+    }
+}
+
+// Flattened unit-test top for the combinational PMP matcher.
+#[no_mangle(all)]
+entity ingrid_spade_pmp_dut(
+    cfg0: uint<64>,
+    pmpaddr0: uint<64>,
+    pmpaddr1: uint<64>,
+    pmpaddr2: uint<64>,
+    pmpaddr3: uint<64>,
+    pmpaddr4: uint<64>,
+    pmpaddr5: uint<64>,
+    pmpaddr6: uint<64>,
+    pmpaddr7: uint<64>,
+    addr: uint<64>,
+    access_size: uint<4>,
+    is_m_mode: bool,
+    access_kind: uint<2>,
+    allowed: inv bool,
+) {
+    let access = match access_kind {
+        0 => PmpAccess::Fetch,
+        1 => PmpAccess::Load,
+        _ => PmpAccess::Store,
+    };
+    set allowed = pmp_access_allowed(
+        cfg0, pmpaddr0, pmpaddr1, pmpaddr2, pmpaddr3,
+        pmpaddr4, pmpaddr5, pmpaddr6, pmpaddr7,
+        addr, access_size, is_m_mode, access,
+    );
+}

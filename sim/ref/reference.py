@@ -496,6 +496,15 @@ CSR_MEPC = 0x341
 CSR_MCAUSE = 0x342
 CSR_MTVAL = 0x343
 CSR_MIP = 0x344
+CSR_PMPCFG0 = 0x3A0
+CSR_PMPADDR0 = 0x3B0
+CSR_PMPADDR1 = 0x3B1
+CSR_PMPADDR2 = 0x3B2
+CSR_PMPADDR3 = 0x3B3
+CSR_PMPADDR4 = 0x3B4
+CSR_PMPADDR5 = 0x3B5
+CSR_PMPADDR6 = 0x3B6
+CSR_PMPADDR7 = 0x3B7
 
 CSR_NAMES = {
     CSR_MSTATUS: "mstatus",
@@ -506,7 +515,18 @@ CSR_NAMES = {
     CSR_MCAUSE: "mcause",
     CSR_MTVAL: "mtval",
     CSR_MIP: "mip",
+    CSR_PMPCFG0: "pmpcfg0",
+    CSR_PMPADDR0: "pmpaddr0",
+    CSR_PMPADDR1: "pmpaddr1",
+    CSR_PMPADDR2: "pmpaddr2",
+    CSR_PMPADDR3: "pmpaddr3",
+    CSR_PMPADDR4: "pmpaddr4",
+    CSR_PMPADDR5: "pmpaddr5",
+    CSR_PMPADDR6: "pmpaddr6",
+    CSR_PMPADDR7: "pmpaddr7",
 }
+PMP_CSRS = tuple(CSR_PMPADDR0 + i for i in range(8))
+PMP_CSR_ADDRESSES = (CSR_PMPCFG0,) + PMP_CSRS
 CSR_ADDRESSES = {name: addr for addr, name in CSR_NAMES.items()}
 
 CSR_RESETS = {
@@ -518,12 +538,26 @@ CSR_RESETS = {
     CSR_MCAUSE: 0,
     CSR_MTVAL: 0,
     CSR_MIP: 0,
+    CSR_PMPCFG0: 0,
+    CSR_PMPADDR0: 0,
+    CSR_PMPADDR1: 0,
+    CSR_PMPADDR2: 0,
+    CSR_PMPADDR3: 0,
+    CSR_PMPADDR4: 0,
+    CSR_PMPADDR5: 0,
+    CSR_PMPADDR6: 0,
+    CSR_PMPADDR7: 0,
 }
 
-MSTATUS_MPP_FIXED = 0x1800
+MSTATUS_MPP_FIXED = 0x1800  # legacy alias: MPP = M (3)
+MSTATUS_MPP_M = 3
+MSTATUS_MPP_U = 0
+MSTATUS_MPP_MASK = 0x1800
 MSTATUS_MIE_BIT = 1 << 3
 MSTATUS_MPIE_BIT = 1 << 7
 MIE_MASK = 0x888
+PRV_U = 0
+PRV_M = 3
 
 MIE_MSIE = 1 << 3
 MIE_MTIE = 1 << 7
@@ -537,6 +571,7 @@ CAUSE_LOAD_MISALIGNED = 4
 CAUSE_LOAD_ACCESS = 5
 CAUSE_STORE_MISALIGNED = 6
 CAUSE_STORE_ACCESS = 7
+CAUSE_ECALL_U = 8
 CAUSE_ECALL = 11
 
 IRQ_CODE_SOFTWARE = 3
@@ -553,10 +588,15 @@ CSRRSI = 8
 CSRRCI = 9
 
 
-def csr_mstatus_read(mie: bool, mpie: bool) -> int:
-    return MSTATUS_MPP_FIXED | (MSTATUS_MPIE_BIT if mpie else 0) | (
+def csr_mstatus_read(mie: bool, mpie: bool, mpp: int = MSTATUS_MPP_M) -> int:
+    return (mpp << 11) | (MSTATUS_MPIE_BIT if mpie else 0) | (
         MSTATUS_MIE_BIT if mie else 0
     )
+
+
+def csr_mstatus_mpp_warl(value: int) -> int:
+    """MPP WARL: M (3) is kept; U (0) and illegal 1/2 normalize to U (0)."""
+    return MSTATUS_MPP_M if (value & MSTATUS_MPP_MASK) == MSTATUS_MPP_MASK else MSTATUS_MPP_U
 
 
 def csr_mtvec_warl(value: int) -> int:
@@ -596,8 +636,11 @@ def csr_interrupt_cause(mie: int, mip: int) -> int:
     return 0
 
 
-def csr_interrupt_pending(mstatus: int, mie: int, mip: int) -> bool:
-    return bool((mstatus & MSTATUS_MIE_BIT) and (mie & mip))
+def csr_interrupt_pending(
+    mstatus: int, mie: int, mip: int, privilege: int = PRV_M
+) -> bool:
+    global_enable = privilege != PRV_M or bool(mstatus & MSTATUS_MIE_BIT)
+    return bool(global_enable and (mie & mip))
 
 
 def csr_trap_target(mtvec: int, cause: int) -> int:
@@ -607,6 +650,124 @@ def csr_trap_target(mtvec: int, cause: int) -> int:
         code = cause & ~IRQ_CAUSE_BIT & MASK64
         return (base + 4 * code) & MASK64
     return base
+
+
+# --- PMP CSR WARL/lock and matcher reference --------------------------------
+
+PMP_L_BIT = 0x80
+PMP_A_SHIFT = 3
+PMP_X_BIT = 0x04
+PMP_W_BIT = 0x02
+PMP_R_BIT = 0x01
+PMP_ADDR_MASK = 0x3FFFFFFF
+PMP_CFG_MASK = 0x9F
+
+
+def pmp_cfg_warl_byte(raw: int) -> int:
+    masked = raw & PMP_CFG_MASK
+    if (masked & PMP_R_BIT) == 0:
+        masked &= ~PMP_W_BIT
+    return masked
+
+
+def pmp_cfg_locked(byte: int) -> bool:
+    return bool(byte & PMP_L_BIT)
+
+
+def pmp_cfg_mode(byte: int) -> int:
+    return (byte >> PMP_A_SHIFT) & 0x3
+
+
+def pmp_cfg_byte(cfg0: int, index: int) -> int:
+    return (cfg0 >> (8 * index)) & 0xFF
+
+
+def pmp_cfg_apply_write(cfg0: int, value: int) -> int:
+    out = 0
+    for i in range(8):
+        old = pmp_cfg_byte(cfg0, i)
+        new = old if pmp_cfg_locked(old) else pmp_cfg_warl_byte(
+            (value >> (8 * i)) & 0xFF
+        )
+        out |= new << (8 * i)
+    return out & MASK64
+
+
+def pmp_addr_locked(cfg0: int, index: int) -> bool:
+    own = pmp_cfg_byte(cfg0, index)
+    if pmp_cfg_locked(own):
+        return True
+    if index < 7:
+        nxt = pmp_cfg_byte(cfg0, index + 1)
+        if pmp_cfg_locked(nxt) and pmp_cfg_mode(nxt) == 1:
+            return True
+    return False
+
+
+def pmp_addr_apply_write(cfg0: int, index: int, old: int, value: int) -> int:
+    if pmp_addr_locked(cfg0, index):
+        return old
+    return value & PMP_ADDR_MASK
+
+
+def pmp_entry_match(cfg: int, addr: int, entry_addr: int, prev_addr: int) -> bool:
+    mode = pmp_cfg_mode(cfg)
+    if mode == 0:
+        return False
+    if mode == 1:
+        lower = (prev_addr << 2) & MASK64
+        upper = (entry_addr << 2) & MASK64
+        return lower <= addr < upper
+    if mode == 2:
+        base = entry_addr << 2
+        return base <= addr < base + 4
+    # NAPOT: count trailing ones in pmpaddr (30-bit physical address field).
+    a = entry_addr & PMP_ADDR_MASK
+    k = 0
+    while k < 30 and (a >> k) & 1:
+        k += 1
+    t = k + 1
+    unit = addr >> 2
+    return ((unit ^ a) >> t) == 0
+
+
+def pmp_byte_allowed(
+    cfg0: int,
+    addresses: tuple[int, ...],
+    addr: int,
+    is_m_mode: bool,
+    access: str,
+) -> bool:
+    prev = 0
+    for i in range(8):
+        cfg = pmp_cfg_byte(cfg0, i)
+        entry_addr = addresses[i] & MASK64
+        if pmp_entry_match(cfg, addr, entry_addr, prev):
+            r = bool(cfg & PMP_R_BIT)
+            w = bool(cfg & PMP_W_BIT) and r
+            x = bool(cfg & PMP_X_BIT)
+            perm = {"fetch": x, "load": r, "store": w}[access]
+            if is_m_mode and not pmp_cfg_locked(cfg):
+                return True
+            return perm
+        prev = entry_addr
+    return is_m_mode
+
+
+def pmp_access_allowed(
+    cfg0: int,
+    addresses: tuple[int, ...],
+    addr: int,
+    size: int,
+    is_m_mode: bool,
+    access: str,
+) -> bool:
+    if size <= 0 or size > 8:
+        return False
+    return all(
+        pmp_byte_allowed(cfg0, addresses, addr + offset, is_m_mode, access)
+        for offset in range(size)
+    )
 
 
 class MachineCsrModel:
@@ -621,18 +782,26 @@ class MachineCsrModel:
     def reset(self) -> None:
         self._mie_enabled = False
         self._mpie = False
+        self._mpp = MSTATUS_MPP_M
+        self.privilege = PRV_M
         self.mie = 0
         self.mtvec = 0
         self.mscratch = 0
         self.mepc = 0
         self.mcause = 0
         self.mtval = 0
+        self.pmpcfg0 = 0
+        self.pmpaddrs = [0] * 8
 
     # -- live views ---------------------------------------------------------
 
     @property
     def mstatus(self) -> int:
-        return csr_mstatus_read(self._mie_enabled, self._mpie)
+        return csr_mstatus_read(self._mie_enabled, self._mpie, self._mpp)
+
+    @property
+    def is_user_mode(self) -> bool:
+        return self.privilege != PRV_M
 
     @property
     def mip(self) -> int:
@@ -640,7 +809,9 @@ class MachineCsrModel:
 
     @property
     def interrupt_pending(self) -> bool:
-        return csr_interrupt_pending(self.mstatus, self.mie, self.mip)
+        return csr_interrupt_pending(
+            self.mstatus, self.mie, self.mip, self.privilege
+        )
 
     @property
     def interrupt_cause(self) -> int:
@@ -670,6 +841,10 @@ class MachineCsrModel:
             return self.mtval, False
         if address == CSR_MIP:
             return self.mip, False
+        if address == CSR_PMPCFG0:
+            return self.pmpcfg0, False
+        if CSR_PMPADDR0 <= address <= CSR_PMPADDR7:
+            return self.pmpaddrs[address - CSR_PMPADDR0], False
         return 0, True
 
     # -- CSR operations -----------------------------------------------------
@@ -686,6 +861,8 @@ class MachineCsrModel:
         """Return (csr_read_value, csr_illegal) for a csr_check query."""
         if op not in SYSTEM_OP_CSR or address not in CSR_NAMES:
             return 0, True
+        if self.privilege != PRV_M and ((address >> 8) & 0x3) == 0x3:
+            return 0, True
         old, illegal = self.read_csr(address)
         assert not illegal
         if op in (CSRRW, CSRRWI) and rd == 0:
@@ -697,6 +874,8 @@ class MachineCsrModel:
     ) -> None:
         """Apply a legal CSR write on a rising edge."""
         if op not in SYSTEM_OP_CSR or address not in CSR_NAMES:
+            return
+        if self.privilege != PRV_M and ((address >> 8) & 0x3) == 0x3:
             return
         old, _ = self.read_csr(address)
         src = self._source(op, source, source_field)
@@ -713,6 +892,7 @@ class MachineCsrModel:
         if address == CSR_MSTATUS:
             self._mie_enabled = bool(new & MSTATUS_MIE_BIT)
             self._mpie = bool(new & MSTATUS_MPIE_BIT)
+            self._mpp = csr_mstatus_mpp_warl(new)
         elif address == CSR_MIE:
             self.mie = csr_mie_warl(new)
         elif address == CSR_MTVEC:
@@ -727,9 +907,18 @@ class MachineCsrModel:
             self.mtval = new
         elif address == CSR_MIP:
             pass
+        elif address == CSR_PMPCFG0:
+            self.pmpcfg0 = pmp_cfg_apply_write(self.pmpcfg0, new)
+        elif CSR_PMPADDR0 <= address <= CSR_PMPADDR7:
+            idx = address - CSR_PMPADDR0
+            self.pmpaddrs[idx] = pmp_addr_apply_write(
+                self.pmpcfg0, idx, self.pmpaddrs[idx], new
+            )
 
     def trap(self, cause: int, pc: int, tval: int) -> None:
         old_mie = self._mie_enabled
+        self._mpp = self.privilege
+        self.privilege = PRV_M
         self._mie_enabled = False
         self._mpie = old_mie
         self.mepc = csr_mepc_warl(pc)
@@ -738,5 +927,7 @@ class MachineCsrModel:
 
     def mret(self) -> None:
         old_mpie = self._mpie
+        self.privilege = self._mpp if self._mpp == MSTATUS_MPP_M else PRV_U
+        self._mpp = MSTATUS_MPP_U
         self._mie_enabled = old_mpie
         self._mpie = True

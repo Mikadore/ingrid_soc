@@ -7,9 +7,10 @@ and startup logic. It leaves room for a future Zig runtime/OS without building
 one now.
 
 - `firmware.zig` — root library module exporting `platform`, `arch`, `mmio`,
-  `clint`, `mailbox`, `uart` and `evidence`.
+  `clint`, `mailbox`, `uart`, `pmp` and `evidence`.
 - `arch.zig` — RV64I/Zicsr machine-mode trap/handoff helpers (`mcause`/`mtvec`/
-  `mie`/`wstatus`, MRET/WFI, boot-stack handoff jump).
+  `mie`/`mstatus`/`mepc`/`mtval`, M/U privilege constants, MRET/WFI,
+  `enterUserMode`, boot-stack handoff jump).
 - `mmio.zig` — explicit volatile byte-addressed MMIO helpers.
 - `clint.zig` — core-domain CLINT (`MSIP`, `MTIME`, `MTIMECMP`) helpers.
 - `mailbox.zig` — docs/19 mailbox protocol operations: READY/NONE publication,
@@ -21,6 +22,8 @@ one now.
 - `uart.zig` — fabric Avalon-MM UART helpers for docs/23 (control/status
   accesses, DATA lane-0 byte writes, RX drain/echo, sticky error W1C,
   combined external IRQ source checks).
+- `pmp.zig` — RV64 PMP CSR definitions/helpers (`pmpcfg0`, `pmpaddr0..7`,
+  OFF/TOR/NA4/NAPOT encodings, cfg byte bitfields).
 - `evidence.zig` — RESULT area magic/counter helpers using generated constants.
 
 Platform constants come from `build/generated/ingrid_platform.zig`, rendered

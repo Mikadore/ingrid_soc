@@ -18,3 +18,4 @@ pub const clint = @import("clint.zig");
 pub const mailbox = @import("mailbox.zig");
 pub const uart = @import("uart.zig");
 pub const evidence = @import("evidence.zig");
+pub const pmp = @import("pmp.zig");

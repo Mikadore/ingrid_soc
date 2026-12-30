@@ -267,6 +267,12 @@ def project(root: Path) -> ProjectConfig:
             (_P("build/spade.sv"),),
             "ingrid_spade_core",
         ),
+        "ingrid_spade_pmp_dut": FileSet(
+            "ingrid_spade_pmp_dut",
+            "generated Spade RV64 PMP matcher Cocotb top",
+            (_P("build/spade.sv"),),
+            "ingrid_spade_core",
+        ),
         "ingrid_spade_timer": FileSet(
             "ingrid_spade_timer",
             "generated Spade timer Cocotb top",
@@ -621,6 +627,7 @@ def project(root: Path) -> ProjectConfig:
             "sw/zig/mailbox.zig",
             "sw/zig/uart.zig",
             "sw/zig/evidence.zig",
+            "sw/zig/pmp.zig",
         )
     )
     zig_generated = (
@@ -690,6 +697,18 @@ def project(root: Path) -> ProjectConfig:
         source=_P("sw/uart-payload/uart-payload.zig"),
         linker_script=_P("sw/uart-payload/link.ld"),
         build_dir=_P("build/sw/uart-payload"),
+        audit_kind="payload",
+        region_name="payload",
+        region_base=platform_map.payload.base,
+        region_size=platform_map.payload.size,
+        emit_hex=False,
+    )
+    umode_payload = zig_rv64.replace(
+        name="umode-payload",
+        artifact="umode-payload",
+        source=_P("sw/umode-payload/umode-payload.zig"),
+        linker_script=_P("sw/umode-payload/link.ld"),
+        build_dir=_P("build/sw/umode-payload"),
         audit_kind="payload",
         region_name="payload",
         region_base=platform_map.payload.base,
@@ -780,8 +799,10 @@ def project(root: Path) -> ProjectConfig:
             ("test_ingrid_spade_traps", "ingrid_spade_core"),
             ("test_ingrid_spade_interrupts", "ingrid_spade_core"),
             ("test_ingrid_spade_wfi", "ingrid_spade_core"),
+            ("test_ingrid_spade_umode_pmp", "ingrid_spade_core"),
             ("test_spade_core_reference", "ingrid_spade_core"),
             ("test_spade_csr", "ingrid_spade_csr_dut"),
+            ("test_spade_pmp", "ingrid_spade_pmp_dut"),
             ("test_spade_alu", "ingrid_spade_alu_dut"),
             ("test_spade_regfile", "ingrid_spade_regfile_dut"),
             ("test_spade_decode", "ingrid_spade_decode_dut"),
@@ -797,6 +818,7 @@ def project(root: Path) -> ProjectConfig:
             ("test_ingrid_bringup_core", "ingrid_bringup_core_sim"),
             ("test_ingrid_boot_slice", "ingrid_boot_slice_sim"),
             ("test_ingrid_boot_slice_zig_uart", "ingrid_boot_slice_sim"),
+            ("test_ingrid_boot_slice_umode", "ingrid_boot_slice_sim"),
             ("test_ingrid_uart_irq", "ingrid_boot_slice_sim"),
             ("test_ingrid_clint_irq", "ingrid_boot_slice_sim"),
         ),
@@ -834,6 +856,11 @@ def project(root: Path) -> ProjectConfig:
             ("test_ingrid_boot_slice_zig_uart", (
                 _P("build/sw/bootloader/bootloader.bin"),
                 _P("build/sw/uart-payload/uart-payload.bin"),
+                _P("build/generated/ingrid_platform.json"),
+            )),
+            ("test_ingrid_boot_slice_umode", (
+                _P("build/sw/bootloader/bootloader.bin"),
+                _P("build/sw/umode-payload/umode-payload.bin"),
                 _P("build/generated/ingrid_platform.json"),
             )),
             ("test_ingrid_uart_irq", (
@@ -1018,6 +1045,7 @@ def project(root: Path) -> ProjectConfig:
             _P("src/divider.spade"),
             _P("src/memory_unit.spade"),
             _P("src/multiplier.spade"),
+            _P("src/pmp.spade"),
             _P("src/regfile.spade"),
             _P("src/timer.spade"),
             _P("src/uart.spade"),
@@ -1294,6 +1322,7 @@ def project(root: Path) -> ProjectConfig:
         bootloader=bootloader,
         payload=payload,
         uart_payload=uart_payload,
+        umode_payload=umode_payload,
         lint_filesets=("ingrid_core", "ingrid_memory"),
         quartus=quartus,
         platform=platform,

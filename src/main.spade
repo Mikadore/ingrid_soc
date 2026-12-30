@@ -55,6 +55,7 @@ mod decode;
 mod divider;
 mod memory_unit;
 mod multiplier;
+mod pmp;
 mod regfile;
 mod timer;
 mod uart;
@@ -63,12 +64,23 @@ mod util;
 use std::rv::Rv;
 use ingrid_spade::alu::ingrid_alu;
 use ingrid_spade::avalon_mm::{AvalonMasterMM, require_avalon_width};
-use ingrid_spade::common::{AluOp, AluASource, AluBSource, MulOp, DivOp, BranchOp, HaltReason, SystemOp};
+use ingrid_spade::common::{AluOp, AluASource, AluBSource, MulOp, DivOp, BranchOp, HaltReason, SystemOp, MemoryOp};
 use ingrid_spade::csr::ingrid_machine_csr;
 use ingrid_spade::decode::{DecodedInstruction, InstructionKind};
 use ingrid_spade::divider::ingrid_divider;
 use ingrid_spade::memory_unit::{FetchRequest, DataRequest, ingrid_spade_memory};
 use ingrid_spade::multiplier::ingrid_multiplier;
+use ingrid_spade::pmp::{pmp_access_allowed, PmpAccess};
+
+fn memory_access_size(op: MemoryOp) -> uint<4> {
+    match op {
+        MemoryOp::LB => 1u4, MemoryOp::LBU => 1u4, MemoryOp::SB => 1u4,
+        MemoryOp::LH => 2u4, MemoryOp::LHU => 2u4, MemoryOp::SH => 2u4,
+        MemoryOp::LW => 4u4, MemoryOp::LWU => 4u4, MemoryOp::SW => 4u4,
+        MemoryOp::LD => 8u4, MemoryOp::SD => 8u4,
+        _ => 0u4,
+    }
+}
 
 // Only one instruction is in flight: no speculation, pipeline, or caches.
 //
@@ -319,9 +331,16 @@ entity ingrid_spade_core(
     let (fetch_ready, fetch_ready_inv) = port();
     let (data_ready, data_ready_inv) = port();
     // Interrupts are sampled only at FetchRequest and take priority over the
-    // fetch address checks and over issuing a fetch command. A misaligned or
-    // out-of-range fetch address traps before any command is issued.
-    let fetch_allowed = pc_aligned && pc_in_range && !csr.interrupt_pending;
+    // fetch address and PMP checks. A misaligned, out-of-range, or PMP-denied
+    // fetch address traps before any Avalon command is issued.
+    let fetch_pmp_ok = pmp_access_allowed(
+        csr.pmpcfg0,
+        csr.pmpaddr0, csr.pmpaddr1, csr.pmpaddr2, csr.pmpaddr3,
+        csr.pmpaddr4, csr.pmpaddr5, csr.pmpaddr6, csr.pmpaddr7,
+        pc, 4u4, !csr.is_user_mode, PmpAccess::Fetch,
+    );
+    let fetch_allowed = pc_aligned && pc_in_range && fetch_pmp_ok
+        && !csr.interrupt_pending;
     let fetch_request = Rv {
         _payload: if fetching && !rst && fetch_allowed { Some(FetchRequest { address: trunc(pc) }) } else { None },
         is_ready: fetch_ready_inv,
@@ -362,11 +381,15 @@ entity ingrid_spade_core(
     // 2 illegal, 3 breakpoint, 4/5 load misaligned/access, 6/7 store
     // misaligned/access, 11 ECALL; interrupts set bit 63.
 
-    // FetchRequest: interrupt > misaligned (cause 0) > out-of-range (cause 1).
+    // FetchRequest: interrupt > misaligned (cause 0) > out-of-range / PMP deny
+    // (both cause 1 with mtval = pc). PMP is checked before fetch_allowed can
+    // assert fetch_req, so a denied fetch never emits an Avalon command.
     let fetch_request_misaligned = !pc_aligned;
     let fetch_request_out_of_range = !pc_in_range;
+    let fetch_request_pmp_fault = pc_aligned && pc_in_range && !fetch_pmp_ok;
     let fetch_request_trap = fetching && !rst
-        && (csr.interrupt_pending || fetch_request_misaligned || fetch_request_out_of_range);
+        && (csr.interrupt_pending || fetch_request_misaligned
+            || fetch_request_out_of_range || fetch_request_pmp_fault);
     let fetch_request_cause: uint<64> = if csr.interrupt_pending {
         csr.interrupt_cause
     } else if fetch_request_misaligned {
@@ -379,33 +402,47 @@ entity ingrid_spade_core(
     // FetchResponse: adapter fetch fault, consumed here with mepc=pc/mtval=pc.
     let fetch_response_trap = awaiting_fetch && !rst && fetch_done && fetch_fault;
 
-    // Execute: illegal > ECALL > EBREAK > MRET > CSR > WFI. The CSR illegal
-    // check precedes its next-PC check; MRET target alignment precedes range;
-    // WFI checks only the pc+4 range (cause 1, mtval=pc+4) before it may enter
-    // Wait, exactly like other Execute-resolved instructions.
-    let mret_trap = executing && !rst && is_mret_op && !mret_target_ok;
+    // Execute: illegal > ECALL > EBREAK > MRET > CSR > WFI. In U-mode MRET
+    // and WFI trap as Illegal Instruction (cause 2, mtval=instruction) before
+    // target/next-PC checks; U-mode CSR instructions likewise trap illegal
+    // via csr.csr_illegal (M-mode CSR privilege check). ECALL in U-mode uses
+    // cause 8; in M-mode cause 11. The CSR illegal check precedes its next-PC
+    // check; MRET target alignment precedes range; WFI checks only the pc+4
+    // range (cause 1, mtval=pc+4) before it may enter Wait.
+    let mret_priv_trap = executing && !rst && is_mret_op && csr.is_user_mode;
+    let mret_trap = executing && !rst && is_mret_op && !csr.is_user_mode
+        && !mret_target_ok;
     let csr_illegal = csr.csr_illegal;
     let csr_trap = executing && !rst && is_csr_op && (csr_illegal || !seq_ok);
-    let wfi_trap = executing && !rst && is_wfi_op && !seq_ok;
+    let wfi_priv_trap = executing && !rst && is_wfi_op && csr.is_user_mode;
+    let wfi_trap = executing && !rst && is_wfi_op && !csr.is_user_mode && !seq_ok;
     let execute_trap = executing && !rst
-        && (is_illegal || is_ecall_op || is_ebreak_op || mret_trap || csr_trap
-            || wfi_trap);
+        && (is_illegal || is_ecall_op || is_ebreak_op || mret_priv_trap
+            || mret_trap || csr_trap || wfi_priv_trap || wfi_trap);
     let execute_cause: uint<64> = if is_illegal {
         2u64
     } else if is_ecall_op {
-        11u64
+        if csr.is_user_mode { 8u64 } else { 11u64 }
     } else if is_ebreak_op {
         3u64
     } else if is_mret_op {
-        if !mret_target_aligned { 0u64 } else { 1u64 }
+        if csr.is_user_mode {
+            2u64
+        } else if !mret_target_aligned {
+            0u64
+        } else {
+            1u64
+        }
     } else if is_csr_op {
         if csr_illegal { 2u64 } else { 1u64 }
     } else if is_wfi_op {
-        1u64
+        if csr.is_user_mode { 2u64 } else { 1u64 }
     } else {
         0u64
     };
     let execute_tval: uint<64> = if is_illegal {
+        illegal_tval
+    } else if (is_mret_op || is_wfi_op) && csr.is_user_mode {
         illegal_tval
     } else if is_csr_op && csr_illegal {
         illegal_tval
@@ -419,18 +456,53 @@ entity ingrid_spade_core(
 
     // Compute: taken branch/jump targets check alignment (cause 0) then range
     // (cause 1); untaken branches and ALU/FENCE/load/store check pc+4 (cause 1).
+    // Loads/stores also check PMP here before DataRequest can assert a bus
+    // request. A denied load/store raises access fault 5/7 with mtval=address;
+    // this synchronous check precedes DataRequest and any Avalon command.
     let compute_taken_target = (prepared.is_branch && prepared.branch_taken) || prepared.is_jump_or_jalr;
     let needs_seq_next = prepared.is_alu || prepared.is_fence || prepared.is_load
         || prepared.is_store || (prepared.is_branch && !prepared.branch_taken);
+    let data_size = memory_access_size(decoded.memory_op);
+    let data_pmp_ok = if prepared.is_load {
+        pmp_access_allowed(
+            csr.pmpcfg0,
+            csr.pmpaddr0, csr.pmpaddr1, csr.pmpaddr2, csr.pmpaddr3,
+            csr.pmpaddr4, csr.pmpaddr5, csr.pmpaddr6, csr.pmpaddr7,
+            alu.result, data_size, !csr.is_user_mode, PmpAccess::Load,
+        )
+    } else if prepared.is_store {
+        pmp_access_allowed(
+            csr.pmpcfg0,
+            csr.pmpaddr0, csr.pmpaddr1, csr.pmpaddr2, csr.pmpaddr3,
+            csr.pmpaddr4, csr.pmpaddr5, csr.pmpaddr6, csr.pmpaddr7,
+            alu.result, data_size, !csr.is_user_mode, PmpAccess::Store,
+        )
+    } else {
+        true
+    };
     let compute_target_trap = computing && !rst && compute_taken_target && !target_ok;
     let compute_seq_trap = computing && !rst && !compute_taken_target && needs_seq_next && !seq_ok;
-    let compute_trap = compute_target_trap || compute_seq_trap;
+    let compute_pmp_trap = computing && !rst && (prepared.is_load || prepared.is_store)
+        && !data_pmp_ok;
+    let compute_trap = compute_target_trap || compute_seq_trap || compute_pmp_trap;
     let compute_cause: uint<64> = if compute_taken_target {
         if !target_aligned { 0u64 } else { 1u64 }
+    } else if compute_seq_trap {
+        1u64
+    } else if compute_pmp_trap {
+        if prepared.is_load { 5u64 } else { 7u64 }
     } else {
         1u64
     };
-    let compute_tval: uint<64> = if compute_taken_target { target } else { pc_plus_four };
+    let compute_tval: uint<64> = if compute_taken_target {
+        target
+    } else if compute_seq_trap {
+        pc_plus_four
+    } else if compute_pmp_trap {
+        alu.result
+    } else {
+        pc_plus_four
+    };
 
     // MduRequest checks the same sequential PC boundary as ordinary ALU
     // instructions before asserting request_valid, so a next-PC fault never
@@ -503,8 +575,10 @@ entity ingrid_spade_core(
 
     // Successful commit signals: only when the instruction does not trap and
     // is not suppressed by reset.
-    let mret_valid = executing && !rst && is_mret_op && mret_target_ok;
-    let csr_commit = executing && !rst && is_csr_op && !csr_illegal && seq_ok;
+    let mret_valid = executing && !rst && is_mret_op && !csr.is_user_mode
+        && mret_target_ok;
+    let csr_commit = executing && !rst && is_csr_op && !csr.is_user_mode
+        && !csr_illegal && seq_ok;
 
     let next_instruction = match fetched {
         Some(r) => if r.fault { instruction } else { r.instruction },

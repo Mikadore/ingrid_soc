@@ -34,6 +34,27 @@ divisor:
 | **Reserved / IPC** | `0x0000_4000` – `0x0000_7FFF` | 16 KiB | Handoff record (`0x4000`, 64 B, magic `INGRIDHO`) and example result area (`0x4040`, 64 B, magic `INGRIDOK`) |
 | **Payload** | `0x0000_8000` – `0x0001_FFFF` | 96 KiB | HPS-staged Zig payload binary (loaded by `ingrid-hps boot run`) |
 
+### Core PMP Boundary (M/U Modes)
+
+The RV64IM core implements eight PMP entries (`pmpcfg0` at `0x3A0`,
+`pmpaddr0..7` at `0x3B0..0x3B7`) with 4-byte minimum granule (`G=0`) and
+32-bit physical-address WARL masking (`pmpaddr[29:0]` stores `addr[31:2]`,
+upper bits RAZ/WI). Reset leaves all entries `OFF` and the core in M-mode, so
+existing M-mode firmware runs unchanged: unmatched accesses default to allow in
+M-mode and deny in U-mode. Entries support `OFF`/`TOR`/`NA4`/`NAPOT`,
+lowest-number-wins priority, `R/W/X` permissions, `L` lock (including locking
+`pmpaddr[i-1]` for a locked TOR entry `i`), and reserved `R=0,W=1` WARL
+normalization to `R=0,W=0`. A matching locked entry enforces permissions in
+M-mode too.
+
+PMP is checked before the core's Avalon-MM transaction is issued: denied
+fetches trap as cause 1 and denied loads/stores as causes 5/7 with no
+`avm_read`/`avm_write` assertion, so denied accesses cannot write BRAM or cause
+UART/mailbox/CLINT side effects. PMP is a boundary on the **RV64IM core's
+single Avalon-MM master only**. The HPS's separate Avalon-MM master path into
+the shared BRAM (`onchip_memory2_0.s1`) and HPS peripherals is not confined by
+core PMP. There is no S-mode, trap delegation, `satp`, or virtual memory.
+
 ## HPS Address Space (ARM Cortex-A9 `h2f_lw_axi_master`)
 
 The Cyclone V lightweight HPS-to-FPGA bridge is anchored at physical address
@@ -72,11 +93,14 @@ Cyclone V `hps_0.f2h_irq0[31:0]` maps to ARM Cortex-A9 GIC interrupt IDs `72..10
 > patched DTB in
 > [31-hps-uio-irq-and-warm-restart-bringup.md](../history/bringup-log/31-hps-uio-irq-and-warm-restart-bringup.md).
 
-## Interrupt Routing (Core M-mode)
+## Interrupt Routing (Core M/U-mode)
 
 The core samples three active-high level interrupt inputs at instruction
-`FetchRequest` boundaries (and wakes from `WFI` on any enabled pending source,
-ignoring `mstatus.MIE` during sleep):
+`FetchRequest` boundaries (and wakes from M-mode `WFI` on any enabled pending
+source, ignoring `mstatus.MIE` during sleep). While executing in U-mode, M-mode
+interrupts are always globally enabled regardless of `mstatus.MIE`; while in
+M-mode they are gated by `mstatus.MIE`. Individual sources remain gated by
+`mie`. U-mode `WFI` traps as Illegal Instruction rather than sleeping:
 
 | Core Input | `mip` / `mie` Bit | `mcause` Code | Priority | Source in `soc_system.qsys` |
 |---|---|---|---|---|
