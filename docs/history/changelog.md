@@ -235,6 +235,18 @@ records**. For current behavior, always consult the living docs under
   added after the board run above; that historical board result does not verify
   the revised hardware. The clean-checkout Python firmware-audit tests also
   skip unavailable optional images independently.
+- **Physical-board performance baseline & EEMBC CoreMark `v1.02` (`4fa3e0d`, 2026-12-30):**
+  Rebuilt the `4fa3e0d` bitstream with full 4-corner 50 MHz timing closure
+  (`52.30 MHz` Slow 100 °C Fmax, `+0.880 ns` setup slack, `0.000` TNS, ASM
+  checksum `0x033FEC3A`, `12,001 ALMs` `29%`, `37 M10Ks` `7%`, `9 DSPs` `8%`),
+  validated PR #73 on the live DE10-Nano (`ddr-proof.bin`, S-mode `kernel.bin`,
+  `ipc smoke`), calibrated the physical core clock (`49.998037 MHz`, `−39.3 ppm`),
+  ran the reproducible 60-case S-mode + 26-case M-mode microbenchmark/system-event
+  suite (`experiments/board-perf-baseline/`), and added reproducible EEMBC
+  CoreMark `v1.02` support + score-tracking ledger (`experiments/coremark/`:
+  **`6.7915 CoreMark`** / `0.135835 CM/MHz` S-mode, **`6.8475 CoreMark`** /
+  `0.136955 CM/MHz` M-mode)
+  ([33-board-performance-baseline](experiments/33-board-performance-baseline.md)).
 
 ---
 

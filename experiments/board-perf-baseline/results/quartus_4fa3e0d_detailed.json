@@ -1,0 +1,202 @@
+{
+  "commit": "4fa3e0d740c275c9cd784701cd0258371b1f62c1",
+  "quartus_version": "25.1std.0 Build 1129 10/21/2025 SC Lite Edition",
+  "device": "5CSEBA6U23I7",
+  "asm_checksum": "0x033FEC3A",
+  "configured_core_clock_mhz": 50.0,
+  "pll": {
+    "type": "Integer PLL",
+    "location": "FRACTIONALPLL_X0_Y15_N0",
+    "refclk_mhz": 50.0,
+    "vco_mhz": 300.0,
+    "outclk0_mhz": 50.0
+  },
+  "totals": {
+    "alms_used": 12001,
+    "alms_available": 41910,
+    "alms_pct": 28.64,
+    "registers": 12031,
+    "block_memory_bits_used": 264448,
+    "block_memory_bits_available": 5662720,
+    "m10k_used": 37,
+    "m10k_available": 553,
+    "m10k_free": 516,
+    "dsp_used": 9,
+    "dsp_available": 112,
+    "dsp_detail": "8x Independent 27x27 + 1x Two Independent 18x18 (all in ingrid_multiplier)",
+    "plls_used": 1,
+    "plls_available": 6,
+    "dlls_used": 1,
+    "dlls_available": 4
+  },
+  "worst_divclk_setup_path_slow_100c": {
+    "slack_ns": 0.88,
+    "fmax_mhz": 52.3,
+    "relationship_ns": 20.0,
+    "clock_skew_ns": -0.441,
+    "data_delay_ns": 18.599,
+    "logic_cells": 17,
+    "total_cell_ns": 5.816,
+    "total_ic_ns": 13.361,
+    "ic_pct_of_path": 69.67,
+    "from_node": "soc_system:u0|ingrid_spade_core_wrapper:ingrid_spade_core|ingrid_spade_core:u_ingrid_spade_core|state[3]",
+    "to_node": "soc_system:u0|ingrid_spade_core_wrapper:ingrid_spade_core|ingrid_spade_core:u_ingrid_spade_core|regfile_0|regs[2026]",
+    "dominant_stage": "state[3] -> pmp_check_addr -> pmp_access_allowed_precomp (granule match) -> writeback mux -> regfile write data"
+  },
+  "worst_divclk_hold_path_fast_m40c": {
+    "slack_ns": 0.151,
+    "clock_skew_ns": 0.198,
+    "data_delay_ns": 0.349,
+    "from_node": "soc_system:u0|ingrid_cache_ctrl:ingrid_cache_ctrl|maint_epoch[22]",
+    "to_node": "soc_system:u0|ingrid_cache_ctrl:ingrid_cache_ctrl|st_snapshot_c[54]"
+  },
+  "entity_utilization": [
+    {
+      "entity": "ingrid_spade_core (total)",
+      "alms": 8027.2,
+      "regs": 5759,
+      "m10k": 0,
+      "dsp": 9
+    },
+    {
+      "entity": "  core top / FSM / writeback (self)",
+      "alms": 1653.9,
+      "regs": 1125,
+      "m10k": 0,
+      "dsp": 0
+    },
+    {
+      "entity": "  pmp_access_allowed_precomp",
+      "alms": 1421.4,
+      "regs": 0,
+      "m10k": 0,
+      "dsp": 0
+    },
+    {
+      "entity": "  regfile (32x64 FF bank)",
+      "alms": 1381.4,
+      "regs": 2041,
+      "m10k": 0,
+      "dsp": 0
+    },
+    {
+      "entity": "  ingrid_machine_csr",
+      "alms": 1068.3,
+      "regs": 1760,
+      "m10k": 0,
+      "dsp": 0
+    },
+    {
+      "entity": "  ingrid_alu",
+      "alms": 732.8,
+      "regs": 0,
+      "m10k": 0,
+      "dsp": 0
+    },
+    {
+      "entity": "  ingrid_divider",
+      "alms": 458.8,
+      "regs": 358,
+      "m10k": 0,
+      "dsp": 0
+    },
+    {
+      "entity": "  ingrid_bitmanip (Zbb)",
+      "alms": 452.7,
+      "regs": 0,
+      "m10k": 0,
+      "dsp": 0
+    },
+    {
+      "entity": "  ingrid_spade_memory",
+      "alms": 355.8,
+      "regs": 212,
+      "m10k": 0,
+      "dsp": 0
+    },
+    {
+      "entity": "  ingrid_multiplier",
+      "alms": 238.2,
+      "regs": 263,
+      "m10k": 0,
+      "dsp": 9
+    },
+    {
+      "entity": "  decode + decompress + amo_compute",
+      "alms": 261.5,
+      "regs": 0,
+      "m10k": 0,
+      "dsp": 0
+    },
+    {
+      "entity": "ingrid_spade_core_wrapper (ordering/restart shim self)",
+      "alms": 466.0,
+      "regs": 59,
+      "m10k": 0,
+      "dsp": 0
+    },
+    {
+      "entity": "ingrid_cache_seam (pass-through)",
+      "alms": 124.0,
+      "regs": 163,
+      "m10k": 0,
+      "dsp": 0
+    },
+    {
+      "entity": "ingrid_mailbox",
+      "alms": 381.1,
+      "regs": 820,
+      "m10k": 0,
+      "dsp": 0
+    },
+    {
+      "entity": "ingrid_cache_ctrl",
+      "alms": 180.3,
+      "regs": 285,
+      "m10k": 0,
+      "dsp": 0
+    },
+    {
+      "entity": "ingrid_uart_wrapper",
+      "alms": 175.5,
+      "regs": 281,
+      "m10k": 0,
+      "dsp": 0
+    },
+    {
+      "entity": "ingrid_clint_wrapper",
+      "alms": 129.3,
+      "regs": 172,
+      "m10k": 0,
+      "dsp": 0
+    },
+    {
+      "entity": "ingrid_bringup",
+      "alms": 123.1,
+      "regs": 197,
+      "m10k": 0,
+      "dsp": 0
+    },
+    {
+      "entity": "onchip_memory2_0 (32 KiB BRAM)",
+      "alms": 0.7,
+      "regs": 0,
+      "m10k": 32,
+      "dsp": 0
+    },
+    {
+      "entity": "mm_interconnect_{0,2,3,4} (QSys fabrics)",
+      "alms": 1266.1,
+      "regs": 2182,
+      "m10k": 1,
+      "dsp": 0
+    },
+    {
+      "entity": "GHRD debug/JTAG/ILC/PIO/bridge",
+      "alms": 965.3,
+      "regs": 1646,
+      "m10k": 4,
+      "dsp": 0
+    }
+  ]
+}

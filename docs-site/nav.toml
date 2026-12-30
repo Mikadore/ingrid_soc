@@ -148,6 +148,7 @@ pages = [
     "history/experiments/16-spade-core-sv-fmax.md",
     "history/experiments/17-registered-alu-inputs.md",
     "history/experiments/24-m-mode-fmax.md",
+    "history/experiments/33-board-performance-baseline.md",
 ]
 
 [[sections]]
