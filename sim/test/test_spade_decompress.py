@@ -1,9 +1,9 @@
-"""Exhaustive Cocotb bench for the Spade RV64C (Zca + Zcb) decompressor (`ingrid_spade_decompress_dut`).
+"""Exhaustive Cocotb bench for the Spade RV64C (Zca + Zcb + Zcmop) decompressor (`ingrid_spade_decompress_dut`).
 
 Verifies all 65,536 16-bit encodings against an independent Python RV64C
-(Zca + Zcb v1.0) specification oracle (including all 12 RV64 Zcb instructions,
-spec HINT -> NOP, Reserved & F/D -> Illegal with zero-extended raw16, and
-32-bit passthrough with length_bytes=4).
+(Zca + Zcb v1.0 + Zcmop v1.0) specification oracle (including all 12 RV64 Zcb
+instructions, spec HINT / C.MOP.n -> NOP, Reserved & F/D -> Illegal with
+zero-extended raw16, and 32-bit passthrough with length_bytes=4).
 """
 
 from __future__ import annotations
@@ -133,6 +133,9 @@ def ref_decompress_rv64c(h: int) -> int:
                 )
                 return ILLEGAL if nz == 0 else _enc_i(_sext(nz, 10), 2, 0, 2, 0x13)
             if imm6 == 0:
+                # Zcmop v1.0: C.MOP.{1,3,5,7,9,11,13,15} (odd rd in 1..15) -> NOP.
+                if (rd & 0x11) == 0x01:
+                    return NOP
                 return ILLEGAL
             if rd == 0:
                 return NOP
@@ -340,3 +343,22 @@ async def zcb_directed_canonical_expansions_and_reserved(dut):
         assert int(dut.length_bytes.value) == 2
         assert int(dut.raw_instruction.value) == raw16
         assert got == want, f"{name} ({raw16:#06x}): got {got:#010x}, expected {want:#010x}"
+
+
+@cocotb.test()
+async def zcmop_exact_eight_and_reserved_neighbors(dut):
+    """Explicitly pin all 8 Zcmop encodings (0x6081..0x6781 -> NOP) and reserved Q01 f3=011 imm=0."""
+    dut.fetch_fault_in.value = 0
+    zcmop_words = {0x6081 + (i << 8) for i in range(8)}
+    assert zcmop_words == {0x6081, 0x6181, 0x6281, 0x6381, 0x6481, 0x6581, 0x6681, 0x6781}
+    for rd in range(32):
+        h = (0b011 << 13) | (rd << 7) | 0b01
+        dut.raw_in.value = 0xBEEF0000 | h
+        await Timer(1, unit="ns")
+        assert int(dut.length_bytes.value) == 2
+        assert int(dut.raw_instruction.value) == h
+        got = int(dut.canonical_instruction.value)
+        if h in zcmop_words:
+            assert got == NOP, f"C.MOP.{rd} ({h:#06x}) must expand to NOP, got {got:#010x}"
+        else:
+            assert got == ILLEGAL, f"Reserved Q01 f3=011 rd={rd} imm=0 ({h:#06x}) must be ILLEGAL, got {got:#010x}"

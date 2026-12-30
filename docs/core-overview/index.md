@@ -1,8 +1,8 @@
 # Ingrid Core Overview
 
-The **Ingrid Spade Core** (`ingrid_spade_core`) is a sequential, single-hart, in-order **RV64IMACSU + `Zicsr` + `Zicntr` + `Zifencei` + `Zba` + `Zbb` + `Zbs` + `Zcb` + `Zicbom` + `Zicbop` + `Zihintntl` + `Zihintpause`** processor with **M/S/U privilege modes (`satp=Bare`, no MMU)** and an **8-entry PMP**, written in [Spade](https://spade-lang.org/) under `src/` and integrated into the DE10-Nano Cyclone V (`5CSEBA6U23I7`) SoC fabric via Platform Designer.
+The **Ingrid Spade Core** (`ingrid_spade_core`) is a sequential, single-hart, in-order **RV64IMACSU + `Zicsr` + `Zicntr` + `Zihpm` (0-mapped) + `Zifencei` + `Zba` + `Zbb` + `Zbs` + `Zcb` + `Zicbom` + `Zicbop` + `Zihintntl` + `Zihintpause` + `Zimop` + `Zcmop`** processor with **M/S/U privilege modes (`satp=Bare`, no MMU)** and an **8-entry PMP**, written in [Spade](https://spade-lang.org/) under `src/` and integrated into the DE10-Nano Cyclone V (`5CSEBA6U23I7`) SoC fabric via Platform Designer.
 
-It executes one instruction at a time with no pipeline and no speculation, backed on the 64 MiB DDR3 window by a 16 KiB direct-mapped write-through unified L1 cache (`ingrid_cache_l1_v0`, leaving the 32 KiB shared BRAM uncached). Architectural registers, the program counter, immediates, and ALU/`Zba`/`Zbb`/`Zbs`/MDU datapaths are 64 bits wide (`XLEN = 64`), instructions use variable-length 16-bit (`RV64C`/`Zca`+`Zcb`, IALIGN=16) and 32-bit encodings, and physical bus addresses are 32 bits wide (`ADDR_WIDTH = 32`) behind a single 64-bit **Avalon-MM** master interface.
+It executes one instruction at a time with no pipeline and no speculation, backed on the 64 MiB DDR3 window by a 16 KiB direct-mapped write-through unified L1 cache (`ingrid_cache_l1_v0`, leaving the 32 KiB shared BRAM uncached). Architectural registers, the program counter, immediates, and ALU/`Zba`/`Zbb`/`Zbs`/MDU datapaths are 64 bits wide (`XLEN = 64`), instructions use variable-length 16-bit (`RV64C`/`Zca`+`Zcb`+`Zcmop`, IALIGN=16) and 32-bit encodings, and physical bus addresses are 32 bits wide (`ADDR_WIDTH = 32`) behind a single 64-bit **Avalon-MM** master interface. Note that the `Zihpm` CSRs (`mhpmcounter3..31`, `hpmcounter3..31`, `mhpmevent3..31`) are currently **mapped to hardwired `0`** (see [CSR & Traps](./csr-and-traps.md) for the contract and future live-counter roadmap).
 
 > [!NOTE]
 > All signal names, port widths, FSM states, register offsets, and address maps in this guide reflect the current repository RTL under `src/` and `platform/ghrd/` and the single-source platform map in `build.py`.
@@ -322,10 +322,10 @@ All base addresses, spans, and register offsets are declared once in `build.py` 
 
 | Page | Source Files Covered | Summary |
 |---|---|---|
-| [Control Unit and Top-Level FSM](./control-and-fsm.md) | `src/main.spade`, `src/common.spade` | Port list, 20-state FSM, `PreparedExec`, precise retirement, reset, `WFI`, `Zicbom`, legacy ports |
-| [Decoder and Register File](./decode-and-regfile.md) | `src/decode.spade`, `src/regfile.spade` | RV64IMAC/Zbb/Zicsr/Zicbom/MRET/SRET/WFI ISA matrix, immediates, illegal detection, triple-read regfile |
+| [Control Unit and Top-Level FSM](./control-and-fsm.md) | `src/main.spade`, `src/common.spade` | Port list, 20-state FSM, `PreparedExec`, precise retirement, reset, `WFI`, `Zifencei`, `Zicbom`, legacy ports |
+| [Decoder and Register File](./decode-and-regfile.md) | `src/decode.spade`, `src/decompress.spade`, `src/regfile.spade` | RV64IMACSU+Zba/Zbb/Zbs+Zcb+Zifencei+Zicbom+Zicbop+Zihintntl+Zihintpause+Zimop+Zcmop+Zicsr ISA matrix, immediates, illegal detection, triple-read regfile |
 | [ALU and RV64M Multiply/Divide](./alu-and-rv64m.md) | `src/alu.spade`, `src/multiplier.spade`, `src/divider.spade` | Registered ALU boundary, 1-cycle multiplier, 64-step restoring divider, corner cases |
-| [Machine CSRs, Exceptions, and Interrupts](./csr-and-traps.md) | `src/csr.spade`, `src/main.spade` | 44 M/S/PMP/Zicntr/envcfg CSRs, WARL masks, Zicsr rules, exception causes/priority, `MRET`/`SRET`, timing |
+| [Machine/Supervisor/User CSRs, Traps & HPM](./csr-and-traps.md) | `src/csr.spade`, `src/pmp.spade`, `src/main.spade` | 131 CSRs (44 M/S/PMP/`Zicntr`/envcfg + 87 hardwired-zero `Zihpm`), WARL masks, exception priority, `MRET`/`SRET`, future live-HPM roadmap |
 | [Avalon-MM Memory Unit](./avalon-memory-unit.md) | `src/avalon_mm.spade`, `src/memory_unit.spade` | Shared bundle subset/helpers, single-master arbitration, byte-enable/lane steering, load extension, fault split |
 | [Platform Wrapper, CDC, and Peripherals](./platform-wrapper-and-bus.md) | `platform/ghrd/ip/ingrid_*`, `soc_system.qsys`, `build.py` | QSys wrapper, clock/reset domains, shared BRAM, bringup/mailbox/UART/CLINT |
 

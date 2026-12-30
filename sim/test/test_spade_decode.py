@@ -881,3 +881,79 @@ async def zihintntl_zicbop_and_zihintpause_decode_contract(dut):
         "branch_op": ref.BRANCH_OP["None"],
         "system_op": ref.SYSTEM_OP["None"],
     })
+
+
+@cocotb.test()
+async def zimop_decodes_all_40_ops_and_rejects_other_system_f3_100(dut):
+    """Exhaustively verify all 4096 imm12 patterns in SYSTEM funct3=100 (Zimop v1.0)."""
+    if not hasattr(dut, "bitmanip_op") or not hasattr(dut, "atomic_op"):
+        return  # archive_spade_sv_decode_dut predates Zimop
+    neutral = _illegal_expected() | {"bitmanip_op": 0, "atomic_op": 0}
+
+    # Directed checks for all 32 MOP.R.n across varied (rd, rs1).
+    for n in range(ref.ZIMOP_MOP_R_COUNT):
+        for rd, rs1 in ((0, 0), (5, 6), (31, 17)):
+            raw = ref.encode_mop_r(n, rd, rs1)
+            await _check(dut, f"mop.r.{n} x{rd},x{rs1}", raw, {
+                "kind": ref.KIND["Alu"],
+                "alu_op": ref.ALU_OP["ADD"],
+                "alu_a": ref.ALU_A["RS1"],
+                "alu_b": ref.ALU_B["IMM"],
+                "immediate": 0,
+                "uses_rs1": 1,
+                "uses_rs2": 0,
+                "writes_rd": 1,
+                "rd": rd,
+                "rs1": rs1,
+                "system_op": ref.SYSTEM_OP["None"],
+                "csr_address": 0,
+                "bitmanip_op": 0,
+                "atomic_op": 0,
+            })
+
+    # Directed checks for all 8 MOP.RR.n across varied (rd, rs1, rs2).
+    for n in range(ref.ZIMOP_MOP_RR_COUNT):
+        for rd, rs1, rs2 in ((0, 0, 0), (5, 6, 7), (31, 19, 28)):
+            raw = ref.encode_mop_rr(n, rd, rs1, rs2)
+            await _check(dut, f"mop.rr.{n} x{rd},x{rs1},x{rs2}", raw, {
+                "kind": ref.KIND["Alu"],
+                "alu_op": ref.ALU_OP["ADD"],
+                "alu_a": ref.ALU_A["RS1"],
+                "alu_b": ref.ALU_B["IMM"],
+                "immediate": 0,
+                "uses_rs1": 1,
+                "uses_rs2": 1,
+                "writes_rd": 1,
+                "rd": rd,
+                "rs1": rs1,
+                "rs2": rs2,
+                "system_op": ref.SYSTEM_OP["None"],
+                "csr_address": 0,
+                "bitmanip_op": 0,
+                "atomic_op": 0,
+            })
+
+    # Exhaustive sweep over all 4096 imm12 patterns for SYSTEM funct3=100:
+    # exactly 32 MOP.R + 256 MOP.RR = 288 legal, all remaining 3808 Illegal!
+    legal_count = 0
+    for imm12 in range(4096):
+        raw = (imm12 << 20) | (6 << 15) | (0b100 << 12) | (5 << 7) | 0x73
+        is_r = (imm12 & 0xB3C) == 0x81C
+        is_rr = ((imm12 >> 5) & 0x59) == 0x41
+        if is_r or is_rr:
+            legal_count += 1
+            await _check(dut, f"zimop imm12={imm12:#05x}", raw, {
+                "kind": ref.KIND["Alu"],
+                "alu_op": ref.ALU_OP["ADD"],
+                "alu_a": ref.ALU_A["RS1"],
+                "alu_b": ref.ALU_B["IMM"],
+                "immediate": 0,
+                "uses_rs1": 1,
+                "uses_rs2": int(is_rr),
+                "writes_rd": 1,
+                "system_op": ref.SYSTEM_OP["None"],
+                "csr_address": 0,
+            })
+        else:
+            await _check(dut, f"illegal system f3=4 imm12={imm12:#05x}", raw, neutral)
+    assert legal_count == 32 + 256

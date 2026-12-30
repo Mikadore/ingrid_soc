@@ -338,6 +338,18 @@ records**. For current behavior, always consult the living docs under
   `Zcb` compressed instructions (`c.lbu`, `c.lhu`, `c.lh`, `c.sb`, `c.sh`,
   `c.mul`, `c.zext.b`, `c.sext.b`, `c.zext.h`, `c.sext.h`, `c.zext.w` →
   `ADD.UW` via `Zba`, `c.not`) inside `src/decompress.spade`.
+- **`Zimop` v1.0, `Zcmop` v1.0 & hardwired-zero `Zihpm` v0 (`src/`):**
+  Added 32-bit `Zimop` (`MOP.R.0..31` and `MOP.RR.0..7` in `SYSTEM`
+  `funct3 = 100`, writing `0` to `rd` in M/S/U via the ALU ADD path while
+  keeping all other `SYSTEM` `funct3 = 100` encodings illegal), 16-bit `Zcmop`
+  (`C.MOP.{1,3,5,7,9,11,13,15}` = `0x6081..0x6781` expanding to canonical NOP
+  `addi x0, x0, 0` without modifying `x{n}`, while keeping `C.LUI x0, 0`,
+  `C.ADDI16SP 0`, even `rd`, and `rd >= 16` `imm6 = 0` illegal), and
+  hardwired-zero `Zihpm` v0 (`mhpmevent3..31`, `mhpmcounter3..31`, and
+  `hpmcounter3..31` explicitly mapped to hardwired `0` with `mcounteren[31:3]`/
+  `scounteren[31:3]`/`mcountinhibit[31:3]` kept WARL-0 per the RISC-V
+  Privileged Spec, plus the hardware-grounded
+  [Future Real Performance Counters Roadmap](../core-overview/csr-and-traps.md#7-future-real-performance-counters-roadmap)).
 
 ---
 

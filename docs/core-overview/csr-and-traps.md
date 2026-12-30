@@ -8,12 +8,13 @@ privilege 0)**, resetting into M-mode with `medeleg = mideleg = 0` and all PMP
 entries `OFF`. `SFENCE.VMA` is not implemented and traps as Illegal Instruction
 (cause 2). CSR storage, WARL masking, Zicsr read/write logic, `Zicntr` base
 counters (`mcycle`, `minstret`, `mcounteren`, `scounteren`, `mcountinhibit`,
-`cycle`, `time`, `instret`), current-privilege tracking, interrupt
-enable/delegation/priority encoding, trap-vector calculation (`mtvec`/`stvec`),
-and `MRET`/`SRET` privilege restoration live in `ingrid_machine_csr`
-(`src/csr.spade`). The shared 30-bit PMP matcher lives in `src/pmp.spade`;
-`src/main.spade` drives per-state trap detection, pre-bus PMP checks
-(`FetchRequest` and `DataRequest`), and PC redirection.
+`cycle`, `time`, `instret`), `Zihpm` hardwired-zero v0 HPM CSRs
+(`mhpmevent3..31`, `mhpmcounter3..31`, `hpmcounter3..31`), current-privilege
+tracking, interrupt enable/delegation/priority encoding, trap-vector
+calculation (`mtvec`/`stvec`), and `MRET`/`SRET` privilege restoration live in
+`ingrid_machine_csr` (`src/csr.spade`). The shared 30-bit PMP matcher lives in
+`src/pmp.spade`; `src/main.spade` drives per-state trap detection, pre-bus PMP
+checks (`FetchRequest` and `DataRequest`), and PC redirection.
 
 M-mode-only firmware remains backward-compatible: reset privilege is M and
 reset PMP entries are all `OFF`, so unmatched accesses are allowed in M-mode.
@@ -26,16 +27,16 @@ delegation CSRs, counter-enable CSRs, and `mstatus.MPP`. See
 
 ## 1. Implemented CSRs (`src/csr.spade`, `src/pmp.spade`)
 
-The core implements **44 CSRs**: 14 machine trap/ISA/delegation/counter-control/envcfg
-CSRs, 11 supervisor CSRs (`satp=Bare`), 5 read-only Machine Information CSRs
-(`0xF11`–`0xF15`), 9 PMP CSRs (`pmpcfg0`, `pmpaddr0..7`), and 5 `Zicntr` base
-counter CSRs (`mcycle`, `minstret`, `cycle`, `time`, `instret`; note
-`mcounteren`/`scounteren`/`mcountinhibit` and `menvcfg`/`senvcfg` are counted in
-the M/S control rows).
-Any other 12-bit CSR address — including `Zihpm` (`mhpmcounter3..31`,
-`hpmcounter3..31`), RV32 `*h` high-half counters (`0xB80..0xB9F`,
-`0xC80..0xC9F`), and `pmpcfg1..3` — is unsupported and traps with Illegal
-Instruction (cause 2).
+The core implements **131 CSRs**: 14 machine trap/ISA/delegation/counter-control/envcfg
+CSRs, 11 supervisor CSRs (`satp=Bare` + `senvcfg`), 5 read-only Machine
+Information CSRs (`0xF11`–`0xF15`), 9 PMP CSRs (`pmpcfg0`, `pmpaddr0..7`), 5
+`Zicntr` base counter CSRs (`mcycle`, `minstret`, `cycle`, `time`, `instret`;
+note `mcounteren`/`scounteren`/`mcountinhibit` and `menvcfg`/`senvcfg` are
+counted in the M/S control rows), and **87 hardwired-zero `Zihpm` v0 CSRs**
+(`mhpmevent3..31`, `mhpmcounter3..31`, `hpmcounter3..31`). Any other 12-bit CSR
+address — including adjacent gaps (`0x321`, `0x322`, `0xB01`, `0xB20`, `0xC20`),
+RV32 `*h` high-half counters (`0xB80..0xB9F`, `0xC80..0xC9F`), and `pmpcfg1..3`
+— is unsupported and traps with Illegal Instruction (cause 2).
 
 ### Machine Trap, ISA, Delegation & Counter-Control CSRs (MRW)
 
@@ -47,9 +48,9 @@ Instruction (cause 2).
 | `0x303` | `mideleg` | `0x0000_0000_0000_0000` | Interrupt delegation bits `{9, 5, 1}` (`SEIP`, `STIP`, `SSIP`); M-mode IRQs never delegatable. | `val & 0x0222` |
 | `0x304` | `mie` | `0x0000_0000_0000_0000` | `MEIE[11]`, `SEIE[9]`, `MTIE[7]`, `STIE[5]`, `MSIE[3]`, `SSIE[1]` RW; others RAZ/WI. | `val & 0x0AAA` |
 | `0x305` | `mtvec` | `0x0000_0000_0000_0000` | `BASE[63:2]` RW; `MODE[1:0]` WARL: `0` = direct, `1` = vectored. | `(val & ~3) \| ((val & 3) == 1 ? 1 : 0)` |
-| `0x306` | `mcounteren` | `0x0000_0000_0000_0000` | Enables S-mode reads of URO counters: `IR[2]` (`instret`), `TM[1]` (`time`), `CY[0]` (`cycle`). | `val & 0x7` (HPM bits RAZ/WI) |
+| `0x306` | `mcounteren` | `0x0000_0000_0000_0000` | Enables S-mode reads of URO counters: `IR[2]` (`instret`), `TM[1]` (`time`), `CY[0]` (`cycle`). Bits `[31:3]` (`HPM3..31`) are WARL-0 because all 29 HPM counters are hardwired `0`. | `val & 0x7` (HPM bits RAZ/WI per Priv Spec) |
 | `0x30A` | `menvcfg` | `0x0000_0000_0000_0000` | `Zicbom` environment config: `CBCFE[6]` (allow `cbo.clean`/`cbo.flush` in S/U), `CBIE[5:4]` (`00` illegal in S/U, `01` execute `cbo.inval` as flush, `11` execute as inval). `CBZE[7]` and all other bits hardwired `0` (no `Zicboz`). | `CBIE` legalizes reserved `10 -> 00`; `CBCFE[6]` RW; all other bits `0` |
-| `0x320` | `mcountinhibit` | `0x0000_0000_0000_0000` | Inhibits `minstret` (`IR[2]`) and `mcycle` (`CY[0]`). Bit 1 (`TM`) is hardwired `0` (`time` is never inhibited). | `val & 0x5` |
+| `0x320` | `mcountinhibit` | `0x0000_0000_0000_0000` | Inhibits `minstret` (`IR[2]`) and `mcycle` (`CY[0]`). Bit 1 (`TM`) is hardwired `0` (`time` is never inhibited); bits `[31:3]` are WARL-0 for hardwired-zero HPM counters. | `val & 0x5` |
 | `0x340` | `mscratch` | `0x0000_0000_0000_0000` | Full 64-bit RW scratch register. | `val` |
 | `0x341` | `mepc` | `0x0000_0000_0000_0000` | Bits `[63:1]` RW; bit `0` hardwired `0` (IALIGN=16 for RV64C `Zca`). | `val & ~1` (`0xFFFF_FFFF_FFFF_FFFE`) |
 | `0x342` | `mcause` | `0x0000_0000_0000_0000` | Full 64-bit RW (bit 63 = interrupt flag; bits `[62:0]` = cause code). | `val` |
@@ -72,15 +73,29 @@ Instruction (cause 2).
 | `0x144` | `sip` | `0x0000_0000_0000_0000` | Restricted view of `mip & mideleg`; software writes update `SSIP` (bit 1) only when `mideleg[1]==1`. |
 | `0x180` | `satp` | `0x0000_0000_0000_0000` | **Hardwired `0` (`MODE = Bare`, no MMU).** All writes are legally ignored and read back `0`. |
 
-### `Zicntr` Base Counters (NO `Zihpm`, NO `mhpmcounter*`, NO RV32 `*h`)
+### `Zicntr` Base Counters & `Zihpm` Hardware Performance Monitor (Hardwired-Zero v0, NO RV32 `*h`)
+
+> [!NOTE]
+> **Honest Zero-Counter `Zihpm` v0:** All 29 `Zihpm` event selectors and
+> counters (`mhpmevent3..31`, `mhpmcounter3..31`, and `hpmcounter3..31`) are
+> currently **mapped to hardwired `0`** (zero live hardware event counters).
+> Per the RISC-V Privileged Specification, `mcounteren[31:3]`,
+> `scounteren[31:3]`, and `mcountinhibit[31:3]` stay **WARL-0** (read-only
+> zero), so M-mode firmware/SBI discovers `0` writable counters cleanly and S/U
+> reads of `hpmcounter3..31` trap Illegal Instruction (cause 2) while M-mode
+> reads return `0`. See [Section 7](#7-future-real-performance-counters-roadmap)
+> for concrete plans to wire real microarchitectural/cache/DDR3 counters later.
 
 | Address | Name | Privilege / Access | Behavior |
 |---:|---|---|---|
 | `0xB00` | `mcycle` | MRW | 64-bit cycle counter incrementing `+1` every core clock (including stalls and `WFI`) unless `mcountinhibit[0] == 1`. On a cycle where M-mode writes `mcycle`, the written value wins over automatic `+1` (Priv Spec §3.1.10). |
-| `0xB02` | `minstret` | MRW | 64-bit retired-instruction counter incrementing on one precise architectural `instret_retire` pulse per committed instruction (ALU/CSR/memory/MDU/`Zba`/`Zbb`/`Zbs`/`LR`/`SC`/`AMO`/`MRET`/`SRET`/completed `WFI`), never on exceptions or interrupt entry, never double-counted on stalls or multi-cycle `WFI`, inhibited when `mcountinhibit[2] == 1`. M-mode writes win over automatic `+1`. |
+| `0xB02` | `minstret` | MRW | 64-bit retired-instruction counter incrementing on one precise architectural `instret_retire` pulse per committed instruction (ALU/CSR/memory/MDU/`Zba`/`Zbb`/`Zbs`/`Zcb`/`Zifencei`/`Zicbom`/`Zimop`/`Zcmop`/`LR`/`SC`/`AMO`/`MRET`/`SRET`/completed `WFI`), never on exceptions or interrupt entry, never double-counted on stalls or multi-cycle `WFI`, inhibited when `mcountinhibit[2] == 1`. M-mode writes win over automatic `+1`. |
 | `0xC00` | `cycle` | URO (`csr[11:10]==11`) | Read-only alias of `mcycle`. Readable in M always, in S iff `mcounteren[0]==1`, in U iff `mcounteren[0] && scounteren[0]`; else Illegal (cause 2). Any write attempt traps Illegal (cause 2). |
 | `0xC01` | `time` | URO (`csr[11:10]==11`) | Read-only live view of `ingrid_clint` 64-bit `mtime_value` conduit (`core_pll`, 50 MHz default, never inhibited). Gated by `mcounteren[1]` (S) and `mcounteren[1] && scounteren[1]` (U). Any write attempt traps Illegal (cause 2). |
 | `0xC02` | `instret` | URO (`csr[11:10]==11`) | Read-only alias of `minstret`. Gated by `mcounteren[2]` (S) and `mcounteren[2] && scounteren[2]` (U). Any write attempt traps Illegal (cause 2). |
+| `0x323..0x33F` | `mhpmevent3..31` | MRW (`csr[9:8]==11`) | **Hardwired `0` (WARL=0):** M-mode reads return `0`, M-mode writes are legally ignored; S/U accesses trap Illegal Instruction (cause 2). Adjacent `0x321`/`0x322` stay Illegal. |
+| `0xB03..0xB1F` | `mhpmcounter3..31` | MRW (`csr[9:8]==11`) | **Hardwired `0` (WARL=0):** M-mode reads return `0`, M-mode writes are legally ignored; S/U accesses trap Illegal Instruction (cause 2). Adjacent `0xB01`/`0xB20` and RV32 `*h` (`0xB80..0xB9F`) stay Illegal. |
+| `0xC03..0xC1F` | `hpmcounter3..31` | URO (`csr[11:10]==11`) | **Hardwired `0` (RO):** M-mode pure reads return `0`. Any write attempt in M/S/U traps Illegal Instruction (cause 2). S/U reads trap Illegal Instruction (cause 2) because `mcounteren[31:3]` and `scounteren[31:3]` are WARL-0. Adjacent `0xC20` and RV32 `*h` (`0xC80..0xC9F`) stay Illegal. |
 
 ### Machine Information CSRs (Read-Only, MRO, `csr[11:10] == 2'b11`)
 
@@ -345,11 +360,73 @@ sequenceDiagram
   `Sv48`), page-table walker, or Linux kernel support on the soft core.
 - **PMP S/U non-isolation:** PMP applies identically to S-mode and U-mode
   (`!is_m_mode`), isolating M-mode from S/U rather than S from U.
-- **No `Zihpm` or RV32 `*h` counters:** `mhpmcounter3..31`, `hpmcounter3..31`,
-  and `0xB80..0xB9F` / `0xC80..0xC9F` trap Illegal (cause 2).
+- **Hardwired-zero `Zihpm` v0 & no RV32 `*h` counters:** `mhpmevent3..31`
+  (`0x323..0x33F`), `mhpmcounter3..31` (`0xB03..0xB1F`), and `hpmcounter3..31`
+  (`0xC03..0xC1F`) are implemented as **hardwired `0`** (zero live hardware
+  event counters today; `mcounteren[31:3]`, `scounteren[31:3]`, and
+  `mcountinhibit[31:3]` stay WARL-0). RV32 high-half counters (`0xB80..0xB9F`,
+  `0xC80..0xC9F`) remain unsupported and trap Illegal (cause 2).
 - **HPS master outside PMP:** PMP confines only the soft core's single
   Avalon-MM master; HPS accesses into shared BRAM and peripherals are outside
   PMP scope.
+
+---
+
+## 7. Future Real Performance Counters Roadmap
+
+The current `Zihpm` v0 baseline provides architectural CSR compliance at zero
+flip-flop and zero 50 MHz timing cost by mapping all 29 counters/events to
+hardwired `0`. Wiring up **real hardware performance counters** is a high-value
+next step for profiling Ingrid's 16 KiB L1 cache, Cyclone V DDR3 bandwidth, and
+S-mode kernel workloads without perturbing runtime with software instrumentation.
+
+### Candidate Event IDs Mapped to Existing RTL Signals
+
+All of the events below already exist as clean single-cycle pulses or state
+indicators in the current RTL and require no architectural redesign:
+
+| Event Group | Candidate Events | Existing RTL Source Signals |
+|---|---|---|
+| **L1 Cache (`ingrid_cache_l1_v0`)** (`src/cache_l1_v0.spade`) | Read hits, read misses, write hits, write misses, 32-byte line refills, full/line invalidations (`INVAL_ALL` / future `cbo.*`) | `do_read_hit`, `is_lookup && !req_is_write && !cache_hit`, `do_write_hit`, `is_lookup && req_is_write && !cache_hit`, `ddr_read_arrived`, `is_inval_ack` (rising edge) |
+| **DDR3 & SDRAM Wrapper** (`ingrid_spade_core_wrapper.sv`) | `f2h_sdram0` command `waitrequest` stall cycles, DDR3 read-response latency cycles, Cyclone V `dirty_bank_mask` drain-barrier cycles, low-bus ordering barrier cycles | `(avm_ddr_read \|\| avm_ddr_write) && avm_ddr_waitrequest`, `cache_busy` in `WaitRead`, `shim_state` in `C_DDR_DRAIN_CACHE..C_DDR_BANK_WAIT`, `C_BARRIER_ISSUE..C_BARRIER_WAIT` |
+| **Core Fetch & Data Cycles** (`src/main.spade`) | Instruction-fetch cycles (Beat-1 & Beat-2 straddlers), data-bus wait cycles, 2-beat straddling fetches | `fetching \|\| awaiting_fetch \|\| fetching_hi \|\| awaiting_fetch_hi`, `requesting_data \|\| awaiting_data \|\| awaiting_amo_read \|\| requesting_amo_write \|\| awaiting_amo_write`, `beat1_needs_hi_beat` |
+| **Instruction Mix & Control Flow** (`src/main.spade`) | Branches taken vs. not taken, loads retired, stores retired, atomics (`LR`/`SC` pass/fail/`AMO`), MDU multiplies/divides retired, `Zbb` retires | `branch_taken_commit`, `branch_untaken_commit`, `load_commit`, `store_commit`, `lr_commit`/`sc_success_commit`/`sc_fail_commit`/`amo_commit`, `mdu_commit && prepared.is_multiply` / `is_divide`, `bitmanip_commit` |
+| **Traps, IRQs & Sleep** (`src/main.spade`) | Synchronous exceptions taken, asynchronous interrupts taken, `WFI` sleep cycles | `trap_commit && !trap_cause_r[63]`, `trap_commit && trap_cause_r[63]`, `waiting` (`CoreState::Wait`) |
+
+### Cyclone V 50 MHz Hardware Cost & Timing Trade-Offs
+
+- **4 vs. 8 live 64-bit counters:** Each live counter requires a 64-bit
+  accumulator (`mhpmcounterN`, 64 FFs + 64-bit `+1` carry chain), an event
+  selector (`mhpmeventN`, ~5–6 FFs for 32–64 event IDs), and an arm on
+  `ingrid_machine_csr`'s 64-bit `selected_read` mux. Starting with **4 live
+  counters (`mhpmcounter3..6`, ~280 FFs, leaving `7..31` hardwired `0`)** keeps
+  ALM usage low (~1% of `5CSEBA6U23I7`) and preserves the current `+0.8 ns`
+  Slow-100 °C 50 MHz setup margin. Scaling to **8 live counters
+  (`mhpmcounter3..10`, ~560 FFs)** widens `selected_read` and warrants a
+  pre-grouped CSR read sub-mux for the HPM bank so `Compute` does not regress
+  on Slow-100 °C timing.
+- **Registered event pulses (critical-path isolation):** Every event pulse from
+  `ingrid_spade_core`, `ingrid_cache_l1_v0`, and `ingrid_spade_core_wrapper`
+  must pass through a **1-cycle pipeline register (`hpm_ev_r[E-1:0]`)** before
+  feeding the per-counter event muxes and 64-bit incrementers. That completely
+  decouples HPM logic from `state -> PMP -> regfile`, `Lookup -> hit/miss`, and
+  `avm_ddr_waitrequest`, at the negligible cost of 1 cycle of counter skew
+  relative to `mcycle`/`minstret` (explicitly permitted by the RISC-V spec).
+- **Selective `mcountinhibit` / `mcounteren` / `scounteren` expansion:** Only
+  the `k` implemented bits (`[3+k-1:3]`, e.g., `[6:3]` for 4 counters) need
+  storage in `mcountinhibit`, `mcounteren`, and `scounteren` (remaining bits
+  stay WARL-0). Checking `uro_counter_allowed` across 3 + 4 = 7 bits avoids a
+  32-bit dynamic shifter on `csr_illegal` while allowing M-mode to freeze or
+  delegate individual live HPM counters to S/U-mode cleanly.
+- **`Sscofpmf` overflow IRQ & SBI PMU (`perf`) path:** Adding a 1-bit overflow
+  latch on bit-63 wrap (`mhpmeventN.OF[63]`, `MINH[62]`/`SINH[61]`/`UINH[60]`
+  privilege filters), read-only `scountovf` (`0xDA0`), and local counter
+  overflow interrupt (`LCOFI`, cause `13`, `mip[13]`/`mie[13]`/`mideleg[13]`)
+  unlocks sampling profilers. Pairing that with an M-monitor **SBI PMU**
+  extension (`sbi_pmu_num_counters`, `sbi_pmu_counter_get_info`,
+  `sbi_pmu_counter_config_matching`, `sbi_pmu_counter_start`/`stop`) lets the
+  Zig S-mode kernel (and any future MMU/Linux `perf` stack) configure, read,
+  and sample hardware counters through the standard RISC-V SBI interface.
 
 ---
 

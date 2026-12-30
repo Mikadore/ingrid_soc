@@ -156,6 +156,18 @@ class TestIngridIsaWhitelist:
             (0xC0002573, "csrrs"),
             (0xC0102573, "csrrs"),
             (0xC0202573, "csrrs"),
+            # Zihpm hardwired-zero CSRs (`mhpmevent3/31`, `mhpmcounter3/31`, `hpmcounter3/31`).
+            (0x32302573, "csrrs"),
+            (0x33F02573, "csrrs"),
+            (0xB0302573, "csrrs"),
+            (0xB1F02573, "csrrs"),
+            (0xC0302573, "csrrs"),
+            (0xC1F02573, "csrrs"),
+            # Zimop (`mop.r.0`, `mop.r.31`, `mop.rr.0`, `mop.rr.7`).
+            (0x81C342F3, "mop.r.0"),
+            (0xCDF342F3, "mop.r.31"),
+            (0x827342F3, "mop.rr.0"),
+            (0xCE7342F3, "mop.rr.7"),
         ],
     )
     def test_supported_rv64i_and_documented_system_ops(
@@ -184,11 +196,20 @@ class TestIngridIsaWhitelist:
             0x0025208F,
             # SFENCE.VMA is explicitly rejected on satp=Bare (no MMU).
             0x12000073,
-            # Zihpm / mhpmcounter3 / hpmcounter3 / RV32 *h counters are rejected.
-            (0xB03 << 20) | (2 << 12) | (10 << 7) | 0x73,
-            (0xC03 << 20) | (2 << 12) | (10 << 7) | 0x73,
+            # Non-Zimop SYSTEM funct3=100 encodings stay rejected.
+            0x01C342F3,
+            0x818342F3,
+            0xA1C342F3,
+            # Adjacent HPM gaps & RV32 *h high-half counters are rejected.
+            (0x321 << 20) | (2 << 12) | (10 << 7) | 0x73,
+            (0x322 << 20) | (2 << 12) | (10 << 7) | 0x73,
+            (0xB01 << 20) | (2 << 12) | (10 << 7) | 0x73,
+            (0xB20 << 20) | (2 << 12) | (10 << 7) | 0x73,
+            (0xC20 << 20) | (2 << 12) | (10 << 7) | 0x73,
             (0xB80 << 20) | (2 << 12) | (10 << 7) | 0x73,
+            (0xB83 << 20) | (2 << 12) | (10 << 7) | 0x73,
             (0xC80 << 20) | (2 << 12) | (10 << 7) | 0x73,
+            (0xC83 << 20) | (2 << 12) | (10 << 7) | 0x73,
             # CSR address outside the implemented machine/supervisor CSRs.
             (0x7C0 << 20) | (2 << 12) | (1 << 7) | 0x73,
         ],
@@ -931,9 +952,9 @@ class TestStandaloneZigKernel:
             audit_elf(bad_mret, platform, kind="kernel", isa="rv64im")
 
         # M-mode CSR (`csrr a0, mstatus`), M-only `menvcfg` (`0x30A`), and M-only
-        # Zicntr CSR (`mcycle`, `mcounteren`, `mcountinhibit`, `minstret`) in
-        # regular `.text.entry` are rejected.
-        for bad_csr in (0x300, 0x306, 0x30A, 0x320, 0xB00, 0xB02):
+        # Zicntr/Zihpm CSRs (`mcycle`, `mcounteren`, `mcountinhibit`, `minstret`,
+        # `mhpmevent3`, `mhpmcounter3`) in regular `.text.entry` are rejected.
+        for bad_csr in (0x300, 0x306, 0x30A, 0x320, 0x323, 0xB00, 0xB02, 0xB03):
             bad_mcsr = tmp_path / f"smode_bad_mcsr_{bad_csr:x}.elf"
             bad_mcsr.write_bytes(
                 _build_synthetic_ddr_payload_elf(
@@ -944,16 +965,17 @@ class TestStandaloneZigKernel:
             with pytest.raises(ValueError, match="M-mode CSR"):
                 audit_elf(bad_mcsr, platform, kind="kernel", isa="rv64im")
 
-        # Writing read-only URO `cycle` (`0xC00`) in S-mode is rejected.
-        bad_ro = tmp_path / "smode_bad_ro_cycle.elf"
-        bad_ro.write_bytes(
-            _build_synthetic_ddr_payload_elf(
-                insns=((0xC00 << 20) | (10 << 15) | (1 << 12) | (10 << 7) | 0x73,),
-                extra_symbols=kernel_syms,
+        # Writing read-only URO `cycle` (`0xC00`) or `hpmcounter3` (`0xC03`) in S-mode is rejected.
+        for bad_ro_csr in (0xC00, 0xC03):
+            bad_ro = tmp_path / f"smode_bad_ro_{bad_ro_csr:x}.elf"
+            bad_ro.write_bytes(
+                _build_synthetic_ddr_payload_elf(
+                    insns=((bad_ro_csr << 20) | (10 << 15) | (1 << 12) | (10 << 7) | 0x73,),
+                    extra_symbols=kernel_syms,
+                )
             )
-        )
-        with pytest.raises(ValueError, match="read-only CSR"):
-            audit_elf(bad_ro, platform, kind="kernel", isa="rv64im")
+            with pytest.raises(ValueError, match="read-only CSR"):
+                audit_elf(bad_ro, platform, kind="kernel", isa="rv64im")
 
         # Reading URO `cycle`/`time`/`instret` and SRW `scounteren`/`senvcfg` + `cbo.*` passes in S-mode.
         ok_zicntr = tmp_path / "smode_ok_zicntr.elf"
@@ -1076,6 +1098,14 @@ class TestStep2IsaExtensionsAudit:
             (0x4505, "c.li"),
             (0x6505, "c.lui"),
             (0x6141, "c.addi16sp"),
+            (0x6081, "c.mop.1"),
+            (0x6181, "c.mop.3"),
+            (0x6281, "c.mop.5"),
+            (0x6381, "c.mop.7"),
+            (0x6481, "c.mop.9"),
+            (0x6581, "c.mop.11"),
+            (0x6681, "c.mop.13"),
+            (0x6781, "c.mop.15"),
             (0x0048, "c.addi4spn"),
             (0x4108, "c.lw"),
             (0x6108, "c.ld"),
@@ -1131,8 +1161,11 @@ class TestStep2IsaExtensionsAudit:
             0x2108,  # C.FLD (FP rejected)
             0xA108,  # C.FSD (FP rejected)
             0x2005,  # Reserved C.ADDIW rd=0
-            0x6501,  # Reserved C.LUI nzimm=0
+            0x6001,  # Reserved C.LUI x0, nzimm=0
+            0x6501,  # Reserved C.LUI even rd=10, nzimm=0
             0x6101,  # Reserved C.ADDI16SP nzimm=0
+            0x6881,  # Reserved rd=17 >= 16, nzimm=0 (not Zcmop)
+            0x6F81,  # Reserved rd=31 >= 16, nzimm=0 (not Zcmop)
             0x8C40,  # Reserved Zcb Q0 f3=4 sub=3 b6=1
             0x9000,  # Reserved Zcb Q0 f3=4 sub=4
             0x9C79,  # Reserved Zcb Q1 unary sub3=6

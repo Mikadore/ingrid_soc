@@ -1,5 +1,6 @@
 // Machine- and Supervisor-mode CSR storage and trap/MRET/SRET bookkeeping
-// (RV64IMACSU + Zicntr + Zbb, single-hart Bare S-mode without MMU).
+// (RV64IMACSU + Zicntr + Zihpm[hardwired-zero v0] + Zbb + Zimop + Zcmop,
+// single-hart Bare S-mode without MMU).
 //
 // 50 MHz timing-closure support:
 //   - Pre-registers 8x30-bit PMP NAPOT high masks (`pmp_hm0_r..pmp_hm7_r`) on
@@ -239,6 +240,19 @@ pub entity ingrid_machine_csr(
         _ => false,
     };
 
+    // Zihpm (hardwired-zero v0): 29 HPM counters & event selectors mapped to 0.
+    //   - mhpmevent3..31   (0x323..0x33F, MRW): RAZ/WI in M, traps in S/U.
+    //   - mhpmcounter3..31 (0xB03..0xB1F, MRW): RAZ/WI in M, traps in S/U.
+    //   - hpmcounter3..31  (0xC03..0xC1F, URO): writes always trap; M-mode reads
+    //     return 0; S/U reads trap because mcounteren[31:3] & scounteren[31:3]
+    //     stay WARL-0 (per RISC-V Priv Spec for hardwired-zero HPM counters).
+    let csr_hi7: uint<7> = trunc(csr_address >> 5);
+    let csr_lo5: uint<5> = trunc(csr_address);
+    let is_hpm_index = csr_lo5 >= 3u5;
+    let is_mhpmevent = csr_hi7 == 0b0011001u7 && is_hpm_index;
+    let is_mhpmcounter = csr_hi7 == 0b1011000u7 && is_hpm_index;
+    let is_hpmcounter = csr_hi7 == 0b1100000u7 && is_hpm_index;
+
     let address_supported = csr_address == 0x100u12
         || csr_address == 0x104u12
         || csr_address == 0x105u12
@@ -282,7 +296,10 @@ pub entity ingrid_machine_csr(
         || csr_address == 0xF12u12
         || csr_address == 0xF13u12
         || csr_address == 0xF14u12
-        || csr_address == 0xF15u12;
+        || csr_address == 0xF15u12
+        || is_mhpmevent
+        || is_mhpmcounter
+        || is_hpmcounter;
 
     let selected_read: uint<64> = match csr_address {
         0x100 => sstatus_value,
@@ -356,7 +373,7 @@ pub entity ingrid_machine_csr(
         0xC02 => 0x4u64,
         _ => 0u64,
     };
-    let is_uro_counter = uro_counter_mask != 0u64;
+    let is_uro_counter = uro_counter_mask != 0u64 || is_hpmcounter;
     let uro_counter_allowed = if is_m_mode {
         true
     } else if is_s_mode {

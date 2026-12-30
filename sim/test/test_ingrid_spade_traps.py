@@ -246,7 +246,7 @@ async def illegal_encodings_trap_with_zero_extended_instruction_mtval(dut):
 
 @cocotb.test()
 async def unsupported_csr_addresses_and_zero_forms_trap_illegal(dut):
-    addresses = (0x000, 0x181, 0x323, 0x345, 0xB03, 0xC03, 0xC80, 0xF10, 0xF16, 0xFFF)
+    addresses = (0x000, 0x181, 0x321, 0x345, 0xB01, 0xB20, 0xC20, 0xC80, 0xF10, 0xF16, 0xFFF)
 
     def forms(csr: int) -> list[tuple[int, str]]:
         return [
@@ -290,7 +290,7 @@ async def unsupported_csr_addresses_and_zero_forms_trap_illegal(dut):
 
 @cocotb.test()
 async def csr_illegal_overrides_next_pc_fault(dut):
-    top_word = csrrs(10, 0xB03, 0)          # unsupported CSR address (mhpmcounter3)
+    top_word = csrrs(10, 0xB01, 0)          # unsupported CSR address (reserved 0xB01)
     words = mtvec_setup_words(TRAP_HANDLER_ADDR) + [
         addi(0x5A, 0, 5),
         csrrw(0, CSR_MSCRATCH, 5),
