@@ -119,6 +119,61 @@ fn extract_lane(line: uint<256>, lane: uint<2>) -> uint<64> {
     }
 }
 
+fn addr_tag(addr: uint<26>) -> uint<12> {
+    trunc(addr >> 14)
+}
+
+fn addr_index(addr: uint<26>) -> uint<9> {
+    trunc(addr >> 5)
+}
+
+fn addr_lane(addr: uint<26>) -> uint<2> {
+    trunc(addr >> 3)
+}
+
+fn make_line_addr(tag: uint<12>, index: uint<9>) -> uint<26> {
+    let line_id: uint<21> = concat(tag, index);
+    concat(line_id, 0u5)
+}
+
+fn unpack_line(line: uint<256>) -> (uint<64>, uint<64>, uint<64>, uint<64>) {
+    let lo: uint<128> = trunc(line);
+    let hi: uint<128> = trunc(line >> 128);
+    let w0: uint<64> = trunc(lo);
+    let w1: uint<64> = trunc(lo >> 64);
+    let w2: uint<64> = trunc(hi);
+    let w3: uint<64> = trunc(hi >> 64);
+    (w0, w1, w2, w3)
+}
+
+fn select_lane(
+    w0: uint<64>,
+    w1: uint<64>,
+    w2: uint<64>,
+    w3: uint<64>,
+    lane: uint<2>,
+) -> uint<64> {
+    match lane {
+        0u2 => w0,
+        1u2 => w1,
+        2u2 => w2,
+        _ => w3,
+    }
+}
+
+fn merge_u64(old: uint<64>, new: uint<64>, be: uint<8>) -> uint<64> {
+    let mask: uint<64> =
+        (if (be & 0x01u8) != 0u8 { 0x00000000000000FFu64 } else { 0u64 })
+        | (if (be & 0x02u8) != 0u8 { 0x000000000000FF00u64 } else { 0u64 })
+        | (if (be & 0x04u8) != 0u8 { 0x0000000000FF0000u64 } else { 0u64 })
+        | (if (be & 0x08u8) != 0u8 { 0x00000000FF000000u64 } else { 0u64 })
+        | (if (be & 0x10u8) != 0u8 { 0x000000FF00000000u64 } else { 0u64 })
+        | (if (be & 0x20u8) != 0u8 { 0x0000FF0000000000u64 } else { 0u64 })
+        | (if (be & 0x40u8) != 0u8 { 0x00FF000000000000u64 } else { 0u64 })
+        | (if (be & 0x80u8) != 0u8 { 0xFF00000000000000u64 } else { 0u64 });
+    (old & (mask ^ 0xFFFFFFFFFFFFFFFFu64)) | (new & mask)
+}
+
 #[no_mangle(all)]
 entity ingrid_cache_seam(
     clk: clock,
