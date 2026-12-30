@@ -81,6 +81,6 @@ ssh de10nano 'sudo /tmp/ingrid-hps core restart --auto-resume && sudo /tmp/ingri
 The baseline leaves clean, decoupled seams for independent follow-on tasks:
 
 1. **HPS Rust CLI IPC subcommands & Tokio daemon routing (`hps/cli/`):** expose the implemented `ingrid-hps` bidirectional IPC v2 transport (`protocol/ipc.rs`) and Tokio async driver (`async_ipc.rs`) as CLI commands and daemon services.
-2. **Richer kernel allocators:** layer a coalescing free-list or fixed-size object pool allocator on top of `handles.heap` (`FixedBufferAllocator`).
+2. **Physical-frame allocator (`kernel/src/frame_alloc.zig`):** implement the stubbed 4 KiB page-frame allocator over DDR3 (`platformDdrRange()`) against the host contract suite (`zig build test-frame-alloc`, `zig build check-frame-alloc-freestanding`); see [Physical-Frame Allocator Exercise](../docs/features/frame-allocator-exercise.md).
 3. **Interactive UART console / debug shell:** feed the ISR-driven `uart_rx_ring` into a line editor and command table (`mem`, `timers`, `uptime`, `ipc`, `panic-test`).
 4. **Protected U-mode task launch + PMP confinement:** build on the core's M/U privilege modes and 8-entry PMP (`pmpcfg0`/`pmpaddr0..7`) + `trap.setEcallHandler(...)` (cause 8) to launch isolated user code and dispatch syscalls.

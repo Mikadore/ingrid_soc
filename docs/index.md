@@ -48,6 +48,7 @@ typed **Python + Ninja** build system.
 - [HPS Boot Handoff](features/hps-boot-handoff.md) — Split BRAM/DDR3 boot layout, `ingrid_mailbox` doorbell, `WFI`, bootloader handoff, and HPS Rust API.
 - [Supervisor Mode (`satp=Bare`), Resident M-Monitor & M→S Event Queue](features/s-mode-and-monitor.md) — M/S/U delegation, no-MMU boundary, 8-entry PMP confinement, SBI `ECALL`s, and `m2s_events` (`USB_TX_DATA` / `UART_RX`).
 - [DDR3 Main Memory & Spade Cache Seam](features/ddr3-and-cache-seam.md) — `ingrid_cache_seam` interface contract, `f2h_sdram0` translation, Cyclone V bank ordering, `ingrid_cache_ctrl`, single-hart RV64A atomicity boundary, and future L1 cache exercise guide.
+- [Physical-Frame Allocator Exercise](features/frame-allocator-exercise.md) — Locked `kernel/src/frame_alloc.zig` public interface, stubbed post-acceptance exercise, and host-side contract test suite (`kernel/src/frame_alloc_test.zig`).
 - [Fabric UART & Combined IRQ](features/fabric-uart.md) — Non-16550 Avalon-MM UART, `clk_0`→`core_pll` IRQ CDC, and DE10-Nano header wiring.
 - [CLINT (`mtime` / `mtimecmp` / `msip`)](features/clint.md) — Machine timer and software interrupts.
 
