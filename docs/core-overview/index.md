@@ -17,13 +17,14 @@ Inside the DE10-Nano Platform Designer system (`platform/ghrd/soc_system.qsys`),
 - **Core PLL domain (`core_pll.outclk0`, 50 MHz default):** hosts `ingrid_spade_core`, the fabric UART (`ingrid_uart`), and the core-local interruptor (`ingrid_clint`), released by `core_reset_controller` once `clk_0.clk_reset` clears and `core_pll.locked` asserts. The target frequency is configured once via `PlatformMapConfig.core_clock_hz` in `build.py` (which patches `core_pll` during QSys staging, sets CLINT's tick rate, and derives the UART baud divisor); `core_pll` and the CDC boundaries stay in place so the core clock remains easily reconfigurable.
 
 ```mermaid
-flowchart LR
+flowchart TB
     subgraph CLK50["50 MHz clk_0 Domain (FPGA_CLK1_50)"]
-        HPS["hps_0 (ARM Cortex-A9) h2f_lw_axi_master"]
-        MMB["mm_bridge_0 (32-bit, base 0xFF20_0000)"]
-        BRINGUP["ingrid_bringup (0x7000, 32-bit)"]
-        MBOX["ingrid_mailbox (s1: 0x8000, s0: 64-bit)"]
-        BRAM["onchip_memory2_0 (128 KiB M10K, 64-bit dual-port)"]
+        direction LR
+        HPS["hps_0 (ARM Cortex-A9)<br/>h2f_lw_axi_master"]
+        MMB["mm_bridge_0<br/>32-bit · base 0xFF20_0000"]
+        BRINGUP["ingrid_bringup<br/>0x7000 · 32-bit"]
+        MBOX["ingrid_mailbox<br/>s1: 0x8000 · s0: 64-bit"]
+        BRAM["onchip_memory2_0<br/>128 KiB M10K · 64-bit dual-port"]
         HPS --> MMB
         MMB -->|"0x7000"| BRINGUP
         MMB -->|"0x8000"| MBOX
@@ -31,16 +32,18 @@ flowchart LR
     end
 
     subgraph CDC["Clock-Domain Crossings"]
-        AVM_CDC["QSys Avalon-MM Handshake Crosser (core_pll <-> clk_0)"]
-        IRQ_CDC["mailbox_irq_crosser (altera_irq_clock_crosser, clk_0 -> core_pll)"]
-        REL_CDC["Wrapper 2-FF Sync (core_release clk_0 -> core_pll)"]
-        STAT_CDC["Bringup 2-FF Sync + Capture (status core_pll -> clk_0)"]
+        direction LR
+        REL_CDC["Wrapper 2-FF Sync<br/>core_release (clk_0 -> core_pll)"]
+        STAT_CDC["Bringup 2-FF Sync + Capture<br/>status (core_pll -> clk_0)"]
+        IRQ_CDC["mailbox_irq_crosser<br/>altera_irq_clock_crosser (clk_0 -> core_pll)"]
+        AVM_CDC["QSys Avalon-MM<br/>Handshake Crosser (core_pll <-> clk_0)"]
     end
 
     subgraph CLKCORE["Core PLL Domain (core_pll.outclk0, 50 MHz default)"]
-        CORE["ingrid_spade_core_wrapper (ingrid_spade_core)"]
-        UART["ingrid_uart (0x20100, 64-bit, 8N1)"]
-        CLINT["ingrid_clint (0x20200, 64-bit, core_pll)"]
+        direction LR
+        CORE["ingrid_spade_core_wrapper<br/>(ingrid_spade_core)"]
+        UART["ingrid_uart<br/>0x20100 · 64-bit · 8N1"]
+        CLINT["ingrid_clint<br/>0x20200 · 64-bit · core_pll"]
         CORE -->|"avm 0x20100"| UART
         CORE -->|"avm 0x20200"| CLINT
         UART -->|"irq_external bit 1"| CORE
@@ -48,15 +51,15 @@ flowchart LR
         CLINT -->|"irq_timer conduit"| CORE
     end
 
-    CORE -->|"avm 0x00000 / 0x20000"| AVM_CDC
-    AVM_CDC -->|"s2 (0x00000)"| BRAM
-    AVM_CDC -->|"s0 (0x20000)"| MBOX
-    MBOX -->|"irq (PENDING level)"| IRQ_CDC
-    IRQ_CDC -->|"irq_external bit 0"| CORE
     BRINGUP -->|"core_release / restart handshake"| REL_CDC
     REL_CDC -->|"core_rst / periph_soft_rst"| CORE
     CORE -->|"status / drain_ack / reset_ack / stage_gray"| STAT_CDC
     STAT_CDC --> BRINGUP
+    MBOX -->|"irq (PENDING level)"| IRQ_CDC
+    IRQ_CDC -->|"irq_external bit 0"| CORE
+    CORE -->|"avm 0x00000 / 0x20000"| AVM_CDC
+    AVM_CDC -->|"s2 (0x00000)"| BRAM
+    AVM_CDC -->|"s0 (0x20000)"| MBOX
 ```
 
 ### Clock-Domain Crossing (CDC) Summary
@@ -79,15 +82,15 @@ The top-level entity `ingrid_spade_core` (`src/main.spade`) connects six sub-blo
 ```mermaid
 flowchart TD
     PC["pc (64-bit) + instruction (32-bit)"]
-    DEC["DecodedInstruction::decode (src/decode.spade)"]
-    RF["regfile (src/regfile.spade, 32x64, async dbg)"]
-    PREP["prepared: PreparedExec (registered in Execute)"]
-    ALU["ingrid_alu (src/alu.spade, combinational)"]
-    MUL["ingrid_multiplier (src/multiplier.spade, 1-cycle)"]
-    DIV["ingrid_divider (src/divider.spade, 64-step restoring)"]
-    CSR["ingrid_machine_csr (src/csr.spade, 8 M-mode CSRs)"]
-    MEM["ingrid_spade_memory (src/memory_unit.spade + avalon_mm.spade, Avalon-MM)"]
-    FSM["CoreState FSM (9 states, precise retirement)"]
+    DEC["DecodedInstruction::decode<br/>src/decode.spade"]
+    RF["regfile<br/>src/regfile.spade · 32x64 · async dbg"]
+    PREP["prepared: PreparedExec<br/>registered in Execute"]
+    ALU["ingrid_alu<br/>src/alu.spade · combinational"]
+    MUL["ingrid_multiplier<br/>src/multiplier.spade · 1-cycle"]
+    DIV["ingrid_divider<br/>src/divider.spade · 64-step restoring"]
+    CSR["ingrid_machine_csr<br/>src/csr.spade · 8 M-mode CSRs"]
+    MEM["ingrid_spade_memory<br/>src/memory_unit.spade + avalon_mm.spade · Avalon-MM"]
+    FSM["CoreState FSM<br/>9 states · precise retirement"]
 
     PC --> DEC
     DEC --> RF

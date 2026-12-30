@@ -48,11 +48,11 @@ The Swim-generated `build/spade.quartus.sv` is compiled ahead of `ingrid_spade_c
 
 ```mermaid
 flowchart LR
-    CLK50["clk_0 (50 MHz FPGA_CLK1_50)"]
-    RST50["clk_0.clk_reset (from hps_0.h2f_reset)"]
-    PLL["core_pll (altera_pll, 50 MHz default via build.py)"]
+    CLK50["clk_0<br/>50 MHz FPGA_CLK1_50"]
+    RST50["clk_0.clk_reset<br/>from hps_0.h2f_reset"]
+    PLL["core_pll (altera_pll)<br/>50 MHz default via build.py"]
     LOCK["core_pll_reset_from_locked_signal"]
-    CRST["core_reset_controller (SYNC_DEPTH=2, MIN_RST=3)"]
+    CRST["core_reset_controller<br/>SYNC_DEPTH=2 · MIN_RST=3"]
 
     CLK50 -->|"refclk"| PLL
     RST50 -->|"reset"| PLL
@@ -61,8 +61,8 @@ flowchart LR
     LOCK -->|"reset_in1"| CRST
     PLL -->|"outclk0 (core_clock_hz)"| CRST
 
-    CRST -->|"reset_out"| CORE["ingrid_spade_core, ingrid_uart, ingrid_clint, mailbox_irq_crosser.sender"]
-    RST50 -->|"50 MHz reset"| PERIPH50["mm_bridge_0, onchip_memory2_0, ingrid_bringup, ingrid_mailbox, mailbox_irq_crosser.receiver"]
+    CRST -->|"reset_out"| CORE["ingrid_spade_core<br/>ingrid_uart · ingrid_clint<br/>mailbox_irq_crosser.sender"]
+    RST50 -->|"50 MHz reset"| PERIPH50["mm_bridge_0 · onchip_memory2_0<br/>ingrid_bringup · ingrid_mailbox<br/>mailbox_irq_crosser.receiver"]
 ```
 
 ### SDC CDC Constraints (`platform/ghrd/DE10_NANO_SOC_GHRD.sdc`)

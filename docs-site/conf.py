@@ -29,8 +29,86 @@ myst_enable_extensions = [
 myst_heading_anchors = 4
 myst_fence_as_directive = ["mermaid"]
 
-# Use bundled client-side Mermaid rendering without external CDN surprises
-mermaid_version = "11.4.0"
+# Pinned client-side Mermaid rendering + custom light RTD-harmonized theme.
+# Interactive pan/zoom and fullscreen browsing are handled by
+# _static/mermaid-viewer.js instead of sphinxcontrib-mermaid's built-in modal.
+mermaid_version = "11.12.1"
+mermaid_light_theme = "base"
+mermaid_dark_theme = "base"
+mermaid_fullscreen = False
+mermaid_d3_zoom = False
+mermaid_height = "auto"
+mermaid_init_config = {
+    "startOnLoad": False,
+    "themeVariables": {
+        "fontFamily": '"Lato", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
+        "fontSize": "14px",
+        "background": "#ffffff",
+        "primaryColor": "#eaf4fc",
+        "primaryTextColor": "#1b2a38",
+        "primaryBorderColor": "#2980b9",
+        "secondaryColor": "#f1f5f9",
+        "secondaryTextColor": "#1e293b",
+        "secondaryBorderColor": "#64748b",
+        "tertiaryColor": "#f8fafc",
+        "tertiaryTextColor": "#1e293b",
+        "tertiaryBorderColor": "#94a3b8",
+        "clusterBkg": "#f8fafc",
+        "clusterBorder": "#94a3b8",
+        "titleColor": "#1b2a38",
+        "lineColor": "#475569",
+        "edgeLabelBackground": "#ffffff",
+        "nodeBorder": "#2980b9",
+        "mainBkg": "#eaf4fc",
+        "actorBkg": "#eaf4fc",
+        "actorBorder": "#2980b9",
+        "actorTextColor": "#1b2a38",
+        "actorLineColor": "#94a3b8",
+        "signalColor": "#334155",
+        "signalTextColor": "#1e293b",
+        "noteBkgColor": "#fef9e7",
+        "noteBorderColor": "#d4ac0d",
+        "noteTextColor": "#3d3105",
+        "labelBoxBkgColor": "#f1f5f9",
+        "labelBoxBorderColor": "#94a3b8",
+        "labelTextColor": "#1e293b",
+        "loopTextColor": "#1e293b",
+        "activationBorderColor": "#2980b9",
+        "activationBkgColor": "#d6eaf8",
+        "transitionColor": "#475569",
+        "transitionLabelColor": "#1e293b",
+        "stateLabelColor": "#1b2a38",
+        "stateBkg": "#eaf4fc",
+        "compositeBackground": "#f8fafc",
+        "compositeTitleBackground": "#e2e8f0",
+    },
+    "flowchart": {
+        "curve": "basis",
+        "padding": 14,
+        "nodeSpacing": 36,
+        "rankSpacing": 48,
+        "wrappingWidth": 240,
+        "useMaxWidth": True,
+    },
+    "state": {
+        "padding": 10,
+        "dividerMargin": 10,
+        "sizeUnit": 5,
+        "nodeSpacing": 36,
+        "rankSpacing": 44,
+        "useMaxWidth": True,
+    },
+    "sequence": {
+        "diagramMarginX": 24,
+        "diagramMarginY": 16,
+        "actorMargin": 48,
+        "boxMargin": 10,
+        "noteMargin": 12,
+        "messageMargin": 36,
+        "mirrorActors": True,
+        "useMaxWidth": True,
+    },
+}
 
 source_suffix = {
     ".md": "markdown",
@@ -65,10 +143,13 @@ suppress_warnings = [
 
 
 def setup(app) -> None:
-    """Register friendly Pygments lexers for Spade and GNU ld snippets."""
+    """Register Pygments lexers and load the interactive Mermaid viewer early."""
     from pygments.lexers.c_cpp import CLexer
     from pygments.lexers.rust import RustLexer
 
     app.add_lexer("spade", RustLexer)
     app.add_lexer("ld", CLexer)
+    # Load before sphinxcontrib-mermaid (priority 500) so data-theme="light"
+    # is set synchronously before Mermaid detects prefers-color-scheme.
+    app.add_js_file("mermaid-viewer.js", priority=100)
 

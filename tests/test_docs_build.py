@@ -58,3 +58,32 @@ class TestPureMarkdownDocs:
         mtime_before = stamp.stat().st_mtime_ns
         stage_docs(REPO_ROOT, NAV_PATH, out_dir, stamp_path=stamp)
         assert stamp.stat().st_mtime_ns == mtime_before
+
+    def test_mermaid_viewer_config_and_ninja_inputs(self) -> None:
+        """Sphinx Mermaid config pins light theme + custom pan/zoom viewer tracked by Ninja."""
+        conf_ns: dict[str, object] = {}
+        conf_path = REPO_ROOT / "docs-site" / "conf.py"
+        exec(compile(conf_path.read_text(encoding="utf-8"), str(conf_path), "exec"), conf_ns)
+
+        assert conf_ns["mermaid_light_theme"] == "base"
+        assert conf_ns["mermaid_dark_theme"] == "base"
+        assert conf_ns["mermaid_fullscreen"] is False
+        assert conf_ns["mermaid_d3_zoom"] is False
+        assert conf_ns["mermaid_height"] == "auto"
+
+        viewer_js = REPO_ROOT / "docs-site" / "_static" / "mermaid-viewer.js"
+        assert viewer_js.is_file()
+
+        from pybuild.config.project import load_project
+        from pybuild.ninja.graph import build_graph
+        from pybuild.tools import ToolInventory
+
+        project = load_project(REPO_ROOT)
+        inv = ToolInventory(root=project.root)
+        manifest, targets = build_graph(project, inv)
+        if targets["docs-html"].ready:
+            html_edges = [e for e in manifest.edges if e.rule == "SPHINX_BUILD"]
+            assert len(html_edges) == 1
+            implicit = {str(p) for p in html_edges[0].implicit}
+            assert "docs-site/_static/custom.css" in implicit
+            assert "docs-site/_static/mermaid-viewer.js" in implicit
