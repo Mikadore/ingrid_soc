@@ -54,6 +54,7 @@ module ingrid_svc_decode (
                         3'b101: begin valid_v = 1'b1; kind_v = KIND_DIVIDE; div_op_v = DIV_OP_DIVU; end
                         3'b110: begin valid_v = 1'b1; kind_v = KIND_DIVIDE; div_op_v = DIV_OP_REM; end
                         3'b111: begin valid_v = 1'b1; kind_v = KIND_DIVIDE; div_op_v = DIV_OP_REMU; end
+                        default: valid_v = 1'b0;
                     endcase
                 end else begin
                     priority case ({funct7, funct3})
@@ -67,6 +68,7 @@ module ingrid_svc_decode (
                         {7'b0100000, 3'b101}: begin valid_v = 1'b1; kind_v = KIND_ALU; alu_op_v = ALU_OP_SRA; end
                         {7'b0000000, 3'b110}: begin valid_v = 1'b1; kind_v = KIND_ALU; alu_op_v = ALU_OP_OR; end
                         {7'b0000000, 3'b111}: begin valid_v = 1'b1; kind_v = KIND_ALU; alu_op_v = ALU_OP_AND; end
+                        default: valid_v = 1'b0;
                     endcase
                 end
             end
@@ -79,6 +81,7 @@ module ingrid_svc_decode (
                         3'b101: begin valid_v = 1'b1; kind_v = KIND_DIVIDE; div_op_v = DIV_OP_DIVUW; end
                         3'b110: begin valid_v = 1'b1; kind_v = KIND_DIVIDE; div_op_v = DIV_OP_REMW; end
                         3'b111: begin valid_v = 1'b1; kind_v = KIND_DIVIDE; div_op_v = DIV_OP_REMUW; end
+                        default: valid_v = 1'b0;
                     endcase
                 end else begin
                     priority case ({funct7, funct3})
@@ -87,6 +90,7 @@ module ingrid_svc_decode (
                         {7'b0000000, 3'b001}: begin valid_v = 1'b1; kind_v = KIND_ALU; alu_op_v = ALU_OP_SLLW; end
                         {7'b0000000, 3'b101}: begin valid_v = 1'b1; kind_v = KIND_ALU; alu_op_v = ALU_OP_SRLW; end
                         {7'b0100000, 3'b101}: begin valid_v = 1'b1; kind_v = KIND_ALU; alu_op_v = ALU_OP_SRAW; end
+                        default: valid_v = 1'b0;
                     endcase
                 end
             end
@@ -110,15 +114,16 @@ module ingrid_svc_decode (
                         valid_v = 1'b1; kind_v = KIND_ALU; alu_op_v = ALU_OP_SRA;
                         imm_v = zext6(instr[25:20]);
                     end
+                    default: valid_v = 1'b0;
                 endcase
             end
 
-            7'b0011011: begin // OP-IMM-32 (RV64 word imm ops)
-                if (funct3 == 3'b000 && funct7 != 7'b0000001) begin
-                    // ADDW/SUBW match any funct7 except the M-space bit pattern
-                    // is handled separately by the M decode below.
-                    valid_v = 1'b1; kind_v = KIND_ALU;
-                    alu_op_v = (funct7 == 7'b0100000) ? ALU_OP_SUBW : ALU_OP_ADDW;
+            7'b0011011: begin // OP-IMM-32 (ADDIW + shifts; no SUBIW/M ops)
+                // Source decoder matches (funct3=000, any funct7) as ADDIW;
+                // slliw/srliw require funct7=0000000; sraiw funct7=0100000.
+                // OP-IMM-32 shift immediates are the zext low 5 bits.
+                if (funct3 == 3'b000) begin
+                    valid_v = 1'b1; kind_v = KIND_ALU; alu_op_v = ALU_OP_ADDW;
                     imm_v = imm_i(instr);
                 end else if (funct3 == 3'b001 && funct7 == 7'b0000000) begin
                     valid_v = 1'b1; kind_v = KIND_ALU; alu_op_v = ALU_OP_SLLW;
@@ -129,16 +134,6 @@ module ingrid_svc_decode (
                 end else if (funct3 == 3'b101 && funct7 == 7'b0100000) begin
                     valid_v = 1'b1; kind_v = KIND_ALU; alu_op_v = ALU_OP_SRAW;
                     imm_v = zext5(instr[24:20]);
-                end else if (funct7 == 7'b0000001 && funct3 == 3'b000) begin
-                    valid_v = 1'b1; kind_v = KIND_MULTIPLY; mul_op_v = MUL_OP_MULW;
-                end else if (funct7 == 7'b0000001 && funct3 == 3'b100) begin
-                    valid_v = 1'b1; kind_v = KIND_DIVIDE; div_op_v = DIV_OP_DIVW;
-                end else if (funct7 == 7'b0000001 && funct3 == 3'b101) begin
-                    valid_v = 1'b1; kind_v = KIND_DIVIDE; div_op_v = DIV_OP_DIVUW;
-                end else if (funct7 == 7'b0000001 && funct3 == 3'b110) begin
-                    valid_v = 1'b1; kind_v = KIND_DIVIDE; div_op_v = DIV_OP_REMW;
-                end else if (funct7 == 7'b0000001 && funct3 == 3'b111) begin
-                    valid_v = 1'b1; kind_v = KIND_DIVIDE; div_op_v = DIV_OP_REMUW;
                 end
             end
 
