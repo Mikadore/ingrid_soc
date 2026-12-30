@@ -1285,3 +1285,85 @@ class TestStep2IsaExtensionsAudit:
         assert _format_instruction(0x2BF11093, 0, allow_zbs=True) == "bseti\tra, sp, 63"
         assert _format_instruction(0x083100BB, 0, allow_zba=True) == "add.uw\tra, sp, gp"
         assert _format_instruction(0x483150B3, 0, allow_zbs=True) == "bext\tra, sp, gp"
+
+    @pytest.mark.parametrize(
+        ("word", "mnemonic"),
+        [
+            # Zihintntl 32-bit encodings (ADD x0, x0, x2..x5)
+            (0x00200033, "ntl.p1"),
+            (0x00300033, "ntl.pall"),
+            (0x00400033, "ntl.s1"),
+            (0x00500033, "ntl.all"),
+            # Zicbop prefetch.{i,r,w} with zero, positive, and negative 32B offsets
+            (0x0002E013, "prefetch.i"),  # prefetch.i 0(x5)
+            (0x0212E013, "prefetch.r"),  # prefetch.r 32(x5)
+            (0xFE32E013, "prefetch.w"),  # prefetch.w -32(x5)
+            (0x80006013, "prefetch.i"),  # prefetch.i -2048(x0)
+            (0x7E3FE013, "prefetch.w"),  # prefetch.w 2016(x31)
+            # Zihintpause exact PAUSE encoding vs ordinary FENCE encodings
+            (0x0100000F, "pause"),
+            (0x0000000F, "fence"),
+            (0x0330000F, "fence"),
+            (0x8330000F, "fence"),
+            (0x0110000F, "fence"),
+        ],
+    )
+    def test_zihintntl_zicbop_zihintpause_32bit_accepted(
+        self, word: int, mnemonic: str
+    ) -> None:
+        assert decode_instruction(word) == mnemonic
+
+    @pytest.mark.parametrize(
+        ("half", "mnemonic"),
+        [
+            (0x900A, "c.ntl.p1"),
+            (0x900E, "c.ntl.pall"),
+            (0x9012, "c.ntl.s1"),
+            (0x9016, "c.ntl.all"),
+            (0x9002, "c.ebreak"),
+            (0x9502, "c.jalr"),
+            (0x952E, "c.add"),
+            (0x9006, "c.add"),  # non-NTL c.add x0, x1 HINT still legal
+        ],
+    )
+    def test_zihintntl_16bit_compressed_accepted(
+        self, half: int, mnemonic: str
+    ) -> None:
+        assert decode_compressed_instruction(half) == mnemonic
+
+    def test_hint_extensions_and_mapping_symbols_audit_cleanly(
+        self, tmp_path: Path
+    ) -> None:
+        platform = {
+            "bram": {"base": 0x0, "size": 0x8000},
+            "ram": {"base": 0x0, "size": 0x8000},
+            "boot": {"base": 0x0, "size": 0x4000},
+            "boot_stack_top": 0x4000,
+            "payload": {"base": 0x8000_0000, "size": 0x0400_0000},
+            "result": {"base": 0x4040, "magic": 0x494E475249444F4B},
+        }
+        kernel_syms = (
+            ("_kernel_stack_bottom", 0x83FF_E000, 0xFFF1),
+            ("_kernel_stack_top", 0x8400_0000, 0xFFF1),
+            ("_kernel_end", 0x8400_0000, 0xFFF1),
+            (
+                "$xrv64i2p1_m2p0_a2p1_c2p0_zicsr2p0_zicntr2p0_zihintntl1p0_zicbop1p0_zihintpause2p0_zbb1p0_zca1p0",
+                0x8000_0000,
+                1,
+            ),
+        )
+        # Mixed stream: ntl.p1 (4B) + c.ntl.all (2B) + c.ntl.p1 (2B) + prefetch.r (4B) + pause (4B)
+        raw = struct.pack("<IHHII", 0x00200033, 0x9016, 0x900A, 0x0212E013, 0x0100000F)
+        words = struct.unpack("<IIII", raw)
+        elf = tmp_path / "hints_kernel.elf"
+        elf.write_bytes(
+            _build_synthetic_ddr_payload_elf(insns=words, extra_symbols=kernel_syms)
+        )
+        report = audit_elf(elf, platform, kind="kernel", isa="rv64imac_zbb")
+        assert "ISA audit: PASS" in report
+        assert "ntl.p1=1" in report
+        assert "c.ntl.all=1" in report
+        assert "c.ntl.p1=1" in report
+        assert "prefetch.r=1" in report
+        assert "pause=1" in report
+        assert "Zihintntl + Zicbop + Zihintpause" in report

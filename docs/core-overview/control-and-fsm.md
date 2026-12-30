@@ -23,7 +23,7 @@ The top-level entity `ingrid_spade_core` orchestrates variable-length 16-bit/32-
 | `mtime_value` | Input | `uint<64>` | 64 | Core clock | Live 64-bit CLINT `MTIME` conduit feeding the read-only `Zicntr` `time` CSR (`0xC01`). |
 | `amo_allowed` | Input | `bool` | 1 | Combinational from registered `data_addr_r` | Asserted (`is_bram \|\| is_ddr`) by `ingrid_spade_core_wrapper` for RAM regions; `0` traps `LR` (cause 5) / `SC`, `AMO`, and `cbo.*` (cause 7) pre-bus on MMIO/unmapped addresses. |
 | `order_ack` | Input | `bool` | 1 | Core clock | Completes the requested platform ordering barrier. |
-| `order_req` | Output | `inv bool` | 1 | Core clock | Held until acknowledgement for FENCE and before and after each atomic operation. |
+| `order_req` | Output | `inv bool` | 1 | Core clock | Held until acknowledgement for non-`PAUSE` `FENCE` and before and after each atomic operation. |
 | `cbo_ack` | Input | `bool` | 1 | Core clock | Completes the requested `Zicbom` cache-block management operation (`CboExecute`). |
 | `cbo_req` | Output | `inv bool` | 1 | Core clock | Held in `CboExecute` until `cbo_ack` after all 32-byte block PMP/RAM checks succeed. |
 | `cbo_op` | Output | `inv uint<2>` | 2 | Core clock | Effective CBO operation (`1 = Inval`, `2 = Clean`, `3 = Flush`, including S/U `CBIE = 01` flush override); 32-byte aligned block address is presented on `amo_addr`. |
@@ -191,7 +191,7 @@ Every instruction commits its register write, store, CSR mutation, `minstret` in
 2. **Physical address space vs. RV64 link values:** physical fetch and data addresses are checked against the 32-bit bus (`addr >> 32 == 0`). Sequential `pc + length_bytes` (`+2` for compressed, `+4` for 32-bit) is computed as `uint<65>` so `seq_ok = (pc_sum >> 32) == 0` catches wrap-out past `0xFFFF_FFFF` for sequential instructions. By contrast, a valid `JAL`/`JALR` at the top of 32-bit space does **not** check `seq_ok` and writes the full 64-bit link value `pc + length_bytes` to `rd` while jumping to its valid 32-bit target.
 3. **Target validation before link write (IALIGN=16):** for `JAL`, `JALR` (after clearing target bit 0), and taken branches, 16-bit alignment (`(target & 1) == 0`) and 32-bit range (`(target >> 32) == 0`) are validated in `Compute`; a faulting jump writes no link register and leaves `pc` untouched for `mepc`/`sepc`.
 4. **No forbidden bus transactions:** PMP-denied fetches trap in `FetchRequest` (or `FetchResponse` for Beat-2 `pc + 2` straddles); PMP-denied, out-of-range, and `!amo_allowed` loads/stores/atomics all trap in `DataRequest` on registered `data_addr_r` before the memory adapter sees a request, so `avm_read`/`avm_write` never assert; misaligned in-range PMP-allowed loads/stores are rejected locally in `ingrid_spade_memory` (and atomic misalignment in `DataRequest`) with `avm_read = false` and `avm_write = false`.
-5. **Ordering (`FENCE`):** the core holds a request until the platform has completed low-bus readbacks and DDR dirty-bank drains. Every atomic also uses this full barrier before and after its operation, conservatively implementing `aq` and `rl`.
+5. **Ordering (`FENCE` vs. `PAUSE`):** non-`PAUSE` `FENCE` encodings hold `order_req` until the platform has completed low-bus readbacks and DDR dirty-bank drains, and every atomic uses the same full barrier before and after its operation (conservatively implementing `aq` and `rl`). Exact `Zihintpause` `PAUSE` (`0x0100000F`) decodes as a non-ordering ALU NOP and does not assert `order_req`.
 
 ---
 
