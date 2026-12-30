@@ -141,9 +141,11 @@ continue to the [Ingrid Core Overview](../core-overview/index.md).
 
 The following items remain out of scope until their architecture and
 verification contracts are agreed:
-- Virtual memory (`Sv39`/`Sv48`), page-table walker, `SFENCE.VMA`, S/U memory
-  isolation, and RISC-V Linux execution on the soft core (S-mode is currently
-  `satp=Bare` only; see [S-Mode & M-Monitor](../features/s-mode-and-monitor.md)).
+- Core integration of virtual memory (`Sv39`/`Sv48`), `satp` / `SFENCE.VMA`
+  handling, S/U memory isolation, and RISC-V Linux execution on the soft core
+  (the standalone Sv39 MMU unit in `src/mmu.spade` is verified in Verilator
+  cocotb, while `ingrid_spade_core` remains `satp=Bare` until core integration
+  lands; see [S-Mode & M-Monitor](../features/s-mode-and-monitor.md)).
 - Set-associative / write-back L1 cache (`HAS_WRITEBACK = 1`) beyond `src/cache_l1_v0.spade`
   (currently 16 KiB direct-mapped write-through; see [DDR3 & L1 Cache](../features/ddr3-and-l1-cache.md))
   and `FENCE.I` (`Zifencei`).
