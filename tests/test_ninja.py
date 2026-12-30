@@ -167,6 +167,17 @@ class TestGeneration:
         assert "test-sv-core-questa" in result.aliases
         assert "build test-sv-core-verilator: phony" in c
         assert "build test-sv-core-questa: phony" in c
+        # Opt-in only: absent from smoke/spade/archive aliases and default soc.
+        for alias in ("test-smoke-verilator", "test-spade-verilator",
+                      "test-archive-spade-sv-verilator"):
+            line = next(
+                ln for ln in c.splitlines()
+                if ln.startswith(f"build {alias}: phony")
+            )
+            assert "sv_core_diff_top" not in line
+            assert "sv_core_boot_slice_sim" not in line
+            assert "sv_core_bringup_core_sim" not in line
+        assert "build/lint/ingrid_svc_core.ok" not in c
 
     def test_rv64_bringup_zig_edges_and_firmware_alias(
         self, fake_repo: Path, tool_env

@@ -228,6 +228,7 @@ class DiffDriver:
         self.history = []
         if self.latency_rng is not None:
             self.latency_rng = random.Random(self.latency_seed)
+        self.dut.dbg_addr.value = 0
         self._drive_defaults(rst=1)
         for _ in range(edges):
             await _settle()

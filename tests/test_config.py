@@ -149,6 +149,15 @@ class TestFilesetsAgainstRealRepo:
         assert sv_mappings["test_ingrid_boot_slice"] == "sv_core_boot_slice_sim"
         assert sv_mappings["test_ingrid_uart_irq"] == "sv_core_boot_slice_sim"
         assert sv_mappings["test_ingrid_clint_irq"] == "sv_core_boot_slice_sim"
+        # Dotted unit-suite module names resolve to test_package subpaths and
+        # also remain representable as isolated runner build-directory names.
+        assert project.sim.test_path("sv_core.test_svc_decode") == Path(
+            "sim/test/sv_core/test_svc_decode.py"
+        )
+        assert (REPO_ROOT / str(project.sim.test_path("sv_core.test_svc_decode"))).is_file()
+        assert str(
+            project.sim.build_path("ingrid_svc_decode_dut", "sv_core.test_svc_decode", "verilator")
+        ) == "sim_build/ingrid_svc_decode_dut__sv_core.test_svc_decode__verilator"
 
     def test_unknown_fileset_raises(self) -> None:
         with pytest.raises(KeyError):
