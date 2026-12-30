@@ -81,3 +81,5 @@ toolchain/zig-*/
 # Zig build products
 .zig-cache/
 zig-out/
+
+.vscode
