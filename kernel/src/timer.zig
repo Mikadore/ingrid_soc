@@ -43,12 +43,16 @@ pub fn TimerQueue(comptime capacity: usize) type {
         }
     }
 
+    // All fields default to zero/null so a static `TimerQueue` lives in
+    // `NOLOAD` `.bss` instead of `.data` (narrowing blast radius against an
+    // accidental identical-image BRAM restage; `allocSlot` bumps `gen` before
+    // returning, so issued handles still never carry `gen == 0`).
     const Slot = struct {
         active: bool = false,
-        gen: u16 = 1,
+        gen: u16 = 0,
         deadline: u64 = 0,
         period: u64 = 0, // 0 => one-shot, >0 => periodic
-        cb: Callback = undefined,
+        cb: ?Callback = null,
         ctx: usize = 0,
 
         fn bumpGen(self: *@This()) void {
@@ -130,6 +134,7 @@ pub fn TimerQueue(comptime capacity: usize) type {
             const s = &self.slots[handle.slot];
             if (!s.active or s.gen != handle.gen) return false;
             s.active = false;
+            s.cb = null;
             s.bumpGen();
             return true;
         }
@@ -164,10 +169,11 @@ pub fn TimerQueue(comptime capacity: usize) type {
                 }
                 const idx = best_idx orelse break;
                 const s = &self.slots[idx];
-                const cb = s.cb;
+                const cb = s.cb.?;
                 const ctx = s.ctx;
                 if (s.period == 0) {
                     s.active = false;
+                    s.cb = null;
                     s.bumpGen();
                 } else {
                     var next = s.deadline +| s.period;
@@ -286,4 +292,19 @@ test "TimerQueue generation handles prevent stale cancel and enforce capacity" {
     try std.testing.expect(q.cancel(h2));
     try std.testing.expect(q.cancel(h3));
     try std.testing.expectEqual(@as(usize, 0), q.activeCount());
+}
+
+test "TimerQueue is zero-initializable for .bss placement and never issues gen 0" {
+    var q = DefaultQueue.init();
+    for (&q.slots) |*s| {
+        try std.testing.expect(!s.active);
+        try std.testing.expectEqual(@as(u16, 0), s.gen);
+        try std.testing.expectEqual(@as(u64, 0), s.deadline);
+        try std.testing.expectEqual(@as(u64, 0), s.period);
+        try std.testing.expectEqual(@as(?Callback, null), s.cb);
+        try std.testing.expectEqual(@as(usize, 0), s.ctx);
+    }
+    const h = try q.scheduleOnce(42, &testRecordCb, 9);
+    try std.testing.expectEqual(@as(u16, 1), h.gen);
+    try std.testing.expect(q.cancel(h));
 }

@@ -31,10 +31,24 @@ generated `build/generated/ingrid_platform.zig` and `ingrid_platform.ld` files:
 | `0x0000_5040` – `0x0000_583F` | 2 KiB | `ipc.Channel.req_ring` (`SharedRegion`) | HPS → Kernel request ring (`8 × 256 B`, 32 B header + 224 B payload) |
 | `0x0000_5840` – `0x0000_603F` | 2 KiB | `ipc.Channel.rsp_ring` (`SharedRegion`) | Kernel → HPS reply ring (`8 × 256 B`, 32 B header + 224 B payload) |
 | `0x0000_6040` – `0x0000_7FFF` | ~8 KiB | Unallocated `handles.ipc` tail | Reserved for future bulk/DMA/console shared buffers |
-| `0x0000_8000` – `__bss_end` | ~18 KiB | Kernel image | `.text.entry`, `.text`, `.rodata`, `.data`, `.bss` |
+| `0x0000_8000` – `__bss_end` | ~18 KiB | Kernel image | `.text.entry`, `.text`, `.rodata`, `.data` (0 B), `.bss` |
 | `_kernel_heap_start` – `0x1DFC0` | ~70 KiB | `KernelHeap` (`FixedBufferAllocator`) | Kernel-private heap (`std.mem.Allocator`) |
 | `0x0001_DFC0` – `0x0001_DFFF` | 64 B | `StackGuard` (8 sentinel `u64`s) | Software stack-overflow canary band |
 | `0x0001_E000` – `0x0001_FFFF` | 8 KiB | Kernel stack (`_kernel_stack_top = 0x20000`) | 16-byte-aligned M-mode kernel stack |
+
+> [!IMPORTANT]
+> **"Payload region is kernel-private after boot" is a software convention that
+> the HPS must honour.** The RISC-V core's PMP only filters core-side accesses
+> (`onchip_memory2_0.s2`) and cannot block writes arriving over the HPS
+> Avalon-MM port (`onchip_memory2_0.s1`). `ingrid-hps boot run` enforces this
+> boundary by checking `CORE_STATUS` and refusing to stage into BRAM while a
+> payload is active (`BootError::PayloadActive`, directing the user to run
+> `ingrid-hps core restart` first unless `--force-restage` is explicitly
+> passed). Keeping mutable kernel runtime state (such as `TimerQueue`)
+> zero-initializable in `NOLOAD` `.bss` keeps it out of the raw `kernel.bin`
+> image bytes and narrows the blast radius of an accidental identical-image
+> restage, but it does **not** protect `.text`/`.rodata` or defend against
+> writing a different image and therefore does not replace the HPS guard.
 
 ## Build, Test & Hardware Commands
 

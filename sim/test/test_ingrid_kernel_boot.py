@@ -332,7 +332,10 @@ async def kernel_m6_boots_runs_timers_wfi_uart_irq_and_ipc_protocol(dut):
     await bench.wait_hps_irq(1)
     await bench.ack_hps_notify()
 
-    # M6 IPC Test 6: stray CMD_BOOT while kernel is active -> PAYLOAD_ACTIVE rejection.
+    # M6 IPC Test 6: stray CMD_BOOT after re-copying kernel.bin into BRAM while
+    # the kernel is running -> PAYLOAD_ACTIVE rejection AND heartbeat survives
+    # (regression for live DE10-Nano restage bug where .data overwrote timer_queue).
+    bench.responder.mem.data[PAYLOAD_BASE:PAYLOAD_BASE + len(kernel_img)] = kernel_img
     await bench.submit(
         entry=PAYLOAD_BASE,
         img_base=PAYLOAD_BASE,
@@ -344,13 +347,12 @@ async def kernel_m6_boots_runs_timers_wfi_uart_irq_and_ipc_protocol(dut):
     assert boot_rej["result"] == RESULT_REJECTED
     assert boot_rej["reason"] == REASONS["PAYLOAD_ACTIVE"]
 
-    # Confirm periodic heartbeat timer still advances cleanly after IPC + rejection.
-    counter_after = await _wait_counter_gt(
-        bench,
-        bench.responder.mem.read_word64(RESULT["base"] + RESULT["fields"]["COUNTER"]),
-        max_ms=3,
+    # Confirm periodic heartbeat timer still advances cleanly after BRAM restage + rejection.
+    counter_post_rej = bench.responder.mem.read_word64(
+        RESULT["base"] + RESULT["fields"]["COUNTER"]
     )
-    assert counter_after > counter_1
+    counter_after = await _wait_counter_gt(bench, counter_post_rej, max_ms=3)
+    assert counter_after > counter_post_rej and counter_after > counter_1
 
     for idx in range(STACK_GUARD_SIZE // 8):
         got = bench.responder.mem.read_word64(STACK_GUARD_BOTTOM + idx * 8)
