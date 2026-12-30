@@ -382,6 +382,72 @@ def project(root: Path) -> ProjectConfig:
             ),
             "ingrid_svc_decode_dut",
         ),
+        "ingrid_svc_alu_dut": FileSet(
+            "ingrid_svc_alu_dut",
+            "flat SV-core ALU/PC/branch unit Cocotb top",
+            (
+                _P("rtl/sv_core/ingrid_svc_pkg.sv"),
+                _P("rtl/sv_core/ingrid_svc_alu.sv"),
+                _P("sim/sv_core/ingrid_svc_alu_dut.sv"),
+            ),
+            "ingrid_svc_alu_dut",
+        ),
+        "ingrid_svc_regfile_dut": FileSet(
+            "ingrid_svc_regfile_dut",
+            "flat SV-core regfile unit Cocotb top (flops + MLAB styles)",
+            (
+                _P("rtl/sv_core/ingrid_svc_pkg.sv"),
+                _P("rtl/sv_core/ingrid_svc_regfile.sv"),
+                _P("sim/sv_core/ingrid_svc_regfile_dut.sv"),
+            ),
+            "ingrid_svc_regfile_dut",
+        ),
+        "ingrid_svc_mul_dut": FileSet(
+            "ingrid_svc_mul_dut",
+            "flat SV-core RV64M multiplier unit Cocotb top",
+            (
+                _P("rtl/sv_core/ingrid_svc_pkg.sv"),
+                _P("rtl/sv_core/ingrid_svc_mul.sv"),
+                _P("sim/sv_core/ingrid_svc_mul_dut.sv"),
+            ),
+            "ingrid_svc_mul_dut",
+        ),
+        "ingrid_svc_div_dut": FileSet(
+            "ingrid_svc_div_dut",
+            "flat SV-core RV64M divider unit Cocotb top",
+            (
+                _P("rtl/sv_core/ingrid_svc_pkg.sv"),
+                _P("rtl/sv_core/ingrid_svc_div.sv"),
+                _P("sim/sv_core/ingrid_svc_div_dut.sv"),
+            ),
+            "ingrid_svc_div_dut",
+        ),
+        "ingrid_svc_csr_dut": FileSet(
+            "ingrid_svc_csr_dut",
+            "flat SV-core CSR/trap/MRET unit Cocotb top",
+            (
+                _P("rtl/sv_core/ingrid_svc_pkg.sv"),
+                _P("rtl/sv_core/ingrid_svc_csr.sv"),
+                _P("sim/sv_core/ingrid_svc_csr_dut.sv"),
+            ),
+            "ingrid_svc_csr_dut",
+        ),
+        "ingrid_svc_core_probe": FileSet(
+            "ingrid_svc_core_probe",
+            "simulation-only SV-core FSM/trap/bus probe wrapper",
+            (
+                _P("rtl/sv_core/ingrid_svc_pkg.sv"),
+                _P("rtl/sv_core/ingrid_svc_decode.sv"),
+                _P("rtl/sv_core/ingrid_svc_regfile.sv"),
+                _P("rtl/sv_core/ingrid_svc_alu.sv"),
+                _P("rtl/sv_core/ingrid_svc_mul.sv"),
+                _P("rtl/sv_core/ingrid_svc_div.sv"),
+                _P("rtl/sv_core/ingrid_svc_csr.sv"),
+                _P("rtl/sv_core/ingrid_svc_core.sv"),
+                _P("sim/sv_core/ingrid_svc_core_probe.sv"),
+            ),
+            "ingrid_svc_core_probe",
+        ),
         # Assembled RV64 core (rtl/ingrid/README.md): pkg must come first.
         "ingrid_core": FileSet(
             "ingrid_core",
@@ -760,8 +826,21 @@ def project(root: Path) -> ProjectConfig:
             ("test_archive_spade_sv_differential", "archive_spade_sv_diff_top"),
         ),
         # Opt-in from-scratch SV core suites. Never in default smoke/spade.
+        # Unit suites target the thin internal DUT tops above; black-box
+        # suites reuse the existing Spade bench modules against ingrid_svc_core.
         sv_core_tests=(
             ("sv_core.test_svc_decode", "ingrid_svc_decode_dut"),
+            ("sv_core.test_svc_alu", "ingrid_svc_alu_dut"),
+            ("sv_core.test_svc_regfile", "ingrid_svc_regfile_dut"),
+            ("sv_core.test_svc_mul", "ingrid_svc_mul_dut"),
+            ("sv_core.test_svc_div", "ingrid_svc_div_dut"),
+            ("sv_core.test_svc_csr", "ingrid_svc_csr_dut"),
+            ("sv_core.test_svc_core_internals", "ingrid_svc_core_probe"),
+            ("test_ingrid_spade_core", "ingrid_svc_core"),
+            ("test_ingrid_spade_traps", "ingrid_svc_core"),
+            ("test_ingrid_spade_interrupts", "ingrid_svc_core"),
+            ("test_ingrid_spade_wfi", "ingrid_svc_core"),
+            ("test_spade_core_reference", "ingrid_svc_core"),
         ),
         test_package="sim.test",
         test_dir=_P("sim/test"),

@@ -30,6 +30,44 @@ sources:
       - rtl/sv_core/ingrid_svc_decode.sv
       - sim/sv_core/ingrid_svc_decode_dut.sv
 
+  # Thin internal unit DUTs (package precedes every module that imports it).
+  - target: ingrid_svc_alu_dut
+    files:
+      - rtl/sv_core/ingrid_svc_pkg.sv
+      - rtl/sv_core/ingrid_svc_alu.sv
+      - sim/sv_core/ingrid_svc_alu_dut.sv
+  - target: ingrid_svc_regfile_dut
+    files:
+      - rtl/sv_core/ingrid_svc_pkg.sv
+      - rtl/sv_core/ingrid_svc_regfile.sv
+      - sim/sv_core/ingrid_svc_regfile_dut.sv
+  - target: ingrid_svc_mul_dut
+    files:
+      - rtl/sv_core/ingrid_svc_pkg.sv
+      - rtl/sv_core/ingrid_svc_mul.sv
+      - sim/sv_core/ingrid_svc_mul_dut.sv
+  - target: ingrid_svc_div_dut
+    files:
+      - rtl/sv_core/ingrid_svc_pkg.sv
+      - rtl/sv_core/ingrid_svc_div.sv
+      - sim/sv_core/ingrid_svc_div_dut.sv
+  - target: ingrid_svc_csr_dut
+    files:
+      - rtl/sv_core/ingrid_svc_pkg.sv
+      - rtl/sv_core/ingrid_svc_csr.sv
+      - sim/sv_core/ingrid_svc_csr_dut.sv
+  - target: ingrid_svc_core_probe
+    files:
+      - rtl/sv_core/ingrid_svc_pkg.sv
+      - rtl/sv_core/ingrid_svc_decode.sv
+      - rtl/sv_core/ingrid_svc_regfile.sv
+      - rtl/sv_core/ingrid_svc_alu.sv
+      - rtl/sv_core/ingrid_svc_mul.sv
+      - rtl/sv_core/ingrid_svc_div.sv
+      - rtl/sv_core/ingrid_svc_csr.sv
+      - rtl/sv_core/ingrid_svc_core.sv
+      - sim/sv_core/ingrid_svc_core_probe.sv
+
   # Memory: the shared dual-port RAM lives under rtl/ingrid/ with the rest
   # of the project RTL; module names are unchanged.
   - target: ingrid_dpram
