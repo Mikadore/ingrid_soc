@@ -11,6 +11,8 @@ thin wrapper around it.
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import os
 import shutil
 import shlex
@@ -92,6 +94,44 @@ def _ensure_verilator_path(inv: ToolInventory) -> None:
     os.environ["PATH"] = os.pathsep.join((bin_dir, *parts))
 
 
+def _build_fingerprint(
+    project_root: Path,
+    dut: str,
+    sim: str,
+    sources: list[Path],
+    build_args: list[str],
+    parameters: dict[str, int | str],
+) -> str:
+    """Hash HDL sources (path + size + mtime_ns), root path, and build flags."""
+    h = hashlib.sha256()
+    meta = {
+        "root": str(project_root),
+        "dut": dut,
+        "sim": sim,
+        "build_args": build_args,
+        "parameters": sorted((k, str(v)) for k, v in parameters.items()),
+        "sources": [],
+    }
+    for src in sources:
+        st = src.stat()
+        meta["sources"].append([str(src), st.st_size, st.st_mtime_ns])
+    h.update(json.dumps(meta, sort_keys=True).encode("utf-8"))
+    return h.hexdigest()
+
+
+def _parse_param(raw: str) -> tuple[str, int | str]:
+    if "=" not in raw:
+        raise argparse.ArgumentTypeError(f"expected NAME=VALUE, got {raw!r}")
+    key, val = raw.split("=", 1)
+    key = key.strip()
+    if not key:
+        raise argparse.ArgumentTypeError(f"empty parameter name in {raw!r}")
+    try:
+        return key, int(val, 0)
+    except ValueError:
+        return key, val
+
+
 def run_dut(
     project: ProjectConfig,
     inv: ToolInventory,
@@ -100,6 +140,7 @@ def run_dut(
     sources_file: Path | None = None,
     test_module_override: str | None = None,
     vsim_libs: tuple[str, ...] = (),
+    param_overrides: dict[str, int | str] | None = None,
 ) -> int:
     """Build + run one cocotb test; returns the runner's exit code.
 
@@ -126,36 +167,68 @@ def run_dut(
         print(f"no test module mapped for DUT {dut!r}", file=sys.stderr)
         return 2
 
+    parameters: dict[str, int | str] = project.sim.test_param_map(test_module)
+    if param_overrides:
+        parameters.update(param_overrides)
+
     # Several test modules can share one DUT, and Ninja can run the
     # Verilator and Questa aliases at the same time. Isolate both dimensions
-    # so their always-rebuild invocations cannot remove each other's files.
+    # so their rebuilds cannot remove each other's files.
     build_dir = project.root / project.sim.build_path(dut, test_module, sim)
-    # Simulator-generated files bake absolute paths; stale dirs break when
-    # the tree moves (native vs container). Builds are cheap: wipe.
-    shutil.rmtree(build_dir, ignore_errors=True)
+    sources = _sources_for(project, dut, sources_file)
 
     runner = get_runner(sim)
     if sim == "verilator":
-        build_args = ["-Wno-fatal", "--timing"]
+        build_args = [
+            "-Wno-fatal",
+            "--timing",
+            "--build-jobs",
+            "0",
+            "-CFLAGS",
+            "-O2",
+        ]
         test_args: list[str] = []
     else:
         build_args = []
         test_args = ["-voptargs=+acc"]  # keep visibility for cocotb VPI access
         test_args += [arg for lib in vsim_libs for arg in ("-L", lib)]
 
+    fp_path = build_dir / ".ingrid-sim-fingerprint"
+    fp_now = _build_fingerprint(project.root, dut, sim, sources, build_args, parameters)
+    artifact_ready = (
+        (build_dir / dut).is_file()
+        if sim == "verilator"
+        else (build_dir / "work").is_dir()
+    )
+    cache_hit = (
+        artifact_ready
+        and fp_path.is_file()
+        and fp_path.read_text().strip() == fp_now
+    )
+    if not cache_hit:
+        # Simulator-generated files bake absolute paths; wipe on any source,
+        # parameter, flag, or checkout-path change so stale state never leaks.
+        shutil.rmtree(build_dir, ignore_errors=True)
+
     runner.build(
-        sources=_sources_for(project, dut, sources_file),
+        sources=sources,
         hdl_toplevel=dut,
         build_dir=str(build_dir),
         build_args=build_args,
-        always=True,
+        parameters=parameters,
+        always=not cache_hit,
     )
+    if not cache_hit:
+        fp_path.write_text(fp_now + "\n")
+
     extra_env = {
         "PYTHONPATH": str(project.root),
         # cocotb test modules that read the project description (build.py)
         # must find the checkout regardless of the simulator's cwd.
         "INGRID_ROOT": str(project.root),
     }
+    for key, val in parameters.items():
+        extra_env[f"INGRID_PARAM_{key}"] = str(val)
     runner.test(
         hdl_toplevel=dut,
         test_module=f"{project.sim.test_package}.{test_module}",
@@ -212,6 +285,14 @@ def main(argv: list[str] | None = None) -> int:
             "run; repeatable (vendor sim models such as altera_mf_ver)"
         ),
     )
+    ap.add_argument(
+        "--param",
+        action="append",
+        default=[],
+        type=_parse_param,
+        metavar="NAME=VALUE",
+        help="HDL top-level parameter override (repeatable)",
+    )
     ap.add_argument("filter", nargs="?", default=None, help="substring filter on DUT names")
     args = ap.parse_args(argv)
 
@@ -246,10 +327,11 @@ def main(argv: list[str] | None = None) -> int:
     sources_file = Path(args.sources_file) if args.sources_file else None
     if sources_file is not None and not sources_file.is_absolute():
         sources_file = root / sources_file
+    param_overrides = dict(args.param)
     for dut in duts:
         rc = run_dut(
             project, inv, dut, args.sim, sources_file, args.test_module,
-            tuple(args.vsim_lib),
+            tuple(args.vsim_lib), param_overrides,
         )
         if rc != 0:
             return rc

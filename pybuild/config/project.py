@@ -164,6 +164,9 @@ class SimConfig:
     #: per-test-module extra build inputs (Ninja inputs for the matching
     #: cocotb edge): for example linked firmware images a bench loads.
     test_inputs: tuple[tuple[str, tuple[PurePosixPath, ...]], ...] = ()
+    #: per-test-module HDL top-level parameter overrides (e.g. faster UART
+    #: baud divisor in simulation while keeping synthesis at real baud).
+    test_params: tuple[tuple[str, tuple[tuple[str, int | str], ...]], ...] = ()
 
     def test_path(self, test_module: str) -> PurePosixPath:
         return self.test_dir / f"{test_module}.py"
@@ -173,6 +176,12 @@ class SimConfig:
             if name == test_module:
                 return files
         return ()
+
+    def test_param_map(self, test_module: str) -> dict[str, int | str]:
+        for name, pairs in self.test_params:
+            if name == test_module:
+                return dict(pairs)
+        return {}
 
     def build_path(self, dut: str, test_module: str, simulator: str) -> PurePosixPath:
         """Return an isolated build directory for one simulator test edge."""

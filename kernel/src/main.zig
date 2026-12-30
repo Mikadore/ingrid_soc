@@ -1,5 +1,7 @@
-//! Ingrid RV64IM Zig kernel — Milestone 2 entry point
-//! (verified boot, console, explicit stack/guard/heap, and shared-BRAM ownership).
+//! Ingrid RV64IM Zig kernel — Milestone 3 entry point
+//! (verified boot, structured `std.log` with CLINT timestamps, custom root
+//! panic handler with UART + `RESULT` BRAM crash evidence, and explicit
+//! stack/guard/heap/shared-BRAM ownership).
 //!
 //! Bootloader handoff contract (docs/19 §6.4):
 //!   pc = INGRID_PAYLOAD_BASE (0x8000)
@@ -12,13 +14,22 @@
 //! the 96 KiB kernel-private payload region), clears `.bss`, and enters
 //! `kernelMain` with `a0` and `a1` preserved.
 
+const std = @import("std");
 const kernel = @import("kernel");
 const arch = kernel.arch;
-const fmt = kernel.fmt;
-const handoff = kernel.handoff;
 const mem = kernel.mem;
 const platform = kernel.platform;
 const uart = kernel.uart;
+
+pub const std_options: std.Options = .{
+    .log_level = .debug,
+    .logFn = kernel.log.logFn,
+};
+
+pub const panic = std.debug.FullPanic(kernel.panic.handle);
+
+const boot_log = std.log.scoped(.boot);
+const mem_log = std.log.scoped(.mem);
 
 // BSS-backed liveness counter so startup's .bss clear is directly observable
 // via RESULT.COUNTER even when BRAM contains stale non-zero bytes.
@@ -53,7 +64,7 @@ fn verifyHeapAndIpc(heap: *mem.KernelHeap, ipc: mem.SharedRegion) bool {
     heap.reset();
     if (heap.used() != 0) ok = false;
 
-    const probe_val: u64 = 0x494E_4752_4950_4332; // "INGRIPC2"
+    const probe_val: u64 = 0x494E_4752_4950_4333; // "INGRIPC3"
     ipc.writeU64(0, probe_val) catch return false;
     const readback = ipc.readU64(0) catch return false;
     ipc.writeU64(0, 0) catch return false;
@@ -68,43 +79,42 @@ export fn kernelMain(handoff_base: u64, mbox_base: u64) callconv(.c) noreturn {
     arch.disableInterrupts();
     uart.initPolled();
 
-    var handles = mem.init() catch {
-        uart.writeBytes("INGRID KERNEL M2\r\nmem=invalid\r\n");
-        handoff.publishResultMagic(handoff.panic_magic);
-        while (true) {}
-    };
+    var handles = mem.init() catch @panic("mem init failed");
+    kernel.panic.registerStackGuard(handles.stack_guard);
 
-    const rec_opt: ?handoff.Record = if (handoff_base == handles.layout.handoff.base and
-        mbox_base == platform.mbox.base)
-        handles.handoff.readValidated() catch null
-    else
-        null;
+    if (handoff_base != handles.layout.handoff.base or mbox_base != platform.mbox.base) {
+        @panic("invalid boot registers");
+    }
+    const rec = handles.handoff.readValidated() catch @panic("invalid handoff record");
 
-    var banner_buf: [128]u8 = undefined;
-    const banner = fmt.formatBootBanner(
-        &banner_buf,
-        rec_opt,
-        platform.core_clock_hz,
+    boot_log.info(
+        "INGRID KERNEL M3 seq={d} entry=0x{x} len={d} clk={d}",
+        .{ rec.seq, rec.entry_pc, rec.img_len, platform.core_clock_hz },
     );
-    uart.writeBytes(banner);
 
     const self_test_ok = verifyHeapAndIpc(&handles.heap, handles.ipc);
     const guard_ok = handles.stack_guard.isIntact();
 
-    var mem_buf: [160]u8 = undefined;
-    const mem_line = fmt.formatMemorySummary(&mem_buf, handles.layout, guard_ok);
-    uart.writeBytes(mem_line);
+    mem_log.info(
+        "heap=0x{x}..0x{x} stack=0x{x}..0x{x} ipc=0x{x}..0x{x} guard={s}",
+        .{
+            handles.layout.heap.base,
+            handles.layout.heap.end(),
+            handles.layout.stack.base,
+            handles.layout.stack.end(),
+            handles.layout.ipc.base,
+            handles.layout.ipc.end(),
+            if (guard_ok) "ok" else "BAD",
+        },
+    );
 
-    if (rec_opt == null or !self_test_ok or !guard_ok) {
-        handles.result.writePanic();
-        while (true) {}
-    }
+    if (!guard_ok) @panic("stack guard corrupted");
+    if (!self_test_ok) @panic("memory self-test failed");
 
     handles.result.writeOk();
     while (true) {
         if (!handles.stack_guard.isIntact()) {
-            handles.result.writePanic();
-            while (true) {}
+            @panic("stack guard corrupted");
         }
         const next = heartbeat_ptr.* +% 1;
         heartbeat_ptr.* = next;

@@ -9,7 +9,9 @@
 
 import ingrid_uart_map_pkg::*;
 
-module ingrid_uart_wrapper (
+module ingrid_uart_wrapper #(
+    parameter logic [15:0] BAUD_DIVISOR = INGRID_UART_BAUD_DIVISOR
+) (
     input  wire logic        clk,
     input  wire logic        reset,
     // Synchronous warm-restart clear from ingrid_spade_core_wrapper (same clock).
@@ -45,7 +47,7 @@ module ingrid_uart_wrapper (
         .s_waitrequest   (s_waitrequest),
         .s_readdata      (s_readdata),
         .s_readdatavalid (s_readdatavalid),
-        .baud_divisor    (INGRID_UART_BAUD_DIVISOR),
+        .baud_divisor    (BAUD_DIVISOR),
         .tx              (tx),
         .rx              (rx),
         .irq_uart        (irq)

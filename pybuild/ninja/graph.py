@@ -1788,6 +1788,11 @@ def _tests(
                         *project.sim.test_input_files(test_module),
                         *([runner_dep] if runner_dep else []),
                     ]
+                    param_args = [
+                        arg
+                        for k, v in project.sim.test_param_map(test_module).items()
+                        for arg in ("--param", f"{k}={v}")
+                    ]
                     run_cmd = shjoin(
                         [
                             py,
@@ -1803,6 +1808,7 @@ def _tests(
                             sim_name,
                             "--test-module",
                             test_module,
+                            *param_args,
                             "--stamp",
                             str(stamp),
                         ]

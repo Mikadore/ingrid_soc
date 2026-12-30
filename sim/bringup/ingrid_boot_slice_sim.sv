@@ -3,7 +3,9 @@
 // restart (Goal 2): the Spade core wrapper, the bring-up register block,
 // ingrid_mailbox, ingrid_uart, and ingrid_clint across independent clk40 and
 // clk50 clocks.
-module ingrid_boot_slice_sim (
+module ingrid_boot_slice_sim #(
+    parameter logic [15:0] UART_BAUD_DIVISOR = ingrid_uart_map_pkg::INGRID_UART_BAUD_DIVISOR
+) (
     input  logic        clk40,
     input  logic        clk50,
     input  logic        base_reset,
@@ -164,7 +166,9 @@ module ingrid_boot_slice_sim (
         .s0_readdata      (bu_readdata)
     );
 
-    ingrid_uart_wrapper u_uart (
+    ingrid_uart_wrapper #(
+        .BAUD_DIVISOR    (UART_BAUD_DIVISOR)
+    ) u_uart (
         .clk             (clk40),
         .reset           (base_reset),
         .soft_reset      (uart_soft_rst),
