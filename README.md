@@ -101,5 +101,7 @@ first-boot credentials come from the git-ignored `ingrid.local.toml` (see
 password is ever baked in). Flashing a physical card stays an explicit manual
 step (`ingrid deploy` is an honest stub). Static image validation does not
 establish a DE10-Nano boot; see
-[2026-12-26 Board Evidence](docs/history/bringup-log/28-hps-uart-board-evidence.md)
-for the latest verified hardware state.
+[2026-12-30 UIO IRQ & Warm Restart Bring-Up](docs/history/bringup-log/31-hps-uio-irq-and-warm-restart-bringup.md)
+for the latest verified hardware state (using explicit JTAG FPGA programming;
+Rust-controlled FPGA programming, fabric UART RX board validation, and
+dedicated live RV64M/CLINT payload runs remain pending).

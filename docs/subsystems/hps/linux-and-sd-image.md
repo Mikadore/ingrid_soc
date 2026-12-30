@@ -2,17 +2,21 @@
 
 > [!NOTE]
 > **Hardware verification status:** The Rust `ingrid-hps` UIO library/CLI,
-> `ghrd-bram` and polling `ingrid-mbox` device-tree bindings, and end-to-end
-> boot handoff with Zig UART payload have been verified on live DE10-Nano
-> hardware (see
-> [2026-12-26 board evidence](../../history/bringup-log/28-hps-uart-board-evidence.md)
-> and [2026-12-30 50 MHz bring-up](../../history/bringup-log/30-50mhz-single-source-clock-bringup.md)).
-> Fabric-to-HPS mailbox interrupts (`hps_0.f2h_irq0[3]` → GIC SPI `43`,
-> `image/kernel-de10-nano-uio-mbox-irq.patch`, race-free `ingrid-hps` UIO
-> wait/ack/rearm) and HPS-requested warm core restart (`ingrid-hps core restart`)
-> are implemented and verified in host tests and RTL simulation, but **have not
-> yet been verified on live DE10-Nano hardware**. Runtime configfs FPGA overlays
-> remain unimplemented.
+> `ghrd-bram` and `ingrid-mbox` device-tree bindings (including
+> `image/kernel-de10-nano-uio-mbox-irq.patch` wiring `hps_0.f2h_irq0[3]` →
+> GIC SPI `43` / ID `75` with race-free `uio_pdrv_genirq` wait/ack/rearm and
+> legacy IRQ-less DTB polling fallback), HPS-requested repeatable **warm core
+> restart** (`ingrid-hps core restart --hold|--auto-resume`, resetting only
+> the soft-core subsystem inside an already-configured FPGA image), and
+> end-to-end boot handoff with Zig UART payload TX have been verified on live
+> DE10-Nano hardware (see
+> [2026-12-26 board evidence](../../history/bringup-log/28-hps-uart-board-evidence.md),
+> [2026-12-30 50 MHz bring-up](../../history/bringup-log/30-50mhz-single-source-clock-bringup.md),
+> and [2026-12-30 UIO IRQ & warm-restart bring-up](../../history/bringup-log/31-hps-uio-irq-and-warm-restart-bringup.md)).
+> FPGA reconfiguration in those sessions was performed manually over **JTAG**
+> (`quartus_pgm`). Rust-controlled FPGA programming, runtime configfs FPGA
+> overlays, fabric UART RX board validation, and dedicated live-board RV64M
+> and CLINT payload runs remain pending.
 
 Sources: zangman DE10-Nano guide (referencing 2026-era tags such as U-Boot
 `v2026.07`), plus Intel/Altera SoC FPGA conventions and verified DE10-Nano
@@ -130,11 +134,10 @@ the script survives kernel/U-Boot upgrades).
   the UIO IRQ and blocks in `poll(POLLIN)` + 4-byte `read()` (see
   [HPS Boot Handoff §4.5](../../features/hps-boot-handoff.md)). `WaitMode::Auto`
   falls back cleanly to bounded polling when `CAPS.hps_notify == 0` or the
-  kernel reports no IRQ (`UIO_IRQ_NONE` / `EIO` / `POLLERR` / `ENOSYS`).
-  **Hardware caveat:** live DE10-Nano GIC/`uio_pdrv_genirq` delivery for
-  SPI `43` has not yet been tested on hardware; verification so far covers
-  `qsys-generate` / `.sopcinfo` / DT patch checks, RTL simulation, and host
-  UIO fixture tests.
+  kernel reports no IRQ (`UIO_IRQ_NONE` / `EIO` / `POLLERR` / `ENOSYS`). Both
+  live DE10-Nano GIC/`uio_pdrv_genirq` SPI `43` delivery (patched DTB) and
+  legacy IRQ-less DTB polling fallback have been verified on hardware in
+  [31-hps-uio-irq-and-warm-restart-bringup.md](../../history/bringup-log/31-hps-uio-irq-and-warm-restart-bringup.md).
 
 ## Boot medium layout (implemented — see docs/06)
 
@@ -251,9 +254,9 @@ Cargo's `OUT_DIR`, so native Cargo works from a clean checkout; the
 Python/Ninja flow still generates the same view under `build/generated/`. The
 same source builds both natively and for the ARM HPS target.
 
-Remaining work: live DE10-Nano hardware verification of the `ingrid-mbox`
-SPI `43` UIO DT binding and `uio_pdrv_genirq` interrupt delivery, live board
-verification of repeatable warm core restart (`ingrid-hps core restart`), and
+Remaining work: Rust-controlled FPGA programming (and runtime configfs
+overlays — FPGA reconfiguration currently uses manual host JTAG), fabric UART
+RX board validation, dedicated live-board RV64M and CLINT payload runs, and
 the board inventory facts for `qsys-hps-revision-1`.
 
 

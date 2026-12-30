@@ -67,8 +67,10 @@ Cyclone V `hps_0.f2h_irq0[31:0]` maps to ARM Cortex-A9 GIC interrupt IDs `72..10
 > is in `IRQ_TYPE_LEVEL_MASK`, Linux `uio_pdrv_genirq` enables
 > `IRQ_DISABLE_UNLAZY` and masks SPI 43 immediately in the GIC on delivery until
 > userspace clears `HPS_NOTIFY` (with MMIO readback) and re-arms `/dev/uioN`.
-> Live DE10-Nano hardware delivery of SPI 43 remains unverified until tested on
-> board with a rebuilt bitstream and DTB.
+> Live DE10-Nano hardware delivery of SPI 43 (`GIC-0 75 Level ingrid-mbox`)
+> has been verified with a rebuilt bitstream (programmed over JTAG) and
+> patched DTB in
+> [31-hps-uio-irq-and-warm-restart-bringup.md](../history/bringup-log/31-hps-uio-irq-and-warm-restart-bringup.md).
 
 ## Interrupt Routing (Core M-mode)
 

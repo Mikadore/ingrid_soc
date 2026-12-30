@@ -174,10 +174,15 @@ Hardware and mailbox IRQ integration:
   bounded polling (`WaitStrategyUsed::PolledFallback`) when `CAPS.hps_notify`
   is absent or the UIO node has no IRQ (`UIO_IRQ_NONE` / `EIO` / `POLLERR` /
   `ENOSYS`).
-- **Hardware verification status:** real DE10-Nano GIC/`uio_pdrv_genirq`
-  interrupt delivery for SPI `43` is **unverified on live hardware**. Current
-  verification covers `qsys-generate`/`.sopcinfo`/DT patch checks, RTL
-  simulation, and host pipe/socketpair/FIFO + W1C MMIO fixture tests.
+- **Hardware verification status:** live DE10-Nano GIC/`uio_pdrv_genirq`
+  interrupt delivery for SPI `43` (`GIC-0 75 Level ingrid-mbox`) — including
+  `mbox notify-wait`/`notify-ack`, `boot run --wait-mode irq`,
+  `--wait-mode auto` (both live IRQ on the patched DTB and automatic polling
+  fallback on the legacy IRQ-less DTB), and `BAD_ENTRY`/`PAYLOAD_ACTIVE`
+  rejections — was verified on board on 2026-12-30 (see
+  `docs/history/bringup-log/31-hps-uio-irq-and-warm-restart-bringup.md`), alongside
+  `qsys-generate`/`.sopcinfo`/DT patch checks, RTL simulation, and host
+  pipe/socketpair/FIFO + W1C MMIO fixture tests.
 
 ## Build and verification
 
@@ -279,13 +284,19 @@ command, SSH, networking, or hardware load is added in this migration.
   machines, FPGA-manager reporting, and UIO interrupt enable/disable/wait/
   timeout/hangup via pipe, socketpair and FIFO stand-ins). Fixture tests are
   not hardware.
-- Board-verified previously (2026-12-26 / 2026-12-30): `/sys/class/uio`
-  `ghrd-bram` and polling `ingrid-mbox`, `/dev/mem` bridge/LED/SYSID,
-  `core release`, and end-to-end Zig `uart-payload` boot handoff at 40 MHz and
-  50 MHz.
-- **Not yet verified on DE10-Nano hardware:** live Linux GIC/`uio_pdrv_genirq`
-  interrupt delivery for `ingrid-mbox` SPI `43` (`mbox notify-wait` /
-  `boot run --wait-mode irq`) and live warm core restart (`core restart*`).
-  Those remain explicit manual board steps after rebuilding and deploying the
-  updated DTB and FPGA bitstream.
-- No SD-card writes, FPGA programming, SSH, or networking were added.
+- Board-verified (2026-12-26 / 2026-12-30, with FPGA configuration performed
+  manually over JTAG via `quartus_pgm`): `/sys/class/uio` `ghrd-bram` and
+  `ingrid-mbox` (both legacy IRQ-less polling fallback and live Linux
+  GIC/`uio_pdrv_genirq` SPI `43` interrupt delivery on the patched DTB:
+  `mbox notify-wait`/`notify-ack`, `boot run --wait-mode irq|auto`), `/dev/mem`
+  bridge/LED/SYSID, `core release`, repeatable warm core restart
+  (`core restart --hold` with BRAM preservation, 5× consecutive
+  `core restart --auto-resume` payload switches, and `core restart-timeout`
+  read/write/restore — resetting only the soft-core subsystem, distinct from
+  FPGA reconfiguration), and end-to-end Zig `uart-payload` TX + `payload`
+  boot handoff at 50 MHz (`docs/history/bringup-log/31-hps-uio-irq-and-warm-restart-bringup.md`).
+- **Pending / not implemented on DE10-Nano hardware:** Rust-controlled FPGA
+  programming (no SD-card writes, FPGA programming, SSH, or networking were
+  added; FPGA reconfiguration remains manual over JTAG), fabric UART RX board
+  validation, dedicated live-board RV64M and CLINT IRQ payload runs, and
+  live-board fault injection of stalled-target watchdog recovery (`core restart-clear`).

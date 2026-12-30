@@ -144,4 +144,5 @@ pages = [
     "history/bringup-log/21-de10-nano-bringup-status.md",
     "history/bringup-log/28-hps-uart-board-evidence.md",
     "history/bringup-log/30-50mhz-single-source-clock-bringup.md",
+    "history/bringup-log/31-hps-uio-irq-and-warm-restart-bringup.md",
 ]
