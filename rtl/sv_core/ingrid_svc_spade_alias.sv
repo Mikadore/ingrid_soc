@@ -1,4 +1,5 @@
 `default_nettype none
+/* verilator lint_off DECLFILENAME */
 
 // Logic-free alias module for SV-core variant bundles only. It supplies the
 // component-boundary module name `ingrid_spade_core` consumed by the GHRD

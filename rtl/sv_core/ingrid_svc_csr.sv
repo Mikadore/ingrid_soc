@@ -31,7 +31,7 @@ module ingrid_svc_csr (
     input  wire logic        rst,
     input  wire logic        csr_check,
     input  wire logic        csr_commit,
-    input  wire sys_op_e     csr_op,
+    input  wire logic [3:0] csr_op,
     input  wire logic [11:0] csr_address,
     input  wire logic [63:0] csr_source,
     input  wire logic [4:0]  csr_source_field,

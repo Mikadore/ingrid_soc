@@ -19,7 +19,7 @@ module ingrid_svc_mul (
     input  wire logic        clk,
     input  wire logic        rst,
     input  wire logic        request_valid,
-    input  wire mul_op_e     request_op,
+    input  wire logic [3:0] request_op,
     input  wire logic [63:0] request_a,
     input  wire logic [63:0] request_b,
     input  wire logic        response_ready,
@@ -36,6 +36,9 @@ module ingrid_svc_mul (
     logic signed [129:0] product_q;
     logic              response_valid_q;
     logic [63:0]       response_result_q;
+
+    mul_op_e request_op_e;
+    assign request_op_e = mul_op_e'(request_op);
 
     logic request_accepted;
     logic empty_slot;
@@ -58,7 +61,7 @@ module ingrid_svc_mul (
     always_comb begin
         norm_a = 65'b0;
         norm_b = 65'b0;
-        priority case (request_op)
+        priority case (request_op_e)
             MUL_OP_MUL, MUL_OP_MULH: begin
                 norm_a = {request_a[63], request_a};
                 norm_b = {request_b[63], request_b};
@@ -124,7 +127,7 @@ module ingrid_svc_mul (
 
             s0_valid_q <= request_accepted;
             if (request_accepted) begin
-                s0_op_q <= request_op;
+                s0_op_q <= request_op_e;
                 s0_a_q <= norm_a;
                 s0_b_q <= norm_b;
             end

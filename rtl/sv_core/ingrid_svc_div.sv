@@ -18,7 +18,7 @@ module ingrid_svc_div (
     input  wire logic        clk,
     input  wire logic        rst,
     input  wire logic        request_valid,
-    input  wire div_op_e     request_op,
+    input  wire logic [3:0] request_op,
     input  wire logic [63:0] request_a,
     input  wire logic [63:0] request_b,
     input  wire logic        response_ready,
@@ -37,6 +37,9 @@ module ingrid_svc_div (
     logic        dividend_negative_q;
     logic        quotient_negative_q;
     logic [63:0] result_q;
+
+    div_op_e request_op_e;
+    assign request_op_e = div_op_e'(request_op);
 
     logic request_accepted;
     logic [63:0] eff_a, eff_b, mag_a, mag_b;
@@ -113,21 +116,21 @@ module ingrid_svc_div (
     // Precompute normalized operands, signs and fast-path results from the
     // incoming request (sampled only on acceptance).
     always_comb begin
-        eff_a = normalize_operand(request_op, request_a);
-        eff_b = normalize_operand(request_op, request_b);
+        eff_a = normalize_operand(request_op_e, request_a);
+        eff_b = normalize_operand(request_op_e, request_b);
         sign_a = eff_a[63];
         sign_b = eff_b[63];
-        mag_a = magnitude(request_op, eff_a);
-        mag_b = magnitude(request_op, eff_b);
+        mag_a = magnitude(request_op_e, eff_a);
+        mag_b = magnitude(request_op_e, eff_b);
         zero_divisor_v = (eff_b == 64'd0);
         overflow_v = 1'b0;
-        if (is_signed_op(request_op) && (eff_a == 64'h8000000000000000
-            || (is_word_op(request_op) && eff_a == 64'hffffffff80000000))) begin
+        if (is_signed_op(request_op_e) && (eff_a == 64'h8000000000000000
+            || (is_word_op(request_op_e) && eff_a == 64'hffffffff80000000))) begin
             overflow_v = (eff_b == 64'hffffffffffffffff);
         end
         fast_result_v = zero_divisor_v
-            ? zero_div_result(request_op, request_a)
-            : overflow_result(request_op);
+            ? zero_div_result(request_op_e, request_a)
+            : overflow_result(request_op_e);
     end
 
     // One radix-2 restoring step evaluated from the registered state.
@@ -167,19 +170,19 @@ module ingrid_svc_div (
         end else begin
             priority case (state_q)
                 DIV_IDLE: if (request_accepted) begin
-                    op_q <= request_op;
+                    op_q <= request_op_e;
                     if (zero_divisor_v || overflow_v) begin
                         result_q <= fast_result_v;
                         state_q <= DIV_RESP;
                     end else begin
-                        dividend_q <= is_word_op(request_op)
+                        dividend_q <= is_word_op(request_op_e)
                             ? (mag_a << 32) : mag_a;
                         divisor_q <= mag_b;
                         remainder_q <= 65'b0;
                         quotient_q <= 64'b0;
                         count_q <= 7'd0;
-                        dividend_negative_q <= is_signed_op(request_op) && sign_a;
-                        quotient_negative_q <= is_signed_op(request_op)
+                        dividend_negative_q <= is_signed_op(request_op_e) && sign_a;
+                        quotient_negative_q <= is_signed_op(request_op_e)
                             && (sign_a != sign_b);
                         state_q <= DIV_CALC;
                     end

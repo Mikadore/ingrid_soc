@@ -149,6 +149,7 @@ package ingrid_svc_pkg;
         logic [63:0] immediate;
     } uop_t;
 
+    /* verilator lint_off UNUSEDPARAM */
     // Synchronous trap causes (docs/18 section 7) and interrupt cause bit.
     localparam logic [63:0] CAUSE_INSN_MISALIGNED = 64'd0;
     localparam logic [63:0] CAUSE_INSN_ACCESS = 64'd1;
@@ -179,6 +180,8 @@ package ingrid_svc_pkg;
     localparam logic [11:0] CSR_MCAUSE = 12'h342;
     localparam logic [11:0] CSR_MTVAL = 12'h343;
     localparam logic [11:0] CSR_MIP = 12'h344;
+
+    /* verilator lint_on UNUSEDPARAM */
 
     // ---- Immediate extraction helpers (package-level, fully combinational).
     function automatic logic [63:0] imm_i(input logic [11:0] raw);

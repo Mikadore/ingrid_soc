@@ -30,7 +30,7 @@ import ingrid_svc_pkg::branch_op_e;
 // - a separate branch comparator;
 // - separate PC+imm and 65-bit PC+4 adders outside the ALU result path.
 module ingrid_svc_alu (
-    input  wire alu_op_e    op,
+    input  wire logic [3:0] op,
     input  wire logic [63:0] a,
     input  wire logic [63:0] b,
     output logic [63:0] result,
@@ -38,7 +38,7 @@ module ingrid_svc_alu (
     input  wire logic [63:0] pc_imm,
     output logic [63:0] pc_plus_imm,
     output logic [64:0] pc_plus_four_wide,
-    input  wire branch_op_e  branch_op,
+    input  wire logic [2:0] branch_op,
     input  wire logic [63:0] cmp_a,
     input  wire logic [63:0] cmp_b,
     output logic        branch_taken
