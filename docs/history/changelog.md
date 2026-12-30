@@ -85,6 +85,19 @@ records**. For current behavior, always consult the living docs under
   `MSIP`, `MTIME`, and `MTIMECMP` wired to `irq_software` and `irq_timer`
   ([clint](../features/clint.md)).
 
+### Phase 6 — Pure-GFM Docs Reorg & Single-Source 50 MHz Core Clock (2026-12-29 – 2026-12-30)
+- Reorganized documentation into living docs vs. immutable history, added the
+  7-page Ingrid Core Overview, and wired the standalone Sphinx RTD site build
+  (`docs-site/` → `build/docs/html/` via Ninja).
+- Confined core frequency configuration to `PlatformMapConfig.core_clock_hz`
+  in `build.py` (set to **50 MHz** while preserving `core_pll` and CDC
+  boundaries), added `pybuild.qsys_stage` to patch `core_pll` during QSys
+  staging, parameterized `src/uart.spade`'s `baud_divisor` port via
+  `ingrid_uart_map_pkg`, closed Quartus 50 MHz timing (`58.20 MHz` Fmax,
+  `+2.818 ns` setup slack), and verified live 50 MHz DE10-Nano → Pi Zero UART
+  TX (`INGRID\r\n`, divisor `27`)
+  ([30-50mhz-single-source-clock-bringup](bringup-log/30-50mhz-single-source-clock-bringup.md)).
+
 ---
 
 ## Legacy Document ID Lookup (`docs/01`–`docs/29`)

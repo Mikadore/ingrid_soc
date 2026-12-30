@@ -133,13 +133,23 @@ host-specific values enter through env vars or `ingrid.local.toml`.
   `spadec`, `state.bincode`, `compiler_hash`, `swim.log`) and its own
   directories (`spade/`, `spade-language-server/`), none of which ingrid
   uses for anything else.
-- `build.py` is the declarative source for the local AXI-Lite smoke register
-  window (`ProjectConfig.maps`). The Ninja `register-map` alias runs
-  `pybuild.mapgen` and generates `build/generated/smoke_axil_regs_pkg.sv` and
-  `build/generated/ingrid_smoke_axil_regs.h`; RTL and the Python cocotb test
-  consume the same declaration. The values are local offsets only. No HPS
-  physical base, bridge map, or IRQ is invented while QSys revision one is
-  unresolved.
+- `build.py` is the single declarative source for both the local AXI-Lite smoke
+  register window (`ProjectConfig.maps`) and the DE10-Nano platform map
+  (`ProjectConfig.platform_map`, including `core_clock_hz` and `uart_target_baud`).
+  The Ninja `register-map` alias runs `pybuild.mapgen` to emit synchronized
+  SystemVerilog (`smoke_axil_regs_pkg.sv`, `ingrid_mbox_map_pkg.sv`,
+  `ingrid_uart_map_pkg.sv`, `ingrid_clint_map_pkg.sv`), C, GNU `ld`, Rust, Zig,
+  and JSON views under `build/generated/`.
+- **Single-source core clock reconfiguration:** Changing `core_clock_hz` in
+  `build.py` (default `50_000_000` Hz) automatically updates CLINT's
+  `clint_tick_hz`, derives and range-checks `ingrid_uart`'s 16× oversampling
+  `INGRID_UART_BAUD_DIVISOR` (failing fast if integer baud error exceeds 3%),
+  patches `core_pll.gui_output_clock_frequency0` in the staged
+  `build/ghrd/soc_system.qsys` via `pybuild.qsys_stage` without modifying
+  `platform/ghrd/soc_system.qsys`, and updates simulation bench clock/baud
+  timings through `build/generated/ingrid_platform.json`. `core_pll` and the
+  `clk_0`↔`core_pll` CDC crossings remain in place so the core clock stays
+  reconfigurable.
 
 **Policy:** `mkimage` must never come from the SoC EDS install tree
 (`~/intelFPGA/.../embedded/host_tools/...`). The resolver refuses
