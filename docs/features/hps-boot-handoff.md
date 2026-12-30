@@ -36,9 +36,16 @@ In scope: first HPS-controlled boot milestone.
 
 Out of scope (must stay explicit): caches, FENCE.I, S/U modes, DMA, a
 hardware copy engine, HPS DDR use, SD-card or board programming as a build
-side effect. Live DE10-Nano hardware verification of Linux `uio_pdrv_genirq`
-SPI 43 interrupt delivery and warm core restart remains pending (simulation,
-QSys generation, and Rust host fixture tests are verified separately).
+side effect, and Rust-controlled FPGA programming (live board runs configure
+the FPGA explicitly over JTAG; warm core restart resets only the soft-core
+subsystem inside an already-configured FPGA image). Live DE10-Nano hardware
+verification of Linux `uio_pdrv_genirq` SPI `43` interrupt delivery, legacy
+IRQ-less DTB polling fallback, and repeatable warm core restart (`--hold` and
+`--auto-resume`) is recorded in
+[31-hps-uio-irq-and-warm-restart-bringup.md](../history/bringup-log/31-hps-uio-irq-and-warm-restart-bringup.md);
+fabric UART RX board validation, dedicated live RV64M/CLINT payload runs,
+fault-injected watchdog recovery, and unsolicited payload `HPS_NOTIFY` on
+hardware remain pending.
 
 ## 2. Authoritative source of constants
 
@@ -491,9 +498,14 @@ Levels are reported separately, never conflated:
 4. **Vendor**: `qsys-generate` for the modified system (checked in CI when
    available) and the full `ninja -f build/build.ninja ghrd-bitstream` +
    timing reports; init-file resolution verified through the compile.
-5. **Board**: explicitly manual and out of scope for the implementing
-   change; live DE10-Nano verification of SPI `43` UIO interrupt delivery and
-   warm core restart remains pending.
+5. **Board**: explicitly manual and never triggered as a build/test side
+   effect. Live DE10-Nano verification of SPI `43` UIO interrupt delivery,
+   legacy IRQ-less DTB polling fallback, and repeatable warm core restart
+   (`--hold` and 5× consecutive `--auto-resume` cycles, after explicit JTAG
+   FPGA reconfiguration) is recorded in
+   [31-hps-uio-irq-and-warm-restart-bringup.md](../history/bringup-log/31-hps-uio-irq-and-warm-restart-bringup.md).
+   Fabric UART RX board validation, dedicated live RV64M/CLINT payload runs,
+   and Rust-controlled FPGA programming remain pending.
 
 The GHRD clock-crossing, mailbox, and warm-restart CDC constraints are added to
 the staged SDC (`platform/ghrd/DE10_NANO_SOC_GHRD.sdc`): `set_false_path` from
@@ -574,19 +586,23 @@ is not changed until the contract is updated.
   machine timer interrupts (cause 7, `mie.MTIE`); the bootloader handler must
   treat non-external interrupts per §6.2. Clock/reset/address/CDC: same
   pattern as the mailbox; do not share state with the mailbox.
-- **HPS IRQ (implemented in RTL/QSys/DT/Rust/Zig; pending live board verification):**
+- **HPS IRQ (verified in RTL/QSys/DT/Rust/Zig and on live DE10-Nano hardware):**
   `ingrid_mailbox.irq_hps` is wired to `hps_0.f2h_irq0[3]` (GIC SPI 43 / GIC ID
   75, active-high level), exposed via `image/kernel-de10-nano-uio-mbox-irq.patch`,
   and consumed by `Mailbox::wait_result_irq`, `wait_ready_irq`,
   `wait_hps_notify`, `WaitMode::{Auto,Irq,Poll}`, and `ingrid-hps mbox
   notify-{status,ack,wait}` / `boot run --wait-mode`. Polling remains fully
-  supported and is the automatic fallback on older bitstreams/DTBs.
-- **Repeatable warm core restart (implemented in RTL/QSys/Rust/bootloader; pending live board verification):**
+  supported and is verified on board as the automatic fallback on legacy
+  IRQ-less DTBs ([31-hps-uio-irq-and-warm-restart-bringup.md](../history/bringup-log/31-hps-uio-irq-and-warm-restart-bringup.md)).
+- **Repeatable warm core restart (verified in RTL/QSys/Rust/bootloader and on live DE10-Nano hardware):**
   `ingrid_bringup` coordinates the cross-clock quiesce + 4-slave barrier-read
   protocol with `ingrid_spade_core_wrapper`, resetting the core, `ingrid_uart`,
   `ingrid_clint`, and `ingrid_mailbox` (`soft_reset`) while keeping
-  `mm_interconnect_0` and shared BRAM intact. See
-  [Platform Designer Integration, CDC, and SoC Peripherals](../core-overview/platform-wrapper-and-bus.md).
+  `mm_interconnect_0` and shared BRAM intact — distinct from FPGA
+  reconfiguration (which remains an explicit JTAG step; Rust-controlled FPGA
+  programming remains pending). See
+  [Platform Designer Integration, CDC, and SoC Peripherals](../core-overview/platform-wrapper-and-bus.md)
+  and [31-hps-uio-irq-and-warm-restart-bringup.md](../history/bringup-log/31-hps-uio-irq-and-warm-restart-bringup.md).
 
 ## 12. Evidence and status (filled in after implementation)
 

@@ -89,16 +89,21 @@ continue to the [Ingrid Core Overview](../core-overview/index.md).
   the simplified boot slice (`ingrid_boot_slice_sim`), the real generated QSys
   interconnect & clock-crosser restart torture bench (`ingrid_restart_qsys_sim`),
   and the GHRD on-chip RAM IP.
-- **Hardware (DE10-Nano):** Live board verification has confirmed JTAG fabric
-  programming, Rust `ingrid-hps` UIO BRAM and polled mailbox access, bootloader
-  WFI handoff, Zig `uart-payload.bin` execution, fabric UART `INGRID\r\n` TX on
-  Arduino D0/D1, and `PAYLOAD_ACTIVE` rejection across a cold power cycle
-  ([2026-12-26 board evidence](../history/bringup-log/28-hps-uart-board-evidence.md))
-  and 50 MHz single-source clock operation
-  ([2026-12-30 50 MHz evidence](../history/bringup-log/30-50mhz-single-source-clock-bringup.md)).
-  Live DE10-Nano hardware verification of Linux `uio_pdrv_genirq` SPI 43
-  (`f2h_irq0[3]`) interrupt delivery and HPS-requested warm core restart has
-  **not** been performed yet.
+- **Hardware (DE10-Nano):** Live board verification has confirmed explicit
+  **JTAG** FPGA fabric programming (`quartus_pgm`), Rust `ingrid-hps` UIO BRAM
+  and mailbox access (both polled fallback on a legacy IRQ-less DTB and live
+  Linux `uio_pdrv_genirq` SPI `43` / `f2h_irq0[3]` interrupt delivery on the
+  patched DTB), bootloader `WFI` handoff, `BAD_ENTRY` and `PAYLOAD_ACTIVE`
+  rejections, repeatable HPS-requested **warm core restart** (`--hold` with
+  BRAM preservation and 5× consecutive `--auto-resume` payload-switching
+  cycles, distinct from JTAG FPGA reconfiguration), 50 MHz operation, and
+  fabric UART TX (`INGRID\r\n` on Arduino D0/D1 captured by Pi Zero 2 W)
+  ([2026-12-26 board evidence](../history/bringup-log/28-hps-uart-board-evidence.md),
+  [2026-12-30 50 MHz evidence](../history/bringup-log/30-50mhz-single-source-clock-bringup.md),
+  [2026-12-30 UIO IRQ & warm-restart evidence](../history/bringup-log/31-hps-uio-irq-and-warm-restart-bringup.md)).
+  Fabric UART **RX** board validation, dedicated live-board **RV64M** and
+  **CLINT** payload runs, and **Rust-controlled FPGA programming** (and runtime
+  configfs overlays) remain pending.
 - **Explicit non-claims:** A passing lint check, simulation run, QSys
   generation, or static SD-image build is never evidence of a physical board
   run. Each milestone records the exact level verified.

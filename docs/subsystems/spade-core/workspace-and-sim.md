@@ -200,7 +200,11 @@ simulation/toolchain compatibility update has not been re-run on the board.
   it to restart from PC `0x0000` (`AUTO_RESUME=1`). See
   [Platform Wrapper and Bus](../../core-overview/platform-wrapper-and-bus.md)
   for the full FSM, watchdog, and timeout-recovery contract. (Live DE10-Nano
-  hardware verification of warm restart is pending.)
+  hardware verification of repeatable warm core restart — distinct from JTAG
+  FPGA reconfiguration — is recorded in
+  [31-hps-uio-irq-and-warm-restart-bringup.md](../../history/bringup-log/31-hps-uio-irq-and-warm-restart-bringup.md);
+  stalled-target watchdog fault recovery remains verified in RTL torture
+  simulation.)
 
 ### Avalon-MM host
 

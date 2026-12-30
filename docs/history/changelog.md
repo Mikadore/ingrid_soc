@@ -121,10 +121,22 @@ records**. For current behavior, always consult the living docs under
   clear, `HANDOFF`/`RESULT` zeroing), exposed `BringupControl` and
   `ingrid-hps core restart*`, and added the real-QSys-interconnect torture
   bench (`ingrid_restart_qsys_sim`).
-- **Verification boundary:** Verified via `qsys-generate`, Verilator/Questa
-  simulation, pytest, and Rust host tests; **live DE10-Nano hardware
-  verification of SPI `43` UIO interrupt delivery and warm core restart is
-  pending**.
+- **Verification boundary (at implementation commit):** Verified via
+  `qsys-generate`, Verilator/Questa simulation, pytest, and Rust host tests;
+  live DE10-Nano hardware verification followed in the bring-up run below.
+- **Live DE10-Nano + Pi Zero bring-up (`9a0de72`, 2026-12-30):** Built the
+  50 MHz Phase 7 + Spade Avalon-MM-refactor SOF (`58.74 MHz` Slow 100°C Fmax,
+  `+2.975 ns` setup slack, `0.000` TNS, `20%` ALMs) and patched DTB
+  (`GIC-0 75 Level ingrid-mbox`), configured the FPGA manually over JTAG
+  (`quartus_pgm`), and verified legacy IRQ-less DTB polling fallback, live
+  SPI `43` UIO interrupts (`mbox notify-wait`/`notify-ack`, `--wait-mode irq`,
+  `--wait-mode auto`, `BAD_ENTRY` and `PAYLOAD_ACTIVE` rejections), repeatable
+  warm core restart (`--hold` with BRAM preservation and 5× consecutive
+  `--auto-resume` payload-switching cycles), and 50 MHz fabric UART TX
+  (`INGRID\r\n` × 3 on `pi-zero`)
+  ([31-hps-uio-irq-and-warm-restart-bringup](bringup-log/31-hps-uio-irq-and-warm-restart-bringup.md)).
+  Fabric UART RX board validation, dedicated live RV64M/CLINT payload runs,
+  and Rust-controlled FPGA programming remain pending.
 
 ---
 
