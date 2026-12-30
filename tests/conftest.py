@@ -102,6 +102,7 @@ def fake_repo(tmp_path: Path) -> Path:
         "test_spade_decompress",
         "test_spade_bitmanip",
         "test_spade_pmp",
+        "test_spade_mmu",
         "test_ingrid_uart_irq",
         "test_spade_clint",
         "test_ingrid_clint_irq",
@@ -234,7 +235,7 @@ def fake_repo(tmp_path: Path) -> Path:
     _touch(root / "swim.lock", '[spade]\ncommit = "fixture"\n')
     for name in (
         "main", "alu", "avalon_mm", "bitmanip", "cache_l1_v0", "clint", "common",
-        "csr", "decode", "decompress", "divider", "memory_unit", "multiplier",
+        "csr", "decode", "decompress", "divider", "memory_unit", "mmu", "multiplier",
         "pmp", "regfile", "timer", "uart", "util",
     ):
         _touch(root / "src" / f"{name}.spade", "// fixture\n")

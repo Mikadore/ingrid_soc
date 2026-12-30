@@ -1,0 +1,244 @@
+// Sv39 + Bare Memory Management Unit (MMU) interface for Ingrid's RV64IMACSU core.
+//
+// Scope & architecture (v0):
+//   - Paging modes: Bare (`satp.MODE == 0`) and Sv39 (`satp.MODE == 8`), 3-level
+//     radix-512 page-table walk supporting 4 KiB (level 0), 2 MiB megapages
+//     (level 1), and 1 GiB gigapages (level 2).
+//   - Physical address width: 32-bit (`ADDR_WIDTH = 32`, `rsp_paddr: uint<32>`).
+//     Any Sv39 PTE PPN or Bare address with upper physical bits `[55:32]` /
+//     `[63:32]` non-zero raises `MmuFault::AccessFault`.
+//   - A/D bit policy: Svade (software-managed Accessed/Dirty bits). Leaf PTEs
+//     with `A == 0`, or `Store` accesses to leaf PTEs with `D == 0`, raise
+//     `MmuFault::PageFault`. The PTW is strictly read-only.
+//   - ASIDs: `ASIDLEN = 0` (`satp[59:44]` ignored; `SFENCE.VMA` still honors
+//     the global `G` bit via `sfence_flush_global` = `rs2 == x0`).
+//   - Shared PMP reuse (50 MHz Cyclone V): every PTW PTE read queries the core's
+//     single shared precomputed PMP checker via `ptw_pmp_valid` / `ptw_pmp_addr`
+//     -> `ptw_pmp_ok` (always an 8-byte non-M `Load`). Final-PA PMP checks stay
+//     in `ingrid_spade_core` using `rsp_paddr` and `rsp_eff_is_m_mode`.
+//   - Staged implementation behind one locked interface:
+//       * Milestone 1: Bare bypass + Sv39 3-level PTW + Svade + PMP + 32-bit PA
+//         checks (zero-entry TLB; `sfence_valid` accepted as 1-cycle no-op).
+//       * Milestone 2: Small unified FF TLB (e.g. 16-entry, storing 20-bit PPNs,
+//         page size, and permission/global/dirty bits) + full `SFENCE.VMA`
+//         invalidation (all / non-global / vaddr-targeted / superpage-covering).
+//
+// Behavioral contract summary:
+//   1. Effective privilege:
+//        eff_priv = if priv == 3 && mstatus_mprv && req_access != Fetch {
+//                       mstatus_mpp
+//                   } else {
+//                       priv
+//                   };
+//      `rsp_eff_is_m_mode` reports `eff_priv == 3` for the accepted request.
+//   2. Bare / M-mode bypass (`eff_priv == 3 || satp[63:60] != 8`):
+//      No PTW read and no PMP query. If `req_vaddr[63:32] != 0`, return
+//      `MmuFault::AccessFault`; otherwise return `rsp_paddr = req_vaddr[31:0]`,
+//      `MmuFault::None`.
+//   3. Sv39 canonical VA check (`eff_priv != 3 && satp[63:60] == 8`):
+//      `req_vaddr[63:39]` must all equal `req_vaddr[38]`. Otherwise return
+//      `MmuFault::PageFault` immediately with zero PMP/PTW activity.
+//   4. Sv39 page-table walk (levels `i = 2, 1, 0`, starting `ppn = satp[43:0]`,
+//      accumulating non-leaf global bit `walk_g = false`):
+//        a. Compute 56-bit PTE address `{ppn[43:0], vpn[i], 3'b0}`.
+//           If `ppn[43:20] != 0` -> `MmuFault::AccessFault`.
+//        b. Query `ptw_pmp_valid = true`, `ptw_pmp_addr = {ppn[19:0], vpn[i], 3'b0}`
+//           from registered state. If `!ptw_pmp_ok` -> `MmuFault::AccessFault`
+//           (must NOT issue a `ptw_req_valid` bus read).
+//        c. Issue 64-bit physical read on `ptw_req_valid`/`ptw_req_addr` (held
+//           stable until `ptw_req_ready`), accept response on `ptw_rsp_valid`
+//           (latency >= 0 supported, including same-cycle response).
+//           If `ptw_rsp_fault` -> `MmuFault::AccessFault`.
+//        d. Decode 64-bit PTE:
+//             V=pte[0], R=pte[1], W=pte[2], X=pte[3], U=pte[4], G=pte[5],
+//             A=pte[6], D=pte[7], RSW=pte[9:8] (ignored), PPN=pte[53:10],
+//             reserved=pte[63:54].
+//           - If `!V || (!R && W) || pte[63:54] != 0` -> `MmuFault::PageFault`.
+//           - Non-leaf (`!R && !X`):
+//               * If `i == 0 || D || A || U` -> `MmuFault::PageFault`.
+//               * Otherwise `walk_g = walk_g || G`, `ppn = pte[53:10]`, `i -= 1`.
+//           - Leaf (`R || X`):
+//               * Superpage alignment:
+//                   `i == 2 && pte[27:10] != 0` -> `MmuFault::PageFault`;
+//                   `i == 1 && pte[18:10] != 0` -> `MmuFault::PageFault`.
+//               * Access permissions:
+//                   Fetch: requires `X`;
+//                   Load:  requires `R || (mstatus_mxr && X)`;
+//                   Store: requires `W`.
+//               * Privilege (`U` bit):
+//                   `eff_priv == 0` (U): requires `U`;
+//                   `eff_priv == 1` (S): Fetch requires `!U` (even if `SUM=1`);
+//                                        Load/Store with `U` requires `mstatus_sum`.
+//               * Svade A/D:
+//                   requires `A`, and for Store also requires `D`.
+//                 Any failure above -> `MmuFault::PageFault` (takes priority
+//                 over final-PA > 4 GiB check).
+//               * 32-bit PA range check:
+//                   If `pte[53:30] != 0` -> `MmuFault::AccessFault`.
+//               * Construct 32-bit PA:
+//                   `i == 0`: `{pte[29:10], vaddr[11:0]}`
+//                   `i == 1`: `{pte[29:19], vaddr[20:0]}`
+//                   `i == 2`: `{pte[29:28], vaddr[29:0]}`
+//               * Milestone 2 TLB install: only non-faulting leaves (`MmuFault::None`)
+//                 are installed, with effective global bit `walk_g || G`.
+//   5. Handshakes & reset:
+//      - `req_ready` is high only in `Idle` when `!rst && !sfence_valid`.
+//      - `sfence_ready` is high only in `Idle` when `!rst` (priority over `req_valid`).
+//      - `rsp_valid`, `rsp_paddr`, `rsp_fault`, and `rsp_eff_is_m_mode` are
+//        registered and held stable until `rsp_valid && rsp_ready && !rst`.
+//      - `ptw_req_valid` and `ptw_req_addr` are driven solely from FFs (gated by
+//        `!rst`) and held stable across arbitrary `ptw_req_ready == 0` stalls.
+//      - `busy` is high whenever `!rst` and FSM is not in `Idle`.
+//      - Synchronous `rst` returns to `Idle`, clears `rsp_valid` / `ptw_req_valid`
+//        / `ptw_pmp_valid` / `busy`, and invalidates all TLB entries.
+
+pub enum MmuAccess {
+    Fetch,
+    Load,
+    Store,
+}
+
+pub enum MmuFault {
+    None,
+    PageFault,
+    AccessFault,
+}
+
+pub struct MmuResult {
+    req_ready: bool,
+    rsp_valid: bool,
+    rsp_paddr: uint<32>,
+    rsp_fault: MmuFault,
+    rsp_eff_is_m_mode: bool,
+    sfence_ready: bool,
+    ptw_pmp_valid: bool,
+    ptw_pmp_addr: uint<32>,
+    ptw_req_valid: bool,
+    ptw_req_addr: uint<32>,
+    ptw_rsp_ready: bool,
+    busy: bool,
+}
+
+pub entity ingrid_spade_mmu(
+    clk: clock,
+    rst: bool,
+    // Architectural CSR controls.
+    satp: uint<64>,
+    priv: uint<2>,
+    mstatus_mprv: bool,
+    mstatus_mpp: uint<2>,
+    mstatus_mxr: bool,
+    mstatus_sum: bool,
+    // Translation request channel (Core -> MMU).
+    req_valid: bool,
+    req_vaddr: uint<64>,
+    req_access: MmuAccess,
+    // Translation response backpressure (Core -> MMU).
+    rsp_ready: bool,
+    // SFENCE.VMA invalidation channel (Core -> MMU).
+    sfence_valid: bool,
+    sfence_vaddr_valid: bool,
+    sfence_flush_global: bool,
+    sfence_vaddr: uint<64>,
+    // PTW PMP verdict from core's shared PMP checker.
+    ptw_pmp_ok: bool,
+    // PTW 64-bit physical read response channel (Memory -> MMU).
+    ptw_req_ready: bool,
+    ptw_rsp_valid: bool,
+    ptw_rsp_rdata: uint<64>,
+    ptw_rsp_fault: bool,
+) -> MmuResult {
+    // TODO(Milestone 1): Implement Bare bypass + Sv39 3-level PTW + Svade + PMP
+    // and 32-bit PA checks.
+    //
+    // TODO(Milestone 2): Add unified FF TLB (e.g. 16 entries, 20-bit PPN,
+    // 4 KiB / 2 MiB / 1 GiB page-size tag, R/W/X/U/G/D bits) and full
+    // SFENCE.VMA invalidation (`sfence_vaddr_valid`, `sfence_flush_global`,
+    // `sfence_vaddr`).
+}
+
+// Concrete, flattened simulation boundary for Cocotb (`sim/test/test_spade_mmu.py`).
+// Enum encodings:
+//   req_access: 0 = Fetch, 1 = Load, 2 = Store
+//   rsp_fault:  0 = None,  1 = PageFault, 2 = AccessFault
+#[no_mangle(all)]
+entity ingrid_spade_mmu_dut(
+    clk: clock,
+    rst: bool,
+    satp: uint<64>,
+    priv: uint<2>,
+    mstatus_mprv: bool,
+    mstatus_mpp: uint<2>,
+    mstatus_mxr: bool,
+    mstatus_sum: bool,
+    req_valid: bool,
+    req_vaddr: uint<64>,
+    req_access: uint<2>,
+    req_ready: inv bool,
+    rsp_valid: inv bool,
+    rsp_ready: bool,
+    rsp_paddr: inv uint<32>,
+    rsp_fault: inv uint<2>,
+    rsp_eff_is_m_mode: inv bool,
+    sfence_valid: bool,
+    sfence_vaddr_valid: bool,
+    sfence_flush_global: bool,
+    sfence_vaddr: uint<64>,
+    sfence_ready: inv bool,
+    ptw_pmp_valid: inv bool,
+    ptw_pmp_addr: inv uint<32>,
+    ptw_pmp_ok: bool,
+    ptw_req_valid: inv bool,
+    ptw_req_addr: inv uint<32>,
+    ptw_req_ready: bool,
+    ptw_rsp_valid: bool,
+    ptw_rsp_rdata: uint<64>,
+    ptw_rsp_fault: bool,
+    ptw_rsp_ready: inv bool,
+    busy: inv bool,
+) {
+    let access = match req_access {
+        0u2 => MmuAccess::Fetch,
+        1u2 => MmuAccess::Load,
+        _ => MmuAccess::Store,
+    };
+    let res = inst ingrid_spade_mmu(
+        clk:,
+        rst:,
+        satp:,
+        priv:,
+        mstatus_mprv:,
+        mstatus_mpp:,
+        mstatus_mxr:,
+        mstatus_sum:,
+        req_valid:,
+        req_vaddr:,
+        req_access: access,
+        rsp_ready:,
+        sfence_valid:,
+        sfence_vaddr_valid:,
+        sfence_flush_global:,
+        sfence_vaddr:,
+        ptw_pmp_ok:,
+        ptw_req_ready:,
+        ptw_rsp_valid:,
+        ptw_rsp_rdata:,
+        ptw_rsp_fault:,
+    );
+    set req_ready = res.req_ready;
+    set rsp_valid = res.rsp_valid;
+    set rsp_paddr = res.rsp_paddr;
+    set rsp_fault = match res.rsp_fault {
+        MmuFault::None => 0u2,
+        MmuFault::PageFault => 1u2,
+        MmuFault::AccessFault => 2u2,
+    };
+    set rsp_eff_is_m_mode = res.rsp_eff_is_m_mode;
+    set sfence_ready = res.sfence_ready;
+    set ptw_pmp_valid = res.ptw_pmp_valid;
+    set ptw_pmp_addr = res.ptw_pmp_addr;
+    set ptw_req_valid = res.ptw_req_valid;
+    set ptw_req_addr = res.ptw_req_addr;
+    set ptw_rsp_ready = res.ptw_rsp_ready;
+    set busy = res.busy;
+}
