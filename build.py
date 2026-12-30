@@ -323,6 +323,12 @@ def project(root: Path) -> ProjectConfig:
             (_P("build/spade.sv"),),
             "ingrid_spade_core",
         ),
+        "ingrid_spade_mmu_dut": FileSet(
+            "ingrid_spade_mmu_dut",
+            "generated Spade RV64 Sv39 MMU Cocotb top",
+            (_P("build/spade.sv"),),
+            "ingrid_spade_core",
+        ),
         "ingrid_spade_timer": FileSet(
             "ingrid_spade_timer",
             "generated Spade timer Cocotb top",
@@ -1015,6 +1021,7 @@ def project(root: Path) -> ProjectConfig:
             ("test_spade_core_reference", "ingrid_spade_core"),
             ("test_spade_csr", "ingrid_spade_csr_dut"),
             ("test_spade_pmp", "ingrid_spade_pmp_dut"),
+            ("test_spade_mmu", "ingrid_spade_mmu_dut"),
             ("test_spade_alu", "ingrid_spade_alu_dut"),
             ("test_spade_regfile", "ingrid_spade_regfile_dut"),
             ("test_spade_decode", "ingrid_spade_decode_dut"),
@@ -1290,6 +1297,7 @@ def project(root: Path) -> ProjectConfig:
             _P("src/decompress.spade"),
             _P("src/divider.spade"),
             _P("src/memory_unit.spade"),
+            _P("src/mmu.spade"),
             _P("src/multiplier.spade"),
             _P("src/pmp.spade"),
             _P("src/regfile.spade"),
