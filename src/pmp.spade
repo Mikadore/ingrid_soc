@@ -283,6 +283,63 @@ fn check_span_with_table(
     }
 }
 
+fn check_span_with_table32(
+    table: PmpTable,
+    addr: uint<32>,
+    access_size: uint<4>,
+    is_m_mode: bool,
+) -> bool {
+    if access_size == 0u4 || access_size > 8u4 {
+        false
+    } else {
+        let offset: uint<2> = trunc(addr);
+        let offset4: uint<4> = zext(offset);
+        let span_end: uint<5> = offset4 + access_size;
+        let needs_g1: bool = span_end > 4u5;
+        let needs_g2: bool = span_end > 8u5;
+
+        // Caller guarantees addr[63:32] == 0 (32-bit physical address space),
+        // so hi0 == 0 and a 30-bit granule carry means hi == 1 (matches only
+        // all-32-bit NAPOT entries covering >= 4 GiB).
+        let g0: uint<30> = trunc(addr >> 2);
+        let g0_31: uint<31> = zext(g0);
+        let g1_31: uint<31> = trunc(g0_31 + 1u31);
+        let g2_31: uint<31> = trunc(g0_31 + 2u31);
+        let g1: uint<30> = trunc(g1_31);
+        let g2: uint<30> = trunc(g2_31);
+        let g1_carry: bool = (g1_31 >> 30) != 0u31;
+        let g2_carry: bool = (g2_31 >> 30) != 0u31;
+
+        let g0_ok = pmp_granule_allowed_raw(table, g0, true, false, is_m_mode);
+        let g1_ok = if needs_g1 { pmp_granule_allowed_raw(table, g1, !g1_carry, g1_carry, is_m_mode) } else { true };
+        let g2_ok = if needs_g2 { pmp_granule_allowed_raw(table, g2, !g2_carry, g2_carry, is_m_mode) } else { true };
+        g0_ok && g1_ok && g2_ok
+    }
+}
+
+// Fast 32-bit-address entry point for ingrid_spade_core (caller checks
+// addr[63:32] == 0 separately and registers addr/size/access ahead of PMP).
+pub fn pmp_access_allowed_precomp32(
+    cfg0: uint<64>,
+    pmpaddr0: uint<64>, pmpaddr1: uint<64>, pmpaddr2: uint<64>, pmpaddr3: uint<64>,
+    pmpaddr4: uint<64>, pmpaddr5: uint<64>, pmpaddr6: uint<64>, pmpaddr7: uint<64>,
+    hm0: uint<30>, hm1: uint<30>, hm2: uint<30>, hm3: uint<30>,
+    hm4: uint<30>, hm5: uint<30>, hm6: uint<30>, hm7: uint<30>,
+    addr: uint<32>,
+    access_size: uint<4>,
+    is_m_mode: bool,
+    access: PmpAccess,
+) -> bool {
+    let table = build_table(
+        cfg0,
+        pmpaddr0, pmpaddr1, pmpaddr2, pmpaddr3,
+        pmpaddr4, pmpaddr5, pmpaddr6, pmpaddr7,
+        hm0, hm1, hm2, hm3, hm4, hm5, hm6, hm7,
+        is_m_mode, access,
+    );
+    check_span_with_table32(table, addr, access_size, is_m_mode)
+}
+
 // Fast production entry point using NAPOT masks pre-registered in ingrid_machine_csr.
 pub fn pmp_access_allowed_precomp(
     cfg0: uint<64>,

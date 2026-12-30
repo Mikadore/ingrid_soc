@@ -1,23 +1,30 @@
 // Sequential RV64IMACSU + Zicntr + Zbb core (single-hart Bare S-mode without
 // MMU, 8-entry PMP with G=0, unified 64-bit Avalon-MM master).
 //
-// 50 MHz Cyclone V timing-closure microarchitecture:
-//   - Single shared 30-bit PMP checker (`pmp_access_allowed_precomp`) using
-//     NAPOT masks pre-registered inside `ingrid_machine_csr`, a balanced
-//     3-level priority tree, and 31-bit granule increments across FetchRequest
-//     (pc), FetchResponse (registered `pc_plus_2_r`), and DataRequest
-//     (registered `data_addr_r`).
+// 50+ MHz Cyclone V timing-closure microarchitecture:
+//   - Single shared 30-bit PMP checker (`pmp_access_allowed_precomp32`) using
+//     NAPOT masks pre-registered inside `ingrid_machine_csr`, pre-registered
+//     32-bit query inputs (`pmp_req_addr_r`, `pmp_req_size_r`,
+//     `pmp_req_access_r`), a balanced 3-level priority tree, and 31-bit
+//     granule increments (callers range-check `addr[63:32] == 0` separately).
 //   - `regfile` read ports are driven directly from `fetched_r` instruction
-//     bits (in parallel with `DecodedInstruction::decode`, never in series!).
+//     bits (in parallel with `DecodedInstruction::decode`, never in series!),
+//     and writeback is registered in `wb_r` (with `dbg_value` forwarding) so
+//     the 9-way writeback mux never feeds the 2,041-FF regfile combinationally
+//     (0 extra cycles; `wb_r` commits while the core is in FetchRequest or
+//     AtomicOrderAfter).
+//   - Failed `SC` commits (`rd = 1`, `instret`, reservation clear, `pc`) are
+//     deferred via `sc_fail_pending_r` to `AtomicOrderAfter && order_ack`,
+//     severing PMP from `regfile`, `CSR/minstret`, and `next_pc` (0 extra cycles).
 //   - `TrapEntry` (1-cycle FSM state): registers `(trap_cause_r, trap_tval_r,
-//     trap_epc_r)` on any exception/interrupt, decoupling PMP/ALU/IRQ from
-//     CSR delegation + 64-bit vectored `mtvec`/`stvec` adder -> `pc` (0 extra
-//     cycles on non-trapping instructions).
+//     trap_epc_r)` via flat `match state` selection on any exception/interrupt,
+//     decoupling PMP/ALU/decode/IRQ from CSR delegation + 64-bit vectored
+//     `mtvec`/`stvec` adder -> `pc` (0 extra cycles on non-trapping instructions).
 //   - Split CSR execution (`Execute` -> `Compute` -> `CsrCommit`): `Execute`
 //     registers decoded CSR/MRET/SRET fields into `prepared`; `Compute` reads
 //     CSR + checks legality + computes RMW value into `csr_wdata_r`/`csr_old_r`;
 //     `CsrCommit` commits `csr_wdata_r` via `direct_write_valid` and writes
-//     `csr_old_r` to `regfile` (zero path from `decode` or `selected_read`
+//     `csr_old_r` to `wb_r` (zero path from `decode` or `selected_read`
 //     into CSR FFs or regfile!).
 //   - `AmoReadResponse` latches `amo_old_r` only; `AmoWriteRequest` computes
 //     `amo_compute(atomic_op, amo_old_r, write_data)` directly from FFs.
@@ -53,7 +60,7 @@ use ingrid_spade::decompress::{FetchedInstruction, build_fetched_instruction};
 use ingrid_spade::divider::ingrid_divider;
 use ingrid_spade::memory_unit::{FetchRequest, DataRequest, ingrid_spade_memory};
 use ingrid_spade::multiplier::ingrid_multiplier;
-use ingrid_spade::pmp::{pmp_access_allowed_precomp, PmpAccess};
+use ingrid_spade::pmp::{pmp_access_allowed_precomp32, PmpAccess};
 
 fn memory_access_size(op: MemoryOp) -> uint<4> {
     match op {
@@ -232,13 +239,17 @@ entity ingrid_spade_core(
     decl next_res_is_d;
     decl next_amo_old;
     decl next_atomic_order_ready;
+    decl next_sc_fail_pending;
+    decl next_pmp_req_addr;
+    decl next_pmp_req_size;
+    decl next_pmp_req_access;
     decl next_trap_cause;
     decl next_trap_tval;
     decl next_trap_epc;
     decl next_csr_old;
     decl next_csr_wdata;
     decl next_csr_wen;
-    decl writeback;
+    decl next_wb;
 
     decl csr_check;
     decl csr_direct_write_valid;
@@ -281,6 +292,19 @@ entity ingrid_spade_core(
     reg(clk) res_is_d_r: bool reset(rst: false) = next_res_is_d;
     reg(clk) amo_old_r: uint<64> reset(rst: 0u64) = next_amo_old;
     reg(clk) atomic_order_ready: bool reset(rst: false) = next_atomic_order_ready;
+    // Latched failed-SC flag so rd=1 / instret / pc commit in AtomicOrderAfter
+    // instead of DataRequest (severs PMP -> regfile / CSR / pc paths; 0 extra cycles).
+    reg(clk) sc_fail_pending_r: bool reset(rst: false) = next_sc_fail_pending;
+    // Pre-registered 32-bit PMP query inputs (loaded on transitions into
+    // FetchRequest, FetchResponse, and DataRequest; removes state decode,
+    // 64-bit muxing, and upper-32b comparators from the PMP critical path).
+    reg(clk) pmp_req_addr_r: uint<32> reset(rst: 0u32) = next_pmp_req_addr;
+    reg(clk) pmp_req_size_r: uint<4> reset(rst: 2u4) = next_pmp_req_size;
+    reg(clk) pmp_req_access_r: PmpAccess reset(rst: PmpAccess::Fetch) = next_pmp_req_access;
+    // Registered regfile writeback (commits to regs on the next cycle while the
+    // core is in FetchRequest or AtomicOrderAfter: 0 extra cycles, cuts the
+    // 9-way writeback mux + 2041-FF regfile fanout off ALU/Zbb/Div/Load paths).
+    reg(clk) wb_r: Option<(uint<5>, uint<64>)> reset(rst: None) = next_wb;
     // Latched trap descriptor applied in TrapEntry (1-cycle decoupling of
     // PMP/ALU/IRQ from CSR delegation and 64-bit mtvec/stvec adder).
     reg(clk) trap_cause_r: uint<64> reset(rst: 0u64) = next_trap_cause;
@@ -318,7 +342,7 @@ entity ingrid_spade_core(
     let raw_opcode: uint<7> = trunc(raw_canon);
     let decoded = DecodedInstruction::decode(raw_canon);
     let (rs1_raw, rs2, dbg_read) = inst regfile::regfile::<64>(
-        clk:, rst:, rs1: raw_rs1_idx, rs2: raw_rs2_idx, dbg: dbg_addr, wr: writeback,
+        clk:, rst:, rs1: raw_rs1_idx, rs2: raw_rs2_idx, dbg: dbg_addr, wr: wb_r,
     );
     // LUI zeroes operand A (rs1=0); all other instructions use rs1_raw directly.
     let rs1_eff: uint<64> = if raw_opcode == 0b0110111u7 { 0u64 } else { rs1_raw };
@@ -462,39 +486,26 @@ entity ingrid_spade_core(
     let mdu_response_consumed = awaiting_mdu && mdu_response_valid;
 
     // --- Single Shared 30-bit Precomputed PMP Checker ---
-    // ALL address inputs are PURE FFs (`pc`, `pc_plus_2_r`, `data_addr_r`), and
-    // NAPOT masks `csr.pmp_hm0..7` are pre-registered FFs!
+    // ALL query inputs (`pmp_req_addr_r`, `pmp_req_size_r`, `pmp_req_access_r`)
+    // and NAPOT masks (`csr.pmp_hm0..7`) are PURE FFs with zero front-end muxing
+    // and zero upper-32b comparators (callers check addr[63:32] == 0 separately).
     let data_size = if prepared.is_atomic {
         atomic_access_size(prepared.atomic_op)
     } else {
         memory_access_size(prepared.memory_op)
     };
-    let pmp_check_addr: uint<64> = if fetching {
-        pc
-    } else if awaiting_fetch {
-        pc_plus_2_r
-    } else {
-        data_addr_r
-    };
-    let pmp_check_size: uint<4> = if fetching || awaiting_fetch {
-        2u4
-    } else {
-        data_size
-    };
-    let pmp_check_access = if fetching || awaiting_fetch {
-        PmpAccess::Fetch
-    } else if prepared.is_load || prepared.is_lr {
+    let data_pmp_access = if prepared.is_load || prepared.is_lr {
         PmpAccess::Load
     } else {
         PmpAccess::Store
     };
-    let shared_pmp_ok = pmp_access_allowed_precomp(
+    let shared_pmp_ok = pmp_access_allowed_precomp32(
         csr.pmpcfg0,
         csr.pmpaddr0, csr.pmpaddr1, csr.pmpaddr2, csr.pmpaddr3,
         csr.pmpaddr4, csr.pmpaddr5, csr.pmpaddr6, csr.pmpaddr7,
         csr.pmp_hm0, csr.pmp_hm1, csr.pmp_hm2, csr.pmp_hm3,
         csr.pmp_hm4, csr.pmp_hm5, csr.pmp_hm6, csr.pmp_hm7,
-        pmp_check_addr, pmp_check_size, csr.is_m_mode, pmp_check_access,
+        pmp_req_addr_r, pmp_req_size_r, csr.is_m_mode, pmp_req_access_r,
     );
     let fetch_pmp_ok = shared_pmp_ok;
     let fetch_cont_pmp_ok = shared_pmp_ok;
@@ -676,48 +687,51 @@ entity ingrid_spade_core(
     let wait_wake_trap = wait_wake && csr.interrupt_pending;
 
     // Any trap raises `enter_trap`, latching (cause, tval, epc) into TrapEntry!
-    let enter_trap = fetch_request_trap || fetch_response_trap || execute_trap
-        || compute_trap || mdu_request_trap || data_request_trap || data_response_trap
-        || amo_response_trap || wait_wake_trap;
-    let pending_trap_cause: uint<64> = if fetch_request_trap {
-        fetch_request_cause
-    } else if fetch_response_trap {
-        1u64
-    } else if execute_trap {
-        execute_cause
-    } else if compute_trap {
-        compute_cause
-    } else if mdu_request_trap {
-        1u64
-    } else if data_request_trap {
-        if data_access_fault {
+    // Flat `match state` avoids a 9-level priority cascade from decode/PMP.
+    let enter_trap = match state {
+        CoreState::FetchRequest => fetch_request_trap,
+        CoreState::FetchResponse => fetch_response_adapter_fault || beat1_cont_fault,
+        CoreState::FetchHiResponse => fetch_hi_response_fault,
+        CoreState::Execute => execute_trap,
+        CoreState::Compute => compute_trap,
+        CoreState::MduRequest => mdu_request_trap,
+        CoreState::DataRequest => data_request_trap,
+        CoreState::DataResponse => data_response_trap,
+        CoreState::AmoReadResponse => amo_response_trap,
+        CoreState::AmoWriteResponse => amo_response_trap,
+        CoreState::Wait => wait_wake_trap,
+        _ => false,
+    };
+    let pending_trap_cause: uint<64> = match state {
+        CoreState::FetchRequest => fetch_request_cause,
+        CoreState::FetchResponse => 1u64,
+        CoreState::FetchHiResponse => 1u64,
+        CoreState::Execute => execute_cause,
+        CoreState::Compute => compute_cause,
+        CoreState::MduRequest => 1u64,
+        CoreState::DataRequest => if data_access_fault {
             if prepared.is_load || prepared.is_lr { 5u64 } else { 7u64 }
         } else {
             if prepared.is_lr { 4u64 } else { 6u64 }
-        }
-    } else if data_response_trap {
-        if prepared.is_load || prepared.is_lr { 4u64 } else { 6u64 }
-    } else if amo_response_trap {
-        6u64
-    } else if wait_wake_trap {
-        csr.interrupt_cause
-    } else {
-        0u64
+        },
+        CoreState::DataResponse => if prepared.is_load || prepared.is_lr { 4u64 } else { 6u64 },
+        CoreState::AmoReadResponse => 6u64,
+        CoreState::AmoWriteResponse => 6u64,
+        CoreState::Wait => csr.interrupt_cause,
+        _ => 0u64,
     };
-    let pending_trap_tval: uint<64> = if fetch_request_trap {
-        fetch_request_tval
-    } else if fetch_response_trap {
-        fetch_response_tval
-    } else if execute_trap {
-        execute_tval
-    } else if compute_trap {
-        compute_tval
-    } else if mdu_request_trap {
-        pc_plus_len
-    } else if data_request_trap || data_response_trap || amo_response_trap {
-        data_addr_r
-    } else {
-        0u64
+    let pending_trap_tval: uint<64> = match state {
+        CoreState::FetchRequest => fetch_request_tval,
+        CoreState::FetchResponse => fetch_response_tval,
+        CoreState::FetchHiResponse => pc_plus_2_r,
+        CoreState::Execute => execute_tval,
+        CoreState::Compute => compute_tval,
+        CoreState::MduRequest => pc_plus_len,
+        CoreState::DataRequest => data_addr_r,
+        CoreState::DataResponse => data_addr_r,
+        CoreState::AmoReadResponse => data_addr_r,
+        CoreState::AmoWriteResponse => data_addr_r,
+        _ => 0u64,
     };
     let pending_trap_epc: uint<64> = if wait_wake_trap { pc_plus_len } else { pc };
 
@@ -727,7 +741,7 @@ entity ingrid_spade_core(
     let csr_compute_ok = computing && !rst && prepared.is_csr && !csr.csr_illegal && seq_ok;
     let csr_commit_done = committing_csr && !rst;
 
-    // Local per-state commit flags (NEVER depend on global `enter_trap`!).
+    // Local per-state commit flags (NEVER depend on global `enter_trap` or PMP!).
     let alu_commit = computing && !rst && !compute_seq_trap && prepared.is_alu;
     let bitmanip_commit = computing && !rst && !compute_seq_trap && prepared.is_bitmanip;
     let fence_commit = computing && !rst && !compute_seq_trap && prepared.is_fence && order_ack;
@@ -738,6 +752,7 @@ entity ingrid_spade_core(
     let load_commit = awaiting_data && !rst && data_done && !data_fault && prepared.is_load;
     let lr_commit = awaiting_data && !rst && data_done && !data_fault && prepared.is_lr;
     let sc_success_commit = awaiting_data && !rst && data_done && !data_fault && prepared.is_sc;
+    let sc_fail_retire = atomic_order_after && !rst && order_ack && sc_fail_pending_r;
     let store_commit = awaiting_data && !rst && data_done && !data_fault && prepared.is_store;
     let amo_commit = awaiting_amo_write && !rst && data_done && !data_fault;
 
@@ -747,7 +762,7 @@ entity ingrid_spade_core(
         || alu_commit || bitmanip_commit || fence_commit
         || branch_taken_commit || branch_untaken_commit || jump_commit
         || mdu_commit || load_commit || lr_commit || sc_success_commit
-        || sc_fail_commit || store_commit || amo_commit;
+        || sc_fail_retire || store_commit || amo_commit;
 
     // --- State Register Updates ---
     // Unconditionally latch pc+2 in FetchRequest (decoupled from PMP/fetch_ready).
@@ -814,7 +829,7 @@ entity ingrid_spade_core(
 
     // Reservation cleared in TrapEntry (any trap/IRQ), MRET/SRET, SC, store, AMO, reset.
     let clear_reservation = trap_commit || mret_valid || sret_valid
-        || sc_fail_commit || sc_success_commit || store_commit || amo_commit;
+        || sc_fail_retire || sc_success_commit || store_commit || amo_commit;
     let next_res_valid = if clear_reservation {
         false
     } else if lr_commit {
@@ -834,6 +849,13 @@ entity ingrid_spade_core(
     } else {
         atomic_order_ready
     };
+    let next_sc_fail_pending = if sc_fail_commit {
+        true
+    } else if atomic_order_after && order_ack {
+        false
+    } else {
+        sc_fail_pending_r
+    };
 
     let next_trap_cause = if enter_trap { pending_trap_cause } else { trap_cause_r };
     let next_trap_tval = if enter_trap { pending_trap_tval } else { trap_tval_r };
@@ -848,7 +870,7 @@ entity ingrid_spade_core(
     let seq_advance = csr_commit_done
         || (wait_wake && !wait_wake_trap)
         || alu_commit || bitmanip_commit || fence_commit || branch_untaken_commit
-        || mdu_commit || sc_fail_commit
+        || mdu_commit || sc_fail_retire
         || load_commit || lr_commit || sc_success_commit || store_commit || amo_commit;
     let next_pc = if trap_commit { csr.trap_target }
         else if mret_valid { mret_target }
@@ -857,13 +879,43 @@ entity ingrid_spade_core(
         else if seq_advance { pc_plus_len }
         else { pc };
 
-    // Regfile writeback: purely local state-specific enables, zero decode/PMP/CSR chain!
-    let writeback = if csr_commit_done && prepared.rd != 0u5 { Some((prepared.rd, csr_old_r)) }
+    // Pre-register PMP query inputs on transitions into FetchRequest,
+    // FetchResponse (cycle 1, where memory_unit is always in Issue so
+    // fetch_done == false), and DataRequest — ZERO dependency on shared_pmp_ok!
+    let compute_mem_op = computing && (prepared.is_load || prepared.is_store || prepared.is_atomic);
+    let load_fetch_pmp = computing || committing_csr || in_trap_entry
+        || awaiting_data || waiting || awaiting_mdu || atomic_order_after;
+    let next_pmp_req_addr: uint<32> = if compute_mem_op {
+        trunc(alu.result)
+    } else if awaiting_fetch {
+        trunc(pc_plus_2_r)
+    } else if load_fetch_pmp {
+        trunc(next_pc)
+    } else {
+        pmp_req_addr_r
+    };
+    let next_pmp_req_size: uint<4> = if compute_mem_op {
+        data_size
+    } else if awaiting_fetch || load_fetch_pmp {
+        2u4
+    } else {
+        pmp_req_size_r
+    };
+    let next_pmp_req_access = if compute_mem_op {
+        data_pmp_access
+    } else if awaiting_fetch || load_fetch_pmp {
+        PmpAccess::Fetch
+    } else {
+        pmp_req_access_r
+    };
+
+    // Registered regfile writeback: purely local state-specific enables, zero decode/PMP/CSR chain!
+    let next_wb = if csr_commit_done && prepared.rd != 0u5 { Some((prepared.rd, csr_old_r)) }
         else if alu_commit { Some((prepared.rd, alu.result)) }
         else if bitmanip_commit { Some((prepared.rd, bitmanip_result)) }
         else if jump_commit { Some((prepared.rd, pc_plus_len)) }
         else if mdu_commit { Some((prepared.rd, mdu_response_result)) }
-        else if sc_fail_commit { Some((prepared.rd, 1u64)) }
+        else if sc_fail_retire { Some((prepared.rd, 1u64)) }
         else if sc_success_commit { Some((prepared.rd, 0u64)) }
         else if load_commit || lr_commit { Some((prepared.rd, load_value)) }
         else if amo_commit { Some((prepared.rd, amo_old_r)) }
@@ -950,5 +1002,9 @@ entity ingrid_spade_core(
     set halt = false;
     set halt_reason = HaltReason::None;
     set halt_pc = 0u64;
-    set dbg_value = dbg_read;
+    let dbg_forwarded = match wb_r {
+        Some((rd, data)) => if rd == dbg_addr && rd != 0u5 { data } else { dbg_read },
+        None => dbg_read,
+    };
+    set dbg_value = dbg_forwarded;
 }
