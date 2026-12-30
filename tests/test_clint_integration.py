@@ -95,7 +95,11 @@ class TestQsysClintIntegration:
         assert ("test_ingrid_clint_irq", "ingrid_boot_slice_sim") in project.sim.spade_tests
         assert (REPO_ROOT / "sw/zig/clint.zig").is_file()
 
-    def test_clint_rtl_offsets_and_pll_tick_rate_match_platform_map(self, project) -> None:
+    def test_clint_rtl_offsets_and_pll_tick_rate_match_platform_map(
+        self, project, tmp_path: Path
+    ) -> None:
+        from pybuild.qsys_stage import patch_qsys_core_pll_mhz, stage_qsys
+
         pm = project.platform_map
         rtl = (REPO_ROOT / "src/clint.spade").read_text()
         assert f"word_offset == 0x{pm.clint_register('MSIP').offset:02x}u32" in rtl
@@ -103,8 +107,19 @@ class TestQsysClintIntegration:
         assert f"word_offset == 0x{pm.clint_register('MTIMECMP').offset:02x}u32" in rtl
 
         qsys = QSYS.read_text()
-        expected_mhz = pm.clint_tick_hz / 1_000_000
         assert (
-            f'<parameter name="gui_output_clock_frequency0" value="{expected_mhz:.1f}" />'
+            f'<parameter name="gui_output_clock_frequency0" value="{pm.core_pll_mhz_str}" />'
             in qsys
         )
+
+        # Staging patches core_pll.gui_output_clock_frequency0 to any target MHz
+        # without touching the tracked template under platform/ghrd/.
+        staged = stage_qsys(QSYS, tmp_path / "soc_system.qsys", core_pll_mhz="62.5")
+        staged_text = staged.read_text()
+        assert '<parameter name="gui_output_clock_frequency0" value="62.5" />' in staged_text
+        assert QSYS.read_text() == qsys
+
+        with pytest.raises(ValueError):
+            patch_qsys_core_pll_mhz(qsys, "0")
+        with pytest.raises(ValueError):
+            patch_qsys_core_pll_mhz("<system></system>", "50.0")

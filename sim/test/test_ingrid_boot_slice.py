@@ -50,6 +50,8 @@ def _load_platform() -> dict:
 
 
 PLATFORM = _load_platform()
+CORE_CLOCK_HZ = int(PLATFORM["core_clock_hz"])
+CORE_CLOCK_PERIOD_PS = round(1_000_000_000_000 / CORE_CLOCK_HZ)
 RAM_BASE = PLATFORM["ram"]["base"]
 RAM_SIZE = PLATFORM["ram"]["size"]
 PAYLOAD_BASE = PLATFORM["payload"]["base"]
@@ -62,6 +64,9 @@ MBOX = PLATFORM["mailbox"]["registers"]
 UART_BASE = PLATFORM["uart"]["core_base"]
 UART_SPAN = PLATFORM["uart"]["core_span"]
 UART_REGS = PLATFORM["uart"]["registers"]
+UART_BAUD_DIVISOR = int(PLATFORM["uart"]["baud_divisor"])
+UART_OVERSAMPLE = int(PLATFORM["uart"]["oversample"])
+UART_BIT_PERIOD_PS = UART_OVERSAMPLE * UART_BAUD_DIVISOR * CORE_CLOCK_PERIOD_PS
 CLINT_BASE = PLATFORM["clint"]["core_base"]
 CLINT_SPAN = PLATFORM["clint"]["core_span"]
 CLINT_REGS = PLATFORM["clint"]["registers"]
@@ -360,19 +365,24 @@ class BootSliceBench:
         self.responder = BootResponder(dut)
         self.bringup = RegisterBus(dut, "bu")
         self.mbox = RegisterBus(dut, "mbox")
-        cocotb.start_soon(self._clock(dut.clk50, 10, 10, 0))
-        # 25 ns average period (12/13 ns) = 40 MHz; offsets exercise CDC phase.
-        cocotb.start_soon(self._clock(dut.clk40, 12, 13, clk40_offset_ns))
+        cocotb.start_soon(self._clock_ps(dut.clk50, 10_000, 10_000, 0))
+        # Core clock derived from build.py PlatformMapConfig.core_clock_hz;
+        # offsets exercise CDC phase relative to the 50 MHz clk_0 domain.
+        low_ps = CORE_CLOCK_PERIOD_PS // 2
+        high_ps = CORE_CLOCK_PERIOD_PS - low_ps
+        cocotb.start_soon(
+            self._clock_ps(dut.clk40, high_ps, low_ps, clk40_offset_ns * 1000)
+        )
 
     @staticmethod
-    async def _clock(signal, high_ns, low_ns, offset_ns):
+    async def _clock_ps(signal, high_ps: int, low_ps: int, offset_ps: int):
         signal.value = 0
-        if offset_ns:
-            await Timer(offset_ns, unit="ns")
+        if offset_ps:
+            await Timer(offset_ps, unit="ps")
         while True:
-            await Timer(low_ns, unit="ns")
+            await Timer(low_ps, unit="ps")
             signal.value = 1
-            await Timer(high_ns, unit="ns")
+            await Timer(high_ps, unit="ps")
             signal.value = 0
 
     async def reset(self, cycles: int = 4) -> None:

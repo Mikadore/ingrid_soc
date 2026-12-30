@@ -192,6 +192,7 @@ class TestQsysUartIntegration:
         assert "module ingrid_uart_wrapper" in wrapper
         assert "ingrid_uart u_ingrid_uart" in wrapper
         assert ".rst             (reset)," in wrapper
+        assert ".baud_divisor    (ingrid_uart_map_pkg::INGRID_UART_BAUD_DIVISOR)," in wrapper
         assert ".irq_uart        (irq)" in wrapper
 
     def test_platform_config_stages_uart_component_inputs(self, project) -> None:

@@ -271,6 +271,8 @@ class TestGeneration:
         assert generated.ready and compiled.ready
         assert not generated.in_group_alias and not compiled.in_group_alias
         assert "platform/ghrd/soc_system.qsys" in result.content
+        assert "pybuild.qsys_stage" in result.content
+        assert "build/generated/ingrid_platform.json" in result.content
         assert "platform/ghrd/DE10_NANO_SoC_GHRD.qsf" in result.content
         assert "build build/ghrd/output_files/DE10_NANO_SoC_GHRD.sof: QUARTUS_COMPILE build/ghrd/soc_system/synthesis/soc_system.qip build/ghrd/soc_system.sopcinfo" in result.content
 

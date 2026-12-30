@@ -1,9 +1,10 @@
 // Platform Designer wrapper for the generated Spade UART entity.
 //
 // The generated entity `ingrid_uart` is emitted by Swim into the shared
-// Spade HDL compiled in the Platform Designer system.  This wrapper only
-// adapts Platform Designer's port names (`reset`, `irq_sender` -> RTL
-// `rst`, `irq_uart`) and keeps the RTL unchanged.
+// Spade HDL compiled in the Platform Designer system.  This wrapper adapts
+// Platform Designer's port names (`reset`, `irq_sender` -> RTL `rst`,
+// `irq_uart`) and binds the build-generated baud divisor from
+// `ingrid_uart_map_pkg` so `src/uart.spade` stays frequency-agnostic.
 `default_nettype none
 
 module ingrid_uart_wrapper (
@@ -40,6 +41,7 @@ module ingrid_uart_wrapper (
         .s_waitrequest   (s_waitrequest),
         .s_readdata      (s_readdata),
         .s_readdatavalid (s_readdatavalid),
+        .baud_divisor    (ingrid_uart_map_pkg::INGRID_UART_BAUD_DIVISOR),
         .tx              (tx),
         .rx              (rx),
         .irq_uart        (irq)

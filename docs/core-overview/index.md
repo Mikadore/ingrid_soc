@@ -14,7 +14,7 @@ It executes one instruction at a time with no pipeline, no speculation, and no c
 Inside the DE10-Nano Platform Designer system (`platform/ghrd/soc_system.qsys`), the SoC is split across two fabric clock domains:
 
 - **50 MHz `clk_0` domain (`FPGA_CLK1_50`):** hosts the HPS lightweight bridge (`hps_0.h2f_lw_axi_master` → `mm_bridge_0`), the bring-up register block (`ingrid_bringup`), the HPS↔core doorbell mailbox (`ingrid_mailbox`), and the 128 KiB dual-port M10K on-chip RAM (`onchip_memory2_0`, configured with `singleClockOperation = true` on `clk_0.clk`).
-- **40 MHz `core_pll.outclk0` domain:** hosts `ingrid_spade_core`, the fabric UART (`ingrid_uart`), and the core-local interruptor (`ingrid_clint`), released by `core_reset_controller` once `clk_0.clk_reset` clears and `core_pll.locked` asserts.
+- **Core PLL domain (`core_pll.outclk0`, 50 MHz default):** hosts `ingrid_spade_core`, the fabric UART (`ingrid_uart`), and the core-local interruptor (`ingrid_clint`), released by `core_reset_controller` once `clk_0.clk_reset` clears and `core_pll.locked` asserts. The target frequency is configured once via `PlatformMapConfig.core_clock_hz` in `build.py` (which patches `core_pll` during QSys staging, sets CLINT's tick rate, and derives the UART baud divisor); `core_pll` and the CDC boundaries stay in place so the core clock remains easily reconfigurable.
 
 ```mermaid
 flowchart LR
@@ -31,16 +31,16 @@ flowchart LR
     end
 
     subgraph CDC["Clock-Domain Crossings"]
-        AVM_CDC["QSys Avalon-MM Handshake Crosser (40 to/from 50 MHz)"]
-        IRQ_CDC["mailbox_irq_crosser (altera_irq_clock_crosser, 50 to 40 MHz)"]
-        REL_CDC["Wrapper 2-FF Sync (core_release 50 to 40 MHz)"]
-        STAT_CDC["Bringup 2-FF Sync + Capture (status 40 to 50 MHz)"]
+        AVM_CDC["QSys Avalon-MM Handshake Crosser (core_pll <-> clk_0)"]
+        IRQ_CDC["mailbox_irq_crosser (altera_irq_clock_crosser, clk_0 -> core_pll)"]
+        REL_CDC["Wrapper 2-FF Sync (core_release clk_0 -> core_pll)"]
+        STAT_CDC["Bringup 2-FF Sync + Capture (status core_pll -> clk_0)"]
     end
 
-    subgraph CLK40["40 MHz core_pll.outclk0 Domain"]
+    subgraph CLKCORE["Core PLL Domain (core_pll.outclk0, 50 MHz default)"]
         CORE["ingrid_spade_core_wrapper (ingrid_spade_core)"]
         UART["ingrid_uart (0x20100, 64-bit, 8N1)"]
-        CLINT["ingrid_clint (0x20200, 64-bit, 40 MHz)"]
+        CLINT["ingrid_clint (0x20200, 64-bit, core_pll)"]
         CORE -->|"avm 0x20100"| UART
         CORE -->|"avm 0x20200"| CLINT
         UART -->|"irq_external bit 1"| CORE
@@ -63,10 +63,10 @@ flowchart LR
 
 | Boundary | Direction | Mechanism | Notes |
 |---|---|---|---|
-| Core Avalon master → BRAM `s2` / Mailbox `s0` | 40 MHz ↔ 50 MHz | QSys `altera_avalon_st_handshake_clock_crosser` | Single outstanding command; core stalls on `avm_waitrequest`. Both domains must reset together (never core-only mid-run). |
-| Mailbox doorbell IRQ (`ingrid_mailbox.irq`) | 50 MHz → 40 MHz | `mailbox_irq_crosser` (`altera_irq_clock_crosser`) | Single CDC owner for mailbox IRQ. Feeds `irq_external[0]`; wrapper adds no second synchronizer. |
-| Sticky reset release (`core_release`) | 50 MHz → 40 MHz | Two-flop synchronizer in `ingrid_spade_core_wrapper` | Write-one-to-set (`CONTROL[0]`); holds core in synchronous reset until released by HPS. |
-| Legacy halt status & `core_released` | 40 MHz → 50 MHz | Snapshot in wrapper + 2-FF sync + capture in `ingrid_bringup` | Under M-mode traps, `halt` stays `0`; `STATUS.CORE_RELEASED` confirms reset deassertion. |
+| Core Avalon master → BRAM `s2` / Mailbox `s0` | `core_pll` ↔ `clk_0` | QSys `altera_avalon_st_handshake_clock_crosser` | Single outstanding command; core stalls on `avm_waitrequest`. Both domains must reset together (never core-only mid-run). |
+| Mailbox doorbell IRQ (`ingrid_mailbox.irq`) | `clk_0` → `core_pll` | `mailbox_irq_crosser` (`altera_irq_clock_crosser`) | Single CDC owner for mailbox IRQ. Feeds `irq_external[0]`; wrapper adds no second synchronizer. |
+| Sticky reset release (`core_release`) | `clk_0` → `core_pll` | Two-flop synchronizer in `ingrid_spade_core_wrapper` | Write-one-to-set (`CONTROL[0]`); holds core in synchronous reset until released by HPS. |
+| Legacy halt status & `core_released` | `core_pll` → `clk_0` | Snapshot in wrapper + 2-FF sync + capture in `ingrid_bringup` | Under M-mode traps, `halt` stays `0`; `STATUS.CORE_RELEASED` confirms reset deassertion. |
 | Mailbox staging → shadow handoff | Single 50 MHz domain | Atomic doorbell latch inside `ingrid_mailbox` | Not a clock crossing: isolates HPS speculative staging (`s1`) from the core's read-only shadow (`s0`). |
 
 ---
@@ -220,8 +220,8 @@ All base addresses, spans, and register offsets are declared once in `build.py` 
 | `0x0000_4080`–`0x0000_7FFF` | ~16 KiB | `onchip_memory2_0.s2` | 50 MHz (CDC) | **RESERVED** remainder of the 16 KiB reserved BRAM window (`0x04000`–`0x07FFF`). |
 | `0x0000_8000`–`0x0001_FFFF` | 96 KiB | `onchip_memory2_0.s2` | 50 MHz (CDC) | **PAYLOAD region** — HPS stages executable soft-core binaries here. |
 | `0x0002_0000`–`0x0002_00FF` | 256 B | `ingrid_mailbox.s0` | 50 MHz (CDC) | **Doorbell Mailbox** (64-bit, 32 words: `ID`, `CAPS`, shadow staging regs, `IRQ_STATUS`, `ACK`, `CORE_STATUS`, `DOORBELL_COUNT`). |
-| `0x0002_0100`–`0x0002_01FF` | 256 B | `ingrid_uart.s0` | 40 MHz (native) | **Fabric UART** (`DATA`, `STATUS`, `IRQ_ENABLE`, `IRQ_PENDING`, `IRQ_CLEAR`; lane 0, 8N1 ~113636 baud). |
-| `0x0002_0200`–`0x0002_02FF` | 256 B | `ingrid_clint.s0` | 40 MHz (native) | **CLINT** (`0x00 MSIP`, `0x08 MTIME`, `0x10 MTIMECMP`; 40 MHz tick). |
+| `0x0002_0100`–`0x0002_01FF` | 256 B | `ingrid_uart.s0` | `core_pll` (native) | **Fabric UART** (`DATA`, `STATUS`, `IRQ_ENABLE`, `IRQ_PENDING`, `IRQ_CLEAR`; lane 0, 8N1 115200 nominal via generated baud divisor). |
+| `0x0002_0200`–`0x0002_02FF` | 256 B | `ingrid_clint.s0` | `core_pll` (native) | **CLINT** (`0x00 MSIP`, `0x08 MTIME`, `0x10 MTIMECMP`; `core_clock_hz` tick). |
 
 ### HPS Lightweight Bridge Map (`hps_0.h2f_lw_axi_master`, base `0xFF20_0000`)
 
@@ -241,9 +241,9 @@ All base addresses, spans, and register offsets are declared once in `build.py` 
 
 | Core Input | QSys Source(s) | CDC | `mip` / `mie` Bit | `mcause` | Priority |
 |---|---|---|---|---|---:|
-| `irq_external` | `ingrid_spade_core_wrapper` OR-reduces `irq_external[1:0]`: bit `0` = `mailbox_irq_crosser.sender` (`ingrid_mailbox.irq`), bit `1` = `ingrid_uart.irq_sender` | Bit 0: `altera_irq_clock_crosser` (50→40 MHz). Bit 1: native 40 MHz | Bit 11 (`MEIP`/`MEIE`) | `0x8000_0000_0000_000B` (11) | **1 (highest)** |
-| `irq_software` | `ingrid_clint.irq_software` (`MSIP[0] && !rst`) | Native 40 MHz conduit | Bit 3 (`MSIP`/`MSIE`) | `0x8000_0000_0000_0003` (3) | **2** |
-| `irq_timer` | `ingrid_clint.irq_timer` (`(MTIME >= MTIMECMP) && !rst`) | Native 40 MHz conduit | Bit 7 (`MTIP`/`MTIE`) | `0x8000_0000_0000_0007` (7) | **3 (lowest)** |
+| `irq_external` | `ingrid_spade_core_wrapper` OR-reduces `irq_external[1:0]`: bit `0` = `mailbox_irq_crosser.sender` (`ingrid_mailbox.irq`), bit `1` = `ingrid_uart.irq_sender` | Bit 0: `altera_irq_clock_crosser` (`clk_0`→`core_pll`). Bit 1: native `core_pll` | Bit 11 (`MEIP`/`MEIE`) | `0x8000_0000_0000_000B` (11) | **1 (highest)** |
+| `irq_software` | `ingrid_clint.irq_software` (`MSIP[0] && !rst`) | Native `core_pll` conduit | Bit 3 (`MSIP`/`MSIE`) | `0x8000_0000_0000_0003` (3) | **2** |
+| `irq_timer` | `ingrid_clint.irq_timer` (`(MTIME >= MTIMECMP) && !rst`) | Native `core_pll` conduit | Bit 7 (`MTIP`/`MTIE`) | `0x8000_0000_0000_0007` (7) | **3 (lowest)** |
 
 ---
 
@@ -261,7 +261,7 @@ All base addresses, spans, and register offsets are declared once in `build.py` 
 ### B. Accessing Shared RAM and MMIO Peripherals
 
 - **Shared RAM (`0x0000_0000`–`0x0001_FFFF`):** Both `onchip_memory2_0.s2` (core) and `onchip_memory2_0.s1` (HPS) access the same M10K cells. Because there are no caches and no `FENCE.I`, instructions fetched by the core read BRAM directly. HPS software writes payloads, reads them back to ensure bus commitment, stages mailbox metadata, and rings the doorbell.
-- **MMIO Peripherals (`0x0002_0000`–`0x0002_02FF`):** All three core peripherals sit on 8-byte-aligned register offsets inside 256-byte windows. `ingrid_uart` and `ingrid_clint` respond in 0 cycles (`readdatavalid` on the acceptance edge) in the 40 MHz domain, while `ingrid_mailbox.s0` crosses to 50 MHz with 1-cycle slave latency and `avm_waitrequest` handshaking.
+- **MMIO Peripherals (`0x0002_0000`–`0x0002_02FF`):** All three core peripherals sit on 8-byte-aligned register offsets inside 256-byte windows. `ingrid_uart` and `ingrid_clint` respond in 0 cycles (`readdatavalid` on the acceptance edge) in the `core_pll` domain, while `ingrid_mailbox.s0` crosses to 50 MHz `clk_0` with 1-cycle slave latency and `avm_waitrequest` handshaking.
 
 ### C. Taking a Trap or Interrupt and Returning via `MRET`
 

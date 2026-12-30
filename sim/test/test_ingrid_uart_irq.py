@@ -39,9 +39,12 @@ from sim.test.spade_core_harness import (
     slli,
     srli,
 )
-from sim.test.test_ingrid_boot_slice import BootSliceBench, PAYLOAD_BASE
+from sim.test.test_ingrid_boot_slice import (
+    BootSliceBench,
+    PAYLOAD_BASE,
+    UART_BIT_PERIOD_PS,
+)
 
-BIT_PERIOD_NS = 16 * 22 * 25  # fixed UART divisor 22 at 40 MHz
 LOG_BASE = 0x4100
 HANDLER_OFFSET = 0x100
 EXPECTED_CAUSE = 0x800000000000000B  # machine external interrupt
@@ -154,12 +157,12 @@ def _build_program() -> bytes:
 async def _drive_uart_rx(dut, byte: int) -> None:
     await FallingEdge(dut.clk40)
     dut.uart_rx.value = 0
-    await Timer(BIT_PERIOD_NS, unit="ns")
+    await Timer(UART_BIT_PERIOD_PS, unit="ps")
     for bit in range(8):
         dut.uart_rx.value = (byte >> bit) & 1
-        await Timer(BIT_PERIOD_NS, unit="ns")
+        await Timer(UART_BIT_PERIOD_PS, unit="ps")
     dut.uart_rx.value = 1
-    await Timer(BIT_PERIOD_NS, unit="ns")
+    await Timer(UART_BIT_PERIOD_PS, unit="ps")
 
 
 @cocotb.test()

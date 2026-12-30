@@ -7,7 +7,8 @@ integration (`platform/ghrd/ip/ingrid_clint/`), and the Zig firmware helpers
 
 ## 1. Address map and registers
 
-The CLINT lives in the 40 MHz core clock domain (`core_pll.outclk0`,
+The CLINT lives in the `core_pll.outclk0` core clock domain (50 MHz default,
+configured via `PlatformMapConfig.core_clock_hz` in `build.py`; reset by
 `core_reset_controller.reset_out`) as a core-only Avalon-MM slave on
 `ingrid_spade_core.avm`. Its authoritative address and register definitions
 live in `build.py`'s `PlatformMapConfig`:
@@ -16,12 +17,13 @@ live in `build.py`'s `PlatformMapConfig`:
   `ingrid_mailbox` at `0x20000..0x20100` and `ingrid_uart` at
   `0x20100..0x20200`).
 - Span: `0x100` (256 bytes, 64-bit data, 8 byte lanes, read latency 0).
-- Tick frequency: `40_000_000` Hz (1 tick = 25 ns raw 40 MHz core clock).
+- Tick frequency: `PlatformMapConfig.clint_tick_hz` (derived from
+  `core_clock_hz`; `50_000_000` Hz default, 1 tick = 20 ns raw core clock).
 
 | Offset | Register | Access | Reset | Description |
 |---|---|---|---|---|
 | `0x00` | `MSIP` | R/W | `0` | Bit 0 (`PENDING`) drives `irq_software` (`mip.MSIP`, cause `0x8000000000000003`). Bits `63:1` read `0` and ignore writes; writes with lane 0 disabled are ignored. |
-| `0x08` | `MTIME` | R/W | `0` | 64-bit free-running counter incrementing `+1` per 40 MHz clock. Byte-enabled writes update the addressed lanes and take priority over `+1` on the write edge (on a partial-lane write, unwritten lanes hold their previous value for that cycle rather than incrementing). |
+| `0x08` | `MTIME` | R/W | `0` | 64-bit free-running counter incrementing `+1` per core clock. Byte-enabled writes update the addressed lanes and take priority over `+1` on the write edge (on a partial-lane write, unwritten lanes hold their previous value for that cycle rather than incrementing). |
 | `0x10` | `MTIMECMP` | R/W | `0xFFFFFFFFFFFFFFFF` | 64-bit unsigned compare threshold. Byte-enabled writes update the addressed lanes. Reset value ensures `irq_timer` stays deasserted out of reset. |
 
 Reserved offsets (`0x18..0xF8`) read `0`, ignore writes, and complete
@@ -34,9 +36,9 @@ normally without stalling.
 - `irq_timer = (mtime >= mtimecmp) && !rst` (unsigned 64-bit compare) →
   `ingrid_spade_core.irq_timer` → `mip.MTIP` (bit 7), gated by `mie.MTIE`
   (bit 7) and `mstatus.MIE` (cause 7).
-- Both interrupt lines originate in the 40 MHz core clock domain, so they wire
+- Both interrupt lines originate in the `core_pll` core clock domain, so they wire
   directly into `ingrid_spade_core_wrapper` without a CDC synchronizer (the
-  earlier unused 50→40 MHz `irq_timer_meta` synchronizer and SDC false-path
+  earlier unused `clk_0`→`core_pll` `irq_timer_meta` synchronizer and SDC false-path
   were removed).
 - Interrupt priority inside the core remains `external (11) > software (3) >
   timer (7)` (`docs/18-m-mode-trap-mvp.md`). Both `irq_software` and

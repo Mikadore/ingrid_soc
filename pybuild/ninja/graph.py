@@ -825,11 +825,26 @@ def _soc(
         if (qsys_generate.found and swim.found and python.found
                 and bootloader_ready):
             # Stage only declared sources, not arbitrary local files or stale vendor outputs.
+            # Patch the staged .qsys copy's core_pll output frequency from the generated
+            # platform JSON so changing core_clock_hz in build.py drives QSys/Quartus
+            # automatically without editing platform/ghrd/soc_system.qsys.
+            qsys_source = pd.baseline_source_dir / f"{pd.baseline_system}.qsys"
+            platform_json = _P("build/generated/ingrid_platform.json")
+            qsys_stage_src = project.root / "pybuild" / "qsys_stage.py"
+            qsys_stage_dep = (_P("pybuild/qsys_stage.py"),) if qsys_stage_src.is_file() else ()
             stage_parts = []
             for source in pd.baseline_sources:
                 dest = bd / source.relative_to(pd.baseline_source_dir)
                 stage_parts.append(shjoin(["mkdir", "-p", str(dest.parent)]))
-                stage_parts.append(shjoin(["cp", str(source), str(dest)]))
+                if source == qsys_source:
+                    stage_parts.append(shjoin([
+                        str(python.path), "-m", "pybuild.qsys_stage",
+                        "--src", str(source),
+                        "--dest", str(dest),
+                        "--platform-json", str(platform_json),
+                    ]))
+                else:
+                    stage_parts.append(shjoin(["cp", str(source), str(dest)]))
             for source, dest in extra_staged_pairs:
                 stage_parts.append(shjoin(["mkdir", "-p", str(dest.parent)]))
                 stage_parts.append(shjoin(["cp", str(source), str(dest)]))
@@ -847,6 +862,7 @@ def _soc(
             variant_inputs = (
                 *pd.baseline_sources, core_verilog,
                 *(src for src, _ in extra_staged_pairs),
+                platform_json, *qsys_stage_dep,
                 project.bootloader.hex,
             )
             if not baseline:

@@ -3,12 +3,14 @@
 > [!NOTE]
 > **Current system state:** The saved system in `platform/ghrd/soc_system.qsys`
 > includes the 128 KiB Quartus-initialized `onchip_memory2_0` (carrying the
-> linked Zig bootloader HEX), the 40 MHz RV64IM `ingrid_spade_core`, the
-> 50 MHz `ingrid_mailbox` doorbell (`0x20000` core / `0xFF20_8000` HPS), the
-> 40 MHz `ingrid_uart` (`0x20100`, wired to Arduino D0/D1), and the 40 MHz
-> `ingrid_clint` (`0x20200`, driving `irq_software` and `irq_timer`). Mailbox
-> and UART external interrupts feed the core's 2-bit `irq_external` vector
-> (mailbox via the single 50→40 MHz `altera_irq_clock_crosser`). See
+> linked Zig bootloader HEX), the `core_pll` RV64IM `ingrid_spade_core`
+> (50 MHz default, staged from `PlatformMapConfig.core_clock_hz` in `build.py`),
+> the 50 MHz `ingrid_mailbox` doorbell (`0x20000` core / `0xFF20_8000` HPS), the
+> `core_pll`-domain `ingrid_uart` (`0x20100`, wired to Arduino D0/D1, with
+> build-generated baud divisor), and the `core_pll`-domain `ingrid_clint`
+> (`0x20200`, driving `irq_software` and `irq_timer`). Mailbox and UART external
+> interrupts feed the core's 2-bit `irq_external` vector (mailbox via the single
+> `clk_0`→`core_pll` `altera_irq_clock_crosser`). See
 > [HPS Boot Handoff](../../features/hps-boot-handoff.md),
 > [Fabric UART](../../features/fabric-uart.md),
 > [CLINT](../../features/clint.md), and

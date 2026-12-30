@@ -20,7 +20,7 @@ flowchart LR
         BRINGUP["ingrid_bringup (0x7000)"]
         MBOX["ingrid_mailbox (HPS 0x8000 / Core 0x20000)"]
         BRAM["onchip_memory2_0 (128 KiB single-clock dual-port BRAM)"]
-        CDC["altera_irq_clock_crosser (50 -> 40 MHz)"]
+        CDC["altera_irq_clock_crosser (clk_0 -> core_pll)"]
         LWHPS --> MMB
         MMB --> BRINGUP
         MMB --> MBOX
@@ -28,13 +28,13 @@ flowchart LR
         MBOX -- "mbox_irq" --> CDC
     end
 
-    subgraph CLK40["FPGA Fabric — 40 MHz Domain (core_pll)"]
+    subgraph CLKCORE["FPGA Fabric — Core PLL Domain (core_pll, 50 MHz default)"]
         CORE["ingrid_spade_core (RV64IM + M-mode)"]
         UART["ingrid_uart (0x20100)"]
         CLINT["ingrid_clint (0x20200)"]
 
-        CORE -- "avm (QSys 40<->50 MHz crossing)" --> BRAM
-        CORE -- "avm (QSys 40<->50 MHz crossing)" --> MBOX
+        CORE -- "avm (QSys clock crossing)" --> BRAM
+        CORE -- "avm (QSys clock crossing)" --> MBOX
         CORE --> UART
         CORE --> CLINT
         CDC -- "irq_external[0]" --> CORE
@@ -57,7 +57,7 @@ continue to the [Ingrid Core Overview](../core-overview/index.md).
 | Implemented ISA | RV64IM + Zicsr + MRET + WFI + FENCE (no-op) | Machine-mode only; see [M-mode Traps](../subsystems/spade-core/m-mode-traps.md) and [RV64M](../subsystems/spade-core/rv64m-extension.md) |
 | Core Bus | Single 64-bit Avalon-MM master | Serializes instruction fetch and data load/store; byte enables select sub-word lanes |
 | Shared Memory | 128 KiB true dual-port `onchip_memory2_0` | Port `s1` on HPS lightweight bridge; port `s2` on core Avalon-MM master; initialized with the Zig bootloader Intel HEX |
-| Core Clock | 40 MHz (`core_pll.outclk0`) | Derived from 50 MHz `clk_0`; reset release controlled by `ingrid_bringup` |
+| Core Clock | 50 MHz default (`core_pll.outclk0`) | Configured in one place via `PlatformMapConfig.core_clock_hz` in `build.py` (drives staged `soc_system.qsys` PLL, CLINT tick rate, and UART baud divisor); `core_pll` and CDC crossings remain in place for easy reconfiguration; reset release controlled by `ingrid_bringup` |
 
 ## Subsystem Ownership Boundaries
 

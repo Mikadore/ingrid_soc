@@ -99,6 +99,9 @@ class PlatformMapConfig:
     handoff_magic: int
     result_magic: int
     reasons: tuple[ReasonCode, ...]
+    #: Single source of truth for the core clock domain (`core_pll.outclk0`).
+    #: Feeds the staged QSys PLL frequency, CLINT tick rate, and UART baud divisor.
+    core_clock_hz: int
     #: Avalon-MM UART peripheral (core 64-bit view, byte-addressed).
     uart_core_base: int
     uart_core_span: int
@@ -107,9 +110,12 @@ class PlatformMapConfig:
     #: Avalon-MM CLINT peripheral (core 64-bit view: MSIP, MTIME, MTIMECMP).
     clint_core_base: int
     clint_core_span: int
-    clint_tick_hz: int
     clint_regs: tuple[ClintRegister, ...]
     clint_bitfields: tuple[ClintBitfield, ...]
+    #: UART serial timing parameters derived from ``core_clock_hz``.
+    uart_target_baud: int = 115_200
+    uart_oversample: int = 16
+    uart_max_baud_error_ppm: int = 30_000
     #: little-endian u64 field offsets inside the handoff record / result area.
     handoff_fields: tuple[MboxRegister, ...] = ()
     result_fields: tuple[MboxRegister, ...] = ()
@@ -139,6 +145,49 @@ class PlatformMapConfig:
     @property
     def uart_end(self) -> int:
         return self.uart_core_base + self.uart_core_span
+
+    @property
+    def core_clock_mhz(self) -> float:
+        """Core clock frequency in MHz."""
+        return self.core_clock_hz / 1_000_000
+
+    @property
+    def core_pll_mhz_str(self) -> str:
+        """Formatted MHz string for Platform Designer ``altera_pll``."""
+        text = f"{self.core_clock_hz / 1_000_000:.6f}".rstrip("0")
+        if text.endswith("."):
+            text += "0"
+        return text
+
+    @property
+    def clint_tick_hz(self) -> int:
+        """CLINT ``MTIME`` counter frequency (1 tick per core clock cycle)."""
+        return self.core_clock_hz
+
+    @property
+    def uart_baud_divisor(self) -> int:
+        """Nearest integer 16x-oversampling baud divisor for ``core_clock_hz``."""
+        denom = self.uart_oversample * self.uart_target_baud
+        return (self.core_clock_hz + denom // 2) // denom
+
+    @property
+    def uart_clocks_per_bit(self) -> int:
+        """Core clock cycles per UART 8N1 bit period."""
+        return self.uart_oversample * self.uart_baud_divisor
+
+    @property
+    def uart_actual_baud(self) -> float:
+        """Achieved UART baud rate with ``uart_baud_divisor``."""
+        return self.core_clock_hz / self.uart_clocks_per_bit
+
+    @property
+    def uart_baud_error_ppm(self) -> int:
+        """Absolute UART baud-rate error in parts per million."""
+        return round(
+            abs(self.uart_actual_baud - self.uart_target_baud)
+            * 1_000_000
+            / self.uart_target_baud
+        )
 
     @property
     def clint_end(self) -> int:
@@ -284,12 +333,32 @@ def validate_platform_map(cfg: PlatformMapConfig) -> None:
             raise ValueError(f"duplicate UART bitfield {field.register}.{field.name}")
         seen_bitfields.add(key)
 
+    if cfg.core_clock_hz <= 0:
+        raise ValueError("core clock frequency must be positive")
+    if cfg.uart_target_baud <= 0:
+        raise ValueError("UART target baud rate must be positive")
+    if cfg.uart_oversample <= 0:
+        raise ValueError("UART oversampling factor must be positive")
+    if cfg.uart_max_baud_error_ppm < 0:
+        raise ValueError("UART max baud error tolerance must be non-negative")
+    divisor = cfg.uart_baud_divisor
+    if not 1 <= divisor <= 0xFFFF:
+        raise ValueError(
+            f"UART baud divisor {divisor} derived from {cfg.core_clock_hz} Hz / "
+            f"({cfg.uart_oversample} * {cfg.uart_target_baud}) does not fit in uint16"
+        )
+    if cfg.uart_baud_error_ppm > cfg.uart_max_baud_error_ppm:
+        raise ValueError(
+            f"UART baud error {cfg.uart_baud_error_ppm / 10_000:.2f}% "
+            f"(divisor={divisor}, actual={cfg.uart_actual_baud:.1f} baud vs "
+            f"target={cfg.uart_target_baud} baud at {cfg.core_clock_hz} Hz) "
+            f"exceeds tolerance {cfg.uart_max_baud_error_ppm / 10_000:.2f}%"
+        )
+
     if not _aligned(cfg.clint_core_base, 8):
         raise ValueError("CLINT core view must be 8-byte aligned")
     if cfg.clint_core_span <= 0 or cfg.clint_core_span & (cfg.clint_core_span - 1):
         raise ValueError("CLINT core span must be a positive power of two")
-    if cfg.clint_tick_hz <= 0:
-        raise ValueError("CLINT tick frequency must be positive")
     for other_name, other_base, other_span in (
         ("RAM", cfg.ram.base, cfg.ram.size),
         ("mailbox", cfg.mailbox_core_base, cfg.mailbox_core_span),
