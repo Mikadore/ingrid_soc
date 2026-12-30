@@ -138,6 +138,31 @@ records**. For current behavior, always consult the living docs under
   Fabric UART RX board validation, dedicated live RV64M/CLINT payload runs,
   and Rust-controlled FPGA programming remain pending.
 
+### Phase 8 — Bidirectional Fabric UART RX Fix & Minimal Zig RV64IM Kernel Baseline (2026-12-30)
+- **Live DE10-Nano fabric UART RX bring-up (`PIN_AG10`):** Audited the post-fit
+  netlist and isolated `PIN_AF13` (`Arduino_IO1`) as physically stuck low on
+  the target board; moved `FABRIC_UART_RX` to `Arduino_IO2` (`PIN_AG10`) with
+  `WEAK_PULL_UP_RESISTOR ON`, added the minimal polled `sw/uart-rx-probe`, and
+  verified empty-header idle (`fe=0`), physical `IO0 ↔ IO2` loopback (4/4
+  `"U5RX"`), and bidirectional 115200 8N1 Pi Zero 2 W TX+RX (`ovr=0, fe=0`).
+- **Standalone Zig RV64IM minimal kernel baseline (`kernel/`, M1–M5):** Added
+  the standalone Zig `0.17.1` kernel project (`ingrid-kernel` /
+  `test-kernel-host` in Ninja) with bootloader handoff validation, declarative
+  12 KiB shared IPC window (`0x5000..0x7FFF`) in `PlatformMapConfig`, 8 KiB
+  top-of-payload stack + 64 B canary guard + `FixedBufferAllocator` heap +
+  single-init volatile `SharedRegion` ownership (`kernel/src/mem.zig`),
+  CLINT-timestamped `std.log` + `std.debug.FullPanic` (`RESULT` BRAM `INGRIDER`
+  crash record + UART report), full 288 B 31-GPR `TrapFrame` + Direct-mode
+  `trapEntry` + static `MTI`/`MSI`/`MEI`/`ecall` dispatch (`kernel/src/trap.zig`),
+  and a 16-slot tickless CLINT `TimerQueue` + race-free `WFI` idle loop
+  (`kernel/src/timer.zig`).
+- **Verilator simulation speedups:** Parameterized `ingrid_uart_wrapper`
+  (`BAUD_DIVISOR`) and `ingrid_boot_slice_sim` (`UART_BAUD_DIVISOR`, overridden
+  to `1` for `test_ingrid_kernel_boot` via `SimConfig.test_params` while
+  keeping synthesis and UART contract suites at `27`) and added HDL
+  source/parameter fingerprint caching + parallel `-O2` builds in
+  `pybuild/sim/runner.py`.
+
 ---
 
 ## Legacy Document ID Lookup (`docs/01`–`docs/29`)
