@@ -1010,6 +1010,7 @@ def project(root: Path) -> ProjectConfig:
         sources=(
             _P("src/main.spade"),
             _P("src/alu.spade"),
+            _P("src/avalon_mm.spade"),
             _P("src/clint.spade"),
             _P("src/common.spade"),
             _P("src/csr.spade"),

@@ -47,6 +47,7 @@
 // clock gating or power management), and mip has no edge captures, so
 // integration must hold interrupt levels (docs/18 section 6).
 mod alu;
+mod avalon_mm;
 mod clint;
 mod common;
 mod csr;
@@ -61,11 +62,12 @@ mod util;
 
 use std::rv::Rv;
 use ingrid_spade::alu::ingrid_alu;
+use ingrid_spade::avalon_mm::{AvalonMasterMM, require_avalon_width};
 use ingrid_spade::common::{AluOp, AluASource, AluBSource, MulOp, DivOp, BranchOp, HaltReason, SystemOp};
 use ingrid_spade::csr::ingrid_machine_csr;
 use ingrid_spade::decode::{DecodedInstruction, InstructionKind};
 use ingrid_spade::divider::ingrid_divider;
-use ingrid_spade::memory_unit::{AvalonMasterMM, FetchRequest, DataRequest, ingrid_spade_memory};
+use ingrid_spade::memory_unit::{FetchRequest, DataRequest, ingrid_spade_memory};
 use ingrid_spade::multiplier::ingrid_multiplier;
 
 // Only one instruction is in flight: no speculation, pipeline, or caches.
@@ -132,6 +134,7 @@ entity ingrid_spade_core(
     decl next_instruction;
     decl next_prepared;
     decl writeback;
+
     // Forward-declared trap/commit signals cross the combinational CSR query
     // and response-dependent trap selection without forming a logic cycle:
     // the CSR outputs used here (illegal/pending/cause/read/mret_target) do not
@@ -144,6 +147,8 @@ entity ingrid_spade_core(
     decl trap_pc_value;
     decl mret_valid;
     decl csr_commit;
+
+    require_avalon_width::<64, 8>();
 
     reg(clk) state: CoreState reset(rst: CoreState::FetchRequest) = next_state;
     reg(clk) pc: uint<64> reset(rst: 0u64) = next_pc;
@@ -329,7 +334,16 @@ entity ingrid_spade_core(
         } else { None },
         is_ready: data_ready_inv,
     };
-    let avm = AvalonMasterMM { avm_waitrequest, avm_readdata, avm_readdatavalid, avm_address, avm_read, avm_write, avm_writedata, avm_byteenable };
+    let avm: AvalonMasterMM<64, 32> = AvalonMasterMM::<64, 32> {
+        waitrequest: avm_waitrequest,
+        readdata: avm_readdata,
+        readdatavalid: avm_readdatavalid,
+        address: avm_address,
+        read: avm_read,
+        write: avm_write,
+        writedata: avm_writedata,
+        byteenable: avm_byteenable,
+    };
     let (fetch_response, data_response) = inst ingrid_spade_memory(clk:, rst:, avm:, fetch_req: fetch_request, data_req: data_request);
     // The core accepts a response only in the matching wait state. Traps from
     // these states keep readiness asserted so the buffered response is

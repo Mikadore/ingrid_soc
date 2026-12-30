@@ -27,6 +27,10 @@
 // input port (bound by ``ingrid_uart_wrapper`` from the build-generated
 // ``ingrid_uart_map_pkg::INGRID_UART_BAUD_DIVISOR``); 0 is clamped to 1.
 use ingrid_spade::util::sync_fifo;
+use ingrid_spade::avalon_mm::{
+    AvalonMasterMM, AvalonSlaveMM, read_accepted, write_accepted,
+    register_grid_word, require_avalon_width,
+};
 
 enum RxState { RxIdle, RxStart, RxData, RxStop }
 enum TxState { TxIdle, TxStart, TxData, TxStop }
@@ -50,6 +54,20 @@ entity ingrid_uart(
     rx: bool,
     irq_uart: inv bool,
 ) {
+    require_avalon_width::<64, 8>();
+    // Keep the exported flat ports unchanged; this reversed bundle is local
+    // so the no_mangle(all) interface remains flat with the original names.
+    let bus: AvalonSlaveMM<64, 32> = inv AvalonMasterMM::<64, 32> {
+        address: s_address,
+        read: s_read,
+        write: s_write,
+        writedata: s_writedata,
+        byteenable: s_byteenable,
+        waitrequest: s_waitrequest,
+        readdata: s_readdata,
+        readdatavalid: s_readdatavalid,
+    };
+
     // Clocks per 16x oversample tick; clamp 0 to 1 for defensive safety.
     let effective_divisor: uint<16> = if baud_divisor == 0u16 { 1u16 } else { baud_divisor };
     let divisor_wide: uint<32> = zext(effective_divisor);
@@ -57,18 +75,27 @@ entity ingrid_uart(
     let rx_divisor: uint<32> = divisor_wide;
 
     // Register address decode.  The core emits the containing 8-byte word
-    // address; masking keeps byte addresses on the same word equivalent.
-    let word_offset: uint<32> = s_address & 0xfffffff8u32;
+    // address; the register-grid helper keeps byte addresses on the same word
+    // equivalent for this UART window.
+    let word_offset: uint<32> = register_grid_word(bus.address);
     let is_data = word_offset == 0x00u32;
     let is_status = word_offset == 0x08u32;
     let is_irq_enable = word_offset == 0x10u32;
     let is_irq_pending = word_offset == 0x18u32;
     let is_irq_clear = word_offset == 0x20u32;
-    let lane0_enabled = (s_byteenable & 0x01u8) != 0x00u8;
+    let lane0_enabled = (bus.byteenable & 0x01u8) != 0x00u8;
 
     // --- FIFOs and protocol state --------------------------------------
     let (tx_push, tx_pop) = inst sync_fifo::<uint<8>, 8>(clk: clk, rst: rst);
     let (rx_push, rx_pop) = inst sync_fifo::<uint<8>, 8>(clk: clk, rst: rst);
+
+    // Command acceptance for waitrequestAllowance=0. Only DATA lane-0 writes
+    // can stall, when the TX FIFO is full; reset gates acceptance for every
+    // command. Reads and responses are separate from command acceptance.
+    let tx_write_command = !rst && bus.write && lane0_enabled && is_data;
+    let waitrequest_value = rst || (tx_write_command && tx_push.full);
+    let write_accepted_now = write_accepted(bus.write, waitrequest_value, rst);
+    let read_accepted_now = read_accepted(bus.read, waitrequest_value, rst);
 
     // --- TX serialiser ------------------------------------------------
     decl next_tx_state;
@@ -216,15 +243,15 @@ entity ingrid_uart(
     };
 
     // --- Sticky error state and interrupt control ----------------------
-    let write_lane0 = !rst && s_write && lane0_enabled;
+    let write_lane0 = write_accepted_now && lane0_enabled;
     let irq_enable_write = write_lane0 && is_irq_enable;
     let irq_clear_write = write_lane0 && is_irq_clear;
-    let clear_overrun = irq_clear_write && ((s_writedata & 0x02u64) != 0u64);
-    let clear_frame_error = irq_clear_write && ((s_writedata & 0x04u64) != 0u64);
+    let clear_overrun = irq_clear_write && ((bus.writedata & 0x02u64) != 0u64);
+    let clear_frame_error = irq_clear_write && ((bus.writedata & 0x04u64) != 0u64);
 
     decl next_irq_enable;
     reg(clk) irq_enable: uint<3> reset(rst: 0u3) = next_irq_enable;
-    let next_irq_enable = if irq_enable_write { trunc(s_writedata) } else { irq_enable };
+    let next_irq_enable = if irq_enable_write { trunc(bus.writedata) } else { irq_enable };
 
     decl next_rx_overrun;
     reg(clk) rx_overrun: bool reset(rst: false) = next_rx_overrun;
@@ -286,22 +313,22 @@ entity ingrid_uart(
 
     // Reads never stall and complete on the acceptance edge: the core
     // memory adapter accepts latency 0 via readdatavalid on the same edge.
-    let read_now = !rst && s_read;
+    let read_now = read_accepted_now;
     let read_lane0 = read_now && lane0_enabled;
-    set s_readdata = if read_lane0 { rx_read_mux } else { 0u64 };
-    set s_readdatavalid = read_now;
+    set bus.readdata = if read_lane0 { rx_read_mux } else { 0u64 };
+    set bus.readdatavalid = read_now;
 
     // Reading DATA lane 0 pops one RX byte only when the FIFO is non-empty.
     // An empty read returns zero (rx_head_byte) and leaves the FIFO alone.
     set rx_pop.pop = read_lane0 && is_data && rx_ready;
 
     // --- Avalon TX write path ------------------------------------------
-    let tx_write_request = write_lane0 && is_data;
+    let tx_write_request = write_accepted_now && lane0_enabled && is_data;
     // Backpressure only when the TX FIFO is full; all other writes complete
-    // immediately.  During reset no command is accepted.
-    set s_waitrequest = rst || (tx_write_request && tx_push.full);
-    set tx_push.push = if tx_write_request && !tx_push.full {
-        Option::Some(trunc(s_writedata))
+    // immediately. During reset no command is accepted.
+    set bus.waitrequest = waitrequest_value;
+    set tx_push.push = if tx_write_request {
+        Option::Some(trunc(bus.writedata))
     } else {
         Option::None
     };

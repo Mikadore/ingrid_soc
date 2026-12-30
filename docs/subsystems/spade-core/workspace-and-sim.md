@@ -5,8 +5,12 @@ RV64IM M-mode core connecting fetch, decoder, register file, registered ALU,
 RV64M multiplier/divider (`src/multiplier.spade`, `src/divider.spade`),
 machine CSR block (`src/csr.spade`), and the Avalon memory adapter
 (`src/memory_unit.spade`), alongside core-domain peripherals `src/uart.spade`
-and `src/clint.spade`. It implements the unprivileged RV64I base integer set,
-all 13 RV64M multiply/divide instructions ([RV64M](rv64m-extension.md)),
+and `src/clint.spade`. The shared Avalon-MM signal bundles and helpers for
+Ingrid's current single-beat, byte-enabled, explicit-`readdatavalid`,
+`waitrequestAllowance = 0` traffic subset live in `src/avalon_mm.spade`; the
+memory adapter, core, UART, CLINT, and adapter test top all use it without
+changing their exported flat HDL ports. It implements the unprivileged RV64I
+base integer set, all 13 RV64M multiply/divide instructions ([RV64M](rv64m-extension.md)),
 genuine `WFI` ([HPS Boot Handoff](../../features/hps-boot-handoff.md)), and
 the single-hart M-mode trap/interrupt MVP specified in
 [M-mode Traps](m-mode-traps.md): eight machine CSRs, the six Zicsr operations,
@@ -102,9 +106,12 @@ priority, and backpressures the other request until the outstanding
 transaction and its response are complete. Sustained data traffic may
 starve fetches; producers must hold a valid payload until the handshake.
 `MemoryOp::None` and misaligned addresses return a local fault without a
-bus command. It assumes the addressed slave supports the required byte
-enables; the adapter tests alone do not establish core execution or
-hardware behavior.
+bus command. It uses `AvalonMasterMM<64, 32>` from `src/avalon_mm.spade` and
+assumes the addressed slave supports the required byte enables; the adapter
+tests alone do not establish core execution or hardware behavior. The shared
+types are not a complete Avalon-MM model: address units, reset behavior,
+latency, pending-transaction limits, byte-lane semantics, and register grids
+remain separate endpoint/interconnect contracts.
 
 ### GHRD integration
 
@@ -229,11 +236,12 @@ the core only guarantees its own accesses stay in the 32-bit space.
 swim.toml          Swim project file + pinned Spade compiler revision
 swim.lock          resolved Spade compiler revision
 src/main.spade     sequential core controller and module connections
-src/alu.spade      combinational RV64 ALU entity
-src/csr.spade      machine CSR block + trap/MRET bookkeeping (M-mode MVP)
-src/regfile.spade  generic synchronous-write, triple-read register file
-                   (third port is the debug observation interface)
-src/decode.spade   RV64 decoder (reference-backed Cocotb suite)
+src/alu.spade         combinational RV64 ALU entity
+src/avalon_mm.spade   shared Avalon-MM bundles and helpers
+src/csr.spade         machine CSR block + trap/MRET bookkeeping (M-mode MVP)
+src/regfile.spade     generic synchronous-write, triple-read register file
+                      (third port is the debug observation interface)
+src/decode.spade      RV64 decoder (reference-backed Cocotb suite)
 src/memory_unit.spade Avalon-MM adapter (fetch/data serialization)
 build/spade.sv     generated SystemVerilog (ignored, disposable; see below)
 ```

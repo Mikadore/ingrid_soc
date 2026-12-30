@@ -1,0 +1,76 @@
+// Shared Avalon-MM signal bundles and helpers for Ingrid's current Avalon-MM
+// subset.
+//
+// Scope: single-beat, byte-enabled transfers with explicit readdatavalid and
+// waitrequestAllowance = 0. The bundles carry address, read, write, writedata,
+// byteenable, waitrequest, readdata, and readdatavalid for that subset. They
+// do not model every Avalon-MM configuration: bursts, response codes,
+// multiple outstanding transactions, and other extension signals are outside
+// this subset. Matching bundle widths and directions does not prove endpoints
+// are compatible; address units, reset behavior, latency, pending-transaction
+// limits, register grids, and byte-lane semantics remain explicit contracts of
+// each endpoint and interconnect.
+//
+// DWIDTH is the data width in bits: readdata/writedata are uint<DWIDTH> and
+// byteenable is uint<DWIDTH / 8>, one bit per byte lane. DWIDTH must be positive
+// and divisible by 8. The pinned compiler does not support `where` clauses on
+// struct declarations, so the width contract is enforced by
+// `require_avalon_width` at each endpoint that uses a bundle.
+//
+// `AvalonMasterMM` is the master-facing bundle viewed from an endpoint that
+// receives it: waitrequest, readdata, and readdatavalid are inputs, while
+// address, read, write, writedata, and byteenable are inverted outputs.
+// `AvalonSlaveMM` is the reversed view of the same bundle. From a slave
+// endpoint, address, read, write, writedata, and byteenable are inputs and
+// waitrequest, readdata, and readdatavalid are inverted outputs. The pinned
+// compiler supports this reversed alias cleanly; UART and CLINT keep their flat
+// exported ports and only construct the reversed bundle internally.
+
+pub struct AvalonMasterMM<#uint DWIDTH, #uint AWIDTH> {
+    waitrequest: bool,
+    readdata: uint<DWIDTH>,
+    readdatavalid: bool,
+    address: inv uint<AWIDTH>,
+    read: inv bool,
+    write: inv bool,
+    writedata: inv uint<DWIDTH>,
+    byteenable: inv uint<{DWIDTH / 8}>,
+}
+
+pub type AvalonSlaveMM<#uint DWIDTH, #uint AWIDTH> = inv AvalonMasterMM<DWIDTH, AWIDTH>;
+
+// Compile-time width guard: DWIDTH is in bits and BYTE_LANES is DWIDTH / 8.
+// The quotient and product constraints reject non-positive widths and widths
+// that are not an integer number of eight-bit lanes.
+pub fn require_avalon_width<#uint DWIDTH, #uint BYTE_LANES>()
+where
+    DWIDTH > 0,
+    BYTE_LANES: {DWIDTH / 8},
+    DWIDTH: {BYTE_LANES * 8}
+{}
+
+// waitrequestAllowance = 0 command acceptance predicates. With no waitrequest
+// allowance cycles, a read or write command is accepted on the rising edge where
+// its command signal is asserted, waitrequest is low, and reset is deasserted.
+// Reset suppresses acceptance regardless of the request signals.
+//
+// Acceptance is not read-response validity: readdatavalid may arrive on the
+// acceptance edge (latency 0) or later. A delayed read response is still valid
+// on its arrival edge even if a new command is stalled; do not equate these
+// predicates with response validity or gate delayed responses with a stalled
+// command.
+pub fn read_accepted(read_command: bool, waitrequest: bool, rst: bool) -> bool {
+    !rst && read_command && !waitrequest
+}
+
+pub fn write_accepted(write_command: bool, waitrequest: bool, rst: bool) -> bool {
+    !rst && write_command && !waitrequest
+}
+
+// Round a byte address to the start of its containing 8-byte register-grid
+// word. This convention is used by the UART and CLINT register windows; it is
+// not a universal Avalon-MM address requirement. Other endpoints may use
+// different address units, alignment conventions, or register grids.
+pub fn register_grid_word(address: uint<32>) -> uint<32> {
+    address & 0xfffffff8u32
+}

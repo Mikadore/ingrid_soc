@@ -1,18 +1,8 @@
 use ingrid_spade::common::MemoryOp;
+use ingrid_spade::avalon_mm::{AvalonMasterMM, read_accepted, write_accepted, require_avalon_width};
 use std::rv::Rv;
 
 // MVP: a 64-bit, byte-addressed Avalon master; waitrequestAllowance=0.
-pub struct AvalonMasterMM<#uint DWIDTH, #uint AWIDTH> {
-    avm_waitrequest: bool,
-    avm_readdata: uint<DWIDTH>,
-    avm_readdatavalid: bool,
-    avm_address: inv uint<AWIDTH>,
-    avm_read: inv bool,
-    avm_write: inv bool,
-    avm_writedata: inv uint<DWIDTH>,
-    avm_byteenable: inv uint<{DWIDTH / 8}>,
-}
-
 pub struct FetchRequest<#uint AWIDTH> { address: uint<AWIDTH> }
 pub struct DataRequest<#uint DWIDTH, #uint AWIDTH> {
     address: uint<AWIDTH>,
@@ -81,6 +71,7 @@ pub entity ingrid_spade_memory(
     fetch_req: Rv<FetchRequest<32>>,
     data_req: Rv<DataRequest<64, 32>>,
 ) -> (Rv<FetchResponse>, Rv<DataResponse>) {
+    require_avalon_width::<64, 8>();
     // Both channels become one tagged stream. Data wins a simultaneous request;
     // the fetch producer must hold its request until it is ready.
     let selected = data_req.map(fn |r| BusRequest::Data(r))
@@ -115,23 +106,26 @@ pub entity ingrid_spade_memory(
     // Start with one enabled bit per byte, then shift it to the selected lanes.
     let mask: uint<8> = match width { 1 => 1, 2 => 3, 4 => 15, 8 => 255, _ => 0 };
     // Clear address bits [2:0] to address the containing 8-byte Avalon word.
-    set avm.avm_address = address & 0xfffffff8u32;
+    set avm.address = address & 0xfffffff8u32;
     // The captured request holds these signals stable while waitrequest is high.
-    set avm.avm_read = issuing && valid_request && !store && !rst;
-    set avm.avm_write = issuing && valid_request && store && !rst;
-    set avm.avm_byteenable = mask << zext(offset);
+    let read_command = issuing && valid_request && !store;
+    let write_command = issuing && valid_request && store;
+    set avm.read = read_command && !rst;
+    set avm.write = write_command && !rst;
+    set avm.byteenable = mask << zext(offset);
     // Place the least-significant bytes of store data in the selected lanes.
-    set avm.avm_writedata = write_data << zext(shift);
+    set avm.writedata = write_data << zext(shift);
     // With waitrequestAllowance=0, the command transfers on this clock edge.
-    let issue_accepted = issuing && valid_request && !avm.avm_waitrequest && !rst;
+    let issue_accepted = read_accepted(read_command, avm.waitrequest, rst)
+        || write_accepted(write_command, avm.waitrequest, rst);
     // A read may return on the acceptance edge or after one or more cycles.
-    let read_arrived = (waiting || (issue_accepted && !store)) && avm.avm_readdatavalid && !rst;
+    let read_arrived = (waiting || (issue_accepted && !store)) && avm.readdatavalid && !rst;
     // Fault locally, acknowledge an accepted store, or deliver a read result.
     let completion = (issuing && !valid_request && !rst) || (issue_accepted && store) || read_arrived;
     let fault = !valid_request;
     // A valid instruction offset is 0 or 4, selecting the low or high half.
-    let instr_word: uint<32> = trunc(avm.avm_readdata >> zext(shift));
-    let response_data = if read_arrived && !fetching { load_result(avm.avm_readdata, offset, op) } else { 0u64 };
+    let instr_word: uint<32> = trunc(avm.readdata >> zext(shift));
+    let response_data = if read_arrived && !fetching { load_result(avm.readdata, offset, op) } else { 0u64 };
     let (fetch_ready, fetch_ready_inv) = port();
     let (data_ready, data_ready_inv) = port();
     // Avalon has no response-ready signal, so buffer results for stalled consumers.
@@ -162,6 +156,7 @@ entity ingrid_spade_memory_dut(
     waitrequest: bool, readdata: uint<64>, readdatavalid: bool,
     address: inv uint<32>, read: inv bool, write: inv bool, writedata: inv uint<64>, byteenable: inv uint<8>,
 ) {
+    require_avalon_width::<64, 8>();
     let op = match data_op {
         1 => MemoryOp::LB, 2 => MemoryOp::LBU, 3 => MemoryOp::LH, 4 => MemoryOp::LHU,
         5 => MemoryOp::LW, 6 => MemoryOp::LWU, 7 => MemoryOp::LD, 8 => MemoryOp::SB,
@@ -169,9 +164,16 @@ entity ingrid_spade_memory_dut(
     };
     let fetch = Rv { _payload: if fetch_valid { Some(FetchRequest { address: fetch_address }) } else { None }, is_ready: fetch_ready };
     let data = Rv { _payload: if data_valid { Some(DataRequest { address: data_address, write_data: data_write_data, access_type: op }) } else { None }, is_ready: data_ready };
-    let avm = AvalonMasterMM { avm_waitrequest: waitrequest, avm_readdata: readdata,
-        avm_readdatavalid: readdatavalid, avm_address: address, avm_read: read, avm_write: write,
-        avm_writedata: writedata, avm_byteenable: byteenable };
+    let avm: AvalonMasterMM<64, 32> = AvalonMasterMM::<64, 32> {
+        waitrequest: waitrequest,
+        readdata: readdata,
+        readdatavalid: readdatavalid,
+        address: address,
+        read: read,
+        write: write,
+        writedata: writedata,
+        byteenable: byteenable,
+    };
     let (fetch_response, data_response) = inst ingrid_spade_memory(clk:, rst:, avm:, fetch_req: fetch, data_req: data);
     // Use response ready to exercise buffering. Report valid independently of ready.
     set fetch_response.is_ready = fetch_rsp_ready;

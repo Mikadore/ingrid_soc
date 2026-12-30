@@ -86,7 +86,7 @@ flowchart TD
     MUL["ingrid_multiplier (src/multiplier.spade, 1-cycle)"]
     DIV["ingrid_divider (src/divider.spade, 64-step restoring)"]
     CSR["ingrid_machine_csr (src/csr.spade, 8 M-mode CSRs)"]
-    MEM["ingrid_spade_memory (src/memory_unit.spade, Avalon-MM)"]
+    MEM["ingrid_spade_memory (src/memory_unit.spade + avalon_mm.spade, Avalon-MM)"]
     FSM["CoreState FSM (9 states, precise retirement)"]
 
     PC --> DEC
@@ -169,9 +169,9 @@ stateDiagram-v2
 
 ## 3. Avalon-MM Single-Master Protocol and Signaling
 
-A single 64-bit, byte-addressed Avalon-MM master (`avm_*`) serves both instruction fetches and data accesses through `ingrid_spade_memory` (`src/memory_unit.spade`).
+A single 64-bit, byte-addressed Avalon-MM master (`avm_*`) serves both instruction fetches and data accesses through `ingrid_spade_memory` (`src/memory_unit.spade`). Its signal bundle `AvalonMasterMM<DWIDTH, AWIDTH>` and helpers live in the shared `src/avalon_mm.spade` module alongside the reversed `AvalonSlaveMM` view used by UART and CLINT.
 
-- **One command at a time, `waitrequestAllowance = 0`:** a command transfers on the rising clock edge where `(avm_read || avm_write) && !avm_waitrequest`. While `avm_waitrequest` is high, the adapter holds `avm_address`, `avm_read`/`avm_write`, `avm_writedata`, and `avm_byteenable` stable.
+- **One command at a time, `waitrequestAllowance = 0`:** a command transfers on the rising clock edge where its command signal is asserted, `avm_waitrequest` is low, and reset is deasserted (shared reset-gated acceptance predicates). While `avm_waitrequest` is high, the adapter holds `avm_address`, `avm_read`/`avm_write`, `avm_writedata`, and `avm_byteenable` stable.
 - **Word-aligned address + byte-lane steering:** `avm_address` is always `address & 0xFFFF_FFF8` (8-byte aligned). The low three address bits `address[2:0]` shift `avm_byteenable` and `avm_writedata` to the target little-endian lanes (4-byte instruction fetches enable `0x0F` when `pc[2] == 0` and `0xF0` when `pc[2] == 1`).
 - **Variable read latency (0 or more cycles):** reads accept `avm_readdatavalid` either on the same rising edge as command acceptance (latency-0 slaves such as `ingrid_uart` and `ingrid_clint`) or on any later edge (`WaitRead`, such as `onchip_memory2_0` and `ingrid_mailbox` through the QSys clock crossing).
 - **Arbitration and response tagging:** `ingrid_spade_memory` merges `data_req` and `fetch_req` into one `pending` slot (`data_req` wins if both assert simultaneously) and remembers whether the in-flight transaction is a fetch or data access. In the sequential core, fetch and data states are mutually exclusive.
@@ -290,7 +290,7 @@ All base addresses, spans, and register offsets are declared once in `build.py` 
 | [Decoder and Register File](./decode-and-regfile.md) | `src/decode.spade`, `src/regfile.spade` | RV64IM/Zicsr/MRET/WFI ISA matrix, immediates, illegal detection, triple-read regfile |
 | [ALU and RV64M Multiply/Divide](./alu-and-rv64m.md) | `src/alu.spade`, `src/multiplier.spade`, `src/divider.spade` | Registered ALU boundary, 1-cycle multiplier, 64-step restoring divider, corner cases |
 | [Machine CSRs, Exceptions, and Interrupts](./csr-and-traps.md) | `src/csr.spade`, `src/main.spade` | 8 machine CSRs, WARL masks, Zicsr rules, exception causes/priority, `MRET`, timing |
-| [Avalon-MM Memory Unit](./avalon-memory-unit.md) | `src/memory_unit.spade` | Single-master arbitration, byte-enable/lane steering, load extension, fault split |
+| [Avalon-MM Memory Unit](./avalon-memory-unit.md) | `src/avalon_mm.spade`, `src/memory_unit.spade` | Shared bundle subset/helpers, single-master arbitration, byte-enable/lane steering, load extension, fault split |
 | [Platform Wrapper, CDC, and Peripherals](./platform-wrapper-and-bus.md) | `platform/ghrd/ip/ingrid_*`, `soc_system.qsys`, `build.py` | QSys wrapper, clock/reset domains, shared BRAM, bringup/mailbox/UART/CLINT |
 
 ### Normative Feature and Subsystem Specs
