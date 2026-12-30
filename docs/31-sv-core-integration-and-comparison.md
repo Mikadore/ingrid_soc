@@ -67,10 +67,25 @@ now instantiates `ingrid_uart` and `ingrid_clint` components whose wrappers
 (`ingrid_uart_wrapper`, `ingrid_clint_wrapper`) reference the generated
 `ingrid_uart` and `ingrid_clint` SystemVerilog modules that live only in the
 generated Spade file (docs/14, docs/23, docs/29). The archived bundle leaves
-those modules out, so the archived variant cannot elaborate/build the current
-GHRD as configured. This is a historical break caused by the UART/CLINT
-extension of the GHRD; the archive itself is off-limits to fix and remains as
-the historical comparison only.
+those modules out.
+
+Confirmed by actual tool runs, not only inspection:
+
+- `ninja -f build/build.ninja platform-generate-archive-sv` succeeded
+  (`qsys-generate succeeded`, 174 files in `build/ghrd-archive-sv/`), because
+  Platform Designer does not elaborate the missing submodules itself.
+- A cheap `quartus_map --analysis_and_elaboration DE10_NANO_SoC_GHRD.qpf` in
+  `build/ghrd-archive-sv/` then failed with **2 errors / 42 warnings**: two
+  `Error (12006)` undefined-entity errors, `u_ingrid_uart` -> `ingrid_uart`
+  (`ingrid_uart_wrapper.sv` line 46) and `u_ingrid_clint` -> `ingrid_clint`
+  (`ingrid_clint_wrapper.sv` line 42). The staged archive `spade.sv` defines
+  only `ingrid_sv_alu`, `ingrid_sv_regfile`, `ingrid_sv_memory`,
+  `archive_spade_sv_core` and the `ingrid_spade_core` alias; the generated
+  baseline's `ingrid_uart` and `ingrid_clint` entities are absent.
+- Consequently the archived variant cannot elaborate/build the current GHRD
+  as configured. This is a historical break caused by the UART/CLINT extension
+  of the GHRD; the archive itself is off-limits to fix and remains the
+  historical comparison only.
 
 ### 1.3 The SV-core bundle design and variant generalization
 
@@ -112,6 +127,17 @@ and its differential bench (`sim/diff/sv_core_diff_top.sv`,
 compares architectural outcomes (ordered Avalon command sequence, registers via
 debug ports, final memory, mailbox completion) while recording cycles-to-mailbox
 for the CPI comparison.
+
+An early canary confirmed the bundle choice: after
+`platform-generate-sv-core`, the staged
+`build/ghrd-sv-core/ip/ingrid_spade_core/spade.quartus.sv` is byte-identical
+to `build/sv_core/spade.quartus.sv` and contains exactly one
+`ingrid_spade_core` definition (the appended alias), one renamed
+`ingrid_spade_core_generated` definition, and both `ingrid_uart` and
+`ingrid_clint` modules. `quartus_map --analysis_and_elaboration` on that SV-core
+variant succeeded with 0 errors (elaborating `ingrid_svc_core` through the
+alias hierarchy and the UART/CLINT entities), while the archived variant
+failed as described in §1.2.
 
 <!-- §§2 onward: provenance, Fmax/timing/resource results, differential CPI,
      line counts/run times, caveats. Filled after the two GHRD compiles finish. -->
