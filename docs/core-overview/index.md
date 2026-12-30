@@ -189,7 +189,7 @@ sequenceDiagram
     Note over Core,Bus: 1. Instruction Fetch (latency >= 1 with waitrequest stall)
     Core->>Adapter: FetchRequest(addr=pc) [FetchRequest -> FetchResponse]
     Adapter->>Bus: avm_read=1, avm_address=(pc & ~7), avm_byteenable=0x0F/0xF0
-    Bus-->>Adapter: avm_waitrequest=1 (stall; adapter holds command)
+    Bus-->>Adapter: avm_waitrequest=1 (stall, adapter holds command)
     Bus-->>Adapter: avm_waitrequest=0 (command accepted -> WaitRead)
     Adapter->>Bus: avm_read=0
     Bus-->>Adapter: avm_readdatavalid=1, avm_readdata=word64 (-> Respond)
@@ -201,7 +201,7 @@ sequenceDiagram
     Bus-->>Adapter: avm_waitrequest=0, avm_readdatavalid=1, avm_readdata=val (same edge!)
     Adapter-->>Core: DataResponse(data=val, fault=0) [DataResponse -> FetchRequest]
 
-    Note over Core,Bus: 3. Data Store (no bus write response; local ack on acceptance)
+    Note over Core,Bus: 3. Data Store (no bus write response, local ack on acceptance)
     Core->>Adapter: DataRequest(addr, SW, data) [DataRequest -> DataResponse]
     Adapter->>Bus: avm_write=1, avm_address=(addr & ~7), avm_byteenable=mask<<off, avm_writedata=data<<shift
     Bus-->>Adapter: avm_waitrequest=0 (write committed -> Respond locally)
