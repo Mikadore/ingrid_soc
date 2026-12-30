@@ -13,11 +13,27 @@
 - Use the `gh` CLI to inspect, create, and update pull requests. Keep PR titles
   and descriptions current with the branch contents and verified results.
 - When `agent-run` is configured, prefer `agent-run git ...` and
-  `agent-run gh ...` for commits, pushes, and PR changes so the GitHub App bot
-  is the author. Check availability with `agent-run doctor`; if unavailable,
-  use the available authenticated `gh` identity and report that limitation.
-- Do not create bot attribution manually or bypass the configured wrapper to
-  make a commit or PR appear bot-authored.
+  `agent-run gh ...` for commits, pushes, and PR changes so a GitHub App bot
+  owns GitHub authentication and PR authorship. Check configured identities
+  with `agent-run profiles` (offline) or `agent-run doctor`, and keep one
+  stable author profile per worktree/branch (`agent-run status`,
+  `agent-run assign <profile>`, or `agent-run --profile <name> ...`). Pass
+  accurate `--harness` and `--model` flags (or `AGENT_RUN_HARNESS` /
+  `AGENT_RUN_MODEL`) before the wrapped command for Git commit attribution
+  when known; never guess a model name (omit `--model` if unknown, since
+  `--model` requires `--harness`).
+- For PR reviews, use `agent-run review --profile <reviewer> --pr <number|url>`
+  (`--check` to verify distinct-reviewer eligibility and `reviewDecision`, or
+  `-- gh pr review ...`) with a distinct GitHub App bot in a fresh review
+  session with independent context. Posting a bot review proves submission
+  only; GitHub branch protection and rulesets govern required approvals.
+- Fall back honestly when `agent-run` or a distinct reviewer bot is
+  unavailable: use the available authenticated `gh` identity for authoring or
+  defer to manual human review, and report the exact identity and limitation.
+  Never present a same-identity review or PR comment as independent approval.
+- Do not create bot attribution manually, forge co-author or reviewer
+  attribution, or bypass `agent-run` to make a commit, PR, or review appear
+  bot- or reviewer-authored.
 - **NEVER invoke external agent CLIs (`opencode`, `codex`, `claude`, etc.) or
   probe/try out different models or API providers unless directly and
   specifically instructed by the user.** Those CLIs can consume limited paid
