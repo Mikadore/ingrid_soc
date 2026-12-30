@@ -421,24 +421,29 @@ comments and lint declarations, not only synthesizable logic.
 Both fresh compile runs executed sequentially on the same host at `7092ae4`
 from clean `build/ghrd` and `build/ghrd-sv-core` directories
 (`build/baseline-{qsys,compile,sta}-fresh.log` and
-`build/sv-core-{qsys,compile,sta}-fresh.log`). Summed Cocotb simulation real
-times (execution only, excluding Verilator C++ compilation) across the
-registered suites: `ingrid test spade --sim verilator` 42.17 s (23 edges / 124
-tests), `ingrid test sv-core --sim verilator` 33.26 s (18 edges / 115 tests),
-and `ingrid test sv-core --sim questa` 332.65 s (18 edges / 115 tests).
+`build/sv-core-{qsys,compile,sta}-fresh.log`). Clean-state simulation build +
+run times on the final rebased branch (`codex/sv-core-reimpl`, after clearing
+`build/test/*.stamp`):
+
+| Suite | Edges / Tests | Total wall-clock (build + run) | Summed Cocotb sim real time |
+|---|---:|---:|---:|
+| `uv run ingrid test` (smoke + sw + hps + lint) | 12 smoke edges / 51 tests + 46 HPS Rust tests | 23 s | 0.21 s |
+| `uv run ingrid test spade --sim verilator` | 23 edges / 124 tests | 100 s | 47.74 s |
+| `uv run ingrid test sv-core --sim verilator` | 18 edges / 115 tests | 56 s | 32.76 s |
+| `uv run ingrid test sv-core --sim questa` | 18 edges / 115 tests | 342 s | 304.86 s |
 
 ### 5.3 Verification matrix (final rebased tree)
 
 | Check | Result | Evidence |
 |---|---|---|
-| `uv run pytest` | PASS exit 0 | `build/pytest-d6.log` |
-| `uv run ingrid test lint` | exit 0 (pre-existing `rtl/ingrid/` Verilator warnings only) | `build/lint-d6.log` |
-| `uv run ingrid build firmware` | exit 0 | `build/firmware-d6.log` |
-| `uv run ingrid test smoke --sim verilator` | PASS exit 0 (12 edges / 51 tests, 0 FAIL) | `build/smoke-d6.log` |
-| `uv run ingrid test spade --sim verilator` | PASS exit 0 (23 edges / 124 tests, 0 FAIL) | `build/spade-d6.log` |
-| `uv run ingrid test sv-core --sim verilator` | PASS exit 0 (18 registered DUT edges / 115 tests: 12 unit+black-box, 6 system+differential; differential 5/5 PASS, 73 metric pairs) | `build/sv-core-verilator-d6.log` |
-| `uv run ingrid test sv-core --sim questa` | PASS exit 0 (18 registered DUT edges / 115 tests, 0 FAIL; Questa 2025.2 Starter via `toolchain/env-quartus.sh`) | `build/sv-core-questa-d6.log` |
-| Opt-in exclusion / archive preservation | default `soc` query contains 0 `sv-core`/`sv_core` references; archive targets `platform-generate-archive-sv`, `ghrd-bitstream-archive-sv`, `ghrd-rbf-archive-sv` preserved; archived variant break evidence remains §1.2 | config/ninja pytest assertions + `ninja -t query` |
+| `uv run pytest` (clean env) | PASS exit 0 (**195 passed, 3 skipped**) | `build/final-pytest.log` |
+| `uv run ingrid test` (smoke + sw + hps + lint) | PASS exit 0 (12 smoke edges / 51 tests, 46 Rust HPS tests, sw + lint clean; pre-existing `rtl/ingrid/` Verilator warnings only) | `build/final-ingrid-test.log` |
+| `uv run ingrid build firmware` | PASS exit 0 | `build/final-firmware.log` |
+| `uv run ingrid build docs` | PASS exit 0 (`sphinx-build -W`, 51 pages, 0 warnings) | `build/final-docs.log` |
+| `uv run ingrid test spade --sim verilator` | PASS exit 0 (23 edges / 124 tests, 0 FAIL) | `build/final-spade-verilator.log` |
+| `uv run ingrid test sv-core --sim verilator` | PASS exit 0 (18 registered DUT edges / 115 tests: 12 unit+black-box, 6 system+differential; differential 5/5 PASS, 73 metric pairs) | `build/final-sv-core-verilator.log` |
+| `uv run ingrid test sv-core --sim questa` | PASS exit 0 (18 registered DUT edges / 115 tests, 0 FAIL; identical 73 differential metrics; Questa 2025.2 Starter via `toolchain/env-quartus.sh`) | `build/final-sv-core-questa.log` |
+| Opt-in exclusion / archive preservation | default `soc`, `lint`, `test-smoke-verilator`, `test-spade-verilator`, `ghrd-bitstream` queries contain 0 `sv-core`/`sv_core` references; archive targets `platform-generate-archive-sv`, `ghrd-bitstream-archive-sv`, `ghrd-rbf-archive-sv` preserved; archived variant break evidence remains §1.2 | config/ninja pytest assertions + `ninja -t query` |
 | Default GHRD builds and SV-core compile are opt-in only | default flows never run `-sv-core`; `ghrd-bitstream-sv-core` produced SOF only, no hardware programming/SD write | project config + fresh compile logs |
 
 ### 5.4 Limitations, caveats, and open issues
