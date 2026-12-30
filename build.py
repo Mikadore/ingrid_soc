@@ -735,6 +735,18 @@ def project(root: Path) -> ProjectConfig:
         region_size=platform_map.payload.size,
         emit_hex=False,
     )
+    uart_rx_probe = zig_rv64.replace(
+        name="uart-rx-probe",
+        artifact="uart-rx-probe",
+        source=_P("sw/uart-rx-probe/uart-rx-probe.zig"),
+        linker_script=_P("sw/uart-rx-probe/link.ld"),
+        build_dir=_P("build/sw/uart-rx-probe"),
+        audit_kind="payload",
+        region_name="payload",
+        region_base=platform_map.payload.base,
+        region_size=platform_map.payload.size,
+        emit_hex=False,
+    )
     # Standalone Zig RV64IM kernel project (`kernel/build.zig`), staged into
     # the 96 KiB payload region via the existing bootloader + HPS boot flow.
     ingrid_kernel = ZigKernelConfig(
@@ -873,6 +885,7 @@ def project(root: Path) -> ProjectConfig:
             ("test_ingrid_uart_irq", "ingrid_boot_slice_sim"),
             ("test_ingrid_clint_irq", "ingrid_boot_slice_sim"),
             ("test_ingrid_kernel_boot", "ingrid_boot_slice_sim"),
+            ("test_ingrid_uart_rx_probe", "ingrid_boot_slice_sim"),
         ),
         # ARCHIVED hand-written SystemVerilog twin suites
         # (rtl/archive/spade_sv/): explicit opt-in comparison only, never part
@@ -932,6 +945,11 @@ def project(root: Path) -> ProjectConfig:
             ("test_ingrid_kernel_boot", (
                 _P("build/sw/bootloader/bootloader.bin"),
                 _P("build/kernel/kernel.bin"),
+                _P("build/generated/ingrid_platform.json"),
+            )),
+            ("test_ingrid_uart_rx_probe", (
+                _P("build/sw/bootloader/bootloader.bin"),
+                _P("build/sw/uart-rx-probe/uart-rx-probe.bin"),
                 _P("build/generated/ingrid_platform.json"),
             )),
         ),
@@ -1426,6 +1444,7 @@ def project(root: Path) -> ProjectConfig:
         platform=platform,
         platform_archive_sv=platform_archive_sv,
         kernel=ingrid_kernel,
+        uart_rx_probe=uart_rx_probe,
         sim=sim,
         hello=hello,
         rv64_bringup=rv64_bringup,

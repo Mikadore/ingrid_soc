@@ -33,5 +33,6 @@ uv run python -m pybuild.sim.runner --root . --sim verilator \
     --dut ingrid_uart --test-module test_uart_avmm
 ```
 
-No hardware board validation is claimed; see docs/23-uart.md for the
-DE10-Nano Arduino D0/RX and D1/TX header pins and the Pi Zero 2 W wiring.
+See [docs/features/fabric-uart.md](../../docs/features/fabric-uart.md) for the
+DE10-Nano Arduino D0/RX (`PIN_AG13`) and D2 (`PIN_AG10`) header pins, Pi Zero
+2 W wiring, and live hardware verification status.

@@ -225,15 +225,16 @@ class TestFabricUartBoardWiring:
         for line in (
             'set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to FABRIC_UART_TX',
             'set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to FABRIC_UART_RX',
+            "set_instance_assignment -name WEAK_PULL_UP_RESISTOR ON -to FABRIC_UART_RX",
             "set_location_assignment PIN_AG13 -to FABRIC_UART_TX",
-            "set_location_assignment PIN_AF13 -to FABRIC_UART_RX",
+            "set_location_assignment PIN_AG10 -to FABRIC_UART_RX",
             'set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to HPS_UART_RX',
             'set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to HPS_UART_TX',
         ):
             assert line in qsf
-        # Arduino D0/RX and D1/TX are the user's female-header connection.
-        assert "Arduino_IO0" in qsf and "Arduino_IO1" in qsf
-        assert "D0/RX" in qsf and "D1/TX" in qsf
+        # Arduino D0/RX and D2 are the user's female-header connection.
+        assert "Arduino_IO0" in qsf and "Arduino_IO2" in qsf
+        assert "D0/RX" in qsf and "D2" in qsf
         assert "FT232R" in qsf
 
     def test_uart_contract_and_board_docs_exist(self) -> None:
@@ -243,8 +244,8 @@ class TestFabricUartBoardWiring:
         assert "0x20100" in text
         assert "IRQ_PENDING" in text and "IRQ_CLEAR" in text
         assert "Arduino_IO0" in text and "PIN_AG13" in text
-        assert "Arduino_IO1" in text and "PIN_AF13" in text
-        assert "D0/RX" in text and "D1/TX" in text
+        assert "Arduino_IO2" in text and "PIN_AG10" in text
+        assert "D0/RX" in text and "D2" in text
         assert "JP7" not in text
         assert "PIN_A22" in text and "PIN_B21" in text
         assert "J4" in text and "FT232R" in text
