@@ -76,19 +76,38 @@ continue to the [Ingrid Core Overview](../core-overview/index.md).
 | **Reusable & reference RTL** | `rtl/` | SystemVerilog (ordered via `Bender.yml`) | Portable `ingrid_dpram`, Avalon fixtures, AXI/blinky smoke RTL, archived comparisons |
 | **Platform Designer / IP** | `platform/ghrd/` | QSys Tcl + Quartus Prime Lite 25.1std | Reviewed DE10-Nano GHRD system, custom QSys wrappers (`ingrid_spade_core`, `ingrid_mailbox`, `ingrid_uart`, `ingrid_clint`, `ingrid_bringup`), pin/SDC constraints |
 | **Soft-core firmware** | `sw/` | Freestanding Zig 0.17.1 (outside Cargo) | Shared `sw/zig/` library, bootloader (`sw/bootloader/`), bring-up and UART payloads, ISA audit scripts (`sw/tools/`) |
-| **HPS userspace** | `hps/` | Rust (root Cargo workspace, `armv7-unknown-linux-musleabihf`) | `ingrid-hps` UIO boundary library and CLI (`bram`, `mbox`, `boot`, `uio`) |
+| **HPS userspace** | `hps/` | Rust (root Cargo workspace, `armv7-unknown-linux-musleabihf`) | `ingrid-hps` shared HAL (`LinuxBackend` UIO/`/dev/mem` + `SimBackend` Unix-socket client) and CLI (`bram`, `mbox`, `boot`, `core`, `uio`, `--sim-socket`) |
+| **HPS ↔ fabric simulation** | `sim/verilator/` | SystemVerilog + C++17 (Verilator, Bender target `ingrid_fabric_sim_top`) | Standalone Verilator fabric simulator (`build/sim/verilator-hps/ingrid_fabric_sim`) exposing BRAM/mailbox/bring-up, level-IRQ model, and UART serial bridge to `ingrid-hps` over a Unix socket |
 | **Build & map generation** | `build.py`, `pybuild/` | Python (`uv`) → Ninja | Single source of truth for platform memory/register maps (`pybuild/mapgen.py`), tool discovery, simulation, Quartus, SD image, and docs |
 
 ## Verification Boundaries
 
-- **Simulation (Verilator & licensed Questa):** Unit and program-level cocotb
-  suites verify the Spade core (`RV64I`, `RV64M`, M-mode traps/interrupts,
-  `WFI`, QEMU differential runs), `ingrid_uart`, `ingrid_clint`,
-  `ingrid_mailbox` (including `HPS_NOTIFY`/`irq_hps` and `soft_reset`),
-  `ingrid_bringup` (warm-restart handshake/watchdog/recovery), `ingrid_dpram`,
-  the simplified boot slice (`ingrid_boot_slice_sim`), the real generated QSys
-  interconnect & clock-crosser restart torture bench (`ingrid_restart_qsys_sim`),
-  and the GHRD on-chip RAM IP.
+- **Simulation (Verilator & licensed Questa cocotb):** Unit and program-level
+  cocotb suites verify the Spade core (`RV64I`, `RV64M`, M-mode
+  traps/interrupts, `WFI`, QEMU differential runs), `ingrid_uart`,
+  `ingrid_clint`, `ingrid_mailbox` (including `HPS_NOTIFY`/`irq_hps` and
+  `soft_reset`), `ingrid_bringup` (warm-restart handshake/watchdog/recovery),
+  `ingrid_dpram`, the simplified boot slice (`ingrid_boot_slice_sim`), the
+  real generated QSys interconnect & clock-crosser restart torture bench
+  (`ingrid_restart_qsys_sim`), and the GHRD on-chip RAM IP.
+- **Standalone Verilator ↔ Rust HPS E2E simulation (`ingrid build hps-sim`,
+  `ingrid test hps-sim`, `ingrid-hps --sim-socket`):** Compiles the real Spade
+  core, `ingrid_bringup`, `ingrid_mailbox`, `ingrid_uart`, `ingrid_clint`, a
+  portable 128 KiB dual-port BRAM, and a 2-clock CDC bridge
+  (`sim/verilator/ingrid_fabric_sim_top.sv`) into a standalone C++ Verilator
+  binary (`build/sim/verilator-hps/ingrid_fabric_sim`) and drives it directly
+  from the unmodified Rust `ingrid-hps` library and CLI binary via `SimBackend`
+  over a Unix domain socket. Verifies end-to-end Zig bootloader + payload boot
+  (`payload.bin`, `uart-payload.bin`), 8/16/32/64-bit BRAM access,
+  `WaitMode::Irq` and `WaitMode::Auto` (`UIO_IRQ_NONE` fallback) against a
+  `uio_pdrv_genirq`-style level IRQ model, reject/recovery paths, repeatable
+  warm core restart (`--hold` with BRAM preservation and `--auto-resume`), and
+  UART TX (`INGRID\r\n`) through the C++ serial bridge. It does **not** verify
+  the hard Cyclone V ARM Cortex-A9 HPS or SoCFPGA bridges (`ghrd` and
+  `fpga-manager` commands fail explicitly on `SimBackend`), the real Linux
+  kernel UIO/GIC/DTB driver path, QSys-generated `mm_interconnect_0`, board
+  pins/electricals, Quartus timing closure, or FPGA programming — all of those
+  remain hardware-only (or vendor-tool) checks.
 - **Hardware (DE10-Nano):** Live board verification has confirmed explicit
   **JTAG** FPGA fabric programming (`quartus_pgm`), Rust `ingrid-hps` UIO BRAM
   and mailbox access (both polled fallback on a legacy IRQ-less DTB and live

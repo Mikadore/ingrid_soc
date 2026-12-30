@@ -22,9 +22,9 @@ class TestFilesetsAgainstRealRepo:
     def test_every_declared_file_exists_in_the_repo(self) -> None:
         for fs in load_project(REPO_ROOT).filesets.values():
             for f in fs.files:
-                # The Swim build produces this file under the root build/
-                # output directory; a fresh checkout need not contain it.
-                if str(f) == "build/spade.sv":
+                # Swim and pybuild.mapgen produce files under the git-ignored
+                # build/ output directory; a fresh checkout need not contain them.
+                if str(f) == "build/spade.sv" or str(f).startswith("build/generated/"):
                     continue
                 assert (REPO_ROOT / str(f)).is_file(), f
 
@@ -99,6 +99,63 @@ class TestFilesetsAgainstRealRepo:
     def test_unknown_fileset_raises(self) -> None:
         with pytest.raises(KeyError):
             load_project(REPO_ROOT).filesets["does-not-exist"]
+
+    def test_fabric_sim_top_fileset_matches_bender_order_and_hps_sim_config(self) -> None:
+        project = load_project(REPO_ROOT)
+        fs = project.filesets["ingrid_fabric_sim_top"]
+        expected = (
+            "build/spade.sv",
+            "build/generated/ingrid_bringup_map_pkg.sv",
+            "platform/ghrd/ip/ingrid_spade_core/ingrid_spade_core_wrapper.sv",
+            "platform/ghrd/ip/ingrid_bringup/ingrid_bringup.sv",
+            "build/generated/ingrid_mbox_map_pkg.sv",
+            "platform/ghrd/ip/ingrid_mailbox/ingrid_mailbox.sv",
+            "build/generated/ingrid_uart_map_pkg.sv",
+            "platform/ghrd/ip/ingrid_uart/ingrid_uart_wrapper.sv",
+            "build/generated/ingrid_clint_map_pkg.sv",
+            "platform/ghrd/ip/ingrid_clint/ingrid_clint_wrapper.sv",
+            "sim/verilator/ingrid_fabric_sim_top.sv",
+        )
+        assert fs.bender_target == "ingrid_fabric_sim_top"
+        assert fs.as_paths() == expected
+
+        bender_text = (REPO_ROOT / "Bender.yml").read_text()
+        assert "- target: ingrid_fabric_sim_top" in bender_text
+        section = bender_text.split("- target: ingrid_fabric_sim_top", 1)[1]
+        # Stop at the next target declaration in Bender.yml.
+        section = section.split("\n  - target:", 1)[0]
+        bender_files = tuple(
+            line.strip().removeprefix("- ").strip()
+            for line in section.splitlines()
+            if line.strip().startswith("- ")
+        )
+        assert bender_files == expected
+
+        sim_cfg = project.hps_sim
+        assert sim_cfg is not None
+        assert sim_cfg.fileset == "ingrid_fabric_sim_top"
+        assert sim_cfg.top_module == "ingrid_fabric_sim_top"
+        assert str(sim_cfg.binary) == "build/sim/verilator-hps/ingrid_fabric_sim"
+        assert str(sim_cfg.obj_dir) == "build/sim/verilator-hps/obj"
+        assert str(sim_cfg.test_stamp) == "build/test/hps-sim-e2e.stamp"
+        assert sim_cfg.test_targets == (
+            ("ingrid-hps", "verilator_e2e"),
+            ("ingrid-hps-cli", "verilator_cli_e2e"),
+        )
+        assert tuple(str(p) for p in sim_cfg.cpp_sources) == (
+            "sim/verilator/ingrid_fabric_sim.cpp",
+        )
+        assert tuple(str(p) for p in sim_cfg.cpp_headers) == (
+            "sim/verilator/sim_protocol.hpp",
+        )
+        assert tuple(str(p) for p in sim_cfg.generated_headers) == (
+            "build/generated/ingrid_platform.h",
+        )
+        assert tuple(str(p) for p in sim_cfg.firmware_inputs) == (
+            "build/sw/bootloader/bootloader.bin",
+            "build/sw/payload/payload.bin",
+            "build/sw/uart-payload/uart-payload.bin",
+        )
 
 
 class TestSources:

@@ -453,9 +453,145 @@ class TestGeneration:
         assert "build firmware: phony" in c
         fw_line = next(ln for ln in c.splitlines() if ln.startswith("build firmware: phony"))
         assert "sw/hello/build/hello.elf" in fw_line
+        assert "build hps: phony" in c
         hps_line = next(ln for ln in c.splitlines() if ln.startswith("build hps: phony"))
         assert "build/hps/ingrid-hps" in hps_line
+        assert "ingrid_fabric_sim" not in hps_line
+        assert "ingrid_fabric_sim" not in soc_line
         assert c.rstrip().endswith("default soc firmware hps") or "default soc firmware hps" in c
+
+    def test_hps_sim_edges_dependencies_and_isolation(
+        self, fake_repo: Path, tool_env
+    ) -> None:
+        project = load_project(fake_repo)
+        result = graph_gen.generate(project, _inv(fake_repo, tool_env))
+        c = result.content
+
+        assert "hps-sim" in result.aliases
+        assert "test-hps-sim" in result.aliases
+        assert result.targets["hps-sim"].ready
+        assert not result.targets["hps-sim"].in_group_alias
+        assert result.targets["test-hps-sim"].ready
+
+        # Bender flist for ingrid_fabric_sim_top depends on generated map pkgs
+        # and build/spade.sv, matching ingrid_boot_slice_sim.
+        flist_line = next(
+            ln for ln in c.splitlines()
+            if ln.startswith("build build/hdl/ingrid_fabric_sim_top.f: BENDER_FLIST")
+        )
+        for dep in (
+            "Bender.yml",
+            "Bender.lock",
+            "build/generated/ingrid_bringup_map_pkg.sv",
+            "build/generated/ingrid_mbox_map_pkg.sv",
+            "build/generated/ingrid_uart_map_pkg.sv",
+            "build/generated/ingrid_clint_map_pkg.sv",
+            "build/spade.sv",
+        ):
+            assert dep in flist_line, dep
+
+        # VERILATOR_HPS_SIM edge builds build/sim/verilator-hps/ingrid_fabric_sim.
+        manifest, _ = graph_gen.build_graph(project, _inv(fake_repo, tool_env))
+        sim_edge = next(
+            edge for edge in manifest.edges if edge.rule == "VERILATOR_HPS_SIM"
+        )
+        assert tuple(str(o) for o in sim_edge.outputs) == (
+            "build/sim/verilator-hps/ingrid_fabric_sim",
+        )
+        assert "build/hdl/ingrid_fabric_sim_top.f" in map(str, sim_edge.inputs)
+        assert "sim/verilator/ingrid_fabric_sim.cpp" in map(str, sim_edge.inputs)
+        implicit = set(map(str, sim_edge.implicit))
+        for dep in (
+            "build/spade.sv",
+            "sim/verilator/ingrid_fabric_sim_top.sv",
+            "sim/verilator/sim_protocol.hpp",
+            "build/generated/ingrid_platform.h",
+        ):
+            assert dep in implicit, dep
+        assert "--cc --exe --build --timing -Wno-fatal" in sim_edge.command
+        assert "--top-module ingrid_fabric_sim_top" in sim_edge.command
+        assert "--Mdir build/sim/verilator-hps/obj" in sim_edge.command
+        assert "-o ../ingrid_fabric_sim" in sim_edge.command
+        assert f"-I{fake_repo / 'build/generated'}" in sim_edge.command
+        assert "-f build/hdl/ingrid_fabric_sim_top.f" in sim_edge.command
+
+        # CARGO_HPS_SIM_TEST edge runs both E2E integration tests with abs paths.
+        test_edge = next(
+            edge for edge in manifest.edges if edge.rule == "CARGO_HPS_SIM_TEST"
+        )
+        assert tuple(str(o) for o in test_edge.outputs) == (
+            "build/test/hps-sim-e2e.stamp",
+        )
+        test_inputs = set(map(str, test_edge.inputs))
+        for dep in (
+            "build/sim/verilator-hps/ingrid_fabric_sim",
+            "build/sw/bootloader/bootloader.bin",
+            "build/sw/payload/payload.bin",
+            "build/sw/uart-payload/uart-payload.bin",
+            "build/generated/ingrid_platform.json",
+            "build/generated/ingrid_platform.rs",
+            "Cargo.toml",
+            "Cargo.lock",
+            "hps/ingrid-hps/src/backend.rs",
+            "hps/ingrid-hps/src/sim/backend.rs",
+            "hps/ingrid-hps/tests/verilator_e2e.rs",
+            "hps/cli/tests/verilator_cli_e2e.rs",
+        ):
+            assert dep in test_inputs, dep
+        assert f"INGRID_SIM_BIN={fake_repo / 'build/sim/verilator-hps/ingrid_fabric_sim'}" in test_edge.command
+        assert f"INGRID_ROOT={fake_repo}" in test_edge.command
+        assert "-p ingrid-hps --test verilator_e2e" in test_edge.command
+        assert "-p ingrid-hps-cli --test verilator_cli_e2e" in test_edge.command
+
+    @pytest.mark.parametrize("missing_tool", ["verilator", "swim", "bender"])
+    def test_missing_rtl_sim_tool_blocks_hps_sim_and_test_but_keeps_hps(
+        self, fake_repo: Path, tool_env, fake_bin: Path, missing_tool: str
+    ) -> None:
+        (fake_bin / missing_tool).unlink()
+        project = load_project(fake_repo)
+        result = graph_gen.generate(project, _inv(fake_repo, tool_env))
+        assert not result.targets["hps-sim"].ready
+        assert not result.targets["test-hps-sim"].ready
+        assert "hps-sim" not in result.aliases
+        assert "test-hps-sim" not in result.aliases
+        assert any(
+            b.kind is BlockerKind.MISSING_TOOL
+            for b in result.targets["hps-sim"].blockers
+        )
+        # Existing ARM HPS build and native unit tests stay unaffected.
+        assert result.targets["hps"].ready
+        assert result.targets["test-hps-rust"].ready
+        assert "hps" in result.aliases
+
+    @pytest.mark.parametrize("missing_tool", ["zig", "cargo"])
+    def test_missing_zig_or_cargo_blocks_test_hps_sim_but_keeps_hps_sim(
+        self, fake_repo: Path, tool_env, fake_bin: Path, missing_tool: str
+    ) -> None:
+        if missing_tool == "zig":
+            (fake_repo / "toolchain" / "zig-0.17.1" / "zig").unlink()
+        else:
+            (fake_bin / "cargo").unlink()
+        project = load_project(fake_repo)
+        result = graph_gen.generate(project, _inv(fake_repo, tool_env))
+        assert result.targets["hps-sim"].ready
+        assert "hps-sim" in result.aliases
+        assert not result.targets["test-hps-sim"].ready
+        assert "test-hps-sim" not in result.aliases
+        assert any(
+            b.kind is BlockerKind.MISSING_TOOL
+            for b in result.targets["test-hps-sim"].blockers
+        )
+
+    def test_project_without_hps_sim_config_generates_cleanly(
+        self, fake_repo: Path, tool_env
+    ) -> None:
+        from dataclasses import replace
+
+        project = replace(load_project(fake_repo), hps_sim=None)
+        result = graph_gen.generate(project, _inv(fake_repo, tool_env))
+        assert "hps-sim" not in result.targets
+        assert "test-hps-sim" not in result.targets
+        assert result.targets["hps"].ready
 
 
 class TestEscaping:
@@ -624,7 +760,11 @@ class TestRealNinjaParsesIt:
             "Cargo.lock",
             "hps/ingrid-hps/Cargo.toml",
             "hps/ingrid-hps/build.rs",
+            "hps/ingrid-hps/src/backend.rs",
             "hps/ingrid-hps/src/lib.rs",
+            "hps/ingrid-hps/src/sim/backend.rs",
+            "hps/ingrid-hps/src/sim/mod.rs",
+            "hps/ingrid-hps/src/sim/protocol.rs",
             "hps/ingrid-hps/src/tests.rs",
             "hps/cli/Cargo.toml",
             "hps/cli/src/main.rs",
@@ -639,8 +779,12 @@ class TestRealNinjaParsesIt:
         for source in (
             "Cargo.toml",
             "hps/ingrid-hps/build.rs",
+            "hps/ingrid-hps/src/backend.rs",
             "hps/ingrid-hps/src/lib.rs",
+            "hps/ingrid-hps/src/sim/backend.rs",
             "hps/ingrid-hps/src/tests.rs",
+            "hps/ingrid-hps/tests/verilator_e2e.rs",
+            "hps/cli/tests/verilator_cli_e2e.rs",
             "build/generated/ingrid_platform.rs",
         ):
             assert source in test_line, source
@@ -674,6 +818,41 @@ class TestRealNinjaParsesIt:
         assert "cargo build --release --locked" in proc.stdout
         assert "--target armv7-unknown-linux-musleabihf" in proc.stdout
         assert "build/hps/ingrid-hps" in proc.stdout
+
+    def test_ninja_dry_run_of_hps_sim_and_test(
+        self, fake_repo: Path, fake_bin: Path, fake_home: Path
+    ) -> None:
+        """Real ninja dry-runs resolve the full hps-sim and test-hps-sim DAGs."""
+        if shutil.which("ninja") is None:
+            pytest.skip("ninja not available")
+        (fake_bin / "ninja").unlink()
+        env = {"PATH": str(fake_bin) + os.pathsep + os.environ.get("PATH", ""), "HOME": str(fake_home)}
+        project = load_project(fake_repo)
+        graph_gen.generate(project, ToolInventory(root=fake_repo, env=dict(env)))
+
+        sim_proc = subprocess.run(
+            ["ninja", "-f", "build/build.ninja", "-n", "-v", "hps-sim"],
+            cwd=str(fake_repo),
+            capture_output=True,
+            text=True,
+            env={**env},
+        )
+        assert sim_proc.returncode == 0, sim_proc.stderr
+        assert "bender script flist -t ingrid_fabric_sim_top" in sim_proc.stdout
+        assert "--top-module ingrid_fabric_sim_top" in sim_proc.stdout
+        assert "-o ../ingrid_fabric_sim" in sim_proc.stdout
+
+        test_proc = subprocess.run(
+            ["ninja", "-f", "build/build.ninja", "-n", "-v", "test-hps-sim"],
+            cwd=str(fake_repo),
+            capture_output=True,
+            text=True,
+            env={**env},
+        )
+        assert test_proc.returncode == 0, test_proc.stderr
+        assert "INGRID_SIM_BIN=" in test_proc.stdout
+        assert "-p ingrid-hps --test verilator_e2e" in test_proc.stdout
+        assert "-p ingrid-hps-cli --test verilator_cli_e2e" in test_proc.stdout
 
 
 class TestBuiltImage:

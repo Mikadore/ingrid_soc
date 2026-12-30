@@ -3,8 +3,8 @@
 Commands:
     ingrid doctor [--target soc|firmware|linux|sd-image|all]
     ingrid graph [soc|firmware|image|all] [--list]
-    ingrid build [soc|firmware|linux|sd-image] [--dry-run] [-j N]
-    ingrid test [smoke|spade|spade-archive-sv|sw|lint|all] [--sim verilator|questa]
+    ingrid build [soc|spade|firmware|hps|hps-sim|linux|sd-image|docs] [--dry-run] [-j N]
+    ingrid test [smoke|spade|spade-archive-sv|hps|hps-sim|sw|lint|all] [--sim verilator|questa]
     ingrid sources list|status|fetch
     ingrid deploy        (planned -- reports blockers, does nothing)
     ingrid test-hardware (planned -- reports blockers, does nothing)
@@ -84,6 +84,17 @@ class GraphGroup(enum.StrEnum):
     DOCS = "docs"
 
 
+class BuildTarget(enum.StrEnum):
+    SOC = "soc"
+    SPADE = "spade"
+    FIRMWARE = "firmware"
+    HPS = "hps"
+    HPS_SIM = "hps-sim"
+    LINUX = "linux"
+    SD_IMAGE = "sd-image"
+    DOCS = "docs"
+
+
 class TestSuite(enum.StrEnum):
     ALL = "all"
     SMOKE = "smoke"
@@ -92,6 +103,7 @@ class TestSuite(enum.StrEnum):
     # included in `spade` or `all`.
     ARCHIVE_SV = "spade-archive-sv"
     HPS = "hps"
+    HPS_SIM = "hps-sim"
     SW = "sw"
     LINT = "lint"
 
@@ -309,7 +321,7 @@ def graph(
 
 @app.command()
 def build(
-    target: Annotated[TargetId, typer.Argument(help="What to build.")] = TargetId.SOC,
+    target: Annotated[BuildTarget, typer.Argument(help="What to build.")] = BuildTarget.SOC,
     dry_run: Annotated[bool, typer.Option("--dry-run", "-n", help="Show the ninja commands without running them.")] = False,
     jobs: Annotated[int, typer.Option("--jobs", "-j", help="Parallel jobs for ninja (default: ninja decides).")] = 0,
     keep_going: Annotated[bool, typer.Option("--keep-going", "-k", help="Keep building independent targets on failure.")] = False,
@@ -320,17 +332,26 @@ def build(
     inv = _inventory(project, tool)
     result = _generate(project, inv)
 
-    if not graph_gen.group_ready(result.targets, target):
-        blockers = graph_gen.group_blockers(result.targets, target)
-        build_blockers_report(console, target.value, blockers)
-        raise typer.Exit(code=1)
+    if target is BuildTarget.HPS_SIM:
+        alias = graph_gen.ALIAS_HPS_SIM
+        sim_target = result.targets.get(alias)
+        if sim_target is None or not sim_target.ready:
+            blockers = sim_target.blockers if sim_target is not None else ()
+            build_blockers_report(console, target.value, blockers)
+            raise typer.Exit(code=1)
+    else:
+        group = TargetId(target.value)
+        if not graph_gen.group_ready(result.targets, group):
+            blockers = graph_gen.group_blockers(result.targets, group)
+            build_blockers_report(console, target.value, blockers)
+            raise typer.Exit(code=1)
+        alias = group.value
 
-    alias = target.value
     if alias not in result.aliases:
         error_panel(
             console,
             "internal inconsistency",
-            f"target group '{alias}' is ready but has no ninja alias; "
+            f"target '{alias}' is ready but has no ninja alias; "
             "this is a bug in the graph generator.",
         )
         raise typer.Exit(code=1)
@@ -373,6 +394,8 @@ def test(
         aliases = ["test-sw"]
     elif suite is TestSuite.HPS:
         aliases = ["test-hps-rust"]
+    elif suite is TestSuite.HPS_SIM:
+        aliases = [graph_gen.ALIAS_TEST_HPS_SIM]
     elif suite is TestSuite.LINT:
         aliases = ["lint"]
     else:

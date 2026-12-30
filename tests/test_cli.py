@@ -2,14 +2,24 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
 from pybuild.cli import app
 
 runner = CliRunner()
+
+
+@pytest.fixture(autouse=True)
+def _scrub_host_tool_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep CLI tests hermetic when host INGRID_TOOL_* env vars are exported."""
+    for key in list(os.environ):
+        if key.startswith("INGRID_TOOL_"):
+            monkeypatch.delenv(key, raising=False)
 
 
 def _invoke(env: dict[str, str], *args: str):
@@ -151,6 +161,35 @@ class TestBuild:
         assert (fake_repo / "build" / "build.ninja").is_file()
         assert not (fake_repo / "sw" / "hello" / "build").exists()
 
+    def test_build_hps_sim_dry_run(self, fake_repo: Path, full_env) -> None:
+        env = dict(full_env)
+        env["INGRID_ROOT"] = str(fake_repo)
+        result = _invoke(env, "build", "hps-sim", "--dry-run")
+        assert result.exit_code == 0, result.output
+        assert (fake_repo / "build" / "build.ninja").is_file()
+        assert not (fake_repo / "build" / "sim" / "verilator-hps").exists()
+
+    def test_build_hps_sim_blocked_without_verilator(
+        self, fake_repo: Path, tmp_path, fake_bin
+    ) -> None:
+        (fake_bin / "verilator").unlink()
+        env = {
+            "PATH": str(fake_bin),
+            "HOME": str(tmp_path),
+            "INGRID_ROOT": str(fake_repo),
+        }
+        result = _invoke(env, "build", "hps-sim")
+        assert result.exit_code == 1
+        assert "verilator" in result.output.lower()
+        assert "missing-tool" in result.output
+
+    def test_graph_hps_lists_hps_sim_target(self, fake_repo: Path, full_env) -> None:
+        env = dict(full_env)
+        env["INGRID_ROOT"] = str(fake_repo)
+        result = _invoke(env, "graph", "hps")
+        assert result.exit_code == 0, result.output
+        assert "hps-sim" in result.output
+
 
 class TestTest:
     def test_questa_without_license_env_is_blocked(
@@ -186,6 +225,21 @@ class TestTest:
         result = _invoke(env, "test", "smoke")
         assert result.exit_code == 1
         assert "verilator" in result.output
+
+    def test_hps_sim_suite_reports_missing_zig_blocker(
+        self, fake_repo: Path, tmp_path, fake_bin
+    ) -> None:
+        (fake_repo / "toolchain" / "zig-0.17.1" / "zig").unlink()
+        env = {
+            "PATH": str(fake_bin),
+            "HOME": str(tmp_path),
+            "INGRID_ROOT": str(fake_repo),
+        }
+        result = _invoke(env, "test", "hps-sim")
+        assert result.exit_code == 1
+        assert "BLOCKED" in result.output
+        assert "test-hps-sim" in result.output
+        assert "Zig" in result.output
 
 
 class TestSources:

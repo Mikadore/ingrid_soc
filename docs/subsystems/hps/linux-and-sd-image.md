@@ -239,10 +239,31 @@ ARM musl target first):
 ```console
 $ uv run ingrid test hps               # Rust workspace check + behavioral tests
 $ uv run ingrid build hps              # ARM Cortex-A9 static cross-build
+$ uv run ingrid build hps-sim          # standalone Verilator fabric simulator binary
+$ uv run ingrid test hps-sim           # full Rust HPS <-> Verilator E2E tests
 $ build/hps/ingrid-hps --help
 $ cargo check --workspace --locked     # native clean-checkout check
-$ cargo test --workspace --locked      # native behavioral tests
+$ cargo test --workspace --locked      # native behavioral tests (skips verilator E2E when INGRID_SIM_BIN is unset)
 ```
+
+### Verilator simulation backend (`--sim-socket`)
+
+`hps/ingrid-hps` abstracts hardware access behind a shared HAL (`LinuxBackend`
+for `/dev/uioN`, sysfs, and `/dev/mem` on DE10-Nano Linux; `SimBackend` for a
+Unix domain socket connection to `build/sim/verilator-hps/ingrid_fabric_sim`).
+Passing `--sim-socket PATH` (or setting `INGRID_SIM_SOCKET=PATH`) runs the real
+`ingrid-hps` CLI commands (`core`, `bram`, `mbox`, `boot`, `uio`) directly
+against the Verilator fabric simulator carrying the Spade core,
+`ingrid_bringup`, `ingrid_mailbox`, `ingrid_uart`, `ingrid_clint`, a portable
+128 KiB dual-port BRAM, and a `uio_pdrv_genirq`-style level IRQ model.
+
+Scope boundary: `SimBackend` verifies the Rust protocol/CLI stack, Zig
+bootloader/payload execution, level-IRQ waiting and polling fallback, warm core
+restart, and fabric UART TX/RX in simulation. Hard HPS operations
+(`ghrd` bridge/SysID/LED access and Linux `fpga-manager`/configfs checks) are
+deliberately not faked and return an explicit hardware-only error on
+`SimBackend`. Passing `ingrid test hps-sim` does not substitute for live
+DE10-Nano Linux/GIC/DTB/pin/timing verification.
 
 The Rust tests build sysfs-shaped fixture trees (including missing `name`
 files, malformed hex, ambiguous duplicate names, and non-`uioN` noise entries)

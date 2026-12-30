@@ -123,6 +123,7 @@ def fake_repo(tmp_path: Path) -> Path:
         ".cargo/config.toml",
         "hps/ingrid-hps/Cargo.toml",
         "hps/ingrid-hps/build.rs",
+        "hps/ingrid-hps/src/backend.rs",
         "hps/ingrid-hps/src/config.rs",
         "hps/ingrid-hps/src/error.rs",
         "hps/ingrid-hps/src/ghrd.rs",
@@ -139,9 +140,26 @@ def fake_repo(tmp_path: Path) -> Path:
         "hps/ingrid-hps/src/protocol/bram.rs",
         "hps/ingrid-hps/src/protocol/mailbox.rs",
         "hps/ingrid-hps/src/protocol/mod.rs",
+        "hps/ingrid-hps/src/sim/backend.rs",
+        "hps/ingrid-hps/src/sim/mod.rs",
+        "hps/ingrid-hps/src/sim/protocol.rs",
         "hps/ingrid-hps/src/tests.rs",
+        "hps/ingrid-hps/tests/verilator_e2e.rs",
         "hps/cli/Cargo.toml",
         "hps/cli/src/main.rs",
+        "hps/cli/tests/verilator_cli_e2e.rs",
+    ):
+        _touch(root / path)
+    # Platform Designer IP wrappers + standalone Verilator HPS fabric harness.
+    for path in (
+        "platform/ghrd/ip/ingrid_spade_core/ingrid_spade_core_wrapper.sv",
+        "platform/ghrd/ip/ingrid_bringup/ingrid_bringup.sv",
+        "platform/ghrd/ip/ingrid_mailbox/ingrid_mailbox.sv",
+        "platform/ghrd/ip/ingrid_uart/ingrid_uart_wrapper.sv",
+        "platform/ghrd/ip/ingrid_clint/ingrid_clint_wrapper.sv",
+        "sim/verilator/ingrid_fabric_sim_top.sv",
+        "sim/verilator/ingrid_fabric_sim.cpp",
+        "sim/verilator/sim_protocol.hpp",
     ):
         _touch(root / path)
     # pybuild sources the map/render edges list as explicit inputs; the
@@ -156,7 +174,12 @@ def fake_repo(tmp_path: Path) -> Path:
     _touch(root / "Bender.lock", "packages: {}\n")
     _touch(root / "swim.toml", 'name = "ingrid_spade"\n')
     _touch(root / "swim.lock", '[spade]\ncommit = "fixture"\n')
-    _touch(root / "src" / "main.spade", "// fixture\n")
+    for name in (
+        "main", "alu", "avalon_mm", "clint", "common", "csr", "decode",
+        "divider", "memory_unit", "multiplier", "pmp", "regfile", "timer",
+        "uart", "util",
+    ):
+        _touch(root / "src" / f"{name}.spade", "// fixture\n")
     _touch(root / "pyproject.toml", '[project]\nname = "ingrid-soc"\n')
     # The fixture repo mirrors the real repository layout; reuse the real
     # project description (single source of truth) rather than duplicating it.

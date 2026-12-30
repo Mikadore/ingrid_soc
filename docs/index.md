@@ -21,7 +21,7 @@ typed **Python + Ninja** build system.
 | **Platform Designer / GHRD** (`platform/ghrd/`) | Dual-port 128 KiB `onchip_memory2_0`, `ingrid_spade_core`, `ingrid_bringup`, `ingrid_mailbox`, `ingrid_uart`, `ingrid_clint`, `clk_0`→`core_pll` IRQ CDC | [GHRD Baseline](subsystems/platform-designer/ghrd-baseline.md), [Memory & IRQ Map](architecture/memory-and-irq-map.md) |
 | **HPS boot handoff, UIO IRQ, warm restart & UART** | Quartus-initialized Zig bootloader, shadow-latching doorbell mailbox (`f2h_irq0[3]` / SPI `43` UIO IRQ), repeatable `ingrid_bringup` warm core restart (distinct from JTAG FPGA reconfiguration), Rust `ingrid-hps` UIO library/CLI, fabric UART TX on Arduino D0/D1 | [HPS Boot Handoff](features/hps-boot-handoff.md), [Fabric UART](features/fabric-uart.md), [2026-12-26 Board Evidence](history/bringup-log/28-hps-uart-board-evidence.md), [2026-12-30 50 MHz Bring-Up](history/bringup-log/30-50mhz-single-source-clock-bringup.md), [2026-12-30 UIO IRQ & Warm Restart Bring-Up](history/bringup-log/31-hps-uio-irq-and-warm-restart-bringup.md) |
 | **CLINT timer & software IRQ** | Core-domain Avalon-MM `MSIP`/`MTIME`/`MTIMECMP` at `0x20200` wired to `irq_software` / `irq_timer` | [CLINT Contract](features/clint.md) |
-| **Build & verification** | `uv` + `ingrid` CLI (`pybuild/` + `build.py`) → Ninja, Bender HDL source sets, Swim Spade builds, Verilator/Questa cocotb, Sphinx docs | [Build System](getting-started/build-system.md) |
+| **Build & verification** | `uv` + `ingrid` CLI (`pybuild/` + `build.py`) → Ninja, Bender HDL source sets, Swim Spade builds, Verilator/Questa cocotb, standalone Verilator ↔ Rust HPS E2E sim (`ingrid build/test hps-sim`), Sphinx docs | [Build System](getting-started/build-system.md) |
 
 ## Documentation Map
 

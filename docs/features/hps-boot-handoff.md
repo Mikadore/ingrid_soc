@@ -56,7 +56,7 @@ window, and the protocol constants. `pybuild.mapgen` renders it into:
 
 | Generated file | Consumed by |
 |---|---|
-| `build/generated/ingrid_platform.h` | bootloader firmware constants |
+| `build/generated/ingrid_platform.h` | C/C++ platform constants (firmware and standalone Verilator harness `sim/verilator/ingrid_fabric_sim.cpp`) |
 | `build/generated/ingrid_platform.ld` | bootloader/payload linker scripts (`INCLUDE`) |
 | `build/generated/ingrid_platform.rs` | HPS Rust boundary library constants view (the crate's Cargo `build.rs` also renders this same authoritative view into `OUT_DIR` via `pybuild.mapgen --rust-out`, so clean-checkout `cargo check`/`cargo test` need no pre-generated `build/` artifacts) |
 | `build/generated/ingrid_platform.zig` | Zig soft-core firmware constants module |
@@ -495,6 +495,17 @@ Levels are reported separately, never conflated:
      acceptance alignments, all 6 `FAULT_STAGE` timeout + late-unstall
      recoveries, real Zig firmware under HPS hammering, and multi-clock-ratio
      randomized consecutive warm restarts.
+   - `ingrid_fabric_sim_top` (`sim/verilator/ingrid_fabric_sim_top.sv`,
+     `sim/verilator/ingrid_fabric_sim.cpp`, built via `uv run ingrid build hps-sim`
+     and tested via `uv run ingrid test hps-sim`): standalone C++ Verilator
+     fabric binary driven over a Unix domain socket by the real Rust
+     `ingrid-hps` library (`hps/ingrid-hps/tests/verilator_e2e.rs`) and CLI
+     subprocess (`hps/cli/tests/verilator_cli_e2e.rs`). Exercises BRAM R/W,
+     `core status`/`release`/`restart` (`--hold` & `--auto-resume`),
+     `boot run` with `WaitMode::Irq` and `WaitMode::Auto` (`UIO_IRQ_NONE`
+     fallback), reject/recovery paths, and `uart-payload.bin` serial TX
+     against real Zig firmware without requiring board hardware or faking
+     SoCFPGA bridges.
 4. **Vendor**: `qsys-generate` for the modified system (checked in CI when
    available) and the full `ninja -f build/build.ninja ghrd-bitstream` +
    timing reports; init-file resolution verified through the compile.
@@ -529,7 +540,10 @@ Module layout (all under `hps/`, root Cargo workspace, built for
 - `hps/ingrid-hps` — reusable library with one public boundary API: generated
   platform constants (rendered from the authoritative `build.py` map by the
   crate's Cargo `build.rs` into `OUT_DIR` and by `pybuild.mapgen` into
-  `build/generated/ingrid_platform.rs`),
+  `build/generated/ingrid_platform.rs`), shared HAL (`HardwareBackend`,
+  `MmioBackend`, `WaitClock`) supporting both `LinuxBackend` (real sysfs,
+  `/dev/uioN`, `/dev/mem`) and `SimBackend` (`ingrid_hps::sim`, connecting to
+  the standalone Verilator harness over a Unix domain socket),
   UIO device discovery by name (`ghrd-bram`, `ingrid-mbox`), map planning
   metadata, bounds-checked volatile MMIO (mapping-backed views carry shared
   ownership of the live mapping; raw `Mmio::from_raw` construction remains
@@ -542,13 +556,15 @@ Module layout (all under `hps/`, root Cargo workspace, built for
   (`Mailbox`, `Bram`, `boot::execute`) stay public. Linux mechanisms (UIO,
   `/dev/mem`, FPGA manager/configfs, bridge controls/resets) remain behind
   the API. Hardware-independent behavioral tests cover these contracts via
-  sysfs/temp-file fixtures and mock MMIO, and the Ninja `test-hps-rust`
-  target runs them with `cargo test` after `cargo check --all-targets`.
+  sysfs/temp-file fixtures and mock MMIO (`test-hps-rust`), while opt-in
+  Verilator integration tests (`test-hps-sim`) run the real library and CLI
+  against `build/sim/verilator-hps/ingrid_fabric_sim`.
 - `hps/cli` — thin CLI using `clap` for arguments and `tracing` for
-  diagnostics. It carries `mbox info`, `mbox status`, `boot run --payload
-  FILE [--base BASE] [--entry ENTRY] [--timeout MS]`, existing UIO/BRAM/GHRD/
-  core commands, and prints returned data from the library rather than
-  implementing Linux mechanisms itself.
+  diagnostics. It carries `--sim-socket PATH` (`INGRID_SIM_SOCKET` env
+  fallback), `mbox info`, `mbox status`, `boot run --payload FILE [--base BASE]
+  [--entry ENTRY] [--timeout MS] [--wait-mode auto|irq|poll]`, existing
+  UIO/BRAM/GHRD/core commands, and prints returned data from the library
+  rather than implementing Linux mechanisms itself.
 
 Timeouts are mandatory for every poll (no unbounded spin). No hard-coded
 `/dev/uio0`: devices are found by sysfs name. 64-bit register fields are two
