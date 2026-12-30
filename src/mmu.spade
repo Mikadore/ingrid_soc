@@ -119,6 +119,159 @@ pub struct MmuResult {
     busy: bool,
 }
 
+enum MmuState {
+    Idle,
+    // Milestone 2 inserts `TlbLookup` here.
+    PtwPmpCheck,
+    PtwIssueReq,
+    PtwWaitRsp,
+    PtwDecode,
+    Respond,
+}
+
+struct DecodedPte {
+    v: bool,
+    r: bool,
+    w: bool,
+    x: bool,
+    u: bool,
+    g: bool,
+    a: bool,
+    d: bool,
+    ppn20: uint<20>,
+    ppn_hi_nonzero: bool,
+    res_hi_nonzero: bool,
+}
+
+fn is_fetch(access: MmuAccess) -> bool {
+    match access {
+        MmuAccess::Fetch => true,
+        _ => false,
+    }
+}
+
+fn is_store(access: MmuAccess) -> bool {
+    match access {
+        MmuAccess::Store => true,
+        _ => false,
+    }
+}
+
+// Canonical Sv39 check: va[63:39] must all equal va[38].
+fn is_canonical_sv39(va: uint<64>) -> bool {
+    let bit38: uint<1> = trunc(va >> 38);
+    let upper25: uint<25> = trunc(va >> 39);
+    if bit38 == 1u1 {
+        upper25 == 0x1FFFFFFu25
+    } else {
+        upper25 == 0u25
+    }
+}
+
+// Extract 9-bit VPN[level] from the lower 39 bits of the virtual address:
+//   level 2 -> va[38:30], level 1 -> va[29:21], level 0 -> va[20:12].
+fn vpn_at_level(va39: uint<39>, level: uint<2>) -> uint<9> {
+    let vpn2: uint<9> = trunc(va39 >> 30);
+    let vpn1: uint<9> = trunc(va39 >> 21);
+    let vpn0: uint<9> = trunc(va39 >> 12);
+    match level {
+        2u2 => vpn2,
+        1u2 => vpn1,
+        _ => vpn0,
+    }
+}
+
+// Build the 8-byte-aligned 32-bit physical address `{ppn[19:0], vpn[8:0], 3'b0}`.
+fn make_pte_addr(ppn20: uint<20>, vpn: uint<9>) -> uint<32> {
+    let page_and_idx: uint<29> = concat(ppn20, vpn);
+    concat(page_and_idx, 0u3)
+}
+
+// Decode a 64-bit Sv39 PTE (RSW bits [9:8] ignored).
+fn decode_pte(raw: uint<64>) -> DecodedPte {
+    let ppn20: uint<20> = trunc(raw >> 10);
+    let ppn_hi24: uint<24> = trunc(raw >> 30);
+    let res_hi10: uint<10> = trunc(raw >> 54);
+    DecodedPte {
+        v: (raw & 0x01u64) != 0u64,
+        r: (raw & 0x02u64) != 0u64,
+        w: (raw & 0x04u64) != 0u64,
+        x: (raw & 0x08u64) != 0u64,
+        u: (raw & 0x10u64) != 0u64,
+        g: (raw & 0x20u64) != 0u64,
+        a: (raw & 0x40u64) != 0u64,
+        d: (raw & 0x80u64) != 0u64,
+        ppn20,
+        ppn_hi_nonzero: ppn_hi24 != 0u24,
+        res_hi_nonzero: res_hi10 != 0u10,
+    }
+}
+
+// Superpage alignment check on leaf PPN:
+//   level 2 (1 GiB): PPN[17:0] == 0
+//   level 1 (2 MiB): PPN[8:0]  == 0
+//   level 0 (4 KiB): always aligned
+fn is_superpage_aligned(ppn20: uint<20>, level: uint<2>) -> bool {
+    match level {
+        2u2 => (ppn20 & 0x3FFFFu20) == 0u20,
+        1u2 => (ppn20 & 0x001FFu20) == 0u20,
+        _ => true,
+    }
+}
+
+// Leaf permission, privilege (U/SUM), MXR, and Svade A/D checks.
+// Reused by both Milestone 1 PTW decode and Milestone 2 TLB hits.
+fn check_leaf_perms(
+    r: bool,
+    w: bool,
+    x: bool,
+    u: bool,
+    a: bool,
+    d: bool,
+    access: MmuAccess,
+    eff_is_u: bool,
+    mxr: bool,
+    sum: bool,
+) -> bool {
+    let access_ok = match access {
+        MmuAccess::Fetch => x,
+        MmuAccess::Load => r || (mxr && x),
+        MmuAccess::Store => w,
+    };
+    let priv_ok = if eff_is_u {
+        u
+    } else if is_fetch(access) {
+        !u
+    } else {
+        !u || sum
+    };
+    let svade_ok = a && (if is_store(access) { d } else { true });
+    access_ok && priv_ok && svade_ok
+}
+
+// Assemble 32-bit physical address from validated 20-bit PPN and 39-bit VA:
+//   level 0 (4 KiB): {ppn[19:0],  va[11:0]}
+//   level 1 (2 MiB): {ppn[19:9],  va[20:0]}
+//   level 2 (1 GiB): {ppn[19:18], va[29:0]}
+fn assemble_pa(ppn20: uint<20>, va39: uint<39>, level: uint<2>) -> uint<32> {
+    let off12: uint<12> = trunc(va39);
+    let pa_4k: uint<32> = concat(ppn20, off12);
+
+    let ppn_hi11: uint<11> = trunc(ppn20 >> 9);
+    let off21: uint<21> = trunc(va39);
+    let pa_2m: uint<32> = concat(ppn_hi11, off21);
+
+    let ppn_hi2: uint<2> = trunc(ppn20 >> 18);
+    let off30: uint<30> = trunc(va39);
+    let pa_1g: uint<32> = concat(ppn_hi2, off30);
+
+    match level {
+        2u2 => pa_1g,
+        1u2 => pa_2m,
+        _ => pa_4k,
+    }
+}
+
 pub entity ingrid_spade_mmu(
     clk: clock,
     rst: bool,
@@ -148,13 +301,51 @@ pub entity ingrid_spade_mmu(
     ptw_rsp_rdata: uint<64>,
     ptw_rsp_fault: bool,
 ) -> MmuResult {
-    // TODO(Milestone 1): Implement Bare bypass + Sv39 3-level PTW + Svade + PMP
-    // and 32-bit PA checks.
-    //
-    // TODO(Milestone 2): Add unified FF TLB (e.g. 16 entries, 20-bit PPN,
-    // 4 KiB / 2 MiB / 1 GiB page-size tag, R/W/X/U/G/D bits) and full
-    // SFENCE.VMA invalidation (`sfence_vaddr_valid`, `sfence_flush_global`,
-    // `sfence_vaddr`).
+    decl next_state;
+    reg(clk) state: MmuState reset(rst: MmuState::Idle) = next_state;
+
+    let (
+        is_idle,
+        is_ptw_pmp,
+        is_ptw_issue,
+        is_ptw_wait,
+        is_ptw_decode,
+        is_respond,
+    ) = match state {
+        MmuState::Idle        => (true,  false, false, false, false, false),
+        MmuState::PtwPmpCheck => (false, true,  false, false, false, false),
+        MmuState::PtwIssueReq => (false, false, true,  false, false, false),
+        MmuState::PtwWaitRsp  => (false, false, false, true,  false, false),
+        MmuState::PtwDecode   => (false, false, false, false, true,  false),
+        MmuState::Respond     => (false, false, false, false, false, true),
+    };
+
+    // TODO(Step 1): Latch request context + Bare/M-mode bypass + canonical check + Respond.
+    // TODO(Step 2): Wire PtwPmpCheck -> PtwIssueReq -> PtwWaitRsp -> PtwDecode -> Respond.
+    // TODO(Step 3): Add 16-entry unified FF TLB + TlbLookup + SFENCE.VMA invalidation.
+    let next_state = match state {
+        MmuState::Idle => MmuState::Idle,
+        MmuState::PtwPmpCheck => MmuState::Idle,
+        MmuState::PtwIssueReq => MmuState::Idle,
+        MmuState::PtwWaitRsp => MmuState::Idle,
+        MmuState::PtwDecode => MmuState::Idle,
+        MmuState::Respond => if rsp_ready { MmuState::Idle } else { MmuState::Respond },
+    };
+
+    MmuResult {
+        req_ready: !rst && is_idle && !sfence_valid,
+        rsp_valid: !rst && is_respond,
+        rsp_paddr: 0u32,
+        rsp_fault: MmuFault::None,
+        rsp_eff_is_m_mode: false,
+        sfence_ready: !rst && is_idle,
+        ptw_pmp_valid: !rst && is_ptw_pmp,
+        ptw_pmp_addr: 0u32,
+        ptw_req_valid: !rst && is_ptw_issue,
+        ptw_req_addr: 0u32,
+        ptw_rsp_ready: !rst && (is_ptw_issue || is_ptw_wait),
+        busy: !rst && !is_idle,
+    }
 }
 
 // Concrete, flattened simulation boundary for Cocotb (`sim/test/test_spade_mmu.py`).
