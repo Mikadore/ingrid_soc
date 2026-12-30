@@ -20,16 +20,29 @@ from sim.ref.reference import (
     CAUSE_LOAD_MISALIGNED,
     CAUSE_STORE_ACCESS,
     CAUSE_STORE_MISALIGNED,
+    CSR_MARCHID,
     CSR_MCAUSE,
+    CSR_MCONFIGPTR,
     CSR_MEPC,
+    CSR_MHARTID,
     CSR_MIE,
+    CSR_MIMPID,
     CSR_MIP,
+    CSR_MISA,
     CSR_MSCRATCH,
     CSR_MSTATUS,
     CSR_MTVAL,
     CSR_MTVEC,
+    CSR_MVENDORID,
+    MARCHID_VALUE,
     MASK64,
+    MCONFIGPTR_VALUE,
+    MHARTID_VALUE,
+    MIMPID_VALUE,
+    MISA_VALUE,
     MSTATUS_MIE_BIT,
+    MSTATUS_XL_FIXED,
+    MVENDORID_VALUE,
     csr_mepc_warl,
 )
 from sim.test.spade_core_harness import (
@@ -172,7 +185,7 @@ async def reset_clears_csrs_and_legacy_status_through_core(dut):
     result = await run_core(dut, program)
     result.assert_completed()
     assert result.first_command_address == 0
-    assert result.reg(1) == 0x1800
+    assert result.reg(1) == (MSTATUS_XL_FIXED | 0x1800)
     for index in range(2, 9):
         assert result.reg(index) == 0, f"CSR reset x{index}={result.reg(index):#x}"
 
@@ -185,7 +198,7 @@ async def ecall_and_ebreak_enter_handler_never_halt(dut):
         words += [fault_word, addi(99, 0,6)]
         result = await run_trap_case(dut, words)
         log = check_trap(result, cause=cause, mepc=fault_pc, tval=0)
-        assert log["mstatus"] == 0x1800
+        assert log["mstatus"] == (MSTATUS_XL_FIXED | 0x1800)
         assert result.reg(5) == 123
         assert result.reg(6) == 0
         assert_writes_subset(result, allowed_log_addresses())
@@ -193,17 +206,17 @@ async def ecall_and_ebreak_enter_handler_never_halt(dut):
 
 @cocotb.test()
 async def illegal_encodings_trap_with_zero_extended_instruction_mtval(dut):
-    # WFI (0x10500073) and RV64M (OP + OP-32 with funct7=0000001) are
-    # implemented; reserved funct7/funct3 patterns in OP and OP-32 remain
-    # illegal alongside SFENCE.VMA, SRET, and FENCE.I.
+    # WFI (0x10500073), SRET (0x10200073), and RV64M are implemented;
+    # reserved funct7/funct3 patterns in OP and OP-32 remain illegal alongside
+    # SFENCE.VMA and FENCE.I.
     illegal_words = [
         0x8000000B,                                  # custom-0 (bit 31 set)
         0x0000007B,                                  # custom-3
         0x04A00033,                                  # OP with reserved funct7=0000010
         0x023312BB,                                  # OP-32 M-space reserved funct3=001
         fence_i(),                                   # FENCE.I
-        0x12000073,                                  # SFENCE.VMA
-        0x10200073,                                  # SRET
+        0x12000073,                                  # SFENCE.VMA (Bare-only S-mode)
+        0x12208073,                                  # SFENCE.VMA rs1!=0, rs2!=0
         0x40000033 | (1 << 12),                      # sub with funct3=1
         i_type(0x401, 0, 1, 5, OPIMM),               # invalid slli funct6
         i_type(1, 0, 7, 5, LOAD),                    # load funct3=7
@@ -233,7 +246,7 @@ async def illegal_encodings_trap_with_zero_extended_instruction_mtval(dut):
 
 @cocotb.test()
 async def unsupported_csr_addresses_and_zero_forms_trap_illegal(dut):
-    addresses = (0x000, 0x100, 0x301, 0x345, 0xFFF)
+    addresses = (0x000, 0x181, 0x323, 0x345, 0xB03, 0xC03, 0xC80, 0xF10, 0xF16, 0xFFF)
 
     def forms(csr: int) -> list[tuple[int, str]]:
         return [
@@ -277,7 +290,7 @@ async def unsupported_csr_addresses_and_zero_forms_trap_illegal(dut):
 
 @cocotb.test()
 async def csr_illegal_overrides_next_pc_fault(dut):
-    top_word = csrrs(10, 0x100, 0)          # unsupported CSR address
+    top_word = csrrs(10, 0xB03, 0)          # unsupported CSR address (mhpmcounter3)
     words = mtvec_setup_words(TRAP_HANDLER_ADDR) + [
         addi(0x5A, 0, 5),
         csrrw(0, CSR_MSCRATCH, 5),
@@ -365,11 +378,11 @@ async def csr_instructions_and_masks_through_core(dut):
         12: 0x10,
         13: 0x10,
         14: 0,
-        16: 0x1888,
-        17: 0x888,
+        16: MSTATUS_XL_FIXED | 0x19AA,
+        17: 0xAAA,
         19: 0x123456789ABCDEF0,
         21: 0x123456789ABCDEF1,
-        23: 0x123456789ABCDEF4,
+        23: 0x123456789ABCDEF6,
         24: full,
         25: full,
     }
@@ -401,7 +414,7 @@ async def mip_live_and_ignored_write_through_core(dut):
     )
     result.assert_completed()
     assert result.reg(1) == 0x888
-    assert result.reg(3) == 0x888
+    assert result.reg(3) == 0xAAA  # live M pins (0x888) | M-writable S pending (0x222)
     assert read_trap_log(result)["handler_pc"] == 0
 
 
@@ -425,7 +438,7 @@ async def mtvec_direct_and_vectored_sync_exceptions_use_base(dut):
             tval=0,
             handler_addr=handler_addr,
         )
-        assert log["mstatus"] == 0x1800
+        assert log["mstatus"] == (MSTATUS_XL_FIXED | 0x1800)
         assert result.reg(5) == 123
         assert result.reg(6) == 0
         assert_writes_subset(result, allowed_log_addresses())
@@ -457,9 +470,9 @@ async def mret_returns_to_continued_program_and_restores_mstatus(dut):
         tval=0,
         handler_addr=handler_addr,
     )
-    assert log["mstatus"] == 0x1880, "trap entry must set MPIE=old MIE, MIE=0"
+    assert log["mstatus"] == (MSTATUS_XL_FIXED | 0x1880), "trap entry must set MPIE=old MIE, MIE=0"
     assert result.reg(5) == 77, "MRET must return to mepc+4 and continue"
-    assert result.reg(6) == 0x0088, (
+    assert result.reg(6) == (MSTATUS_XL_FIXED | 0x0088), (
         "MRET must restore MIE, set MPIE=1, and set MPP=U (0)"
     )
     assert_writes_subset(result, allowed_log_addresses(mailbox=True))
@@ -481,7 +494,7 @@ async def mret_out_of_range_target_traps_cause1_without_mret_update(dut):
         mepc=mret_pc,
         tval=0x100000000,
     )
-    assert log["mstatus"] == 0x1800, (
+    assert log["mstatus"] == (MSTATUS_XL_FIXED | 0x1800), (
         "trap at MRET must use trap-entry updates, not the MRET mstatus update"
     )
     assert result.reg(6) == 0
@@ -517,53 +530,47 @@ async def mtvec_invalid_fetch_range_trap_loop_bounded(dut):
 
 @cocotb.test()
 async def branch_and_jump_target_misaligned_cause0_no_link(dut):
-    # JAL target misaligned by 2 bytes: link register must not be written.
-    words = mtvec_setup_words(TRAP_HANDLER_ADDR) + [addi(77, 0, 5)]
-    fault_pc = len(words) * 4
-    words.append(jal(2, 5))
-    result = await run_trap_case(dut, words)
-    check_trap(
-        result,
-        cause=0,
-        mepc=fault_pc,
-        tval=(fault_pc + 2) & MASK64,
-    )
-    assert result.reg(5) == 77
-    assert_writes_subset(result, allowed_log_addresses())
+    """Under RV64C (IALIGN=16), 2-byte targets are valid; out-of-range targets trap cause 1."""
+    # JAL target at +2 (halfword-aligned) succeeds and executes compressed c.addi + mailbox!
+    # Put c.addi x5, 5 (0x0295) at offset +2, then jal to mailbox helper at 0x80.
+    c_addi_x5_5 = 0x0295
+    c_nop = 0x0001
+    # Place: [0x00] jal x5, +6 (jumps to 0x06), [0x04] c.nop, [0x06] c.addi x6, 9 (0x0325), [0x08] mailbox_store
+    prog_bytes = bytearray()
+    prog_bytes += jal(6, 5).to_bytes(4, "little")       # 0x00..0x03: x5 = 4, pc -> 0x06
+    prog_bytes += c_nop.to_bytes(2, "little")           # 0x04..0x05: skipped
+    prog_bytes += (0x0325).to_bytes(2, "little")        # 0x06..0x07: c.addi x6, 9
+    prog_bytes += mailbox_store().to_bytes(4, "little") # 0x08..0x0b
+    result = await run_core(dut, [], program_bytes=bytes(prog_bytes))
+    result.assert_completed()
+    assert result.reg(5) == 4 and result.reg(6) == 9
 
-    # JALR clears bit 0 before the 4-byte alignment check; bit 1 remains.
-    words = mtvec_setup_words(TRAP_HANDLER_ADDR) + [
-        addi(77, 0, 5),
-        addi(22, 0, 1),
-    ]
-    fault_pc = len(words) * 4
-    words.append(jalr(0, 1, 5))
-    result = await run_trap_case(dut, words)
-    check_trap(result, cause=0, mepc=fault_pc, tval=0x16)
-    assert result.reg(5) == 77
+    # JALR clears bit 0 (0x17 -> 0x16, halfword-aligned) and lands cleanly!
+    prog2 = bytearray()
+    prog2 += addi(0x17, 0, 1).to_bytes(4, "little")      # 0x00
+    prog2 += jalr(0, 1, 5).to_bytes(4, "little")         # 0x04: x5=8, pc -> 0x16
+    while len(prog2) < 0x16:
+        prog2 += c_nop.to_bytes(2, "little")
+    prog2 += (0x0331).to_bytes(2, "little")              # 0x16: c.addi x6, 12
+    prog2 += mailbox_store().to_bytes(4, "little")       # 0x18
+    result = await run_core(dut, [], program_bytes=bytes(prog2))
+    result.assert_completed()
+    assert result.reg(5) == 8 and result.reg(6) == 12
 
-    # Taken branch target misaligned.
-    words = mtvec_setup_words(TRAP_HANDLER_ADDR) + [addi(77, 0, 5)]
-    fault_pc = len(words) * 4
-    words.append(b_type(2, 0, 0, 0))            # beq x0, x0, +2
-    result = await run_trap_case(dut, words)
-    check_trap(result, cause=0, mepc=fault_pc, tval=fault_pc + 2)
-    assert result.reg(5) == 77
-
-    # Misaligned and out-of-range: alignment cause 0 wins, full target in mtval.
+    # JALR to out-of-range 0x8000_0000_0000_0003 clears bit 0 -> 0x8000_0000_0000_0002
+    # (halfword-aligned, out of 32-bit physical space) -> traps cause 1 with link preserved.
     words = mtvec_setup_words(TRAP_HANDLER_ADDR) + [
         addi(77, 0, 5),
         addi(1, 0, 1),
         slli(1, 1, 63),
-        addi(1, 1, 1),                          # 0x8000000000000001
-        addi(1, 1, 1),                          # 0x8000000000000002
+        addi(3, 1, 1),                          # 0x8000000000000003
     ]
     fault_pc = len(words) * 4
-    words.append(jalr(0, 1, 5))                 # bit0 clear; bit1 remains set
+    words.append(jalr(0, 1, 5))                 # clears bit 0 -> 0x8000000000000002
     result = await run_trap_case(dut, words)
     check_trap(
         result,
-        cause=0,
+        cause=CAUSE_INSN_ACCESS,
         mepc=fault_pc,
         tval=0x8000000000000002,
     )
@@ -804,7 +811,7 @@ async def trap_entry_csrs_and_mstatus_observable(dut):
         mepc=fault_pc,
         tval=0,
     )
-    assert log["mstatus"] == 0x1880, "trap entry must clear MIE and set MPIE"
+    assert log["mstatus"] == (MSTATUS_XL_FIXED | 0x1880), "trap entry must clear MIE and set MPIE"
     assert log["mie"] == 0x888, "trap entry must preserve mie"
     assert log["mscratch"] == sentinel, "trap entry must preserve mscratch"
     assert result.reg(6) == 0
@@ -841,10 +848,10 @@ async def handler_fixes_misaligned_load_and_returns(dut):
         tval=0x301,
         handler_addr=handler_addr,
     )
-    assert log["mstatus"] == 0x1800
+    assert log["mstatus"] == (MSTATUS_XL_FIXED | 0x1800)
     assert result.reg(10) == 77, "faulting load must not write rd"
     assert result.reg(11) == 99, "handler must return to mepc+4"
-    assert result.reg(12) == 0x0080, (
+    assert result.reg(12) == (MSTATUS_XL_FIXED | 0x0080), (
         "MRET must set MPIE=1, restore MIE, and set MPP=U (0)"
     )
     assert not any(c[2] == 0x300 for c in result.command_log)
@@ -872,3 +879,79 @@ async def legacy_status_inactive_through_trap_handler_cycles(dut):
     assert completed, "expected trap handler to write mailbox"
     assert bench.memory.word(LOG_BASE, 8) == CAUSE_ECALL
     assert bench.memory.word(LOG_BASE + 8, 8) == (len(words) - 1) * 4
+
+
+@cocotb.test()
+async def machine_info_csrs_misa_and_readonly_write_traps(dut):
+    """Whole-core M-mode reads of 0xF11..0xF15 + misa, misa ignored writes, and RO write traps."""
+    # Part 1: M-mode reads of all five Machine Information CSRs + misa, plus
+    # legal (ignored) writes to misa using all six Zicsr operations.
+    words = mtvec_setup_words(TRAP_HANDLER_ADDR) + [
+        csrrs(1, CSR_MVENDORID, 0),    # x1 = mvendorid (0)
+        csrrs(2, CSR_MARCHID, 0),      # x2 = marchid (0)
+        csrrs(3, CSR_MIMPID, 0),       # x3 = mimpid (0x0001_0000)
+        csrrs(4, CSR_MHARTID, 0),      # x4 = mhartid (0)
+        csrrs(5, CSR_MCONFIGPTR, 0),   # x5 = mconfigptr (0)
+        csrrs(6, CSR_MISA, 0),         # x6 = misa (0x8000_0000_0010_1100)
+        csrrc(7, CSR_MIMPID, 0),       # csrrc with rs1=x0 is pure read
+        csrrsi(8, CSR_MIMPID, 0),      # csrrsi with zimm=0 is pure read
+        csrrci(9, CSR_MIMPID, 0),      # csrrci with zimm=0 is pure read
+        # Attempt writes to misa (MRW): must not trap, must leave misa intact.
+        addi(-1, 0, 15),               # x15 = -1
+        csrrw(10, CSR_MISA, 0),        # clear all bits attempt; x10 = old misa
+        csrrs(11, CSR_MISA, 15),       # set all bits attempt; x11 = misa
+        csrrc(12, CSR_MISA, 15),       # clear all bits attempt; x12 = misa
+        csrrwi(0, CSR_MISA, 0),        # rd=x0 write 0 attempt
+        csrrsi(13, CSR_MISA, 31),      # set imm attempt; x13 = misa
+        csrrci(14, CSR_MISA, 31),      # clear imm attempt; x14 = misa
+        csrrs(16, CSR_MISA, 0),        # final read of misa
+        mailbox_store(),
+    ]
+    result = await run_trap_case(dut, words)
+    log = read_trap_log(result, LOG_BASE)
+    assert log["handler_pc"] == 0, f"unexpected trap on legal info/misa CSR ops: {log}"
+    assert result.reg(1) == MVENDORID_VALUE
+    assert result.reg(2) == MARCHID_VALUE
+    assert result.reg(3) == MIMPID_VALUE == 0x0000_0000_0001_0000
+    assert result.reg(4) == MHARTID_VALUE
+    assert result.reg(5) == MCONFIGPTR_VALUE
+    assert result.reg(6) == MISA_VALUE == 0x8000_0000_0014_1105
+    assert result.reg(7) == MIMPID_VALUE
+    assert result.reg(8) == MIMPID_VALUE
+    assert result.reg(9) == MIMPID_VALUE
+    for reg_idx in (10, 11, 12, 13, 14, 16):
+        assert result.reg(reg_idx) == MISA_VALUE, (
+            f"x{reg_idx}={result.reg(reg_idx):#x} != misa {MISA_VALUE:#x}"
+        )
+
+    # Part 2: Every write attempt to a read-only CSR (csr[11:10] == 2'b11) must
+    # trap Illegal Instruction (cause 2, mtval=instr, mepc=fault_pc) without
+    # modifying rd — including csrrs/csrrc with rs1=t0 when runtime t0 == 0!
+    ro_cases = [
+        (csrrs(10, CSR_MHARTID, 5), "csrrs x10, mhartid, t0 (t0==0)"),
+        (csrrc(10, CSR_MIMPID, 5), "csrrc x10, mimpid, t0 (t0==0)"),
+        (csrrs(10, CSR_MCONFIGPTR, 5), "csrrs x10, mconfigptr, t0 (t0==0)"),
+        (csrrw(0, CSR_MHARTID, 0), "csrrw x0, mhartid, x0"),
+        (csrrw(10, CSR_MIMPID, 0), "csrrw x10, mimpid, x0"),
+        (csrrwi(0, CSR_MHARTID, 0), "csrrwi x0, mhartid, 0"),
+        (csrrwi(10, CSR_MVENDORID, 0), "csrrwi x10, mvendorid, 0"),
+        (csrrsi(10, CSR_MHARTID, 1), "csrrsi x10, mhartid, 1"),
+        (csrrci(10, CSR_MARCHID, 1), "csrrci x10, marchid, 1"),
+    ]
+    for word, label in ro_cases:
+        words = mtvec_setup_words(TRAP_HANDLER_ADDR) + [
+            addi(0, 0, 5),       # t0 (x5) = 0 at runtime!
+            addi(0x77, 0, 10),   # sentinel in rd (x10)
+        ]
+        fault_pc = len(words) * 4
+        words += [word, addi(99, 0, 11)]
+        result = await run_trap_case(dut, words)
+        check_trap(
+            result,
+            cause=CAUSE_ILLEGAL,
+            mepc=fault_pc,
+            tval=word,
+        )
+        assert result.reg(10) == 0x77, f"{label}: illegal RO CSR write modified rd"
+        assert result.reg(11) == 0, f"{label}: executed past faulting RO CSR write"
+        assert_writes_subset(result, allowed_log_addresses())

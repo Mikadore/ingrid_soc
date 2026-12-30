@@ -13,22 +13,24 @@ flowchart TB
         direction LR
         CLI["ingrid-hps CLI & UIO"]
         LWHPS["h2f_lw_axi_master<br/>0xFF20_0000"]
+        SDRAM["HPS DDR3 SDRAM<br/>Carveout 0x3000_0000..0x33FF_FFFF (64 MiB)<br/>UIO ingrid-ddr · f2h_sdram0"]
         GIC["GIC f2h_irq0[3]<br/>SPI 43 · ID 75"]
         CLI --> LWHPS
+        CLI -- "UIO ingrid-ddr (no-map)" --> SDRAM
         GIC -- "uio_pdrv_genirq (ingrid-mbox)" --> CLI
     end
 
     subgraph CLK50["50 MHz Fabric Domain (clk_0)"]
         direction LR
         MMB["mm_bridge_0"]
-        BRINGUP["ingrid_bringup<br/>0x7000 · 64 B"]
+        BRINGUP["ingrid_bringup<br/>0x7000 · 64 B · 4-bit stage"]
         MBOX["ingrid_mailbox<br/>HPS 0x8000 · Core 0x20000"]
-        BRAM["onchip_memory2_0<br/>128 KiB single-clock dual-port BRAM"]
+        BRAM["onchip_memory2_0<br/>32 KiB single-clock dual-port BRAM"]
         CDC["altera_irq_clock_crosser<br/>clk_0 -> core_pll"]
         LWHPS --> MMB
         MMB --> BRINGUP
         MMB --> MBOX
-        MMB -- "s1 (HPS 0x20000..0x3FFFF)" --> BRAM
+        MMB -- "s1 (HPS 0x20000..0x27FFF)" --> BRAM
         MBOX -- "mbox_irq" --> CDC
         MBOX -- "irq_hps (level)" --> GIC
         BRINGUP -- "mbox_soft_rst" --> MBOX
@@ -36,20 +38,25 @@ flowchart TB
 
     subgraph CLKCORE["Core PLL Domain (core_pll)"]
         direction LR
-        CORE["ingrid_spade_core<br/>RV64IM + M-mode"]
+        CORE["ingrid_spade_core_wrapper<br/>RV64IM + M/U + PMP + ingrid_cache_seam"]
         UART["ingrid_uart<br/>0x20100"]
         CLINT["ingrid_clint<br/>0x20200"]
+        CCTRL["ingrid_cache_ctrl<br/>Core 0x20300 · HPS LW 0x9000"]
 
         CORE -- "avm (QSys clock crossing)" --> BRAM
         CORE -- "avm (QSys clock crossing)" --> MBOX
         CORE --> UART
         CORE --> CLINT
+        CORE --> CCTRL
+        MMB -- "s1 (HPS 0x9000 · internal CDC)" --> CCTRL
+        CORE -- "avm_ddr (256-bit WORDS · direct 1:1)" --> SDRAM
         CDC -- "irq_external[0]" --> CORE
         UART -- "irq_external[1]" --> CORE
         CLINT -- "irq_software / irq_timer" --> CORE
-        BRINGUP -- "core_release / restart / status" --> CORE
-        CORE -- "uart_soft_rst" --> UART
-        CORE -- "clint_soft_rst" --> CLINT
+        BRINGUP -- "core_release / restart / 4b stage" --> CORE
+        CORE -- "soft_rst (uart / clint / cache_ctrl)" --> UART
+        CORE --> CLINT
+        CCTRL <-->|"maint conduit"| CORE
     end
 ```
 
@@ -61,23 +68,24 @@ continue to the [Ingrid Core Overview](../core-overview/index.md).
 | Parameter | Value | Notes |
 |---|---|---|
 | `XLEN` | 64 bits | Architectural registers, PC, immediates, ALU, multiplier/divider, CSRs, and Avalon-MM data path |
-| `INSTR_WIDTH` | 32 bits | Fixed RV32/RV64 base instruction encoding width (separate from `XLEN`) |
+| `INSTR_WIDTH` | 16 / 32 bits | Variable-length RV64C (`Zca`, IALIGN=16) + 32-bit base/M/A/Zbb/Zicsr encodings (separate from `XLEN`) |
 | `ADDR_WIDTH` | 32 bits | External byte-address interface width (separate from `XLEN`) |
-| Implemented ISA | RV64IM + Zicsr + MRET + WFI + FENCE (no-op) | Machine-mode only; see [M-mode Traps](../subsystems/spade-core/m-mode-traps.md) and [RV64M](../subsystems/spade-core/rv64m-extension.md) |
-| Core Bus | Single 64-bit Avalon-MM master | Serializes instruction fetch and data load/store; byte enables select sub-word lanes |
-| Shared Memory | 128 KiB true dual-port `onchip_memory2_0` | Port `s1` on HPS lightweight bridge; port `s2` on core Avalon-MM master; initialized with the Zig bootloader Intel HEX |
+| Implemented ISA | RV64IMAC + `Zbb` + `Zicsr` + `Zicntr` + M/S/U (`satp=Bare`) + 8-entry PMP + `MRET`/`SRET`/`WFI`/`FENCE` | `misa = 0x8000_0000_0014_1105`; single-hart RAM-only `Zaamo`+`Zalrsc` (`amo_allowed`); S-mode `satp=Bare` only (no MMU, `SFENCE.VMA` illegal); `FENCE.I` illegal; see [S-Mode & M-Monitor](../features/s-mode-and-monitor.md) and [CSR & Traps](../core-overview/csr-and-traps.md) |
+| Core Bus | Single 64-bit Avalon-MM master, split in wrapper | Low valid windows (`0x0..0x7FFF`, `0x20000..0x203FF`) → `avm`; DDR (`0x8000_0000..0x83FF_FFFF`) → `ingrid_cache_seam` → 256-bit `avm_ddr`; unmapped 32-bit addresses intercepted locally (`ERR_UNMAPPED`) |
+| Shared BRAM | 32 KiB true dual-port `onchip_memory2_0` | Port `s1` on HPS LW bridge (`0xFF22_0000..0xFF22_7FFF`, UIO `ghrd-bram`); port `s2` on core `avm` (`0x0..0x7FFF`); holds Zig bootloader (16 KiB) + handoff/result/IPC v2 (16 KiB), uncached |
+| Main Memory (DDR3) | 64 MiB HPS SDRAM carveout (`f2h_sdram0`) | Core alias `0x8000_0000..0x83FF_FFFF` ↔ HPS physical `0x3000_0000..0x33FF_FFFF` (DT `/reserved-memory` `no-map` + UIO `ingrid-ddr`); accessed via pass-through `ingrid_cache_seam` and hardware-bounded 256-bit `avm_ddr` with Cyclone V `dirty_bank_mask[7:0]` ordering ([DDR3 & Cache Seam](../features/ddr3-and-cache-seam.md)) |
 | Core Clock | 50 MHz default (`core_pll.outclk0`) | Configured in one place via `PlatformMapConfig.core_clock_hz` in `build.py` (drives staged `soc_system.qsys` PLL, CLINT tick rate, and UART baud divisor); `core_pll` and CDC crossings remain in place for easy reconfiguration; reset release controlled by `ingrid_bringup` |
 
 ## Subsystem Ownership Boundaries
 
 | Layer | Location | Language / Tooling | Role |
 |---|---|---|---|
-| **Spade core & core peripherals** | `src/` | Spade (`swim.toml` → `build/spade.sv`) | `ingrid_spade_core`, `ingrid_uart`, `ingrid_clint`, ALU/mul/div/CSR/memory units |
+| **Spade core & core peripherals** | `src/` | Spade (`swim.toml` → `build/spade.sv`) | `ingrid_spade_core`, `ingrid_cache_seam`, `ingrid_uart`, `ingrid_clint`, ALU/mul/div/CSR/PMP/memory units |
 | **Reusable & reference RTL** | `rtl/` | SystemVerilog (ordered via `Bender.yml`) | Portable `ingrid_dpram`, Avalon fixtures, AXI/blinky smoke RTL, archived comparisons |
-| **Platform Designer / IP** | `platform/ghrd/` | QSys Tcl + Quartus Prime Lite 25.1std | Reviewed DE10-Nano GHRD system, custom QSys wrappers (`ingrid_spade_core`, `ingrid_mailbox`, `ingrid_uart`, `ingrid_clint`, `ingrid_bringup`), pin/SDC constraints |
-| **Soft-core firmware** | `sw/` | Freestanding Zig 0.17.1 (outside Cargo) | Shared `sw/zig/` library, bootloader (`sw/bootloader/`), bring-up and UART payloads, ISA audit scripts (`sw/tools/`) |
-| **HPS userspace** | `hps/` | Rust (root Cargo workspace, `armv7-unknown-linux-musleabihf`) | `ingrid-hps` shared HAL (`LinuxBackend` UIO/`/dev/mem` + `SimBackend` Unix-socket client) and CLI (`bram`, `mbox`, `boot`, `core`, `uio`, `--sim-socket`) |
-| **HPS ↔ fabric simulation** | `sim/verilator/` | SystemVerilog + C++17 (Verilator, Bender target `ingrid_fabric_sim_top`) | Standalone Verilator fabric simulator (`build/sim/verilator-hps/ingrid_fabric_sim`) exposing BRAM/mailbox/bring-up, level-IRQ model, and UART serial bridge to `ingrid-hps` over a Unix socket |
+| **Platform Designer / IP** | `platform/ghrd/` | QSys Tcl + Quartus Prime Lite 25.1std | Reviewed DE10-Nano GHRD system, custom QSys wrappers (`ingrid_spade_core`, `ingrid_bringup`, `ingrid_mailbox`, `ingrid_uart`, `ingrid_clint`, `ingrid_cache_ctrl`), pin/SDC constraints |
+| **Soft-core firmware & kernel** | `sw/`, `kernel/` | Freestanding Zig 0.17.1 (outside Cargo) | Shared `sw/zig/` library, BRAM bootloader (`sw/bootloader/`), DDR3 `-mcmodel=medium` payloads (`sw/payload/`, `sw/uart-payload/`, `sw/umode-payload/`, `sw/uart-rx-probe/`, `sw/ddr-proof/`), standalone RV64IM kernel (`kernel/`), ISA & sign-extension audit (`sw/tools/`) |
+| **HPS userspace** | `hps/` | Rust (root Cargo workspace, `armv7-unknown-linux-musleabihf`) | `ingrid-hps` shared HAL (`LinuxBackend` UIO/`/dev/mem` + `SimBackend` Unix-socket client), Tokio async IPC v2, and CLI (`bram`, `ddr`, `cache`, `mbox`, `boot`, `core`, `uio`, `--sim-socket`) |
+| **HPS ↔ fabric simulation** | `sim/verilator/` | SystemVerilog + C++20 (Verilator, CMake + Conan 2, Bender target `ingrid_fabric_sim_top`) | Standalone Verilator fabric simulator (`build/sim/verilator-hps/ingrid_fabric_sim`) exposing 32 KiB BRAM, 64 MiB behavioral DDR3 (`avm_ddr` with configurable wait states/latency), `ingrid_cache_ctrl`, mailbox/bring-up, level-IRQ model, and UART bridge to `ingrid-hps` over a Unix socket |
 | **Build & map generation** | `build.py`, `pybuild/` | Python (`uv`) → Ninja | Single source of truth for platform memory/register maps (`pybuild/mapgen.py`), tool discovery, simulation, Quartus, SD image, and docs |
 
 ## Verification Boundaries
@@ -92,18 +100,20 @@ continue to the [Ingrid Core Overview](../core-overview/index.md).
   (`ingrid_restart_qsys_sim`), and the GHRD on-chip RAM IP.
 - **Standalone Verilator ↔ Rust HPS E2E simulation (`ingrid build hps-sim`,
   `ingrid test hps-sim`, `ingrid-hps --sim-socket`):** Compiles the real Spade
-  core, `ingrid_bringup`, `ingrid_mailbox`, `ingrid_uart`, `ingrid_clint`, a
-  portable 128 KiB dual-port BRAM, and a 2-clock CDC bridge
-  (`sim/verilator/ingrid_fabric_sim_top.sv`) into a standalone C++ Verilator
-  binary (`build/sim/verilator-hps/ingrid_fabric_sim`) and drives it directly
-  from the unmodified Rust `ingrid-hps` library and CLI binary via `SimBackend`
-  over a Unix domain socket. Verifies end-to-end Zig bootloader + payload boot
-  (`payload.bin`, `uart-payload.bin`), 8/16/32/64-bit BRAM access,
-  `WaitMode::Irq` and `WaitMode::Auto` (`UIO_IRQ_NONE` fallback) against a
-  `uio_pdrv_genirq`-style level IRQ model, reject/recovery paths, repeatable
-  warm core restart (`--hold` with BRAM preservation and `--auto-resume`), and
-  UART TX (`INGRID\r\n`) through the C++ serial bridge. It does **not** verify
-  the hard Cyclone V ARM Cortex-A9 HPS or SoCFPGA bridges (`ghrd` and
+  core + `ingrid_cache_seam`, `ingrid_spade_core_wrapper`, `ingrid_bringup`,
+  `ingrid_mailbox`, `ingrid_uart`, `ingrid_clint`, `ingrid_cache_ctrl`, a
+  portable 32 KiB dual-port BRAM, and a 2-clock CDC bridge
+  (`sim/verilator/ingrid_fabric_sim_top.sv`) into a standalone C++20 Verilator
+  binary (`build/sim/verilator-hps/ingrid_fabric_sim`) backed by a shared
+  64 MiB behavioral DDR3 model (with configurable wait states and read latency)
+  and drives it directly from the unmodified Rust `ingrid-hps` library and CLI
+  binary via `SimBackend` over a Unix domain socket. Verifies end-to-end Zig
+  bootloader + DDR3 payload/kernel boot (including >128 KiB DDR payloads),
+  `ingrid_cache_ctrl` maintenance, BRAM & DDR access, ownership guards,
+  `WaitMode::Irq` and `WaitMode::Auto` (`UIO_IRQ_NONE` fallback), reject/recovery
+  paths, repeatable warm core restart, UART TX, and full bidirectional Tokio
+  async IPC v2. It does **not** verify the hard Cyclone V ARM Cortex-A9 HPS,
+  real `f2h_sdram0` SDRAM controller/arbitration or SoCFPGA bridges (`ghrd` and
   `fpga-manager` commands fail explicitly on `SimBackend`), the real Linux
   kernel UIO/GIC/DTB driver path, QSys-generated `mm_interconnect_0`, board
   pins/electricals, Quartus timing closure, or FPGA programming — all of those
@@ -131,10 +141,16 @@ continue to the [Ingrid Core Overview](../core-overview/index.md).
 
 The following items remain out of scope until their architecture and
 verification contracts are agreed:
-- Supervisor/User modes (`S`/`U`), trap delegation, virtual memory (`Sv39`),
-  PMP, and RISC-V Linux execution on the soft core.
-- Instruction/data caches and `FENCE.I`.
-- `A`, `F`, `D`, and `C` RISC-V extensions.
+- Virtual memory (`Sv39`/`Sv48`), page-table walker, `SFENCE.VMA`, S/U memory
+  isolation, and RISC-V Linux execution on the soft core (S-mode is currently
+  `satp=Bare` only; see [S-Mode & M-Monitor](../features/s-mode-and-monitor.md)).
+- Real L1 cache storage (`HAS_CACHE_STORAGE = 1`) behind `src/cache_seam.spade`
+  (currently pass-through; see [DDR3 & Cache Seam](../features/ddr3-and-cache-seam.md))
+  and `FENCE.I` (`Zifencei`).
+- Floating-point (`F`, `D`, `C.FLD*`/`C.FSD*`), vector (`V`), `Zabha`, `Zacas`,
+  and `Zihpm` (`mhpmcounter3..31`).
+- Multi-hart FPGA-side coherent interconnect / atomic arbiter (current `RV64A`
+  is single-hart core-local).
 - PLIC (current external interrupts use a 2-bit wired vector reduced into
   `mip.MEIP`).
 - Automated board flashing or SD-card writing (both remain explicit manual

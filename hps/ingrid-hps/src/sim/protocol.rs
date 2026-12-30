@@ -27,6 +27,8 @@ pub enum SimSpace {
     Bram = 0,
     Mbox = 1,
     Bringup = 2,
+    Ddr = 3,
+    CacheCtrl = 4,
 }
 
 impl SimSpace {
@@ -35,6 +37,8 @@ impl SimSpace {
             0 => Some(SimSpace::Bram),
             1 => Some(SimSpace::Mbox),
             2 => Some(SimSpace::Bringup),
+            3 => Some(SimSpace::Ddr),
+            4 => Some(SimSpace::CacheCtrl),
             _ => None,
         }
     }
@@ -60,6 +64,10 @@ pub enum SimOpcode {
     UartPushRx = 14,
     DbgReadReg = 15,
     Shutdown = 16,
+    LoadDdr = 17,
+    ReadDdr = 18,
+    SetDdrConfig = 19,
+    GetDdrStats = 20,
 }
 
 impl SimOpcode {
@@ -81,6 +89,10 @@ impl SimOpcode {
             14 => Some(SimOpcode::UartPushRx),
             15 => Some(SimOpcode::DbgReadReg),
             16 => Some(SimOpcode::Shutdown),
+            17 => Some(SimOpcode::LoadDdr),
+            18 => Some(SimOpcode::ReadDdr),
+            19 => Some(SimOpcode::SetDdrConfig),
+            20 => Some(SimOpcode::GetDdrStats),
             _ => None,
         }
     }
@@ -254,6 +266,22 @@ pub struct SimPingInfo {
 pub struct SimIrqSnapshot {
     pub count: u32,
     pub irq_available: bool,
+}
+
+/// Runtime DDR behavioral timing configuration (`OP_SET_DDR_CONFIG`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SimDdrConfig {
+    pub wait_cycles: u32,
+    pub read_latency: u32,
+}
+
+/// Core-side behavioral DDR transaction and protocol-violation counters
+/// (`OP_GET_DDR_STATS`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SimDdrStats {
+    pub core_reads: u32,
+    pub core_writes: u32,
+    pub violation_count: u32,
 }
 
 /// Internal call error separating typed simulator statuses from transport failures.
@@ -536,6 +564,92 @@ impl SimClient {
             .expect_ok(&req, &[])
             .map_err(|e| e.into_backend_error("DBG_READ_REG"))?;
         Ok(resp.value)
+    }
+
+    pub fn load_ddr(&self, byte_offset: u64, bytes: &[u8]) -> Result<(), SimCallError> {
+        const CHUNK_BYTES: usize = 1024 * 1024;
+        if bytes.is_empty() {
+            let mut req = RequestHeader::new(SimOpcode::LoadDdr);
+            req.arg0 = byte_offset;
+            req.width_or_len = 0;
+            let _ = self.expect_ok(&req, &[])?;
+            return Ok(());
+        }
+        let mut pos = 0usize;
+        while pos < bytes.len() {
+            let chunk_len = (bytes.len() - pos).min(CHUNK_BYTES);
+            let off = byte_offset
+                .checked_add(pos as u64)
+                .ok_or(SimCallError::Status(SimStatus::OutOfBounds))?;
+            let mut req = RequestHeader::new(SimOpcode::LoadDdr);
+            req.arg0 = off;
+            req.width_or_len = chunk_len as u32;
+            let _ = self.expect_ok(&req, &bytes[pos..pos + chunk_len])?;
+            pos += chunk_len;
+        }
+        Ok(())
+    }
+
+    pub fn read_ddr(&self, byte_offset: u64, len: usize) -> Result<Vec<u8>, SimCallError> {
+        const CHUNK_BYTES: usize = 1024 * 1024;
+        if len == 0 {
+            let mut req = RequestHeader::new(SimOpcode::ReadDdr);
+            req.arg0 = byte_offset;
+            req.width_or_len = 0;
+            let _ = self.expect_ok(&req, &[])?;
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::with_capacity(len);
+        let mut pos = 0usize;
+        while pos < len {
+            let chunk_len = (len - pos).min(CHUNK_BYTES);
+            let off = byte_offset
+                .checked_add(pos as u64)
+                .ok_or(SimCallError::Status(SimStatus::OutOfBounds))?;
+            let mut req = RequestHeader::new(SimOpcode::ReadDdr);
+            req.arg0 = off;
+            req.width_or_len = chunk_len as u32;
+            let (_resp, data) = self.expect_ok(&req, &[])?;
+            if data.len() != chunk_len {
+                return Err(SimCallError::Backend(BackendError::SimProtocol(format!(
+                    "READ_DDR returned {} bytes (expected {chunk_len})",
+                    data.len()
+                ))));
+            }
+            out.extend_from_slice(&data);
+            pos += chunk_len;
+        }
+        Ok(out)
+    }
+
+    pub fn set_ddr_config(
+        &self,
+        wait_cycles: u32,
+        read_latency: u32,
+    ) -> Result<SimDdrConfig, BackendError> {
+        let mut req = RequestHeader::new(SimOpcode::SetDdrConfig);
+        req.arg0 = u64::from(wait_cycles);
+        req.arg1 = u64::from(read_latency);
+        let (resp, _) = self
+            .expect_ok(&req, &[])
+            .map_err(|e| e.into_backend_error("SET_DDR_CONFIG"))?;
+        Ok(SimDdrConfig {
+            wait_cycles: (resp.value & 0xFFFF_FFFF) as u32,
+            read_latency: (resp.value >> 32) as u32,
+        })
+    }
+
+    pub fn get_ddr_stats(&self, reset_counters: bool) -> Result<SimDdrStats, BackendError> {
+        let mut req = RequestHeader::new(SimOpcode::GetDdrStats);
+        req.space = if reset_counters { 1 } else { 0 };
+        let (resp, _) = self
+            .expect_ok(&req, &[])
+            .map_err(|e| e.into_backend_error("GET_DDR_STATS"))?;
+        Ok(SimDdrStats {
+            core_reads: (resp.value & 0xFFFF_FFFF) as u32,
+            core_writes: (resp.value >> 32) as u32,
+            violation_count: resp.extra,
+        })
     }
 
     pub fn shutdown(&self) -> Result<(), BackendError> {

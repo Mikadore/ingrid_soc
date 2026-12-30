@@ -1,0 +1,363 @@
+// RV64C (Zca integer compressed extension) decompressor and fetch-to-decode
+// boundary (PR #72 blueprint).
+//
+// Scope:
+//   - Base RV64C integer instructions (Zca) only.
+//   - F/D compressed loads/stores (C.FLD, C.FSD, C.FLDSP, C.FSDSP) and all
+//     reserved encodings emit canonical_instruction = 0 (decoded as Illegal
+//     Instruction with mtval/stval = zext(raw16)).
+//   - RISC-V spec-defined HINT encodings expand to canonical NOP (0x00000013 =
+//     ADDI x0, x0, 0).
+//   - 32-bit uncompressed instructions (bits [1:0] == 2'b11) pass through
+//     unchanged with length_bytes = 4.
+//   - 16-bit compressed instructions always zero-extend raw_instruction to 32
+//     bits (never leaking the following halfword into mtval/stval).
+
+pub struct FetchedInstruction {
+    raw_instruction: uint<32>,
+    canonical_instruction: uint<32>,
+    length_bytes: uint<3>,
+    fetch_fault: bool,
+}
+
+fn enc_r(funct7: uint<7>, rs2: uint<5>, rs1: uint<5>, funct3: uint<3>, rd: uint<5>, opcode: uint<7>) -> uint<32> {
+    concat(concat(concat(concat(concat(funct7, rs2), rs1), funct3), rd), opcode)
+}
+
+fn enc_i(imm12: uint<12>, rs1: uint<5>, funct3: uint<3>, rd: uint<5>, opcode: uint<7>) -> uint<32> {
+    concat(concat(concat(concat(imm12, rs1), funct3), rd), opcode)
+}
+
+fn enc_s(imm12: uint<12>, rs2: uint<5>, rs1: uint<5>, funct3: uint<3>, opcode: uint<7>) -> uint<32> {
+    let hi: uint<7> = trunc(imm12 >> 5);
+    let lo: uint<5> = trunc(imm12);
+    concat(concat(concat(concat(concat(hi, rs2), rs1), funct3), lo), opcode)
+}
+
+fn enc_b(imm13: uint<13>, rs2: uint<5>, rs1: uint<5>, funct3: uint<3>, opcode: uint<7>) -> uint<32> {
+    let b12: uint<1> = trunc(imm13 >> 12);
+    let b11: uint<1> = trunc(imm13 >> 11);
+    let b10_5: uint<6> = trunc(imm13 >> 5);
+    let b4_1: uint<4> = trunc(imm13 >> 1);
+    concat(concat(concat(concat(concat(concat(concat(b12, b10_5), rs2), rs1), funct3), b4_1), b11), opcode)
+}
+
+fn enc_u(imm20: uint<20>, rd: uint<5>, opcode: uint<7>) -> uint<32> {
+    concat(concat(imm20, rd), opcode)
+}
+
+fn enc_j(imm21: uint<21>, rd: uint<5>, opcode: uint<7>) -> uint<32> {
+    let b20: uint<1> = trunc(imm21 >> 20);
+    let b19_12: uint<8> = trunc(imm21 >> 12);
+    let b11: uint<1> = trunc(imm21 >> 11);
+    let b10_1: uint<10> = trunc(imm21 >> 1);
+    concat(concat(concat(concat(concat(b20, b10_1), b11), b19_12), rd), opcode)
+}
+
+fn reg_prime(bits3: uint<3>) -> uint<5> {
+    concat(0b01u2, bits3)
+}
+
+fn sext6_to_12(val6: uint<6>) -> uint<12> {
+    sext(val6.as_int()).as_uint()
+}
+
+fn sext6_to_20(val6: uint<6>) -> uint<20> {
+    sext(val6.as_int()).as_uint()
+}
+
+fn sext10_to_12(val10: uint<10>) -> uint<12> {
+    sext(val10.as_int()).as_uint()
+}
+
+fn sext9_to_13(val9: uint<9>) -> uint<13> {
+    sext(val9.as_int()).as_uint()
+}
+
+fn sext12_to_21(val12: uint<12>) -> uint<21> {
+    sext(val12.as_int()).as_uint()
+}
+
+// Expand one 16-bit RV64C (Zca) halfword to its canonical 32-bit RV64I
+// encoding, NOP (0x00000013) for spec HINTs, or 0 for reserved/illegal
+// encodings (including C.FLD*/C.FSD* and quadrant 2'b11).
+pub fn decompress_halfword(raw16: uint<16>) -> uint<32> {
+    let nop: uint<32> = 0x00000013u32;
+    let illegal: uint<32> = 0x00000000u32;
+
+    let quad: uint<2> = trunc(raw16);
+    let funct3: uint<3> = trunc(raw16 >> 13);
+
+    let rd: uint<5> = trunc(raw16 >> 7);
+    let rs1: uint<5> = rd;
+    let rs2: uint<5> = trunc(raw16 >> 2);
+    let rdp: uint<5> = reg_prime(trunc(raw16 >> 2));
+    let rs1p: uint<5> = reg_prime(trunc(raw16 >> 7));
+    let rs2p: uint<5> = rdp;
+
+    let b12: uint<1> = trunc(raw16 >> 12);
+    let b11: uint<1> = trunc(raw16 >> 11);
+    let b10: uint<1> = trunc(raw16 >> 10);
+    let b9: uint<1> = trunc(raw16 >> 9);
+    let b8: uint<1> = trunc(raw16 >> 8);
+    let b7: uint<1> = trunc(raw16 >> 7);
+    let b6: uint<1> = trunc(raw16 >> 6);
+    let b5: uint<1> = trunc(raw16 >> 5);
+    let b4: uint<1> = trunc(raw16 >> 4);
+    let b3: uint<1> = trunc(raw16 >> 3);
+    let b2: uint<1> = trunc(raw16 >> 2);
+
+    let b12_11: uint<2> = trunc(raw16 >> 11);
+    let b12_10: uint<3> = trunc(raw16 >> 10);
+    let b12_9: uint<4> = trunc(raw16 >> 9);
+    let b11_10: uint<2> = trunc(raw16 >> 10);
+    let b10_7: uint<4> = trunc(raw16 >> 7);
+    let b9_7: uint<3> = trunc(raw16 >> 7);
+    let b8_7: uint<2> = trunc(raw16 >> 7);
+    let b6_5: uint<2> = trunc(raw16 >> 5);
+    let b6_4: uint<3> = trunc(raw16 >> 4);
+    let b6_2: uint<5> = trunc(raw16 >> 2);
+    let b4_3: uint<2> = trunc(raw16 >> 3);
+    let b4_2: uint<3> = trunc(raw16 >> 2);
+    let b3_2: uint<2> = trunc(raw16 >> 2);
+
+    // Shared immediate assemblies across quadrants.
+    let imm6: uint<6> = concat(b12, b6_2);
+    let imm6_sext12: uint<12> = sext6_to_12(imm6);
+    let shamt6_i12: uint<12> = zext(imm6);
+
+    // Quadrant 00 immediates.
+    // C.ADDI4SPN: nzuimm[9:0] = {b10..7, b12..11, b5, b6, 2'b00}
+    let addi4spn_uimm10: uint<10> = concat(concat(concat(concat(b10_7, b12_11), b5), b6), 0u2);
+    // C.LW / C.SW: uimm[6:0] = {b5, b12..10, b6, 2'b00}
+    let clw_uimm7: uint<7> = concat(concat(concat(b5, b12_10), b6), 0u2);
+    // C.LD / C.SD (RV64): uimm[7:0] = {b6..5, b12..10, 3'b000}
+    let cld_uimm8: uint<8> = concat(concat(b6_5, b12_10), 0u3);
+
+    // Quadrant 01 immediates.
+    // C.ADDI16SP: nzimm[9:0] = {b12, b4..3, b5, b2, b6, 4'b0000}
+    let addi16sp_imm10: uint<10> = concat(concat(concat(concat(concat(b12, b4_3), b5), b2), b6), 0u4);
+    // C.J: imm[11:0] = {b12, b8, b10, b9, b6, b7, b2, b11, b5, b4, b3, 1'b0}
+    let cj_imm12: uint<12> = concat(
+        concat(
+            concat(concat(concat(b12, b8), b10), concat(b9, b6)),
+            concat(concat(b7, b2), b11),
+        ),
+        concat(concat(concat(b5, b4), b3), 0u1),
+    );
+    // C.BEQZ / C.BNEZ: imm[8:0] = {b12, b6, b5, b2, b11, b10, b4, b3, 1'b0}
+    let cb_imm9: uint<9> = concat(
+        concat(concat(concat(b12, b6), b5), concat(b2, b11)),
+        concat(concat(concat(b10, b4), b3), 0u1),
+    );
+
+    // Quadrant 10 immediates.
+    // C.LWSP: uimm[7:0] = {b3..2, b12, b6..4, 2'b00}
+    let clwsp_uimm8: uint<8> = concat(concat(concat(b3_2, b12), b6_4), 0u2);
+    // C.LDSP (RV64): uimm[8:0] = {b4..2, b12, b6..5, 3'b000}
+    let cldsp_uimm9: uint<9> = concat(concat(concat(b4_2, b12), b6_5), 0u3);
+    // C.SWSP: uimm[7:0] = {b8..7, b12..9, 2'b00}
+    let cswsp_uimm8: uint<8> = concat(concat(b8_7, b12_9), 0u2);
+    // C.SDSP (RV64): uimm[8:0] = {b9..7, b12..10, 3'b000}
+    let csdsp_uimm9: uint<9> = concat(concat(b9_7, b12_10), 0u3);
+
+    match quad {
+        0b00 => match funct3 {
+            // C.ADDI4SPN (nzuimm == 0 is reserved, including 0x0000).
+            0b000 => if addi4spn_uimm10 == 0u10 {
+                illegal
+            } else {
+                enc_i(zext(addi4spn_uimm10), 2u5, 0b000u3, rdp, 0b0010011u7)
+            },
+            // C.FLD (unsupported F/D -> illegal).
+            0b001 => illegal,
+            // C.LW
+            0b010 => enc_i(zext(clw_uimm7), rs1p, 0b010u3, rdp, 0b0000011u7),
+            // C.LD (RV64)
+            0b011 => enc_i(zext(cld_uimm8), rs1p, 0b011u3, rdp, 0b0000011u7),
+            // Reserved
+            0b100 => illegal,
+            // C.FSD (unsupported F/D -> illegal).
+            0b101 => illegal,
+            // C.SW
+            0b110 => enc_s(zext(clw_uimm7), rs2p, rs1p, 0b010u3, 0b0100011u7),
+            // C.SD (RV64)
+            0b111 => enc_s(zext(cld_uimm8), rs2p, rs1p, 0b011u3, 0b0100011u7),
+        },
+        0b01 => match funct3 {
+            // C.NOP (rd==0, imm==0), C.NOP HINT (rd==0, imm!=0),
+            // C.ADDI HINT (rd!=0, imm==0), C.ADDI (rd!=0, imm!=0).
+            0b000 => if rd == 0u5 || imm6 == 0u6 {
+                nop
+            } else {
+                enc_i(imm6_sext12, rd, 0b000u3, rd, 0b0010011u7)
+            },
+            // C.ADDIW (RV64): rd==0 is reserved; imm==0 is legal (SEXT.W).
+            0b001 => if rd == 0u5 {
+                illegal
+            } else {
+                enc_i(imm6_sext12, rd, 0b000u3, rd, 0b0011011u7)
+            },
+            // C.LI: rd==0 is HINT -> NOP.
+            0b010 => if rd == 0u5 {
+                nop
+            } else {
+                enc_i(imm6_sext12, 0u5, 0b000u3, rd, 0b0010011u7)
+            },
+            // C.ADDI16SP (rd==2) / C.LUI (rd!=2).
+            0b011 => if rd == 2u5 {
+                if addi16sp_imm10 == 0u10 {
+                    illegal
+                } else {
+                    enc_i(sext10_to_12(addi16sp_imm10), 2u5, 0b000u3, 2u5, 0b0010011u7)
+                }
+            } else if imm6 == 0u6 {
+                // C.LUI with nzimm==0 is reserved even when rd==0.
+                illegal
+            } else if rd == 0u5 {
+                // C.LUI with rd==0 and nzimm!=0 is HINT -> NOP.
+                nop
+            } else {
+                enc_u(sext6_to_20(imm6), rd, 0b0110111u7)
+            },
+            // Miscellaneous ALU (C.SRLI, C.SRAI, C.ANDI, C.SUB/XOR/OR/AND/SUBW/ADDW).
+            0b100 => match b11_10 {
+                // C.SRLI (shamt==0 is HINT -> NOP on RV64).
+                0b00 => if imm6 == 0u6 {
+                    nop
+                } else {
+                    enc_i(shamt6_i12, rs1p, 0b101u3, rs1p, 0b0010011u7)
+                },
+                // C.SRAI (shamt==0 is HINT -> NOP on RV64).
+                0b01 => if imm6 == 0u6 {
+                    nop
+                } else {
+                    enc_i(0x400u12 | shamt6_i12, rs1p, 0b101u3, rs1p, 0b0010011u7)
+                },
+                // C.ANDI
+                0b10 => enc_i(imm6_sext12, rs1p, 0b111u3, rs1p, 0b0010011u7),
+                // Register-register compressed ALU
+                0b11 => if b12 == 0u1 {
+                    match b6_5 {
+                        0b00 => enc_r(0b0100000u7, rs2p, rs1p, 0b000u3, rs1p, 0b0110011u7), // C.SUB
+                        0b01 => enc_r(0b0000000u7, rs2p, rs1p, 0b100u3, rs1p, 0b0110011u7), // C.XOR
+                        0b10 => enc_r(0b0000000u7, rs2p, rs1p, 0b110u3, rs1p, 0b0110011u7), // C.OR
+                        0b11 => enc_r(0b0000000u7, rs2p, rs1p, 0b111u3, rs1p, 0b0110011u7), // C.AND
+                    }
+                } else {
+                    match b6_5 {
+                        0b00 => enc_r(0b0100000u7, rs2p, rs1p, 0b000u3, rs1p, 0b0111011u7), // C.SUBW
+                        0b01 => enc_r(0b0000000u7, rs2p, rs1p, 0b000u3, rs1p, 0b0111011u7), // C.ADDW
+                        _ => illegal, // Reserved
+                    }
+                },
+            },
+            // C.J -> JAL x0, offset
+            0b101 => enc_j(sext12_to_21(cj_imm12), 0u5, 0b1101111u7),
+            // C.BEQZ -> BEQ rs1', x0, offset
+            0b110 => enc_b(sext9_to_13(cb_imm9), 0u5, rs1p, 0b000u3, 0b1100011u7),
+            // C.BNEZ -> BNE rs1', x0, offset
+            0b111 => enc_b(sext9_to_13(cb_imm9), 0u5, rs1p, 0b001u3, 0b1100011u7),
+        },
+        0b10 => match funct3 {
+            // C.SLLI: rd==0 or shamt==0 is HINT -> NOP on RV64.
+            0b000 => if rd == 0u5 || imm6 == 0u6 {
+                nop
+            } else {
+                enc_i(shamt6_i12, rd, 0b001u3, rd, 0b0010011u7)
+            },
+            // C.FLDSP (unsupported F/D -> illegal).
+            0b001 => illegal,
+            // C.LWSP: rd==0 is reserved.
+            0b010 => if rd == 0u5 {
+                illegal
+            } else {
+                enc_i(zext(clwsp_uimm8), 2u5, 0b010u3, rd, 0b0000011u7)
+            },
+            // C.LDSP (RV64): rd==0 is reserved.
+            0b011 => if rd == 0u5 {
+                illegal
+            } else {
+                enc_i(zext(cldsp_uimm9), 2u5, 0b011u3, rd, 0b0000011u7)
+            },
+            // C.JR / C.MV / C.EBREAK / C.JALR / C.ADD
+            0b100 => if b12 == 0u1 {
+                if rs2 == 0u5 {
+                    if rs1 == 0u5 {
+                        illegal // C.JR rs1==0 is reserved.
+                    } else {
+                        enc_i(0u12, rs1, 0b000u3, 0u5, 0b1100111u7) // C.JR -> JALR x0, 0(rs1)
+                    }
+                } else if rd == 0u5 {
+                    nop // C.MV rd==0, rs2!=0 is HINT -> NOP.
+                } else {
+                    enc_r(0b0000000u7, rs2, 0u5, 0b000u3, rd, 0b0110011u7) // C.MV -> ADD rd, x0, rs2
+                }
+            } else {
+                if rs2 == 0u5 {
+                    if rs1 == 0u5 {
+                        0x00100073u32 // C.EBREAK -> EBREAK
+                    } else {
+                        enc_i(0u12, rs1, 0b000u3, 1u5, 0b1100111u7) // C.JALR -> JALR x1, 0(rs1)
+                    }
+                } else if rd == 0u5 {
+                    nop // C.ADD rd==0, rs2!=0 is HINT -> NOP.
+                } else {
+                    enc_r(0b0000000u7, rs2, rd, 0b000u3, rd, 0b0110011u7) // C.ADD -> ADD rd, rd, rs2
+                }
+            },
+            // C.FSDSP (unsupported F/D -> illegal).
+            0b101 => illegal,
+            // C.SWSP
+            0b110 => enc_s(zext(cswsp_uimm8), rs2, 2u5, 0b010u3, 0b0100011u7),
+            // C.SDSP (RV64)
+            0b111 => enc_s(zext(csdsp_uimm9), rs2, 2u5, 0b011u3, 0b0100011u7),
+        },
+        // Quadrant 11 is not a 16-bit compressed instruction.
+        _ => illegal,
+    }
+}
+
+pub fn build_fetched_instruction(raw32: uint<32>, fetch_fault: bool) -> FetchedInstruction {
+    let half0: uint<16> = trunc(raw32);
+    let is_compressed: bool = (half0 & 3u16) != 3u16;
+    if fetch_fault {
+        FetchedInstruction {
+            raw_instruction: 0u32,
+            canonical_instruction: 0u32,
+            length_bytes: if is_compressed { 2u3 } else { 4u3 },
+            fetch_fault: true,
+        }
+    } else if is_compressed {
+        FetchedInstruction {
+            raw_instruction: zext(half0),
+            canonical_instruction: decompress_halfword(half0),
+            length_bytes: 2u3,
+            fetch_fault: false,
+        }
+    } else {
+        FetchedInstruction {
+            raw_instruction: raw32,
+            canonical_instruction: raw32,
+            length_bytes: 4u3,
+            fetch_fault: false,
+        }
+    }
+}
+
+// Flattened unit-test top for exhaustive RV64C decompressor verification.
+#[no_mangle(all)]
+entity ingrid_spade_decompress_dut(
+    raw_in: uint<32>,
+    fetch_fault_in: bool,
+    raw_instruction: inv uint<32>,
+    canonical_instruction: inv uint<32>,
+    length_bytes: inv uint<3>,
+    fetch_fault: inv bool,
+) {
+    let f = build_fetched_instruction(raw_in, fetch_fault_in);
+    set raw_instruction = f.raw_instruction;
+    set canonical_instruction = f.canonical_instruction;
+    set length_bytes = f.length_bytes;
+    set fetch_fault = f.fetch_fault;
+}

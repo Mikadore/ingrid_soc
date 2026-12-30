@@ -262,6 +262,7 @@ pub struct Staging {
     pub img_base: u64,
     pub img_len: u64,
     pub cmd: u64,
+    pub flags: u32,
     pub seq: u64,
 }
 
@@ -457,6 +458,8 @@ impl Mailbox {
             img_base,
             img_len,
             cmd: req_meta & platform::MBOX_REQ_META_CMD_MASK,
+            flags: ((req_meta >> platform::MBOX_REQ_META_FLAGS_SHIFT)
+                & platform::MBOX_REQ_META_FLAGS_MASK) as u32,
             seq: req_meta >> platform::MBOX_REQ_META_SEQ_SHIFT,
         })
     }
@@ -468,9 +471,21 @@ impl Mailbox {
         Ok(())
     }
 
-    /// Writes the four staging fields only (no readback). The sequence is the
-    /// REQ_META[63:32] field, so a seq wider than 32 bits is refused before any
-    /// write instead of silently truncated.
+    fn check_flags(flags: u32) -> Result<(), MailboxError> {
+        if u64::from(flags) > platform::MBOX_REQ_META_FLAGS_MASK {
+            return Err(MailboxError::FlagsOutOfRange);
+        }
+        Ok(())
+    }
+
+    fn pack_req_meta(cmd: u64, flags: u32, seq: u64) -> u64 {
+        (seq << platform::MBOX_REQ_META_SEQ_SHIFT)
+            | ((u64::from(flags) & platform::MBOX_REQ_META_FLAGS_MASK)
+                << platform::MBOX_REQ_META_FLAGS_SHIFT)
+            | (cmd & platform::MBOX_REQ_META_CMD_MASK)
+    }
+
+    /// Writes the four staging fields only (no readback) with `flags == 0`.
     pub fn stage_request(
         &self,
         entry_pc: u64,
@@ -479,9 +494,23 @@ impl Mailbox {
         cmd: u64,
         seq: u64,
     ) -> Result<(), MailboxError> {
+        self.stage_request_with_flags(entry_pc, img_base, img_len, cmd, 0, seq)
+    }
+
+    /// Writes the four staging fields with an explicit 24-bit `REQ_META[31:8]`
+    /// `flags` / `event_id` field (no readback).
+    pub fn stage_request_with_flags(
+        &self,
+        entry_pc: u64,
+        img_base: u64,
+        img_len: u64,
+        cmd: u64,
+        flags: u32,
+        seq: u64,
+    ) -> Result<(), MailboxError> {
         Self::check_sequence(seq)?;
-        let req_meta = (seq << platform::MBOX_REQ_META_SEQ_SHIFT)
-            | (cmd & platform::MBOX_REQ_META_CMD_MASK);
+        Self::check_flags(flags)?;
+        let req_meta = Self::pack_req_meta(cmd, flags, seq);
         self.mmio
             .write64(platform::MBOX_ENTRY_PC as usize, entry_pc)
             .map_err(MailboxError::Access)?;
@@ -497,7 +526,7 @@ impl Mailbox {
         Ok(())
     }
 
-    /// Reads staging fields back and compares; refusal is `StagingMismatch`.
+    /// Reads staging fields back and compares (`flags == 0`); refusal is `StagingMismatch`.
     pub fn verify_staging(
         &self,
         entry_pc: u64,
@@ -506,14 +535,26 @@ impl Mailbox {
         cmd: u64,
         seq: u64,
     ) -> Result<(), MailboxError> {
+        self.verify_staging_with_flags(entry_pc, img_base, img_len, cmd, 0, seq)
+    }
+
+    /// Reads staging fields back and compares including 24-bit `flags`.
+    pub fn verify_staging_with_flags(
+        &self,
+        entry_pc: u64,
+        img_base: u64,
+        img_len: u64,
+        cmd: u64,
+        flags: u32,
+        seq: u64,
+    ) -> Result<(), MailboxError> {
         Self::check_sequence(seq)?;
+        Self::check_flags(flags)?;
         let staged = self
             .read_staging()
             .map_err(MailboxError::Access)?;
-        let expected_meta = (seq << platform::MBOX_REQ_META_SEQ_SHIFT)
-            | (cmd & platform::MBOX_REQ_META_CMD_MASK);
-        let staged_meta = (staged.seq << platform::MBOX_REQ_META_SEQ_SHIFT)
-            | (staged.cmd & platform::MBOX_REQ_META_CMD_MASK);
+        let expected_meta = Self::pack_req_meta(cmd, flags, seq);
+        let staged_meta = Self::pack_req_meta(staged.cmd, staged.flags, staged.seq);
         if staged.entry_pc != entry_pc
             || staged.img_base != img_base
             || staged.img_len != img_len
@@ -524,9 +565,8 @@ impl Mailbox {
         Ok(())
     }
 
-    /// Writes staging fields (two ordered 32-bit stores each) and verifies the
-    /// readback. Call `ring_doorbell` only after separately verifying the
-    /// payload image is committed (docs/19 §6.5).
+    /// Writes staging fields (two ordered 32-bit stores each, `flags == 0`) and
+    /// verifies readback.
     pub fn write_staging(
         &self,
         entry_pc: u64,
@@ -535,9 +575,32 @@ impl Mailbox {
         cmd: u64,
         seq: u64,
     ) -> Result<(), MailboxError> {
-        tracing::debug!(entry_pc, img_base, img_len, cmd, seq, "staging and verifying mailbox request fields");
-        self.stage_request(entry_pc, img_base, img_len, cmd, seq)?;
-        self.verify_staging(entry_pc, img_base, img_len, cmd, seq)
+        self.write_staging_with_flags(entry_pc, img_base, img_len, cmd, 0, seq)
+    }
+
+    /// Writes staging fields including 24-bit `REQ_META[31:8]` flags and
+    /// verifies readback. Call `ring_doorbell` only after any payload memory
+    /// write is separately verified.
+    pub fn write_staging_with_flags(
+        &self,
+        entry_pc: u64,
+        img_base: u64,
+        img_len: u64,
+        cmd: u64,
+        flags: u32,
+        seq: u64,
+    ) -> Result<(), MailboxError> {
+        tracing::debug!(
+            entry_pc,
+            img_base,
+            img_len,
+            cmd,
+            flags,
+            seq,
+            "staging and verifying mailbox request fields"
+        );
+        self.stage_request_with_flags(entry_pc, img_base, img_len, cmd, flags, seq)?;
+        self.verify_staging_with_flags(entry_pc, img_base, img_len, cmd, flags, seq)
     }
 
     /// Rings the doorbell: one 32-bit store. Hardware latches the four staging
@@ -546,6 +609,97 @@ impl Mailbox {
         self.mmio
             .write32(platform::MBOX_DOORBELL as usize, 1)
             .map_err(MailboxError::Access)
+    }
+
+    /// Polls `IRQ_STATUS` until `PENDING == 0` (meaning the core/M-monitor has
+    /// acknowledged the previous doorbell and a new doorbell can be rung
+    /// without causing `OVERRUN`).
+    pub fn wait_doorbell_idle(&self, timeout_ms: u64) -> Result<IrqStatus, WaitError> {
+        let start_ns = self.clock.now_ns();
+        let budget_ns = self
+            .clock
+            .scale_timeout_ns(Duration::from_millis(timeout_ms));
+        let deadline_ns = start_ns.saturating_add(budget_ns);
+        loop {
+            let irq = self.irq_status().map_err(WaitError::Access)?;
+            if irq.overrun {
+                return Err(WaitError::DoorbellOverrun);
+            }
+            if irq.ack_error {
+                return Err(WaitError::AckError);
+            }
+            if !irq.pending {
+                return Ok(irq);
+            }
+            if self.clock.now_ns() >= deadline_ns {
+                return Err(WaitError::Timeout);
+            }
+            self.clock
+                .sleep_poll(Duration::from_millis(POLL_INTERVAL_MS));
+        }
+    }
+
+    /// Non-blocking typed mailbox event submission (`MBOX_CMD_EVENT = 3`).
+    ///
+    /// Wire mapping (`#67`/`#71`):
+    /// - `REQ_META = (seq << 32) | ((event_id & 0xFFFFFF) << 8) | MBOX_CMD_EVENT`
+    /// - `IMG_BASE = arg0` (e.g. `USB_TX_BUF` offset)
+    /// - `IMG_LEN  = arg1` (e.g. payload byte length)
+    /// - `ENTRY_PC = arg2` (e.g. transfer cookie; typed value only, never executed)
+    ///
+    /// Returns `Ok(false)` without writing staging registers or ringing the
+    /// doorbell when `IRQ_STATUS.PENDING` is already set (avoiding `OVERRUN`).
+    pub fn try_send_event(
+        &self,
+        event_id: u32,
+        arg0: u64,
+        arg1: u64,
+        arg2: u64,
+        seq: u64,
+    ) -> Result<bool, MailboxError> {
+        Self::check_sequence(seq)?;
+        Self::check_flags(event_id)?;
+        if self.irq_status()?.pending {
+            return Ok(false);
+        }
+        self.write_staging_with_flags(arg2, arg0, arg1, platform::MBOX_CMD_EVENT, event_id, seq)?;
+        self.ring_doorbell()?;
+        Ok(true)
+    }
+
+    /// Waits for `IRQ_STATUS.PENDING == 0`, stages and rings `MBOX_CMD_EVENT`,
+    /// and optionally waits for the M-mode monitor to acknowledge the doorbell.
+    pub fn send_event(
+        &self,
+        event_id: u32,
+        arg0: u64,
+        arg1: u64,
+        arg2: u64,
+        seq: u64,
+        timeout_ms: u64,
+        wait_for_ack: bool,
+    ) -> Result<(), WaitError> {
+        if seq > u32::MAX as u64 {
+            return Err(WaitError::SequenceOutOfRange);
+        }
+        if u64::from(event_id) > platform::MBOX_REQ_META_FLAGS_MASK {
+            return Err(WaitError::Access(AccessError::AccessOutOfBounds));
+        }
+        self.wait_doorbell_idle(timeout_ms)?;
+        self.write_staging_with_flags(arg2, arg0, arg1, platform::MBOX_CMD_EVENT, event_id, seq)
+            .map_err(|err| match err {
+                MailboxError::Access(acc) => WaitError::Access(acc),
+                MailboxError::SequenceOutOfRange => WaitError::SequenceOutOfRange,
+                _ => WaitError::NotIngridMbox,
+            })?;
+        self.ring_doorbell().map_err(|err| match err {
+            MailboxError::Access(acc) => WaitError::Access(acc),
+            _ => WaitError::NotIngridMbox,
+        })?;
+        if wait_for_ack {
+            self.wait_doorbell_idle(timeout_ms)?;
+        }
+        Ok(())
     }
 
     /// Checks authoritative `CORE_STATUS` (with torn-read double-read confirm)
@@ -694,18 +848,45 @@ impl Mailbox {
         self.wait_result_irq_budget_ns(seq, budget_ns, waiter)
     }
 
-    /// Race-free UIO interrupt wait for `CORE_STATUS.CORE_READY` (e.g., after
-    /// core release or warm restart).
-    pub fn wait_ready_irq<W: IrqWaiter + ?Sized>(
+    fn wait_ready_budget_ns(&self, budget_ns: u64) -> Result<CoreStatus, WaitError> {
+        let start_ns = self.clock.now_ns();
+        let deadline_ns = start_ns.saturating_add(budget_ns);
+        loop {
+            if let Some(status) = self.sample_ready()? {
+                return Ok(status);
+            }
+            let irq = self.irq_status().map_err(WaitError::Access)?;
+            if irq.overrun {
+                return Err(WaitError::DoorbellOverrun);
+            }
+            if irq.ack_error {
+                return Err(WaitError::AckError);
+            }
+            if self.clock.now_ns() >= deadline_ns {
+                return Err(WaitError::Timeout);
+            }
+            self.clock
+                .sleep_poll(Duration::from_millis(POLL_INTERVAL_MS));
+        }
+    }
+
+    /// Polls `CORE_STATUS.CORE_READY` until the bootloader publishes ready
+    /// (for example after core release or warm restart), with a real bounded
+    /// deadline and at least one poll.
+    pub fn wait_ready(&self, timeout_ms: u64) -> Result<CoreStatus, WaitError> {
+        let budget_ns = self
+            .clock
+            .scale_timeout_ns(Duration::from_millis(timeout_ms));
+        self.wait_ready_budget_ns(budget_ns)
+    }
+
+    fn wait_ready_irq_budget_ns<W: IrqWaiter + ?Sized>(
         &self,
-        timeout_ms: u64,
+        budget_ns: u64,
         waiter: &W,
     ) -> Result<CoreStatus, WaitError> {
         self.require_hps_notify_for_wait()?;
         let start_ns = self.clock.now_ns();
-        let budget_ns = self
-            .clock
-            .scale_timeout_ns(Duration::from_millis(timeout_ms));
         let deadline_ns = start_ns.saturating_add(budget_ns);
         loop {
             let still_pending = self
@@ -713,6 +894,13 @@ impl Mailbox {
                 .map_err(WaitError::Access)?;
             if let Some(status) = self.sample_ready()? {
                 return Ok(status);
+            }
+            let irq = self.irq_status().map_err(WaitError::Access)?;
+            if irq.overrun {
+                return Err(WaitError::DoorbellOverrun);
+            }
+            if irq.ack_error {
+                return Err(WaitError::AckError);
             }
             let now_ns = self.clock.now_ns();
             if now_ns >= deadline_ns {
@@ -732,6 +920,63 @@ impl Mailbox {
                     return Err(WaitError::Timeout);
                 }
                 Err(err) => return Err(WaitError::Irq(err)),
+            }
+        }
+    }
+
+    /// Race-free UIO interrupt wait for `CORE_STATUS.CORE_READY` (e.g., after
+    /// core release or warm restart).
+    pub fn wait_ready_irq<W: IrqWaiter + ?Sized>(
+        &self,
+        timeout_ms: u64,
+        waiter: &W,
+    ) -> Result<CoreStatus, WaitError> {
+        let budget_ns = self
+            .clock
+            .scale_timeout_ns(Duration::from_millis(timeout_ms));
+        self.wait_ready_irq_budget_ns(budget_ns, waiter)
+    }
+
+    /// Waits for `CORE_STATUS.CORE_READY` using the requested [`WaitMode`],
+    /// returning both the status and the strategy actually used.
+    pub fn wait_ready_with_mode(
+        &self,
+        timeout_ms: u64,
+        mode: WaitMode,
+        waiter: Option<&dyn IrqWaiter>,
+    ) -> Result<(CoreStatus, WaitStrategyUsed), WaitError> {
+        match mode {
+            WaitMode::Poll => Ok((self.wait_ready(timeout_ms)?, WaitStrategyUsed::Poll)),
+            WaitMode::Irq => {
+                let waiter = waiter.ok_or(WaitError::Irq(UioError::IrqNotAvailable))?;
+                let status = self.wait_ready_irq(timeout_ms, waiter)?;
+                Ok((status, WaitStrategyUsed::Irq))
+            }
+            WaitMode::Auto => {
+                let start_ns = self.clock.now_ns();
+                let total_budget_ns = self
+                    .clock
+                    .scale_timeout_ns(Duration::from_millis(timeout_ms));
+                if let Some(waiter) = waiter {
+                    match self.wait_ready_irq_budget_ns(total_budget_ns, waiter) {
+                        Ok(status) => return Ok((status, WaitStrategyUsed::Irq)),
+                        Err(
+                            WaitError::HpsNotificationUnsupported
+                            | WaitError::Irq(
+                                UioError::IrqNotAvailable | UioError::IrqControlUnsupported,
+                            ),
+                        ) => {
+                            tracing::info!(
+                                "UIO mailbox IRQ unavailable while waiting for CORE_READY; falling back to polling"
+                            );
+                        }
+                        Err(other) => return Err(other),
+                    }
+                }
+                let elapsed_ns = self.clock.now_ns().saturating_sub(start_ns);
+                let rem_ns = total_budget_ns.saturating_sub(elapsed_ns);
+                let status = self.wait_ready_budget_ns(rem_ns)?;
+                Ok((status, WaitStrategyUsed::PolledFallback))
             }
         }
     }

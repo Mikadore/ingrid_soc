@@ -32,7 +32,7 @@ import struct
 from pathlib import Path
 
 import cocotb
-from cocotb.triggers import FallingEdge, Timer, with_timeout
+from cocotb.triggers import FallingEdge, RisingEdge, Timer, with_timeout
 
 from sim.test.test_ingrid_boot_slice import (
     BootSliceBench,
@@ -90,11 +90,24 @@ IPC_OP_TEST_CALL_HPS = 0x0004
 IPC_OP_EVT_BOOT_READY = 0x0101
 IPC_OP_EVT_HEARTBEAT = 0x0102
 IPC_OP_EVT_HOST_CALL_DONE = 0x0103
+IPC_OP_EVT_USB_TX_DONE = 0x8003
 IPC_OP_HOST_ECHO = 0x0201
 IPC_STATUS_OK = 0
 IPC_STATUS_BAD_SEQ = 1
 IPC_HOST_CALL_OK = 0
 CMD_IPC = PLATFORM["mailbox"]["commands"]["IPC"]
+CMD_EVENT = PLATFORM["mailbox"]["commands"]["EVENT"]
+BOOT_FLAG_SMODE = PLATFORM["mailbox"]["boot_flag_smode"]
+M2S = PLATFORM["m2s_events"]
+M2S_EVENT_USB_TX_DATA = M2S["event_ids"]["USB_TX_DATA"]
+
+
+def _fnv1a64(data: bytes) -> int:
+    h = 0xCBF2_9CE4_8422_2325
+    for b in data:
+        h ^= b
+        h = (h * 0x0000_0100_0000_01B3) & 0xFFFF_FFFF_FFFF_FFFF
+    return h
 
 
 async def _capture_uart_lines(dut, line_count: int) -> bytes:
@@ -214,10 +227,11 @@ async def _boot_kernel(dut):
     bench.load_images(payload_bytes=kernel_img)
     await bench.reset()
 
-    bench.responder.mem.data[PAYLOAD_BASE + len(kernel_img):PAYLOAD_END] = (
-        b"\xaa" * (PAYLOAD_END - PAYLOAD_BASE - len(kernel_img))
-    )
-    boot_code_snapshot = bytes(bench.responder.mem.data[0:0x3000])
+    # Prefill DDR .bss, heap probe region (>128 KiB), and stack guard/stack with 0xAA.
+    bench.ddr.fill(PAYLOAD_BASE + len(kernel_img), 0x40000, 0xAA)
+    bench.ddr.fill(STACK_GUARD_BOTTOM, PAYLOAD_END - STACK_GUARD_BOTTOM, 0xAA)
+    boot_code_len = len((REPO_ROOT / "build/sw/bootloader/bootloader.bin").read_bytes())
+    boot_code_snapshot = bytes(bench.responder.mem.data[0:boot_code_len])
 
     log_task = cocotb.start_soon(_capture_uart_lines(dut, 5))
     await bench.release_core()
@@ -226,6 +240,7 @@ async def _boot_kernel(dut):
         img_base=PAYLOAD_BASE,
         img_len=len(kernel_img),
         seq=1,
+        flags=BOOT_FLAG_SMODE,
     )
 
     result = await bench.wait_result(1)
@@ -253,28 +268,37 @@ async def kernel_m6_boots_runs_timers_wfi_uart_irq_and_ipc_protocol(dut):
     assert len(lines) == 6 and lines[5] == "", f"expected 5 CRLF lines, got {uart_text!r}"
 
     assert re.fullmatch(
-        rf"\[\d+\.\d{{3}}s\] INFO\(boot\): INGRID KERNEL M6 "
+        rf"\[\d+\.\d{{3}}s\] INFO\(boot\): INGRID KERNEL S-MODE "
         rf"seq=1 entry=0x{PAYLOAD_BASE:x} len={len(kernel_img)} "
-        rf"clk={int(PLATFORM['core_clock_hz'])}",
+        rf"clk={int(PLATFORM['core_clock_hz'])} satp=0x0",
         lines[0],
-    ), f"unexpected M6 boot log line: {lines[0]!r}"
+    ), f"unexpected S-mode boot log line: {lines[0]!r}"
 
     mem_match = re.fullmatch(
         rf"\[\d+\.\d{{3}}s\] INFO\(mem\): heap=0x([0-9a-f]+)\.\.0x{STACK_GUARD_BOTTOM:x} "
         rf"stack=0x{STACK_BOTTOM:x}\.\.0x{PAYLOAD_END:x} "
+        rf"m2s=0x{M2S['base']:x}\.\.0x{M2S['end']:x} "
         rf"ipc=0x{ipc_cfg['base']:x}\.\.0x{ipc_cfg['end']:x} guard=ok",
         lines[1],
     )
-    assert mem_match is not None, f"unexpected M6 mem log line: {lines[1]!r}"
+    assert mem_match is not None, f"unexpected S-mode mem log line: {lines[1]!r}"
     heap_base = int(mem_match.group(1), 16)
     assert PAYLOAD_BASE < heap_base < STACK_GUARD_BOTTOM and (heap_base % 16) == 0
 
     trap_match = re.fullmatch(
-        r"\[\d+\.\d{3}s\] INFO\(trap\): mtvec=0x([0-9a-f]+) ecall=ok msi=1",
+        r"\[\d+\.\d{3}s\] INFO\(trap\): stvec=0x([0-9a-f]+) sbi=ok u_ecall=ok "
+        r"neg_probes=(\d+) ssi=1 mon_traps=(\d+)",
         lines[2],
     )
-    assert trap_match is not None, f"unexpected M6 trap log line: {lines[2]!r}"
+    assert trap_match is not None, f"unexpected S-mode trap log line: {lines[2]!r}"
     assert (int(trap_match.group(1), 16) & 0x3) == 0
+    assert int(trap_match.group(2)) >= 4 and int(trap_match.group(3)) >= 2
+
+    # Verify M->S event queue header published by resident M-mode monitor.
+    assert bench.responder.mem.read_word64(M2S["base"] + 0x00) == M2S["magic"]
+    assert bench.responder.mem.read_word64(M2S["base"] + 0x08) == M2S["version"]
+    assert bench.responder.mem.read_word64(M2S["base"] + 0x10) == M2S["slot_count"]
+    assert bench.responder.mem.read_word64(M2S["base"] + 0x18) == M2S["slot_size"]
 
     timer_match = re.fullmatch(
         r"\[\d+\.\d{3}s\] INFO\(timer\): oneshot=ok wfi_wakes=(\d+)",
@@ -480,7 +504,49 @@ async def kernel_m6_boots_runs_timers_wfi_uart_irq_and_ipc_protocol(dut):
     assert boot_rej["result"] == RESULT_REJECTED
     assert boot_rej["reason"] == REASONS["PAYLOAD_ACTIVE"]
 
-    # Confirm periodic heartbeat timer still advances cleanly after IPC + rejection.
+    # Mailbox -> M-monitor -> SSIP -> S-handler USB_TX_DATA event proof:
+    # Stage payload in uncached BRAM USB_TX_BUF, ring CMD_EVENT(USB_TX_DATA),
+    # and verify exact FNV-1a checksum in m2s_events header + UART log + OP_EVT_USB_TX_DONE.
+    await bench.wait_pending_clear()
+    await bench.ack_hps_notify()
+    usb_payload = b"INGRID-SMODE-USB-TX-PROOF-0123456789"
+    usb_offset = 16
+    usb_cookie = 0xCAFE_1234_5678_9ABC
+    expected_fnv = _fnv1a64(usb_payload)
+    buf_addr = M2S["usb_tx_buf_base"] + usb_offset
+    bench.responder.mem.data[buf_addr:buf_addr + len(usb_payload)] = usb_payload
+    usb_log_task = cocotb.start_soon(_capture_uart_lines(dut, 1))
+    await bench.submit(
+        entry=usb_cookie,
+        img_base=usb_offset,
+        img_len=len(usb_payload),
+        seq=11,
+        cmd=CMD_EVENT,
+        flags=M2S_EVENT_USB_TX_DATA,
+    )
+    await bench.wait_pending_clear()
+    usb_line = (await with_timeout(usb_log_task, 15_000_000, "ns")).decode("ascii")
+    assert f"usb_tx done " in usb_line and f"cookie=0x{usb_cookie:x}" in usb_line and f"fnv=0x{expected_fnv:x}" in usb_line, (
+        f"unexpected USB_TX_DATA log line: {usb_line!r}"
+    )
+    assert bench.responder.mem.read_word64(M2S["base"] + 0x50) == 1  # usb_tx_done_count
+    assert bench.responder.mem.read_word64(M2S["base"] + 0x58) == usb_cookie
+    assert bench.responder.mem.read_word64(M2S["base"] + 0x60) == len(usb_payload)
+    assert bench.responder.mem.read_word64(M2S["base"] + 0x68) == expected_fnv
+
+    # Malformed CMD_EVENT (unknown event_id=99) -> rejected by M-monitor (malformed_count++).
+    # Note: the M-monitor ACKs the hardware doorbell before validating flags/bounds
+    # and writing hdr_malformed_count (+0x40), so poll briefly after pending clears.
+    malformed_before = bench.responder.mem.read_word64(M2S["base"] + 0x40)
+    await bench.submit(entry=0, img_base=0, img_len=8, seq=12, cmd=CMD_EVENT, flags=99)
+    await bench.wait_pending_clear()
+    for _ in range(5000):
+        if bench.responder.mem.read_word64(M2S["base"] + 0x40) == malformed_before + 1:
+            break
+        await RisingEdge(dut.clk40)
+    assert bench.responder.mem.read_word64(M2S["base"] + 0x40) == malformed_before + 1
+
+    # Confirm periodic heartbeat timer still advances cleanly after IPC + USB_TX_DATA + rejection.
     counter_after = await _wait_counter_gt(
         bench,
         bench.responder.mem.read_word64(RESULT["base"] + RESULT["fields"]["COUNTER"]),
@@ -489,15 +555,25 @@ async def kernel_m6_boots_runs_timers_wfi_uart_irq_and_ipc_protocol(dut):
     assert counter_after > counter_1
 
     for idx in range(STACK_GUARD_SIZE // 8):
-        got = bench.responder.mem.read_word64(STACK_GUARD_BOTTOM + idx * 8)
+        got = bench.ddr.read_word64(STACK_GUARD_BOTTOM + idx * 8)
         expected = STACK_GUARD_MAGIC ^ ((idx * GUARD_STEP_MIX) & 0xFFFF_FFFF_FFFF_FFFF)
         assert got == expected
+
+    # Verify DDR execution/stack/heap observability published in RESULT+0x20..0x38.
+    obs_pc = bench.responder.mem.read_word64(RESULT["base"] + 0x20)
+    obs_sp = bench.responder.mem.read_word64(RESULT["base"] + 0x28)
+    obs_heap_base = bench.responder.mem.read_word64(RESULT["base"] + 0x30)
+    obs_heap_size = bench.responder.mem.read_word64(RESULT["base"] + 0x38)
+    assert PAYLOAD_BASE <= obs_pc < PAYLOAD_END, f"kernel PC not in DDR: {obs_pc:#x}"
+    assert STACK_BOTTOM <= obs_sp <= PAYLOAD_END, f"kernel SP not in DDR: {obs_sp:#x}"
+    assert obs_heap_base == heap_base, f"heap base mismatch: {obs_heap_base:#x} != {heap_base:#x}"
+    assert obs_heap_size == STACK_GUARD_BOTTOM - heap_base
 
     dut.dbg_addr.value = 2  # x2 = sp
     await Timer(1, unit="ns")
     sp_val = int(dut.dbg_value.value)
     assert STACK_BOTTOM <= sp_val <= PAYLOAD_END and (sp_val % 16) == 0
-    assert bytes(bench.responder.mem.data[0:0x3000]) == boot_code_snapshot
+    assert bytes(bench.responder.mem.data[0:len(boot_code_snapshot)]) == boot_code_snapshot
 
 
 @cocotb.test()
@@ -511,7 +587,7 @@ async def kernel_m6_panic_reports_uart_and_bram_on_stack_guard_corruption(dut):
     panic_task = cocotb.start_soon(_capture_uart_lines(dut, 1))
 
     top_guard_addr = STACK_GUARD_BOTTOM + STACK_GUARD_SIZE - 8
-    bench.responder.mem.data[top_guard_addr] ^= 0x01
+    bench.ddr.xor_byte(top_guard_addr, 0x01)
 
     panic_line = (await with_timeout(panic_task, 15_000_000, "ns")).decode("ascii")
     match = re.fullmatch(

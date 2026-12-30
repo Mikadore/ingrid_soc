@@ -4,10 +4,12 @@
 
 use std::fs::File;
 use std::io;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::ptr;
+use std::sync::Arc;
 
-use crate::mmio::io_barrier;
+use crate::mmio::{io_barrier, MappingBacking, Mmio};
 
 #[derive(Debug, Clone)]
 pub struct DevMem {
@@ -34,6 +36,67 @@ impl DevMem {
             .read(read)
             .write(write)
             .open(&self.path)
+    }
+
+    fn open_sync(&self, read: bool, write: bool) -> Result<File, io::Error> {
+        File::options()
+            .read(read)
+            .write(write)
+            .custom_flags(libc::O_SYNC)
+            .open(&self.path)
+    }
+
+    /// Maps a page-aligned multi-page physical region via `/dev/mem` opened
+    /// with `O_SYNC` (non-cached on ARMv7 Linux) and returns a shared-lifetime
+    /// [`Mmio`] view carrying explicit `io_barrier()` (`dmb sy` on ARM/ARM64)
+    /// ordering on every access.
+    pub fn map_region(&self, physical_base: u64, length: usize) -> Result<Mmio, io::Error> {
+        if length == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "physical mapping length must be positive",
+            ));
+        }
+        let page_size = Self::page_size();
+        if physical_base % (page_size as u64) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "physical base 0x{physical_base:x} is not aligned to host page size {page_size}"
+                ),
+            ));
+        }
+        let map_len = length
+            .checked_add(page_size - 1)
+            .map(|n| (n / page_size) * page_size)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "mapping length overflow")
+            })?;
+        let offset = libc::off_t::try_from(physical_base).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("physical base 0x{physical_base:x} exceeds off_t range"),
+            )
+        })?;
+
+        let file = self.open_sync(true, true)?;
+        let mapping = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                map_len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                offset,
+            )
+        };
+        if mapping == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        let base = mapping as *mut u8;
+        let backing = Arc::new(MappingBacking::new(file, base, map_len));
+        io_barrier();
+        Ok(unsafe { Mmio::from_backed(base, length, backing) })
     }
 
     fn map_page(&self, address: u64, read_only: bool) -> Result<(File, *mut u8, usize), io::Error> {

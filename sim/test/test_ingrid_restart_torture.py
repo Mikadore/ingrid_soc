@@ -54,6 +54,11 @@ MBOX_WORD = {name: off >> 3 for name, off in MBOX_REG.items()}
 MBOX_BASE = _PM.mailbox_core_base
 UART_BASE = _PM.uart_core_base
 CLINT_BASE = _PM.clint_core_base
+CACHE_CTRL_REG = {r.name: r.offset for r in _PM.cache_ctrl_regs}
+DDR_CORE_BASE = _PM.ddr_core.base
+DDR_SIZE = _PM.ddr_core.size
+DDR_F2SDRAM_WORD_BASE = _PM.ddr_f2sdram_word_base
+DDR_F2SDRAM_WORD_COUNT = DDR_SIZE // 32
 PAYLOAD_BASE = _PM.payload.base
 HANDOFF_BASE = _PM.handoff.base
 RESULT_BASE = _PM.result.base
@@ -97,9 +102,9 @@ RST_LIVE_SHIFT, RST_LIVE_MASK = _bu_field("RESTART_STATUS", "LIVE_STAGE")
 DRAIN_STAGE = _bu_enum("DRAIN_STAGE")
 FSM_STATE = _bu_enum("FSM_STATE")
 
-# Scratch and canary addresses inside reserved/payload BRAM (0x4000..0x1FFFF).
+# Scratch and canary addresses inside reserved 32 KiB BRAM (0x4000..0x7FFF).
 SCRATCH_BASE = 0x6000
-CANARY_ADDRS = (0x7F00, 0x7F40, 0x7F80, 0x7FC0, 0x1FF00, 0x1FF80)
+CANARY_ADDRS = (0x7D00, 0x7D40, 0x7D80, 0x7DC0, 0x7F00, 0x7F80)
 CANARY_VALUES = (
     0xCAFE_BABE_1111_0001,
     0xDEAD_BEEF_2222_0002,
@@ -117,11 +122,48 @@ def _int(value) -> int:
         return 0
 
 
-def _gray_to_bin3(g: int) -> int:
-    b2 = (g >> 2) & 1
+def _gray_to_bin4(g: int) -> int:
+    b3 = (g >> 3) & 1
+    b2 = b3 ^ ((g >> 2) & 1)
     b1 = b2 ^ ((g >> 1) & 1)
     b0 = b1 ^ (g & 1)
-    return (b2 << 2) | (b1 << 1) | b0
+    return (b3 << 3) | (b2 << 2) | (b1 << 1) | b0
+
+
+class SparseDdr256:
+    """Sparse 64 MiB 256-bit DDR model for avm_ddr in ingrid_restart_qsys_sim."""
+
+    def __init__(self) -> None:
+        self.lines: dict[int, bytearray] = {}
+
+    def load(self, core_addr: int, blob: bytes) -> None:
+        offset = core_addr - DDR_CORE_BASE
+        assert 0 <= offset and offset + len(blob) <= DDR_SIZE
+        pos = 0
+        while pos < len(blob):
+            line_off = (offset + pos) & ~0x1F
+            in_line = (offset + pos) & 0x1F
+            chunk = min(32 - in_line, len(blob) - pos)
+            buf = self.lines.setdefault(line_off, bytearray(32))
+            buf[in_line:in_line + chunk] = blob[pos:pos + chunk]
+            pos += chunk
+
+    def read_line(self, word_addr: int) -> int:
+        assert DDR_F2SDRAM_WORD_BASE <= word_addr < DDR_F2SDRAM_WORD_BASE + DDR_F2SDRAM_WORD_COUNT, (
+            f"avm_ddr read outside carveout: {word_addr:#x}"
+        )
+        buf = self.lines.get((word_addr - DDR_F2SDRAM_WORD_BASE) << 5)
+        return 0 if buf is None else int.from_bytes(buf, "little")
+
+    def write_line(self, word_addr: int, data: int, be: int) -> None:
+        assert DDR_F2SDRAM_WORD_BASE <= word_addr < DDR_F2SDRAM_WORD_BASE + DDR_F2SDRAM_WORD_COUNT, (
+            f"avm_ddr write outside carveout: {word_addr:#x}"
+        )
+        buf = self.lines.setdefault((word_addr - DDR_F2SDRAM_WORD_BASE) << 5, bytearray(32))
+        raw = data.to_bytes(32, "little")
+        for idx in range(32):
+            if (be >> idx) & 1:
+                buf[idx] = raw[idx]
 
 
 # ---------------------------------------------------------------------------
@@ -315,6 +357,10 @@ class RealInterconnectBench:
         self._tasks.append(cocotb.start_soon(_clock_loop(dut.clk_core, core_hi_ns, core_lo_ns, core_offset_ns)))
 
         # Continuous scoreboard & monitor state.
+        self.ddr = SparseDdr256()
+        self.fault_ddr_waitreq = False
+        self.fault_ddr_hold_rdv = False
+        self.ddr_stability_checks = 0
         self.bram_pending: deque[tuple[int, int, int]] = deque()
         self.mbox_pending: deque[tuple[int, int, int]] = deque()
         self.bram_writes_accepted = 0
@@ -341,22 +387,32 @@ class RealInterconnectBench:
         d.mbox_write.value = 0
         d.mbox_writedata.value = 0
         d.mbox_byteenable.value = 0xF
+        d.cache_address.value = 0
+        d.cache_read.value = 0
+        d.cache_write.value = 0
+        d.cache_writedata.value = 0
+        d.cache_byteenable.value = 0xF
         d.bram_s1_address.value = 0
         d.bram_s1_read.value = 0
         d.bram_s1_write.value = 0
         d.bram_s1_writedata.value = 0
         d.bram_s1_byteenable.value = 0xF
+        d.avm_ddr_waitrequest.value = 0
+        d.avm_ddr_readdata.value = 0
+        d.avm_ddr_readdatavalid.value = 0
         d.uart_rx.value = 1
         d.fault_avm_waitreq.value = 0
         d.fault_avm_hold_rdv.value = 0
         d.fault_uart_waitreq.value = 0
         d.fault_clint_waitreq.value = 0
+        d.fault_cache_ctrl_waitreq.value = 0
         d.dbg_addr.value = 0
 
     def start_monitors(self):
         self._monitors_armed = True
         self._tasks.append(cocotb.start_soon(self._core_monitor()))
         self._tasks.append(cocotb.start_soon(self._hps_monitor()))
+        self._tasks.append(cocotb.start_soon(self._ddr_responder()))
 
     def stop(self):
         cocotb.log.info(
@@ -443,12 +499,68 @@ class RealInterconnectBench:
 
             # Record accepted posted writes crossing to clk_hps.
             if wr and not waitreq:
-                if 0 <= addr < _PM.ram.size:
-                    self.bram_pending.append(((addr >> 3) & 0x3FFF, wdata, be))
+                if 0 <= addr < _PM.bram.size:
+                    self.bram_pending.append(((addr >> 3) & 0xFFF, wdata, be))
                     self.bram_writes_accepted += 1
                 elif MBOX_BASE <= addr < MBOX_BASE + _PM.mailbox_core_span:
                     self.mbox_pending.append(((addr >> 3) & 0x1F, wdata, be))
                     self.mbox_writes_accepted += 1
+
+    async def _ddr_responder(self):
+        """256-bit WORDS-addressed DDR slave responder + stability monitor on clk_core."""
+        d = self.dut
+        stalled_cmd = None
+        pending_reads: deque[int] = deque()
+        while True:
+            await Timer(1, unit="ns")
+            if _int(d.base_reset.value) == 1:
+                stalled_cmd = None
+                pending_reads.clear()
+                d.avm_ddr_waitrequest.value = 0
+                d.avm_ddr_readdatavalid.value = 0
+                d.avm_ddr_readdata.value = 0
+                await RisingEdge(d.clk_core)
+                continue
+
+            rd = _int(d.avm_ddr_read.value)
+            wr = _int(d.avm_ddr_write.value)
+            addr = _int(d.avm_ddr_address.value)
+            burst = _int(d.avm_ddr_burstcount.value)
+            wdata = _int(d.avm_ddr_writedata.value)
+            be = _int(d.avm_ddr_byteenable.value)
+            assert not (rd and wr), "avm_ddr read & write asserted together"
+
+            rdv_out = 0
+            rdata_out = 0
+            if pending_reads and not self.fault_ddr_hold_rdv:
+                rdata_out = pending_reads.popleft()
+                rdv_out = 1
+
+            if rd or wr:
+                assert burst == 1, f"avm_ddr_burstcount={burst} != 1"
+                sig = (rd, wr, addr, burst, wdata, be)
+                if stalled_cmd is not None:
+                    assert sig == stalled_cmd, (
+                        f"avm_ddr stability violation: prev={stalled_cmd} now={sig}"
+                    )
+                    self.ddr_stability_checks += 1
+                if self.fault_ddr_waitreq:
+                    d.avm_ddr_waitrequest.value = 1
+                    stalled_cmd = sig
+                else:
+                    d.avm_ddr_waitrequest.value = 0
+                    stalled_cmd = None
+                    if wr:
+                        self.ddr.write_line(addr, wdata, be)
+                    else:
+                        pending_reads.append(self.ddr.read_line(addr))
+            else:
+                assert stalled_cmd is None, "stalled avm_ddr command dropped before acceptance"
+                d.avm_ddr_waitrequest.value = 0
+
+            d.avm_ddr_readdatavalid.value = rdv_out
+            d.avm_ddr_readdata.value = rdata_out
+            await RisingEdge(d.clk_core)
 
     async def _hps_monitor(self):
         """Destination-side (clk_hps) write-commit & reset-ordering scoreboard."""
@@ -578,6 +690,18 @@ class RealInterconnectBench:
         hi = await self.mbox_read32(off + 4)
         return (hi << 32) | lo
 
+    async def cache_read32(self, offset: int) -> int:
+        d = self.dut
+        d.cache_address.value = offset
+        d.cache_read.value = 1
+        d.cache_write.value = 0
+        await Timer(1, unit="ns")
+        await RisingEdge(d.clk_hps)
+        await Timer(1, unit="ns")
+        val = _int(d.cache_readdata.value)
+        d.cache_read.value = 0
+        return val
+
     async def bram_write32(self, addr: int, value: int, be: int = 0xF):
         d = self.dut
         d.bram_s1_address.value = addr
@@ -663,6 +787,7 @@ class RealInterconnectBench:
                 assert _int(self.dut.reset_ack.value) == 0, "DONE set while reset_ack=1"
                 assert _int(self.dut.uart_soft_rst.value) == 0, "DONE set while uart_soft_rst=1"
                 assert _int(self.dut.clint_soft_rst.value) == 0, "DONE set while clint_soft_rst=1"
+                assert _int(self.dut.cache_ctrl_soft_rst.value) == 0, "DONE set while cache_ctrl_soft_rst=1"
                 epoch = await self.bu_read(BU_REG["RESTART_EPOCH"])
                 assert epoch == prev_epoch + 1, f"Epoch expected {prev_epoch + 1}, got {epoch}"
                 self.restarts_completed += 1
@@ -981,7 +1106,7 @@ async def test_stalled_target_timeout_all_fault_stages_and_recovery(dut):
         await bench.bu_write(BU_REG["RESTART_CTRL"], RCTRL_REQ | RCTRL_AUTO_RESUME)
         for _ in range(200):
             await RisingEdge(dut.clk_core)
-            if _gray_to_bin3(_int(dut.drain_stage_gray.value)) == DRAIN_STAGE["BARRIER_BRAM"]:
+            if _gray_to_bin4(_int(dut.drain_stage_gray.value)) == DRAIN_STAGE["BARRIER_BRAM"]:
                 dut.fault_avm_hold_rdv.value = 1
                 break
         await verify_timeout_and_recover(
@@ -994,7 +1119,7 @@ async def test_stalled_target_timeout_all_fault_stages_and_recovery(dut):
         await bench.bu_write(BU_REG["RESTART_CTRL"], RCTRL_REQ | RCTRL_AUTO_RESUME)
         for _ in range(200):
             await RisingEdge(dut.clk_core)
-            if _gray_to_bin3(_int(dut.drain_stage_gray.value)) == DRAIN_STAGE["BARRIER_MBOX"]:
+            if _gray_to_bin4(_int(dut.drain_stage_gray.value)) == DRAIN_STAGE["BARRIER_MBOX"]:
                 dut.fault_avm_hold_rdv.value = 1
                 break
         await verify_timeout_and_recover(
@@ -1020,12 +1145,55 @@ async def test_stalled_target_timeout_all_fault_stages_and_recovery(dut):
             lambda: setattr(dut.fault_clint_waitreq, "value", 0),
         )
 
+        # 8. FAULT_STAGE = BARRIER_CACHE_CTRL (7): stall real CACHE_CTRL s0 port!
+        epoch = await bench.restart_and_wait(auto_resume=False)
+        dut.fault_cache_ctrl_waitreq.value = 1
+        await bench.bu_write(BU_REG["RESTART_CTRL"], RCTRL_REQ | RCTRL_AUTO_RESUME)
+        await verify_timeout_and_recover(
+            DRAIN_STAGE["BARRIER_CACHE_CTRL"],
+            lambda: setattr(dut.fault_cache_ctrl_waitreq, "value", 0),
+        )
+
+        # 9. FAULT_STAGE = DRAIN_DDR (8): dirty a DDR bank, then stall avm_ddr barrier read!
+        # Tiny BRAM program: write 1 word to DDR 0x8000_2000 (bank 2), then park in WFI.
+        ddr_dirty_prog = _pack_insns([
+            _addi(1, 0, 1),                      # x1 = 1
+            (31 << 20) | (1 << 15) | (1 << 12) | (1 << 7) | 0x13,  # slli x1, x1, 31 -> 0x8000_0000
+            _lui(2, 0x2),                        # x2 = 0x2000 (bank 2)
+            _add(1, 1, 2),                       # x1 = 0x8000_2000
+            _addi(3, 0, 0x42),                   # x3 = 0x42
+            _sd(3, 1, 0),                        # sd x3, 0(x1) -> dirties bank 2!
+            WFI_INSN,
+            _jal(0, -4),
+        ])
+        epoch = await bench.restart_and_wait(auto_resume=False)
+        await bench.load_bram_bytes(0x0000, ddr_dirty_prog)
+        await bench.release_core()
+        for _ in range(200):
+            if _int(dut.dirty_bank_mask.value) == (1 << 2):
+                break
+            await bench.core_step(1)
+        assert _int(dut.dirty_bank_mask.value) == (1 << 2), (
+            f"expected bank 2 dirty, got {_int(dut.dirty_bank_mask.value):#x}"
+        )
+        bench.fault_ddr_waitreq = True
+        await bench.bu_write(BU_REG["RESTART_CTRL"], RCTRL_REQ | RCTRL_AUTO_RESUME)
+        await verify_timeout_and_recover(
+            DRAIN_STAGE["DRAIN_DDR"],
+            lambda: setattr(bench, "fault_ddr_waitreq", False),
+        )
+        assert _int(dut.dirty_bank_mask.value) == 0
+        assert bench.ddr_stability_checks > 0
+
         await bench.verify_canaries()
     finally:
         dut.fault_avm_waitreq.value = 0
         dut.fault_avm_hold_rdv.value = 0
         dut.fault_uart_waitreq.value = 0
         dut.fault_clint_waitreq.value = 0
+        dut.fault_cache_ctrl_waitreq.value = 0
+        bench.fault_ddr_waitreq = False
+        bench.fault_ddr_hold_rdv = False
         bench.stop()
 
 
@@ -1045,7 +1213,7 @@ async def test_real_firmware_multi_run_with_hps_hammering(dut):
     try:
         await bench.hard_reset()
         await bench.load_bram_bytes(0x0000, boot_blob)
-        await bench.load_bram_bytes(PAYLOAD_BASE, payload_blob)
+        bench.ddr.load(PAYLOAD_BASE, payload_blob)
         await bench.write_canaries()
         await bench.release_core()
 
@@ -1107,6 +1275,10 @@ async def test_real_firmware_multi_run_with_hps_hammering(dut):
                     id_lo = await bench.mbox_read32(MBOX_REG["ID"])
                     assert id_lo == (_PM.mailbox_id & 0xFFFF_FFFF), (
                         f"Mailbox ID corrupted during restart: {id_lo:#x}"
+                    )
+                    cache_id_lo = await bench.cache_read32(CACHE_CTRL_REG["ID"])
+                    assert cache_id_lo == (_PM.cache_ctrl_id & 0xFFFF_FFFF), (
+                        f"Cache-ctrl ID corrupted during restart: {cache_id_lo:#x}"
                     )
                     await bench.mbox_write32(MBOX_REG["ENTRY_PC"], 0xDEAD_BEEF)
                     await bench.bram_read32(CANARY_ADDRS[0])

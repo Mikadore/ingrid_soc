@@ -1,5 +1,19 @@
 # 18 — M-mode trap/interrupt MVP: interface and verification contract
 
+> [!NOTE]
+> **Current CSR & privilege extensions:** This document preserves the initial
+> M-mode trap/interrupt MVP contract. The active core (`src/csr.spade`,
+> `src/pmp.spade`, `src/main.spade`) now extends it with **M/U privilege
+> modes**, **8-entry PMP** (`0x3A0` `pmpcfg0`, `0x3B0`–`0x3B7` `pmpaddr0..7`),
+> **`0x301` `misa`** (`0x8000_0000_0010_1100` = RV64 + I + M + U, MRW with
+> writes legally ignored), **Machine Information CSRs** (`0xF11`
+> `mvendorid = 0`, `0xF12` `marchid = 0`, `0xF13` `mimpid = 0x0000_0000_0001_0000`,
+> `0xF14` `mhartid = 0`, `0xF15` `mconfigptr = 0`, all MRO), and RISC-V
+> **read-only CSR write-trap enforcement** (`csr[11:10] == 2'b11 &&
+> write_enabled` → Illegal Instruction cause 2). For the authoritative current
+> CSR/privilege/PMP contract, see
+> [Machine/User CSR Unit, Exceptions, PMP, and Interrupts](../../core-overview/csr-and-traps.md).
+
 Status: **implementation contract, written before coding**. This document is
 the single agreed contract for the exploratory single-hart RV64I M-mode
 trap/interrupt MVP in the Spade core. It deliberately does **not** claim full

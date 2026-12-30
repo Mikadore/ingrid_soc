@@ -19,7 +19,7 @@ The types **do not** model every Avalon-MM configuration. Burst signals, respons
 ### Directions and reversed view
 
 - `AvalonMasterMM` is the master-facing bundle. From an endpoint receiving it (`ingrid_spade_memory`, the core wrapper seam, and the standalone adapter test top), `waitrequest`, `readdata`, and `readdatavalid` are inputs, while `address`, `read`, `write`, `writedata`, and `byteenable` are inverted outputs.
-- `AvalonSlaveMM` is the reversed view `inv AvalonMasterMM`. From a slave endpoint receiving it (`UART`, `CLINT`), `address`, `read`, `write`, `writedata`, and `byteenable` are inputs, while `waitrequest`, `readdata`, and `readdatavalid` are inverted outputs. The pinned compiler supports this alias cleanly; UART and CLINT construct the reversed bundle locally from their flat exported ports. Those generated HDL ports remain unchanged, including `s_*` names, widths, and directions.
+- `AvalonSlaveMM` is the reversed view `inv AvalonMasterMM`. From a slave endpoint receiving it (`UART`, `CLINT`, and the core-facing port of `ingrid_cache_seam`), `address`, `read`, `write`, `writedata`, and `byteenable` are inputs, while `waitrequest`, `readdata`, and `readdatavalid` are inverted outputs. The pinned compiler supports this alias cleanly; UART, CLINT, and `ingrid_cache_seam` construct their reversed/master bundles locally from their flat exported ports (`AvalonSlaveMM<64, 26>` and `AvalonMasterMM<256, 26>` for `ingrid_cache_seam`; see [DDR3 & Cache Seam](../features/ddr3-and-cache-seam.md)). Those generated HDL ports remain unchanged, including `s_*` / `core_*` / `ddr_*` names, widths, and directions.
 
 ### Width and byte-lane relationship
 
@@ -105,35 +105,31 @@ ever asserts `avm_read` or `avm_write`** and no slave side effect can occur:
 | Condition | Where Checked | Bus Command Emitted? | Resulting Core Trap |
 |---|---|---|---|
 | PMP-denied fetch (full 4-byte span, current privilege) | `src/main.spade` (`FetchRequest`) + `src/pmp.spade` matcher | **No** — `fetch_allowed = false`; adapter stays `Idle` | Cause `1` (Instruction access fault), `mepc = pc`, `mtval = pc` |
-| PMP-denied load/store (full 1/2/4/8-byte span, current privilege) | `src/main.spade` (`Compute`) + `src/pmp.spade` matcher | **No** — never enters `DataRequest`; `avm_read = false`, `avm_write = false` | Cause `5` (Load access fault) or `7` (Store access fault), `mtval = alu.result` |
-| Effective data address `alu.result >> 32 != 0` (PMP-allowed) | `src/main.spade` (`DataRequest`) | **No** — `data_req` stays `None`; adapter stays `Idle` | Cause `5` (Load access fault) or `7` (Store access fault), `mtval = alu.result` |
-| In-range, PMP-allowed data address violates natural alignment (or `MemoryOp::None`) | `src/memory_unit.spade` (`Issue`) | **No** — `avm_read = false`, `avm_write = false`; adapter enters `Respond` with `fault = true` | Core consumes local fault in `DataResponse` → Cause `4` (Load misaligned) or `6` (Store misaligned), `mtval = alu.result` |
-| Fetch PC `pc >> 32 != 0` or `(pc & 3) != 0` | `src/main.spade` (`FetchRequest`) | **No** — `fetch_allowed = false` | Cause `0` (misaligned) or `1` (access fault), `mtval = pc` |
+| PMP-denied load/store/atomic (full 1/2/4/8-byte span, current privilege) | `src/main.spade` (`DataRequest`) + shared `src/pmp.spade` matcher on registered `data_addr_r` | **No** — `avm_read = false`, `avm_write = false` | Cause `5` (Load/`LR` access fault) or `7` (Store/`SC`/`AMO` access fault), `tval = data_addr_r` |
+| Peripheral MMIO / unmapped atomic (`!amo_allowed`) | `src/main.spade` (`DataRequest`) via wrapper `amo_allowed` | **No** — `avm_read = false`, `avm_write = false` | Cause `5` (`LR`) or `7` (`SC`/`AMO`), `tval = data_addr_r` |
+| Effective data address `data_addr_r >> 32 != 0` (PMP-allowed) | `src/main.spade` (`DataRequest`) | **No** — `data_req` stays `None`; adapter stays `Idle` | Cause `5` (Load/`LR` access fault) or `7` (Store/`SC`/`AMO` access fault), `tval = data_addr_r` |
+| In-range, PMP-allowed data address violates natural alignment (or `MemoryOp::None`) | `src/memory_unit.spade` (`Issue`) / `DataRequest` | **No** — `avm_read = false`, `avm_write = false`; adapter enters `Respond` with `fault = true` | Cause `4` (Load/`LR` misaligned) or `6` (Store/`SC`/`AMO` misaligned), `tval = data_addr_r` |
+| Fetch PC `pc >> 32 != 0` or `(pc & 1) != 0` (IALIGN=16) | `src/main.spade` (`FetchRequest`) | **No** — `fetch_allowed = false` | Cause `0` (misaligned) or `1` (access fault), `tval = pc` (or `pc + 2` for Beat-2 32-bit straddle fault) |
 | Defensive adapter fetch fault (`FetchResponse.fault`) | `src/memory_unit.spade` (`Issue`) → `FetchResponse` | **No** | Consumed in `FetchResponse` → Cause `1`, `mepc = pc`, `mtval = pc` |
 
 ### PMP Gating Contract
 
-The core checks PMP in `FetchRequest` (fetch) and `Compute` (load/store) before
-the memory adapter receives a request. The matcher in `src/pmp.spade` supports
-`OFF`, `TOR`, `NA4`, and `NAPOT` with lowest-number-entry priority, M-mode
-default allow / U-mode default deny, unlocked M-mode bypass, locked-entry M/X/R/W
-enforcement, and full multi-byte span checks across 4-byte PMP granules. The
-pinned memory adapter itself remains privilege-agnostic; it simply never sees a
-PMP-denied request, so accepted Avalon commands are exactly the PMP-allowed
-transfers. PMP constrains only this core Avalon-MM master, not the HPS's
-separate Avalon-MM path into shared BRAM or HPS peripherals.
-
-Exception priority is deterministic: at a `FetchRequest` boundary an eligible
-interrupt beats fetch misalignment/PMP faults; `Compute` resolves `pc+4`
-sequential faults before a load/store PMP access fault; a PMP-denied load/store
-raises cause 5/7 with `mtval = address` before `DataRequest` even if also
-misaligned or out of range, whereas PMP-allowed out-of-range traps in
-`DataRequest` (5/7) and PMP-allowed misaligned in-range traps in `DataResponse`
-(4/6). Full detail is in [Machine/User CSR Unit, Exceptions, PMP, and
-Interrupts](./csr-and-traps.md).
+The core checks PMP in `FetchRequest` (fetch, including Beat-2 `pc + 2`
+straddles for 32-bit instructions at `pc % 4 == 2`) and **`DataRequest`**
+(loads, stores, and atomics on registered `data_addr_r`) before the memory
+adapter receives a request. A single shared 30-bit matcher in `src/pmp.spade`
+supports `OFF`, `TOR`, `NA4`, and `NAPOT` with lowest-number-entry priority,
+M-mode default allow / S-mode and U-mode default deny (`!is_m_mode`), unlocked
+M-mode bypass, locked-entry M/X/R/W enforcement, and full multi-byte span
+checks across 4-byte PMP granules. The pinned memory adapter itself remains
+privilege-agnostic; it simply never sees a PMP-denied or `!amo_allowed`
+request, so accepted Avalon commands are strictly allowed transfers. PMP
+constrains only this core Avalon-MM master (not HPS accesses) and does not
+isolate S-mode from U-mode. Full detail is in
+[Machine/Supervisor/User CSR Unit, Exceptions, PMP, and Interrupts](./csr-and-traps.md).
 
 > [!WARNING]
-> **No Avalon bus-error detection:** `AvalonMasterMM` does not include an Avalon `response` (error/decode-error) input. Accessing an unmapped 32-bit physical address (for instance, an unmapped hole above `0x0002_02FF`) will not trap inside the core; behavior is governed by the Platform Designer interconnect.
+> **No Avalon bus-error detection inside the core:** `AvalonMasterMM` does not include an Avalon `response` (error/decode-error) input, so accessing an unmapped 32-bit physical address (outside BRAM `0x0..0x7FFF`, core MMIO `0x20000..0x203FF`, and DDR `0x8000_0000..0x83FF_FFFF`) does not raise a RISC-V synchronous trap. Instead, `ingrid_spade_core_wrapper` intercepts every unmapped 32-bit access locally before `mm_interconnect_0` and `avm_ddr`: reads return `0`, writes are dropped with zero bus traffic, and sticky `CACHE_CTRL.STATUS.ERR_UNMAPPED` is latched. Nonzero upper-32-bit addresses (`addr >> 32 != 0`) trap pre-bus inside `src/main.spade` (causes 1/5/7).
 
 ---
 

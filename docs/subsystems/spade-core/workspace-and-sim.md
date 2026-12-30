@@ -1,24 +1,28 @@
 # Spade workspace and simulation path
 
 The repository root is the Swim project. `ingrid_spade_core` is a sequential
-RV64IM M-mode core connecting fetch, decoder, register file, registered ALU,
+RV64IM M/U-mode core connecting fetch, decoder, register file, registered ALU,
 RV64M multiplier/divider (`src/multiplier.spade`, `src/divider.spade`),
-machine CSR block (`src/csr.spade`), and the Avalon memory adapter
-(`src/memory_unit.spade`), alongside core-domain peripherals `src/uart.spade`
-and `src/clint.spade`. The shared Avalon-MM signal bundles and helpers for
+machine/PMP CSR block (`src/csr.spade`, `src/pmp.spade`), and the Avalon memory
+adapter (`src/memory_unit.spade`), alongside core-domain peripherals
+`src/uart.spade`, `src/clint.spade`, and the DDR3 cache seam
+`src/cache_seam.spade`. The shared Avalon-MM signal bundles and helpers for
 Ingrid's current single-beat, byte-enabled, explicit-`readdatavalid`,
 `waitrequestAllowance = 0` traffic subset live in `src/avalon_mm.spade`; the
-memory adapter, core, UART, CLINT, and adapter test top all use it without
-changing their exported flat HDL ports. It implements the unprivileged RV64I
-base integer set, all 13 RV64M multiply/divide instructions ([RV64M](rv64m-extension.md)),
-genuine `WFI` ([HPS Boot Handoff](../../features/hps-boot-handoff.md)), and
-the single-hart M-mode trap/interrupt MVP specified in
-[M-mode Traps](m-mode-traps.md): eight machine CSRs, the six Zicsr operations,
-MRET, the documented synchronous trap causes, and the three level-sensitive
-interrupt inputs (`irq_external`, `irq_software`, `irq_timer`). It does not
-implement S/U modes, delegation, VM, PMP, caches, Linux, A/F/D/C extensions,
-or `FENCE.I`. After reset the core begins in M-mode fetching at byte address
-zero. For a visual guided walkthrough of the core and its modules, see
+memory adapter, core, UART, CLINT, cache seam, and adapter test top all use it
+without changing their exported flat HDL ports. It implements the unprivileged
+RV64I base integer set, all 13 RV64M multiply/divide instructions
+([RV64M](rv64m-extension.md)), genuine `WFI`
+([HPS Boot Handoff](../../features/hps-boot-handoff.md)), Machine and User
+privilege modes with 8-entry PMP (`pmpcfg0`/`pmpaddr0..7`), and 23 M-mode CSRs
+(trap/interrupt CSRs, `misa`, `0xF11`–`0xF15` MRO Machine Information CSRs with
+`csr[11:10] == 2'b11` read-only write-trap enforcement, plus PMP CSRs), the six
+Zicsr operations, `MRET`, the documented synchronous trap causes, and the three
+level-sensitive interrupt inputs (`irq_external`, `irq_software`, `irq_timer`).
+It does not implement S-mode, delegation, virtual memory, caches (pass-through
+seam only), Linux, A/F/D/C extensions, or `FENCE.I`. After reset the core
+begins in M-mode fetching at byte address zero. For a visual guided walkthrough
+of the core and its modules, see
 [Ingrid Core Overview](../../core-overview/index.md).
 
 ## M-mode execution-environment contract
@@ -44,11 +48,18 @@ usable in every state.
   MSI > MTI, gated by `mstatus.MIE` and the matching `mie` bit. CDC belongs
   outside the core. Synchronous exceptions from the current instruction win
   over a pending interrupt; no transaction is abandoned mid-flight.
-- CSRs: `mstatus` (MPP fixed M, MIE/MPIE only), `mie` (bits 3/7/11), `mtvec`
-  (direct/vectored with mode 2/3 coerced to direct), `mscratch`, `mepc`,
-  `mcause`, `mtval`, and read-only live `mip` (bits 3/7/11). Any other CSR
-  address/op is an illegal-instruction trap. `mret` restores `MIE=MPIE`,
-  sets `MPIE=1`, and resumes from `mepc` after validating its target.
+- CSRs: `mstatus` (`MPP` M/U WARL, `MIE`/`MPIE`), `misa` (`0x301` =
+  `0x8000_0000_0010_1100`, MRW with writes ignored), `mie` (bits 3/7/11),
+  `mtvec` (direct/vectored with mode 2/3 coerced to direct), `mscratch`,
+  `mepc`, `mcause`, `mtval`, read-only live `mip` (bits 3/7/11), MRO Machine
+  Information CSRs (`0xF11` `mvendorid = 0`, `0xF12` `marchid = 0`, `0xF13`
+  `mimpid = 0x0000_0000_0001_0000`, `0xF14` `mhartid = 0`, `0xF15`
+  `mconfigptr = 0`), and `pmpcfg0`/`pmpaddr0..7` (8 entries). Any unsupported
+  CSR address/op, U-mode access to an M-mode CSR, or write attempt to a
+  read-only CSR (`csr[11:10] == 2'b11 && write_enabled`) traps as Illegal
+  Instruction (cause 2). `mret` restores privilege from `MPP` and `MIE=MPIE`,
+  sets `MPIE=1` and `MPP=U`, and resumes from `mepc` after validating its
+  target. See [CSR & Traps](../../core-overview/csr-and-traps.md).
 - Completion for simulation/tests uses the accepted-store mailbox convention
   in docs/18 §9 (default `sd x0, 0x7F0(x0)` for directed tests; `0x27F0` in
   the QEMU differential ELF data segment); EBREAK/ECALL are never treated as
@@ -115,29 +126,45 @@ remain separate endpoint/interconnect contracts.
 
 ### GHRD integration
 
-The DE10-Nano GHRD baseline instantiates the shell through a Platform Designer
-wrapper (`platform/ghrd/ip/ingrid_spade_core/`). The component metadata exposes
-`clk`, active-high `reset`, the `avm` Avalon-MM master, the `status` conduit
+The DE10-Nano GHRD baseline instantiates the shell and its embedded Spade
+cache seam (`src/cache_seam.spade`, `ingrid_cache_seam`) through a Platform
+Designer wrapper (`platform/ghrd/ip/ingrid_spade_core/`). The component
+metadata exposes `clk`, active-high `reset`, the `avm` 64-bit low-bus Avalon-MM
+master, the `avm_ddr` 256-bit WORDS DDR3 Avalon-MM master, the `status` conduit
 (halt, reason, PC, core-released, `drain_ack`, `reset_ack`, and registered
-Gray-coded `drain_stage_gray[2:0]`), the `control` conduit (`core_release`,
-`restart_req`, `reset_phase_go`), point-to-point `uart_soft_reset` and
-`clint_soft_reset` conduits (both driven from registered `periph_soft_rst` to
-satisfy QSys 1-to-1 conduit rules), the `debug` conduit described above, a
+Gray-coded `drain_stage_gray[3:0]`), the `control` conduit (`core_release`,
+`restart_req`, `reset_phase_go`), the `maint` conduit to `ingrid_cache_ctrl`
+(`drain_req`/`inval_req`/`drain_done`/`inval_done`/`busy`/`err_protocol`/`err_unmapped`),
+point-to-point `uart_soft_reset`, `clint_soft_reset`, and
+`cache_ctrl_soft_reset` conduits (all driven from registered `periph_soft_rst`
+to satisfy QSys 1-to-1 conduit rules), the `debug` conduit described above, a
 2-bit `irq_external` interrupt receiver vector, and separate `irq_software` /
 `irq_timer` conduits. The wrapper reduces `irq_external` to the core's scalar
 input and wires `irq_software` and `irq_timer` from `ingrid_clint`. In the
-saved system the master connects to `onchip_memory2_0.s2` (64-bit data port of
-the dual-port 128 KiB on-chip RAM), `ingrid_mailbox.s0` at `0x20000`,
-`ingrid_uart.s0` at `0x20100`, and `ingrid_clint.s0` at `0x20200`. The shell,
-UART, and CLINT run on `core_pll.outclk0` (50 MHz default from
-`PlatformMapConfig.core_clock_hz` in `build.py`), while the mailbox and shared
-RAM run on 50 MHz `clk_0`; Platform Designer generates handshake Avalon clock
-crossings for the core's command and response paths to RAM and mailbox, and a
-single `clk_0`→`core_pll` IRQ clock crosser for the mailbox's core-facing
-interrupt. `ingrid_mailbox.irq_hps` connects directly to `hps_0.f2h_irq0[3]`
-(GIC SPI `43`, active-high level `4`). Firmware identifies external IRQ sources
-from the mailbox and UART registers and services all pending sources; see
-[docs/23-uart.md](../../features/fabric-uart.md) and
+saved system:
+
+- `avm` connects to `onchip_memory2_0.s2` (64-bit data port of the dual-port
+  **32 KiB** on-chip BRAM at `0x0000_0000..0x0000_7FFF`), `ingrid_mailbox.s0`
+  at `0x20000`, `ingrid_uart.s0` at `0x20100`, `ingrid_clint.s0` at `0x20200`,
+  and `ingrid_cache_ctrl.s0` at `0x20300`.
+- `avm_ddr` connects directly 1:1 to `hps_0.f2h_sdram0_data` (256-bit WORDS,
+  `f2h_sdram0_clock = core_pll.outclk0`, `avm_ddr_burstcount = 1`), mapping
+  core `0x8000_0000..0x83FF_FFFF` to HPS physical `0x3000_0000..0x33FF_FFFF`
+  (64 MiB) via `{6'b001100, seam_ddr_address[25:5]}`.
+- Any other 32-bit address is intercepted locally inside the wrapper before
+  reaching either bus (`ERR_UNMAPPED`, reads return `0`, writes ignored).
+
+The shell, `ingrid_cache_seam`, UART, CLINT, and `ingrid_cache_ctrl.s0` run on
+`core_pll.outclk0` (50 MHz default from `PlatformMapConfig.core_clock_hz` in
+`build.py`), while the mailbox, shared BRAM, and `ingrid_cache_ctrl.s1` run on
+50 MHz `clk_0`; Platform Designer generates handshake Avalon clock crossings
+for the core's command and response paths to BRAM and mailbox, and a single
+`clk_0`→`core_pll` IRQ clock crosser for the mailbox's core-facing interrupt.
+`ingrid_mailbox.irq_hps` connects directly to `hps_0.f2h_irq0[3]` (GIC SPI
+`43`, active-high level `4`). Firmware identifies external IRQ sources from the
+mailbox and UART registers and services all pending sources; see
+[DDR3 Main Memory & Cache Seam](../../features/ddr3-and-cache-seam.md),
+[docs/23-uart.md](../../features/fabric-uart.md), and
 [Platform Wrapper and Bus](../../core-overview/platform-wrapper-and-bus.md).
 
 The wrapper holds the core in synchronous reset while its 50 MHz
@@ -187,24 +214,28 @@ simulation/toolchain compatibility update has not been re-run on the board.
   (`sim/test/test_ghrd_clock_crosser_reset.py`) proved that resetting only one
   side corrupts toggle parity (re-presenting a pending token or injecting a
   phantom zero token). For repeatable **HPS-requested warm core restart**,
-  `mm_interconnect_0` and `onchip_memory2_0` are therefore **never** reset.
-  Instead, `ingrid_bringup` drives a synchronized quiesce handshake: the
-  wrapper stops forwarding new core commands while preserving Avalon command
-  stability (`waitrequest`), waits for any in-flight core read response, and
-  executes 4 sequential side-effect-free barrier reads (`BRAM 0x0`, `MBOX ID
-  0x20000`, `UART STATUS 0x20108`, `CLINT MSIP 0x20200`) to guarantee all
-  prior posted writes have committed across the clock crossings before
-  synchronously resetting the core, `ingrid_uart`, `ingrid_clint`, and
-  `ingrid_mailbox` (`soft_reset`). Only after reset completes does
-  `ingrid_bringup` either park the core in reset (`AUTO_RESUME=0`) or release
-  it to restart from PC `0x0000` (`AUTO_RESUME=1`). See
+  `mm_interconnect_0`, `onchip_memory2_0`, `ingrid_cache_seam`, and
+  `f2h_sdram0` are therefore **never** soft-reset. Instead, `ingrid_bringup`
+  drives a synchronized quiesce handshake: the wrapper stops forwarding new
+  core commands while preserving Avalon command stability (`waitrequest`),
+  waits for any in-flight core read response, executes **5 sequential
+  side-effect-free low-bus barrier reads** (`BRAM 0x0`, `MBOX ID 0x20000`,
+  `UART STATUS 0x20108`, `CLINT MSIP 0x20200`, `CACHE_CTRL ID 0x20300`) to
+  guarantee all prior posted writes have committed across the clock crossings,
+  drains any dirty DDR3 banks via `dirty_bank_mask[7:0]` + `seam.drain`, and
+  runs `seam.inval` before synchronously resetting the core, `ingrid_uart`,
+  `ingrid_clint`, `ingrid_mailbox`, and `ingrid_cache_ctrl` (`soft_reset`).
+  Only after reset completes does `ingrid_bringup` either park the core in
+  reset (`AUTO_RESUME=0`) or release it to restart from PC `0x0000`
+  (`AUTO_RESUME=1`). See
   [Platform Wrapper and Bus](../../core-overview/platform-wrapper-and-bus.md)
+  and [DDR3 Main Memory & Cache Seam](../../features/ddr3-and-cache-seam.md)
   for the full FSM, watchdog, and timeout-recovery contract. (Live DE10-Nano
   hardware verification of repeatable warm core restart — distinct from JTAG
   FPGA reconfiguration — is recorded in
   [31-hps-uio-irq-and-warm-restart-bringup.md](../../history/bringup-log/31-hps-uio-irq-and-warm-restart-bringup.md);
-  stalled-target watchdog fault recovery remains verified in RTL torture
-  simulation.)
+  stalled-target watchdog fault recovery and the extended DDR3 drain/inval
+  stages are verified in RTL simulation.)
 
 ### Avalon-MM host
 
@@ -229,25 +260,35 @@ sub-word loads are extended (sign or zero, per the ISA). Instruction
 fetches select the 32-bit half of the 64-bit word with PC bit 2, so both
 halves of a bus word are fetchable.
 
-There is no bus-error input; see the completion contract for what the
-core can and cannot detect. Addresses beyond the connected slave's decode
-(e.g. beyond the 128 KiB GHRD RAM) are undefined at the interconnect —
-the core only guarantees its own accesses stay in the 32-bit space.
+There is no bus-error input on the core itself; see the completion contract for
+what the core can and cannot detect. Inside `ingrid_spade_core_wrapper`,
+32-bit addresses outside the 32 KiB BRAM (`0x0000_0000..0x0000_7FFF`), the
+four peripheral windows (`0x0002_0000..0x0002_03FF`), and the 64 MiB DDR3
+window (`0x8000_0000..0x83FF_FFFF`) are intercepted locally before reaching
+either bus — setting the sticky `ERR_UNMAPPED` diagnostic flag in
+`ingrid_cache_ctrl`, returning `0` on reads, and ignoring writes.
 
 ## Project layout
 
 ```text
-swim.toml          Swim project file + pinned Spade compiler revision
-swim.lock          resolved Spade compiler revision
-src/main.spade     sequential core controller and module connections
+swim.toml             Swim project file + pinned Spade compiler revision
+swim.lock             resolved Spade compiler revision
+src/main.spade        sequential core controller and module connections
 src/alu.spade         combinational RV64 ALU entity
+src/multiplier.spade  RV64M iterative multiplier
+src/divider.spade     RV64M restoring divider
 src/avalon_mm.spade   shared Avalon-MM bundles and helpers
 src/csr.spade         machine CSR block + trap/MRET bookkeeping (M-mode MVP)
+src/pmp.spade         8-entry RV64 PMP matcher
 src/regfile.spade     generic synchronous-write, triple-read register file
                       (third port is the debug observation interface)
 src/decode.spade      RV64 decoder (reference-backed Cocotb suite)
 src/memory_unit.spade Avalon-MM adapter (fetch/data serialization)
-build/spade.sv     generated SystemVerilog (ignored, disposable; see below)
+src/cache_seam.spade  64b<->256b DDR3 pass-through / future Spade cache seam
+src/uart.spade        core-domain Avalon-MM UART
+src/clint.spade       core-domain Avalon-MM CLINT (MSIP, MTIME, MTIMECMP)
+src/common.spade      shared bit/endianness/addressing helpers
+build/spade.sv        generated SystemVerilog (ignored, disposable; see below)
 ```
 
 The reusable CLI, typed project configuration, and Ninja graph remain in
@@ -356,10 +397,12 @@ and the M-mode suites (`test_ingrid_spade_traps.py`, 19 benches;
   arrival across fetch/data wait states and `waitrequest` stalls/delayed/
   same-edge responses, synchronous-trap priority, no lost/duplicated
   commands, and MRET/CSR enable transitions;
-- `test_spade_csr.py` (10 benches) is the standalone `ingrid_spade_csr_dut`
-  component suite for resets, all eight CSRs/WARL masks, all six Zicsr ops and
-  x0/zero-source rules, illegal accesses, live RO/WI `mip`, pending priority,
-  direct/vectored/wrap trap targets, trap entry/MRET and request priority.
+- `test_spade_csr.py` (12 benches) is the standalone `ingrid_spade_csr_dut`
+  component suite for resets, all machine trap/ISA/info CSRs (`0x301` `misa`,
+  `0xF11`–`0xF15` MRO), WARL masks, all six Zicsr ops, `x0`/zero-source rules,
+  read-only CSR write traps (`csr[11:10] == 2'b11`), privilege checks, live
+  RO/WI `mip`, pending priority, direct/vectored/wrap trap targets, trap
+  entry/`MRET`, and request priority.
 
 Differential reference coverage (`sim/test/test_spade_core_reference.py`):
 eight seeded random RV64I programs run on the core and on the independent
@@ -379,9 +422,11 @@ ALU, register file, CSR block, and Avalon adapter have their own benches
 Questa-Altera Starter 2025.2; `uv run pytest` passes (3 host skips).
 
 Remaining limits: this is not ISA certification (no compliance suite was
-run), no S/U mode/delegation/VM/PMP/caches/Linux, no bus-error detection,
-only the documented eight-CSR subset and no full interrupt controller or
-NMI. Hardware validation is limited to the historical short program run in
+run), no S-mode/delegation/VM/caches/Linux, no bus-error detection on the
+core itself (unmapped 32-bit addresses are isolated inside the platform
+wrapper), only the documented 23-CSR M-mode subset, and no full interrupt
+controller or NMI. Hardware validation is limited to the historical short
+program run in
 [docs/15-core-program-bringup.md](../../history/bringup-log/15-core-program-bringup.md); the M-mode
 MVP was verified in simulation only, and the board bring-up firmware/test
 completion change was not re-run on hardware. The opt-in archived SV-twin

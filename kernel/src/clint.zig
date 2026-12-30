@@ -1,12 +1,11 @@
-//! Core-Local Interruptor (CLINT) timebase helpers for the Ingrid kernel.
+//! Core-Local Interruptor (CLINT) timebase helpers for the S-mode Ingrid kernel.
 //!
-//! Reads the 64-bit `MTIME` counter (`platform.clint.base + platform.clint.mtime`)
-//! ticking at `platform.clint.tick_hz` (50 MHz default) and converts ticks to
-//! `{ sec, ms }` for log timestamps using RV64M hardware division.
+//! Because `ingrid_clint` (`0x20200`) is M-mode-only via PMP, S-mode reads
+//! `MTIME` and programs `MTIMECMP` through the resident M-mode monitor's
+//! `SBI_GET_TIME` / `SBI_SET_TIMER` `ecall` ABI (`sbi.zig`).
 
 const std = @import("std");
-const mmio = @import("mmio.zig");
-const platform = @import("platform");
+const sbi = @import("sbi.zig");
 
 pub const SecMillis = struct {
     sec: u64,
@@ -14,30 +13,15 @@ pub const SecMillis = struct {
 };
 
 pub inline fn readMtime() u64 {
-    return mmio.read64(platform.clint.base + platform.clint.mtime);
-}
-
-pub inline fn readMsip() bool {
-    return (mmio.read64(platform.clint.base + platform.clint.msip) & platform.clint.msip_pending_mask) != 0;
-}
-
-pub inline fn writeMsip(pending: bool) void {
-    mmio.write64(
-        platform.clint.base + platform.clint.msip,
-        if (pending) platform.clint.msip_pending_mask else 0,
-    );
-}
-
-pub inline fn readMtimecmp() u64 {
-    return mmio.read64(platform.clint.base + platform.clint.mtimecmp);
+    return sbi.getTime();
 }
 
 pub inline fn writeMtimecmp(deadline: u64) void {
-    mmio.write64(platform.clint.base + platform.clint.mtimecmp, deadline);
+    sbi.setTimer(deadline);
 }
 
 pub inline fn disarmTimer() void {
-    writeMtimecmp(std.math.maxInt(u64));
+    sbi.setTimer(std.math.maxInt(u64));
 }
 
 /// Convert raw CLINT `MTIME` ticks into whole seconds and milliseconds

@@ -147,8 +147,9 @@ async def loads_and_stores_use_expected_lanes(dut):
 @cocotb.test()
 async def local_faults_and_reset_of_stalled_command(dut):
     await setup(dut)
+    # Odd fetch address (not 2-byte aligned) faults locally without bus read.
     dut.fetch_valid.value = 1
-    dut.fetch_address.value = 0x102
+    dut.fetch_address.value = 0x101
     await tick(dut)
     dut.fetch_valid.value = 0
     assert val(dut.read) == 0 and val(dut.write) == 0
@@ -157,6 +158,27 @@ async def local_faults_and_reset_of_stalled_command(dut):
     dut.fetch_rsp_ready.value = 1
     await tick(dut)
     dut.fetch_rsp_ready.value = 0
+
+    # Halfword-aligned offsets 2 (BE 0x3C) and 6 (BE 0xC0) succeed (RV64C IALIGN=16).
+    for addr, exp_be, exp_word in (
+        (0x102, 0x3C, 0x56789ABC),
+        (0x106, 0xC0, 0x00001234),
+    ):
+        dut.fetch_valid.value = 1
+        dut.fetch_address.value = addr
+        await tick(dut)
+        dut.fetch_valid.value = 0
+        await settle()
+        assert (val(dut.read), val(dut.write), val(dut.address), val(dut.byteenable)) == (1, 0, 0x100, exp_be)
+        dut.readdata.value = 0x1234_5678_9ABC_DEF0
+        dut.readdatavalid.value = 1
+        await tick(dut)
+        dut.readdatavalid.value = 0
+        assert val(dut.fetch_rsp_valid) == 1 and val(dut.fetch_fault) == 0
+        assert val(dut.fetch_instruction) == exp_word
+        dut.fetch_rsp_ready.value = 1
+        await tick(dut)
+        dut.fetch_rsp_ready.value = 0
     dut.data_valid.value = 1
     dut.data_op.value = 0  # None is not a memory transaction.
     await tick(dut)

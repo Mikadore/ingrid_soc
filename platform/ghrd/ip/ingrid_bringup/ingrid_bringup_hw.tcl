@@ -58,7 +58,7 @@ proc elaborate {} {
     add_interface_port status core_released core_released Input 1
     add_interface_port status drain_ack drain_ack Input 1
     add_interface_port status reset_ack reset_ack Input 1
-    add_interface_port status drain_stage_gray drain_stage_gray Input 3
+    add_interface_port status drain_stage_gray drain_stage_gray Input 4
 
     # Release and warm-restart control output to the core wrapper.
     add_interface control conduit end

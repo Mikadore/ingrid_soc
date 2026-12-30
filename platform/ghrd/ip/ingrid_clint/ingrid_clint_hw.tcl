@@ -66,6 +66,13 @@ proc elaborate {} {
     set_interface_property irq_timer ENABLED true
     add_interface_port irq_timer irq_timer irq_timer Output 1
 
+    # Live 64-bit mtime counter exported to ingrid_spade_core (Zicntr `time` CSR).
+    add_interface mtime_value conduit end
+    set_interface_property mtime_value associatedClock clk
+    set_interface_property mtime_value associatedReset reset
+    set_interface_property mtime_value ENABLED true
+    add_interface_port mtime_value mtime_value mtime_value Output 64
+
     # Synchronous active-high warm-restart clear from core wrapper (core clock).
     add_interface soft_reset conduit end
     set_interface_property soft_reset associatedClock clk

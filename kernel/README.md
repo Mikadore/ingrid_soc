@@ -1,63 +1,79 @@
-# Ingrid RV64IM Zig Kernel (Minimal Baseline)
+# Ingrid S-Mode (`satp=Bare`) Zig Kernel
 
-`kernel/` is a standalone freestanding **Zig `0.17.1`** RV64IM kernel project
-built and audited through Ingrid's typed Python + Ninja build graph
-(`ingrid-kernel` / `test-kernel-host`). It is staged into the 96 KiB payload
-window `[0x8000, 0x20000)` by `ingrid-hps boot run` and launched by the
-resident bootloader in `[0x0000, 0x4000)`.
+`kernel/` is a standalone freestanding **Zig `0.17.1`** **RV64IMAC + `Zbb` +
+`Zicntr`** Supervisor-mode (`satp=Bare`, no MMU) kernel built with
+`.code_model = .medium` (`medany` zero-extended addressing) and audited through
+Ingrid's typed Python + Ninja build graph (`ingrid-kernel` / `test-kernel-host`,
+statically enforcing `--privilege s`: zero `mret`, zero M-mode CSRs outside
+the 8 B `.text.smode_neg_test` probe section). It is staged into the **64 MiB
+DDR3 payload window** `[0x8000_0000, 0x8400_0000)` (HPS physical
+`0x3000_0000..0x33FF_FFFF` via UIO `ingrid-ddr`) by
+`ingrid-hps boot run --mode s` and launched in S-mode by the resident M-mode
+monitor in uncached BRAM `[0x0000_0000, 0x0000_4000)` after
+`CACHE_CTRL.CMD.INVAL_ALL`.
 
-## Capabilities (Milestones 1–6)
+See [Supervisor Mode (`satp=Bare`), Resident M-Monitor & M→S Event Queue](../docs/features/s-mode-and-monitor.md)
+for the full privilege, PMP, SBI, and `m2s_events` contract.
 
-| Milestone | Scope | Module(s) |
+## Capabilities (S-Mode `satp=Bare` + `Zicntr`/`C`/`Zbb`/`A`)
+
+| Subsystem | Scope | Module(s) |
 |---|---|---|
-| **M1 — Boot & Console** | Bootloader handoff validation, dedicated payload stack, `.bss` clear, polled fabric UART TX, `RESULT` BRAM publication | `main.zig`, `arch.zig`, `mmio.zig`, `uart.zig`, `handoff.zig`, `fmt.zig` |
-| **M2 — Memory Ownership** | Top-of-payload 8 KiB stack, 64 B canary stack guard, `FixedBufferAllocator` heap, single-init handles (`HandoffView`, `ResultWriter`, volatile-only `SharedRegion` with exclusive `split()`) | `link.ld`, `mem.zig` |
-| **M3 — Panic & Logging** | 50 MHz CLINT `MTIME` timestamps, `std.log` backend (`std_options.logFn`), custom `std.debug.FullPanic` handler with re-entrancy guard + headless `RESULT` BRAM crash evidence (`INGRIDER` + `ra` + `flags`/`sp`) + UART report | `clint.zig`, `log.zig`, `panic.zig` |
-| **M4 — Traps & Interrupts** | Full 288 B 31-GPR + CSR `TrapFrame`, 4 B-aligned Direct-mode `trapEntry`, static handler table (`on_timer`, `on_software`, `on_uart`, `on_mailbox`, `on_ecall`), simultaneous `MEI` UART+mailbox demuxing with storm masking, ISR-to-main-loop UART RX ring | `trap.zig`, `arch.zig`, `clint.zig`, `uart.zig` |
-| **M5 — Timer Queue & `WFI` Idle** | 16-slot generation-checked tickless CLINT `TimerQueue` (one-shot, periodic with catch-up clamp, safe cancel, `MTIMECMP` sync) and race-free `disableGlobalInterrupts -> check -> wfi -> enableGlobalInterrupts` idle loop | `timer.zig`, `arch.zig`, `main.zig` |
-| **M6 — Ordered Mailbox IPC & Bidirectional IPC v2** | Exclusive `SharedRegion.split()` carving of `0x5000..0x7FFF` into 128 B `INGRIPC1` v2 header + four `8 × 256 B` SPSC rings (`h2f_req`, `f2h_rsp`, `f2h_req`, `h2f_rsp`) with atomic 32-bit `owner` (`FREE`/`READY`), strict per-ring `ring_seq` + `corr_id`, `CMD_IPC (2)` doorbell + `HPS_NOTIFY` (SPI 43), Flow 1 (`PING`/`ECHO`/`GET_STATS`/`TEST_CALL_HPS`), Flow 2 (`EVT_BOOT_READY`/`EVT_HEARTBEAT`/`EVT_HOST_CALL_DONE` with 2-slot request reservation), Flow 3 (`HOST_ECHO`/`HOST_GET_TIME` with 4-slot static pending table + CLINT `TimerQueue` timeouts + late-reply drop), Option A error recovery, and `CMD_BOOT` → `PAYLOAD_ACTIVE` protection | `mailbox.zig`, `ipc_v2.zig`, `ipc.zig`, `main.zig` |
+| **S-Mode Boot & `satp=Bare` Verification** | Validates `a0`/`a1`/`a2` (`HANDOFF`/`MAILBOX`/`M2S_EVENTS`), verifies `satp == 0` and non-Bare writes ignored, clears `.bss`, runs boot self-tests (`SBI_FID_PING`, delegated U-mode `ECALL` cause 8 + `sscratch` swap + `sret`, negative M-CSR `mhartid` cause 2, negative PMP-denied `boot`/`mbox`/`clint` cause 5, negative MMIO `LR.D`/`AMOADD.D` cause 5/7, `Zicntr` `cycle`/`instret`/`time`, `C`, `Zbb`, and DDR3 `LR`/`SC`/`AMO`) | `main.zig`, `arch.zig`, `sbi.zig`, `handoff.zig`, `fmt.zig` |
+| **Memory Ownership** | Top-of-DDR 8 KiB stack, 64 B canary stack guard, ~63.9 MiB `FixedBufferAllocator` DDR heap, single-init volatile handles (`HandoffView`, `ResultWriter`, `m2s_events`, `SharedRegion` with exclusive `split()`) | `link.ld`, `mem.zig` |
+| **Panic & Logging** | 50 MHz CLINT `MTIME` (via SBI) timestamps, `std.log` backend (`std_options.logFn`), custom `std.debug.FullPanic` handler with re-entrancy guard + headless `RESULT` BRAM crash evidence (`INGRIDER` + `ra` + `flags`/`sp`) + UART report | `clint.zig`, `log.zig`, `panic.zig` |
+| **S-Mode Traps & SBI Mediation** | Full 288 B 31-GPR + S-CSR `TrapFrame`, 4 B-aligned Direct-mode `stvec` (`trapEntry` with U↔S `sscratch` swap and `sret`), static handler table (`on_timer`, `on_software`, `on_external`, `on_ecall`, `on_exception`), S→M `ecall` SBI (`PING`, `GET_TIME`, `SET_TIMER`, `NOTIFY_HPS`, `GET_MONITOR_STATS`) | `trap.zig`, `sbi.zig`, `arch.zig`, `clint.zig`, `mailbox.zig` |
+| **M→S Event Queue (`m2s_events`)** | Exclusive `SharedRegion` attachment to `0x4800..0x4FFF` (128 B `INGRM2S1` header, 16×64 B SPSC slots, 896 B `USB_TX_BUF`), coalesced `IPC_DOORBELL_EPOCH` wakeups, `EVENT_USB_TX_DATA (2)` defensive validation + FNV-1a 64-bit checksum → `OP_EVT_USB_TX_DONE (0x8003)`, and `EVENT_UART_RX (3)` ring forwarding | `m2s_events.zig`, `ipc_v2.zig`, `main.zig` |
+| **Tickless S-Timer & Bidirectional IPC v2** | 16-slot `TimerQueue` backed by `SBI_FID_SET_TIMER` (`STIP`) + race-free `SIE=0 -> check -> wfi -> SIE=1` idle loop; exclusive HPS↔S-kernel `0x5000..0x7FFF` 4-ring `INGRIPC1` v2 channel (`PING`/`ECHO`/`GET_STATS`/`TEST_CALL_HPS`, `EVT_BOOT_READY`/`EVT_HEARTBEAT`/`EVT_HOST_CALL_DONE`/`EVT_USB_TX_DONE`, `HOST_ECHO`/`HOST_GET_TIME`) | `timer.zig`, `ipc_v2.zig`, `main.zig` |
 
-## 128 KiB Dual-Port BRAM Ownership Map
+## Split 32 KiB Uncached BRAM + 64 MiB DDR3 Ownership Map
 
 All platform addresses come from `build.py` (`PlatformMapConfig`) via the
-generated `build/generated/ingrid_platform.zig` and `ingrid_platform.ld` files:
+generated `build/generated/ingrid_platform.zig` and `ingrid_platform.ld` files.
+
+### Uncached Dual-Port BRAM (`0x0000_0000` – `0x0000_7FFF`, 32 KiB)
 
 | Range | Size | Owner / Access | Purpose |
 |---|---:|---|---|
-| `0x0000_0000` – `0x0000_3FFF` | 16 KiB | Resident bootloader (no kernel handle) | Preserved untouched for repeatable warm core restarts |
+| `0x0000_0000` – `0x0000_3FFF` | 16 KiB | Resident bootloader & M-mode monitor (PMP M-only) | Preserved untouched for S-mode SBI/IRQ mediation & warm restarts |
 | `0x0000_4000` – `0x0000_403F` | 64 B | `HandoffView` (volatile read-only) | Bootloader `INGRIDHO` handoff record |
-| `0x0000_4040` – `0x0000_407F` | 64 B | `ResultWriter` (volatile write) | `INGRIDOK`/`INGRIDER` magic, heartbeat counter, panic `ra`/`flags` |
+| `0x0000_4040` – `0x0000_407F` | 64 B | `ResultWriter` (volatile write) | `INGRIDOK`/`INGRIDER` magic, heartbeat counter, panic `ra`/`flags`, plus `RESULT+0x20..0x38` DDR3 evidence (PC, SP, >128 KiB heap proof, `ddr_size`) |
+| `0x0000_4800` – `0x0000_4FFF` | 2 KiB | `m2s_events.Consumer` (`SharedRegion`) | M-monitor → S-mode SPSC event queue (`INGRM2S1` 128 B header + `16 × 64 B` slots + 896 B `USB_TX_BUF` at `0x4C80`) |
 | `0x0000_5000` – `0x0000_507F` | 128 B | `ipc_v2.Channel.hdr` (`SharedRegion`) | `INGRIPC1` v2 header, 4 ring offsets, rx/tx/err/dropped/late counters |
 | `0x0000_5080` – `0x0000_587F` | 2 KiB | `ipc_v2.Channel.h2f_req` (`SharedRegion`) | HPS → Kernel request ring (`8 × 256 B`, 32 B header + 224 B payload) |
 | `0x0000_5880` – `0x0000_607F` | 2 KiB | `ipc_v2.Channel.f2h_rsp` (`SharedRegion`) | Kernel → HPS reply ring (`8 × 256 B`, replies to `h2f_req`) |
 | `0x0000_6080` – `0x0000_687F` | 2 KiB | `ipc_v2.Channel.f2h_req` (`SharedRegion`) | Kernel → HPS request + event ring (`8 × 256 B`, 2 slots reserved for requests) |
 | `0x0000_6880` – `0x0000_707F` | 2 KiB | `ipc_v2.Channel.h2f_rsp` (`SharedRegion`) | HPS → Kernel reply ring (`8 × 256 B`, replies to `f2h_req`) |
 | `0x0000_7080` – `0x0000_7FFF` | 3,968 B | Unallocated `handles.ipc` tail | Reserved for future bulk/DMA/console shared buffers |
-| `0x0000_8000` – `__bss_end` | ~22.5 KiB | Kernel image | `.text.entry`, `.text`, `.rodata`, `.data`, `.bss` |
-| `_kernel_heap_start` – `0x1DFC0` | ~67 KiB | `KernelHeap` (`FixedBufferAllocator`) | Kernel-private heap (`std.mem.Allocator`) |
-| `0x0001_DFC0` – `0x0001_DFFF` | 64 B | `StackGuard` (8 sentinel `u64`s) | Software stack-overflow canary band |
-| `0x0001_E000` – `0x0001_FFFF` | 8 KiB | Kernel stack (`_kernel_stack_top = 0x20000`) | 16-byte-aligned M-mode kernel stack |
+
+### DDR3 Main Memory (`0x8000_0000` – `0x83FF_FFFF`, 64 MiB Core Alias ↔ HPS `0x3000_0000` – `0x33FF_FFFF`)
+
+| Range | Size | Owner / Access | Purpose |
+|---|---:|---|---|
+| `0x8000_0000` – `__bss_end` | ~24 KiB | Kernel image (`-mcmodel=medium`) | `.text.entry`, `.text`, `.rodata`, `.data`, `.bss` |
+| `_kernel_heap_start` – `0x83FF_DFC0` | ~63.96 MiB | `KernelHeap` (`FixedBufferAllocator`) | Kernel-private DDR3 heap (`std.mem.Allocator`, including >128 KiB boot self-test) |
+| `0x83FF_DFC0` – `0x83FF_DFFF` | 64 B | `StackGuard` (8 sentinel `u64`s) | Software stack-overflow canary band |
+| `0x83FF_E000` – `0x83FF_FFFF` | 8 KiB | Kernel stack (`_kernel_stack_top = 0x8400_0000`) | 16-byte-aligned S-mode kernel stack |
 
 ## Build, Test & Hardware Commands
 
 ```bash
-# Build all firmware including build/kernel/kernel.bin + strict RV64IM ISA audit
+# Build all firmware including build/kernel/kernel.bin + strict S-mode RV64IMAC+Zbb audit
 uv run ingrid build firmware
 
-# Run Zig host unit tests (clint, handoff, mem, fmt, log, panic, trap, timer, ipc, ipc_v2)
+# Run Zig host unit tests (clint, handoff, mem, fmt, log, panic, trap, timer, m2s_events, ipc, ipc_v2)
 ninja -f build/build.ninja test-kernel-host
 
-# Run fast Verilator boot + timer/WFI + UART RX IRQ + IPC v2 + @panic sim
-# (uses UART_BAUD_DIVISOR=1 via SimConfig.test_params and HDL fingerprint cache)
+# Run fast Verilator S-mode boot + timer/WFI + USB_TX_DATA + IPC v2 + @panic sim
 uv run python -m pybuild.sim.runner --root . --sim verilator \
     --dut ingrid_boot_slice_sim --test-module test_ingrid_kernel_boot
 
-# Run full Rust Tokio async IPC v2 <-> Zig kernel Verilator SoC E2E suite
+# Run full Rust Tokio async IPC v2 + m2s_events USB_TX_DATA <-> S-mode Zig kernel E2E suite
 uv run ingrid test hps-sim
 
-# Boot on live DE10-Nano (after explicit JTAG SOF load + ghrd bridge enable)
+# Boot in S-mode on live DE10-Nano (after explicit JTAG SOF load + ghrd bridge enable)
 scp build/kernel/kernel.bin de10nano:/tmp/kernel.bin
-ssh de10nano 'sudo /tmp/ingrid-hps core restart --auto-resume && sudo /tmp/ingrid-hps boot run --payload /tmp/kernel.bin --timeout 5'
+ssh de10nano 'sudo /tmp/ingrid-hps core restart --auto-resume && sudo /tmp/ingrid-hps boot run --mode s --payload /tmp/kernel.bin --timeout 5'
 ```
 
 ## Extension Seams & Concrete Next Tasks

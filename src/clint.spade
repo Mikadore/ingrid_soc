@@ -51,6 +51,8 @@ entity ingrid_clint(
     // Synchronous active-high level interrupts in the 40 MHz core domain.
     irq_software: inv bool,
     irq_timer: inv bool,
+    // Live 64-bit mtime value exported to the core for Zicntr `time` CSR (0xC01).
+    mtime_value: inv uint<64>,
 ) {
     require_avalon_width::<64, 8>();
     // Keep the exported flat ports unchanged; this reversed bundle is local
@@ -115,4 +117,5 @@ entity ingrid_clint(
     set bus.readdata = if read_valid { read_value } else { 0u64 };
     set irq_software = msip_reg && !rst;
     set irq_timer = (mtime_reg >= mtimecmp_reg) && !rst;
+    set mtime_value = mtime_reg;
 }

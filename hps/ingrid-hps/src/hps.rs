@@ -8,9 +8,15 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::async_ipc::{
+    spawn_ipc_driver, AsyncIpcOptions, BuiltInHostHandler, PollOnlyAsyncIrqWaiter,
+    UsbTxSendReceipt,
+};
 use crate::backend::{HardwareBackend, LinuxBackend};
 use crate::config::BoundaryConfig;
-use crate::error::{AccessError, BootError, BramError, HpsError, WaitError};
+use crate::error::{
+    AccessError, BootError, BramError, DdrError, GhrdError, HpsError, IpcError, UioError, WaitError,
+};
 use crate::ghrd::{
     BridgeEnableOutcome, BridgeStatus, BringupBus, BringupControl, CoreControlState,
     CoreRestartOptions, CoreRestartOutcome, LedReadback, RestartClearOutcome, RestartStatus,
@@ -21,8 +27,17 @@ use crate::linux::uio;
 use crate::mapping::{find_map_by_index, plan_map, MapPlan, UioDevice, UioMap};
 use crate::mmio::AccessWidth;
 use crate::platform;
-use crate::protocol::boot::{self, BootOptions, DEFAULT_TIMEOUT_MS as BOOT_DEFAULT_TIMEOUT_MS};
+use crate::protocol::boot::{self, BootMode, BootOptions, DEFAULT_TIMEOUT_MS as BOOT_DEFAULT_TIMEOUT_MS};
 use crate::protocol::bram::{Bram, Handoff, ResultArea};
+use crate::protocol::cache_ctrl::{
+    CacheCaps, CacheCtrl, CacheErrorMask, CacheMaintOutcome, CacheStatus, CacheWindowInfo,
+};
+use crate::protocol::ddr::{Ddr, DdrSelector, DdrTransport};
+use crate::protocol::ipc::{
+    HostCallDone, IpcCounters, IpcHeader, IpcTransport, KernelIpcVersion, KernelStats,
+    UsbTxDoneEvent, HOST_CALL_OK,
+};
+use crate::protocol::m2s::{M2sEventQueue, M2sHeader};
 use crate::protocol::mailbox::{
     self, Caps, CoreResult, CoreStatus, HpsNotifyEvent, HpsNotifyStatus, IrqStatus, Mailbox,
     WaitMode, WaitStrategyUsed,
@@ -95,6 +110,60 @@ pub struct BramFillResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DdrInfo {
+    pub transport: DdrTransport,
+    pub dev_path: Option<String>,
+    pub plan: Option<MapPlan>,
+    pub core_base: u64,
+    pub core_end: u64,
+    pub hps_phys_base: u64,
+    pub hps_phys_end: u64,
+    pub size_bytes: u64,
+    pub mmio_len: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DdrSample {
+    pub offset: u64,
+    pub core_addr: u64,
+    pub hps_phys_addr: u64,
+    pub value: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DdrWriteResult {
+    pub offset: u64,
+    pub core_addr: u64,
+    pub hps_phys_addr: u64,
+    pub width: AccessWidth,
+    pub value: u64,
+    pub readback: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DdrVerifyResult {
+    pub base: u64,
+    pub hps_phys_base: u64,
+    pub len: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheCtrlInfo {
+    pub device_name: String,
+    pub index: usize,
+    pub dev_path: String,
+    pub plan: Option<MapPlan>,
+    pub declared_resource_length: usize,
+    pub id_raw: u64,
+    pub id_ok: bool,
+    pub caps: CacheCaps,
+    pub caps_ok: bool,
+    pub expected_version: u16,
+    pub window: CacheWindowInfo,
+    pub status: CacheStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MboxInfo {
     pub device_name: String,
     pub index: usize,
@@ -124,6 +193,7 @@ pub struct BootRunOptions {
     pub seq: Option<u64>,
     pub timeout_ms: u64,
     pub wait_mode: WaitMode,
+    pub mode: BootMode,
 }
 
 impl Default for BootRunOptions {
@@ -135,6 +205,7 @@ impl Default for BootRunOptions {
             seq: None,
             timeout_ms: BOOT_DEFAULT_TIMEOUT_MS,
             wait_mode: WaitMode::Auto,
+            mode: BootMode::Machine,
         }
     }
 }
@@ -154,10 +225,109 @@ pub struct BootRunOutcome {
     pub entry: u64,
     pub seq: u64,
     pub timeout_ms: u64,
+    pub mode: BootMode,
     pub wait_strategy: WaitStrategyUsed,
     pub status: CoreStatus,
     pub handoff: Option<Handoff>,
     pub evidence: Option<ResultEvidence>,
+}
+
+/// Receipt for a stateless `MBOX_CMD_EVENT` submission via [`IngridHps::mbox_send_event`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MboxEventReceipt {
+    pub seq: u64,
+    pub event_id: u32,
+    pub arg0: u64,
+    pub arg1: u64,
+    pub arg2: u64,
+}
+
+/// Read-only snapshot of both IPC v2 (`0x5000..0x7FFF`) and M-to-S monitor
+/// event queue (`0x4800..0x4FFF`) metadata/counters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IpcStatusSnapshot {
+    pub version: Option<KernelIpcVersion>,
+    pub header: IpcHeader,
+    pub counters: IpcCounters,
+    pub m2s: M2sHeader,
+}
+
+/// Outcome of a single-process `USB_TX_DATA` send + S-mode `OP_EVT_USB_TX_DONE` verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IpcUsbTxOutcome {
+    pub receipt: UsbTxSendReceipt,
+    pub done: UsbTxDoneEvent,
+    pub m2s_after: M2sHeader,
+}
+
+/// Source of the DDR payload image for [`IngridHps::core_reboot`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RebootPayloadSource {
+    /// Read payload bytes from `path` on the HPS filesystem and stage + verify
+    /// `[base, base + len)` in DDR while the core is held in reset.
+    StageFile(String),
+    /// Stage + verify in-memory payload bytes into DDR while held in reset.
+    StageBytes(Vec<u8>),
+    /// Reuse an image already present in DDR (`--no-stage`): perform ZERO DDR
+    /// writes, verify DDR readability at `[base, base + img_len)`, and boot
+    /// directly from preserved DDR.
+    ReuseDdr { img_len: u64 },
+}
+
+/// Options for the unified, idempotent [`IngridHps::core_reboot`] workflow.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreRebootOptions {
+    pub payload: RebootPayloadSource,
+    pub base: u64,
+    pub entry: u64,
+    pub mode: BootMode,
+    pub wait_mode: WaitMode,
+    pub seq: Option<u64>,
+    pub timeout_ms: u64,
+    pub hw_timeout_cycles: Option<u32>,
+    pub ddr_selector: DdrSelector,
+}
+
+impl Default for CoreRebootOptions {
+    fn default() -> Self {
+        Self {
+            payload: RebootPayloadSource::ReuseDdr { img_len: 0 },
+            base: platform::PAYLOAD_BASE,
+            entry: platform::PAYLOAD_BASE,
+            mode: BootMode::Machine,
+            wait_mode: WaitMode::Auto,
+            seq: None,
+            timeout_ms: BOOT_DEFAULT_TIMEOUT_MS,
+            hw_timeout_cycles: None,
+            ddr_selector: DdrSelector::default(),
+        }
+    }
+}
+
+/// Structured outcome of a completed [`IngridHps::core_reboot`] run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreRebootReport {
+    pub restart: CoreRestartOutcome,
+    pub staged_to_ddr: bool,
+    pub ddr_preserved_outside_image: bool,
+    pub payload_len: u64,
+    pub base: u64,
+    pub entry: u64,
+    pub mode: BootMode,
+    pub ready_status: CoreStatus,
+    pub ready_wait_strategy: WaitStrategyUsed,
+    pub boot: BootRunOutcome,
+}
+
+/// Outcome of a single-process bidirectional IPC v2 + S-mode `USB_TX_DATA` smoke run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IpcSmokeOutcome {
+    pub uptime_ticks: u64,
+    pub echoed: Vec<u8>,
+    pub stats: KernelStats,
+    pub host_call: HostCallDone,
+    pub usb_tx: Option<IpcUsbTxOutcome>,
+    pub m2s_after: M2sHeader,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -440,6 +610,205 @@ impl IngridHps {
     }
 
     // ---------------------------------------------------------------------
+    // DDR3 main-memory (`0x8000_0000..0x83FF_FFFF` <-> `0x3000_0000..0x33FF_FFFF`)
+    // and `ingrid_cache_ctrl` (`0xFF20_9000`) primitives.
+    // ---------------------------------------------------------------------
+
+    pub fn open_ddr(&self, selector: &DdrSelector) -> Result<Ddr, HpsError> {
+        self.backend.open_ddr(selector)
+    }
+
+    pub fn ddr_info(&self, selector: &DdrSelector) -> Result<DdrInfo, HpsError> {
+        let ddr = self.open_ddr(selector)?;
+        let dev_path = match &ddr.transport {
+            DdrTransport::Uio { index, .. } | DdrTransport::Sim { index, .. } => {
+                Some(self.backend.uio_dev_path(*index)?)
+            }
+            DdrTransport::DevMem { path } => Some(path.clone()),
+            DdrTransport::Custom => None,
+        };
+        Ok(DdrInfo {
+            transport: ddr.transport,
+            dev_path,
+            plan: ddr.plan,
+            core_base: platform::DDR_CORE_BASE,
+            core_end: platform::DDR_CORE_END - 1,
+            hps_phys_base: platform::DDR_HPS_PHYS_BASE,
+            hps_phys_end: platform::DDR_HPS_PHYS_END - 1,
+            size_bytes: platform::DDR_SIZE,
+            mmio_len: ddr.mmio.len(),
+        })
+    }
+
+    pub fn ddr_read(
+        &self,
+        selector: &DdrSelector,
+        offset: u64,
+        width: AccessWidth,
+        count: usize,
+    ) -> Result<Vec<DdrSample>, HpsError> {
+        let ddr = self.open_ddr(selector)?;
+        let mmio = &ddr.mmio;
+        let stride = width.bytes() as u64;
+        let mut samples = Vec::with_capacity(count);
+        for i in 0..count {
+            let delta = (i as u64)
+                .checked_mul(stride)
+                .ok_or(AccessError::AccessOutOfBounds)?;
+            let item_offset = offset
+                .checked_add(delta)
+                .ok_or(AccessError::AccessOutOfBounds)?;
+            Ddr::validate_offset_range(item_offset, stride)?;
+            let item_offset_usize =
+                usize::try_from(item_offset).map_err(|_| AccessError::AccessOutOfBounds)?;
+            let value = mmio.read(item_offset_usize, width)?;
+            samples.push(DdrSample {
+                offset: item_offset,
+                core_addr: platform::DDR_CORE_BASE + item_offset,
+                hps_phys_addr: platform::DDR_HPS_PHYS_BASE + item_offset,
+                value,
+            });
+        }
+        Ok(samples)
+    }
+
+    pub fn ddr_write(
+        &self,
+        selector: &DdrSelector,
+        offset: u64,
+        width: AccessWidth,
+        value: u64,
+    ) -> Result<DdrWriteResult, HpsError> {
+        if value > width.max_value() {
+            return Err(HpsError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("value 0x{value:x} does not fit {}-bit access", width.bits()),
+            )));
+        }
+        Ddr::validate_offset_range(offset, width.bytes() as u64)?;
+        let ddr = self.open_ddr(selector)?;
+        let mmio = &ddr.mmio;
+        let offset_usize = usize::try_from(offset).map_err(|_| AccessError::AccessOutOfBounds)?;
+        mmio.write(offset_usize, width, value)?;
+        let readback = mmio.read(offset_usize, width)?;
+        if readback != value {
+            return Err(HpsError::Ddr(DdrError::WriteReadbackMismatch {
+                actual: readback,
+                expected: value,
+            }));
+        }
+        Ok(DdrWriteResult {
+            offset,
+            core_addr: platform::DDR_CORE_BASE + offset,
+            hps_phys_addr: platform::DDR_HPS_PHYS_BASE + offset,
+            width,
+            value,
+            readback,
+        })
+    }
+
+    pub fn ddr_verify(
+        &self,
+        selector: &DdrSelector,
+        payload_path: &str,
+        base: u64,
+    ) -> Result<DdrVerifyResult, HpsError> {
+        let metadata = fs::metadata(payload_path)
+            .map_err(|err| HpsError::Boot(BootError::PayloadRead(err.kind(), err.to_string())))?;
+        if metadata.len() > platform::PAYLOAD_SIZE {
+            return Err(HpsError::Boot(BootError::PayloadTooLarge(
+                platform::PAYLOAD_SIZE,
+            )));
+        }
+        let payload = fs::read(payload_path)
+            .map_err(|err| HpsError::Boot(BootError::PayloadRead(err.kind(), err.to_string())))?;
+        let ddr = self.open_ddr(selector)?;
+        ddr.verify_image(&payload, base)?;
+        let hps_phys_base = Ddr::core_to_hps_phys(base, payload.len() as u64)?;
+        Ok(DdrVerifyResult {
+            base,
+            hps_phys_base,
+            len: payload.len(),
+        })
+    }
+
+    pub fn open_cache_ctrl(&self, device: &str) -> Result<CacheCtrl, HpsError> {
+        self.backend.open_cache_ctrl(device)
+    }
+
+    pub fn cache_info(&self, device: &str) -> Result<CacheCtrlInfo, HpsError> {
+        let cache = self.open_cache_ctrl(device)?;
+        let id_raw = cache.read_id_raw()?;
+        let caps_raw = cache.read_caps_raw()?;
+        let caps = CacheCaps::decode(caps_raw);
+        let id_ok = id_raw == platform::CACHE_CTRL_ID_VALUE;
+        let expected_version = platform::CACHE_CTRL_VERSION;
+        let caps_ok = caps.version == expected_version;
+        let window = cache.ddr_window()?;
+        let status = cache.status()?;
+        let dev_path = self.backend.uio_dev_path(cache.index)?;
+        Ok(CacheCtrlInfo {
+            device_name: device.to_string(),
+            index: cache.index,
+            dev_path,
+            plan: cache.plan,
+            declared_resource_length: cache.mmio.len(),
+            id_raw,
+            id_ok,
+            caps,
+            caps_ok,
+            expected_version,
+            window,
+            status,
+        })
+    }
+
+    pub fn cache_status(&self, device: &str) -> Result<CacheStatus, HpsError> {
+        let cache = self.open_cache_ctrl(device)?;
+        cache.id()?;
+        Ok(cache.status()?)
+    }
+
+    pub fn cache_drain(
+        &self,
+        device: &str,
+        force: bool,
+        timeout_ms: u64,
+    ) -> Result<CacheMaintOutcome, HpsError> {
+        let cache = self.open_cache_ctrl(device)?;
+        Ok(cache.drain(force, timeout_ms)?)
+    }
+
+    pub fn cache_invalidate(
+        &self,
+        device: &str,
+        timeout_ms: u64,
+    ) -> Result<CacheMaintOutcome, HpsError> {
+        let cache = self.open_cache_ctrl(device)?;
+        Ok(cache.invalidate_all(timeout_ms)?)
+    }
+
+    pub fn cache_drain_and_invalidate(
+        &self,
+        device: &str,
+        force: bool,
+        timeout_ms: u64,
+    ) -> Result<CacheMaintOutcome, HpsError> {
+        let cache = self.open_cache_ctrl(device)?;
+        Ok(cache.drain_and_invalidate(force, timeout_ms)?)
+    }
+
+    pub fn cache_clear_errors(
+        &self,
+        device: &str,
+        mask: CacheErrorMask,
+        timeout_ms: u64,
+    ) -> Result<CacheStatus, HpsError> {
+        let cache = self.open_cache_ctrl(device)?;
+        Ok(cache.clear_errors(mask, timeout_ms)?)
+    }
+
+    // ---------------------------------------------------------------------
     // Mailbox/boot protocol facade.
     // ---------------------------------------------------------------------
 
@@ -519,10 +888,32 @@ impl IngridHps {
         Ok(mbox.wait_hps_notify(&irq, timeout, clear_stale_first, ack_on_receive)?)
     }
 
+    fn sample_bringup_for_boot_guard(&self) -> Result<Option<RestartStatus>, HpsError> {
+        match self.core_restart_status() {
+            Ok(status) => Ok(Some(status)),
+            Err(HpsError::Ghrd(GhrdError::IoContext(_, ref io_err)))
+                if matches!(
+                    io_err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                tracing::debug!(
+                    error = %io_err,
+                    "bringup /dev/mem unavailable; enforcing mailbox ownership guard only"
+                );
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     pub fn boot_run(&self, options: &BootRunOptions) -> Result<BootRunOutcome, HpsError> {
         let mbox = self.open_mailbox(mailbox::DEVICE_NAME)?;
-        let bram = self.open_bram(&BramSelector::default())?;
         mbox.id()?;
+
+        // Enforce DDR ownership guard before reading/staging payload memory.
+        let bringup = self.sample_bringup_for_boot_guard()?;
+        boot::check_staging_ownership(&mbox, bringup.as_ref())?;
 
         let metadata = fs::metadata(&options.payload_path)
             .map_err(|err| HpsError::Boot(BootError::PayloadRead(err.kind(), err.to_string())))?;
@@ -533,6 +924,9 @@ impl IngridHps {
         }
         let payload = fs::read(&options.payload_path)
             .map_err(|err| HpsError::Boot(BootError::PayloadRead(err.kind(), err.to_string())))?;
+
+        let bram = self.open_bram(&BramSelector::default())?;
+        let ddr = self.open_ddr(&DdrSelector::default())?;
 
         let seq = match options.seq {
             Some(seq) => seq,
@@ -549,6 +943,7 @@ impl IngridHps {
             seq,
             timeout_ms: options.timeout_ms,
             cmd: platform::MBOX_CMD_BOOT,
+            mode: options.mode,
         };
         // Open the UIO IRQ handle *before* ringing the doorbell so the kernel
         // listener event counter snapshots prior to any core response.
@@ -558,13 +953,14 @@ impl IngridHps {
             WaitMode::Auto => self.open_uio_irq(mailbox::DEVICE_NAME).ok(),
         };
         let waiter: Option<&dyn IrqWaiter> = irq_handle.as_deref();
-        let (status, wait_strategy) = boot::execute_with_mode(
+        let (status, wait_strategy) = boot::execute_with_guard(
             &mbox,
-            &bram,
+            &ddr,
             &payload,
             &boot_options,
             options.wait_mode,
             waiter,
+            bringup.as_ref(),
         )?;
         let mut handoff = None;
         let mut evidence = None;
@@ -594,11 +990,392 @@ impl IngridHps {
             entry: options.entry,
             seq,
             timeout_ms: options.timeout_ms,
+            mode: options.mode,
             wait_strategy,
             status,
             handoff,
             evidence,
         })
+    }
+
+    /// Opens the M-to-S monitor event queue & `USB_TX_BUF` BRAM region (`0x4800..0x4FFF`).
+    pub fn open_m2s_queue(&self, selector: &BramSelector) -> Result<M2sEventQueue, HpsError> {
+        let bram = self.open_bram(selector)?;
+        Ok(M2sEventQueue::from_bram(&bram))
+    }
+
+    /// Reads the `m2s_events` 128-byte header (`0x4800..0x487F`) read-only.
+    pub fn m2s_status(&self, selector: &BramSelector) -> Result<M2sHeader, HpsError> {
+        Ok(self.open_m2s_queue(selector)?.read_header()?)
+    }
+
+    /// Statelessly sends a typed `MBOX_CMD_EVENT` doorbell (waits for idle so
+    /// independent CLI invocations never trigger `OVERRUN`, and optionally
+    /// waits for M-mode monitor acknowledgement).
+    pub fn mbox_send_event(
+        &self,
+        device: &str,
+        event_id: u32,
+        arg0: u64,
+        arg1: u64,
+        arg2: u64,
+        seq: Option<u64>,
+        timeout_ms: u64,
+        wait_for_ack: bool,
+    ) -> Result<MboxEventReceipt, HpsError> {
+        let mbox = self.open_mailbox(device)?;
+        mbox.id()?;
+        let seq = match seq {
+            Some(seq) => seq,
+            None => {
+                let count = mbox.doorbell_count()?;
+                count
+                    .checked_add(1)
+                    .ok_or(HpsError::Wait(WaitError::SequenceOutOfRange))?
+            }
+        };
+        mbox.send_event(event_id, arg0, arg1, arg2, seq, timeout_ms, wait_for_ack)?;
+        Ok(MboxEventReceipt {
+            seq,
+            event_id,
+            arg0,
+            arg1,
+            arg2,
+        })
+    }
+
+    /// Stages `data` into uncached BRAM `USB_TX_BUF` at `buf_offset` (verified
+    /// byte-for-byte), then rings `MBOX_CMD_EVENT(M2S_EVENT_USB_TX_DATA)` and
+    /// waits for M-mode monitor acknowledgement.
+    pub fn mbox_send_usb_tx_data(
+        &self,
+        mbox_device: &str,
+        bram_selector: &BramSelector,
+        buf_offset: u64,
+        data: &[u8],
+        cookie: u64,
+        seq: Option<u64>,
+        timeout_ms: u64,
+    ) -> Result<UsbTxSendReceipt, HpsError> {
+        let m2s = self.open_m2s_queue(bram_selector)?;
+        let expected_checksum = m2s.write_usb_tx_buf(buf_offset, data)?;
+        let receipt = self.mbox_send_event(
+            mbox_device,
+            u32::from(platform::M2S_EVENT_USB_TX_DATA),
+            buf_offset,
+            data.len() as u64,
+            cookie,
+            seq,
+            timeout_ms,
+            true,
+        )?;
+        Ok(UsbTxSendReceipt {
+            mbox_seq: receipt.seq as u32,
+            buf_offset,
+            len: data.len(),
+            cookie,
+            expected_checksum,
+        })
+    }
+
+    /// Read-only stateless snapshot of the BRAM IPC v2 channel (`0x5000..0x7FFF`)
+    /// and M-to-S monitor queue (`0x4800..0x4FFF`).
+    pub fn ipc_status(
+        &self,
+        bram_selector: &BramSelector,
+        mbox_device: &str,
+    ) -> Result<IpcStatusSnapshot, HpsError> {
+        let bram = self.open_bram(bram_selector)?;
+        let mbox = self.open_mailbox(mbox_device)?;
+        let transport = IpcTransport::new(bram, mbox);
+        let version = match transport.probe_kernel_version() {
+            Ok(ver) => Some(ver),
+            Err(IpcError::Uninitialized) => None,
+            Err(err) => return Err(HpsError::Ipc(err)),
+        };
+        let header = transport.read_header()?;
+        let counters = transport.read_counters()?;
+        let m2s = transport.m2s_queue().read_header()?;
+        Ok(IpcStatusSnapshot {
+            version,
+            header,
+            counters,
+            m2s,
+        })
+    }
+
+    fn attach_ipc_v2_ready(
+        &self,
+        bram_selector: &BramSelector,
+        mbox_device: &str,
+        timeout_ms: u64,
+    ) -> Result<IpcTransport, HpsError> {
+        let bram = self.open_bram(bram_selector)?;
+        let mbox = self.open_mailbox(mbox_device)?;
+        let transport = IpcTransport::new(bram, mbox);
+        let clock = self.backend.clock();
+        let start = clock.now_ns();
+        let budget = clock.scale_timeout_ns(Duration::from_millis(timeout_ms));
+        let deadline = start.saturating_add(budget);
+        loop {
+            match transport.probe_kernel_version() {
+                Ok(KernelIpcVersion::V2) => {
+                    transport.validate_header()?;
+                    return Ok(transport);
+                }
+                Ok(KernelIpcVersion::V1) => {
+                    return Err(HpsError::Ipc(IpcError::UnsupportedVersion(1)));
+                }
+                Err(IpcError::Uninitialized) => {
+                    if clock.now_ns() >= deadline {
+                        return Err(HpsError::Ipc(IpcError::Uninitialized));
+                    }
+                    clock.sleep_poll(Duration::from_millis(1));
+                }
+                Err(err) => return Err(HpsError::Ipc(err)),
+            }
+        }
+    }
+
+    /// Single-process Tokio IPC v2 session that stages `data` into `USB_TX_BUF`,
+    /// dispatches `MBOX_CMD_EVENT(USB_TX_DATA)` through the M-mode monitor ->
+    /// `SSIP` -> S-mode kernel handler, and verifies both the matching
+    /// `OP_EVT_USB_TX_DONE` IPC v2 event and the `m2s_events` header counters
+    /// (including exact FNV-1a 64-bit checksum).
+    pub fn ipc_usb_tx(
+        &self,
+        bram_selector: &BramSelector,
+        mbox_device: &str,
+        buf_offset: u64,
+        data: &[u8],
+        cookie: u64,
+        timeout_ms: u64,
+    ) -> Result<IpcUsbTxOutcome, HpsError> {
+        let transport = self.attach_ipc_v2_ready(bram_selector, mbox_device, timeout_ms)?;
+        let m2s = transport.m2s_queue();
+        m2s.validate_header()?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(HpsError::Io)?;
+        let timeout = Duration::from_millis(timeout_ms);
+        let options = AsyncIpcOptions {
+            default_request_timeout: timeout,
+            irq_wait_slice: Duration::from_millis(50),
+            poll_interval: Duration::from_millis(1),
+            command_channel_capacity: 16,
+            event_channel_capacity: 64,
+        };
+        let (receipt, done) = runtime.block_on(async {
+            let waiter: Box<dyn crate::async_ipc::AsyncIrqWaiter> =
+                match self.backend.open_async_irq(mbox_device) {
+                    Ok(waiter) => waiter,
+                    Err(HpsError::Uio(
+                        UioError::IrqNotAvailable | UioError::IrqControlUnsupported,
+                    )) => Box::new(PollOnlyAsyncIrqWaiter),
+                    Err(err) => return Err(err),
+                };
+            let mut ipc =
+                spawn_ipc_driver(transport, waiter, Arc::new(BuiltInHostHandler), options);
+            let client = ipc.client();
+            let receipt = client
+                .send_usb_tx_data(buf_offset, data, cookie, Some(timeout))
+                .await?;
+            let done_evt = tokio::time::timeout(timeout, async {
+                loop {
+                    let Some(evt) = ipc.next_event().await else {
+                        return Err(IpcError::DriverStopped);
+                    };
+                    if let Some(done) = evt.usb_tx_done() {
+                        if done.mbox_seq == receipt.mbox_seq && done.transfer_cookie == cookie {
+                            return Ok(done);
+                        }
+                    }
+                }
+            })
+            .await
+            .map_err(|_| HpsError::Ipc(IpcError::Timeout))?
+            .map_err(HpsError::Ipc)?;
+            ipc.shutdown().await;
+            Ok((receipt, done_evt))
+        })?;
+        let m2s_after = m2s.read_header()?;
+        Ok(IpcUsbTxOutcome {
+            receipt,
+            done,
+            m2s_after,
+        })
+    }
+
+    /// Single-process bidirectional IPC v2 smoke run (`PING`, `ECHO`,
+    /// `GET_STATS`, `TEST_CALL_HPS -> HOST_ECHO -> EVT_HOST_CALL_DONE`, plus
+    /// optional `USB_TX_DATA` dispatch and verification). Runnable identically
+    /// on DE10-Nano over SSH and against `--sim-socket`.
+    pub fn ipc_smoke(
+        &self,
+        bram_selector: &BramSelector,
+        mbox_device: &str,
+        echo_payload: &[u8],
+        usb_tx: Option<(u64, &[u8], u64)>,
+        timeout_ms: u64,
+    ) -> Result<IpcSmokeOutcome, HpsError> {
+        let transport = self.attach_ipc_v2_ready(bram_selector, mbox_device, timeout_ms)?;
+        let m2s = transport.m2s_queue();
+        if usb_tx.is_some() {
+            m2s.validate_header()?;
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(HpsError::Io)?;
+        let timeout = Duration::from_millis(timeout_ms);
+        let options = AsyncIpcOptions {
+            default_request_timeout: timeout,
+            irq_wait_slice: Duration::from_millis(50),
+            poll_interval: Duration::from_millis(1),
+            command_channel_capacity: 16,
+            event_channel_capacity: 64,
+        };
+        let (uptime_ticks, echoed, stats, host_call, usb_tx_pair) = runtime.block_on(async {
+            let waiter: Box<dyn crate::async_ipc::AsyncIrqWaiter> =
+                match self.backend.open_async_irq(mbox_device) {
+                    Ok(waiter) => waiter,
+                    Err(HpsError::Uio(
+                        UioError::IrqNotAvailable | UioError::IrqControlUnsupported,
+                    )) => Box::new(PollOnlyAsyncIrqWaiter),
+                    Err(err) => return Err(err),
+                };
+            let mut ipc =
+                spawn_ipc_driver(transport, waiter, Arc::new(BuiltInHostHandler), options);
+            let client = ipc.client();
+
+            let uptime = tokio::time::timeout(timeout, client.ping())
+                .await
+                .map_err(|_| HpsError::Ipc(IpcError::Timeout))?
+                .map_err(HpsError::Ipc)?;
+            let echoed = tokio::time::timeout(timeout, client.echo(echo_payload))
+                .await
+                .map_err(|_| HpsError::Ipc(IpcError::Timeout))?
+                .map_err(HpsError::Ipc)?;
+            let stats = tokio::time::timeout(timeout, client.get_stats())
+                .await
+                .map_err(|_| HpsError::Ipc(IpcError::Timeout))?
+                .map_err(HpsError::Ipc)?;
+
+            let tag = b"cli-smoke-host-call";
+            let corr = tokio::time::timeout(timeout, client.test_call_hps(500, tag))
+                .await
+                .map_err(|_| HpsError::Ipc(IpcError::Timeout))?
+                .map_err(HpsError::Ipc)?;
+            let host_call = tokio::time::timeout(timeout, async {
+                loop {
+                    let Some(evt) = ipc.next_event().await else {
+                        return Err(IpcError::DriverStopped);
+                    };
+                    if let Some(done) = evt.host_call_done() {
+                        if done.corr_id == corr {
+                            return Ok(done);
+                        }
+                    }
+                }
+            })
+            .await
+            .map_err(|_| HpsError::Ipc(IpcError::Timeout))?
+            .map_err(HpsError::Ipc)?;
+            if host_call.outcome != HOST_CALL_OK {
+                return Err(HpsError::Ipc(IpcError::RemoteStatus {
+                    opcode: crate::protocol::ipc::OP_EVT_HOST_CALL_DONE,
+                    status: host_call.outcome,
+                }));
+            }
+
+            let usb_pair = if let Some((buf_offset, data, cookie)) = usb_tx {
+                let receipt = client
+                    .send_usb_tx_data(buf_offset, data, cookie, Some(timeout))
+                    .await?;
+                let done = tokio::time::timeout(timeout, async {
+                    loop {
+                        let Some(evt) = ipc.next_event().await else {
+                            return Err(IpcError::DriverStopped);
+                        };
+                        if let Some(done) = evt.usb_tx_done() {
+                            if done.mbox_seq == receipt.mbox_seq && done.transfer_cookie == cookie {
+                                return Ok(done);
+                            }
+                        }
+                    }
+                })
+                .await
+                .map_err(|_| HpsError::Ipc(IpcError::Timeout))?
+                .map_err(HpsError::Ipc)?;
+                Some((receipt, done))
+            } else {
+                None
+            };
+
+            ipc.shutdown().await;
+            Ok((uptime, echoed, stats, host_call, usb_pair))
+        })?;
+        let m2s_after = m2s.read_header()?;
+        let usb_tx = usb_tx_pair.map(|(receipt, done)| IpcUsbTxOutcome {
+            receipt,
+            done,
+            m2s_after,
+        });
+        Ok(IpcSmokeOutcome {
+            uptime_ticks,
+            echoed,
+            stats,
+            host_call,
+            usb_tx,
+            m2s_after,
+        })
+    }
+
+    /// Low-level doorbell-only boot request (does not write DDR or run the
+    /// active-payload ownership guard), preserving explicit testing of
+    /// `BOOT_REASON_PAYLOAD_ACTIVE` rejection by a running payload.
+    pub fn boot_send_doorbell_only(
+        &self,
+        base: u64,
+        entry: u64,
+        img_len: u64,
+        seq: Option<u64>,
+        timeout_ms: u64,
+        wait_mode: WaitMode,
+    ) -> Result<(CoreStatus, WaitStrategyUsed), HpsError> {
+        let mbox = self.open_mailbox(mailbox::DEVICE_NAME)?;
+        mbox.id()?;
+        let seq = match seq {
+            Some(seq) => seq,
+            None => {
+                let count = mbox.doorbell_count()?;
+                count
+                    .checked_add(1)
+                    .ok_or(HpsError::Wait(WaitError::SequenceOutOfRange))?
+            }
+        };
+        let boot_options = BootOptions {
+            base,
+            entry,
+            seq,
+            timeout_ms,
+            cmd: platform::MBOX_CMD_BOOT,
+            mode: BootMode::Machine,
+        };
+        let irq_handle = match wait_mode {
+            WaitMode::Poll => None,
+            WaitMode::Irq => Some(self.open_uio_irq(mailbox::DEVICE_NAME)?),
+            WaitMode::Auto => self.open_uio_irq(mailbox::DEVICE_NAME).ok(),
+        };
+        let waiter: Option<&dyn IrqWaiter> = irq_handle.as_deref();
+        Ok(boot::send_request_without_staging(
+            &mbox,
+            img_len,
+            &boot_options,
+            wait_mode,
+            waiter,
+        )?)
     }
 
     // ---------------------------------------------------------------------
@@ -663,6 +1440,185 @@ impl IngridHps {
         Ok(self
             .bringup_control()?
             .set_restart_timeout_cycles(cycles)?)
+    }
+
+    /// Unified, idempotent HPS-controlled core reset & DDR reboot:
+    /// 1. Pre-validates payload file/bytes and DDR boot range (`InvalidBootRange`)
+    ///    and verifies mailbox identity & IRQ capabilities *before* touching any
+    ///    reset or memory register (zero side effects on bad arguments).
+    /// 2. Executes a DDR-safe warm core reset into `--hold` (`AUTO_RESUME=0`),
+    ///    draining low-bus slaves + Cyclone V DDR banks + `ingrid_cache_seam`,
+    ///    soft-resetting core/UART/CLINT/`cache_ctrl`/mailbox, and surfacing
+    ///    typed [`crate::DrainStage`] timeouts while leaving the core safely
+    ///    held/parked on error.
+    /// 3. While the core is held in reset (zero concurrent core DDR traffic):
+    ///    stages & byte-for-byte verifies `[base, base+len)` in DDR (leaving
+    ///    all non-overlapping DDR preserved), OR for `ReuseDdr` (`--no-stage`)
+    ///    performs zero DDR writes and validates DDR readability.
+    /// 4. Opens the mailbox UIO IRQ handle, releases the core (`core_release`),
+    ///    and waits with a bounded deadline for bootloader `CORE_READY`.
+    /// 5. Stages & rings the mailbox `CMD_BOOT` request (`BootMode::Machine` or
+    ///    `BootMode::Supervisor`), waits for the sequence-matched boot result,
+    ///    and collects the BRAM `HANDOFF` record + `RESULT` evidence.
+    pub fn core_reboot(&self, options: &CoreRebootOptions) -> Result<CoreRebootReport, HpsError> {
+        // 1. Pre-resolve payload and pre-validate DDR boot range BEFORE resetting.
+        let (staged_bytes, img_len): (Option<Vec<u8>>, u64) = match &options.payload {
+            RebootPayloadSource::StageFile(path) => {
+                let metadata = fs::metadata(path).map_err(|err| {
+                    HpsError::Boot(BootError::PayloadRead(err.kind(), err.to_string()))
+                })?;
+                if metadata.len() > platform::PAYLOAD_SIZE {
+                    return Err(HpsError::Boot(BootError::PayloadTooLarge(
+                        platform::PAYLOAD_SIZE,
+                    )));
+                }
+                let bytes = fs::read(path).map_err(|err| {
+                    HpsError::Boot(BootError::PayloadRead(err.kind(), err.to_string()))
+                })?;
+                let len = bytes.len() as u64;
+                (Some(bytes), len)
+            }
+            RebootPayloadSource::StageBytes(bytes) => {
+                let len = bytes.len() as u64;
+                (Some(bytes.clone()), len)
+            }
+            RebootPayloadSource::ReuseDdr { img_len } => (None, *img_len),
+        };
+        boot::validate_boot_range(options.base, options.entry, img_len)?;
+
+        // Verify device access, mailbox identity, and IRQ mode BEFORE resetting.
+        let mbox = self.open_mailbox(mailbox::DEVICE_NAME)?;
+        mbox.id()?;
+        if options.wait_mode == WaitMode::Irq && !mbox.caps()?.hps_notify {
+            return Err(HpsError::Boot(BootError::Wait(
+                WaitError::HpsNotificationUnsupported,
+            )));
+        }
+        let bram = self.open_bram(&BramSelector::default())?;
+        let ddr = self.open_ddr(&options.ddr_selector)?;
+
+        // 2. DDR-safe warm reset into --hold (AUTO_RESUME=0).
+        let restart = self.core_restart(&CoreRestartOptions {
+            auto_resume: false,
+            hw_timeout_cycles: options.hw_timeout_cycles,
+            poll_timeout_ms: options.timeout_ms,
+        })?;
+
+        // 3. Stage or validate DDR while core is held in reset (zero core DDR traffic).
+        let staged_to_ddr = match staged_bytes {
+            Some(bytes) => {
+                ddr.load_image(&bytes, options.base)
+                    .map_err(BootError::Ddr)?;
+                true
+            }
+            None => {
+                // Zero DDR writes: confirm entry & range endpoints are readable.
+                let base_off = options.base - platform::PAYLOAD_BASE;
+                let entry_off = options.entry - platform::PAYLOAD_BASE;
+                let mut probe = [0u8; 4];
+                let entry_probe_len = (options.base + img_len - options.entry).min(4) as usize;
+                ddr.read_payload(entry_off, &mut probe[..entry_probe_len])
+                    .map_err(|err| BootError::Ddr(DdrError::Access(err)))?;
+                let mut edge = [0u8; 1];
+                ddr.read_payload(base_off, &mut edge)
+                    .map_err(|err| BootError::Ddr(DdrError::Access(err)))?;
+                ddr.read_payload(base_off + img_len - 1, &mut edge)
+                    .map_err(|err| BootError::Ddr(DdrError::Access(err)))?;
+                false
+            }
+        };
+
+        // 4. Open UIO IRQ handle BEFORE releasing core so bootloader's
+        //    `publishReady()` (`CORE_READY` + `HPS_NOTIFY`) is never missed.
+        let irq_handle = match options.wait_mode {
+            WaitMode::Poll => None,
+            WaitMode::Irq => Some(self.open_uio_irq(mailbox::DEVICE_NAME)?),
+            WaitMode::Auto => self.open_uio_irq(mailbox::DEVICE_NAME).ok(),
+        };
+        let waiter: Option<&dyn IrqWaiter> = irq_handle.as_deref();
+
+        let rel = self.core_release()?;
+        if !rel.requested || !rel.released {
+            return Err(HpsError::Ghrd(GhrdError::CoreReleaseNotEffective {
+                requested: rel.requested,
+                released: rel.released,
+            }));
+        }
+
+        let (ready_status, ready_wait_strategy) =
+            mbox.wait_ready_with_mode(options.timeout_ms, options.wait_mode, waiter)?;
+
+        // 5. Execute normal mailbox boot handshake & wait for acknowledgement.
+        let seq = match options.seq {
+            Some(seq) => seq,
+            None => {
+                let count = mbox.doorbell_count()?;
+                count
+                    .checked_add(1)
+                    .ok_or(HpsError::Wait(WaitError::SequenceOutOfRange))?
+            }
+        };
+        let boot_options = BootOptions {
+            base: options.base,
+            entry: options.entry,
+            seq,
+            timeout_ms: options.timeout_ms,
+            cmd: platform::MBOX_CMD_BOOT,
+            mode: options.mode,
+        };
+        let (status, wait_strategy) = boot::send_request_without_staging(
+            &mbox,
+            img_len,
+            &boot_options,
+            options.wait_mode,
+            waiter,
+        )?;
+        let mut handoff = None;
+        let mut evidence = None;
+        if status.result != CoreResult::Rejected {
+            let record = bram
+                .wait_handoff(seq, options.timeout_ms)
+                .map_err(|err| HpsError::Boot(BootError::Handoff(err)))?;
+            let clock = self.backend.clock();
+            clock.settle_before_evidence();
+            let first = bram.result_area()?;
+            clock.sleep_evidence(Duration::from_millis(EVIDENCE_INTERVAL_MS));
+            let second = bram.result_area()?;
+            let published = first.magic == platform::RESULT_MAGIC
+                && second.magic == platform::RESULT_MAGIC;
+            let advancing = second.counter != first.counter;
+            handoff = Some(record);
+            evidence = Some(ResultEvidence {
+                first,
+                second,
+                published,
+                advancing,
+            });
+        }
+        let boot = BootRunOutcome {
+            payload_len: usize::try_from(img_len).unwrap_or(usize::MAX),
+            base: options.base,
+            entry: options.entry,
+            seq,
+            timeout_ms: options.timeout_ms,
+            mode: options.mode,
+            wait_strategy,
+            status,
+            handoff,
+            evidence,
+        };
+        Ok(CoreRebootReport {
+            restart,
+            staged_to_ddr,
+            ddr_preserved_outside_image: true,
+            payload_len: img_len,
+            base: options.base,
+            entry: options.entry,
+            mode: options.mode,
+            ready_status,
+            ready_wait_strategy,
+            boot,
+        })
     }
 
     // ---------------------------------------------------------------------

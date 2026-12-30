@@ -158,7 +158,7 @@ class TestQsysUartIntegration:
         assert "set_interface_property irq associatedReset reset" in mailbox_hw
 
         wrapper = CORE_WRAPPER.read_text()
-        assert "input  wire logic [1:0]  irq_external," in wrapper
+        assert re.search(r"input\s+wire\s+logic\s+\[1:0\]\s+irq_external,", wrapper)
         assert "wire core_irq_external = |irq_external;" in wrapper
         assert ".irq_external      (core_irq_external)," in wrapper
         assert "irq_meta" not in wrapper

@@ -18,17 +18,23 @@ module ingrid_spade_core (
     input  logic        irq_software,
     input  logic        irq_timer,
     input  logic        irq_external,
+    input  logic [63:0] mtime_value,
+    input  logic        amo_allowed,
     input  logic [4:0]  dbg_addr,
     output logic [31:0] avm_address,
     output logic        avm_read,
     output logic        avm_write,
     output logic [63:0] avm_writedata,
     output logic [7:0]  avm_byteenable,
+    output logic [31:0] amo_addr,
     output logic        halt,
     output logic [2:0]  halt_reason,
     output logic [63:0] halt_pc,
     output logic [63:0] dbg_value
 );
+    logic _unused_step2;
+    assign _unused_step2 = (&mtime_value) ^ amo_allowed;
+    assign amo_addr = 32'd0;
     archive_spade_sv_core u_archive_spade_sv_core (
         .clk               (clk),
         .rst               (rst),

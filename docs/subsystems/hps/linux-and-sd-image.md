@@ -13,10 +13,17 @@
 > [2026-12-26 board evidence](../../history/bringup-log/28-hps-uart-board-evidence.md),
 > [2026-12-30 50 MHz bring-up](../../history/bringup-log/30-50mhz-single-source-clock-bringup.md),
 > and [2026-12-30 UIO IRQ & warm-restart bring-up](../../history/bringup-log/31-hps-uio-irq-and-warm-restart-bringup.md)).
-> FPGA reconfiguration in those sessions was performed manually over **JTAG**
-> (`quartus_pgm`). Rust-controlled FPGA programming, runtime configfs FPGA
-> overlays, fabric UART RX board validation, and dedicated live-board RV64M
-> and CLINT payload runs remain pending.
+> The split **32 KiB BRAM / 64 MiB DDR3 main-memory** architecture adds
+> `image/kernel-de10-nano-ddr-cache.patch` (`/reserved-memory` `no-map` at
+> `0x3000_0000..0x33FF_FFFF`, `ingrid-ddr` and `ingrid-cache` UIO nodes,
+> shrunk 32 KiB `ghrd-bram`, and `&fpga_bridge3`), compressed `.rbf`
+> generation (`-o bitstream_compression=on` for `MSEL=0x0A`), and U-Boot
+> `boot.scr` boot-time `fpga load` + `bridge enable 2` (`BIT(1)` = LWHPS2FPGA
+> only while unconditionally applying `fpgaport_rst = 0x1FF` and
+> `staticcfg.applycfg` safely from U-Boot I-cache before Linux boots);
+> live DE10-Nano board validation of this DDR3/F2SDRAM/compressed-RBF boot
+> flow, Rust-controlled runtime configfs FPGA overlays, fabric UART RX board
+> validation, and dedicated live-board RV64M/CLINT runs remain pending.
 
 Sources: zangman DE10-Nano guide (referencing 2026-era tags such as U-Boot
 `v2026.07`), plus Intel/Altera SoC FPGA conventions and verified DE10-Nano
@@ -58,59 +65,83 @@ The zangman guide additionally stresses: MSEL switches all ON, and overlayfs
 + configfs enabled in the kernel; that guide's `socfpga-5.12` branch reference
 is dated — any modern kernel works with the options above.
 
-## Runtime FPGA programming flow (from Linux, no reboot)
+## Boot-time vs. runtime FPGA programming & F2SDRAM lifecycle
 
-1. Compile design → `.sof` (headless: `uv run ingrid build soc`).
-2. Convert: `quartus_cpf -c design.sof design.rbf` (the `rbf` ninja target,
-   wired into `ingrid build soc`).
-3. Device tree overlay `design.dtso` targeting `/soc/base_fpga_region` with
-   `firmware-name = "design.rbf";` (+ `#address-cells/#size-cells = <1>`).
-   Compile: `dtc -O dtb -o design.dtbo -b 0 -@ design.dtso`.
-4. Copy `.rbf` + `.dtbo` to `/lib/firmware` on the board.
-5. Apply via configfs:
-   ```bash
-   mount -t configfs none /config
-   mkdir /config/device-tree/overlays/ingrid
-   echo -n design.dtbo > /config/device-tree/overlays/ingrid/path
-   cat /config/device-tree/overlays/ingrid/status   # -> applied
-   ```
-6. Re-programming: `rmdir` the overlay dir, update files, repeat.
-
-Note: mainline Linux 6.18.68 in this project enables `CONFIG_OF_OVERLAY` but
-does not expose the `/sys/kernel/config/device-tree/overlays` endpoint. The
-GHRD BRAM node is therefore in the base board DTB (see `hps/README.md`), not a
-runtime configfs overlay; a runtime overlay path would need additional kernel
-support.
-
-Alternative at boot time: U-Boot `fpga load` from a `u-boot.scr` boot script
-(preferred over editing `config_distro_bootcmd.h` per zangman's example —
-the script survives kernel/U-Boot upgrades).
+1. Compile design → `.sof` (headless: `ninja -f build/build.ninja ghrd-bitstream`).
+2. Convert to compressed `.rbf`: `quartus_cpf -c -o bitstream_compression=on design.sof design.rbf`
+   (the `ghrd-rbf` / `rbf` Ninja targets). Cyclone V `MSEL=0x0A` (DE10-Nano
+   default for HPS passive-parallel configuration) **requires** bitstream
+   compression; uncompressed `.rbf` fails `fpga load`.
+3. **Boot-time U-Boot path (required for F2SDRAM0 / DDR3 main memory):**
+   Cyclone V's `sdr.ctrlcfg.staticcfg.applycfg` bit latches `fpgaportrst` and
+   F2SDRAM0 port configuration into the SDRAM controller and **must execute
+   while DDR3 traffic is idle** (from U-Boot I-cache before Linux boots —
+   never from live Linux userspace or a running kernel). The generated
+   `boot.scr` (`BootConfig.render_boot_cmd()` in `pybuild/config/image.py`,
+   standalone Ninja target `boot-script`) handles both SD-card and JTAG flows:
+   - If `soc_system.rbf` is present on the FAT boot partition (`mmc 0:2`),
+     U-Boot loads it to `0x0220_0000` (clear of `zImage` at `0x0100_0000`,
+     `boot.scr` at `0x0210_0000`, the DTB, and the `0x3000_0000..0x33FF_FFFF`
+     DDR carveout), runs `fpga load 0 ${fpga_addr_r} ${filesize}`, and calls
+     `bridge enable 2` (`BIT(1)` releases only the LWHPS2FPGA bridge,
+     keeping unused `hps2fpga`/`fpga2hps` in reset with `brgmodrst=0x5` /
+     `l3remap=0x11` while unconditionally writing `fpgaport_rst = 0x1FF` and
+     executing `staticcfg.applycfg` before `bootz`).
+   - If `soc_system.rbf` is absent (for example, a JTAG-loaded FPGA across a
+     warm HPS reboot), `boot.scr` checks `fpgamgr.stat` (`0xFF70_6000`) `& 7 == 4`
+     (User Mode) and `fpgamgr.gpio_ext_porta` (`0xFF70_6850`) `& 0x802 == 0x802`
+     (`fpga_power_on` + `conf_done`) before running `bridge enable 2`.
+4. **Runtime configfs overlay note:** Mainline Linux 6.18.68 in this project
+   enables `CONFIG_OF_OVERLAY` but does not expose
+   `/sys/kernel/config/device-tree/overlays`. All Ingrid UIO nodes (`ghrd-bram`,
+   `ingrid-mbox`, `ingrid-cache`, `ingrid-ddr`) therefore live in the base
+   board DTB via incremental patches under `image/`, not a runtime configfs
+   overlay.
 
 ## MMIO + interrupts from userspace
 
-- The first pass exposes the confirmed GHRD shared BRAM
-  (`onchip_memory2_0.s1`, HPS physical `0xff220000–0xff23ffff`) through
-  `uio_pdrv_genirq` with no interrupt. The DT node is in
-  `image/kernel-de10-nano-uio-bram.patch`; because the built-in driver's
+- **Shared BRAM (`ghrd-bram`):** `onchip_memory2_0.s1` is exposed at HPS
+  physical `0xFF22_0000–0xFF22_7FFF` (**32 KiB**; originally 128 KiB in
+  `image/kernel-de10-nano-uio-bram.patch`, shrunk to `0x8000` by the
+  incremental `image/kernel-de10-nano-ddr-cache.patch`) through
+  `uio_pdrv_genirq` with no interrupt. Because the built-in driver's
   compatible match table is empty by default, `BootConfig.extra_bootargs`
   sets `uio_pdrv_genirq.of_id=uio_pdrv_genirq` and the node uses
   `linux,uio-name = "ghrd-bram"`.
-- The HPS boot milestone (docs/19-hps-boot-handoff.md) adds the
-  `ingrid_mailbox` doorbell at lightweight offset `0x8000` (HPS physical
-  `0xff208000`, register span `0x100`, one page claimed in the DT) as a
-  second `uio_pdrv_genirq` node named `ingrid-mbox`. Its base DT node lives in
-  `image/kernel-de10-nano-uio-mbox.patch` (kept separate from the BRAM patch
-  so an existing BRAM-patched kernel tree updates cleanly), and the
-  incremental patch `image/kernel-de10-nano-uio-mbox-irq.patch` attaches
+- **Mailbox (`ingrid-mbox`):** `ingrid_mailbox` at lightweight offset
+  `0x8000` (HPS physical `0xFF20_8000`, register span `0x100`, one 4 KiB page
+  claimed in the DT) is exposed as `ingrid-mbox`. Its base DT node lives in
+  `image/kernel-de10-nano-uio-mbox.patch`, and
+  `image/kernel-de10-nano-uio-mbox-irq.patch` attaches
   `interrupt-parent = <&intc>;` and `interrupts = <0 43 IRQ_TYPE_LEVEL_HIGH>;`
   matching `ingrid_mailbox.irq_hps -> hps_0.f2h_irq0[3]` (`FPGA_IRQ3`, GIC ID
-  `75`, GIC SPI `43`, active-high level `4`). The Rust `ingrid-hps` library
-  owns the reusable boot boundary (staging/readback verification, mailbox
-  request/status/notification, race-free UIO interrupt waiting with polling
-  fallback, timeouts, handoff/result readers) behind one public API;
-  `ingrid-hps mbox ...` and `ingrid-hps boot run --payload FILE` are thin CLI
-  clients built on it. Both devices are discovered by sysfs name; no
-  `/dev/uioN` index is assumed.
+  `75`, GIC SPI `43`, active-high level `4`).
+- **Cache/DDR control (`ingrid-cache`):** `image/kernel-de10-nano-ddr-cache.patch`
+  exposes `ingrid_cache_ctrl` at lightweight offset `0x9000` (HPS physical
+  `0xFF20_9000`, 4 KiB page, no interrupt) as `uio_pdrv_genirq` node
+  `ingrid-cache` (register map in [Cache Control IP](../platform-designer/cache-ctrl-ip.md)
+  and [DDR3 & Cache Seam](../../features/ddr3-and-cache-seam.md)).
+- **Shared 64 MiB DDR3 main memory (`ingrid-ddr`) & F2SDRAM bridge:**
+  `image/kernel-de10-nano-ddr-cache.patch` carves out HPS physical
+  `0x3000_0000–0x33FF_FFFF` (64 MiB at the start of ARMv7 HighMem, preserving
+  all 768 MiB of LowMem and staying 127.5 MiB below U-Boot's relocated
+  runtime/SMBIOS footprint at `0x3BF7_D000`) under `/reserved-memory` with
+  `no-map` so Linux never creates cacheable page-table mappings for it. A
+  dedicated `/soc/ingrid-ddr@30000000` `uio_pdrv_genirq` node (`linux,uio-name
+  = "ingrid-ddr"`, referencing `memory-region = <&ingrid_ddr_reserved>`) maps
+  the 64 MiB window into userspace via `UIO_MEM_PHYS` (`pgprot_noncached`),
+  since Linux `drivers/of/platform.c` does not auto-populate platform devices
+  for `/reserved-memory` children. The same patch enables `&fpga_bridge3`
+  (`altr,socfpga-fpga2sdram-bridge` at `0xFFC2_5080`) and lists both
+  `< &fpga_bridge0 >` and `< &fpga_bridge3 >` on `base_fpga_region`.
+- The Rust `ingrid-hps` library owns the reusable boot boundary (DDR3 payload
+  staging/readback verification, BRAM handoff/result/IPC access,
+  `ingrid_cache_ctrl` maintenance/diagnostics, mailbox request/status/notification,
+  race-free UIO interrupt waiting with polling fallback, timeouts, and
+  payload-active staging guard) behind one public API; `ingrid-hps mbox ...`,
+  `ingrid-hps boot run --payload FILE`, etc. are thin CLI clients built on it.
+  All four UIO devices (`ghrd-bram`, `ingrid-mbox`, `ingrid-cache`,
+  `ingrid-ddr`) are discovered by sysfs name; no `/dev/uioN` index is assumed.
 - The Rust library's composable primitives provide discovery,
   sysfs-offset-aware map planning, bounds/alignment checks, `/dev/uioN`
   mapping, explicit volatile 8/16/32/64-bit MMIO with ordered 32-bit 64-bit
@@ -254,8 +285,10 @@ Unix domain socket connection to `build/sim/verilator-hps/ingrid_fabric_sim`).
 Passing `--sim-socket PATH` (or setting `INGRID_SIM_SOCKET=PATH`) runs the real
 `ingrid-hps` CLI commands (`core`, `bram`, `mbox`, `boot`, `uio`) directly
 against the Verilator fabric simulator carrying the Spade core,
-`ingrid_bringup`, `ingrid_mailbox`, `ingrid_uart`, `ingrid_clint`, a portable
-128 KiB dual-port BRAM, and a `uio_pdrv_genirq`-style level IRQ model.
+`ingrid_cache_seam`, `ingrid_bringup`, `ingrid_mailbox`, `ingrid_uart`,
+`ingrid_clint`, `ingrid_cache_ctrl`, a portable 32 KiB dual-port BRAM, a
+shared 64 MiB behavioral DDR3 model (with configurable latency/wait states),
+and a `uio_pdrv_genirq`-style level IRQ model.
 
 Scope boundary: `SimBackend` verifies the Rust protocol/CLI stack, Zig
 bootloader/payload execution, level-IRQ waiting and polling fallback, warm core

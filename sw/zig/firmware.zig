@@ -13,6 +13,7 @@
 
 pub const platform = @import("platform");
 pub const arch = @import("arch.zig");
+pub const cache_ctrl = arch.cache_ctrl;
 pub const mmio = @import("mmio.zig");
 pub const clint = @import("clint.zig");
 pub const mailbox = @import("mailbox.zig");

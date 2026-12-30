@@ -13,15 +13,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::config::BoundaryConfig;
 use crate::error::{
-    AccessError, BootError, BramError, GhrdError, HandoffWaitError, HpsError, MailboxError,
-    UioError, WaitError,
+    AccessError, BootError, CacheCtrlError, DdrError, GhrdError, HandoffWaitError, HpsError,
+    MailboxError, StagingGuardReason, UioError, WaitError,
 };
 use crate::ghrd::{
     CORE_CONTROL_ADDR, CORE_HALTED_BIT, CORE_RELEASE_BIT, CORE_RELEASED_BIT, CORE_STATUS_ADDR,
     GHRD_BRAM_ADDR, GHRD_BRAM_SIZE, GHRD_LW_BRIDGE_RESET_MASK, GHRD_OTHER_BRIDGES_RESET_MASK,
-    GHRD_SYSID, GhrdHardware, core_release_requested, core_release_write_value, core_status_halted,
-    core_status_released, ghrd_lw_bridge_deassert_value, ghrd_lw_bridge_enabled,
-    ghrd_other_bridges_are_reset, matches_ghrd_bram_plan,
+    GHRD_SYSID, DrainStage, GhrdHardware, RestartStatus, core_release_requested,
+    core_release_write_value, core_status_halted, core_status_released,
+    ghrd_lw_bridge_deassert_value, ghrd_lw_bridge_enabled, ghrd_other_bridges_are_reset,
+    matches_ghrd_bram_plan,
 };
 use crate::hps::{BootRunOptions, BramSelector, IngridHps};
 use crate::linux::uio::{
@@ -35,6 +36,10 @@ use crate::mmio::{AccessLog, Mmio};
 use crate::platform;
 use crate::protocol::boot::{self, BootOptions};
 use crate::protocol::bram::{self as bram_protocol, Bram};
+use crate::protocol::cache_ctrl::{
+    self as cache_ctrl_protocol, CacheCaps, CacheCtrl, CacheErrorMask, CacheStatus,
+};
+use crate::protocol::ddr::{self as ddr_protocol, Ddr, DdrAccessMode, DdrSelector, DdrTransport};
 use crate::protocol::mailbox::{
     self as mailbox_protocol, Caps, CoreResult, CoreStatus, IrqStatus, Mailbox, boot_reason_name,
     handoff_state_name,
@@ -199,6 +204,53 @@ impl Fixture {
         );
     }
 
+    fn add_ddr_device(&self, index: usize) {
+        self.add_device(
+            index,
+            ddr_protocol::DEVICE_NAME,
+            &[FixtureMap {
+                index: 0,
+                name: "ddr",
+                addr: platform::DDR_HPS_PHYS_BASE,
+                size: platform::DDR_SIZE,
+                offset: 0,
+            }],
+            platform::DDR_SIZE,
+        );
+    }
+
+    fn add_cache_ctrl_device(&self, index: usize) {
+        self.add_device(
+            index,
+            cache_ctrl_protocol::DEVICE_NAME,
+            &[FixtureMap {
+                index: 0,
+                name: "cache-ctrl",
+                addr: platform::CACHE_CTRL_HPS_PHYS_BASE,
+                size: platform::CACHE_CTRL_HPS_SPAN,
+                offset: 0,
+            }],
+            platform::CACHE_CTRL_HPS_SPAN,
+        );
+        self.write_u64(index, platform::CACHE_CTRL_ID, platform::CACHE_CTRL_ID_VALUE);
+        self.write_u64(
+            index,
+            platform::CACHE_CTRL_CAPS,
+            platform::CACHE_CTRL_CAPS_VALUE,
+        );
+        self.write_u64(
+            index,
+            platform::CACHE_CTRL_DDR_CORE_BASE,
+            platform::DDR_CORE_BASE,
+        );
+        self.write_u64(index, platform::CACHE_CTRL_DDR_SPAN, platform::DDR_SIZE);
+        self.write_u64(
+            index,
+            platform::CACHE_CTRL_DDR_HPS_PHYS_BASE,
+            platform::DDR_HPS_PHYS_BASE,
+        );
+    }
+
     fn populate_identity(&self, index: usize) {
         self.write_u64(index, platform::MBOX_ID, platform::MBOX_ID_VALUE);
         self.write_u64(index, platform::MBOX_CAPS, platform::MBOX_CAPS_VALUE);
@@ -286,19 +338,33 @@ fn empty_uio_device(name: &str, index: usize, maps: Vec<UioMap>) -> UioDevice {
 
 #[test]
 fn platform_constants_match_the_docs19_contract() {
+    assert_eq!(platform::BRAM_BASE, 0);
+    assert_eq!(platform::BRAM_SIZE, 0x8000);
+    assert_eq!(platform::BRAM_END, 0x8000);
+    assert_eq!(platform::BRAM_HPS_PHYS_BASE, 0xff220000);
     assert_eq!(platform::RAM_BASE, 0);
-    assert_eq!(platform::RAM_SIZE, 0x20000);
-    assert_eq!(platform::RAM_END, 0x20000);
+    assert_eq!(platform::RAM_SIZE, 0x8000);
+    assert_eq!(platform::RAM_END, 0x8000);
     assert_eq!(platform::BOOT_STACK_TOP, 0x4000);
     assert_eq!(platform::HANDOFF_BASE, 0x4000);
     assert_eq!(platform::RESULT_BASE, 0x4040);
-    assert_eq!(platform::PAYLOAD_BASE, 0x8000);
-    assert_eq!(platform::PAYLOAD_SIZE, 0x18000);
-    assert_eq!(platform::PAYLOAD_END, 0x20000);
+    assert_eq!(platform::IPC_BASE, 0x5000);
+    assert_eq!(platform::IPC_END, 0x8000);
+    assert_eq!(platform::DDR_CORE_BASE, 0x8000_0000);
+    assert_eq!(platform::DDR_SIZE, 0x0400_0000);
+    assert_eq!(platform::DDR_CORE_END, 0x8400_0000);
+    assert_eq!(platform::DDR_HPS_PHYS_BASE, 0x3000_0000);
+    assert_eq!(platform::DDR_HPS_PHYS_END, 0x3400_0000);
+    assert_eq!(platform::PAYLOAD_BASE, 0x8000_0000);
+    assert_eq!(platform::PAYLOAD_SIZE, 0x0400_0000);
+    assert_eq!(platform::PAYLOAD_END, 0x8400_0000);
     assert_eq!(platform::MAILBOX_BASE, 0x20000);
     assert_eq!(platform::MAILBOX_CORE_SPAN, 0x100);
     assert_eq!(platform::MAILBOX_HPS_PHYS_BASE, 0xff208000);
     assert_eq!(platform::MAILBOX_HPS_SPAN, 0x1000);
+    assert_eq!(platform::CACHE_CTRL_BASE, 0x20300);
+    assert_eq!(platform::CACHE_CTRL_HPS_PHYS_BASE, 0xff209000);
+    assert_eq!(platform::CACHE_CTRL_ID_VALUE, 0x494e475243414348);
     assert_eq!(platform::MBOX_ID_VALUE, 0x494e47524d424f58);
     assert_eq!(platform::HANDOFF_MAGIC, 0x494e47524944484f);
     assert_eq!(platform::RESULT_MAGIC, 0x494e475249444f4b);
@@ -316,6 +382,10 @@ fn platform_constants_match_the_docs19_contract() {
     assert_eq!(platform::BOOT_REASON_PAYLOAD_ACTIVE, 6);
     assert_eq!(platform::UART_BASE, 0x20100);
     assert_eq!(platform::UART_CORE_SPAN, 0x100);
+    assert_eq!(platform::BRINGUP_DRAIN_STAGE_BARRIER_CACHE_CTRL, 7);
+    assert_eq!(platform::BRINGUP_DRAIN_STAGE_DRAIN_DDR, 8);
+    assert_eq!(platform::BRINGUP_DRAIN_STAGE_INVAL_CACHE, 9);
+    assert_eq!(platform::BRINGUP_DRAIN_STAGE_HOLD_RESET, 10);
 }
 
 // ---------------------------------------------------------------------------
@@ -761,18 +831,57 @@ fn open_map_in_reports_missing_maps_and_missing_device_files() {
 }
 
 // ---------------------------------------------------------------------------
-// BRAM protocol (staging, verification, handoff, result)
+// DDR3 & BRAM protocols (staging, verification, translation, handoff, result)
 // ---------------------------------------------------------------------------
 
 #[test]
-fn payload_range_validation_rejects_before_after_overflow_and_zero() {
-    assert!(Bram::validate_payload_range(platform::PAYLOAD_BASE, 1).is_ok());
-    assert!(Bram::validate_payload_range(platform::PAYLOAD_END - 1, 1).is_ok());
-    assert!(Bram::validate_payload_range(platform::PAYLOAD_BASE, platform::PAYLOAD_SIZE).is_ok());
+fn ddr_translation_and_payload_range_validation_reject_bounds_and_zero() {
+    assert_eq!(
+        Ddr::core_to_offset(platform::DDR_CORE_BASE, 1).unwrap(),
+        0
+    );
+    assert_eq!(
+        Ddr::core_to_hps_phys(platform::DDR_CORE_BASE, 4).unwrap(),
+        platform::DDR_HPS_PHYS_BASE
+    );
+    assert_eq!(
+        Ddr::core_to_hps_phys(platform::DDR_CORE_BASE + 0x1234, 8).unwrap(),
+        platform::DDR_HPS_PHYS_BASE + 0x1234
+    );
+    assert_eq!(
+        Ddr::hps_phys_to_core(platform::DDR_HPS_PHYS_BASE + 0x1234, 8).unwrap(),
+        platform::DDR_CORE_BASE + 0x1234
+    );
+    assert!(matches!(
+        Ddr::core_to_hps_phys(platform::DDR_CORE_BASE - 4, 4),
+        Err(DdrError::AddressOutOfRange { .. })
+    ));
+    assert!(matches!(
+        Ddr::core_to_hps_phys(platform::DDR_CORE_END - 4, 8),
+        Err(DdrError::AddressOutOfRange { .. })
+    ));
+    assert!(matches!(
+        Ddr::hps_phys_to_core(platform::DDR_HPS_PHYS_BASE - 4, 4),
+        Err(DdrError::AddressOutOfRange { .. })
+    ));
+    assert!(matches!(
+        Ddr::hps_phys_to_core(platform::DDR_HPS_PHYS_END, 1),
+        Err(DdrError::AddressOutOfRange { .. })
+    ));
+
+    assert_eq!(Ddr::validate_payload_range(platform::PAYLOAD_BASE, 1).unwrap(), 0);
+    assert_eq!(
+        Ddr::validate_payload_range(platform::PAYLOAD_END - 1, 1).unwrap(),
+        platform::DDR_SIZE - 1
+    );
+    assert_eq!(
+        Ddr::validate_payload_range(platform::PAYLOAD_BASE, platform::PAYLOAD_SIZE).unwrap(),
+        0
+    );
 
     assert!(matches!(
-        Bram::validate_payload_range(platform::PAYLOAD_BASE, 0),
-        Err(BramError::ImageEmpty)
+        Ddr::validate_payload_range(platform::PAYLOAD_BASE, 0),
+        Err(DdrError::ImageEmpty)
     ));
     for (base, len) in [
         (platform::PAYLOAD_BASE - 1, 1),
@@ -784,8 +893,8 @@ fn payload_range_validation_rejects_before_after_overflow_and_zero() {
     ] {
         assert!(
             matches!(
-                Bram::validate_payload_range(base, len),
-                Err(BramError::ImageOutOfPayloadRegion)
+                Ddr::validate_payload_range(base, len),
+                Err(DdrError::ImageOutOfPayloadRegion)
             ),
             "base={base:#x} len={len}"
         );
@@ -794,40 +903,41 @@ fn payload_range_validation_rejects_before_after_overflow_and_zero() {
 
 #[test]
 fn load_image_stages_words_and_tail_bytes_then_verifies() {
-    let mut ram_words = vec![0xAAAAAAAAu32; (platform::RAM_SIZE / 4) as usize];
-    let mmio = mmio_from_buffer(&mut ram_words);
-    let bram = Bram::from_mmio(mmio.clone());
+    let mut ddr_words = vec![0xAAAAAAAAu32; 4096 / 4];
+    let mmio = mmio_from_buffer(&mut ddr_words);
+    let ddr = Ddr::from_mmio(mmio.clone());
     let image = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xFE];
-    bram.load_image(&image, platform::PAYLOAD_BASE).unwrap();
+    ddr.load_image(&image, platform::PAYLOAD_BASE + 0x100)
+        .unwrap();
 
-    let start = (platform::PAYLOAD_BASE - platform::RAM_BASE) as usize;
-    assert_eq!(fixture_slice(&ram_words, start / 4, image.len()), image);
-    assert_eq!(ram_byte(&ram_words, start + image.len()), 0xAA);
-    assert_eq!(ram_byte(&ram_words, start - 1), 0xAA);
+    let start = 0x100usize;
+    assert_eq!(fixture_slice(&ddr_words, start / 4, image.len()), image);
+    assert_eq!(ram_byte(&ddr_words, start + image.len()), 0xAA);
+    assert_eq!(ram_byte(&ddr_words, start - 1), 0xAA);
     assert_eq!(mmio.read32(start).unwrap(), 0x44332211);
 
     // Unaligned base works byte-by-byte without touching neighbors.
-    ram_words.fill(0xAAAAAAAA);
-    let unaligned = platform::PAYLOAD_BASE + 2;
-    bram.load_image(&image, unaligned).unwrap();
-    let ustart = (unaligned - platform::RAM_BASE) as usize;
+    ddr_words.fill(0xAAAAAAAA);
+    let unaligned = platform::PAYLOAD_BASE + 0x102;
+    ddr.load_image(&image, unaligned).unwrap();
+    let ustart = 0x102usize;
     let mut staged = Vec::with_capacity(image.len());
     for index in 0..image.len() {
-        staged.push(ram_byte(&ram_words, ustart + index));
+        staged.push(ram_byte(&ddr_words, ustart + index));
     }
     assert_eq!(staged, image);
-    assert_eq!(ram_byte(&ram_words, ustart - 1), 0xAA);
-    assert_eq!(ram_byte(&ram_words, ustart + image.len()), 0xAA);
+    assert_eq!(ram_byte(&ddr_words, ustart - 1), 0xAA);
+    assert_eq!(ram_byte(&ddr_words, ustart + image.len()), 0xAA);
 }
 
 #[test]
 fn load_image_records_all_writes_before_readback_verification() {
-    let mut ram_words = vec![0u32; (platform::RAM_SIZE / 4) as usize];
+    let mut ddr_words = vec![0u32; 1024 / 4];
     let log = AccessLog::new();
-    let mmio = mmio_from_buffer_logged(&mut ram_words, &log);
-    let bram = Bram::from_mmio(mmio);
+    let mmio = mmio_from_buffer_logged(&mut ddr_words, &log);
+    let ddr = Ddr::from_mmio(mmio);
     let image = [1u8, 2, 3, 4, 5, 6, 7, 8, 9];
-    bram.load_image(&image, platform::PAYLOAD_BASE).unwrap();
+    ddr.load_image(&image, platform::PAYLOAD_BASE).unwrap();
 
     let events = log.events();
     assert!(!events.is_empty());
@@ -840,11 +950,7 @@ fn load_image_records_all_writes_before_readback_verification() {
             .filter(|event| event.write)
             .map(|event| (event.offset, event.width))
             .collect::<Vec<_>>(),
-        vec![
-            (platform::PAYLOAD_BASE as usize, 4),
-            (platform::PAYLOAD_BASE as usize + 4, 4),
-            (platform::PAYLOAD_BASE as usize + 8, 1),
-        ]
+        vec![(0, 4), (4, 4), (8, 1)]
     );
     assert_eq!(
         events
@@ -852,19 +958,15 @@ fn load_image_records_all_writes_before_readback_verification() {
             .filter(|event| !event.write)
             .map(|event| (event.offset, event.width))
             .collect::<Vec<_>>(),
-        vec![
-            (platform::PAYLOAD_BASE as usize, 4),
-            (platform::PAYLOAD_BASE as usize + 4, 4),
-            (platform::PAYLOAD_BASE as usize + 8, 1),
-        ]
+        vec![(0, 4), (4, 4), (8, 1)]
     );
 }
 
 #[test]
 fn load_image_rejects_out_of_region_staging_before_writing_anything() {
-    let mut ram_words = vec![0xAAAAAAAAu32; (platform::RAM_SIZE / 4) as usize];
-    let mmio = mmio_from_buffer(&mut ram_words);
-    let bram = Bram::from_mmio(mmio);
+    let mut ddr_words = vec![0xAAAAAAAAu32; 1024 / 4];
+    let mmio = mmio_from_buffer(&mut ddr_words);
+    let ddr = Ddr::from_mmio(mmio);
     let image = [1u8, 2, 3, 4];
 
     for (base, len) in [
@@ -875,48 +977,42 @@ fn load_image_rejects_out_of_region_staging_before_writing_anything() {
     ] {
         assert!(
             matches!(
-                bram.load_image(&image[..len], base),
-                Err(BramError::ImageOutOfPayloadRegion)
+                ddr.load_image(&image[..len], base),
+                Err(DdrError::ImageOutOfPayloadRegion)
             ),
             "base={base:#x} len={len}"
         );
     }
     assert!(matches!(
-        bram.load_image(&[], platform::PAYLOAD_BASE),
-        Err(BramError::ImageEmpty)
+        ddr.load_image(&[], platform::PAYLOAD_BASE),
+        Err(DdrError::ImageEmpty)
     ));
     assert!(matches!(
-        bram.load_image(&image, u64::MAX),
-        Err(BramError::ImageOutOfPayloadRegion)
+        ddr.load_image(&image, u64::MAX),
+        Err(DdrError::ImageOutOfPayloadRegion)
     ));
-    let oversize = vec![0x5Au8; (platform::PAYLOAD_SIZE + 1) as usize];
-    assert!(matches!(
-        bram.load_image(&oversize, platform::PAYLOAD_BASE),
-        Err(BramError::ImageOutOfPayloadRegion)
-    ));
-    assert!(ram_words.iter().all(|word| *word == 0xAAAAAAAA));
+    assert!(ddr_words.iter().all(|word| *word == 0xAAAAAAAA));
 }
 
 #[test]
 fn verify_image_reports_the_first_mismatching_byte() {
-    let mut ram_words = vec![0u32; (platform::RAM_SIZE / 4) as usize];
-    let mmio = mmio_from_buffer(&mut ram_words);
-    let bram = Bram::from_mmio(mmio.clone());
+    let mut ddr_words = vec![0u32; 1024 / 4];
+    let mmio = mmio_from_buffer(&mut ddr_words);
+    let ddr = Ddr::from_mmio(mmio.clone());
     let image = [1u8, 2, 3, 4, 5, 6, 7, 8];
-    bram.load_image(&image, platform::PAYLOAD_BASE).unwrap();
-    bram.verify_image(&image, platform::PAYLOAD_BASE).unwrap();
+    ddr.load_image(&image, platform::PAYLOAD_BASE).unwrap();
+    ddr.verify_image(&image, platform::PAYLOAD_BASE).unwrap();
 
-    let start = (platform::PAYLOAD_BASE - platform::RAM_BASE) as usize;
-    mmio.write8(start + 5, 0xFF).unwrap();
+    mmio.write8(5, 0xFF).unwrap();
     assert!(matches!(
-        bram.verify_image(&image, platform::PAYLOAD_BASE),
-        Err(BramError::ImageVerifyMismatch(5))
+        ddr.verify_image(&image, platform::PAYLOAD_BASE),
+        Err(DdrError::ImageVerifyMismatch(5))
     ));
 }
 
 #[test]
 fn handoff_and_result_area_decode_from_fake_mmio() {
-    let mut words = vec![0u32; 0x5000 / 4];
+    let mut words = vec![0u32; (platform::BRAM_SIZE / 4) as usize];
     let mmio = mmio_from_buffer(&mut words);
     let bram = Bram::from_mmio(mmio.clone());
     let blank = bram.handoff().unwrap();
@@ -942,10 +1038,16 @@ fn handoff_and_result_area_decode_from_fake_mmio() {
         platform::BOOT_REASON_NONE,
     )
     .unwrap();
-    mmio.write64(h + platform::HANDOFF_ENTRY_PC_OFFSET as usize, 0x8000)
-        .unwrap();
-    mmio.write64(h + platform::HANDOFF_IMG_BASE_OFFSET as usize, 0x8000)
-        .unwrap();
+    mmio.write64(
+        h + platform::HANDOFF_ENTRY_PC_OFFSET as usize,
+        platform::PAYLOAD_BASE,
+    )
+    .unwrap();
+    mmio.write64(
+        h + platform::HANDOFF_IMG_BASE_OFFSET as usize,
+        platform::PAYLOAD_BASE,
+    )
+    .unwrap();
     mmio.write64(h + platform::HANDOFF_IMG_LEN_OFFSET as usize, 16)
         .unwrap();
     mmio.write64(
@@ -961,8 +1063,8 @@ fn handoff_and_result_area_decode_from_fake_mmio() {
     assert!(!record.is_rejected());
     assert_eq!(record.state_name(), "accepted");
     assert_eq!(record.reason_name(), "none");
-    assert_eq!(record.entry_pc, 0x8000);
-    assert_eq!(record.img_base, 0x8000);
+    assert_eq!(record.entry_pc, platform::PAYLOAD_BASE);
+    assert_eq!(record.img_base, platform::PAYLOAD_BASE);
     assert_eq!(record.img_len, 16);
     assert_eq!(record.mailbox_base, platform::MAILBOX_BASE);
 
@@ -983,30 +1085,30 @@ fn handoff_and_result_area_decode_from_fake_mmio() {
 
 #[test]
 fn read_payload_and_peek64_stay_inside_the_payload_region() {
-    let mut ram_words = vec![0u32; (platform::RAM_SIZE / 4) as usize];
-    let mmio = mmio_from_buffer(&mut ram_words);
-    let bram = Bram::from_mmio(mmio);
+    let mut ddr_words = vec![0u32; 1024 / 4];
+    let mmio = mmio_from_buffer(&mut ddr_words);
+    let ddr = Ddr::from_mmio(mmio);
     let image = [0x93u8, 0x00, 0x10, 0x00, 0x73, 0x00, 0x10, 0x00];
-    bram.load_image(&image, platform::PAYLOAD_BASE).unwrap();
+    ddr.load_image(&image, platform::PAYLOAD_BASE).unwrap();
 
     let mut out = [0u8; 8];
-    bram.read_payload(0, &mut out).unwrap();
+    ddr.read_payload(0, &mut out).unwrap();
     assert_eq!(out, image);
-    assert_eq!(bram.peek64(0).unwrap(), u64::from_le_bytes(image));
+    assert_eq!(ddr.peek64(0).unwrap(), u64::from_le_bytes(image));
     assert_eq!(
-        bram.read_payload(platform::PAYLOAD_SIZE - 3, &mut out),
+        ddr.read_payload(platform::PAYLOAD_SIZE - 3, &mut out),
         Err(AccessError::AccessOutOfBounds)
     );
     assert_eq!(
-        bram.peek64(platform::PAYLOAD_SIZE - 4),
+        ddr.peek64(platform::PAYLOAD_SIZE - 4),
         Err(AccessError::AccessOutOfBounds)
     );
-    assert_eq!(bram.peek64(2), Err(AccessError::AccessMisaligned));
+    assert_eq!(ddr.peek64(2), Err(AccessError::AccessMisaligned));
 }
 
 #[test]
 fn wait_handoff_waits_for_magic_and_matching_sequence() {
-    let mut words = vec![0u32; 0x5000 / 4];
+    let mut words = vec![0u32; (platform::BRAM_SIZE / 4) as usize];
     let mmio = mmio_from_buffer(&mut words);
     let bram = Bram::from_mmio(mmio.clone());
     let h = platform::HANDOFF_BASE as usize;
@@ -1029,40 +1131,70 @@ fn wait_handoff_waits_for_magic_and_matching_sequence() {
 }
 
 #[test]
-fn bram_open_stages_an_image_end_to_end_through_a_mapped_fixture() {
-    let fixture = Fixture::new("bram-open");
+fn bram_and_ddr_open_map_fixtures_and_dev_mem_fallback() {
+    let fixture = Fixture::new("bram-ddr-open");
     fixture.add_bram_device(4);
+    fixture.add_ddr_device(5);
+
     let bram = Bram::open(&fixture.config(), bram_protocol::DEVICE_NAME, 0).unwrap();
     assert_eq!(bram.index, 4);
-    assert_eq!(bram.mmio.len(), platform::RAM_SIZE as usize);
+    assert_eq!(bram.mmio.len(), platform::BRAM_SIZE as usize);
     let plan = bram.plan.as_ref().unwrap();
     assert_eq!(plan.physical_start, GHRD_BRAM_ADDR);
     assert_eq!(plan.mappable_length, GHRD_BRAM_SIZE);
 
+    let ddr = Ddr::open(&fixture.config(), &DdrSelector::default()).unwrap();
+    assert_eq!(ddr.mmio.len(), platform::DDR_SIZE as usize);
+    assert!(matches!(ddr.transport, DdrTransport::Uio { index: 5, .. }));
+    let ddr_plan = ddr.plan.as_ref().unwrap();
+    assert_eq!(ddr_plan.physical_start, platform::DDR_HPS_PHYS_BASE);
+    assert_eq!(ddr_plan.mappable_length, platform::DDR_SIZE);
+
     let image = [
         0x93u8, 0x00, 0x10, 0x00, 0x73, 0x00, 0x10, 0x00, 0, 0, 0, 0, 0x6F, 0x00,
     ];
-    bram.load_image(&image, platform::PAYLOAD_BASE).unwrap();
-    assert_eq!(
-        fixture.read_file(4, platform::PAYLOAD_BASE, image.len()),
-        image
-    );
+    ddr.load_image(&image, platform::PAYLOAD_BASE + 0x400)
+        .unwrap();
+    assert_eq!(fixture.read_file(5, 0x400, image.len()), image);
     let mut read_back = [0u8; 14];
-    bram.read_payload(0, &mut read_back).unwrap();
+    ddr.read_payload(0x400, &mut read_back).unwrap();
     assert_eq!(read_back, image);
 
-    // Cloned MMIO view outlives the Bram owner and still keeps the mapping.
-    let view = bram.mmio.clone();
-    drop(bram);
-    assert_eq!(
-        view.read32(platform::PAYLOAD_BASE as usize).unwrap(),
-        0x00100093
-    );
+    // Cloned MMIO view outlives the Ddr owner and still keeps the mapping.
+    let view = ddr.mmio.clone();
+    drop(ddr);
+    assert_eq!(view.read32(0x400).unwrap(), 0x00100093);
+
+    // Multi-page O_SYNC /dev/mem fallback maps and persists through a file backing.
+    let dev_mem_file = fixture.temp.path().join("fake-dev-mem");
+    let page = page_size() as usize;
+    let f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&dev_mem_file)
+        .unwrap();
+    f.set_len((page * 4) as u64).unwrap();
+    let ddr_dm = Ddr::open_dev_mem_region(
+        dev_mem_file.to_str().unwrap(),
+        page as u64,
+        page * 2,
+    )
+    .unwrap();
+    assert!(matches!(ddr_dm.transport, DdrTransport::DevMem { .. }));
+    ddr_dm.mmio.write64(0x100, 0xDEAD_BEEF_CAFE_BABE).unwrap();
+    assert_eq!(ddr_dm.mmio.read64(0x100).unwrap(), 0xDEAD_BEEF_CAFE_BABE);
+    drop(ddr_dm);
+    let mut persisted = [0u8; 8];
+    f.read_exact_at(&mut persisted, (page + 0x100) as u64)
+        .unwrap();
+    assert_eq!(u64::from_le_bytes(persisted), 0xDEAD_BEEF_CAFE_BABE);
 }
 
 #[test]
-fn bram_open_refuses_wrong_window_and_missing_device() {
-    let fixture = Fixture::new("bram-open-errors");
+fn bram_and_ddr_open_refuse_wrong_window_and_missing_device() {
+    let fixture = Fixture::new("bram-ddr-open-errors");
     fixture.add_device(
         0,
         bram_protocol::DEVICE_NAME,
@@ -1075,6 +1207,18 @@ fn bram_open_refuses_wrong_window_and_missing_device() {
         }],
         GHRD_BRAM_SIZE,
     );
+    fixture.add_device(
+        1,
+        ddr_protocol::DEVICE_NAME,
+        &[FixtureMap {
+            index: 0,
+            name: "ddr",
+            addr: 0x2000_0000,
+            size: platform::DDR_SIZE,
+            offset: 0,
+        }],
+        platform::DDR_SIZE,
+    );
     assert!(matches!(
         Bram::open(&fixture.config(), bram_protocol::DEVICE_NAME, 0),
         Err(UioError::GhrdBramRangeMismatch)
@@ -1082,6 +1226,22 @@ fn bram_open_refuses_wrong_window_and_missing_device() {
     assert!(matches!(
         Bram::open(&fixture.config(), "not-the-bram", 0),
         Err(UioError::DeviceNotFound)
+    ));
+    // Mismatched DDR UIO window must fail loudly (never silently fall back).
+    assert!(matches!(
+        Ddr::open(&fixture.config(), &DdrSelector::default()),
+        Err(DdrError::Uio(UioError::DdrRangeMismatch))
+    ));
+    assert!(matches!(
+        Ddr::open(
+            &fixture.config(),
+            &DdrSelector {
+                device: "missing-ddr".to_string(),
+                map_index: 0,
+                mode: DdrAccessMode::UioOnly,
+            },
+        ),
+        Err(DdrError::Uio(UioError::DeviceNotFound))
     ));
 }
 
@@ -1389,37 +1549,50 @@ fn mailbox_open_maps_fixture_verifies_identity_and_rejects_bad_windows() {
 #[test]
 fn boot_orders_identity_image_staging_readback_doorbell_then_polling() {
     let mut mbox_words = vec![0u32; (platform::MAILBOX_CORE_SPAN / 4) as usize];
-    let mut ram_words = vec![0u32; (platform::RAM_SIZE / 4) as usize];
-    for word in &mut ram_words {
-        *word = 0xAAAAAAAA;
-    }
+    let mut ddr_words = vec![0xAAAAAAAAu32; 4096 / 4];
     let mbox_base = mbox_words.as_mut_ptr() as usize;
-    let ram_base = ram_words.as_mut_ptr() as usize;
+    let ddr_base = ddr_words.as_mut_ptr() as usize;
 
-    // Pre-populate contract registers before attaching the recording views.
+    // Pre-populate contract registers: bootloader idle & CORE_READY before boot.
     {
         let setup = mmio_from_buffer(&mut mbox_words);
         setup
             .write64(platform::MBOX_ID as usize, platform::MBOX_ID_VALUE)
             .unwrap();
-        let accepted = (5u64 << platform::MBOX_CORE_STATUS_SEQ_SHIFT)
-            | (platform::MBOX_RESULT_ACCEPTED << platform::MBOX_CORE_STATUS_RESULT_SHIFT)
-            | (1u64 << platform::MBOX_CORE_STATUS_READY_BIT);
+        let ready = 1u64 << platform::MBOX_CORE_STATUS_READY_BIT;
         setup
-            .write64(platform::MBOX_CORE_STATUS as usize, accepted)
+            .write64(platform::MBOX_CORE_STATUS as usize, ready)
             .unwrap();
     }
 
+    // Publish CORE_STATUS = Accepted(5) when DOORBELL is written (simulating bootloader).
+    let doorbell_hook: crate::mmio::WriteHook = std::sync::Arc::new(|base, offset, _w, val| {
+        if offset == platform::MBOX_DOORBELL as usize {
+            unsafe {
+                core::ptr::write_volatile(base.add(offset).cast::<u32>(), val as u32);
+                let accepted = (5u64 << platform::MBOX_CORE_STATUS_SEQ_SHIFT)
+                    | (platform::MBOX_RESULT_ACCEPTED << platform::MBOX_CORE_STATUS_RESULT_SHIFT)
+                    | (1u64 << platform::MBOX_CORE_STATUS_READY_BIT);
+                let cs = base.add(platform::MBOX_CORE_STATUS as usize).cast::<u32>();
+                core::ptr::write_volatile(cs, accepted as u32);
+                core::ptr::write_volatile(cs.add(1), (accepted >> 32) as u32);
+            }
+            true
+        } else {
+            false
+        }
+    });
+
     let log = AccessLog::new();
-    let mailbox_mmio = mmio_from_buffer_logged(&mut mbox_words, &log);
-    let bram_mmio = mmio_from_buffer_logged(&mut ram_words, &log);
+    let mailbox_mmio = mmio_from_buffer_logged(&mut mbox_words, &log).with_write_hook(doorbell_hook);
+    let ddr_mmio = mmio_from_buffer_logged(&mut ddr_words, &log);
     let mailbox = Mailbox::from_mmio(mailbox_mmio);
-    let bram = Bram::from_mmio(bram_mmio);
+    let ddr = Ddr::from_mmio(ddr_mmio);
 
     let image = [0x13u8, 0x05, 0x00, 0x00, 0x6F, 0x00, 0x00, 0x00, 0xAA];
     let status = boot::execute(
         &mailbox,
-        &bram,
+        &ddr,
         &image,
         &BootOptions {
             base: platform::PAYLOAD_BASE,
@@ -1427,17 +1600,15 @@ fn boot_orders_identity_image_staging_readback_doorbell_then_polling() {
             seq: 5,
             timeout_ms: 100,
             cmd: platform::MBOX_CMD_BOOT,
+            ..BootOptions::default()
         },
     )
     .unwrap();
     assert_eq!(status.result, CoreResult::Accepted);
     assert_eq!(status.seq, 5);
 
-    // Image committed, fields staged, doorbell value present.
-    assert_eq!(
-        fixture_slice(&ram_words, (platform::PAYLOAD_BASE / 4) as usize, 9),
-        image
-    );
+    // Image committed to DDR offset 0, fields staged, doorbell value present.
+    assert_eq!(fixture_slice(&ddr_words, 0, 9), image);
     let staged = mailbox.read_staging().unwrap();
     assert_eq!(staged.entry_pc, platform::PAYLOAD_BASE + 4);
     assert_eq!(staged.img_base, platform::PAYLOAD_BASE);
@@ -1453,7 +1624,7 @@ fn boot_orders_identity_image_staging_readback_doorbell_then_polling() {
     );
 
     let events = log.events();
-    // 1. Identity is read first, before any device write.
+    // 1. Identity + ownership guard reads happen first, before any device write.
     assert_eq!(events[0].base, mbox_base);
     assert!(!events[0].write);
     assert_eq!(events[0].offset, platform::MBOX_ID as usize);
@@ -1470,7 +1641,7 @@ fn boot_orders_identity_image_staging_readback_doorbell_then_polling() {
             .all(|event| event.base == mbox_base && !event.write)
     );
 
-    // 2. All BRAM image writes + readback verification precede staging writes.
+    // 2. All DDR image writes + readback verification precede staging writes.
     let first_staging_write = events
         .iter()
         .position(|event| {
@@ -1479,26 +1650,26 @@ fn boot_orders_identity_image_staging_readback_doorbell_then_polling() {
                 && event.offset == platform::MBOX_ENTRY_PC as usize
         })
         .unwrap();
-    let bram_events: Vec<_> = events
+    let ddr_events: Vec<_> = events
         .iter()
-        .filter(|event| event.base == ram_base)
+        .filter(|event| event.base == ddr_base)
         .collect();
-    assert!(!bram_events.is_empty());
+    assert!(!ddr_events.is_empty());
     assert!(
         events
             .iter()
             .enumerate()
-            .filter(|(_, event)| event.base == ram_base)
+            .filter(|(_, event)| event.base == ddr_base)
             .all(|(index, _)| index < first_staging_write)
     );
-    let bram_first_read = bram_events.iter().position(|event| !event.write).unwrap();
+    let ddr_first_read = ddr_events.iter().position(|event| !event.write).unwrap();
     assert!(
-        bram_events[..bram_first_read]
+        ddr_events[..ddr_first_read]
             .iter()
             .all(|event| event.write)
     );
     assert!(
-        bram_events[bram_first_read..]
+        ddr_events[ddr_first_read..]
             .iter()
             .all(|event| !event.write)
     );
@@ -1543,7 +1714,6 @@ fn boot_orders_identity_image_staging_readback_doorbell_then_polling() {
     assert_eq!(events[doorbell].width, 4);
     assert_eq!(events[doorbell].value, 1);
     assert_eq!(doorbell, first_staging_write + 16);
-    // The 8 reads immediately before the doorbell are the staging readback.
     let readback_offsets: Vec<_> = events[first_staging_write + 8..doorbell]
         .iter()
         .map(|event| (event.write, event.offset, event.width))
@@ -1575,19 +1745,19 @@ fn boot_orders_identity_image_staging_readback_doorbell_then_polling() {
 
 #[test]
 fn boot_refuses_bad_mailbox_before_touching_ram_or_staging() {
-    let mut ram_words = vec![0xAAAAAAAAu32; (platform::RAM_SIZE / 4) as usize];
+    let mut ddr_words = vec![0xAAAAAAAAu32; 1024 / 4];
     let mut mbox_words = vec![0u32; (platform::MAILBOX_CORE_SPAN / 4) as usize];
     let mbox_ptr = mbox_words.as_mut_ptr().cast::<u8>();
-    let ram_ptr = ram_words.as_mut_ptr().cast::<u8>();
+    let ddr_ptr = ddr_words.as_mut_ptr().cast::<u8>();
     let mailbox = Mailbox::from_mmio(unsafe {
         Mmio::from_raw(mbox_ptr, platform::MAILBOX_CORE_SPAN as usize)
     });
-    let bram = Bram::from_mmio(unsafe { Mmio::from_raw(ram_ptr, platform::RAM_SIZE as usize) });
+    let ddr = Ddr::from_mmio(unsafe { Mmio::from_raw(ddr_ptr, 1024) });
     let image = [1u8, 2, 3, 4];
     assert!(matches!(
         boot::execute(
             &mailbox,
-            &bram,
+            &ddr,
             &image,
             &BootOptions {
                 base: platform::PAYLOAD_BASE,
@@ -1595,11 +1765,12 @@ fn boot_refuses_bad_mailbox_before_touching_ram_or_staging() {
                 seq: 1,
                 timeout_ms: 10,
                 cmd: platform::MBOX_CMD_BOOT,
+                ..BootOptions::default()
             }
         ),
         Err(BootError::Mailbox(MailboxError::NotIngridMbox))
     ));
-    assert!(ram_words.iter().all(|word| *word == 0xAAAAAAAA));
+    assert!(ddr_words.iter().all(|word| *word == 0xAAAAAAAA));
     assert_eq!(
         mailbox
             .mmio
@@ -1612,13 +1783,13 @@ fn boot_refuses_bad_mailbox_before_touching_ram_or_staging() {
 #[test]
 fn boot_execute_irq_mode_fails_fast_before_touching_bram_or_doorbell() {
     let mut mbox_words = vec![0u32; (platform::MAILBOX_CORE_SPAN / 4) as usize];
-    let mut ram_words = vec![0xAAAAAAAAu32; (platform::RAM_SIZE / 4) as usize];
+    let mut ddr_words = vec![0xAAAAAAAAu32; 1024 / 4];
     let mbox_ptr = mbox_words.as_mut_ptr().cast::<u8>();
-    let ram_ptr = ram_words.as_mut_ptr().cast::<u8>();
+    let ddr_ptr = ddr_words.as_mut_ptr().cast::<u8>();
     let mailbox = Mailbox::from_mmio(unsafe {
         Mmio::from_raw(mbox_ptr, platform::MAILBOX_CORE_SPAN as usize)
     });
-    let bram = Bram::from_mmio(unsafe { Mmio::from_raw(ram_ptr, platform::RAM_SIZE as usize) });
+    let ddr = Ddr::from_mmio(unsafe { Mmio::from_raw(ddr_ptr, 1024) });
     // Legacy bitstream: valid ID, valid CAPS without HPS_NOTIFY bit 21.
     mailbox
         .mmio
@@ -1650,12 +1821,13 @@ fn boot_execute_irq_mode_fails_fast_before_touching_bram_or_doorbell() {
         seq: 1,
         timeout_ms: 10,
         cmd: platform::MBOX_CMD_BOOT,
+        ..BootOptions::default()
     };
 
     // Case 1: legacy bitstream (CAPS.hps_notify == 0) with WaitMode::Irq.
     let err = boot::execute_with_mode(
         &mailbox,
-        &bram,
+        &ddr,
         &image,
         &opts,
         crate::WaitMode::Irq,
@@ -1666,7 +1838,7 @@ fn boot_execute_irq_mode_fails_fast_before_touching_bram_or_doorbell() {
         err,
         BootError::Wait(WaitError::HpsNotificationUnsupported)
     ));
-    assert!(ram_words.iter().all(|w| *w == 0xAAAAAAAA));
+    assert!(ddr_words.iter().all(|w| *w == 0xAAAAAAAA));
     assert_eq!(
         mailbox.mmio.read64(platform::MBOX_ENTRY_PC as usize).unwrap(),
         0
@@ -1683,7 +1855,7 @@ fn boot_execute_irq_mode_fails_fast_before_touching_bram_or_doorbell() {
         .unwrap();
     let err = boot::execute_with_mode(
         &mailbox,
-        &bram,
+        &ddr,
         &image,
         &opts,
         crate::WaitMode::Irq,
@@ -1694,7 +1866,7 @@ fn boot_execute_irq_mode_fails_fast_before_touching_bram_or_doorbell() {
         err,
         BootError::Wait(WaitError::Irq(UioError::IrqNotAvailable))
     ));
-    assert!(ram_words.iter().all(|w| *w == 0xAAAAAAAA));
+    assert!(ddr_words.iter().all(|w| *w == 0xAAAAAAAA));
     assert_eq!(
         mailbox.mmio.read64(platform::MBOX_ENTRY_PC as usize).unwrap(),
         0
@@ -1706,15 +1878,179 @@ fn boot_execute_irq_mode_fails_fast_before_touching_bram_or_doorbell() {
 }
 
 #[test]
-fn ingrid_hps_boot_run_stages_and_accepts_a_fixture_handoff() {
+fn boot_ownership_guard_blocks_all_unsafe_states_before_writing_ddr() {
+    let mut mbox_words = vec![0u32; (platform::MAILBOX_CORE_SPAN / 4) as usize];
+    let mut ddr_words = vec![0x5555_5555u32; 1024 / 4];
+    let mbox_mmio = mmio_from_buffer(&mut mbox_words);
+    let ddr_mmio = mmio_from_buffer(&mut ddr_words);
+    mbox_mmio
+        .write64(platform::MBOX_ID as usize, platform::MBOX_ID_VALUE)
+        .unwrap();
+    mbox_mmio
+        .write64(platform::MBOX_CAPS as usize, platform::MBOX_CAPS_VALUE)
+        .unwrap();
+    let mailbox = Mailbox::from_mmio(mbox_mmio.clone());
+    let ddr = Ddr::from_mmio(ddr_mmio);
+    let image = [0x13u8, 0x00, 0x00, 0x00];
+    let opts = BootOptions::default();
+
+    // 1. Bringup held in reset / restarting / pending error.
+    let rs_held = RestartStatus::decode(
+        0,
+        platform::BRINGUP_STATUS_RESTART_CAPABLE_MASK | platform::BRINGUP_STATUS_CORE_HELD_MASK,
+        platform::BRINGUP_RESTART_STATUS_CORE_HELD_MASK,
+        0,
+        0,
+    );
+    assert!(matches!(
+        boot::check_staging_ownership(&mailbox, Some(&rs_held)),
+        Err(BootError::StagingRefused(StagingGuardReason::CoreHeldInReset))
+    ));
+    let rs_busy = RestartStatus::decode(
+        1,
+        platform::BRINGUP_STATUS_RESTART_CAPABLE_MASK
+            | platform::BRINGUP_STATUS_CORE_RELEASED_MASK
+            | platform::BRINGUP_STATUS_RESTART_BUSY_MASK,
+        platform::BRINGUP_RESTART_STATUS_BUSY_MASK,
+        0,
+        0,
+    );
+    assert!(matches!(
+        boot::check_staging_ownership(&mailbox, Some(&rs_busy)),
+        Err(BootError::StagingRefused(StagingGuardReason::RestartBusy))
+    ));
+    let rs_err = RestartStatus::decode(
+        1,
+        platform::BRINGUP_STATUS_RESTART_CAPABLE_MASK
+            | platform::BRINGUP_STATUS_CORE_RELEASED_MASK
+            | platform::BRINGUP_STATUS_RESTART_ERR_TIMEOUT_MASK,
+        platform::BRINGUP_RESTART_STATUS_ERR_TIMEOUT_MASK,
+        0,
+        0,
+    );
+    assert!(matches!(
+        boot::check_staging_ownership(&mailbox, Some(&rs_err)),
+        Err(BootError::StagingRefused(
+            StagingGuardReason::RestartErrorPending {
+                err_timeout: true,
+                err_overlap: false,
+            }
+        ))
+    ));
+
+    // 2. Mailbox !ready.
+    mbox_mmio
+        .write64(platform::MBOX_CORE_STATUS as usize, 0)
+        .unwrap();
+    assert!(matches!(
+        boot::execute(&mailbox, &ddr, &image, &opts),
+        Err(BootError::StagingRefused(StagingGuardReason::BootloaderNotReady))
+    ));
+
+    // 3. Mailbox core busy.
+    mbox_mmio
+        .write64(
+            platform::MBOX_CORE_STATUS as usize,
+            (1u64 << platform::MBOX_CORE_STATUS_READY_BIT)
+                | (1u64 << platform::MBOX_CORE_STATUS_BUSY_BIT),
+        )
+        .unwrap();
+    assert!(matches!(
+        boot::execute(&mailbox, &ddr, &image, &opts),
+        Err(BootError::StagingRefused(StagingGuardReason::CoreBusy))
+    ));
+
+    // 4. Mailbox irq.pending.
+    mbox_mmio
+        .write64(
+            platform::MBOX_CORE_STATUS as usize,
+            1u64 << platform::MBOX_CORE_STATUS_READY_BIT,
+        )
+        .unwrap();
+    mbox_mmio
+        .write64(
+            platform::MBOX_IRQ_STATUS as usize,
+            (9u64 << platform::MBOX_IRQ_PENDING_SEQ_SHIFT)
+                | (1u64 << platform::MBOX_IRQ_PENDING_BIT),
+        )
+        .unwrap();
+    assert!(matches!(
+        boot::execute(&mailbox, &ddr, &image, &opts),
+        Err(BootError::StagingRefused(
+            StagingGuardReason::DoorbellPending { pending_seq: 9 }
+        ))
+    ));
+    mbox_mmio
+        .write64(platform::MBOX_IRQ_STATUS as usize, 0)
+        .unwrap();
+
+    // 5. Previously accepted payload active in DDR -> clear error mentioning 'core restart'.
+    let active = (1u64 << platform::MBOX_CORE_STATUS_READY_BIT)
+        | (platform::MBOX_RESULT_ACCEPTED << platform::MBOX_CORE_STATUS_RESULT_SHIFT)
+        | (7u64 << platform::MBOX_CORE_STATUS_SEQ_SHIFT);
+    mbox_mmio
+        .write64(platform::MBOX_CORE_STATUS as usize, active)
+        .unwrap();
+    let err = boot::execute(&mailbox, &ddr, &image, &opts).unwrap_err();
+    assert!(matches!(
+        err,
+        BootError::StagingRefused(StagingGuardReason::PayloadActive { seq: 7 })
+    ));
+    assert!(
+        err.to_string().contains("core restart"),
+        "expected error to instruct 'core restart', got: {err}"
+    );
+    // DDR remained 100% untouched across all refused attempts.
+    assert!(ddr_words.iter().all(|w| *w == 0x5555_5555));
+
+    // 6. Explicit low-level doorbell-only test path bypasses staging for PAYLOAD_ACTIVE.
+    let active_reject = (1u64 << platform::MBOX_CORE_STATUS_READY_BIT)
+        | (platform::MBOX_RESULT_REJECTED << platform::MBOX_CORE_STATUS_RESULT_SHIFT)
+        | (platform::BOOT_REASON_PAYLOAD_ACTIVE << platform::MBOX_CORE_STATUS_REASON_SHIFT)
+        | (8u64 << platform::MBOX_CORE_STATUS_SEQ_SHIFT);
+    let reject_hook: crate::mmio::WriteHook = std::sync::Arc::new(move |base, offset, _w, val| {
+        if offset == platform::MBOX_DOORBELL as usize {
+            unsafe {
+                core::ptr::write_volatile(base.add(offset).cast::<u32>(), val as u32);
+                let cs = base.add(platform::MBOX_CORE_STATUS as usize).cast::<u32>();
+                core::ptr::write_volatile(cs, active_reject as u32);
+                core::ptr::write_volatile(cs.add(1), (active_reject >> 32) as u32);
+            }
+            true
+        } else {
+            false
+        }
+    });
+    let mbox_low = Mailbox::from_mmio(mbox_mmio.with_write_hook(reject_hook));
+    let (st, _) = boot::send_request_without_staging(
+        &mbox_low,
+        image.len() as u64,
+        &BootOptions {
+            seq: 8,
+            ..Default::default()
+        },
+        crate::WaitMode::Poll,
+        None,
+    )
+    .unwrap();
+    assert_eq!(st.result, CoreResult::Rejected);
+    assert_eq!(st.reason, platform::BOOT_REASON_PAYLOAD_ACTIVE);
+    assert!(ddr_words.iter().all(|w| *w == 0x5555_5555));
+}
+
+#[test]
+fn ingrid_hps_boot_run_stages_ddr_and_accepts_a_fixture_handoff() {
     let fixture = Fixture::new("hps-boot-run");
     fixture.add_mbox_device(0);
     fixture.add_bram_device(2);
+    fixture.add_ddr_device(3);
     fixture.populate_identity(0);
-    let accepted = (5u64 << platform::MBOX_CORE_STATUS_SEQ_SHIFT)
-        | (platform::MBOX_RESULT_ACCEPTED << platform::MBOX_CORE_STATUS_RESULT_SHIFT)
-        | (1u64 << platform::MBOX_CORE_STATUS_READY_BIT);
-    fixture.write_u64(0, platform::MBOX_CORE_STATUS, accepted);
+    // Bootloader starts READY with no active payload.
+    fixture.write_u64(
+        0,
+        platform::MBOX_CORE_STATUS,
+        1u64 << platform::MBOX_CORE_STATUS_READY_BIT,
+    );
     fixture.populate_handoff(
         2,
         5,
@@ -1736,6 +2072,25 @@ fn ingrid_hps_boot_run_stages_and_accepts_a_fixture_handoff() {
     let payload_path = fixture.temp.path().join("payload.bin");
     fs::write(&payload_path, payload).unwrap();
 
+    // Background thread watches the fixture doorbell byte and publishes Accepted(5).
+    let mbox_path = fixture.dev_file(0);
+    let responder = std::thread::spawn(move || {
+        let f = OpenOptions::new().read(true).write(true).open(&mbox_path).unwrap();
+        let mut db = [0u8; 4];
+        for _ in 0..2000 {
+            f.read_exact_at(&mut db, platform::MBOX_DOORBELL).unwrap();
+            if db[0] != 0 {
+                let accepted = (5u64 << platform::MBOX_CORE_STATUS_SEQ_SHIFT)
+                    | (platform::MBOX_RESULT_ACCEPTED << platform::MBOX_CORE_STATUS_RESULT_SHIFT)
+                    | (1u64 << platform::MBOX_CORE_STATUS_READY_BIT);
+                f.write_all_at(&accepted.to_le_bytes(), platform::MBOX_CORE_STATUS)
+                    .unwrap();
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    });
+
     let hps = IngridHps::new(fixture.config());
     let outcome = hps
         .boot_run(&BootRunOptions {
@@ -1743,10 +2098,13 @@ fn ingrid_hps_boot_run_stages_and_accepts_a_fixture_handoff() {
             base: platform::PAYLOAD_BASE,
             entry: platform::PAYLOAD_BASE + 4,
             seq: Some(5),
-            timeout_ms: 100,
+            timeout_ms: 500,
             wait_mode: crate::WaitMode::Auto,
+            ..BootRunOptions::default()
         })
         .unwrap();
+    responder.join().unwrap();
+
     assert_eq!(outcome.payload_len, payload.len());
     assert_eq!(outcome.status.result, CoreResult::Accepted);
     assert_eq!(outcome.status.seq, 5);
@@ -1759,10 +2117,8 @@ fn ingrid_hps_boot_run_stages_and_accepts_a_fixture_handoff() {
     assert!(!evidence.advancing);
     assert_eq!(evidence.second.counter, 7);
 
-    assert_eq!(
-        fixture.read_file(2, platform::PAYLOAD_BASE, payload.len()),
-        payload
-    );
+    // Payload was staged in DDR (index 3, offset 0), not BRAM.
+    assert_eq!(fixture.read_file(3, 0, payload.len()), payload);
     assert_eq!(
         fixture.read_u64(0, platform::MBOX_ENTRY_PC),
         platform::PAYLOAD_BASE + 4
@@ -1783,6 +2139,18 @@ fn ingrid_hps_boot_run_stages_and_accepts_a_fixture_handoff() {
         fixture.read_file(0, platform::MBOX_DOORBELL, 4),
         [1, 0, 0, 0]
     );
+
+    // Subsequent boot_run while CORE_STATUS.result == Accepted is refused by ownership guard.
+    assert!(matches!(
+        hps.boot_run(&BootRunOptions {
+            payload_path: payload_path.to_str().unwrap().to_string(),
+            seq: Some(6),
+            ..BootRunOptions::default()
+        }),
+        Err(HpsError::Boot(BootError::StagingRefused(
+            StagingGuardReason::PayloadActive { seq: 5 }
+        )))
+    ));
 }
 
 #[test]
@@ -1790,13 +2158,14 @@ fn ingrid_hps_boot_run_handles_rejection_timeout_and_bad_inputs() {
     let fixture = Fixture::new("hps-boot-errors");
     fixture.add_mbox_device(0);
     fixture.add_bram_device(1);
+    fixture.add_ddr_device(2);
     fixture.populate_identity(0);
     let payload = [1u8, 2, 3, 4];
     let payload_path = fixture.temp.path().join("payload.bin");
     fs::write(&payload_path, payload).unwrap();
     let hps = IngridHps::new(fixture.config());
 
-    // Rejected: no handoff/evidence wait, still staged and doorbelled.
+    // Rejected: bootloader READY (prior rejected result allows retry), stages DDR and rings doorbell.
     let rejected = (6u64 << platform::MBOX_CORE_STATUS_SEQ_SHIFT)
         | (platform::MBOX_RESULT_REJECTED << platform::MBOX_CORE_STATUS_RESULT_SHIFT)
         | (1u64 << platform::MBOX_CORE_STATUS_READY_BIT)
@@ -1810,20 +2179,25 @@ fn ingrid_hps_boot_run_handles_rejection_timeout_and_bad_inputs() {
             seq: Some(6),
             timeout_ms: 100,
             wait_mode: crate::WaitMode::Auto,
+            ..BootRunOptions::default()
         })
         .unwrap();
     assert_eq!(outcome.status.result, CoreResult::Rejected);
     assert_eq!(outcome.status.reason, platform::BOOT_REASON_BAD_IMAGE);
     assert!(outcome.handoff.is_none());
     assert!(outcome.evidence.is_none());
-    assert_eq!(fixture.read_file(1, platform::PAYLOAD_BASE, 4), payload);
+    assert_eq!(fixture.read_file(2, 0, 4), payload);
     assert_eq!(
         fixture.read_file(0, platform::MBOX_DOORBELL, 4),
         [1, 0, 0, 0]
     );
 
-    // Timeout with no core result.
-    fixture.write_u64(0, platform::MBOX_CORE_STATUS, 0);
+    // Timeout when bootloader is READY (no result published yet).
+    fixture.write_u64(
+        0,
+        platform::MBOX_CORE_STATUS,
+        1u64 << platform::MBOX_CORE_STATUS_READY_BIT,
+    );
     assert!(matches!(
         hps.boot_run(&BootRunOptions {
             payload_path: payload_path.to_str().unwrap().to_string(),
@@ -1832,6 +2206,7 @@ fn ingrid_hps_boot_run_handles_rejection_timeout_and_bad_inputs() {
             seq: Some(7),
             timeout_ms: 1,
             wait_mode: crate::WaitMode::Auto,
+            ..BootRunOptions::default()
         }),
         Err(HpsError::Boot(BootError::Wait(WaitError::Timeout)))
     ));
@@ -1859,7 +2234,7 @@ fn ingrid_hps_boot_run_handles_rejection_timeout_and_bad_inputs() {
         Err(HpsError::Boot(BootError::PayloadTooLarge(_)))
     ));
 
-    // Empty payload reaches BRAM validation after ID verification.
+    // Empty payload reaches DDR validation after ID & ownership verification.
     let empty_path = fixture.temp.path().join("empty.bin");
     fs::write(&empty_path, []).unwrap();
     assert!(matches!(
@@ -1868,7 +2243,7 @@ fn ingrid_hps_boot_run_handles_rejection_timeout_and_bad_inputs() {
             seq: Some(10),
             ..BootRunOptions::default()
         }),
-        Err(HpsError::Boot(BootError::Bram(BramError::ImageEmpty)))
+        Err(HpsError::Boot(BootError::Ddr(DdrError::ImageEmpty)))
     ));
 }
 
@@ -1877,6 +2252,7 @@ fn ingrid_hps_boot_run_refuses_wrong_mailbox_identity_before_writes() {
     let fixture = Fixture::new("hps-boot-badid");
     fixture.add_mbox_device(0);
     fixture.add_bram_device(1);
+    fixture.add_ddr_device(2);
     fixture.write_u64(0, platform::MBOX_ID, 0xDEADBEEF);
     let payload_path = fixture.temp.path().join("payload.bin");
     fs::write(&payload_path, [1u8, 2, 3, 4]).unwrap();
@@ -1889,23 +2265,22 @@ fn ingrid_hps_boot_run_refuses_wrong_mailbox_identity_before_writes() {
         }),
         Err(HpsError::Mailbox(MailboxError::NotIngridMbox))
     ));
-    assert_eq!(
-        fixture.read_file(1, platform::PAYLOAD_BASE, 4),
-        vec![0, 0, 0, 0]
-    );
+    assert_eq!(fixture.read_file(2, 0, 4), vec![0, 0, 0, 0]);
     assert_eq!(fixture.read_u64(0, platform::MBOX_ENTRY_PC), 0);
 }
 
 #[test]
-fn ingrid_hps_facade_reports_uio_and_mailbox_info_from_fixture() {
+fn ingrid_hps_facade_reports_uio_ddr_cache_and_mailbox_info_from_fixture() {
     let fixture = Fixture::new("hps-facade");
     fixture.add_mbox_device(4);
     fixture.add_bram_device(2);
+    fixture.add_ddr_device(3);
+    fixture.add_cache_ctrl_device(5);
     fixture.populate_identity(4);
     let hps = IngridHps::new(fixture.config());
 
     let devices = hps.uio_devices().unwrap();
-    assert_eq!(devices.len(), 2);
+    assert_eq!(devices.len(), 4);
     let device = hps.find_uio_device(mailbox_protocol::DEVICE_NAME).unwrap();
     assert_eq!(device.index, 4);
     let plan = hps.plan_uio(mailbox_protocol::DEVICE_NAME, 0).unwrap();
@@ -1916,7 +2291,31 @@ fn ingrid_hps_facade_reports_uio_and_mailbox_info_from_fixture() {
     let bram_info = hps.bram_info(&selector).unwrap();
     assert_eq!(bram_info.index, 2);
     assert_eq!(bram_info.physical_start, GHRD_BRAM_ADDR);
-    assert_eq!(bram_info.mmio_len, platform::RAM_SIZE as usize);
+    assert_eq!(bram_info.mmio_len, platform::BRAM_SIZE as usize);
+
+    let ddr_info = hps.ddr_info(&DdrSelector::default()).unwrap();
+    assert_eq!(ddr_info.core_base, platform::DDR_CORE_BASE);
+    assert_eq!(ddr_info.hps_phys_base, platform::DDR_HPS_PHYS_BASE);
+    assert_eq!(ddr_info.size_bytes, platform::DDR_SIZE);
+    assert_eq!(ddr_info.mmio_len, platform::DDR_SIZE as usize);
+
+    let cache_info = hps.cache_info(cache_ctrl_protocol::DEVICE_NAME).unwrap();
+    assert_eq!(cache_info.index, 5);
+    assert!(cache_info.id_ok);
+    assert!(cache_info.caps_ok);
+    assert!(!cache_info.caps.has_cache_storage);
+    assert!(cache_info.caps.unified_i_d);
+    assert!(cache_info.caps.has_drain);
+    assert!(cache_info.caps.has_inval_all);
+    assert!(!cache_info.caps.has_writeback);
+    assert_eq!(cache_info.caps.line_bytes(), 32);
+    assert_eq!(cache_info.caps.ddr_window_bytes(), platform::DDR_SIZE);
+    assert_eq!(cache_info.window.ddr_core_base, platform::DDR_CORE_BASE);
+    assert_eq!(cache_info.window.ddr_span, platform::DDR_SIZE);
+    assert_eq!(
+        cache_info.window.ddr_hps_phys_base,
+        platform::DDR_HPS_PHYS_BASE
+    );
 
     let mbox_info = hps.mbox_info(mailbox_protocol::DEVICE_NAME).unwrap();
     assert_eq!(mbox_info.index, 4);
@@ -1929,6 +2328,160 @@ fn ingrid_hps_facade_reports_uio_and_mailbox_info_from_fixture() {
     let status = hps.mbox_status(mailbox_protocol::DEVICE_NAME).unwrap();
     assert_eq!(status.doorbell_count, 0);
     assert_eq!(status.core.result, CoreResult::None);
+}
+
+#[test]
+fn cache_ctrl_protocol_commands_status_and_error_clear() {
+    let mut words = vec![0u32; (platform::CACHE_CTRL_CORE_SPAN / 4) as usize];
+    {
+        let setup = mmio_from_buffer(&mut words);
+        setup
+            .write64(platform::CACHE_CTRL_ID as usize, platform::CACHE_CTRL_ID_VALUE)
+            .unwrap();
+        setup
+            .write64(
+                platform::CACHE_CTRL_CAPS as usize,
+                platform::CACHE_CTRL_CAPS_VALUE,
+            )
+            .unwrap();
+        setup
+            .write64(
+                platform::CACHE_CTRL_DDR_CORE_BASE as usize,
+                platform::DDR_CORE_BASE,
+            )
+            .unwrap();
+        setup
+            .write64(platform::CACHE_CTRL_DDR_SPAN as usize, platform::DDR_SIZE)
+            .unwrap();
+        setup
+            .write64(
+                platform::CACHE_CTRL_DDR_HPS_PHYS_BASE as usize,
+                platform::DDR_HPS_PHYS_BASE,
+            )
+            .unwrap();
+        let init_status = platform::CACHE_CTRL_STATUS_DDR_DIRTY_MASK
+            | (0xA5u64 << platform::CACHE_CTRL_STATUS_DIRTY_BANK_MASK_SHIFT)
+            | platform::CACHE_CTRL_STATUS_ERR_UNMAPPED_MASK;
+        setup
+            .write64(platform::CACHE_CTRL_STATUS as usize, init_status)
+            .unwrap();
+    }
+
+    let hw_hook: crate::mmio::WriteHook = std::sync::Arc::new(|base, offset, _w, val| {
+        unsafe {
+            let st_ptr = base.add(platform::CACHE_CTRL_STATUS as usize).cast::<u32>();
+            let lo = core::ptr::read_volatile(st_ptr);
+            let hi = core::ptr::read_volatile(st_ptr.add(1));
+            let mut st = u64::from(lo) | (u64::from(hi) << 32);
+            if offset == platform::CACHE_CTRL_CMD as usize {
+                let mut new_lo = st as u32;
+                new_lo &= !(platform::CACHE_CTRL_STATUS_BUSY_MASK as u32);
+                if (val & (platform::CACHE_CTRL_CMD_DRAIN_MASK | platform::CACHE_CTRL_CMD_DRAIN_FORCE_MASK)) != 0 {
+                    new_lo |= platform::CACHE_CTRL_STATUS_DRAIN_DONE_MASK as u32;
+                    new_lo &= !(platform::CACHE_CTRL_STATUS_DDR_DIRTY_MASK as u32);
+                    new_lo &= !((platform::CACHE_CTRL_STATUS_DIRTY_BANK_MASK_MASK
+                        << platform::CACHE_CTRL_STATUS_DIRTY_BANK_MASK_SHIFT)
+                        as u32);
+                }
+                if (val & platform::CACHE_CTRL_CMD_INVAL_ALL_MASK) != 0 {
+                    new_lo |= platform::CACHE_CTRL_STATUS_INVAL_DONE_MASK as u32;
+                }
+                let next_epoch = hi.wrapping_add(1);
+                core::ptr::write_volatile(st_ptr, new_lo);
+                core::ptr::write_volatile(st_ptr.add(1), next_epoch);
+                return true;
+            }
+            if offset == platform::CACHE_CTRL_ERR_CLEAR as usize {
+                st &= !(val & 0xF0);
+                core::ptr::write_volatile(st_ptr, st as u32);
+                return true;
+            }
+        }
+        false
+    });
+
+    let mmio = mmio_from_buffer(&mut words).with_write_hook(hw_hook);
+    let cache = CacheCtrl::from_mmio(mmio.clone());
+
+    assert_eq!(cache.id().unwrap(), platform::CACHE_CTRL_ID_VALUE);
+    let caps = cache.caps().unwrap();
+    assert!(!caps.has_cache_storage);
+    assert!(caps.has_drain && caps.has_inval_all && caps.unified_i_d);
+    assert_eq!(caps.line_bytes(), 32);
+    assert_eq!(caps.ddr_window_bytes(), platform::DDR_SIZE);
+    assert_eq!(CacheCaps::decode(platform::CACHE_CTRL_CAPS_VALUE), caps);
+
+    let st0 = cache.status().unwrap();
+    assert!(st0.ddr_dirty);
+    assert_eq!(st0.dirty_bank_mask, 0xA5);
+    assert!(st0.err_unmapped && st0.has_errors());
+
+    let cleared = cache
+        .clear_errors(
+            CacheErrorMask {
+                unmapped: true,
+                ..Default::default()
+            },
+            100,
+        )
+        .unwrap();
+    assert!(!cleared.err_unmapped && !cleared.has_errors());
+
+    let d1 = cache.drain(false, 100).unwrap();
+    assert_eq!(d1.epoch_before, 0);
+    assert_eq!(d1.epoch_after, 1);
+    assert!(d1.status.drain_done);
+    assert!(!d1.status.ddr_dirty);
+    assert_eq!(d1.status.dirty_bank_mask, 0);
+
+    let d2 = cache.drain(true, 100).unwrap();
+    assert_eq!(d2.epoch_after, 2);
+
+    let inv = cache.invalidate_all(100).unwrap();
+    assert_eq!(inv.epoch_after, 3);
+    assert!(inv.status.inval_done);
+
+    // Busy check rejects overlapping command before writing CMD.
+    mmio.write64(
+        platform::CACHE_CTRL_STATUS as usize,
+        platform::CACHE_CTRL_STATUS_BUSY_MASK,
+    )
+    .unwrap();
+    assert!(matches!(cache.drain(false, 10), Err(CacheCtrlError::Busy)));
+    assert_eq!(
+        CacheStatus::decode(platform::CACHE_CTRL_STATUS_BUSY_MASK).busy,
+        true
+    );
+
+    // Bad ID fails identity check.
+    mmio.write64(platform::CACHE_CTRL_ID as usize, 0xBAD0_CACE)
+        .unwrap();
+    assert!(matches!(cache.id(), Err(CacheCtrlError::NotIngridCacheCtrl)));
+}
+
+#[test]
+fn bringup_four_bit_drain_stage_decodes_all_ddr_and_cache_stages() {
+    let cases = [
+        (0u32, DrainStage::Idle, "idle"),
+        (1, DrainStage::QuiesceCmd, "quiesce_cmd"),
+        (2, DrainStage::WaitCoreRd, "wait_core_rd"),
+        (3, DrainStage::BarrierBram, "barrier_bram"),
+        (4, DrainStage::BarrierMbox, "barrier_mbox"),
+        (5, DrainStage::BarrierUart, "barrier_uart"),
+        (6, DrainStage::BarrierClint, "barrier_clint"),
+        (7, DrainStage::BarrierCacheCtrl, "barrier_cache_ctrl"),
+        (8, DrainStage::DrainDdr, "drain_ddr"),
+        (9, DrainStage::InvalCache, "inval_cache"),
+        (10, DrainStage::HoldReset, "hold_reset"),
+        (11, DrainStage::Unknown(11), "unknown"),
+        (15, DrainStage::Unknown(15), "unknown"),
+    ];
+    for (raw, expected, name) in cases {
+        let decoded = DrainStage::decode(raw);
+        assert_eq!(decoded, expected);
+        assert_eq!(decoded.code(), raw as u8);
+        assert_eq!(decoded.name(), name);
+    }
 }
 
 #[test]
@@ -2430,7 +2983,7 @@ mod mbox_hps_irq {
     use crate::linux::uio::UioIrq;
     use crate::platform;
     use crate::protocol::boot::{self, BootOptions};
-    use crate::protocol::bram::Bram;
+    use crate::protocol::ddr::Ddr;
     use crate::protocol::mailbox::{
         CoreResult, HpsNotifyStatus, Mailbox, WaitMode, WaitStrategyUsed,
     };
@@ -2892,20 +3445,38 @@ mod mbox_hps_irq {
     #[test]
     fn boot_execute_with_mode_orders_doorbell_before_hps_notify_ack() {
         let mut mbox_words = init_mbox_words();
-        let mut ram_words = vec![0u32; (platform::RAM_SIZE / 4) as usize];
+        let mut ddr_words = vec![0u32; 1024 / 4];
         {
             let setup = mmio_from_buffer(&mut mbox_words);
             setup
-                .write64(platform::MBOX_CORE_STATUS as usize, encoded_accepted(4))
+                .write64(
+                    platform::MBOX_CORE_STATUS as usize,
+                    1u64 << platform::MBOX_CORE_STATUS_READY_BIT,
+                )
                 .unwrap();
         }
+        let doorbell_hook: crate::mmio::WriteHook = Arc::new(|base, offset, _w, val| {
+            if offset == platform::MBOX_DOORBELL as usize {
+                unsafe {
+                    core::ptr::write_volatile(base.add(offset).cast::<u32>(), val as u32);
+                    let accepted = encoded_accepted(4);
+                    let cs = base.add(platform::MBOX_CORE_STATUS as usize).cast::<u32>();
+                    core::ptr::write_volatile(cs, accepted as u32);
+                    core::ptr::write_volatile(cs.add(1), (accepted >> 32) as u32);
+                }
+                true
+            } else {
+                false
+            }
+        });
         let log = AccessLog::new();
-        let mbox = Mailbox::from_mmio(mmio_from_buffer_logged(&mut mbox_words, &log));
-        let bram = Bram::from_mmio(mmio_from_buffer_logged(&mut ram_words, &log));
+        let mbox =
+            Mailbox::from_mmio(mmio_from_buffer_logged(&mut mbox_words, &log).with_write_hook(doorbell_hook));
+        let ddr = Ddr::from_mmio(mmio_from_buffer_logged(&mut ddr_words, &log));
         let waiter = ScriptedWaiter::new(|_| Ok(()), |_, _| Ok(1));
         let (status, strategy) = boot::execute_with_mode(
             &mbox,
-            &bram,
+            &ddr,
             &[0x13, 0x00, 0x00, 0x00],
             &BootOptions {
                 base: platform::PAYLOAD_BASE,
@@ -2913,6 +3484,7 @@ mod mbox_hps_irq {
                 seq: 4,
                 timeout_ms: 100,
                 cmd: platform::MBOX_CMD_BOOT,
+                ..BootOptions::default()
             },
             WaitMode::Irq,
             Some(&waiter),
@@ -3240,7 +3812,7 @@ mod bringup_restart {
                 fault_stage,
                 stall_active,
             }) => {
-                assert_eq!(fault_stage, DrainStage::BarrierUart.code());
+                assert_eq!(fault_stage, DrainStage::BarrierUart);
                 assert!(stall_active);
             }
             other => panic!("expected RestartTimeout, got {other:?}"),
@@ -3308,7 +3880,7 @@ mod bringup_restart {
                 busy: true,
                 stall_active: true,
                 live_stage,
-            }) if live_stage == DrainStage::BarrierBram.code()
+            }) if live_stage == DrainStage::BarrierBram
         ));
         assert!(matches!(ctrl.core_release(), Err(GhrdError::RestartBusy)));
 
@@ -3373,6 +3945,8 @@ mod hal_and_sim {
     use crate::mmio::{AccessLog, AccessWidth, Mmio, MmioBackend};
     use crate::platform;
     use crate::protocol::bram::Bram;
+    use crate::protocol::cache_ctrl;
+    use crate::protocol::ddr::{self, DdrAccessMode, DdrSelector};
     use crate::protocol::mailbox::{self, CoreResult, Mailbox, WaitMode, WaitStrategyUsed};
     use crate::sim::{
         RequestHeader, ResponseHeader, SimBackend, SimClient, SimClockConfig, SimOpcode, SimSpace,
@@ -3617,8 +4191,12 @@ mod hal_and_sim {
 
     struct MockSimState {
         bram: Vec<u8>,
+        ddr: Vec<u8>,
         mbox: Vec<u8>,
         bringup: Vec<u8>,
+        cache_ctrl: Vec<u8>,
+        ddr_wait_cycles: u32,
+        ddr_read_latency: u32,
         time_ns: u64,
         irq_available: bool,
         irq_enabled: bool,
@@ -3637,6 +4215,21 @@ mod hal_and_sim {
             mbox[platform::MBOX_CAPS as usize..platform::MBOX_CAPS as usize + 8]
                 .copy_from_slice(&platform::MBOX_CAPS_VALUE.to_le_bytes());
 
+            let mut cache_ctrl = vec![0u8; platform::CACHE_CTRL_CORE_SPAN as usize];
+            cache_ctrl[platform::CACHE_CTRL_ID as usize..platform::CACHE_CTRL_ID as usize + 8]
+                .copy_from_slice(&platform::CACHE_CTRL_ID_VALUE.to_le_bytes());
+            cache_ctrl[platform::CACHE_CTRL_CAPS as usize..platform::CACHE_CTRL_CAPS as usize + 8]
+                .copy_from_slice(&platform::CACHE_CTRL_CAPS_VALUE.to_le_bytes());
+            cache_ctrl[platform::CACHE_CTRL_DDR_CORE_BASE as usize
+                ..platform::CACHE_CTRL_DDR_CORE_BASE as usize + 8]
+                .copy_from_slice(&platform::DDR_CORE_BASE.to_le_bytes());
+            cache_ctrl[platform::CACHE_CTRL_DDR_SPAN as usize
+                ..platform::CACHE_CTRL_DDR_SPAN as usize + 8]
+                .copy_from_slice(&platform::DDR_SIZE.to_le_bytes());
+            cache_ctrl[platform::CACHE_CTRL_DDR_HPS_PHYS_BASE as usize
+                ..platform::CACHE_CTRL_DDR_HPS_PHYS_BASE as usize + 8]
+                .copy_from_slice(&platform::DDR_HPS_PHYS_BASE.to_le_bytes());
+
             let mut bringup = vec![0u8; platform::BRINGUP_HPS_SPAN as usize];
             let status_init = platform::BRINGUP_STATUS_RESTART_CAPABLE_MASK
                 | platform::BRINGUP_STATUS_CORE_HELD_MASK;
@@ -3650,9 +4243,13 @@ mod hal_and_sim {
             regs[10] = 0x4000;
 
             Self {
-                bram: vec![0u8; platform::RAM_SIZE as usize],
+                bram: vec![0u8; platform::BRAM_SIZE as usize],
+                ddr: vec![0u8; 256 * 1024],
                 mbox,
                 bringup,
+                cache_ctrl,
+                ddr_wait_cycles: 0,
+                ddr_read_latency: 1,
                 time_ns: 100,
                 irq_available: true,
                 irq_enabled: false,
@@ -3669,6 +4266,8 @@ mod hal_and_sim {
                 SimSpace::Bram => Some(&mut self.bram),
                 SimSpace::Mbox => Some(&mut self.mbox),
                 SimSpace::Bringup => Some(&mut self.bringup),
+                SimSpace::Ddr => Some(&mut self.ddr),
+                SimSpace::CacheCtrl => Some(&mut self.cache_ctrl),
             }
         }
 
@@ -3762,6 +4361,24 @@ mod hal_and_sim {
                         && (req.arg1 & 1) != 0
                     {
                         self.mbox[off] &= !1;
+                    }
+                    if req.space == SimSpace::CacheCtrl as u32
+                        && off == platform::CACHE_CTRL_CMD as usize
+                    {
+                        let st_off = platform::CACHE_CTRL_STATUS as usize;
+                        let mut st = u64::from_le_bytes(
+                            self.cache_ctrl[st_off..st_off + 8].try_into().unwrap(),
+                        );
+                        let epoch = (st >> 32).wrapping_add(1);
+                        let mut lo = (st as u32) & !(platform::CACHE_CTRL_STATUS_BUSY_MASK as u32);
+                        if (req.arg1 & 0x5) != 0 {
+                            lo |= platform::CACHE_CTRL_STATUS_DRAIN_DONE_MASK as u32;
+                        }
+                        if (req.arg1 & 0x2) != 0 {
+                            lo |= platform::CACHE_CTRL_STATUS_INVAL_DONE_MASK as u32;
+                        }
+                        st = u64::from(lo) | (epoch << 32);
+                        self.cache_ctrl[st_off..st_off + 8].copy_from_slice(&st.to_le_bytes());
                     }
                     self.time_ns += 20;
                     (ResponseHeader::ok(0, 0, 0), Vec::new(), false)
@@ -3858,6 +4475,35 @@ mod hal_and_sim {
                         false,
                     )
                 }
+                SimOpcode::LoadDdr => {
+                    let off = req.arg0 as usize;
+                    if off + payload.len() > self.ddr.len() {
+                        return (ResponseHeader::error(SimStatus::OutOfBounds), Vec::new(), false);
+                    }
+                    self.ddr[off..off + payload.len()].copy_from_slice(payload);
+                    (ResponseHeader::ok(payload.len() as u64, 0, 0), Vec::new(), false)
+                }
+                SimOpcode::ReadDdr => {
+                    let off = req.arg0 as usize;
+                    let len = req.width_or_len as usize;
+                    if off + len > self.ddr.len() {
+                        return (ResponseHeader::error(SimStatus::OutOfBounds), Vec::new(), false);
+                    }
+                    let slice = self.ddr[off..off + len].to_vec();
+                    (
+                        ResponseHeader::ok(len as u64, 0, len as u32),
+                        slice,
+                        false,
+                    )
+                }
+                SimOpcode::SetDdrConfig => {
+                    self.ddr_wait_cycles = req.arg0 as u32;
+                    self.ddr_read_latency = req.arg1 as u32;
+                    let packed = u64::from(self.ddr_wait_cycles)
+                        | (u64::from(self.ddr_read_latency) << 32);
+                    (ResponseHeader::ok(packed, 0, 0), Vec::new(), false)
+                }
+                SimOpcode::GetDdrStats => (ResponseHeader::ok((3u64 << 32) | 7u64, 0, 0), Vec::new(), false),
                 SimOpcode::Shutdown => (ResponseHeader::ok(0, 0, 0), Vec::new(), true),
             }
         }
@@ -3875,7 +4521,7 @@ mod hal_and_sim {
             let mut payload = Vec::new();
             if matches!(
                 SimOpcode::from_u16(req.opcode),
-                Some(SimOpcode::LoadBram | SimOpcode::UartPushRx)
+                Some(SimOpcode::LoadBram | SimOpcode::UartPushRx | SimOpcode::LoadDdr)
             ) && req.width_or_len > 0
             {
                 payload.resize(req.width_or_len as usize, 0);
@@ -3915,17 +4561,27 @@ mod hal_and_sim {
         let hps = IngridHps::with_sim_backend(Arc::clone(&sim));
         assert_eq!(hps.backend_name(), "verilator-sim");
 
-        // UIO discovery & planning.
+        // UIO discovery & planning (BRAM 32 KiB, MBOX, CACHE_CTRL, DDR 64 MiB).
         let devs = hps.uio_devices().unwrap();
-        assert_eq!(devs.len(), 2);
+        assert_eq!(devs.len(), 4);
         assert_eq!(devs[0].name, GHRD_BRAM_UIO_NAME);
         assert_eq!(devs[1].name, mailbox::DEVICE_NAME);
+        assert_eq!(devs[2].name, cache_ctrl::DEVICE_NAME);
+        assert_eq!(devs[3].name, ddr::DEVICE_NAME);
         let bram_plan = hps.plan_uio(GHRD_BRAM_UIO_NAME, 0).unwrap();
         assert_eq!(bram_plan.plan.physical_start, GHRD_BRAM_ADDR);
         assert_eq!(bram_plan.plan.mappable_length, GHRD_BRAM_SIZE);
         let mbox_plan = hps.plan_uio(mailbox::DEVICE_NAME, 0).unwrap();
         assert_eq!(mbox_plan.plan.physical_start, platform::MAILBOX_HPS_PHYS_BASE);
         assert_eq!(mbox_plan.plan.mappable_length, platform::MAILBOX_CORE_SPAN);
+        let cache_plan = hps.plan_uio(cache_ctrl::DEVICE_NAME, 0).unwrap();
+        assert_eq!(
+            cache_plan.plan.physical_start,
+            platform::CACHE_CTRL_HPS_PHYS_BASE
+        );
+        let ddr_plan = hps.plan_uio(ddr::DEVICE_NAME, 0).unwrap();
+        assert_eq!(ddr_plan.plan.physical_start, platform::DDR_HPS_PHYS_BASE);
+        assert_eq!(ddr_plan.plan.mappable_length, platform::DDR_SIZE);
 
         // Window & unknown device rejections match Linux semantics.
         assert!(matches!(
@@ -3953,20 +4609,56 @@ mod hal_and_sim {
             hps.open_mailbox(GHRD_BRAM_UIO_NAME),
             Err(HpsError::Mailbox(MailboxError::MapWindowMismatch))
         ));
+        assert!(matches!(
+            hps.open_ddr(&DdrSelector {
+                mode: DdrAccessMode::DevMem,
+                ..Default::default()
+            }),
+            Err(HpsError::Backend(BackendError::HardwareRequired { .. }))
+        ));
 
-        // BRAM 8/16/32/64-bit read/write over IPC.
+        // BRAM 8/16/32/64-bit read/write over IPC inside 32 KiB window.
         let sel = BramSelector::default();
-        hps.bram_write(&sel, 0x8000, AccessWidth::W8, 0xAB).unwrap();
-        hps.bram_write(&sel, 0x8002, AccessWidth::W16, 0xCDEF)
+        hps.bram_write(&sel, 0x4200, AccessWidth::W8, 0xAB).unwrap();
+        hps.bram_write(&sel, 0x4202, AccessWidth::W16, 0xCDEF)
             .unwrap();
-        hps.bram_write(&sel, 0x8004, AccessWidth::W32, 0x1122_3344)
+        hps.bram_write(&sel, 0x4204, AccessWidth::W32, 0x1122_3344)
             .unwrap();
-        hps.bram_write(&sel, 0x8008, AccessWidth::W64, 0x0123_4567_89AB_CDEF)
+        hps.bram_write(&sel, 0x4208, AccessWidth::W64, 0x0123_4567_89AB_CDEF)
             .unwrap();
         assert_eq!(
-            hps.bram_read(&sel, 0x8008, AccessWidth::W64, 1).unwrap()[0].value,
+            hps.bram_read(&sel, 0x4208, AccessWidth::W64, 1).unwrap()[0].value,
             0x0123_4567_89AB_CDEF
         );
+
+        // DDR 8/16/32/64-bit + bulk LoadDdr/ReadDdr + DDR timing config + CacheCtrl.
+        let ddr_sel = DdrSelector::default();
+        hps.ddr_write(&ddr_sel, 0x100, AccessWidth::W64, 0xFEED_FACE_CAFE_BABE)
+            .unwrap();
+        assert_eq!(
+            hps.ddr_read(&ddr_sel, 0x100, AccessWidth::W64, 1).unwrap()[0].value,
+            0xFEED_FACE_CAFE_BABE
+        );
+        let cfg_out = ctrl.set_ddr_config(3, 5).unwrap();
+        assert_eq!(cfg_out.wait_cycles, 3);
+        assert_eq!(cfg_out.read_latency, 5);
+        let stats = ctrl.ddr_stats(false).unwrap();
+        assert_eq!(stats.core_reads, 7);
+        assert_eq!(stats.core_writes, 3);
+        assert_eq!(stats.violation_count, 0);
+
+        let cache_info = hps.cache_info(cache_ctrl::DEVICE_NAME).unwrap();
+        assert!(cache_info.id_ok && cache_info.caps_ok && !cache_info.caps.has_cache_storage);
+        let drained = hps
+            .cache_drain(cache_ctrl::DEVICE_NAME, false, 100)
+            .unwrap();
+        assert_eq!(drained.epoch_after, 1);
+        assert!(drained.status.drain_done);
+        let inv = hps
+            .cache_invalidate(cache_ctrl::DEVICE_NAME, 100)
+            .unwrap();
+        assert_eq!(inv.epoch_after, 2);
+        assert!(inv.status.inval_done);
 
         // Bringup release + mailbox status + IRQ info/timeout/UIO_IRQ_NONE.
         let st_before = hps.core_restart_status().unwrap();
@@ -3990,13 +4682,13 @@ mod hal_and_sim {
             Err(HpsError::Uio(UioError::IrqTimeout))
         ));
 
-        // Boot execute over mock IPC with WaitMode::Irq, then toggle UIO_IRQ_NONE.
+        // Boot execute over mock IPC with WaitMode::Irq (stages DDR), then toggle UIO_IRQ_NONE.
         let mbox = hps.open_mailbox(mailbox::DEVICE_NAME).unwrap();
-        let bram = hps.open_bram(&sel).unwrap();
+        let ddr = hps.open_ddr(&ddr_sel).unwrap();
         let irq = hps.open_uio_irq(mailbox::DEVICE_NAME).unwrap();
         let (boot_st, strategy) = crate::protocol::boot::execute_with_mode(
             &mbox,
-            &bram,
+            &ddr,
             &[0x13, 0x00, 0x00, 0x00],
             &crate::BootOptions {
                 seq: 1,
@@ -4008,6 +4700,7 @@ mod hal_and_sim {
         .unwrap();
         assert_eq!(boot_st.result, CoreResult::Accepted);
         assert_eq!(strategy, WaitStrategyUsed::Irq);
+        assert_eq!(ctrl.read_ddr(0, 4).unwrap(), &[0x13, 0x00, 0x00, 0x00]);
 
         ctrl.set_irq_available(false).unwrap();
         assert_eq!(
@@ -4020,12 +4713,14 @@ mod hal_and_sim {
         ));
         ctrl.set_irq_available(true).unwrap();
 
-        // SimControl operations (UART, LOAD_BRAM, DBG_READ_REG, STEP_NS, RESET).
-        ctrl.load_bram(0x8100, &[1, 2, 3, 4]).unwrap();
+        // SimControl operations (UART, LOAD_BRAM, LOAD_DDR, DBG_READ_REG, STEP_NS, RESET).
+        ctrl.load_bram(0x4100, &[1, 2, 3, 4]).unwrap();
         assert_eq!(
-            hps.bram_read(&sel, 0x8100, AccessWidth::W32, 1).unwrap()[0].value,
+            hps.bram_read(&sel, 0x4100, AccessWidth::W32, 1).unwrap()[0].value,
             0x0403_0201
         );
+        ctrl.load_ddr(0x200, &[0xAA, 0xBB, 0xCC, 0xDD]).unwrap();
+        assert_eq!(ctrl.read_ddr(0x200, 4).unwrap(), &[0xAA, 0xBB, 0xCC, 0xDD]);
         assert_eq!(ctrl.uart_take_tx(6).unwrap(), b"INGRID");
         assert_eq!(ctrl.uart_take_tx(0).unwrap(), b"\r\n");
         ctrl.uart_push_rx(b"hi").unwrap();
@@ -4088,5 +4783,937 @@ mod hal_and_sim {
         assert_eq!(clock.scale_timeout_ns(Duration::ZERO), 0);
         assert_eq!(clock.scale_timeout_ns(Duration::from_millis(2000)), 40_000_000);
         assert_eq!(clock.scale_timeout_ns(Duration::from_nanos(1)), 1);
+    }
+}
+
+#[test]
+fn smode_boot_flags_cmd_event_staging_and_m2s_event_queue_helpers() {
+    use crate::error::IpcError;
+    use crate::protocol::boot::BootMode;
+    use crate::protocol::ipc::UsbTxDoneEvent;
+    use crate::protocol::m2s::{
+        fnv1a_64, validate_usb_tx_bounds, M2sEventQueue, FNV1A_64_OFFSET,
+    };
+
+    // FNV-1a 64-bit standard vectors.
+    assert_eq!(fnv1a_64(b""), FNV1A_64_OFFSET);
+    assert_eq!(fnv1a_64(b"foobar"), 0x8594_4171_f739_67e8);
+
+    // BootMode REQ_META[31:8] flags encoding.
+    assert_eq!(BootMode::Machine.flags(), 0);
+    assert_eq!(BootMode::Supervisor.flags(), platform::BOOT_FLAG_SMODE as u32);
+
+    // Mailbox staging with 24-bit flags and CMD_EVENT wire format.
+    let mut mbox_words = vec![0u32; (platform::MAILBOX_CORE_SPAN / 4) as usize];
+    let mbox_mmio = mmio_from_buffer(&mut mbox_words);
+    mbox_mmio
+        .write64(platform::MBOX_ID as usize, platform::MBOX_ID_VALUE)
+        .unwrap();
+    mbox_mmio
+        .write64(platform::MBOX_CAPS as usize, platform::MBOX_CAPS_VALUE)
+        .unwrap();
+    let mbox = Mailbox::from_mmio(mbox_mmio.clone());
+
+    mbox.write_staging_with_flags(
+        platform::PAYLOAD_BASE,
+        platform::PAYLOAD_BASE,
+        0x4000,
+        platform::MBOX_CMD_BOOT,
+        BootMode::Supervisor.flags(),
+        7,
+    )
+    .unwrap();
+    let staged = mbox.read_staging().unwrap();
+    assert_eq!(staged.cmd, platform::MBOX_CMD_BOOT);
+    assert_eq!(staged.flags, platform::BOOT_FLAG_SMODE as u32);
+    assert_eq!(staged.seq, 7);
+    assert!(matches!(
+        mbox.write_staging_with_flags(0, 0, 0, platform::MBOX_CMD_EVENT, 0x0100_0000, 1),
+        Err(MailboxError::FlagsOutOfRange)
+    ));
+
+    // try_send_event respects IRQ_STATUS.PENDING == 1 without modifying staging.
+    mbox_mmio
+        .write64(
+            platform::MBOX_IRQ_STATUS as usize,
+            1u64 << platform::MBOX_IRQ_PENDING_BIT,
+        )
+        .unwrap();
+    assert!(!mbox
+        .try_send_event(u32::from(platform::M2S_EVENT_USB_TX_DATA), 16, 32, 0x99, 8)
+        .unwrap());
+    assert_eq!(mbox.read_staging().unwrap().seq, 7);
+
+    // When PENDING == 0, try_send_event encodes IMG_BASE=arg0, IMG_LEN=arg1, ENTRY_PC=arg2.
+    mbox_mmio
+        .write64(platform::MBOX_IRQ_STATUS as usize, 0)
+        .unwrap();
+    assert!(mbox
+        .try_send_event(u32::from(platform::M2S_EVENT_USB_TX_DATA), 16, 32, 0x99, 8)
+        .unwrap());
+    let ev_staged = mbox.read_staging().unwrap();
+    assert_eq!(ev_staged.cmd, platform::MBOX_CMD_EVENT);
+    assert_eq!(ev_staged.flags, u32::from(platform::M2S_EVENT_USB_TX_DATA));
+    assert_eq!(ev_staged.seq, 8);
+    assert_eq!(ev_staged.img_base, 16);
+    assert_eq!(ev_staged.img_len, 32);
+    assert_eq!(ev_staged.entry_pc, 0x99);
+
+    // M2sEventQueue header/slot decoding and USB_TX_BUF bounds + readback verification.
+    let mut bram_words = vec![0u32; (platform::BRAM_SIZE / 4) as usize];
+    let bram_mmio = mmio_from_buffer(&mut bram_words);
+    let m2s_base = platform::M2S_EVENTS_BASE as usize;
+    bram_mmio
+        .write64(m2s_base + platform::M2S_HDR_MAGIC as usize, platform::M2S_EVENTS_MAGIC)
+        .unwrap();
+    bram_mmio
+        .write64(m2s_base + platform::M2S_HDR_VERSION as usize, platform::M2S_EVENTS_VERSION)
+        .unwrap();
+    bram_mmio
+        .write64(
+            m2s_base + platform::M2S_HDR_SLOT_COUNT as usize,
+            platform::M2S_EVENTS_SLOT_COUNT,
+        )
+        .unwrap();
+    bram_mmio
+        .write64(
+            m2s_base + platform::M2S_HDR_SLOT_SIZE as usize,
+            platform::M2S_EVENTS_SLOT_SIZE,
+        )
+        .unwrap();
+    bram_mmio
+        .write64(m2s_base + platform::M2S_HDR_PROD_COUNT as usize, 5)
+        .unwrap();
+    bram_mmio
+        .write64(m2s_base + platform::M2S_HDR_CONS_COUNT as usize, 3)
+        .unwrap();
+    bram_mmio
+        .write64(m2s_base + platform::M2S_HDR_MALFORMED_COUNT as usize, 2)
+        .unwrap();
+
+    let queue = M2sEventQueue::new(bram_mmio.clone());
+    let hdr = queue.validate_header().unwrap();
+    assert!(hdr.is_initialized());
+    assert_eq!(hdr.pending_slots(), 2);
+    assert_eq!(hdr.malformed_count, 2);
+
+    assert!(validate_usb_tx_bounds(0, 1));
+    assert!(validate_usb_tx_bounds(0, platform::M2S_USB_TX_BUF_SIZE));
+    assert!(!validate_usb_tx_bounds(0, 0));
+    assert!(!validate_usb_tx_bounds(1, platform::M2S_USB_TX_BUF_SIZE));
+    assert!(!validate_usb_tx_bounds(u64::MAX - 4, 8));
+
+    let msg = b"ingrid-smode-usb-tx-unit-test";
+    let sum = queue.write_usb_tx_buf(128, msg).unwrap();
+    assert_eq!(sum, fnv1a_64(msg));
+    assert_eq!(queue.read_usb_tx_buf(128, msg.len()).unwrap(), msg);
+    assert!(matches!(
+        queue.write_usb_tx_buf(platform::M2S_USB_TX_BUF_SIZE, b"x"),
+        Err(IpcError::InvalidUsbTxRange { .. })
+    ));
+
+    // Decode slot 0 and OP_EVT_USB_TX_DONE wire payload.
+    let slot0 = m2s_base + platform::M2S_EVENTS_SLOTS_OFFSET as usize;
+    bram_mmio.write32(slot0, platform::M2S_OWNER_READY).unwrap();
+    bram_mmio
+        .write32(slot0 + 4, u32::from(platform::M2S_EVENT_USB_TX_DATA))
+        .unwrap();
+    bram_mmio.write32(slot0 + 8, 42).unwrap();
+    bram_mmio.write32(slot0 + 12, 9).unwrap();
+    bram_mmio.write64(slot0 + 16, 128).unwrap();
+    bram_mmio.write64(slot0 + 24, msg.len() as u64).unwrap();
+    bram_mmio.write64(slot0 + 32, 0xABCD).unwrap();
+    let decoded_slot = queue.read_slot(0).unwrap();
+    assert!(decoded_slot.is_ready());
+    assert_eq!(decoded_slot.event_name(), "USB_TX_DATA");
+    assert_eq!(decoded_slot.event_seq, 42);
+    assert_eq!(decoded_slot.mbox_seq, 9);
+    assert_eq!(decoded_slot.arg0, 128);
+    assert_eq!(decoded_slot.arg1, msg.len() as u64);
+    assert_eq!(decoded_slot.arg2, 0xABCD);
+
+    let mut wire = Vec::new();
+    wire.extend_from_slice(&42u32.to_le_bytes());
+    wire.extend_from_slice(&9u32.to_le_bytes());
+    wire.extend_from_slice(&0xABCDu64.to_le_bytes());
+    wire.extend_from_slice(&(msg.len() as u64).to_le_bytes());
+    wire.extend_from_slice(&sum.to_le_bytes());
+    assert_eq!(
+        UsbTxDoneEvent::decode(&wire),
+        Some(UsbTxDoneEvent {
+            event_seq: 42,
+            mbox_seq: 9,
+            transfer_cookie: 0xABCD,
+            len: msg.len() as u64,
+            checksum: sum,
+        })
+    );
+    assert_eq!(UsbTxDoneEvent::decode(&wire[..31]), None);
+}
+
+// ---------------------------------------------------------------------------
+// Unified HPS-Controlled Core Reset & DDR Reboot fake-register unit tests
+// ---------------------------------------------------------------------------
+
+mod core_reboot_unit {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use crate::backend::{HardwareBackend, WaitClock};
+    use crate::error::{
+        AccessError, BackendError, BootError, GhrdError, HpsError, UioError, WaitError,
+    };
+    use crate::ghrd::{
+        BridgeEnableOutcome, BringupBus, DrainStage, LedReadback,
+    };
+    use crate::hps::{
+        BramSelector, CoreRebootOptions, FpgaManagerInfo, GhrdStatusOutcome, IngridHps,
+        RebootPayloadSource, SysIdOutcome,
+    };
+    use crate::irq::{IrqWaiter, UioIrqControlResult, UioIrqInfo, UioIrqWaitResult};
+    use crate::mapping::UioDevice;
+    use crate::mmio::{Mmio, MmioBackend};
+    use crate::platform;
+    use crate::protocol::boot::BootMode;
+    use crate::protocol::bram::Bram;
+    use crate::protocol::cache_ctrl::CacheCtrl;
+    use crate::protocol::ddr::{Ddr, DdrSelector, DdrTransport};
+    use crate::protocol::mailbox::{
+        CoreResult, Mailbox, WaitMode, WaitStrategyUsed, HANDOFF_STATE_ACCEPTED,
+    };
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum RebootStep {
+        RestartHold,
+        DdrWrite(usize, usize),
+        CoreRelease,
+        Doorbell(u64, u32, u64),
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum RebootFault {
+        None,
+        HwTimeoutAt(DrainStage),
+        StayBusyAt(DrainStage),
+        NeverReady,
+        RejectBoot(u64),
+    }
+
+    #[derive(Debug)]
+    struct MockRebootState {
+        now_ns: u64,
+        epoch: u32,
+        timeout_cycles: u32,
+        released: bool,
+        core_held: bool,
+        restart_busy: bool,
+        restart_done: bool,
+        err_timeout: bool,
+        stall_active: bool,
+        fault_stage: DrainStage,
+        live_stage: DrainStage,
+        fault: RebootFault,
+        ddr: Vec<u8>,
+        bram: Vec<u8>,
+        mbox: Vec<u8>,
+        doorbell_count: u64,
+        core_ready: bool,
+        core_result: u64,
+        core_reason: u64,
+        core_seq: u64,
+        ddr_write_count: usize,
+        steps: Vec<RebootStep>,
+    }
+
+    impl MockRebootState {
+        fn new(ddr_len: usize) -> Self {
+            let mut mbox = vec![0u8; platform::MAILBOX_CORE_SPAN as usize];
+            mbox[0..8].copy_from_slice(&platform::MBOX_ID_VALUE.to_le_bytes());
+            mbox[8..16].copy_from_slice(&platform::MBOX_CAPS_VALUE.to_le_bytes());
+            Self {
+                now_ns: 0,
+                epoch: 0,
+                timeout_cycles: platform::BRINGUP_DEFAULT_TIMEOUT_CYCLES,
+                released: true,
+                core_held: false,
+                restart_busy: false,
+                restart_done: false,
+                err_timeout: false,
+                stall_active: false,
+                fault_stage: DrainStage::Idle,
+                live_stage: DrainStage::Idle,
+                fault: RebootFault::None,
+                ddr: vec![0u8; ddr_len],
+                bram: vec![0u8; platform::BRAM_SIZE as usize],
+                mbox,
+                doorbell_count: 5,
+                core_ready: true,
+                core_result: platform::MBOX_RESULT_ACCEPTED,
+                core_reason: 0,
+                core_seq: 5,
+                ddr_write_count: 0,
+                steps: Vec::new(),
+            }
+        }
+
+        fn core_status_word(&self) -> u64 {
+            let mut v = 0u64;
+            if self.core_ready {
+                v |= 1u64 << platform::MBOX_CORE_STATUS_READY_BIT;
+            }
+            v |= (self.core_result & platform::MBOX_CORE_STATUS_RESULT_MASK)
+                << platform::MBOX_CORE_STATUS_RESULT_SHIFT;
+            v |= (self.core_reason & platform::MBOX_CORE_STATUS_REASON_MASK)
+                << platform::MBOX_CORE_STATUS_REASON_SHIFT;
+            v |= self.core_seq << platform::MBOX_CORE_STATUS_SEQ_SHIFT;
+            v
+        }
+
+        fn write_bram_u64(&mut self, offset: u64, val: u64) {
+            let o = offset as usize;
+            self.bram[o..o + 8].copy_from_slice(&val.to_le_bytes());
+        }
+
+        fn read_mbox_u64(&self, offset: u64) -> u64 {
+            let o = offset as usize;
+            u64::from_le_bytes(self.mbox[o..o + 8].try_into().unwrap())
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct MockClock(Arc<Mutex<MockRebootState>>);
+    impl WaitClock for MockClock {
+        fn now_ns(&self) -> u64 {
+            self.0.lock().unwrap().now_ns
+        }
+        fn scale_timeout_ns(&self, timeout: Duration) -> u64 {
+            timeout.as_nanos().min(u64::MAX as u128) as u64
+        }
+        fn sleep_poll(&self, interval: Duration) {
+            let mut st = self.0.lock().unwrap();
+            st.now_ns = st
+                .now_ns
+                .saturating_add(interval.as_nanos().min(u64::MAX as u128) as u64);
+        }
+        fn sleep_evidence(&self, interval: Duration) {
+            let mut st = self.0.lock().unwrap();
+            st.now_ns = st
+                .now_ns
+                .saturating_add(interval.as_nanos().min(u64::MAX as u128) as u64);
+            // Simulate advancing payload counter between evidence reads.
+            let c_off = (platform::RESULT_BASE + platform::RESULT_COUNTER_OFFSET) as usize;
+            let cur = u64::from_le_bytes(st.bram[c_off..c_off + 8].try_into().unwrap());
+            st.bram[c_off..c_off + 8].copy_from_slice(&(cur + 1).to_le_bytes());
+        }
+    }
+
+    #[derive(Debug)]
+    struct MockBringup(Arc<Mutex<MockRebootState>>);
+    impl BringupBus for MockBringup {
+        fn read_reg(&self, offset: u64) -> Result<u32, GhrdError> {
+            let st = self.0.lock().unwrap();
+            Ok(match offset {
+                platform::BRINGUP_CONTROL => u32::from(st.released),
+                platform::BRINGUP_STATUS => {
+                    let mut v = platform::BRINGUP_STATUS_RESTART_CAPABLE_MASK;
+                    if st.released {
+                        v |= platform::BRINGUP_STATUS_CORE_RELEASED_MASK;
+                    }
+                    if st.restart_busy {
+                        v |= platform::BRINGUP_STATUS_RESTART_BUSY_MASK;
+                    }
+                    if st.restart_done {
+                        v |= platform::BRINGUP_STATUS_RESTART_DONE_MASK;
+                    }
+                    if st.err_timeout {
+                        v |= platform::BRINGUP_STATUS_RESTART_ERR_TIMEOUT_MASK;
+                    }
+                    if st.stall_active {
+                        v |= platform::BRINGUP_STATUS_RESTART_STALL_ACTIVE_MASK;
+                    }
+                    if st.core_held {
+                        v |= platform::BRINGUP_STATUS_CORE_HELD_MASK;
+                    }
+                    v |= u32::from(st.live_stage.code()) << platform::BRINGUP_STATUS_DRAIN_STAGE_SHIFT;
+                    v
+                }
+                platform::BRINGUP_RESTART_STATUS => {
+                    let mut v = 0u32;
+                    if st.restart_busy {
+                        v |= platform::BRINGUP_RESTART_STATUS_BUSY_MASK;
+                    }
+                    if st.restart_done {
+                        v |= platform::BRINGUP_RESTART_STATUS_DONE_MASK;
+                    }
+                    if st.err_timeout {
+                        v |= platform::BRINGUP_RESTART_STATUS_ERR_TIMEOUT_MASK;
+                    }
+                    if st.stall_active {
+                        v |= platform::BRINGUP_RESTART_STATUS_STALL_ACTIVE_MASK;
+                    }
+                    if st.core_held {
+                        v |= platform::BRINGUP_RESTART_STATUS_CORE_HELD_MASK;
+                    }
+                    v |= u32::from(st.fault_stage.code())
+                        << platform::BRINGUP_RESTART_STATUS_FAULT_STAGE_SHIFT;
+                    v |= u32::from(st.live_stage.code())
+                        << platform::BRINGUP_RESTART_STATUS_LIVE_STAGE_SHIFT;
+                    v
+                }
+                platform::BRINGUP_RESTART_TIMEOUT => st.timeout_cycles,
+                platform::BRINGUP_RESTART_EPOCH => st.epoch,
+                _ => 0,
+            })
+        }
+
+        fn write_reg(&self, offset: u64, value: u32) -> Result<(), GhrdError> {
+            let mut st = self.0.lock().unwrap();
+            match offset {
+                platform::BRINGUP_RESTART_TIMEOUT => st.timeout_cycles = value,
+                platform::BRINGUP_RESTART_CTRL
+                    if (value & platform::BRINGUP_RESTART_CTRL_RESTART_REQ_MASK) != 0 =>
+                {
+                    let auto_resume =
+                        (value & platform::BRINGUP_RESTART_CTRL_AUTO_RESUME_MASK) != 0;
+                    assert!(!auto_resume, "core_reboot must warm-reset into --hold");
+                    st.steps.push(RebootStep::RestartHold);
+                    match st.fault {
+                        RebootFault::HwTimeoutAt(stage) => {
+                            st.err_timeout = true;
+                            st.stall_active = false;
+                            st.core_held = true;
+                            st.fault_stage = stage;
+                            st.live_stage = stage;
+                            st.restart_busy = false;
+                            st.restart_done = false;
+                        }
+                        RebootFault::StayBusyAt(stage) => {
+                            st.restart_busy = true;
+                            st.stall_active = true;
+                            st.live_stage = stage;
+                            st.restart_done = false;
+                        }
+                        _ => {
+                            // Soft-reset mailbox & park core in reset; preserve DDR.
+                            st.epoch += 1;
+                            st.released = false;
+                            st.core_held = true;
+                            st.restart_busy = false;
+                            st.restart_done = true;
+                            st.doorbell_count = 0;
+                            st.core_ready = false;
+                            st.core_result = platform::MBOX_RESULT_NONE;
+                            st.core_reason = 0;
+                            st.core_seq = 0;
+                        }
+                    }
+                }
+                platform::BRINGUP_CONTROL
+                    if (value & platform::BRINGUP_CONTROL_CORE_RELEASE_MASK) != 0 =>
+                {
+                    st.steps.push(RebootStep::CoreRelease);
+                    st.released = true;
+                    st.core_held = false;
+                    // Bootloader clears BRAM HANDOFF/RESULT/M2S/IPC magic and publishes CORE_READY.
+                    st.write_bram_u64(platform::HANDOFF_BASE, 0);
+                    st.write_bram_u64(platform::RESULT_BASE, 0);
+                    st.write_bram_u64(platform::M2S_EVENTS_BASE, 0);
+                    st.write_bram_u64(platform::IPC_BASE, 0);
+                    if st.fault != RebootFault::NeverReady {
+                        st.core_ready = true;
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Debug)]
+    struct MockDdrMmio(Arc<Mutex<MockRebootState>>);
+    impl MmioBackend for MockDdrMmio {
+        fn len(&self) -> usize {
+            self.0.lock().unwrap().ddr.len()
+        }
+        fn read8(&self, offset: usize) -> Result<u8, AccessError> {
+            Ok(self.0.lock().unwrap().ddr[offset])
+        }
+        fn read16(&self, offset: usize) -> Result<u16, AccessError> {
+            let st = self.0.lock().unwrap();
+            Ok(u16::from_le_bytes(st.ddr[offset..offset + 2].try_into().unwrap()))
+        }
+        fn read32(&self, offset: usize) -> Result<u32, AccessError> {
+            let st = self.0.lock().unwrap();
+            Ok(u32::from_le_bytes(st.ddr[offset..offset + 4].try_into().unwrap()))
+        }
+        fn write8(&self, offset: usize, value: u8) -> Result<(), AccessError> {
+            let mut st = self.0.lock().unwrap();
+            st.ddr[offset] = value;
+            st.ddr_write_count += 1;
+            Ok(())
+        }
+        fn write16(&self, offset: usize, value: u16) -> Result<(), AccessError> {
+            let mut st = self.0.lock().unwrap();
+            st.ddr[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+            st.ddr_write_count += 1;
+            Ok(())
+        }
+        fn write32(&self, offset: usize, value: u32) -> Result<(), AccessError> {
+            let mut st = self.0.lock().unwrap();
+            st.ddr[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            st.ddr_write_count += 1;
+            Ok(())
+        }
+        fn write_bytes(&self, offset: usize, bytes: &[u8]) -> Result<(), AccessError> {
+            let mut st = self.0.lock().unwrap();
+            st.ddr[offset..offset + bytes.len()].copy_from_slice(bytes);
+            st.ddr_write_count += bytes.len();
+            st.steps.push(RebootStep::DdrWrite(offset, bytes.len()));
+            Ok(())
+        }
+        fn read_bytes(&self, offset: usize, buf: &mut [u8]) -> Result<(), AccessError> {
+            let st = self.0.lock().unwrap();
+            buf.copy_from_slice(&st.ddr[offset..offset + buf.len()]);
+            Ok(())
+        }
+    }
+
+    #[derive(Debug)]
+    struct MockBramMmio(Arc<Mutex<MockRebootState>>);
+    impl MmioBackend for MockBramMmio {
+        fn len(&self) -> usize {
+            platform::BRAM_SIZE as usize
+        }
+        fn read8(&self, offset: usize) -> Result<u8, AccessError> {
+            Ok(self.0.lock().unwrap().bram[offset])
+        }
+        fn read16(&self, offset: usize) -> Result<u16, AccessError> {
+            let st = self.0.lock().unwrap();
+            Ok(u16::from_le_bytes(st.bram[offset..offset + 2].try_into().unwrap()))
+        }
+        fn read32(&self, offset: usize) -> Result<u32, AccessError> {
+            let st = self.0.lock().unwrap();
+            Ok(u32::from_le_bytes(st.bram[offset..offset + 4].try_into().unwrap()))
+        }
+        fn write8(&self, offset: usize, value: u8) -> Result<(), AccessError> {
+            self.0.lock().unwrap().bram[offset] = value;
+            Ok(())
+        }
+        fn write16(&self, offset: usize, value: u16) -> Result<(), AccessError> {
+            self.0.lock().unwrap().bram[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+            Ok(())
+        }
+        fn write32(&self, offset: usize, value: u32) -> Result<(), AccessError> {
+            self.0.lock().unwrap().bram[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            Ok(())
+        }
+    }
+
+    #[derive(Debug)]
+    struct MockMboxMmio(Arc<Mutex<MockRebootState>>);
+    impl MmioBackend for MockMboxMmio {
+        fn len(&self) -> usize {
+            platform::MAILBOX_CORE_SPAN as usize
+        }
+        fn read8(&self, offset: usize) -> Result<u8, AccessError> {
+            Ok(self.0.lock().unwrap().mbox[offset])
+        }
+        fn read16(&self, offset: usize) -> Result<u16, AccessError> {
+            let st = self.0.lock().unwrap();
+            Ok(u16::from_le_bytes(st.mbox[offset..offset + 2].try_into().unwrap()))
+        }
+        fn read32(&self, offset: usize) -> Result<u32, AccessError> {
+            let st = self.0.lock().unwrap();
+            let reg = offset & !7;
+            let hi = (offset & 4) != 0;
+            let val64 = if reg == platform::MBOX_CORE_STATUS as usize {
+                st.core_status_word()
+            } else if reg == platform::MBOX_DOORBELL_COUNT as usize {
+                st.doorbell_count
+            } else if reg == platform::MBOX_IRQ_STATUS as usize {
+                0
+            } else {
+                u64::from_le_bytes(st.mbox[reg..reg + 8].try_into().unwrap())
+            };
+            Ok(if hi { (val64 >> 32) as u32 } else { val64 as u32 })
+        }
+        fn write8(&self, offset: usize, value: u8) -> Result<(), AccessError> {
+            self.0.lock().unwrap().mbox[offset] = value;
+            Ok(())
+        }
+        fn write16(&self, offset: usize, value: u16) -> Result<(), AccessError> {
+            self.0.lock().unwrap().mbox[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+            Ok(())
+        }
+        fn write32(&self, offset: usize, value: u32) -> Result<(), AccessError> {
+            let mut st = self.0.lock().unwrap();
+            st.mbox[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            if offset == platform::MBOX_DOORBELL as usize && value == 1 {
+                st.doorbell_count += 1;
+                let entry_pc = st.read_mbox_u64(platform::MBOX_ENTRY_PC);
+                let img_base = st.read_mbox_u64(platform::MBOX_IMG_BASE);
+                let img_len = st.read_mbox_u64(platform::MBOX_IMG_LEN);
+                let req_meta = st.read_mbox_u64(platform::MBOX_REQ_META);
+                let cmd = req_meta & platform::MBOX_REQ_META_CMD_MASK;
+                let flags = ((req_meta >> platform::MBOX_REQ_META_FLAGS_SHIFT)
+                    & platform::MBOX_REQ_META_FLAGS_MASK) as u32;
+                let seq = req_meta >> platform::MBOX_REQ_META_SEQ_SHIFT;
+                st.steps.push(RebootStep::Doorbell(cmd, flags, seq));
+                st.core_seq = seq;
+                match st.fault {
+                    RebootFault::RejectBoot(reason) => {
+                        st.core_result = platform::MBOX_RESULT_REJECTED;
+                        st.core_reason = reason;
+                    }
+                    _ => {
+                        st.core_result = platform::MBOX_RESULT_ACCEPTED;
+                        st.core_reason = platform::BOOT_REASON_NONE;
+                        st.write_bram_u64(platform::HANDOFF_BASE + platform::HANDOFF_MAGIC_OFFSET, platform::HANDOFF_MAGIC);
+                        st.write_bram_u64(platform::HANDOFF_BASE + platform::HANDOFF_SEQ_OFFSET, seq);
+                        st.write_bram_u64(platform::HANDOFF_BASE + platform::HANDOFF_STATE_OFFSET, HANDOFF_STATE_ACCEPTED);
+                        st.write_bram_u64(platform::HANDOFF_BASE + platform::HANDOFF_REASON_OFFSET, 0);
+                        st.write_bram_u64(platform::HANDOFF_BASE + platform::HANDOFF_ENTRY_PC_OFFSET, entry_pc);
+                        st.write_bram_u64(platform::HANDOFF_BASE + platform::HANDOFF_IMG_BASE_OFFSET, img_base);
+                        st.write_bram_u64(platform::HANDOFF_BASE + platform::HANDOFF_IMG_LEN_OFFSET, img_len);
+                        st.write_bram_u64(platform::HANDOFF_BASE + platform::HANDOFF_MAILBOX_BASE_OFFSET, platform::MAILBOX_BASE);
+                        st.write_bram_u64(platform::RESULT_BASE + platform::RESULT_MAGIC_OFFSET, platform::RESULT_MAGIC);
+                        st.write_bram_u64(platform::RESULT_BASE + platform::RESULT_COUNTER_OFFSET, 1);
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Debug)]
+    struct MockBackend(Arc<Mutex<MockRebootState>>);
+    impl HardwareBackend for MockBackend {
+        fn name(&self) -> &'static str {
+            "mock-reboot"
+        }
+        fn clock(&self) -> Arc<dyn WaitClock> {
+            Arc::new(MockClock(Arc::clone(&self.0)))
+        }
+        fn page_size(&self) -> u64 {
+            4096
+        }
+        fn uio_dev_path(&self, index: usize) -> Result<String, HpsError> {
+            Ok(format!("mock://uio{index}"))
+        }
+        fn uio_devices(&self) -> Result<Vec<UioDevice>, HpsError> {
+            Ok(Vec::new())
+        }
+        fn open_irq(&self, _device: &str) -> Result<Box<dyn IrqWaiter>, HpsError> {
+            Err(HpsError::Uio(UioError::IrqNotAvailable))
+        }
+        fn uio_irq_info(&self, _device: &str) -> Result<UioIrqInfo, HpsError> {
+            Err(HpsError::Uio(UioError::DeviceNotFound))
+        }
+        fn uio_irq_enable(&self, _device: &str) -> Result<UioIrqControlResult, HpsError> {
+            Err(HpsError::Uio(UioError::IrqNotAvailable))
+        }
+        fn uio_irq_disable(&self, _device: &str) -> Result<UioIrqControlResult, HpsError> {
+            Err(HpsError::Uio(UioError::IrqNotAvailable))
+        }
+        fn uio_irq_wait(
+            &self,
+            _device: &str,
+            _timeout: Option<Duration>,
+            _rearm: bool,
+        ) -> Result<UioIrqWaitResult, HpsError> {
+            Err(HpsError::Uio(UioError::IrqNotAvailable))
+        }
+        fn open_bram(&self, _selector: &BramSelector) -> Result<Bram, HpsError> {
+            Ok(Bram::from_mmio_with_clock(
+                Mmio::from_backend(Arc::new(MockBramMmio(Arc::clone(&self.0)))),
+                self.clock(),
+            ))
+        }
+        fn open_ddr(&self, _selector: &DdrSelector) -> Result<Ddr, HpsError> {
+            Ok(Ddr::from_backend_parts(
+                Mmio::from_backend(Arc::new(MockDdrMmio(Arc::clone(&self.0)))),
+                None,
+                DdrTransport::Sim {
+                    device_name: "ingrid-ddr".to_string(),
+                    index: 3,
+                },
+            ))
+        }
+        fn open_cache_ctrl(&self, _device: &str) -> Result<CacheCtrl, HpsError> {
+            Err(HpsError::Uio(UioError::DeviceNotFound))
+        }
+        fn open_mailbox(&self, _device: &str) -> Result<Mailbox, HpsError> {
+            Ok(Mailbox::from_mmio_with_clock(
+                Mmio::from_backend(Arc::new(MockMboxMmio(Arc::clone(&self.0)))),
+                self.clock(),
+            ))
+        }
+        fn bringup_bus(&self) -> Result<Box<dyn BringupBus>, HpsError> {
+            Ok(Box::new(MockBringup(Arc::clone(&self.0))))
+        }
+        fn ghrd_status(&self) -> Result<GhrdStatusOutcome, HpsError> {
+            Err(HpsError::Backend(BackendError::HardwareRequired {
+                operation: "ghrd",
+                reason: "mock".to_string(),
+            }))
+        }
+        fn ghrd_sysid(&self) -> Result<SysIdOutcome, HpsError> {
+            Err(HpsError::Backend(BackendError::HardwareRequired {
+                operation: "ghrd",
+                reason: "mock".to_string(),
+            }))
+        }
+        fn enable_bridge(&self) -> Result<BridgeEnableOutcome, HpsError> {
+            Err(HpsError::Backend(BackendError::HardwareRequired {
+                operation: "ghrd",
+                reason: "mock".to_string(),
+            }))
+        }
+        fn led_get(&self) -> Result<u8, HpsError> {
+            Err(HpsError::Backend(BackendError::HardwareRequired {
+                operation: "ghrd",
+                reason: "mock".to_string(),
+            }))
+        }
+        fn led_set(&self, _value: u8) -> Result<LedReadback, HpsError> {
+            Err(HpsError::Backend(BackendError::HardwareRequired {
+                operation: "ghrd",
+                reason: "mock".to_string(),
+            }))
+        }
+        fn fpga_managers(&self) -> Result<Vec<FpgaManagerInfo>, HpsError> {
+            Ok(Vec::new())
+        }
+        fn overlay_endpoint_available(&self) -> Result<bool, HpsError> {
+            Ok(false)
+        }
+    }
+
+    #[test]
+    fn core_reboot_sequences_hold_stage_release_ready_boot_and_is_idempotent() {
+        let state = Arc::new(Mutex::new(MockRebootState::new(64 * 1024)));
+        // Place a DDR preservation canary outside the staged payload window.
+        state.lock().unwrap().ddr[0x8000..0x8008]
+            .copy_from_slice(&0xDEAD_BEEF_CAFE_BABEu64.to_le_bytes());
+        // Place stale IPC magic in BRAM to prove core_release clears it.
+        state
+            .lock()
+            .unwrap()
+            .write_bram_u64(platform::IPC_BASE, 0x494E_4752_4950_4331);
+
+        let hps = IngridHps::with_backend(
+            crate::BoundaryConfig::default(),
+            Arc::new(MockBackend(Arc::clone(&state))),
+        );
+
+        let image = vec![0x13u8, 0x00, 0x00, 0x00, 0x6F, 0x00, 0x00, 0x00];
+        let report1 = hps
+            .core_reboot(&CoreRebootOptions {
+                payload: RebootPayloadSource::StageBytes(image.clone()),
+                base: platform::PAYLOAD_BASE,
+                entry: platform::PAYLOAD_BASE,
+                mode: BootMode::Supervisor,
+                wait_mode: WaitMode::Auto,
+                ..Default::default()
+            })
+            .unwrap();
+
+        assert!(report1.staged_to_ddr);
+        assert!(report1.ddr_preserved_outside_image);
+        assert_eq!(report1.restart.epoch_before, 0);
+        assert_eq!(report1.restart.epoch_after, 1);
+        assert_eq!(report1.mode, BootMode::Supervisor);
+        assert!(report1.ready_status.ready);
+        assert_eq!(report1.ready_wait_strategy, WaitStrategyUsed::PolledFallback);
+        assert_eq!(report1.boot.status.result, CoreResult::Accepted);
+        assert_eq!(report1.boot.seq, 1);
+        assert!(report1.boot.evidence.unwrap().advancing);
+
+        // Verify exact chronological register sequencing: HOLD -> DDR write -> RELEASE -> DOORBELL.
+        assert_eq!(
+            state.lock().unwrap().steps,
+            vec![
+                RebootStep::RestartHold,
+                RebootStep::DdrWrite(0, image.len()),
+                RebootStep::CoreRelease,
+                RebootStep::Doorbell(platform::MBOX_CMD_BOOT, platform::BOOT_FLAG_SMODE as u32, 1),
+            ]
+        );
+        // Canary outside staged image is 100% preserved.
+        assert_eq!(
+            u64::from_le_bytes(state.lock().unwrap().ddr[0x8000..0x8008].try_into().unwrap()),
+            0xDEAD_BEEF_CAFE_BABE
+        );
+
+        // 2nd idempotent reboot with --no-stage (ReuseDdr): ZERO DDR writes!
+        let writes_before = state.lock().unwrap().ddr_write_count;
+        state.lock().unwrap().steps.clear();
+        let report2 = hps
+            .core_reboot(&CoreRebootOptions {
+                payload: RebootPayloadSource::ReuseDdr {
+                    img_len: image.len() as u64,
+                },
+                base: platform::PAYLOAD_BASE,
+                entry: platform::PAYLOAD_BASE + 4,
+                mode: BootMode::Machine,
+                wait_mode: WaitMode::Poll,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!report2.staged_to_ddr);
+        assert_eq!(state.lock().unwrap().ddr_write_count, writes_before);
+        assert_eq!(report2.restart.epoch_before, 1);
+        assert_eq!(report2.restart.epoch_after, 2);
+        assert_eq!(report2.ready_wait_strategy, WaitStrategyUsed::Poll);
+        assert_eq!(report2.boot.status.result, CoreResult::Accepted);
+        assert_eq!(
+            state.lock().unwrap().steps,
+            vec![
+                RebootStep::RestartHold,
+                RebootStep::CoreRelease,
+                RebootStep::Doorbell(platform::MBOX_CMD_BOOT, 0, 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn core_reboot_rejects_invalid_boot_range_before_touching_reset_or_ddr() {
+        let state = Arc::new(Mutex::new(MockRebootState::new(64 * 1024)));
+        let hps = IngridHps::with_backend(
+            crate::BoundaryConfig::default(),
+            Arc::new(MockBackend(Arc::clone(&state))),
+        );
+
+        let bad_cases: &[(u64, u64, u64)] = &[
+            (platform::PAYLOAD_BASE, platform::PAYLOAD_BASE, 0),                    // empty
+            (0x0000_4000, 0x0000_4000, 64),                                         // BRAM base
+            (0xFFFF_FFFF_8000_0000, 0xFFFF_FFFF_8000_0000, 64),                     // sign-extended
+            (platform::PAYLOAD_END - 16, platform::PAYLOAD_END - 16, 32),           // overflows DDR end
+            (platform::PAYLOAD_BASE, platform::PAYLOAD_BASE + 64, 64),              // entry == base + len
+            (platform::PAYLOAD_BASE + 16, platform::PAYLOAD_BASE, 64),              // entry < base
+            (platform::PAYLOAD_BASE, platform::PAYLOAD_BASE + 2, 64),               // misaligned entry
+        ];
+        for &(base, entry, img_len) in bad_cases {
+            let err = hps
+                .core_reboot(&CoreRebootOptions {
+                    payload: RebootPayloadSource::ReuseDdr { img_len },
+                    base,
+                    entry,
+                    ..Default::default()
+                })
+                .unwrap_err();
+            assert!(
+                matches!(err, HpsError::Boot(BootError::InvalidBootRange { .. })),
+                "expected InvalidBootRange for ({base:#x}, {entry:#x}, {img_len:#x}), got {err:?}"
+            );
+        }
+        // ZERO hardware side effects: core was never reset and DDR never written.
+        let st = state.lock().unwrap();
+        assert!(st.steps.is_empty());
+        assert_eq!(st.epoch, 0);
+        assert_eq!(st.ddr_write_count, 0);
+    }
+
+    #[test]
+    fn core_reboot_surfaces_typed_drain_stage_timeouts_core_ready_timeout_and_reject() {
+        // 1. Hardware drain timeout at DrainDdr leaves core held and skips DDR/release.
+        {
+            let state = Arc::new(Mutex::new(MockRebootState::new(64 * 1024)));
+            state.lock().unwrap().fault = RebootFault::HwTimeoutAt(DrainStage::DrainDdr);
+            let hps = IngridHps::with_backend(
+                crate::BoundaryConfig::default(),
+                Arc::new(MockBackend(Arc::clone(&state))),
+            );
+            let err = hps
+                .core_reboot(&CoreRebootOptions {
+                    payload: RebootPayloadSource::StageBytes(vec![0u8; 16]),
+                    ..Default::default()
+                })
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                HpsError::Ghrd(GhrdError::RestartTimeout {
+                    fault_stage: DrainStage::DrainDdr,
+                    stall_active: false,
+                })
+            ));
+            let st = state.lock().unwrap();
+            assert!(st.core_held);
+            assert_eq!(st.ddr_write_count, 0);
+            assert_eq!(st.steps, vec![RebootStep::RestartHold]);
+        }
+
+        // 2. Poll timeout surfaces typed DrainStage::BarrierMbox.
+        {
+            let state = Arc::new(Mutex::new(MockRebootState::new(64 * 1024)));
+            state.lock().unwrap().fault = RebootFault::StayBusyAt(DrainStage::BarrierMbox);
+            let hps = IngridHps::with_backend(
+                crate::BoundaryConfig::default(),
+                Arc::new(MockBackend(Arc::clone(&state))),
+            );
+            let err = hps
+                .core_reboot(&CoreRebootOptions {
+                    payload: RebootPayloadSource::StageBytes(vec![0u8; 16]),
+                    timeout_ms: 5,
+                    ..Default::default()
+                })
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                HpsError::Ghrd(GhrdError::RestartPollTimeout {
+                    busy: true,
+                    stall_active: true,
+                    live_stage: DrainStage::BarrierMbox,
+                })
+            ));
+        }
+
+        // 3. CORE_READY timeout after release stops before ringing mailbox doorbell.
+        {
+            let state = Arc::new(Mutex::new(MockRebootState::new(64 * 1024)));
+            state.lock().unwrap().fault = RebootFault::NeverReady;
+            let hps = IngridHps::with_backend(
+                crate::BoundaryConfig::default(),
+                Arc::new(MockBackend(Arc::clone(&state))),
+            );
+            let err = hps
+                .core_reboot(&CoreRebootOptions {
+                    payload: RebootPayloadSource::StageBytes(vec![0u8; 16]),
+                    wait_mode: WaitMode::Poll,
+                    timeout_ms: 5,
+                    ..Default::default()
+                })
+                .unwrap_err();
+            assert!(matches!(err, HpsError::Wait(WaitError::Timeout)));
+            let st = state.lock().unwrap();
+            assert_eq!(
+                st.steps,
+                vec![
+                    RebootStep::RestartHold,
+                    RebootStep::DdrWrite(0, 16),
+                    RebootStep::CoreRelease,
+                ]
+            );
+        }
+
+        // 4. Bootloader rejection returns structured Rejected outcome (no handoff wait).
+        {
+            let state = Arc::new(Mutex::new(MockRebootState::new(64 * 1024)));
+            state.lock().unwrap().fault = RebootFault::RejectBoot(platform::BOOT_REASON_BAD_IMAGE);
+            let hps = IngridHps::with_backend(
+                crate::BoundaryConfig::default(),
+                Arc::new(MockBackend(Arc::clone(&state))),
+            );
+            let report = hps
+                .core_reboot(&CoreRebootOptions {
+                    payload: RebootPayloadSource::StageBytes(vec![0u8; 16]),
+                    wait_mode: WaitMode::Poll,
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(report.boot.status.result, CoreResult::Rejected);
+            assert_eq!(report.boot.status.reason, platform::BOOT_REASON_BAD_IMAGE);
+            assert!(report.boot.handoff.is_none());
+        }
     }
 }

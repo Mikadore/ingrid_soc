@@ -1,41 +1,93 @@
-# Machine/User CSR Unit, Exceptions, PMP, and Interrupts
+# Machine/Supervisor/User CSR Unit, Exceptions, PMP, and Interrupts
 
 **Sources:** `src/csr.spade`, `src/pmp.spade`, `src/main.spade`, `src/common.spade`
 
-`ingrid_spade_core` supports **Machine mode (M, privilege 3)** and **User mode
-(U, privilege 0)** and resets into M-mode. There is no Supervisor mode, no
-`satp`/virtual memory, no `sfence.vma`, and no trap delegation (`medeleg` /
-`mideleg`): every trap enters M-mode. CSR storage, WARL masking, Zicsr
-read/write logic, current-privilege tracking, interrupt enable/priority
-encoding, trap-vector calculation, and `MRET` privilege restoration live in
-`ingrid_machine_csr` (`src/csr.spade`). The PMP CSR helpers and combinational
-matcher live in `src/pmp.spade`; `src/main.spade` drives per-state trap
-detection, PMP checks before bus requests, and PC redirection.
+`ingrid_spade_core` supports **Machine mode (M, privilege 3)**, **Supervisor
+mode (S, privilege 1, `satp=Bare` only — no MMU)**, and **User mode (U,
+privilege 0)**, resetting into M-mode with `medeleg = mideleg = 0` and all PMP
+entries `OFF`. `SFENCE.VMA` is not implemented and traps as Illegal Instruction
+(cause 2). CSR storage, WARL masking, Zicsr read/write logic, `Zicntr` base
+counters (`mcycle`, `minstret`, `mcounteren`, `scounteren`, `mcountinhibit`,
+`cycle`, `time`, `instret`), current-privilege tracking, interrupt
+enable/delegation/priority encoding, trap-vector calculation (`mtvec`/`stvec`),
+and `MRET`/`SRET` privilege restoration live in `ingrid_machine_csr`
+(`src/csr.spade`). The shared 30-bit PMP matcher lives in `src/pmp.spade`;
+`src/main.spade` drives per-state trap detection, pre-bus PMP checks
+(`FetchRequest` and `DataRequest`), and PC redirection.
 
 M-mode-only firmware remains backward-compatible: reset privilege is M and
 reset PMP entries are all `OFF`, so unmatched accesses are allowed in M-mode.
-Dropping to U-mode requires software to configure PMP entries and `mstatus.MPP`.
+Dropping to S-mode or U-mode requires software (such as the resident M-mode
+monitor in `sw/bootloader/bootloader.zig`) to configure PMP entries,
+delegation CSRs, counter-enable CSRs, and `mstatus.MPP`. See
+[Supervisor Mode & Resident M-Monitor](../features/s-mode-and-monitor.md).
 
 ---
 
 ## 1. Implemented CSRs (`src/csr.spade`, `src/pmp.spade`)
 
-The core implements the original eight machine CSRs plus nine PMP CSRs. Any
-other 12-bit CSR address is unsupported and traps with Illegal Instruction
-(cause 2). `pmpcfg1`, `pmpcfg2`, and `pmpcfg3` are not implemented.
+The core implements **41 CSRs**: 13 machine trap/ISA/delegation/counter-control
+CSRs, 10 supervisor CSRs (`satp=Bare`), 5 read-only Machine Information CSRs
+(`0xF11`–`0xF15`), 9 PMP CSRs (`pmpcfg0`, `pmpaddr0..7`), and 5 `Zicntr` base
+counter CSRs (`mcycle`, `minstret`, `cycle`, `time`, `instret`; note
+`mcounteren`/`scounteren`/`mcountinhibit` are counted in the M/S control rows).
+Any other 12-bit CSR address — including `Zihpm` (`mhpmcounter3..31`,
+`hpmcounter3..31`), RV32 `*h` high-half counters (`0xB80..0xB9F`,
+`0xC80..0xC9F`), and `pmpcfg1..3` — is unsupported and traps with Illegal
+Instruction (cause 2).
 
-### Machine CSRs
+### Machine Trap, ISA, Delegation & Counter-Control CSRs (MRW)
 
 | Address | Name | Reset Value | Implemented Fields & Read Value | Write Mask / WARL Rule |
 |---:|---|---|---|---|
-| `0x300` | `mstatus` | `0x0000_0000_0000_1800` (`MPP=M`) | `MPP[12:11]` WARL; `MPIE[7]` RW; `MIE[3]` RW; all other bits RAZ/WI. | `MPP` keeps `3` only for written `2'b11`; `2'b00` and illegal `2'b01`/`2'b10` normalize to U (`2'b00`). Then `\| (val & 0x88)`. |
-| `0x304` | `mie` | `0x0000_0000_0000_0000` | `MEIE[11]` RW; `MTIE[7]` RW; `MSIE[3]` RW; all other bits RAZ/WI. | `val & 0x888` |
-| `0x305` | `mtvec` | `0x0000_0000_0000_0000` | `BASE[63:2]` RW; `MODE[1:0]` WARL: `0` = direct, `1` = vectored. | `(val & ~3) \| ((val & 3) == 1 ? 1 : 0)` (modes `2`/`3` coerce to `0`) |
+| `0x300` | `mstatus` | `0x0000_000A_0000_1800` (`SXL=2, UXL=2, MPP=M`) | `SXL[35:34]=2` (RO), `UXL[33:32]=2` (RO), `MPP[12:11]` WARL (`M=3`, `S=1`, `U=0`; reserved `2` normalizes to `U=0`), `SPP[8]` RW, `MPIE[7]` RW, `SPIE[5]` RW, `MIE[3]` RW, `SIE[1]` RW; all other bits RAZ/WI (`TW=0`). | `SXL/UXL` stay `2`; `MPP` keeps `3`/`1`/`0` (`2 -> 0`); RW bits masked cleanly. |
+| `0x301` | `misa` | `0x8000_0000_0014_1105` | Fixed ISA bitmap: `MXL = 2` (RV64, bits `[63:62]`) \| `A` (bit 0) \| `C` (bit 2) \| `I` (bit 8) \| `M` (bit 12) \| `S` (bit 18) \| `U` (bit 20). | MRW with fixed ISA bits: M-mode writes are legally ignored (no trap, readback unchanged). |
+| `0x302` | `medeleg` | `0x0000_0000_0000_0000` | Exception delegation bits `[9:0]` (causes 0..9; M-mode `ECALL` cause 11 is never delegatable). | `val & 0x03FF` |
+| `0x303` | `mideleg` | `0x0000_0000_0000_0000` | Interrupt delegation bits `{9, 5, 1}` (`SEIP`, `STIP`, `SSIP`); M-mode IRQs never delegatable. | `val & 0x0222` |
+| `0x304` | `mie` | `0x0000_0000_0000_0000` | `MEIE[11]`, `SEIE[9]`, `MTIE[7]`, `STIE[5]`, `MSIE[3]`, `SSIE[1]` RW; others RAZ/WI. | `val & 0x0AAA` |
+| `0x305` | `mtvec` | `0x0000_0000_0000_0000` | `BASE[63:2]` RW; `MODE[1:0]` WARL: `0` = direct, `1` = vectored. | `(val & ~3) \| ((val & 3) == 1 ? 1 : 0)` |
+| `0x306` | `mcounteren` | `0x0000_0000_0000_0000` | Enables S-mode reads of URO counters: `IR[2]` (`instret`), `TM[1]` (`time`), `CY[0]` (`cycle`). | `val & 0x7` (HPM bits RAZ/WI) |
+| `0x320` | `mcountinhibit` | `0x0000_0000_0000_0000` | Inhibits `minstret` (`IR[2]`) and `mcycle` (`CY[0]`). Bit 1 (`TM`) is hardwired `0` (`time` is never inhibited). | `val & 0x5` |
 | `0x340` | `mscratch` | `0x0000_0000_0000_0000` | Full 64-bit RW scratch register. | `val` |
-| `0x341` | `mepc` | `0x0000_0000_0000_0000` | Bits `[63:2]` RW; bits `[1:0]` hardwired `0` (4-byte aligned, no C extension). | `val & ~3` (`0xFFFF_FFFF_FFFF_FFFC`) |
-| `0x342` | `mcause` | `0x0000_0000_0000_0000` | Full 64-bit RW (bit 63 = interrupt flag; bits `[62:0]` = cause code). | `val` (software writes are not range-checked) |
+| `0x341` | `mepc` | `0x0000_0000_0000_0000` | Bits `[63:1]` RW; bit `0` hardwired `0` (IALIGN=16 for RV64C `Zca`). | `val & ~1` (`0xFFFF_FFFF_FFFF_FFFE`) |
+| `0x342` | `mcause` | `0x0000_0000_0000_0000` | Full 64-bit RW (bit 63 = interrupt flag; bits `[62:0]` = cause code). | `val` |
 | `0x343` | `mtval` | `0x0000_0000_0000_0000` | Full 64-bit RW trap value register. | `val` |
-| `0x344` | `mip` | Live inputs (`0` when IRQs low) | Read-only live combinational view: bit 3 = `irq_software`, bit 7 = `irq_timer`, bit 11 = `irq_external`. | Ignored (supported address; writes never trap and do not latch) |
+| `0x344` | `mip` | Live inputs + `0` S-bits | Read-only live bits `[11, 7, 3]` (`MEIP`, `MTIP`, `MSIP`); software-writable latched bits `[9, 5, 1]` (`SEIP`, `STIP`, `SSIP`). | Writes update bits `{9, 5, 1}` only (`val & 0x0222`); M-bits ignored |
+
+### Supervisor CSRs (SRW, `csr[9:8] == 2'b01`, `satp=Bare`)
+
+| Address | Name | Reset Value | Implemented Fields & Alias / Write Rule |
+|---:|---|---|---|
+| `0x100` | `sstatus` | `0x0000_0002_0000_0000` (`UXL=2`) | Restricted view of `mstatus`: `UXL[33:32]=2` (RO), `SPP[8]`, `SPIE[5]`, `SIE[1]` RW. |
+| `0x104` | `sie` | `0x0000_0000_0000_0000` | Restricted view of `mie & mideleg` (bits `{9, 5, 1}` when delegated). |
+| `0x105` | `stvec` | `0x0000_0000_0000_0000` | `BASE[63:2]` RW; `MODE[1:0]` WARL (`0` direct, `1` vectored; `2`/`3` coerce to `0`). |
+| `0x106` | `scounteren` | `0x0000_0000_0000_0000` | Enables U-mode reads of `cycle`/`time`/`instret` (when also enabled in `mcounteren`); mask `0x7`. |
+| `0x140` | `sscratch` | `0x0000_0000_0000_0000` | Full 64-bit RW supervisor scratch register. |
+| `0x141` | `sepc` | `0x0000_0000_0000_0000` | Bits `[63:1]` RW; bit `0` hardwired `0` (IALIGN=16). |
+| `0x142` | `scause` | `0x0000_0000_0000_0000` | Full 64-bit RW supervisor trap cause. |
+| `0x143` | `stval` | `0x0000_0000_0000_0000` | Full 64-bit RW supervisor trap value. |
+| `0x144` | `sip` | `0x0000_0000_0000_0000` | Restricted view of `mip & mideleg`; software writes update `SSIP` (bit 1) only when `mideleg[1]==1`. |
+| `0x180` | `satp` | `0x0000_0000_0000_0000` | **Hardwired `0` (`MODE = Bare`, no MMU).** All writes are legally ignored and read back `0`. |
+
+### `Zicntr` Base Counters (NO `Zihpm`, NO `mhpmcounter*`, NO RV32 `*h`)
+
+| Address | Name | Privilege / Access | Behavior |
+|---:|---|---|---|
+| `0xB00` | `mcycle` | MRW | 64-bit cycle counter incrementing `+1` every core clock (including stalls and `WFI`) unless `mcountinhibit[0] == 1`. On a cycle where M-mode writes `mcycle`, the written value wins over automatic `+1` (Priv Spec §3.1.10). |
+| `0xB02` | `minstret` | MRW | 64-bit retired-instruction counter incrementing on one precise architectural `instret_retire` pulse per committed instruction (ALU/CSR/memory/MDU/Zbb/`LR`/`SC`/`AMO`/`MRET`/`SRET`/completed `WFI`), never on exceptions or interrupt entry, never double-counted on stalls or multi-cycle `WFI`, inhibited when `mcountinhibit[2] == 1`. M-mode writes win over automatic `+1`. |
+| `0xC00` | `cycle` | URO (`csr[11:10]==11`) | Read-only alias of `mcycle`. Readable in M always, in S iff `mcounteren[0]==1`, in U iff `mcounteren[0] && scounteren[0]`; else Illegal (cause 2). Any write attempt traps Illegal (cause 2). |
+| `0xC01` | `time` | URO (`csr[11:10]==11`) | Read-only live view of `ingrid_clint` 64-bit `mtime_value` conduit (`core_pll`, 50 MHz default, never inhibited). Gated by `mcounteren[1]` (S) and `mcounteren[1] && scounteren[1]` (U). Any write attempt traps Illegal (cause 2). |
+| `0xC02` | `instret` | URO (`csr[11:10]==11`) | Read-only alias of `minstret`. Gated by `mcounteren[2]` (S) and `mcounteren[2] && scounteren[2]` (U). Any write attempt traps Illegal (cause 2). |
+
+### Machine Information CSRs (Read-Only, MRO, `csr[11:10] == 2'b11`)
+
+| Address | Name | Read Value | Meaning | Write Rule |
+|---:|---|---|---|---|
+| `0xF11` | `mvendorid` | `0x0000_0000_0000_0000` | Non-commercial implementation | MRO — any write attempt (`write_enabled`) traps Illegal Instruction (cause 2) |
+| `0xF12` | `marchid` | `0x0000_0000_0000_0000` | Unallocated architecture ID | MRO — any write attempt traps Illegal Instruction (cause 2) |
+| `0xF13` | `mimpid` | `0x0000_0000_0001_0000` | Ingrid RV64IM v1.0 | MRO — any write attempt traps Illegal Instruction (cause 2) |
+| `0xF14` | `mhartid` | `0x0000_0000_0000_0000` | Single hart (`0`) | MRO — any write attempt traps Illegal Instruction (cause 2) |
+| `0xF15` | `mconfigptr` | `0x0000_0000_0000_0000` | No configuration data structure pointer | MRO — any write attempt traps Illegal Instruction (cause 2) |
 
 Current privilege is architectural state (`M=3`, `U=0`) inside the CSR unit,
 reset to M, and is not directly readable as a CSR. `mstatus.MPP` records the
@@ -65,23 +117,24 @@ There are no other PMP CSRs (no `pmpcfg2`, no configuration lock register).
   decodes trailing ones `k` in `pmpaddr[i]` as a `2^(k+3)`-byte naturally
   aligned region (all-ones 30-bit address covers the 32-bit physical space).
 - **Priority:** the lowest-numbered matching entry wins.
-- **Default (no match):** allow in M-mode, deny in U-mode.
-- **Permissions:** a matching entry checks `X` for fetch, `R` for load, and
-  `W` (normalized to `W && R`) for store. In U-mode permissions are always
-  enforced. In M-mode a matching **unlocked** (`L=0`) entry's permissions are
-  bypassed (allow); a matching **locked** (`L=1`) entry enforces `R`/`W`/`X`
+- **Default (no match):** allow in M-mode, deny in S-mode and U-mode.
+- **Permissions:** a matching entry checks `X` for fetch, `R` for load / `LR`,
+  and `W` (normalized to `W && R`) for store / `SC` / `AMO` (`AMO` requires
+  both `R` and `W`, which equals `W` since `R=0, W=1` is normalized to `0`).
+  In S-mode and U-mode permissions are always enforced identically
+  (`!is_m_mode`). In M-mode a matching **unlocked** (`L=0`) entry's permissions
+  are bypassed (allow); a matching **locked** (`L=1`) entry enforces `R`/`W`/`X`
   for M-mode as well.
-- **Full byte span:** prior to bus issue, each access checks every byte span
-  covered by its width (1/2/4/8 bytes). Because every PMP region boundary is
-  4-byte aligned, a span covers at most three 4-byte granules; the matcher
-  checks the first, optional middle, and last granule, which is equivalent to
-  checking every byte. An 8-byte load/store straddling a PMP boundary faults
-  if either granule is denied or lacks sufficient permission.
-- **Zero side effects:** PMP is checked before an Avalon-MM transaction can be
-  issued. A denied fetch traps in `FetchRequest` with no `avm_read`; a denied
-  load/store traps in `Compute` before `DataRequest` with no `avm_read` or
-  `avm_write`. No BRAM write, UART DATA pop/push, mailbox, or CLINT side effect
-  can occur for a denied access.
+- **Single shared 30-bit PMP checker & zero side effects:** to meet 50 MHz
+  Cyclone V timing with minimal ALMs, `FetchRequest` and `DataRequest` share
+  **one** 30-bit PMP checker (`addr[31:2]`) with NAPOT masks decoded once
+  across the 8 entries and real `+1` granule span checks across up to three
+  4-byte granules. `Compute` registers `data_addr_r <= alu.result` on the
+  `Compute -> DataRequest` edge (zero extra cycles on normal loads/stores) and
+  evaluates `data_pmp_ok` in `DataRequest` alongside `data_in_range` and
+  `amo_allowed` — strictly **before** `avm_read`/`avm_write` can assert. No
+  BRAM write, UART DATA pop/push, mailbox, or CLINT side effect can occur for
+  a denied fetch, load, store, or atomic access.
 
 > [!IMPORTANT]
 > PMP restricts only the RV64IM core's single Avalon-MM master. The HPS has a
@@ -109,152 +162,138 @@ csr_commit`**.
 > [!IMPORTANT]
 > Write suppression for `CSRRS`/`CSRRC` checks the **encoded register index**
 > (`csr_source_field != 0`), not the runtime value of `rs1`. Illegal-address,
-> unsupported-address, and privilege checks (`csr_illegal`) run **before**
-> both `rd == x0` read suppression and `rs1/zimm == 0` write suppression, and
-> override the `pc + 4` sequential range check in `Execute`.
+> unsupported-address, privilege (`csr[9:8] == 2'b11` in U-mode), and
+> **read-only CSR write (`csr[11:10] == 2'b11 && write_enabled`)** checks
+> (`csr_illegal`) run **before** `rd == x0` read suppression, and override the
+> `pc + 4` sequential range check in `Execute`.
 >
-> In U-mode, any CSR instruction targeting an M-mode CSR (`csr[9:8] == 2'b11`)
-> or an unsupported CSR traps as **Illegal Instruction (cause 2)**, leaves the
-> CSR unchanged, and does not write `rd`. Every supported CSR in this milestone
-> is an M-mode CSR.
+> - **Read-only CSR enforcement (`csr[11:10] == 2'b11`):** in M-mode, pure
+>   reads (`csrr rd, csr` = `csrrs rd, csr, x0`, `csrrc rd, csr, x0`,
+>   `csrrsi rd, csr, 0`, `csrrci rd, csr, 0`, where `write_enabled == false`)
+>   succeed. Any write-enabling form — `csrrw`/`csrrwi` (even with `rd == x0`
+>   and `rs1 == x0`/`zimm == 0`), `csrrs`/`csrrc` with encoded `rs1 != x0`
+>   (even if `rs1` holds `0` at runtime), or `csrrsi`/`csrrci` with `zimm != 0`
+>   — traps **Illegal Instruction (cause 2)** without modifying the CSR or `rd`.
+> - **Privilege checks (`priv_r < csr[9:8]` + counter enables):** in S-mode,
+>   accessing an M-mode CSR (`csr[9:8] == 2'b11`) traps Illegal Instruction
+>   (cause 2); reading URO `cycle`/`time`/`instret` requires `mcounteren[bit]==1`.
+>   In U-mode, accessing any M-mode or S-mode CSR (`csr[9:8] != 2'b00`) traps
+>   Illegal (cause 2); reading `cycle`/`time`/`instret` requires
+>   `mcounteren[bit] && scounteren[bit]`.
 
 Other privilege-sensitive instructions:
 
-- `ECALL` in U-mode raises **Environment call from U-mode (cause 8)**;
-  `ECALL` in M-mode raises **Environment call from M-mode (cause 11)**.
-- `MRET` in U-mode raises **Illegal Instruction (cause 2)** with
-  `mtval = zext(instruction)` and performs no state update.
-- `WFI` in U-mode unconditionally raises **Illegal Instruction (cause 2)** with
-  `mtval = zext(instruction)`. This milestone does not implement `mstatus.TW`;
-  U-mode WFI is always illegal.
+- `ECALL` raises **cause 8** (U-mode, delegatable via `medeleg[8]`), **cause 9**
+  (S-mode, delegatable via `medeleg[9]`, kept `0` by the resident M-monitor for
+  SBI), or **cause 11** (M-mode, never delegatable).
+- `MRET` in S-mode or U-mode raises **Illegal Instruction (cause 2)** with
+  `tval = zext(raw_instruction)` and performs no state update.
+- `SRET` is legal in M-mode and S-mode (`mstatus.TSR` not implemented) and
+  raises **Illegal Instruction (cause 2)** in U-mode.
+- `WFI` is legal in M-mode and S-mode (`mstatus.TW == 0`) and unconditionally
+  raises **Illegal Instruction (cause 2)** in U-mode.
+- `SFENCE.VMA` unconditionally raises **Illegal Instruction (cause 2)** in all
+  modes (`satp=Bare`, no MMU).
 
 ---
 
 ## 3. Synchronous Exceptions and Priority
 
-All synchronous exceptions set `mcause[63] = 0`. A faulting instruction performs
-**no** register write, link write, store, CSR write, PMP state change, or
-sequential PC update.
+All synchronous exceptions set `mcause[63]` / `scause[63] = 0`. A faulting
+instruction performs **no** register write, link write, store, atomic write,
+CSR write, PMP state change, `minstret` increment, or sequential PC update.
+When executing in S-mode or U-mode and `medeleg[code] == 1`, the exception
+delegates to S-mode (`sepc`/`scause`/`stval`/`stvec`, `SPP <= priv`,
+`SPIE <= SIE`, `SIE <= 0`); otherwise it traps to M-mode (`mepc`/`mcause`/
+`mtval`/`mtvec`).
 
-| Code | Cause | Detecting State | Trigger Condition | `mepc` | `mtval` |
+| Code | Cause | Detecting State | Trigger Condition | `mepc` / `sepc` | `mtval` / `stval` |
 |---:|---|---|---|---|---|
-| `0` | Instruction address misaligned | `Compute`, `Execute` (`MRET`), `FetchRequest` | Taken branch / `JAL` / `JALR` (bit 0 cleared) target with `(target & 3) != 0`; defensive `MRET` or fetch PC alignment check | Instruction PC (or boundary PC) | Full 64-bit offending target / PC |
-| `1` | Instruction access fault | `FetchRequest`, `FetchResponse`, `Execute`, `Compute`, `MduRequest` | Target or sequential `pc + 4` outside 32-bit physical space; PMP-denied fetch; adapter `fetch_fault`; `MRET` target `>> 32 != 0` | Instruction PC (or boundary PC; for denied fetch `pc` is the denied target) | Offending target, `pc + 4`, `mret_target`, or `pc` |
-| `2` | Illegal instruction | `Execute` | Decoder returns `InstructionKind::Illegal`; `csr.csr_illegal` (unsupported/illegal CSR or U-mode M-CSR access); U-mode `MRET` or `WFI` | Faulting instruction PC | `zext(instruction)` (32-bit raw word) |
-| `3` | Breakpoint | `Execute` | `EBREAK` (`0x00100073`) | `EBREAK` PC | `0` |
-| `4` | Load address misaligned | `DataResponse` | In-range, PMP-allowed load rejected locally by `ingrid_spade_memory` (no bus command) | Load PC | Full 64-bit effective address (`alu.result`) |
-| `5` | Load access fault | `Compute`, `DataRequest` | PMP-denied load in `Compute` (before `DataRequest`); or PMP-allowed load with `alu.result >> 32 != 0` in `DataRequest` | Load PC | Full 64-bit effective address (`alu.result`) |
-| `6` | Store address misaligned | `DataResponse` | In-range, PMP-allowed store rejected locally by `ingrid_spade_memory` (no bus command) | Store PC | Full 64-bit effective address (`alu.result`) |
-| `7` | Store access fault | `Compute`, `DataRequest` | PMP-denied store in `Compute` (before `DataRequest`); or PMP-allowed store with `alu.result >> 32 != 0` in `DataRequest` | Store PC | Full 64-bit effective address (`alu.result`) |
-| `8` | Environment call from U-mode | `Execute` | `ECALL` while current privilege is U | `ECALL` PC | `0` |
-| `11` | Environment call from M-mode | `Execute` | `ECALL` while current privilege is M | `ECALL` PC | `0` |
+| `0` | Instruction address misaligned | `Compute`, `Execute` (`MRET`/`SRET`), `FetchRequest` | Taken branch / `JAL` / `JALR` (bit 0 cleared) target with `(target & 1) != 0` (IALIGN=16); defensive `MRET`/`SRET` or fetch PC odd-address check | Instruction PC (or boundary PC) | Full 64-bit offending target / PC |
+| `1` | Instruction access fault | `FetchRequest`, `FetchResponse`, `FetchHiResponse`, `Execute`, `Compute`, `MduRequest` | Target or sequential `pc + length_bytes` outside 32-bit physical space; PMP-denied Beat-1 (`pc`) or Beat-2 (`pc + 2`) fetch; adapter `fetch_fault`; `MRET`/`SRET` target `>> 32 != 0` | Instruction PC (or boundary PC) | Offending target, `pc + length_bytes`, `mret/sret_target`, `pc`, or `pc + 2` (Beat-2 continuation fault) |
+| `2` | Illegal instruction | `Execute` | Decompressor/decoder returns `Illegal` (incl. `SFENCE.VMA`, `C.FLD*`/`C.FSD*`, `LR rs2!=0`, `Zabha`/`Zacas`); `csr.csr_illegal` (unsupported CSR, RO write, privilege, or disabled `Zicntr`); S/U `MRET`; U `SRET` or `WFI` | Faulting instruction PC | `zext(raw16)` for compressed illegals, or `zext(raw32)` for 32-bit illegals |
+| `3` | Breakpoint | `Execute` | `EBREAK` (`0x00100073`) or `C.EBREAK` (`0x9002`) | Breakpoint PC | `0` |
+| `4` | Load address misaligned | `DataRequest` (`LR`), `DataResponse` (loads) | In-range, PMP-allowed `LR.W/D` misaligned in `DataRequest` (or load rejected locally by `ingrid_spade_memory` in `DataResponse`; no bus command) | Instruction PC | Full 64-bit effective address (`data_addr_r`) |
+| `5` | Load access fault | `DataRequest` | Out-of-range (`data_addr_r >> 32 != 0`), PMP-denied load/`LR`, or `!amo_allowed` `LR` on MMIO/unmapped address (all strictly pre-bus) | Instruction PC | Full 64-bit effective address (`data_addr_r`) |
+| `6` | Store/AMO address misaligned | `DataRequest` (`SC`/`AMO`), `DataResponse` (stores) | In-range, PMP-allowed `SC`/`AMO` misaligned in `DataRequest` (or store rejected locally by `ingrid_spade_memory` in `DataResponse`; no bus command) | Instruction PC | Full 64-bit effective address (`data_addr_r`) |
+| `7` | Store/AMO access fault | `DataRequest` | Out-of-range (`data_addr_r >> 32 != 0`), PMP-denied store/`SC`/`AMO`, or `!amo_allowed` `SC`/`AMO` on MMIO/unmapped address (all strictly pre-bus) | Instruction PC | Full 64-bit effective address (`data_addr_r`) |
+| `8` | Environment call from U-mode | `Execute` | `ECALL` while current privilege is U (delegated to S when `medeleg[8] == 1`) | `ECALL` PC | `0` |
+| `9` | Environment call from S-mode | `Execute` | `ECALL` while current privilege is S (handled by M-monitor SBI when `medeleg[9] == 0`) | `ECALL` PC | `0` |
+| `11` | Environment call from M-mode | `Execute` | `ECALL` while current privilege is M (never delegatable) | `ECALL` PC | `0` |
 
 ### Deterministic Exception Priority
 
 1. **Interrupts vs. synchronous exceptions:** interrupts are sampled only at
-   `FetchRequest` instruction boundaries. A synchronous exception from an
-   instruction already in `FetchResponse`..`DataResponse` wins over a pending
-   interrupt. At the `FetchRequest` boundary, an eligible interrupt wins over
-   fetch address/PMP faults and suppresses the fetch command.
-2. **`FetchRequest`:** `csr.interrupt_pending` > `!pc_aligned` (cause 0) >
-   `!pc_in_range` or PMP-denied fetch (both cause 1, `mtval = pc`).
-3. **`Execute`:** `is_illegal` (2) > `ECALL` (8 in U / 11 in M) > `EBREAK`
-   (3) > `MRET` (U-mode illegal cause 2 before target checks; in M-mode
-   `!mret_target_aligned` 0 > `!mret_target_in_range` 1) > `CSR`
-   (`csr_illegal` 2 > `!seq_ok` 1) > `WFI` (U-mode illegal 2 > `!seq_ok` 1).
-4. **`Compute`:** taken branch/jump target alignment (0) > range (1);
-   untaken-branch/ALU/FENCE/load/store `!seq_ok` (1) > load/store PMP denial
-   (cause 5 for load, 7 for store, `mtval = alu.result`). Because the PMP check
-   resolves in `Compute` before `DataRequest`, a PMP-denied load/store takes
-   its access fault before any Avalon command even if the address is also
-   misaligned or outside the 32-bit range (for out-of-range the cause and
-   `mtval` are identical).
-5. **`DataRequest` / `DataResponse`:** PMP-allowed load/store with
-   `alu.result >> 32 != 0` traps in `DataRequest` (5/7); an in-range,
-   PMP-allowed but misaligned access reaches the adapter's local fault and
-   traps in `DataResponse` (4/6). No bus command is emitted in either case.
+   `FetchRequest` instruction boundaries (never between `AMO` read and write,
+   and never between Beat-1 and Beat-2 of a straddling 32-bit fetch). A
+   synchronous exception from an instruction already in `FetchResponse`..
+   `AmoWriteResponse` wins over a pending interrupt. At `FetchRequest`, an
+   eligible interrupt wins over fetch address/PMP faults.
+2. **`FetchRequest` / `FetchResponse`:** `csr.interrupt_pending` > `!pc_aligned`
+   (`(pc & 1) != 0`, cause 0) > `!pc_in_range` or Beat-1 PMP-denied fetch (cause 1,
+   `tval = pc`). For a 32-bit instruction straddling `pc % 4 == 2`, Beat-2
+   range/PMP at `pc + 2` is checked in `FetchResponse` before issuing Beat-2
+   (cause 1, `tval = pc + 2`, zero Beat-2 bus read).
+3. **`Execute`:** `is_illegal` (2) > `ECALL` (8 in U / 9 in S / 11 in M) >
+   `EBREAK` (3) > `MRET` (S/U illegal 2; M target misalign 0 > range 1) >
+   `SRET` (U illegal 2; M/S target misalign 0 > range 1) > `CSR`
+   (`csr_illegal` 2 > `!seq_ok` 1) > `WFI` (U illegal 2; M/S `!seq_ok` 1).
+4. **`Compute`:** taken branch/jump target alignment (`(target & 1) != 0`, 0) >
+   range (1); sequential ops `!seq_ok` (`(pc + length_bytes) >> 32 != 0`, 1).
+   Valid loads/stores/atomics register `data_addr_r <= alu.result` and transition
+   to `DataRequest` (zero PMP combinational cone in `Compute`).
+5. **`DataRequest` / `DataResponse`:** on registered `data_addr_r`, `DataRequest`
+   checks `!data_in_range`, shared 30-bit `!data_pmp_ok`, and (`is_atomic &&
+   !amo_allowed`) → cause 5 (load/`LR`) or 7 (store/`SC`/`AMO`), then atomic
+   natural misalignment → cause 4 (`LR`) or 6 (`SC`/`AMO`). Normal in-range,
+   PMP-allowed misaligned loads/stores are rejected locally in
+   `ingrid_spade_memory` and trap in `DataResponse` (4/6). No bus command is
+   emitted in any fault case.
 
 ---
 
-## 4. Interrupt Sampling, Priority, and `mtvec` Routing
+## 4. Interrupt Sampling, Delegation, Priority, and `mtvec` / `stvec` Routing
 
-The three core interrupt inputs (`irq_software`, `irq_timer`, `irq_external`)
-are **synchronous, active-high, level-sensitive** signals in the 50 MHz core
-clock domain. Because `mip` is combinational and has no edge latch, external
-sources must hold their level until software clears them.
+The three external M-mode interrupt inputs (`irq_software`, `irq_timer`,
+`irq_external`) are **synchronous, active-high, level-sensitive** signals in
+the core clock domain; the three S-mode pending bits (`mip.SSIP`, `mip.STIP`,
+`mip.SEIP`) are software-writable latches inside `ingrid_machine_csr`
+(delegatable via `mideleg = 0x0222`).
 
-### Enable Logic and Priority
+### Enable Logic, Delegation, and Priority
 
-```text
-enabled_pending   = mie_r & mip_value
-global_enable     = (current privilege == M) ? mstatus.MIE : 1   // U ignores MIE
-interrupt_pending = global_enable && (enabled_pending != 0)
-```
-
-Per the RISC-V Privileged Spec, M-mode interrupts are always globally enabled
-while executing in U-mode (ignoring `mstatus.MIE`), and are gated by
-`mstatus.MIE` while executing in M-mode. Individual sources remain gated by
-`mie`. Among simultaneously enabled and pending sources, priority is fixed:
-
-1. **Machine External Interrupt (`MEI`):** `enabled_pending[11]` → `mcause = 0x8000_0000_0000_000B` (code 11)
-2. **Machine Software Interrupt (`MSI`):** `enabled_pending[3]` → `mcause = 0x8000_0000_0000_0003` (code 3)
-3. **Machine Timer Interrupt (`MTI`):** `enabled_pending[7]` → `mcause = 0x8000_0000_0000_0007` (code 7)
-
-`interrupt_cause` is computed combinationally whenever `(mie & mip) != 0`,
-independent of global enable; only `interrupt_pending` is gated by it.
-
-### Sampling Boundaries
-
-Interrupts are sampled **only** at two boundaries:
-
-1. **`FetchRequest`:** before issuing an instruction fetch. An eligible
-   interrupt preempts the fetch (no Avalon command is emitted) and records
-   `mepc = pc` (the next unexecuted instruction) and `mtval = 0`. This applies
-   in both M-mode (gated by `mstatus.MIE`) and U-mode (always globally
-   enabled).
-2. **`Wait` (`WFI`, M-mode only):** `(mie & mip) != 0` wakes the core
-   regardless of `mstatus.MIE`. If `mstatus.MIE == 1`, the core takes the
-   interrupt on the wake edge with `mepc = pc + 4` (because `WFI` has
-   completed) and `mtval = 0`; if `mstatus.MIE == 0`, it resumes at `pc + 4`
-   without trapping. U-mode `WFI` never enters `Wait` because it traps as
-   Illegal Instruction (cause 2).
-
-### Trap Vector Target (`trap_target`)
-
-Computed combinationally from the pre-trap `mtvec` and the selected
-`trap_cause`:
-
-```text
-base = mtvec & 0xFFFF_FFFF_FFFF_FFFC
-mode = mtvec & 3
-if mode == 1 && trap_cause[63] == 1:
-    trap_target = trunc64(base + ((trap_cause & 0x7FFF_FFFF_FFFF_FFFF) << 2))
-else:
-    trap_target = base
-```
-
-- Synchronous exceptions (`trap_cause[63] == 0`) **always** jump to `base`,
-  even in vectored mode.
-- Asynchronous interrupts in vectored mode (`mode == 1`) jump to `base + 12`
-  (MSI), `base + 28` (MTI), or `base + 44` (MEI), wrapping at 64 bits.
-- All traps target M-mode; there is no delegation.
+- **M-mode interrupts (`MEI > MSI > MTI`, causes `11, 3, 7`):** globally enabled
+  whenever `priv < M`, or when `priv == M && mstatus.MIE == 1`. Always target
+  M-mode (`mtvec`), preempting S-mode even when `sstatus.SIE == 0`.
+- **Delegated S-mode interrupts (`SEI > SSI > STI`, causes `9, 1, 5` when
+  `mideleg[bit] == 1`):** globally enabled whenever `priv == U`, or when
+  `priv == S && sstatus.SIE == 1` (never taken while in M-mode). Target S-mode
+  (`stvec`).
+- **Sampling boundaries:** `FetchRequest` (`epc = pc`, `tval = 0`) and `Wait`
+  (M-mode or S-mode `WFI`: wakes on any `(mie & mip) != 0` regardless of
+  `MIE`/`SIE`; takes eligible trap with `epc = pc + length_bytes`, or resumes at
+  `pc + length_bytes` if globally masked).
+- **Trap vector calculation (`mtvec` or `stvec`):** `base = tvec & ~3`,
+  `mode = tvec & 3`; synchronous exceptions always jump to `base`; interrupts in
+  vectored mode (`mode == 1`) jump to `base + 4 * code`.
 
 ---
 
-## 5. Trap Entry, `MRET`, and Timing Diagram
+## 5. Trap Entry, `MRET` / `SRET`, and Timing Diagram
 
 ### Atomic State Updates
 
-| Event | Privilege & `mstatus` Update | `mepc` / `mcause` / `mtval` | `pc` & `state` |
+| Event | Privilege & `mstatus` / `sstatus` Update | `epc` / `cause` / `tval` | `pc` & `state` |
 |---|---|---|---|
-| **Trap entry** (`trap_valid`) | Current privilege saved into `MPP` (`M=3` or `U=0`); current privilege <= `M`; `MIE <= 0`, `MPIE <= old MIE` | `mepc <= trap_pc & ~3`, `mcause <= trap_cause`, `mtval <= trap_tval` | `pc <= trap_target`, `state <= FetchRequest` |
-| **`MRET`** (`mret_valid`, M-mode only) | Current privilege <= old `MPP` (`M` only for `3`, otherwise `U`); `MPP <= U (0)`; `MIE <= old MPIE`, `MPIE <= 1` | Unchanged | `pc <= mepc`, `state <= FetchRequest` |
+| **M-mode trap entry** | `MPP <= old priv`, `priv <= M`, `MPIE <= old MIE`, `MIE <= 0` | `mepc <= trap_pc & ~1`, `mcause <= cause`, `mtval <= tval` | `pc <= mtvec_target`, `state <= FetchRequest` |
+| **Delegated S-mode trap entry** | `SPP <= old priv[0]` (`S=1` or `U=0`), `priv <= S`, `SPIE <= old SIE`, `SIE <= 0` | `sepc <= trap_pc & ~1`, `scause <= cause`, `stval <= tval` | `pc <= stvec_target`, `state <= FetchRequest` |
+| **`MRET`** (M-mode only) | `priv <= old MPP` (`M`/`S`/`U`), `MPP <= U (0)`, `MIE <= old MPIE`, `MPIE <= 1` | Unchanged | `pc <= mepc`, `state <= FetchRequest` |
+| **`SRET`** (M or S mode) | `priv <= old SPP` (`S` or `U`), `SPP <= U (0)`, `SIE <= old SPIE`, `SPIE <= 1` | Unchanged | `pc <= sepc`, `state <= FetchRequest` |
 
-If `MRET` executes in U-mode it traps as Illegal Instruction (cause 2) with no
-`mstatus` or privilege update. If executed in M-mode with `mret_target`
-(`mepc`) outside the 32-bit physical space or misaligned, it traps in `Execute`
-with cause 1 or 0 (`mtval = mepc`) and does not apply the `MRET` `mstatus`
-update.
+Every trap entry, `MRET`, and `SRET` also clears any core-local `LR`/`SC`
+reservation (`res_valid_r <= false`). If `MRET`/`SRET` targets an odd
+(`& 1 != 0`) or out-of-range (`>> 32 != 0`) PC, it traps in `Execute` with
+cause 0 or 1 (`tval = epc`) without applying the return privilege update.
 
 ```mermaid
 sequenceDiagram
@@ -287,12 +326,16 @@ sequenceDiagram
 
 ## 6. Explicit Non-Goals and Scope Boundaries
 
-- No Supervisor mode, virtual memory/`satp`, `sfence.vma`, or trap delegation
-  (`medeleg`/`mideleg`).
-- No OS process model, syscall dispatcher, or scheduler in this milestone; CPL
-  reduction is a hardware mechanism available to future software.
-- PMP confines only the RV64IM core's Avalon-MM master. The HPS's separate
-  Avalon-MM path into shared BRAM and HPS peripherals is outside PMP scope.
+- **`satp=Bare` only (no MMU):** `satp` (`0x180`) is hardwired `0` and
+  `SFENCE.VMA` traps Illegal (cause 2). There is no virtual memory (`Sv39`/
+  `Sv48`), page-table walker, or Linux kernel support on the soft core.
+- **PMP S/U non-isolation:** PMP applies identically to S-mode and U-mode
+  (`!is_m_mode`), isolating M-mode from S/U rather than S from U.
+- **No `Zihpm` or RV32 `*h` counters:** `mhpmcounter3..31`, `hpmcounter3..31`,
+  and `0xB80..0xB9F` / `0xC80..0xC9F` trap Illegal (cause 2).
+- **HPS master outside PMP:** PMP confines only the soft core's single
+  Avalon-MM master; HPS accesses into shared BRAM and peripherals are outside
+  PMP scope.
 
 ---
 

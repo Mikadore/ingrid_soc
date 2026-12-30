@@ -36,6 +36,7 @@ from sim.ref.reference import (
     MIE_MSIE,
     MIE_MTIE,
     MSTATUS_MIE_BIT,
+    MSTATUS_XL_FIXED,
     csr_interrupt_cause,
 )
 from sim.test.spade_core_harness import (
@@ -304,7 +305,7 @@ async def interrupt_enable_matrix_and_priority(dut):
         words, body_pc = enable_program(bit, [addi(55, 0, 5)])
         result = await run_irq_case(dut, words, **drive)
         log = assert_irq_trap(result, cause=cause, mepc=body_pc)
-        assert log["mstatus"] == 0x1880
+        assert log["mstatus"] == (MSTATUS_XL_FIXED | 0x1880)
         assert log["mie"] == bit
         assert result.reg(5) == 0, f"{name}: body executed after boundary trap"
         # The same enabled source does not trap when its irq input is low.
@@ -375,7 +376,7 @@ async def interrupt_sampled_at_fetchrequest_boundary_no_fetch_issued(dut):
         raise AssertionError(f"boundary interrupt did not complete\n  {diag}")
     result = await bench.snapshot_result()
     log = assert_irq_trap(result, cause=IRQ_SW_CAUSE, mepc=body_pc)
-    assert log["mstatus"] == 0x1880
+    assert log["mstatus"] == (MSTATUS_XL_FIXED | 0x1880)
     # No fetch command may have been issued for body_pc (8-byte aligned word).
     body_reads = [
         c for c in result.command_log
@@ -407,7 +408,7 @@ async def held_irq_during_alu_all_states_traps_after_retirement(dut):
         log = assert_irq_trap(
             result, cause=IRQ_SW_CAUSE, mepc=body_pc + 4
         )
-        assert log["mstatus"] == 0x1880
+        assert log["mstatus"] == (MSTATUS_XL_FIXED | 0x1880)
         assert result.reg(5) == 55, f"{name}: body ALU did not retire"
         log_data = [c for c in result.command_log if c[2] == 0x600]
         assert log_data == []
@@ -440,7 +441,7 @@ async def held_irq_during_load_and_store_in_flight(dut):
         log = assert_irq_trap(
             result, cause=IRQ_SW_CAUSE, mepc=body_pc + 4
         )
-        assert log["mstatus"] == 0x1880
+        assert log["mstatus"] == (MSTATUS_XL_FIXED | 0x1880)
         assert result.reg(5) == load_value, f"{name}: load did not retire"
         data_reads = [
             c for c in result.command_log
@@ -470,7 +471,7 @@ async def held_irq_during_load_and_store_in_flight(dut):
         log = assert_irq_trap(
             result, cause=IRQ_SW_CAUSE, mepc=body_pc + 4
         )
-        assert log["mstatus"] == 0x1880
+        assert log["mstatus"] == (MSTATUS_XL_FIXED | 0x1880)
         assert result.memory.word(0x600, 8) == 66, f"{name}: store did not commit"
         writes = [
             w for w in result.writes if w[1] == 0x600
@@ -657,7 +658,7 @@ async def held_irq_sync_trap_wins_over_pending_interrupt(dut):
     log = assert_irq_trap(
         result, cause=CAUSE_ECALL, mepc=body_pc, tval=0
     )
-    assert log["mstatus"] == 0x1880
+    assert log["mstatus"] == (MSTATUS_XL_FIXED | 0x1880)
     assert log["mcause"] != IRQ_SW_CAUSE
 
     # Misaligned load in DataResponse, with IRQ held from FetchResponse onward.
@@ -677,7 +678,7 @@ async def held_irq_sync_trap_wins_over_pending_interrupt(dut):
         mepc=body_pc,
         tval=0x301,
     )
-    assert log["mstatus"] == 0x1880
+    assert log["mstatus"] == (MSTATUS_XL_FIXED | 0x1880)
     assert result.reg(10) == 77
     assert not any(c[2] == 0x300 for c in result.command_log)
 
@@ -718,10 +719,10 @@ async def mret_restores_mie_and_returns_without_reentry_when_irq_drops(dut):
         tval=0,
         handler_addr=handler_addr,
     )
-    assert log["mstatus"] == 0x1880, "trap entry must clear MIE and set MPIE"
+    assert log["mstatus"] == (MSTATUS_XL_FIXED | 0x1880), "trap entry must clear MIE and set MPIE"
     assert log["mie"] == MIE_MSIE
     assert result.reg(5) == 77, "MRET must return to mepc and continue"
-    assert result.reg(6) == 0x0088, (
+    assert result.reg(6) == (MSTATUS_XL_FIXED | 0x0088), (
         "MRET must restore MIE from MPIE, set MPIE=1, and set MPP=U (0)"
     )
     # Main program, not the handler, wrote the mailbox.
@@ -769,7 +770,7 @@ async def mret_reenters_while_irq_held_then_handler_disables_source(dut):
     assert result.memory.word(0x720, 8) == 2, "interrupt must re-enter after MRET"
     assert result.reg(27) == 2
     assert result.reg(5) == 55
-    assert result.reg(6) == 0x0088
+    assert result.reg(6) == (MSTATUS_XL_FIXED | 0x0088)
     allowed = {
         LOG_BASE, LOG_BASE + 8, 0x720, DEFAULT_MAILBOX
     }
@@ -799,7 +800,7 @@ async def held_irq_during_mdu_mul_and_div_traps_after_retirement(dut):
         bench.set_irqs(software=1)
         result = await bench.run_until_completion()
         log = assert_irq_trap(result, cause=IRQ_SW_CAUSE, mepc=body_pc + 4)
-        assert log["mstatus"] == 0x1880
+        assert log["mstatus"] == (MSTATUS_XL_FIXED | 0x1880)
         assert result.reg(5) == expected_x5, (
             f"{label}: x5={result.reg(5):#018x}, expected {expected_x5:#018x}"
         )

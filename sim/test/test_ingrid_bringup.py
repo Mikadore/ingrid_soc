@@ -88,8 +88,8 @@ DRAIN_STAGE = _enum_map("DRAIN_STAGE")
 FSM_STATE = _enum_map("FSM_STATE")
 
 
-def to_gray3(val: int) -> int:
-    val &= 0x7
+def to_gray4(val: int) -> int:
+    val &= 0xF
     return val ^ (val >> 1)
 
 
@@ -114,7 +114,7 @@ class Bench:
         d.core_released.value = 0
         d.drain_ack.value = 0
         d.reset_ack.value = 0
-        d.drain_stage_gray.value = to_gray3(DRAIN_STAGE["IDLE"])
+        d.drain_stage_gray.value = to_gray4(DRAIN_STAGE["IDLE"])
         d.s0_address.value = 0
         d.s0_read.value = 0
         d.s0_write.value = 0
@@ -189,7 +189,7 @@ class MockCoreWrapper:
         self.dut = dut
         self.core_period_ns = core_period_ns
         self.phase_offset_ns = phase_offset_ns
-        self.stage_latencies = [1, 1, 2, 2, 1, 1]  # 6 drain stages before HOLD_RESET
+        self.stage_latencies = [1, 1, 2, 2, 1, 1, 1, 2, 1]  # 9 drain stages before HOLD_RESET
         self.flush_cycles = 4
         self.close_cycles = 1
         self.running = True
@@ -223,6 +223,9 @@ class MockCoreWrapper:
             DRAIN_STAGE["BARRIER_MBOX"],
             DRAIN_STAGE["BARRIER_UART"],
             DRAIN_STAGE["BARRIER_CLINT"],
+            DRAIN_STAGE["BARRIER_CACHE_CTRL"],
+            DRAIN_STAGE["DRAIN_DDR"],
+            DRAIN_STAGE["INVAL_CACHE"],
         )
 
         while self.running:
@@ -231,14 +234,14 @@ class MockCoreWrapper:
                 d.core_released.value = 0
                 d.drain_ack.value = 0
                 d.reset_ack.value = 0
-                d.drain_stage_gray.value = to_gray3(DRAIN_STAGE["IDLE"])
+                d.drain_stage_gray.value = to_gray4(DRAIN_STAGE["IDLE"])
                 await self._core_tick(1)
                 continue
 
             if _int(d.restart_req.value) == 1:
-                # Walk all 6 drain stages with configured latencies.
+                # Walk all 9 drain stages with configured latencies.
                 for stage, lat in zip(stages, self.stage_latencies):
-                    d.drain_stage_gray.value = to_gray3(stage)
+                    d.drain_stage_gray.value = to_gray4(stage)
                     await self._core_tick(max(1, lat))
 
                 # Enter HOLD_RESET: core held, halt snapshot cleared, drain_ack=1.
@@ -247,7 +250,7 @@ class MockCoreWrapper:
                 d.halt.value = 0
                 d.halt_reason.value = 0
                 d.halt_pc.value = 0
-                d.drain_stage_gray.value = to_gray3(DRAIN_STAGE["HOLD_RESET"])
+                d.drain_stage_gray.value = to_gray4(DRAIN_STAGE["HOLD_RESET"])
                 d.drain_ack.value = 1
 
                 # Wait for clk_0 to assert reset_phase_go.
@@ -274,7 +277,7 @@ class MockCoreWrapper:
                 await self._core_tick(max(1, self.close_cycles))
                 d.drain_ack.value = 0
                 d.reset_ack.value = 0
-                d.drain_stage_gray.value = to_gray3(DRAIN_STAGE["IDLE"])
+                d.drain_stage_gray.value = to_gray4(DRAIN_STAGE["IDLE"])
                 if _int(d.core_release.value) == 1:
                     self.held = False
                     d.core_released.value = 1
@@ -619,7 +622,7 @@ async def overlap_rejection_for_restart_req_and_core_release(dut):
     # Clear ERR_OVERLAP, then complete handshake manually and confirm original
     # AUTO_RESUME=0 was preserved undisturbed.
     await bench.write(REG["RESTART_STATUS"], RST_ERR_OVERLAP)
-    dut.drain_stage_gray.value = to_gray3(DRAIN_STAGE["HOLD_RESET"])
+    dut.drain_stage_gray.value = to_gray4(DRAIN_STAGE["HOLD_RESET"])
     dut.drain_ack.value = 1
     await bench.wait_for(
         lambda: _int(dut.reset_phase_go.value) == 1,
@@ -634,7 +637,7 @@ async def overlap_rejection_for_restart_req_and_core_release(dut):
     assert _int(dut.mbox_soft_rst.value) == 0
     dut.drain_ack.value = 0
     dut.reset_ack.value = 0
-    dut.drain_stage_gray.value = to_gray3(DRAIN_STAGE["IDLE"])
+    dut.drain_stage_gray.value = to_gray4(DRAIN_STAGE["IDLE"])
     await bench.wait_for(
         lambda: _int(dut.restart_done.value) == 1,
         msg="wait for DONE",
@@ -656,7 +659,7 @@ async def watchdog_timeout_zero_waits_indefinitely(dut):
     await bench.write(REG["RESTART_TIMEOUT"], 0)
     assert await bench.read(REG["RESTART_TIMEOUT"]) == 0
 
-    dut.drain_stage_gray.value = to_gray3(DRAIN_STAGE["BARRIER_MBOX"])
+    dut.drain_stage_gray.value = to_gray4(DRAIN_STAGE["BARRIER_MBOX"])
     await bench.write(REG["RESTART_CTRL"], RCTRL_REQ | RCTRL_AUTO_RESUME)
 
     # Stay stalled for 200 clk_0 cycles; must remain BUSY with zero errors.
@@ -672,7 +675,7 @@ async def watchdog_timeout_zero_waits_indefinitely(dut):
     assert await bench.read(REG["RESTART_EPOCH"]) == 0
 
     # Now unstall and finish handshake.
-    dut.drain_stage_gray.value = to_gray3(DRAIN_STAGE["HOLD_RESET"])
+    dut.drain_stage_gray.value = to_gray4(DRAIN_STAGE["HOLD_RESET"])
     dut.drain_ack.value = 1
     await bench.wait_for(lambda: _int(dut.reset_phase_go.value) == 1)
     dut.reset_ack.value = 1
@@ -681,7 +684,7 @@ async def watchdog_timeout_zero_waits_indefinitely(dut):
     )
     dut.drain_ack.value = 0
     dut.reset_ack.value = 0
-    dut.drain_stage_gray.value = to_gray3(DRAIN_STAGE["IDLE"])
+    dut.drain_stage_gray.value = to_gray4(DRAIN_STAGE["IDLE"])
     await bench.wait_for(lambda: _int(dut.restart_done.value) == 1)
     assert await bench.read(REG["RESTART_EPOCH"]) == 1
     assert _int(dut.core_release.value) == 1
@@ -696,8 +699,8 @@ async def watchdog_timeout_fault_stage_and_late_unstall_recovery(dut):
     await bench.reset()
 
     await bench.write(REG["RESTART_TIMEOUT"], 24)
-    dut.drain_stage_gray.value = to_gray3(DRAIN_STAGE["BARRIER_UART"])
-    await bench.step(3)  # let Gray stage cross 2-FF sync before trigger
+    dut.drain_stage_gray.value = to_gray4(DRAIN_STAGE["DRAIN_DDR"])
+    await bench.step(3)  # let 4-bit Gray stage (>=8) cross 2-FF sync before trigger
 
     await bench.write(REG["RESTART_CTRL"], RCTRL_REQ | RCTRL_AUTO_RESUME)
 
@@ -713,8 +716,9 @@ async def watchdog_timeout_fault_stage_and_late_unstall_recovery(dut):
     assert (rs & RST_DONE) == 0
     assert (rs & RST_ERR_TIMEOUT) == RST_ERR_TIMEOUT
     assert (rs & RST_STALL_ACTIVE) == RST_STALL_ACTIVE
-    assert ((rs >> RST_FAULT_SHIFT) & RST_FAULT_MASK) == DRAIN_STAGE["BARRIER_UART"]
-    assert ((rs >> RST_LIVE_SHIFT) & RST_LIVE_MASK) == DRAIN_STAGE["BARRIER_UART"]
+    assert ((rs >> RST_FAULT_SHIFT) & RST_FAULT_MASK) == DRAIN_STAGE["DRAIN_DDR"]
+    assert ((rs >> RST_LIVE_SHIFT) & RST_LIVE_MASK) == DRAIN_STAGE["DRAIN_DDR"]
+    assert ((st >> ST_STAGE_SHIFT) & ST_STAGE_MASK) == DRAIN_STAGE["DRAIN_DDR"]
     assert ((st >> ST_FSM_SHIFT) & ST_FSM_MASK) == FSM_STATE["TIMEOUT"]
     assert _int(dut.restart_req.value) == 1, "restart_req must stay 1 while stalled"
     assert _int(dut.mbox_soft_rst.value) == 0, "never soft-reset mailbox on timeout"
@@ -737,7 +741,7 @@ async def watchdog_timeout_fault_stage_and_late_unstall_recovery(dut):
     await bench.write(REG["RESTART_STATUS"], RST_ERR_OVERLAP)
 
     # Late unstall: core wrapper reaches HOLD_RESET and raises drain_ack.
-    dut.drain_stage_gray.value = to_gray3(DRAIN_STAGE["HOLD_RESET"])
+    dut.drain_stage_gray.value = to_gray4(DRAIN_STAGE["HOLD_RESET"])
     dut.drain_ack.value = 1
     await bench.step(4)
 
@@ -748,7 +752,7 @@ async def watchdog_timeout_fault_stage_and_late_unstall_recovery(dut):
     assert (rs & RST_ERR_TIMEOUT) == RST_ERR_TIMEOUT
     assert (rs & RST_DONE) == 0
     assert (rs & RST_BUSY) == 0
-    assert ((rs >> RST_FAULT_SHIFT) & RST_FAULT_MASK) == DRAIN_STAGE["BARRIER_UART"]
+    assert ((rs >> RST_FAULT_SHIFT) & RST_FAULT_MASK) == DRAIN_STAGE["DRAIN_DDR"]
     assert ((st >> ST_FSM_SHIFT) & ST_FSM_MASK) == FSM_STATE["PARKED"]
     assert _int(dut.restart_req.value) == 1
     assert _int(dut.mbox_soft_rst.value) == 0
@@ -785,7 +789,7 @@ async def watchdog_timeout_fault_stage_and_late_unstall_recovery(dut):
     assert _int(dut.mbox_soft_rst.value) == 0
     dut.drain_ack.value = 0
     dut.reset_ack.value = 0
-    dut.drain_stage_gray.value = to_gray3(DRAIN_STAGE["IDLE"])
+    dut.drain_stage_gray.value = to_gray4(DRAIN_STAGE["IDLE"])
     await bench.wait_for(lambda: _int(dut.restart_done.value) == 1)
 
     rs = await bench.read(REG["RESTART_STATUS"])
@@ -809,7 +813,7 @@ async def randomized_back_to_back_restarts_60_cycles(dut):
     mon.start()
     try:
         for epoch in range(1, 61):
-            mock.stage_latencies = [rng.randint(1, 4) for _ in range(6)]
+            mock.stage_latencies = [rng.randint(1, 4) for _ in range(9)]
             mock.flush_cycles = rng.randint(1, 5)
             mock.close_cycles = rng.randint(1, 3)
 

@@ -1,83 +1,109 @@
-// Platform Designer wrapper for the sequential Spade core MVP with repeatable
-// HPS-requested warm core restart (quiesce, 4-slave write-commit barrier, and
-// synchronized core/peripheral reset without ever resetting one side of QSys's
-// generated Avalon-MM handshake clock crossers).
-//
-// The core is held in synchronous reset after hard/base reset until
-// core_release is asserted by ingrid_bringup (50 MHz clk_0 domain).
-//
-// During a warm restart (restart_req = 1):
-//   1. If an Avalon-MM command is currently stalled (waitrequest=1), the shim
-//      passes all command signals through untouched until acceptance.
-//   2. Once the current command is accepted (or if idle), bus_gated latches 1
-//      (stalling any new core command with core_avm_waitrequest=1) and drains
-//      any outstanding core read response (readdatavalid).
-//   3. The shim issues 4 sequential, side-effect-free barrier reads covering
-//      every downstream slave in soc_system_mm_interconnect_0:
-//        0: onchip_memory2_0.s2 (0x0000_0000) -- drains crosser_001/003
-//        1: ingrid_mailbox.s0   (0x0002_0000) -- drains crosser/002
-//        2: ingrid_uart.s0      (0x0002_0108) -- drains UART path (STATUS)
-//        3: ingrid_clint.s0     (0x0002_0200) -- drains CLINT path (MSIP)
-//      Completion of all 4 barrier reads mathematically proves all prior
-//      posted writes have committed at their destinations and zero stale
-//      commands/responses remain in any clock crosser.
-//   4. The wrapper asserts core_soft_rst and periph_soft_rst (resetting the
-//      core, UART, and CLINT in the same core_pll domain) and raises drain_ack.
-//   5. After ingrid_bringup resets ingrid_mailbox on clk_0 and raises
-//      reset_phase_go, a 3-FF synchronizer + 2 hold cycles (>= 5 core_pll
-//      edges > altera_irq_clock_crosser depth 3) guarantees the mailbox IRQ
-//      crosser has flushed to 0 before periph_soft_rst deasserts and reset_ack
-//      rises.
-//   6. Once ingrid_bringup drops mbox_soft_rst, reset_phase_go, and
-//      restart_req, the wrapper releases (AUTO_RESUME=1) or holds
-//      (AUTO_RESUME=0) the core cleanly.
+// Platform Designer wrapper for the sequential RV64IM Spade core with:
+//   1. Hardware-enforced core address routing & isolation pre-interconnect:
+//        - 0x8000_0000..0x83FF_FFFF (64 MiB DDR) -> Spade `ingrid_cache_seam`
+//          -> direct 256-bit `avm_ddr` (`hps_0.f2h_sdram0_data`, WORDS),
+//          hardwired to `27'h180_0000..27'h19F_FFFF` (phys `0x3000_0000..0x33FF_FFFF`).
+//        - Valid low-bus windows (BRAM 0x0..0x7FFF, mailbox 0x20000..0x200FF,
+//          UART 0x20100..0x201FF, CLINT 0x20200..0x202FF, cache_ctrl
+//          0x20300..0x203FF) -> `avm` (`soc_system_mm_interconnect_0`).
+//        - All other 32-bit addresses -> intercepted locally (read returns 0,
+//          write dropped, `err_unmapped_pulse` pulsed; zero transactions reach
+//          `avm` or `avm_ddr`).
+//   2. Cyclone V multi-bank DDR ordering (`dirty_bank_mask[7:0]` on
+//      `ddr_offset[14:12]`):
+//        - Tracks every accepted 256-bit DDR write by Cyclone V SDRAM bank.
+//        - Platform DDR drain executes `seam.drain_req -> drain_ack` followed
+//          by a 1-beat 256-bit readback barrier to each dirty bank (or all 8
+//          banks on `maint_drain_force`), proving SDRAM commit across banks
+//          even with `sdr.ctrlcfg.REORDEREN=1` (`INTER_BANK`).
+//        - Automatically runs platform DDR drain before forwarding any core
+//          write to HPS-visible BRAM (`0x0..0x7FFF`) or mailbox (`0x20000..0x200FF`)
+//          whenever `dirty_bank_mask != 0`.
+//   3. Dual-clock `ingrid_cache_ctrl` maintenance conduit (`DRAIN`,
+//      `DRAIN_FORCE`, `INVAL_ALL`) serviced cleanly in both `C_HELD` and `C_RUN`.
+//   4. Repeatable HPS-requested warm core restart:
+//        - Quiesces any in-flight low-bus or DDR command (preserving Avalon
+//          command stability), runs 5 low-bus write-commit barrier reads
+//          (BRAM, mailbox, UART, CLINT, cache_ctrl), runs platform DDR drain
+//          (`seam.drain` + dirty-bank readbacks) and `seam.inval`, then asserts
+//          `core_soft_rst` and `periph_soft_rst` (`uart`/`clint`/`cache_ctrl`).
+//        - `ingrid_cache_seam` receives ONLY hard `rst` — never pulsed during
+//          warm restart.
 
 import ingrid_bringup_map_pkg::*;
+import ingrid_cache_ctrl_map_pkg::*;
 
 module ingrid_spade_core_wrapper (
-    input  wire logic        clk,
-    input  wire logic        rst,
+    input  wire logic         clk,
+    input  wire logic         rst,
 
     // Control conduit from ingrid_bringup (50 MHz clk_0 -> synchronized here).
-    input  wire logic        core_release,
-    input  wire logic        restart_req,
-    input  wire logic        reset_phase_go,
+    input  wire logic         core_release,
+    input  wire logic         restart_req,
+    input  wire logic         reset_phase_go,
 
     // External-device interrupt vector already synchronized to the core
     // clock (mailbox through the Platform Designer IRQ clock crosser, UART
     // in the same core clock domain). Reduced to the core's scalar irq_external.
-    input  wire logic [1:0]  irq_external,
+    input  wire logic [1:0]   irq_external,
     // Machine software and timer interrupts from ingrid_clint (core clock domain).
-    input  wire logic        irq_software,
-    input  wire logic        irq_timer,
+    input  wire logic         irq_software,
+    input  wire logic         irq_timer,
+    // Live 64-bit mtime value from ingrid_clint (core clock domain) for Zicntr `time`.
+    input  wire logic [63:0]  mtime_value,
 
-    input  wire logic        avm_waitrequest,
-    input  wire logic [63:0] avm_readdata,
-    input  wire logic        avm_readdatavalid,
+    // Low-bus Avalon-MM master (`mm_interconnect_0`: BRAM + core peripherals).
+    input  wire logic         avm_waitrequest,
+    input  wire logic [63:0]  avm_readdata,
+    input  wire logic         avm_readdatavalid,
+    output logic [31:0]       avm_address,
+    output logic              avm_read,
+    output logic              avm_write,
+    output logic [63:0]       avm_writedata,
+    output logic [7:0]        avm_byteenable,
 
-    output logic [31:0]      avm_address,
-    output logic             avm_read,
-    output logic             avm_write,
-    output logic [63:0]      avm_writedata,
-    output logic [7:0]       avm_byteenable,
+    // Direct 256-bit Avalon-MM DDR master (`hps_0.f2h_sdram0_data`, WORDS).
+    // Hardware-bounded to `0x3000_0000 .. 0x33FF_FFFF` (27'h180_0000..27'h19F_FFFF).
+    input  wire logic         avm_ddr_waitrequest,
+    input  wire logic [255:0] avm_ddr_readdata,
+    input  wire logic         avm_ddr_readdatavalid,
+    output logic [26:0]       avm_ddr_address,
+    output logic [7:0]        avm_ddr_burstcount,
+    output logic              avm_ddr_read,
+    output logic              avm_ddr_write,
+    output logic [255:0]      avm_ddr_writedata,
+    output logic [31:0]       avm_ddr_byteenable,
 
     // Status conduit to ingrid_bringup (core clock domain -> synchronized there).
-    output logic             halt,
-    output logic [2:0]       halt_reason,
-    output logic [63:0]      halt_pc,
-    output logic             core_released,
-    output logic             drain_ack,
-    output logic             reset_ack,
-    output logic [2:0]       drain_stage_gray,
+    output logic              halt,
+    output logic [2:0]        halt_reason,
+    output logic [63:0]       halt_pc,
+    output logic              core_released,
+    output logic              drain_ack,
+    output logic              reset_ack,
+    output logic [3:0]        drain_stage_gray,
 
     // Synchronous active-high warm-restart conduits to core-domain peripherals
     // (separate 1-to-1 QSys conduits driven from the same registered flop).
-    output logic             uart_soft_rst,
-    output logic             clint_soft_rst,
+    output logic              uart_soft_rst,
+    output logic              clint_soft_rst,
+    output logic              cache_ctrl_soft_rst,
+
+    // Maintenance & diagnostic conduit to/from ingrid_cache_ctrl (core clock).
+    input  wire logic         maint_drain_req,
+    input  wire logic         maint_drain_force,
+    input  wire logic         maint_inval_req,
+    output logic              maint_ack,
+    output logic              maint_busy,
+    output logic              maint_err_timeout,
+    output logic              ddr_dirty,
+    output logic [7:0]        dirty_bank_mask,
+    output logic              err_protocol_pulse,
+    output logic              err_unmapped_pulse,
 
     // Debug observation of the architectural register file.
-    input  wire logic [4:0]  dbg_addr,
-    output logic [63:0]      dbg_value
+    input  wire logic [4:0]   dbg_addr,
+    output logic [63:0]       dbg_value
 );
     // ------------------------------------------------------------------
     // Synchronizers from 50 MHz clk_0 (ingrid_bringup) into core_pll.
@@ -101,29 +127,59 @@ module ingrid_spade_core_wrapper (
     logic reset_phase_sync;
 
     // ------------------------------------------------------------------
-    // Core-side Avalon-MM wires and quiesce/barrier shim state.
+    // Wrapper FSM states and maintenance/drain ownership.
     // ------------------------------------------------------------------
-    typedef enum logic [2:0] {
-        C_HELD          = 3'd0,
-        C_RUN           = 3'd1,
-        C_QUIESCE_CMD   = 3'd2,
-        C_WAIT_CORE_RD  = 3'd3,
-        C_BARRIER_ISSUE = 3'd4,
-        C_BARRIER_WAIT  = 3'd5,
-        C_HOLD_RESET    = 3'd6,
-        C_WAIT_COMPLETE = 3'd7
+    typedef enum logic [3:0] {
+        C_HELD              = 4'd0,
+        C_RUN               = 4'd1,
+        C_QUIESCE_CMD       = 4'd2,
+        C_WAIT_CORE_RD      = 4'd3,
+        C_BARRIER_ISSUE     = 4'd4,
+        C_BARRIER_WAIT      = 4'd5,
+        C_DDR_DRAIN_SEAM    = 4'd6,
+        C_DDR_DRAIN_DROP    = 4'd7,
+        C_DDR_BANK_ISSUE    = 4'd8,
+        C_DDR_BANK_WAIT     = 4'd9,
+        C_INVAL_SEAM        = 4'd10,
+        C_INVAL_DROP        = 4'd11,
+        C_MAINT_ACK         = 4'd12,
+        C_HOLD_RESET        = 4'd13,
+        C_WAIT_COMPLETE     = 4'd14
     } shim_state_t;
 
+    typedef enum logic [1:0] {
+        OWNER_NONE    = 2'd0,
+        OWNER_AUTO    = 2'd1,
+        OWNER_MAINT   = 2'd2,
+        OWNER_RESTART = 2'd3
+    } op_owner_t;
+
     shim_state_t shim_state;
+    op_owner_t   op_owner;
+    logic        maint_from_held;
+    logic        maint_is_inval;
+    logic        drain_force_q;
+
     logic        core_soft_rst;
     logic        periph_soft_rst;
     logic        bus_gated;
-    logic        outstanding_read;
-    logic [1:0]  barrier_idx;
+    logic        outstanding_low_read;
+    logic [2:0]  barrier_idx;
     logic [1:0]  flush_cnt;
     logic        drain_ack_q;
     logic        reset_ack_q;
-    logic [2:0]  drain_stage_gray_q;
+    logic [3:0]  drain_stage_gray_q;
+
+    // DDR bank-reordering barrier state (Cyclone V banks 0..7 on offset[14:12]).
+    logic [7:0]  dirty_bank_mask_q;
+    logic [7:0]  bank_todo_q;
+    logic [2:0]  drain_bank_idx_q;
+    logic        ddr_wrapper_own_q;
+
+    // Seam maintenance handshake & ingrid_cache_ctrl ack outputs.
+    logic        seam_drain_req_q;
+    logic        seam_inval_req_q;
+    logic        maint_ack_q;
 
     logic        status_halt_q;
     logic [2:0]  status_reason_q;
@@ -143,66 +199,220 @@ module ingrid_spade_core_wrapper (
     logic        core_avm_waitrequest;
     logic [63:0] core_avm_readdata;
     logic        core_avm_readdatavalid;
+    logic [31:0] core_amo_addr;
+
+    // Spade `ingrid_cache_seam` internal connections.
+    logic        seam_core_waitrequest;
+    logic [63:0] seam_core_readdata;
+    logic        seam_core_readdatavalid;
+    logic [25:0] seam_ddr_address;
+    logic        seam_ddr_read;
+    logic        seam_ddr_write;
+    logic [255:0] seam_ddr_writedata;
+    logic [31:0] seam_ddr_byteenable;
+    logic        seam_drain_ack;
+    logic        seam_inval_ack;
+    logic        seam_busy;
+    logic        seam_err_protocol;
 
     wire core_rst = rst | core_soft_rst;
 
-    function automatic logic [2:0] bin2gray3(input logic [2:0] b);
-        return b ^ {1'b0, b[2:1]};
+    // ------------------------------------------------------------------
+    // Helper functions (4-bit Gray code, barrier table, bank priority).
+    // ------------------------------------------------------------------
+    function automatic logic [3:0] bin2gray4(input logic [3:0] b);
+        return b ^ {1'b0, b[3:1]};
     endfunction
 
-    function automatic logic [31:0] barrier_addr(input logic [1:0] idx);
+    function automatic logic [31:0] barrier_addr(input logic [2:0] idx);
         case (idx)
-            2'd0:    return INGRID_BARRIER_ADDR_BRAM;
-            2'd1:    return INGRID_BARRIER_ADDR_MBOX;
-            2'd2:    return INGRID_BARRIER_ADDR_UART;
-            default: return INGRID_BARRIER_ADDR_CLINT;
+            3'd0:    return INGRID_BARRIER_ADDR_BRAM;
+            3'd1:    return INGRID_BARRIER_ADDR_MBOX;
+            3'd2:    return INGRID_BARRIER_ADDR_UART;
+            3'd3:    return INGRID_BARRIER_ADDR_CLINT;
+            default: return INGRID_BARRIER_ADDR_CACHE_CTRL;
         endcase
     endfunction
 
-    function automatic logic [2:0] stage_for_state(
+    function automatic logic [2:0] first_set_bank(input logic [7:0] mask);
+        if (mask[0])      return 3'd0;
+        else if (mask[1]) return 3'd1;
+        else if (mask[2]) return 3'd2;
+        else if (mask[3]) return 3'd3;
+        else if (mask[4]) return 3'd4;
+        else if (mask[5]) return 3'd5;
+        else if (mask[6]) return 3'd6;
+        else              return 3'd7;
+    endfunction
+
+    function automatic logic [3:0] stage_for_state(
         input shim_state_t st,
-        input logic [1:0]  bidx
+        input op_owner_t   owner,
+        input logic [2:0]  bidx,
+        input logic        restart_pending
     );
+        // Report live stage whenever warm restart owns the FSM OR is waiting
+        // behind an active OWNER_MAINT / OWNER_AUTO DDR drain or invalidation
+        // so a wedged DDR bus latches FAULT_STAGE=DRAIN_DDR instead of IDLE.
+        if ((owner != OWNER_RESTART) && !restart_pending) begin
+            return INGRID_BRINGUP_DRAIN_STAGE_IDLE;
+        end
         case (st)
-            C_HELD, C_RUN:   return INGRID_BRINGUP_DRAIN_STAGE_IDLE;
-            C_QUIESCE_CMD:   return INGRID_BRINGUP_DRAIN_STAGE_QUIESCE_CMD;
-            C_WAIT_CORE_RD:  return INGRID_BRINGUP_DRAIN_STAGE_WAIT_CORE_RD;
+            C_QUIESCE_CMD:  return INGRID_BRINGUP_DRAIN_STAGE_QUIESCE_CMD;
+            C_WAIT_CORE_RD: return INGRID_BRINGUP_DRAIN_STAGE_WAIT_CORE_RD;
             C_BARRIER_ISSUE,
             C_BARRIER_WAIT: begin
                 case (bidx)
-                    2'd0:    return INGRID_BRINGUP_DRAIN_STAGE_BARRIER_BRAM;
-                    2'd1:    return INGRID_BRINGUP_DRAIN_STAGE_BARRIER_MBOX;
-                    2'd2:    return INGRID_BRINGUP_DRAIN_STAGE_BARRIER_UART;
-                    default: return INGRID_BRINGUP_DRAIN_STAGE_BARRIER_CLINT;
+                    3'd0:    return INGRID_BRINGUP_DRAIN_STAGE_BARRIER_BRAM;
+                    3'd1:    return INGRID_BRINGUP_DRAIN_STAGE_BARRIER_MBOX;
+                    3'd2:    return INGRID_BRINGUP_DRAIN_STAGE_BARRIER_UART;
+                    3'd3:    return INGRID_BRINGUP_DRAIN_STAGE_BARRIER_CLINT;
+                    default: return INGRID_BRINGUP_DRAIN_STAGE_BARRIER_CACHE_CTRL;
                 endcase
             end
-            default:         return INGRID_BRINGUP_DRAIN_STAGE_HOLD_RESET;
+            C_DDR_DRAIN_SEAM,
+            C_DDR_DRAIN_DROP,
+            C_DDR_BANK_ISSUE,
+            C_DDR_BANK_WAIT: return INGRID_BRINGUP_DRAIN_STAGE_DRAIN_DDR;
+            C_INVAL_SEAM,
+            C_INVAL_DROP:    return INGRID_BRINGUP_DRAIN_STAGE_INVAL_CACHE;
+            C_HOLD_RESET,
+            C_WAIT_COMPLETE: return INGRID_BRINGUP_DRAIN_STAGE_HOLD_RESET;
+            default:         return INGRID_BRINGUP_DRAIN_STAGE_IDLE;
         endcase
     endfunction
 
-    // Core command tracking while bus is ungated (C_RUN / C_QUIESCE_CMD).
-    wire core_cmd_active   = !bus_gated && (core_avm_read || core_avm_write);
-    wire core_cmd_accepted = core_cmd_active && !avm_waitrequest;
-    wire next_outstanding_read = core_cmd_accepted
-        ? (core_avm_read && !avm_readdatavalid)
-        : (outstanding_read && !avm_readdatavalid);
+    // ------------------------------------------------------------------
+    // Core physical address decoding (strict pre-interconnect isolation).
+    // ------------------------------------------------------------------
+    wire is_ddr = (core_avm_address >= INGRID_DDR_CORE_BASE[31:0]) &&
+                  (core_avm_address <  INGRID_DDR_CORE_END[31:0]);
+    wire is_bram = (core_avm_address - INGRID_BRAM_BASE) < INGRID_BRAM_SIZE;
+    wire is_mbox = (core_avm_address >= INGRID_CORE_MBOX_BASE) &&
+                   (core_avm_address <  INGRID_CORE_MBOX_END);
+    wire is_uart = (core_avm_address >= INGRID_CORE_UART_BASE) &&
+                   (core_avm_address <  INGRID_CORE_UART_END);
+    wire is_clint = (core_avm_address >= INGRID_CORE_CLINT_BASE) &&
+                    (core_avm_address <  INGRID_CORE_CLINT_END);
+    wire is_cache_ctrl = (core_avm_address >= INGRID_CACHE_CTRL_BASE) &&
+                         (core_avm_address <  INGRID_CACHE_CTRL_END);
 
-    // Combinational Avalon-MM bus mux (all control terms are registered FFs;
-    // avm_waitrequest never feeds back combinationally to avm_read/avm_write).
+    wire is_low_valid       = is_bram || is_mbox || is_uart || is_clint || is_cache_ctrl;
+    wire is_hps_visible_low = is_bram || is_mbox;
+    wire is_unmapped        = !is_ddr && !is_low_valid;
+
+    // Pre-bus RAM-only atomic guard computed from the core's registered
+    // data_addr_r (`core_amo_addr`): permits LR/SC/AMO in BRAM and DDR only,
+    // rejecting peripheral MMIO (mailbox/UART/CLINT/cache_ctrl) and unmapped
+    // ranges with zero combinational loop and zero bus transactions.
+    wire amo_is_bram = (core_amo_addr - INGRID_BRAM_BASE) < INGRID_BRAM_SIZE;
+    wire amo_is_ddr  = (core_amo_addr >= INGRID_DDR_CORE_BASE[31:0]) &&
+                       (core_amo_addr <  INGRID_DDR_CORE_END[31:0]);
+    wire core_amo_allowed = amo_is_bram || amo_is_ddr;
+
+    wire core_cmd_present = core_avm_read || core_avm_write;
+
+    // Trigger automatic Cyclone V DDR bank drain before any core write to
+    // HPS-visible BRAM or mailbox when any DDR bank has unbarriered writes.
+    // All terms are registered FFs (zero combinational path from waitrequest).
+    wire auto_drain_needed = !bus_gated && (shim_state == C_RUN) &&
+                             core_avm_write && is_hps_visible_low &&
+                             (dirty_bank_mask_q != 8'h00);
+
+    // Active command flags while core bus is ungated.
+    wire low_cmd_active   = !bus_gated && is_low_valid && core_cmd_present && !auto_drain_needed;
+    wire low_cmd_accepted = low_cmd_active && !avm_waitrequest;
+    wire ddr_cmd_active   = !bus_gated && is_ddr && core_cmd_present;
+
+    wire unmapped_cmd_accept = !rst && !bus_gated &&
+                               ((shim_state == C_RUN) || (shim_state == C_QUIESCE_CMD)) &&
+                               is_unmapped && core_cmd_present;
+
+    wire next_outstanding_low_read = low_cmd_accepted
+        ? (core_avm_read && !avm_readdatavalid)
+        : (outstanding_low_read && !avm_readdatavalid);
+
+    wire any_cmd_stalled = (low_cmd_active && avm_waitrequest) ||
+                           (ddr_cmd_active && seam_core_waitrequest);
+
+    // ------------------------------------------------------------------
+    // Low-bus Avalon-MM master (`avm` -> `mm_interconnect_0`).
+    // All control terms are FFs; avm_waitrequest never feeds back.
+    // ------------------------------------------------------------------
     wire barrier_read_en = (shim_state == C_BARRIER_ISSUE);
     assign avm_address    = bus_gated ? barrier_addr(barrier_idx) : core_avm_address;
-    assign avm_read       = bus_gated ? barrier_read_en           : core_avm_read;
-    assign avm_write      = bus_gated ? 1'b0                      : core_avm_write;
-    assign avm_writedata  = bus_gated ? 64'b0                     : core_avm_writedata;
-    assign avm_byteenable = bus_gated ? 8'hFF                     : core_avm_byteenable;
+    assign avm_read       = bus_gated ? barrier_read_en
+                                      : (!auto_drain_needed && is_low_valid && core_avm_read);
+    assign avm_write      = bus_gated ? 1'b0
+                                      : (!auto_drain_needed && is_low_valid && core_avm_write);
+    assign avm_writedata  = bus_gated ? 64'b0 : core_avm_writedata;
+    assign avm_byteenable = bus_gated ? 8'hFF : core_avm_byteenable;
 
-    assign core_avm_waitrequest   = bus_gated ? 1'b1 : avm_waitrequest;
-    assign core_avm_readdata      = avm_readdata;
-    assign core_avm_readdatavalid = ((shim_state == C_RUN) ||
-                                     (shim_state == C_QUIESCE_CMD) ||
-                                     (shim_state == C_WAIT_CORE_RD))
-                                    ? avm_readdatavalid : 1'b0;
+    // ------------------------------------------------------------------
+    // Direct 256-bit DDR Avalon-MM master (`avm_ddr` -> `hps_0.f2h_sdram0`).
+    // Prefix bits [26:21] are hardwired to INGRID_DDR_F2SDRAM_WORD_PREFIX
+    // (6'h0C -> 0x3000_0000..0x33FF_FFFF, 64 MiB).
+    // ------------------------------------------------------------------
+    wire [26:0] seam_f2sdram_word_addr = {
+        INGRID_DDR_F2SDRAM_WORD_PREFIX[5:0],
+        seam_ddr_address[25:5]
+    };
+    wire [26:0] barrier_f2sdram_word_addr = {
+        INGRID_DDR_F2SDRAM_WORD_PREFIX[5:0],
+        11'b0,
+        drain_bank_idx_q[2:0],
+        7'b0
+    };
+    wire ddr_bank_read_en = ddr_wrapper_own_q && (shim_state == C_DDR_BANK_ISSUE);
 
+    assign avm_ddr_address    = ddr_wrapper_own_q ? barrier_f2sdram_word_addr : seam_f2sdram_word_addr;
+    assign avm_ddr_burstcount = 8'd1;
+    assign avm_ddr_read       = ddr_wrapper_own_q ? ddr_bank_read_en : seam_ddr_read;
+    assign avm_ddr_write      = ddr_wrapper_own_q ? 1'b0             : seam_ddr_write;
+    assign avm_ddr_writedata  = ddr_wrapper_own_q ? 256'b0           : seam_ddr_writedata;
+    assign avm_ddr_byteenable = ddr_wrapper_own_q ? 32'hFFFF_FFFF    : seam_ddr_byteenable;
+
+    // Suppress DDR responses toward `ingrid_cache_seam` during wrapper-owned
+    // bank readbacks so `seam.err_protocol` never triggers.
+    wire        seam_ddr_waitrequest_in   = ddr_wrapper_own_q ? 1'b1 : avm_ddr_waitrequest;
+    wire        seam_ddr_readdatavalid_in = ddr_wrapper_own_q ? 1'b0 : avm_ddr_readdatavalid;
+    wire [255:0] seam_ddr_readdata_in     = avm_ddr_readdata;
+
+    // Track accepted DDR writes by Cyclone V bank (offset[14:12]).
+    wire ddr_write_accepted = !rst && !ddr_wrapper_own_q && seam_ddr_write && !avm_ddr_waitrequest;
+    wire [2:0] ddr_write_bank = seam_ddr_address[14:12];
+
+    // Bank-drain completion helpers.
+    wire [7:0] bank_clear_mask = 8'h01 << drain_bank_idx_q;
+    wire [7:0] bank_todo_after = bank_todo_q & ~bank_clear_mask;
+    wire       ddr_bank_rd_done = ((shim_state == C_DDR_BANK_ISSUE) && !avm_ddr_waitrequest && avm_ddr_readdatavalid)
+                               || ((shim_state == C_DDR_BANK_WAIT) && avm_ddr_readdatavalid);
+
+    // ------------------------------------------------------------------
+    // Core-facing Avalon-MM response & waitrequest mux.
+    // ------------------------------------------------------------------
+    wire core_bus_rsp_window = (shim_state == C_RUN) ||
+                               (shim_state == C_QUIESCE_CMD) ||
+                               (shim_state == C_WAIT_CORE_RD);
+
+    assign core_avm_waitrequest = bus_gated         ? 1'b1 :
+                                  auto_drain_needed ? 1'b1 :
+                                  is_ddr            ? seam_core_waitrequest :
+                                  is_low_valid      ? avm_waitrequest :
+                                                      1'b0;
+
+    wire low_rdv_to_core      = core_bus_rsp_window && avm_readdatavalid;
+    wire seam_rdv_to_core     = core_bus_rsp_window && seam_core_readdatavalid;
+    wire unmapped_rdv_to_core = unmapped_cmd_accept && core_avm_read;
+
+    assign core_avm_readdatavalid = low_rdv_to_core || seam_rdv_to_core || unmapped_rdv_to_core;
+    assign core_avm_readdata      = seam_rdv_to_core     ? seam_core_readdata :
+                                    unmapped_rdv_to_core ? 64'b0 :
+                                                           avm_readdata;
+
+    // ------------------------------------------------------------------
+    // Main wrapper sequencer FSM (`clk`, core_pll domain).
+    // ------------------------------------------------------------------
     always_ff @(posedge clk) begin
         if (rst) begin
             release_meta       <= 1'b0;
@@ -214,15 +424,28 @@ module ingrid_spade_core_wrapper (
             reset_phase_sync   <= 1'b0;
 
             shim_state         <= C_HELD;
+            op_owner           <= OWNER_NONE;
+            maint_from_held    <= 1'b0;
+            maint_is_inval     <= 1'b0;
+            drain_force_q      <= 1'b0;
+
             core_soft_rst      <= 1'b1;
             periph_soft_rst    <= 1'b0;
             bus_gated          <= 1'b1;
-            outstanding_read   <= 1'b0;
-            barrier_idx        <= 2'd0;
+            outstanding_low_read <= 1'b0;
+            barrier_idx        <= 3'd0;
             flush_cnt          <= 2'd0;
             drain_ack_q        <= 1'b0;
             reset_ack_q        <= 1'b0;
-            drain_stage_gray_q <= bin2gray3(INGRID_BRINGUP_DRAIN_STAGE_IDLE);
+            drain_stage_gray_q <= bin2gray4(INGRID_BRINGUP_DRAIN_STAGE_IDLE);
+
+            dirty_bank_mask_q  <= 8'h00;
+            bank_todo_q        <= 8'h00;
+            drain_bank_idx_q   <= 3'd0;
+            ddr_wrapper_own_q  <= 1'b0;
+            seam_drain_req_q   <= 1'b0;
+            seam_inval_req_q   <= 1'b0;
+            maint_ack_q        <= 1'b0;
 
             status_halt_q      <= 1'b0;
             status_reason_q    <= 3'b000;
@@ -244,20 +467,49 @@ module ingrid_spade_core_wrapper (
                 status_pc_q     <= core_halt_pc;
             end
 
-            // Registered Gray-coded drain stage for glitch-free clk_0 sampling.
-            drain_stage_gray_q <= bin2gray3(stage_for_state(shim_state, barrier_idx));
+            // Track accepted DDR writes by Cyclone V SDRAM bank; clear on bank barrier completion.
+            if (ddr_write_accepted) begin
+                dirty_bank_mask_q[ddr_write_bank] <= 1'b1;
+            end else if (ddr_bank_rd_done) begin
+                dirty_bank_mask_q <= dirty_bank_mask_q & ~bank_clear_mask;
+            end
+
+            // Registered 4-bit Gray-coded warm-restart drain stage for clk_0 sampling.
+            drain_stage_gray_q <= bin2gray4(
+                stage_for_state(shim_state, op_owner, barrier_idx, restart_req_sync)
+            );
 
             case (shim_state)
                 C_HELD: begin
-                    core_soft_rst    <= 1'b1;
-                    periph_soft_rst  <= 1'b0;
-                    bus_gated        <= 1'b1;
-                    outstanding_read <= 1'b0;
-                    drain_ack_q      <= 1'b0;
-                    reset_ack_q      <= 1'b0;
+                    core_soft_rst        <= 1'b1;
+                    periph_soft_rst      <= 1'b0;
+                    bus_gated            <= 1'b1;
+                    outstanding_low_read <= 1'b0;
+                    drain_ack_q          <= 1'b0;
+                    reset_ack_q          <= 1'b0;
+                    ddr_wrapper_own_q    <= 1'b0;
+                    seam_drain_req_q     <= 1'b0;
+                    seam_inval_req_q     <= 1'b0;
+                    maint_ack_q          <= 1'b0;
+                    op_owner             <= OWNER_NONE;
+
                     if (restart_req_sync) begin
-                        barrier_idx <= 2'd0;
+                        op_owner    <= OWNER_RESTART;
+                        barrier_idx <= 3'd0;
                         shim_state  <= C_BARRIER_ISSUE;
+                    end else if (maint_drain_req) begin
+                        op_owner         <= OWNER_MAINT;
+                        maint_from_held  <= 1'b1;
+                        maint_is_inval   <= 1'b0;
+                        drain_force_q    <= maint_drain_force;
+                        seam_drain_req_q <= 1'b1;
+                        shim_state       <= C_DDR_DRAIN_SEAM;
+                    end else if (maint_inval_req) begin
+                        op_owner         <= OWNER_MAINT;
+                        maint_from_held  <= 1'b1;
+                        maint_is_inval   <= 1'b1;
+                        seam_inval_req_q <= 1'b1;
+                        shim_state       <= C_INVAL_SEAM;
                     end else if (release_sync) begin
                         core_soft_rst <= 1'b0;
                         bus_gated     <= 1'b0;
@@ -266,60 +518,112 @@ module ingrid_spade_core_wrapper (
                 end
 
                 C_RUN: begin
-                    outstanding_read <= next_outstanding_read;
+                    op_owner             <= OWNER_NONE;
+                    ddr_wrapper_own_q    <= 1'b0;
+                    seam_drain_req_q     <= 1'b0;
+                    seam_inval_req_q     <= 1'b0;
+                    maint_ack_q          <= 1'b0;
+                    outstanding_low_read <= next_outstanding_low_read;
+
                     if (restart_req_sync) begin
-                        if (core_cmd_active && avm_waitrequest) begin
-                            // Preserve Avalon command stability while stalled.
+                        op_owner <= OWNER_RESTART;
+                        if (any_cmd_stalled) begin
                             bus_gated  <= 1'b0;
                             shim_state <= C_QUIESCE_CMD;
                         end else begin
                             bus_gated <= 1'b1;
-                            if (next_outstanding_read) begin
+                            if (next_outstanding_low_read) begin
                                 shim_state <= C_WAIT_CORE_RD;
                             end else begin
-                                barrier_idx <= 2'd0;
+                                barrier_idx <= 3'd0;
                                 shim_state  <= C_BARRIER_ISSUE;
                             end
                         end
+                    end else if (maint_drain_req || maint_inval_req) begin
+                        op_owner        <= OWNER_MAINT;
+                        maint_from_held <= 1'b0;
+                        maint_is_inval  <= !maint_drain_req;
+                        drain_force_q   <= maint_drain_req && maint_drain_force;
+                        if (any_cmd_stalled) begin
+                            bus_gated  <= 1'b0;
+                            shim_state <= C_QUIESCE_CMD;
+                        end else begin
+                            bus_gated <= 1'b1;
+                            if (next_outstanding_low_read) begin
+                                shim_state <= C_WAIT_CORE_RD;
+                            end else if (maint_drain_req) begin
+                                seam_drain_req_q <= 1'b1;
+                                shim_state       <= C_DDR_DRAIN_SEAM;
+                            end else begin
+                                seam_inval_req_q <= 1'b1;
+                                shim_state       <= C_INVAL_SEAM;
+                            end
+                        end
+                    end else if (auto_drain_needed) begin
+                        // Core attempted a write to HPS-visible BRAM or mailbox
+                        // while DDR banks have unbarriered writes: drain first.
+                        op_owner         <= OWNER_AUTO;
+                        drain_force_q    <= 1'b0;
+                        bus_gated        <= 1'b1;
+                        seam_drain_req_q <= 1'b1;
+                        shim_state       <= C_DDR_DRAIN_SEAM;
                     end
                 end
 
                 C_QUIESCE_CMD: begin
-                    outstanding_read <= next_outstanding_read;
-                    if (!core_cmd_active || !avm_waitrequest) begin
+                    outstanding_low_read <= next_outstanding_low_read;
+                    // Upgrade pending maintenance quiesce to warm restart if requested.
+                    if (restart_req_sync) begin
+                        op_owner <= OWNER_RESTART;
+                    end
+                    if (!any_cmd_stalled) begin
                         bus_gated <= 1'b1;
-                        if (next_outstanding_read) begin
+                        if (next_outstanding_low_read) begin
                             shim_state <= C_WAIT_CORE_RD;
-                        end else begin
-                            barrier_idx <= 2'd0;
+                        end else if (restart_req_sync || (op_owner == OWNER_RESTART)) begin
+                            op_owner    <= OWNER_RESTART;
+                            barrier_idx <= 3'd0;
                             shim_state  <= C_BARRIER_ISSUE;
+                        end else if (maint_is_inval) begin
+                            seam_inval_req_q <= 1'b1;
+                            shim_state       <= C_INVAL_SEAM;
+                        end else begin
+                            seam_drain_req_q <= 1'b1;
+                            shim_state       <= C_DDR_DRAIN_SEAM;
                         end
                     end
                 end
 
                 C_WAIT_CORE_RD: begin
-                    if (avm_readdatavalid || !outstanding_read) begin
-                        outstanding_read <= 1'b0;
-                        barrier_idx      <= 2'd0;
-                        shim_state       <= C_BARRIER_ISSUE;
+                    if (restart_req_sync) begin
+                        op_owner <= OWNER_RESTART;
+                    end
+                    if (avm_readdatavalid || !outstanding_low_read) begin
+                        outstanding_low_read <= 1'b0;
+                        if (restart_req_sync || (op_owner == OWNER_RESTART)) begin
+                            op_owner    <= OWNER_RESTART;
+                            barrier_idx <= 3'd0;
+                            shim_state  <= C_BARRIER_ISSUE;
+                        end else if (maint_is_inval) begin
+                            seam_inval_req_q <= 1'b1;
+                            shim_state       <= C_INVAL_SEAM;
+                        end else begin
+                            seam_drain_req_q <= 1'b1;
+                            shim_state       <= C_DDR_DRAIN_SEAM;
+                        end
                     end
                 end
 
+                // 5 sequential low-bus write-commit barrier reads (BRAM, MBOX, UART, CLINT, CACHE_CTRL).
                 C_BARRIER_ISSUE: begin
                     if (!avm_waitrequest) begin
                         if (avm_readdatavalid) begin
-                            // Latency-0 same-edge completion (UART/CLINT).
-                            if (barrier_idx == 2'd3) begin
-                                core_soft_rst   <= 1'b1;
-                                periph_soft_rst <= 1'b1;
-                                drain_ack_q     <= 1'b1;
-                                flush_cnt       <= 2'd0;
-                                status_halt_q   <= 1'b0;
-                                status_reason_q <= 3'b000;
-                                status_pc_q     <= 64'b0;
-                                shim_state      <= C_HOLD_RESET;
+                            if (barrier_idx == 3'd4) begin
+                                drain_force_q    <= 1'b0;
+                                seam_drain_req_q <= 1'b1;
+                                shim_state       <= C_DDR_DRAIN_SEAM;
                             end else begin
-                                barrier_idx <= barrier_idx + 2'd1;
+                                barrier_idx <= barrier_idx + 3'd1;
                                 shim_state  <= C_BARRIER_ISSUE;
                             end
                         end else begin
@@ -330,7 +634,146 @@ module ingrid_spade_core_wrapper (
 
                 C_BARRIER_WAIT: begin
                     if (avm_readdatavalid) begin
-                        if (barrier_idx == 2'd3) begin
+                        if (barrier_idx == 3'd4) begin
+                            drain_force_q    <= 1'b0;
+                            seam_drain_req_q <= 1'b1;
+                            shim_state       <= C_DDR_DRAIN_SEAM;
+                        end else begin
+                            barrier_idx <= barrier_idx + 3'd1;
+                            shim_state  <= C_BARRIER_ISSUE;
+                        end
+                    end
+                end
+
+                // Shared Platform DDR Drain: (1) 4-phase seam.drain, (2) per-dirty-bank readbacks.
+                C_DDR_DRAIN_SEAM: begin
+                    seam_drain_req_q <= 1'b1;
+                    if (seam_drain_ack) begin
+                        seam_drain_req_q <= 1'b0;
+                        bank_todo_q      <= drain_force_q ? 8'hFF : dirty_bank_mask_q;
+                        shim_state       <= C_DDR_DRAIN_DROP;
+                    end
+                end
+
+                C_DDR_DRAIN_DROP: begin
+                    seam_drain_req_q <= 1'b0;
+                    if (!seam_drain_ack) begin
+                        if (bank_todo_q != 8'h00) begin
+                            drain_bank_idx_q  <= first_set_bank(bank_todo_q);
+                            ddr_wrapper_own_q <= 1'b1;
+                            shim_state        <= C_DDR_BANK_ISSUE;
+                        end else begin
+                            ddr_wrapper_own_q <= 1'b0;
+                            case (op_owner)
+                                OWNER_RESTART: begin
+                                    seam_inval_req_q <= 1'b1;
+                                    shim_state       <= C_INVAL_SEAM;
+                                end
+                                OWNER_MAINT: begin
+                                    maint_ack_q <= 1'b1;
+                                    shim_state  <= C_MAINT_ACK;
+                                end
+                                default: begin // OWNER_AUTO
+                                    if (restart_req_sync) begin
+                                        op_owner    <= OWNER_RESTART;
+                                        barrier_idx <= 3'd0;
+                                        shim_state  <= C_BARRIER_ISSUE;
+                                    end else begin
+                                        op_owner   <= OWNER_NONE;
+                                        bus_gated  <= 1'b0;
+                                        shim_state <= C_RUN;
+                                    end
+                                end
+                            endcase
+                        end
+                    end
+                end
+
+                C_DDR_BANK_ISSUE: begin
+                    ddr_wrapper_own_q <= 1'b1;
+                    if (!avm_ddr_waitrequest) begin
+                        if (avm_ddr_readdatavalid) begin
+                            bank_todo_q <= bank_todo_after;
+                            if (bank_todo_after != 8'h00) begin
+                                drain_bank_idx_q <= first_set_bank(bank_todo_after);
+                                shim_state       <= C_DDR_BANK_ISSUE;
+                            end else begin
+                                ddr_wrapper_own_q <= 1'b0;
+                                case (op_owner)
+                                    OWNER_RESTART: begin
+                                        seam_inval_req_q <= 1'b1;
+                                        shim_state       <= C_INVAL_SEAM;
+                                    end
+                                    OWNER_MAINT: begin
+                                        maint_ack_q <= 1'b1;
+                                        shim_state  <= C_MAINT_ACK;
+                                    end
+                                    default: begin // OWNER_AUTO
+                                        if (restart_req_sync) begin
+                                            op_owner    <= OWNER_RESTART;
+                                            barrier_idx <= 3'd0;
+                                            shim_state  <= C_BARRIER_ISSUE;
+                                        end else begin
+                                            op_owner   <= OWNER_NONE;
+                                            bus_gated  <= 1'b0;
+                                            shim_state <= C_RUN;
+                                        end
+                                    end
+                                endcase
+                            end
+                        end else begin
+                            shim_state <= C_DDR_BANK_WAIT;
+                        end
+                    end
+                end
+
+                C_DDR_BANK_WAIT: begin
+                    ddr_wrapper_own_q <= 1'b1;
+                    if (avm_ddr_readdatavalid) begin
+                        bank_todo_q <= bank_todo_after;
+                        if (bank_todo_after != 8'h00) begin
+                            drain_bank_idx_q <= first_set_bank(bank_todo_after);
+                            shim_state       <= C_DDR_BANK_ISSUE;
+                        end else begin
+                            ddr_wrapper_own_q <= 1'b0;
+                            case (op_owner)
+                                OWNER_RESTART: begin
+                                    seam_inval_req_q <= 1'b1;
+                                    shim_state       <= C_INVAL_SEAM;
+                                end
+                                OWNER_MAINT: begin
+                                    maint_ack_q <= 1'b1;
+                                    shim_state  <= C_MAINT_ACK;
+                                end
+                                default: begin // OWNER_AUTO
+                                    if (restart_req_sync) begin
+                                        op_owner    <= OWNER_RESTART;
+                                        barrier_idx <= 3'd0;
+                                        shim_state  <= C_BARRIER_ISSUE;
+                                    end else begin
+                                        op_owner   <= OWNER_NONE;
+                                        bus_gated  <= 1'b0;
+                                        shim_state <= C_RUN;
+                                    end
+                                end
+                            endcase
+                        end
+                    end
+                end
+
+                // Shared 4-phase cache-seam invalidate-all handshake.
+                C_INVAL_SEAM: begin
+                    seam_inval_req_q <= 1'b1;
+                    if (seam_inval_ack) begin
+                        seam_inval_req_q <= 1'b0;
+                        shim_state       <= C_INVAL_DROP;
+                    end
+                end
+
+                C_INVAL_DROP: begin
+                    seam_inval_req_q <= 1'b0;
+                    if (!seam_inval_ack) begin
+                        if (op_owner == OWNER_RESTART) begin
                             core_soft_rst   <= 1'b1;
                             periph_soft_rst <= 1'b1;
                             drain_ack_q     <= 1'b1;
@@ -340,8 +783,28 @@ module ingrid_spade_core_wrapper (
                             status_pc_q     <= 64'b0;
                             shim_state      <= C_HOLD_RESET;
                         end else begin
-                            barrier_idx <= barrier_idx + 2'd1;
+                            maint_ack_q <= 1'b1;
+                            shim_state  <= C_MAINT_ACK;
+                        end
+                    end
+                end
+
+                C_MAINT_ACK: begin
+                    maint_ack_q <= 1'b1;
+                    if ((!maint_is_inval && !maint_drain_req) ||
+                        (maint_is_inval && !maint_inval_req)) begin
+                        maint_ack_q <= 1'b0;
+                        if (restart_req_sync) begin
+                            op_owner    <= OWNER_RESTART;
+                            barrier_idx <= 3'd0;
                             shim_state  <= C_BARRIER_ISSUE;
+                        end else if (maint_from_held) begin
+                            op_owner   <= OWNER_NONE;
+                            shim_state <= C_HELD;
+                        end else begin
+                            op_owner   <= OWNER_NONE;
+                            bus_gated  <= 1'b0;
+                            shim_state <= C_RUN;
                         end
                     end
                 end
@@ -373,6 +836,7 @@ module ingrid_spade_core_wrapper (
                     if (!restart_req_sync && !reset_phase_sync) begin
                         drain_ack_q <= 1'b0;
                         reset_ack_q <= 1'b0;
+                        op_owner    <= OWNER_NONE;
                         if (release_sync) begin
                             core_soft_rst <= 1'b0;
                             bus_gated     <= 1'b0;
@@ -392,16 +856,29 @@ module ingrid_spade_core_wrapper (
         end
     end
 
-    assign halt             = status_halt_q;
-    assign halt_reason      = status_reason_q;
-    assign halt_pc          = status_pc_q;
-    assign core_released    = ~core_soft_rst;
-    assign drain_ack        = drain_ack_q;
-    assign reset_ack        = reset_ack_q;
-    assign drain_stage_gray = drain_stage_gray_q;
-    assign uart_soft_rst    = periph_soft_rst;
-    assign clint_soft_rst   = periph_soft_rst;
+    assign halt                = status_halt_q;
+    assign halt_reason         = status_reason_q;
+    assign halt_pc             = status_pc_q;
+    assign core_released       = ~core_soft_rst;
+    assign drain_ack           = drain_ack_q;
+    assign reset_ack           = reset_ack_q;
+    assign drain_stage_gray    = drain_stage_gray_q;
+    assign uart_soft_rst       = periph_soft_rst;
+    assign clint_soft_rst      = periph_soft_rst;
+    assign cache_ctrl_soft_rst = periph_soft_rst;
 
+    assign maint_ack           = maint_ack_q;
+    assign maint_busy          = (shim_state != C_HELD) && (shim_state != C_RUN);
+    assign maint_err_timeout   = 1'b0;
+    assign ddr_dirty           = |dirty_bank_mask_q;
+    assign dirty_bank_mask     = dirty_bank_mask_q;
+    assign err_protocol_pulse  = seam_err_protocol;
+    assign err_unmapped_pulse  = unmapped_cmd_accept;
+
+    // ------------------------------------------------------------------
+    // Spade RV64IM core + Spade unified cache seam (`src/cache_seam.spade`).
+    // `ingrid_cache_seam` receives ONLY hard `rst` — never warm-restart reset.
+    // ------------------------------------------------------------------
     ingrid_spade_core u_ingrid_spade_core (
         .clk               (clk),
         .rst               (core_rst),
@@ -411,16 +888,46 @@ module ingrid_spade_core_wrapper (
         .irq_software      (irq_software),
         .irq_timer         (irq_timer),
         .irq_external      (core_irq_external),
+        .mtime_value       (mtime_value),
+        .amo_allowed       (core_amo_allowed),
         .dbg_addr          (dbg_addr),
         .avm_address       (core_avm_address),
         .avm_read          (core_avm_read),
         .avm_write         (core_avm_write),
         .avm_writedata     (core_avm_writedata),
         .avm_byteenable    (core_avm_byteenable),
+        .amo_addr          (core_amo_addr),
         .halt              (core_halt),
         .halt_reason       (core_halt_reason),
         .halt_pc           (core_halt_pc),
         .dbg_value         (dbg_value)
+    );
+
+    ingrid_cache_seam u_ingrid_cache_seam (
+        .clk                (clk),
+        .rst                (rst),
+        .core_address       (core_avm_address[25:0]),
+        .core_read          (!bus_gated && is_ddr && core_avm_read),
+        .core_write         (!bus_gated && is_ddr && core_avm_write),
+        .core_writedata     (core_avm_writedata),
+        .core_byteenable    (core_avm_byteenable),
+        .core_waitrequest   (seam_core_waitrequest),
+        .core_readdata      (seam_core_readdata),
+        .core_readdatavalid (seam_core_readdatavalid),
+        .ddr_waitrequest    (seam_ddr_waitrequest_in),
+        .ddr_readdata       (seam_ddr_readdata_in),
+        .ddr_readdatavalid  (seam_ddr_readdatavalid_in),
+        .ddr_address        (seam_ddr_address),
+        .ddr_read           (seam_ddr_read),
+        .ddr_write          (seam_ddr_write),
+        .ddr_writedata      (seam_ddr_writedata),
+        .ddr_byteenable     (seam_ddr_byteenable),
+        .drain_req          (seam_drain_req_q),
+        .drain_ack          (seam_drain_ack),
+        .inval_req          (seam_inval_req_q),
+        .inval_ack          (seam_inval_ack),
+        .busy               (seam_busy),
+        .err_protocol       (seam_err_protocol)
     );
 endmodule
 

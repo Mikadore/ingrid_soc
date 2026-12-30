@@ -2,7 +2,9 @@ use ingrid_spade::common::MemoryOp;
 use ingrid_spade::avalon_mm::{AvalonMasterMM, read_accepted, write_accepted, require_avalon_width};
 use std::rv::Rv;
 
-// MVP: a 64-bit, byte-addressed Avalon master; waitrequestAllowance=0.
+// 64-bit, byte-addressed Avalon master; waitrequestAllowance=0.
+// Supports 2-byte aligned instruction fetches (IALIGN=16 for RV64C) and
+// naturally aligned 1/2/4/8-byte data reads and writes.
 pub struct FetchRequest<#uint AWIDTH> { address: uint<AWIDTH> }
 pub struct DataRequest<#uint DWIDTH, #uint AWIDTH> {
     address: uint<AWIDTH>,
@@ -10,6 +12,10 @@ pub struct DataRequest<#uint DWIDTH, #uint AWIDTH> {
     access_type: MemoryOp,
 }
 
+// For even offsets 0/2/4 inside an 8-byte Avalon word, `instruction` returns
+// the full 32 bits starting at `address` ({half1, half0}). For offset 6, it
+// returns {16'b0, half0}; the core issues a second fetch at address+2 (offset
+// 0) only when half0[1:0] == 2'b11 and pc+2 passes range+PMP checks.
 pub struct FetchResponse { instruction: uint<32>, fault: bool }
 pub struct DataResponse { data: uint<64>, fault: bool }
 
@@ -95,12 +101,17 @@ pub entity ingrid_spade_memory(
         Some(BusRequest::Data(req)) => (req.address, req.access_type, req.write_data, false),
         None => (0u32, MemoryOp::None, 0u64, false),
     };
-    // Instructions are 4 bytes even though the Avalon word is 8 bytes.
-    let width = if fetching { 4u4 } else { size(op) };
-    let valid_request = aligned(address, width);
-    let store = !fetching && is_store(op);
-    // The low three address bits choose a byte lane within the 64-bit word.
+    // Low three address bits select the byte lane within the 64-bit word.
     let offset: uint<3> = trunc(address);
+    // Fetches require 2-byte alignment (RV64C IALIGN=16); at offset 6 only 2
+    // bytes remain in the 8-byte word (core handles Beat 2 at pc+2 if needed).
+    let width = if fetching {
+        if offset == 6u3 { 2u4 } else { 4u4 }
+    } else {
+        size(op)
+    };
+    let valid_request = if fetching { (address & 1u32) == 0u32 } else { aligned(address, width) };
+    let store = !fetching && is_store(op);
     // Multiplying the byte offset by eight gives the bit shift for data.
     let shift: uint<6> = concat(offset, 0u3);
     // Start with one enabled bit per byte, then shift it to the selected lanes.
@@ -123,7 +134,7 @@ pub entity ingrid_spade_memory(
     // Fault locally, acknowledge an accepted store, or deliver a read result.
     let completion = (issuing && !valid_request && !rst) || (issue_accepted && store) || read_arrived;
     let fault = !valid_request;
-    // A valid instruction offset is 0 or 4, selecting the low or high half.
+    // Offsets 0/2/4 extract 32 bits ({half1, half0}); offset 6 extracts {16'b0, half0}.
     let instr_word: uint<32> = trunc(avm.readdata >> zext(shift));
     let response_data = if read_arrived && !fetching { load_result(avm.readdata, offset, op) } else { 0u64 };
     let (fetch_ready, fetch_ready_inv) = port();

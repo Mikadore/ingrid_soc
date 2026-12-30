@@ -106,8 +106,10 @@ class TestFilesetsAgainstRealRepo:
         expected = (
             "build/spade.sv",
             "build/generated/ingrid_bringup_map_pkg.sv",
+            "build/generated/ingrid_cache_ctrl_map_pkg.sv",
             "platform/ghrd/ip/ingrid_spade_core/ingrid_spade_core_wrapper.sv",
             "platform/ghrd/ip/ingrid_bringup/ingrid_bringup.sv",
+            "platform/ghrd/ip/ingrid_cache_ctrl/ingrid_cache_ctrl.sv",
             "build/generated/ingrid_mbox_map_pkg.sv",
             "platform/ghrd/ip/ingrid_mailbox/ingrid_mailbox.sv",
             "build/generated/ingrid_uart_map_pkg.sv",
@@ -163,6 +165,7 @@ class TestFilesetsAgainstRealRepo:
             "build/sw/bootloader/bootloader.bin",
             "build/sw/payload/payload.bin",
             "build/sw/uart-payload/uart-payload.bin",
+            "build/sw/ddr-proof/ddr-proof.bin",
             "build/kernel/kernel.bin",
         )
 

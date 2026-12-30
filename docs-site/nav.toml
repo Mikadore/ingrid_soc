@@ -36,6 +36,10 @@ dest = "subsystems/rtl/reference-components.md"
 source = "platform/ghrd/ip/ingrid_mailbox/README.md"
 dest = "subsystems/platform-designer/mailbox-ip.md"
 
+[[external_pages]]
+source = "platform/ghrd/ip/ingrid_cache_ctrl/README.md"
+dest = "subsystems/platform-designer/cache-ctrl-ip.md"
+
 # Generated pages rendered from build.py during staging.
 [[generated_pages]]
 generator = "platform_map"
@@ -48,6 +52,7 @@ pages = [
     "getting-started/repo-layout.md",
     "getting-started/toolchain-setup.md",
     "getting-started/build-system.md",
+    "getting-started/ddr-acceptance-runbook.md",
 ]
 
 [[sections]]
@@ -74,6 +79,8 @@ pages = [
 caption = "Features"
 pages = [
     "features/hps-boot-handoff.md",
+    "features/s-mode-and-monitor.md",
+    "features/ddr3-and-cache-seam.md",
     "features/fabric-uart.md",
     "features/clint.md",
 ]
@@ -100,6 +107,7 @@ pages = [
     "subsystems/platform-designer/ghrd-baseline.md",
     "subsystems/platform-designer/hps-platform-baseline.md",
     "subsystems/platform-designer/mailbox-ip.md",
+    "subsystems/platform-designer/cache-ctrl-ip.md",
 ]
 
 [[sections]]
@@ -150,4 +158,5 @@ pages = [
     "history/bringup-log/28-hps-uart-board-evidence.md",
     "history/bringup-log/30-50mhz-single-source-clock-bringup.md",
     "history/bringup-log/31-hps-uio-irq-and-warm-restart-bringup.md",
+    "history/bringup-log/32-ddr3-smode-rv64imacsu-bringup.md",
 ]

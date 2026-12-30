@@ -63,6 +63,9 @@ SECTIONS
     __bss_end = .;
   }
   _bootloader_end = .;
+  /* Reserve the top 2 KiB [0x3800, 0x4000) exclusively for boot & M-monitor stack. */
+  ASSERT(_bootloader_end <= (INGRID_BOOT_END - 2048),
+         "Zig bootloader + M-monitor exceeds 14 KiB (must preserve 2 KiB M-stack)")
   ASSERT(_bootloader_end <= INGRID_BOOT_END,
          "Zig bootloader exceeds INGRID_BOOT_END")
   /DISCARD/ :

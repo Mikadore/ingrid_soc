@@ -10,6 +10,7 @@
 //      FRAME_ERROR, updating RESULT BRAM and printing each received byte/count
 //      and sticky error count over TX.
 
+const std = @import("std");
 const firmware = @import("firmware");
 const clint = firmware.clint;
 const evidence = firmware.evidence;
@@ -30,19 +31,22 @@ const result_rx_bytes_addr: u64 = platform.result.base + 0x18;
 
 const uart_base: u64 = platform.uart.base;
 
+const startup_asm = std.fmt.comptimePrint(
+    "li sp, {d}\n"
+        ++ "la t0, __bss_start\n"
+        ++ "la t1, __bss_end\n"
+        ++ "1:\n"
+        ++ "bgeu t0, t1, 2f\n"
+        ++ "sd zero, 0(t0)\n"
+        ++ "addi t0, t0, 8\n"
+        ++ "j 1b\n"
+        ++ "2:\n"
+        ++ "call probeMain",
+    .{@as(u64, platform.boot_stack_top)},
+);
+
 export fn _start() linksection(".text.entry") callconv(.naked) noreturn {
-    asm volatile (
-        \\la sp, _stack_top
-        \\la t0, __bss_start
-        \\la t1, __bss_end
-        \\1:
-        \\bgeu t0, t1, 2f
-        \\sd zero, 0(t0)
-        \\addi t0, t0, 8
-        \\j 1b
-        \\2:
-        \\call probeMain
-    );
+    asm volatile (startup_asm);
 }
 
 inline fn disableAllInterrupts() void {

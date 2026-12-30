@@ -28,6 +28,10 @@ pub inline fn write64(address: u64, value: u64) void {
     ptr64(address).* = value;
 }
 
+pub inline fn read32(address: u64) u32 {
+    return ptr32(address).*;
+}
+
 pub inline fn write32(address: u64, value: u32) void {
     ptr32(address).* = value;
 }

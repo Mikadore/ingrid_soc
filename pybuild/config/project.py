@@ -232,6 +232,9 @@ class ZigImageConfig:
     hex_max_bytes: int | None = None
     hex_pad_words: int | None = None
     emit_hex: bool = True
+    #: RISC-V code model passed per-module to `zig build-exe` when not
+    #: `"default"` (e.g. `"medium"` / medany for payloads linked at 0x8000_0000).
+    code_model: str = "default"
     # Legacy descriptive labels retained for existing docs/build-contract tests;
     # compilation policy is the Zig target/cpu/optimize fields above.
     march: str = ""
@@ -444,6 +447,7 @@ class LinuxFlowConfig:
     uboot_build_dir: PurePosixPath
     kernel_build_dir: PurePosixPath
     modules_dir: PurePosixPath  # staging
+    kernel_ddr_cache_patch: PurePosixPath = _P("image/kernel-de10-nano-ddr-cache.patch")
 
 
 @dataclass(frozen=True)
@@ -504,6 +508,8 @@ class ProjectConfig:
     kernel: ZigKernelConfig | None = None
     #: Optional minimal polled UART RX hardware probe payload.
     uart_rx_probe: ZigImageConfig | None = None
+    #: Optional >128 KiB DDR3 proof payload (verifies code/stack/data in DDR3).
+    ddr_proof: ZigImageConfig | None = None
     #: build-system policy records (pybuild.config.decisions); build.py
     #: passes them explicitly so the description dependency is visible.
     decisions: tuple[Decision, ...] = ALL_DECISIONS

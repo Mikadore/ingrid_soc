@@ -1,13 +1,15 @@
-//! Shared BRAM staging/handoff/result protocol (docs/19 §3, §6.5, §9).
-//! Mailbox coupling is intentionally absent: this module owns only BRAM
-//! image staging, readback verification, handoff records and result evidence.
+//! Shared 32 KiB BRAM protocol (handoff record, RESULT evidence, and IPC v2
+//! window). Payload image staging now lives in [`crate::protocol::ddr::Ddr`]
+//! (`0x8000_0000..0x83FF_FFFF`); BRAM remains uncached on-chip memory for the
+//! bootloader (`0x0000..0x3FFF`), handoff (`0x4000`), result (`0x4040`), and
+//! Tokio async IPC v2 (`0x5000..0x7FFF`).
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use crate::backend::{RealWaitClock, WaitClock};
 use crate::config::BoundaryConfig;
-use crate::error::{AccessError, BramError, HandoffWaitError, UioError};
+use crate::error::{AccessError, HandoffWaitError, UioError};
 use crate::ghrd::{GHRD_BRAM_ADDR, GHRD_BRAM_SIZE, GHRD_BRAM_UIO_NAME};
 use crate::linux::uio::{self, MappedMap};
 use crate::mapping::{find_map_by_index, plan_map, MapPlan};
@@ -19,7 +21,7 @@ use crate::protocol::mailbox::{
 
 pub const DEVICE_NAME: &str = GHRD_BRAM_UIO_NAME;
 pub const MAP_INDEX: usize = 0;
-pub const PAYLOAD_VERIFY_INTERVAL_MS: u64 = 1;
+pub const HANDOFF_POLL_INTERVAL_MS: u64 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Handoff {
@@ -91,7 +93,7 @@ impl Bram {
             device,
             map_index,
             page_size,
-            platform::RAM_SIZE,
+            platform::BRAM_SIZE,
         )?;
         let mmio = mapped.mmio();
         Ok(Self {
@@ -140,32 +142,11 @@ impl Bram {
         }
     }
 
-
-    /// Validates that [base, base + len) lies inside the payload region without
-    /// wrapping, before any device access. Matches bootloader accept rule for
-    /// a non-empty image (docs/19 §6.3).
-    pub fn validate_payload_range(base: u64, len: u64) -> Result<(), BramError> {
-        if len == 0 {
-            return Err(BramError::ImageEmpty);
-        }
-        if base < platform::PAYLOAD_BASE {
-            return Err(BramError::ImageOutOfPayloadRegion);
-        }
-        if base > platform::PAYLOAD_END {
-            return Err(BramError::ImageOutOfPayloadRegion);
-        }
-        let available = platform::PAYLOAD_END - base;
-        if len > available {
-            return Err(BramError::ImageOutOfPayloadRegion);
-        }
-        Ok(())
-    }
-
-    fn ram_offset(address: u64) -> Result<usize, AccessError> {
-        if address < platform::RAM_BASE || address > platform::RAM_END {
+    fn bram_offset(address: u64) -> Result<usize, AccessError> {
+        if address < platform::BRAM_BASE || address > platform::BRAM_END {
             return Err(AccessError::AccessOutOfBounds);
         }
-        usize::try_from(address - platform::RAM_BASE)
+        usize::try_from(address - platform::BRAM_BASE)
             .map_err(|_| AccessError::AccessOutOfBounds)
     }
 
@@ -176,88 +157,49 @@ impl Bram {
             .ok_or(AccessError::AccessOutOfBounds)
     }
 
-    /// Writes payload bytes at `base` and verifies the readback through the same
-    /// mapping. On mismatch returns `ImageVerifyMismatch(offset)` for the first
-    /// differing byte inside the image.
-    pub fn load_image(&self, bytes: &[u8], base: u64) -> Result<(), BramError> {
-        Self::validate_payload_range(base, bytes.len() as u64)?;
-        let offset = Self::ram_offset(base)?;
-        write_image_bytes(&self.mmio, offset, bytes)?;
-        verify_image_bytes(&self.mmio, offset, bytes)
-    }
-
-    /// Verifies an already staged image without writing.
-    pub fn verify_image(&self, bytes: &[u8], base: u64) -> Result<(), BramError> {
-        Self::validate_payload_range(base, bytes.len() as u64)?;
-        let offset = Self::ram_offset(base)?;
-        verify_image_bytes(&self.mmio, offset, bytes)
-    }
-
-    /// Reads `buf.len()` bytes at payload-relative offset, bounded by payload
-    /// region.
-    pub fn read_payload(&self, offset: u64, buf: &mut [u8]) -> Result<(), AccessError> {
-        let len = buf.len() as u64;
-        if offset > platform::PAYLOAD_SIZE || len > platform::PAYLOAD_SIZE - offset {
-            return Err(AccessError::AccessOutOfBounds);
-        }
-        let start = Self::ram_offset(platform::PAYLOAD_BASE + offset)?;
-        for i in 0..buf.len() {
-            buf[i] = self.mmio.read8(
-                start.checked_add(i).ok_or(AccessError::AccessOutOfBounds)?,
-            )?;
-        }
-        Ok(())
-    }
-
-    /// Reads a little-endian 64-bit value at payload-relative offset (4-byte
-    /// aligned) as two ordered 32-bit accesses.
-    pub fn peek64(&self, offset: u64) -> Result<u64, AccessError> {
-        if offset > platform::PAYLOAD_SIZE
-            || 8 > platform::PAYLOAD_SIZE - offset
-        {
-            return Err(AccessError::AccessOutOfBounds);
-        }
-        if offset % 4 != 0 {
-            return Err(AccessError::AccessMisaligned);
-        }
-        Ok(self.mmio.read64(
-            Self::ram_offset(platform::PAYLOAD_BASE + offset)?,
-        )?)
-    }
-
-    /// Reads the bootloader-to-HPS HANDOFF record. It is coherent only after a
-    /// magic+seq match; prefer `wait_handoff`.
+    /// Reads the bootloader-to-HPS HANDOFF record in BRAM (`0x4000`). It is
+    /// coherent only after a magic+seq match; prefer [`Self::wait_handoff`].
     pub fn handoff(&self) -> Result<Handoff, AccessError> {
-        let base = Self::ram_offset(platform::HANDOFF_BASE)?;
+        let base = Self::bram_offset(platform::HANDOFF_BASE)?;
         Ok(Handoff {
-            magic: self.mmio.read64(Self::add_offset(base, platform::HANDOFF_MAGIC_OFFSET)?)?,
-            seq: self.mmio.read64(Self::add_offset(base, platform::HANDOFF_SEQ_OFFSET)?)?,
-            state: self.mmio.read64(Self::add_offset(base, platform::HANDOFF_STATE_OFFSET)?)?,
-            reason: self.mmio.read64(Self::add_offset(base, platform::HANDOFF_REASON_OFFSET)?)?,
-            entry_pc: self.mmio.read64(
-                Self::add_offset(base, platform::HANDOFF_ENTRY_PC_OFFSET)?,
-            )?,
-            img_base: self.mmio.read64(
-                Self::add_offset(base, platform::HANDOFF_IMG_BASE_OFFSET)?,
-            )?,
-            img_len: self.mmio.read64(
-                Self::add_offset(base, platform::HANDOFF_IMG_LEN_OFFSET)?,
-            )?,
-            mailbox_base: self.mmio.read64(
-                Self::add_offset(base, platform::HANDOFF_MAILBOX_BASE_OFFSET)?,
-            )?,
+            magic: self
+                .mmio
+                .read64(Self::add_offset(base, platform::HANDOFF_MAGIC_OFFSET)?)?,
+            seq: self
+                .mmio
+                .read64(Self::add_offset(base, platform::HANDOFF_SEQ_OFFSET)?)?,
+            state: self
+                .mmio
+                .read64(Self::add_offset(base, platform::HANDOFF_STATE_OFFSET)?)?,
+            reason: self
+                .mmio
+                .read64(Self::add_offset(base, platform::HANDOFF_REASON_OFFSET)?)?,
+            entry_pc: self
+                .mmio
+                .read64(Self::add_offset(base, platform::HANDOFF_ENTRY_PC_OFFSET)?)?,
+            img_base: self
+                .mmio
+                .read64(Self::add_offset(base, platform::HANDOFF_IMG_BASE_OFFSET)?)?,
+            img_len: self
+                .mmio
+                .read64(Self::add_offset(base, platform::HANDOFF_IMG_LEN_OFFSET)?)?,
+            mailbox_base: self
+                .mmio
+                .read64(Self::add_offset(base, platform::HANDOFF_MAILBOX_BASE_OFFSET)?)?,
         })
     }
 
-    /// Polls the handoff record with a real deadline until magic and seq match.
-    /// At least one poll is always performed.
+    /// Polls the BRAM handoff record with a real deadline until magic and seq
+    /// match. At least one poll is always performed.
     pub fn wait_handoff(
         &self,
         seq: u64,
         timeout_ms: u64,
     ) -> Result<Handoff, HandoffWaitError> {
         let start_ns = self.clock.now_ns();
-        let budget_ns = self.clock.scale_timeout_ns(Duration::from_millis(timeout_ms));
+        let budget_ns = self
+            .clock
+            .scale_timeout_ns(Duration::from_millis(timeout_ms));
         let deadline_ns = start_ns.saturating_add(budget_ns);
         loop {
             let record = self.handoff().map_err(HandoffWaitError::Access)?;
@@ -268,82 +210,21 @@ impl Bram {
                 return Err(HandoffWaitError::Timeout);
             }
             self.clock
-                .sleep_poll(Duration::from_millis(PAYLOAD_VERIFY_INTERVAL_MS));
+                .sleep_poll(Duration::from_millis(HANDOFF_POLL_INTERVAL_MS));
         }
     }
 
-    /// Reads the example RESULT area convention. A magic mismatch means the
-    /// payload has not published evidence there.
+    /// Reads the RESULT evidence area in BRAM (`0x4040`). A magic mismatch
+    /// means the payload has not published evidence there yet.
     pub fn result_area(&self) -> Result<ResultArea, AccessError> {
-        let base = Self::ram_offset(platform::RESULT_BASE)?;
+        let base = Self::bram_offset(platform::RESULT_BASE)?;
         Ok(ResultArea {
-            magic: self.mmio.read64(
-                Self::add_offset(base, platform::RESULT_MAGIC_OFFSET)?,
-            )?,
-            counter: self.mmio.read64(
-                Self::add_offset(base, platform::RESULT_COUNTER_OFFSET)?,
-            )?,
+            magic: self
+                .mmio
+                .read64(Self::add_offset(base, platform::RESULT_MAGIC_OFFSET)?)?,
+            counter: self
+                .mmio
+                .read64(Self::add_offset(base, platform::RESULT_COUNTER_OFFSET)?)?,
         })
     }
-}
-
-fn write_image_bytes(mmio: &Mmio, offset: usize, bytes: &[u8]) -> Result<(), AccessError> {
-    let mut i = 0usize;
-    if mmio.validate_range(offset, bytes.len(), 4).is_ok() {
-        while i + 4 <= bytes.len() {
-            let word = u32::from_le_bytes([
-                bytes[i],
-                bytes[i + 1],
-                bytes[i + 2],
-                bytes[i + 3],
-            ]);
-            mmio.write32(offset + i, word)?;
-            i += 4;
-        }
-    }
-    // Tail bytes, or the whole image when it cannot be word-addressed. Byte
-    // enables keep every access inside the staged range.
-    while i < bytes.len() {
-        mmio.write8(offset + i, bytes[i])?;
-        i += 1;
-    }
-    Ok(())
-}
-
-fn verify_image_bytes(
-    mmio: &Mmio,
-    offset: usize,
-    bytes: &[u8],
-) -> Result<(), BramError> {
-    let mut i = 0usize;
-    if mmio.validate_range(offset, bytes.len(), 4).is_ok() {
-        while i + 4 <= bytes.len() {
-            let expected = u32::from_le_bytes([
-                bytes[i],
-                bytes[i + 1],
-                bytes[i + 2],
-                bytes[i + 3],
-            ]);
-            let actual = mmio.read32(offset + i)?;
-            if actual != expected {
-                // Locate the first differing byte for a precise diagnostic.
-                for j in 0..4 {
-                    let read_back = mmio.read8(offset + i + j)?;
-                    if read_back != bytes[i + j] {
-                        return Err(BramError::ImageVerifyMismatch((i + j) as u64));
-                    }
-                }
-                return Err(BramError::ImageVerifyMismatch(i as u64));
-            }
-            i += 4;
-        }
-    }
-    while i < bytes.len() {
-        let read_back = mmio.read8(offset + i)?;
-        if read_back != bytes[i] {
-            return Err(BramError::ImageVerifyMismatch(i as u64));
-        }
-        i += 1;
-    }
-    Ok(())
 }

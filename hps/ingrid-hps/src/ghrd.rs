@@ -26,9 +26,9 @@ pub const GHRD_L3_REMAP_ENABLED: u32 = 0x11;
 pub const GHRD_SYSID: u32 = 0x494e4752;
 pub const GHRD_LED_MASK: u32 = 0x7f;
 
-/// Reviewed GHRD onchip_memory2_0.s1 map behind mm_bridge_0.m0.
-pub const GHRD_BRAM_ADDR: u64 = 0xff220000;
-pub const GHRD_BRAM_SIZE: u64 = 0x20000;
+/// Reviewed GHRD onchip_memory2_0.s1 map behind mm_bridge_0.m0 (32 KiB).
+pub const GHRD_BRAM_ADDR: u64 = platform::BRAM_HPS_PHYS_BASE;
+pub const GHRD_BRAM_SIZE: u64 = platform::BRAM_SIZE;
 pub const GHRD_BRAM_END: u64 = GHRD_BRAM_ADDR + GHRD_BRAM_SIZE - 1;
 pub const GHRD_BRAM_UIO_NAME: &str = "ghrd-bram";
 
@@ -44,7 +44,7 @@ pub const DEFAULT_RESTART_POLL_TIMEOUT_MS: u64 = 2000;
 const RESTART_POLL_INTERVAL_MS: u64 = 1;
 
 /// Core-domain quiesce/drain/barrier stage reported by `ingrid_bringup`
-/// (`DRAIN_STAGE` / `FAULT_STAGE` / `LIVE_STAGE`, 3-bit Gray-coded across
+/// (`DRAIN_STAGE` / `FAULT_STAGE` / `LIVE_STAGE`, 4-bit Gray-coded across
 /// `core_pll -> clk_0`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DrainStage {
@@ -55,7 +55,11 @@ pub enum DrainStage {
     BarrierMbox,
     BarrierUart,
     BarrierClint,
+    BarrierCacheCtrl,
+    DrainDdr,
+    InvalCache,
     HoldReset,
+    Unknown(u8),
 }
 
 impl DrainStage {
@@ -68,7 +72,11 @@ impl DrainStage {
             platform::BRINGUP_DRAIN_STAGE_BARRIER_MBOX => DrainStage::BarrierMbox,
             platform::BRINGUP_DRAIN_STAGE_BARRIER_UART => DrainStage::BarrierUart,
             platform::BRINGUP_DRAIN_STAGE_BARRIER_CLINT => DrainStage::BarrierClint,
-            _ => DrainStage::HoldReset,
+            platform::BRINGUP_DRAIN_STAGE_BARRIER_CACHE_CTRL => DrainStage::BarrierCacheCtrl,
+            platform::BRINGUP_DRAIN_STAGE_DRAIN_DDR => DrainStage::DrainDdr,
+            platform::BRINGUP_DRAIN_STAGE_INVAL_CACHE => DrainStage::InvalCache,
+            platform::BRINGUP_DRAIN_STAGE_HOLD_RESET => DrainStage::HoldReset,
+            other => DrainStage::Unknown(other as u8),
         }
     }
 
@@ -81,7 +89,11 @@ impl DrainStage {
             DrainStage::BarrierMbox => platform::BRINGUP_DRAIN_STAGE_BARRIER_MBOX as u8,
             DrainStage::BarrierUart => platform::BRINGUP_DRAIN_STAGE_BARRIER_UART as u8,
             DrainStage::BarrierClint => platform::BRINGUP_DRAIN_STAGE_BARRIER_CLINT as u8,
+            DrainStage::BarrierCacheCtrl => platform::BRINGUP_DRAIN_STAGE_BARRIER_CACHE_CTRL as u8,
+            DrainStage::DrainDdr => platform::BRINGUP_DRAIN_STAGE_DRAIN_DDR as u8,
+            DrainStage::InvalCache => platform::BRINGUP_DRAIN_STAGE_INVAL_CACHE as u8,
             DrainStage::HoldReset => platform::BRINGUP_DRAIN_STAGE_HOLD_RESET as u8,
+            DrainStage::Unknown(code) => code,
         }
     }
 
@@ -94,7 +106,11 @@ impl DrainStage {
             DrainStage::BarrierMbox => "barrier_mbox",
             DrainStage::BarrierUart => "barrier_uart",
             DrainStage::BarrierClint => "barrier_clint",
+            DrainStage::BarrierCacheCtrl => "barrier_cache_ctrl",
+            DrainStage::DrainDdr => "drain_ddr",
+            DrainStage::InvalCache => "inval_cache",
             DrainStage::HoldReset => "hold_reset",
+            DrainStage::Unknown(_) => "unknown",
         }
     }
 }
@@ -404,7 +420,7 @@ impl<B: BringupBus> BringupControl<B> {
         }
         if clear_timeout && before.stall_active {
             return Err(GhrdError::RestartStalled {
-                live_stage: before.live_stage.code(),
+                live_stage: before.live_stage,
             });
         }
         let mut mask = 0u32;
@@ -448,7 +464,7 @@ impl<B: BringupBus> BringupControl<B> {
             }
             if rs_before.err_timeout {
                 return Err(GhrdError::RestartTimeout {
-                    fault_stage: rs_before.fault_stage.code(),
+                    fault_stage: rs_before.fault_stage,
                     stall_active: rs_before.stall_active,
                 });
             }
@@ -491,7 +507,7 @@ impl<B: BringupBus> BringupControl<B> {
                 err_timeout: before.err_timeout,
                 err_overlap: before.err_overlap,
                 stall_active: before.stall_active,
-                fault_stage: before.fault_stage.code(),
+                fault_stage: before.fault_stage,
             });
         }
         if let Some(cycles) = options.hw_timeout_cycles {
@@ -511,7 +527,7 @@ impl<B: BringupBus> BringupControl<B> {
             let st = self.restart_status()?;
             if st.err_timeout {
                 return Err(GhrdError::RestartTimeout {
-                    fault_stage: st.fault_stage.code(),
+                    fault_stage: st.fault_stage,
                     stall_active: st.stall_active,
                 });
             }
@@ -539,7 +555,7 @@ impl<B: BringupBus> BringupControl<B> {
                 return Err(GhrdError::RestartPollTimeout {
                     busy: st.busy,
                     stall_active: st.stall_active,
-                    live_stage: st.live_stage.code(),
+                    live_stage: st.live_stage,
                 });
             }
             self.clock

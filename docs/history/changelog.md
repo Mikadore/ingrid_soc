@@ -188,6 +188,49 @@ records**. For current behavior, always consult the living docs under
   cross-build verification, host unit tests (`72/72`), and full Rust Tokio ↔
   Zig kernel Verilator `ingrid_fabric_sim` E2E verification (`6/6` + `1/1`).
 
+### Phase 10 — 64 MiB DDR3 Main Memory, 50 MHz RV64IMACSU + `Zbb` + `Zicntr`, S-Mode (`satp=Bare`) & Unified Core Reboot (2026-12-30)
+- **Split 32 KiB BRAM + 64 MiB DDR3 main memory & Spade cache seam:**
+  Shrank `onchip_memory2_0` from 128 KiB to 32 KiB (`0x0000..0x3FFF`
+  bootloader/monitor, `0x4000..0x7FFF` shared handoff/result/`m2s_events`/IPC,
+  freeing **97 M10K blocks**), wired direct 256-bit `f2h_sdram0` DDR3
+  (`0x8000_0000..0x83FF_FFFF` ↔ HPS `0x3000_0000..0x33FF_FFFF`, Linux HighMem
+  `no-map` carveout + UIO `ingrid-ddr`), added unified `src/cache_seam.spade`
+  (`HAS_CACHE_STORAGE = 0` pass-through placeholder), dual-clock
+  `ingrid_cache_ctrl` (`0x20300` / LW `0x9000` / UIO `ingrid-cache`),
+  per-dirty-bank SDRAM ordering barriers, and 11-stage >128 KiB
+  `sw/ddr-proof/ddr-proof.zig` (`139,304 B`) covering full 64 MiB `A[25:5]`
+  aliasing, all 11 RV64I load/store ops, BRAM/DDR separation, and
+  `0x8400_0000` unmapped isolation (`ERR_UNMAPPED` + W1C recovery).
+- **RV64IMACSU + `Zbb` + `Zicntr`, S-mode (`satp=Bare`) & resident M-monitor:**
+  Added Supervisor mode (`satp=Bare`, `medeleg`/`mideleg`, `SRET`, `s*` CSRs,
+  8-entry pre-registered PMP), `Zicntr` (`cycle`/`time`/`instret` +
+  `mcounteren`/`scounteren`/`mcountinhibit`), RV64C (`Zca`, `src/decompress.spade`),
+  RV64 `Zbb` (`src/bitmanip.spade`), and single-hart RAM-only RV64A
+  (`Zaamo` + `Zalrsc`, MMIO faults). Upgraded `sw/bootloader/bootloader.zig`
+  into the resident M-mode monitor (`SBI` `ECALL`s, `m2s_events` `0x4800..0x4FFF`
+  forwarding `USB_TX_DATA` / `UART_RX` via `SSIP`, and `IPC_BASE` warm-restart
+  cleanup) and ported `kernel/` to S-mode `rv64imac_zbb` linked at
+  `0x8000_0000` (`-mcmodel=medium`, ~63.97 MiB DDR heap) with boot self-tests.
+- **Unified HPS-controlled core reset & DDR3 reboot:**
+  Added typed `DrainStage`, `InvalidBootRange` pre-reset validation,
+  `Mailbox::wait_ready[_with_mode]`, idempotent `IngridHps::core_reboot`, and
+  `ingrid-hps core reboot` (`--payload` staged and `--no-stage --img-len`
+  zero-DDR-write reuse), keeping the HPS DDR controller, `f2h_sdram0`, and
+  64 MiB DDR3 preserved across soft-core resets.
+- **50 MHz 4-corner PVT timing closure & live DE10-Nano bring-up (2026-12-30):**
+  Added 1-cycle `TrapEntry`, split 2-cycle `CsrCommit`, registered
+  `pc_plus_2_r`, pre-registered PMP NAPOT masks, parallel `regfile` read, and
+  FF-only `amo_compute` to close all 4 Cyclone V PVT corners at **50 MHz**
+  (`53.50 MHz`, `+1.308 ns` Slow 100 C setup slack, `0.000` TNS, `12,104 ALMs`
+  `29%`, `37 M10Ks` `7%`). Passed 100% of live DE10-Nano hardware acceptance
+  with zero JTAG intervention (`boot.scr` auto-config + `bridge enable 2`),
+  HighMem carveout + 4 UIOs, 11-stage `ddr-proof.bin`, S-mode `kernel.bin`
+  (`pc = 0x8000195a`) + `USB_TX_DATA` + IPC v2, repeated staged & `--no-stage`
+  `core reboot` preserving DDR canary `0xcafebabe12345678`, and full
+  post-reboot persistence
+  ([32-ddr3-smode-rv64imacsu-bringup](bringup-log/32-ddr3-smode-rv64imacsu-bringup.md),
+  [DE10-Nano DDR3 & S-Mode Acceptance Runbook](../getting-started/ddr-acceptance-runbook.md)).
+
 ---
 
 ## Legacy Document ID Lookup (`docs/01`–`docs/29`)

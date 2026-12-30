@@ -25,6 +25,22 @@ pub inline fn hasActive() bool {
     return (pending & enabled) != 0;
 }
 
+pub inline fn readStatus() u64 {
+    return mmio.read64(uart_base + @as(u64, platform.uart.status));
+}
+
+pub inline fn readIrqPending() u64 {
+    return mmio.read64(uart_base + @as(u64, platform.uart.irq_pending));
+}
+
+pub inline fn readByte() u8 {
+    return @truncate(mmio.read64(uart_base + @as(u64, platform.uart.data)));
+}
+
+pub inline fn clearErrors(mask: u64) void {
+    mmio.write64(uart_base + @as(u64, platform.uart.irq_clear), mask);
+}
+
 pub inline fn waitTxSpace() void {
     while ((mmio.read64(uart_base + @as(u64, platform.uart.status))
         & platform.uart.status_tx_space_mask) == 0)

@@ -1,17 +1,18 @@
-//! Explicit BRAM memory ownership, stack guard canary, and kernel heap
-//! (Milestone 2).
+//! Explicit split BRAM + DDR3 memory ownership, stack guard canary, and
+//! kernel heap.
 //!
-//! Enforces three invariants across Ingrid's 128 KiB dual-port shared BRAM:
-//!   1. Resident bootloader `[0x0000, 0x4000)` is validated as non-overlapping
-//!      and intentionally never exposed as a writable handle.
-//!   2. Shared HPS<->core regions (`handoff`, `result`, `ipc` in
+//! Enforces three invariants across Ingrid's split memory architecture:
+//!   1. Resident bootloader `[0x0000, 0x4000)` in 32 KiB shared BRAM is
+//!      validated as non-overlapping and never exposed as a writable handle.
+//!   2. Shared HPS<->core BRAM regions (`handoff`, `result`, `ipc` in
 //!      `[0x4000, 0x8000)`) are accessed strictly through explicit volatile
 //!      handles (`HandoffView`, `ResultWriter`, `SharedRegion`) so normal
 //!      Zig slices/heap allocations can never alias or reorder across dual-port
 //!      HPS accesses.
-//!   3. Kernel-private RAM `[0x8000, 0x20000)` is explicitly partitioned into
-//!      image, `FixedBufferAllocator`-backed `KernelHeap`, 64 B `StackGuard`,
-//!      and 8 KiB top-of-payload stack, handed out once by `init()`.
+//!   3. Kernel-private DDR3 main memory `[0x8000_0000, 0x8400_0000)` (64 MiB)
+//!      is explicitly partitioned into image, `FixedBufferAllocator`-backed
+//!      `KernelHeap`, 64 B `StackGuard`, and 8 KiB top-of-DDR stack, handed out
+//!      once by `init()`.
 
 const std = @import("std");
 const handoff_mod = @import("handoff.zig");
@@ -47,6 +48,7 @@ pub const Layout = struct {
     boot: Region,
     handoff: Region,
     result: Region,
+    m2s_events: Region,
     ipc: Region,
     image: Region,
     heap: Region,
@@ -57,7 +59,8 @@ pub const Layout = struct {
 pub const LayoutError = error{
     EmptyRegion,
     UnalignedRegion,
-    OutOfRam,
+    OutOfBram,
+    OutOfDdr,
     OutOfExpectedWindow,
     RegionOverlap,
     GuardTooSmall,
@@ -75,8 +78,11 @@ fn isAligned(value: u64, alignment: u64) bool {
     return (value & (alignment - 1)) == 0;
 }
 
-/// Pure layout validator (used both at boot and in host unit tests).
-pub fn validateLayout(layout: Layout, ram: Region) LayoutError!void {
+/// Pure split BRAM + DDR layout validator (used both at boot and in host unit tests).
+pub fn validateLayout(layout: Layout, bram: Region, ddr: Region) LayoutError!void {
+    if (bram.size == 0 or ddr.size == 0) return error.EmptyRegion;
+    if (bram.overlaps(ddr)) return error.RegionOverlap;
+
     const reserved = Region{
         .base = platform.reserved_base,
         .size = platform.reserved_size,
@@ -85,10 +91,24 @@ pub fn validateLayout(layout: Layout, ram: Region) LayoutError!void {
         .base = platform.payload_base,
         .size = platform.payload_size,
     };
-    const regions = [_]Region{
+    const bram_regions = [_]Region{
         layout.boot,
         layout.handoff,
         layout.result,
+        layout.m2s_events,
+        layout.ipc,
+    };
+    const ddr_regions = [_]Region{
+        layout.image,
+        layout.heap,
+        layout.stack_guard,
+        layout.stack,
+    };
+    const all_regions = [_]Region{
+        layout.boot,
+        layout.handoff,
+        layout.result,
+        layout.m2s_events,
         layout.ipc,
         layout.image,
         layout.heap,
@@ -96,14 +116,19 @@ pub fn validateLayout(layout: Layout, ram: Region) LayoutError!void {
         layout.stack,
     };
 
-    for (regions) |r| {
+    for (bram_regions) |r| {
         if (r.size == 0) return error.EmptyRegion;
-        if (!ram.containsRegion(r)) return error.OutOfRam;
+        if (!bram.containsRegion(r)) return error.OutOfBram;
+    }
+    for (ddr_regions) |r| {
+        if (r.size == 0) return error.EmptyRegion;
+        if (!ddr.containsRegion(r)) return error.OutOfDdr;
     }
 
-    // Window containment checks.
+    // Sub-window containment checks.
     if (!reserved.containsRegion(layout.handoff) or
         !reserved.containsRegion(layout.result) or
+        !reserved.containsRegion(layout.m2s_events) or
         !reserved.containsRegion(layout.ipc))
     {
         return error.OutOfExpectedWindow;
@@ -116,8 +141,8 @@ pub fn validateLayout(layout: Layout, ram: Region) LayoutError!void {
         return error.OutOfExpectedWindow;
     }
 
-    // Alignment invariants (8 B for shared BRAM windows; 16 B for heap/guard/stack).
-    for ([_]Region{ layout.boot, layout.handoff, layout.result, layout.ipc }) |r| {
+    // Alignment invariants (8 B for shared BRAM windows; 16 B for DDR heap/guard/stack).
+    for (bram_regions) |r| {
         if (!isAligned(r.base, 8) or !isAligned(r.size, 8)) return error.UnalignedRegion;
     }
     for ([_]Region{ layout.heap, layout.stack_guard, layout.stack }) |r| {
@@ -127,11 +152,11 @@ pub fn validateLayout(layout: Layout, ram: Region) LayoutError!void {
     if (layout.heap.size < min_heap_bytes) return error.HeapTooSmall;
     if (layout.stack_guard.end() != layout.stack.base) return error.OutOfExpectedWindow;
 
-    // Pairwise non-overlap across all 8 regions (including resident boot).
-    for (regions, 0..) |a, i| {
+    // Pairwise non-overlap across all 8 regions (BRAM + DDR).
+    for (all_regions, 0..) |a, i| {
         var j: usize = i + 1;
-        while (j < regions.len) : (j += 1) {
-            if (a.overlaps(regions[j])) return error.RegionOverlap;
+        while (j < all_regions.len) : (j += 1) {
+            if (a.overlaps(all_regions[j])) return error.RegionOverlap;
         }
     }
 }
@@ -200,6 +225,19 @@ pub const ResultWriter = struct {
 
     pub fn writeCounter(self: ResultWriter, counter: u64) void {
         mmio.write64(self.region.base + platform.result.counter_offset, counter);
+    }
+
+    pub fn writeDdrEvidence(
+        self: ResultWriter,
+        live_pc: u64,
+        live_sp: u64,
+        heap_base: u64,
+        heap_size: u64,
+    ) void {
+        mmio.write64(self.region.base + 0x20, live_pc);
+        mmio.write64(self.region.base + 0x28, live_sp);
+        mmio.write64(self.region.base + 0x30, heap_base);
+        mmio.write64(self.region.base + 0x38, heap_size);
     }
 };
 
@@ -327,6 +365,7 @@ pub const MemoryHandles = struct {
     layout: Layout,
     handoff: HandoffView,
     result: ResultWriter,
+    m2s_events: SharedRegion,
     ipc: SharedRegion,
     heap: KernelHeap,
     stack_guard: StackGuard,
@@ -360,6 +399,7 @@ pub fn liveLayout() Layout {
         .boot = .{ .base = platform.boot_base, .size = platform.boot_size },
         .handoff = .{ .base = platform.handoff.base, .size = platform.handoff.size },
         .result = .{ .base = platform.result.base, .size = platform.result.size },
+        .m2s_events = .{ .base = platform.m2s_events.base, .size = platform.m2s_events.size },
         .ipc = .{ .base = platform.ipc.base, .size = platform.ipc.size },
         .image = .{ .base = img_start, .size = img_end - img_start },
         .heap = .{ .base = heap_start, .size = heap_end - heap_start },
@@ -368,14 +408,16 @@ pub fn liveLayout() Layout {
     };
 }
 
-/// Initialize the kernel memory subsystem once at boot: validate all BRAM
-/// partitions, arm the 64 B stack guard canary, and return single-owner handles.
+/// Initialize the kernel memory subsystem once at boot: validate split BRAM
+/// and DDR partitions, arm the 64 B DDR stack guard canary, and return
+/// single-owner handles.
 pub fn init() LayoutError!MemoryHandles {
     if (initialized) return error.AlreadyInitialized;
 
-    const ram = Region{ .base = platform.ram_base, .size = platform.ram_size };
+    const bram = Region{ .base = platform.bram_base, .size = platform.bram_size };
+    const ddr = Region{ .base = platform.ddr_core_base, .size = platform.ddr_size };
     const layout = liveLayout();
-    try validateLayout(layout, ram);
+    try validateLayout(layout, bram, ddr);
 
     const guard_ptr: [*]volatile u64 = @ptrFromInt(layout.stack_guard.base);
     const guard_len: usize = @intCast(layout.stack_guard.size / @sizeOf(u64));
@@ -391,6 +433,7 @@ pub fn init() LayoutError!MemoryHandles {
         .layout = layout,
         .handoff = .{ .region = layout.handoff },
         .result = .{ .region = layout.result },
+        .m2s_events = .{ .region = layout.m2s_events },
         .ipc = .{ .region = layout.ipc },
         .heap = heap,
         .stack_guard = stack_guard,
@@ -402,56 +445,69 @@ pub fn init() LayoutError!MemoryHandles {
 // ---------------------------------------------------------------------------
 
 fn sampleValidLayout() Layout {
+    const img_size: u64 = 0x8000;
+    const guard_size: u64 = 64;
+    const stack_size: u64 = 8192;
+    const heap_base = platform.payload_base + img_size;
+    const guard_base = platform.payload_end - stack_size - guard_size;
     return .{
         .boot = .{ .base = platform.boot_base, .size = platform.boot_size },
         .handoff = .{ .base = platform.handoff.base, .size = platform.handoff.size },
         .result = .{ .base = platform.result.base, .size = platform.result.size },
+        .m2s_events = .{ .base = platform.m2s_events.base, .size = platform.m2s_events.size },
         .ipc = .{ .base = platform.ipc.base, .size = platform.ipc.size },
-        .image = .{ .base = platform.payload_base, .size = 0x1000 },
-        .heap = .{ .base = platform.payload_base + 0x1000, .size = 0x14FC0 },
-        .stack_guard = .{ .base = platform.payload_end - 8192 - 64, .size = 64 },
-        .stack = .{ .base = platform.payload_end - 8192, .size = 8192 },
+        .image = .{ .base = platform.payload_base, .size = img_size },
+        .heap = .{ .base = heap_base, .size = guard_base - heap_base },
+        .stack_guard = .{ .base = guard_base, .size = guard_size },
+        .stack = .{ .base = platform.payload_end - stack_size, .size = stack_size },
     };
 }
 
-test "validateLayout accepts canonical M2 BRAM layout" {
-    const ram = Region{ .base = platform.ram_base, .size = platform.ram_size };
-    try validateLayout(sampleValidLayout(), ram);
+test "validateLayout accepts canonical split BRAM + DDR layout" {
+    const bram = Region{ .base = platform.bram_base, .size = platform.bram_size };
+    const ddr = Region{ .base = platform.ddr_core_base, .size = platform.ddr_size };
+    try validateLayout(sampleValidLayout(), bram, ddr);
 }
 
-test "validateLayout rejects overlaps, alignment errors, and undersized regions" {
-    const ram = Region{ .base = platform.ram_base, .size = platform.ram_size };
+test "validateLayout rejects overlaps, cross-window placement, alignment, and undersized regions" {
+    const bram = Region{ .base = platform.bram_base, .size = platform.bram_size };
+    const ddr = Region{ .base = platform.ddr_core_base, .size = platform.ddr_size };
 
     // IPC overlapping result.
     var bad = sampleValidLayout();
     bad.ipc = .{ .base = platform.result.base + 0x20, .size = 0x1000 };
-    try std.testing.expectError(error.RegionOverlap, validateLayout(bad, ram));
+    try std.testing.expectError(error.RegionOverlap, validateLayout(bad, bram, ddr));
+
+    // IPC placed outside BRAM (in DDR).
+    bad = sampleValidLayout();
+    bad.ipc = .{ .base = platform.ddr_core_base + 0x1000, .size = 0x1000 };
+    try std.testing.expectError(error.OutOfBram, validateLayout(bad, bram, ddr));
 
     // Heap overlapping stack guard.
     bad = sampleValidLayout();
     bad.heap.size += 16;
-    try std.testing.expectError(error.RegionOverlap, validateLayout(bad, ram));
+    try std.testing.expectError(error.RegionOverlap, validateLayout(bad, bram, ddr));
 
     // Unaligned heap start.
     bad = sampleValidLayout();
     bad.heap.base += 8;
     bad.heap.size -= 8;
-    try std.testing.expectError(error.UnalignedRegion, validateLayout(bad, ram));
+    try std.testing.expectError(error.UnalignedRegion, validateLayout(bad, bram, ddr));
 
-    // Heap placed in bootloader window.
+    // Heap placed in BRAM bootloader window.
     bad = sampleValidLayout();
     bad.heap = .{ .base = platform.boot_base + 0x1000, .size = 0x2000 };
-    try std.testing.expectError(error.OutOfExpectedWindow, validateLayout(bad, ram));
+    try std.testing.expectError(error.OutOfDdr, validateLayout(bad, bram, ddr));
 
     // Guard smaller than 64 B.
     bad = sampleValidLayout();
     bad.stack_guard = .{ .base = bad.stack.base - 32, .size = 32 };
-    try std.testing.expectError(error.GuardTooSmall, validateLayout(bad, ram));
+    try std.testing.expectError(error.GuardTooSmall, validateLayout(bad, bram, ddr));
 
     // Heap smaller than 4 KiB.
     bad = sampleValidLayout();
     bad.heap.size = 2048;
-    try std.testing.expectError(error.HeapTooSmall, validateLayout(bad, ram));
+    try std.testing.expectError(error.HeapTooSmall, validateLayout(bad, bram, ddr));
 }
 
 test "StackGuard writes sentinel words and detects corruption" {

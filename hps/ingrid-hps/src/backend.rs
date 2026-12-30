@@ -12,8 +12,9 @@ use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::async_ipc::{AsyncIrqWaiter, LinuxAsyncIrqWaiter};
 use crate::config::BoundaryConfig;
-use crate::error::HpsError;
+use crate::error::{HpsError, UioError};
 use crate::ghrd::{
     BridgeEnableOutcome, BringupBus, GhrdHardware, LedReadback, GHRD_SYSID,
 };
@@ -23,6 +24,8 @@ use crate::linux::{fpga_manager, uio};
 use crate::linux::uio::UioIrq;
 use crate::mapping::UioDevice;
 use crate::protocol::bram::Bram;
+use crate::protocol::cache_ctrl::CacheCtrl;
+use crate::protocol::ddr::{Ddr, DdrSelector};
 use crate::protocol::mailbox::Mailbox;
 
 /// Monotonic time and wait primitive used by protocol poll loops, warm-restart
@@ -119,6 +122,13 @@ pub trait HardwareBackend: fmt::Debug + Send + Sync {
     /// Opens an interrupt event source for the named UIO device.
     fn open_irq(&self, device: &str) -> Result<Box<dyn IrqWaiter>, HpsError>;
 
+    /// Opens an async interrupt waiter for Tokio IPC v2 (must be called inside
+    /// a Tokio runtime context). Defaults to `IrqNotAvailable` for backends
+    /// without async IRQ support so callers can fall back to polling.
+    fn open_async_irq(&self, _device: &str) -> Result<Box<dyn AsyncIrqWaiter>, HpsError> {
+        Err(HpsError::Uio(UioError::IrqNotAvailable))
+    }
+
     /// Reads optional UIO interrupt metadata for the named device.
     fn uio_irq_info(&self, device: &str) -> Result<UioIrqInfo, HpsError>;
 
@@ -138,6 +148,13 @@ pub trait HardwareBackend: fmt::Debug + Send + Sync {
 
     /// Opens the shared BRAM region for the requested selector.
     fn open_bram(&self, selector: &BramSelector) -> Result<Bram, HpsError>;
+
+    /// Opens the 64 MiB DDR3 main-memory carveout (`ingrid-ddr` UIO or
+    /// `/dev/mem` `O_SYNC` fallback).
+    fn open_ddr(&self, selector: &DdrSelector) -> Result<Ddr, HpsError>;
+
+    /// Opens the `ingrid_cache_ctrl` control/status window (`ingrid-cache`).
+    fn open_cache_ctrl(&self, device: &str) -> Result<CacheCtrl, HpsError>;
 
     /// Opens the Ingrid mailbox register window.
     fn open_mailbox(&self, device: &str) -> Result<Mailbox, HpsError>;
@@ -244,6 +261,10 @@ impl HardwareBackend for LinuxBackend {
         Ok(Box::new(irq))
     }
 
+    fn open_async_irq(&self, device: &str) -> Result<Box<dyn AsyncIrqWaiter>, HpsError> {
+        Ok(Box::new(LinuxAsyncIrqWaiter::open(&self.config, device)?))
+    }
+
     fn uio_irq_info(&self, device: &str) -> Result<UioIrqInfo, HpsError> {
         let (found, dev_path) = self.uio_irq_target(device)?;
         let info = uio::irq_sysfs_info(&self.config.sysfs_root, &found)?;
@@ -294,6 +315,14 @@ impl HardwareBackend for LinuxBackend {
 
     fn open_bram(&self, selector: &BramSelector) -> Result<Bram, HpsError> {
         Bram::open(&self.config, &selector.device, selector.map_index).map_err(HpsError::Uio)
+    }
+
+    fn open_ddr(&self, selector: &DdrSelector) -> Result<Ddr, HpsError> {
+        Ddr::open(&self.config, selector).map_err(HpsError::Ddr)
+    }
+
+    fn open_cache_ctrl(&self, device: &str) -> Result<CacheCtrl, HpsError> {
+        CacheCtrl::open(&self.config, device).map_err(HpsError::CacheCtrl)
     }
 
     fn open_mailbox(&self, device: &str) -> Result<Mailbox, HpsError> {

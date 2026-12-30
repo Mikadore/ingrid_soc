@@ -509,6 +509,10 @@ class CoreBench:
         d.irq_software.value = 0
         d.irq_timer.value = 0
         d.irq_external.value = 0
+        if hasattr(d, "mtime_value"):
+            d.mtime_value.value = 0
+        if hasattr(d, "amo_allowed"):
+            d.amo_allowed.value = 1
         d.dbg_addr.value = 0
 
     def set_irqs(
@@ -549,10 +553,14 @@ class CoreBench:
         await _settle()
 
     def load_program(self, words: list[int], *, base: int = 0) -> None:
-        assert base % 4 == 0
+        assert base % 2 == 0
         for index, word in enumerate(words):
             for lane in range(4):
                 self.memory.bytes[base + 4 * index + lane] = (word >> (8 * lane)) & 0xFF
+
+    def load_bytes(self, data: bytes | bytearray, *, base: int = 0) -> None:
+        for offset, byte in enumerate(data):
+            self.memory.bytes[base + offset] = byte & 0xFF
 
     def seed_memory(self, data: dict[int, int]) -> None:
         self.memory.bytes.update(data)
@@ -575,10 +583,20 @@ class CoreBench:
         irq_software: int | None = None,
         irq_timer: int | None = None,
         irq_external: int | None = None,
+        mtime_value: int | None = None,
+        amo_allowed: int | None = None,
+        amo_allowed_fn=None,
     ) -> bool:
         """One clock cycle. Returns True once the mailbox write was accepted."""
         dut = self.dut
         self.set_irqs(software=irq_software, timer=irq_timer, external=irq_external)
+        if mtime_value is not None and hasattr(dut, "mtime_value"):
+            dut.mtime_value.value = mtime_value & MASK64
+        if amo_allowed_fn is not None and hasattr(dut, "amo_allowed") and hasattr(dut, "amo_addr"):
+            await _settle()
+            dut.amo_allowed.value = int(bool(amo_allowed_fn(int(dut.amo_addr.value))))
+        elif amo_allowed is not None and hasattr(dut, "amo_allowed"):
+            dut.amo_allowed.value = int(bool(amo_allowed))
         wait = self.stall.at(self.cycle)
         dut.avm_waitrequest.value = int(wait)
         response = self.pending is not None and self.pending[0] == self.cycle
@@ -708,9 +726,16 @@ class CoreBench:
             f"  registers={[f'x{i}={v:#x}' for i, v in enumerate(registers)]}"
         )
 
-    async def run_until_completion(self, max_cycles: int = 20000) -> CoreResult:
+    async def run_until_completion(
+        self,
+        max_cycles: int = 20000,
+        *,
+        mtime_fn=None,
+        amo_allowed_fn=None,
+    ) -> CoreResult:
         for _ in range(max_cycles):
-            if await self.step():
+            mt = mtime_fn(self.cycle) if mtime_fn is not None else None
+            if await self.step(mtime_value=mt, amo_allowed_fn=amo_allowed_fn):
                 break
         else:
             diag = await self._diagnostics()
@@ -730,18 +755,16 @@ async def run_core(
     max_cycles: int = 20000,
     seed_memory: dict[int, int] | None = None,
     extra_words: dict[int, int] | None = None,
+    program_bytes: bytes | None = None,
+    extra_bytes: dict[int, bytes] | None = None,
     completion_address: int = DEFAULT_MAILBOX,
     irq_software: int = 0,
     irq_timer: int = 0,
     irq_external: int = 0,
+    mtime_fn=None,
+    amo_allowed_fn=None,
 ) -> CoreResult:
-    """Reset the core, run a program until the mailbox write is accepted.
-
-    ``words`` are instruction words fetched from address 0. ``extra_words``
-    pre-loads instruction words at other addresses (handlers, far targets).
-    ``seed_memory`` pre-fills data bytes. IRQ inputs are held at the supplied
-    levels for the whole run (use a manual ``CoreBench`` for scheduled IRQs).
-    """
+    """Reset the core, run a program until the mailbox write is accepted."""
     bench = CoreBench(
         dut,
         stall=stall,
@@ -752,11 +775,21 @@ async def run_core(
     bench.set_irqs(
         software=irq_software, timer=irq_timer, external=irq_external
     )
-    bench.load_program(words)
+    if program_bytes is not None:
+        bench.load_bytes(program_bytes, base=0)
+    else:
+        bench.load_program(words)
     if seed_memory:
         bench.seed_memory(seed_memory)
     if extra_words:
         for address, word in extra_words.items():
-            assert address % 4 == 0
+            assert address % 2 == 0
             bench.load_program([word], base=address)
-    return await bench.run_until_completion(max_cycles=max_cycles)
+    if extra_bytes:
+        for address, chunk in extra_bytes.items():
+            bench.load_bytes(chunk, base=address)
+    return await bench.run_until_completion(
+        max_cycles=max_cycles,
+        mtime_fn=mtime_fn,
+        amo_allowed_fn=amo_allowed_fn,
+    )

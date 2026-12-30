@@ -33,7 +33,8 @@ module ingrid_bringup_core_sim (
     output logic        core_release,
     output logic        mbox_soft_rst,
     output logic        uart_soft_rst,
-    output logic        clint_soft_rst
+    output logic        clint_soft_rst,
+    output logic        cache_ctrl_soft_rst
 );
     logic        core_halt;
     logic [2:0]  core_halt_reason;
@@ -43,7 +44,18 @@ module ingrid_bringup_core_sim (
     logic        reset_phase_go;
     logic        drain_ack;
     logic        reset_ack;
-    logic [2:0]  drain_stage_gray;
+    logic [3:0]  drain_stage_gray;
+
+    logic        maint_drain_req;
+    logic        maint_drain_force;
+    logic        maint_inval_req;
+    logic        maint_ack;
+    logic        maint_busy;
+    logic        maint_err_timeout;
+    logic        ddr_dirty;
+    logic [7:0]  dirty_bank_mask;
+    logic        err_protocol_pulse;
+    logic        err_unmapped_pulse;
 
     assign status_halt = core_halt;
     assign status_reason = core_halt_reason;
@@ -51,35 +63,88 @@ module ingrid_bringup_core_sim (
     assign status_core_released = core_released;
 
     ingrid_spade_core_wrapper u_wrapper (
-        .clk               (clk40),
-        .rst               (base_reset),
-        .core_release      (core_release),
-        .restart_req       (restart_req),
-        .reset_phase_go    (reset_phase_go),
+        .clk                   (clk40),
+        .rst                   (base_reset),
+        .core_release          (core_release),
+        .restart_req           (restart_req),
+        .reset_phase_go        (reset_phase_go),
         // No peripheral interrupts in this bring-up-only top; the mailbox
         // and UART vector is exercised by the separate boot-slice simulation.
-        .irq_external      (2'b00),
-        .irq_software      (1'b0),
-        .irq_timer         (1'b0),
-        .avm_waitrequest   (avm_waitrequest),
-        .avm_readdata      (avm_readdata),
-        .avm_readdatavalid (avm_readdatavalid),
-        .avm_address       (avm_address),
-        .avm_read          (avm_read),
-        .avm_write         (avm_write),
-        .avm_writedata     (avm_writedata),
-        .avm_byteenable    (avm_byteenable),
-        .halt              (core_halt),
-        .halt_reason       (core_halt_reason),
-        .halt_pc           (core_halt_pc),
-        .core_released     (core_released),
-        .drain_ack         (drain_ack),
-        .reset_ack         (reset_ack),
-        .drain_stage_gray  (drain_stage_gray),
-        .uart_soft_rst     (uart_soft_rst),
-        .clint_soft_rst    (clint_soft_rst),
-        .dbg_addr          (5'b0),
-        .dbg_value         ()
+        .irq_external          (2'b00),
+        .irq_software          (1'b0),
+        .irq_timer             (1'b0),
+        .mtime_value           (64'd0),
+        .avm_waitrequest       (avm_waitrequest),
+        .avm_readdata          (avm_readdata),
+        .avm_readdatavalid     (avm_readdatavalid),
+        .avm_address           (avm_address),
+        .avm_read              (avm_read),
+        .avm_write             (avm_write),
+        .avm_writedata         (avm_writedata),
+        .avm_byteenable        (avm_byteenable),
+        .avm_ddr_waitrequest   (1'b0),
+        .avm_ddr_readdata      (256'b0),
+        .avm_ddr_readdatavalid (1'b0),
+        .avm_ddr_address       (),
+        .avm_ddr_burstcount    (),
+        .avm_ddr_read          (),
+        .avm_ddr_write         (),
+        .avm_ddr_writedata     (),
+        .avm_ddr_byteenable    (),
+        .halt                  (core_halt),
+        .halt_reason           (core_halt_reason),
+        .halt_pc               (core_halt_pc),
+        .core_released         (core_released),
+        .drain_ack             (drain_ack),
+        .reset_ack             (reset_ack),
+        .drain_stage_gray      (drain_stage_gray),
+        .uart_soft_rst         (uart_soft_rst),
+        .clint_soft_rst        (clint_soft_rst),
+        .cache_ctrl_soft_rst   (cache_ctrl_soft_rst),
+        .maint_drain_req       (maint_drain_req),
+        .maint_drain_force     (maint_drain_force),
+        .maint_inval_req       (maint_inval_req),
+        .maint_ack             (maint_ack),
+        .maint_busy            (maint_busy),
+        .maint_err_timeout     (maint_err_timeout),
+        .ddr_dirty             (ddr_dirty),
+        .dirty_bank_mask       (dirty_bank_mask),
+        .err_protocol_pulse    (err_protocol_pulse),
+        .err_unmapped_pulse    (err_unmapped_pulse),
+        .dbg_addr              (5'b0),
+        .dbg_value             ()
+    );
+
+    ingrid_cache_ctrl u_cache_ctrl (
+        .clk_core           (clk40),
+        .reset_core         (base_reset),
+        .soft_reset         (cache_ctrl_soft_rst),
+        .s0_address         (8'b0),
+        .s0_read            (1'b0),
+        .s0_write           (1'b0),
+        .s0_writedata       (64'b0),
+        .s0_byteenable      (8'b0),
+        .s0_readdata        (),
+        .s0_waitrequest     (),
+        .s0_readdatavalid   (),
+        .clk_hps            (clk50),
+        .reset_hps          (base_reset),
+        .s1_address         (8'b0),
+        .s1_read            (1'b0),
+        .s1_write           (1'b0),
+        .s1_writedata       (32'b0),
+        .s1_byteenable      (4'b0),
+        .s1_readdata        (),
+        .maint_drain_req    (maint_drain_req),
+        .maint_drain_force  (maint_drain_force),
+        .maint_inval_req    (maint_inval_req),
+        .maint_ack          (maint_ack),
+        .maint_busy         (maint_busy),
+        .maint_err_timeout  (maint_err_timeout),
+        .ddr_dirty          (ddr_dirty),
+        .dirty_bank_mask    (dirty_bank_mask),
+        .err_protocol_pulse (err_protocol_pulse),
+        .err_unmapped_pulse (err_unmapped_pulse)
     );
 
     ingrid_bringup u_bringup (

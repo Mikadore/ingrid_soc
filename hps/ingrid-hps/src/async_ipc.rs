@@ -35,11 +35,14 @@ use crate::config::BoundaryConfig;
 use crate::error::{IpcError, MailboxError, UioError};
 use crate::irq::IrqWaiter;
 use crate::linux::uio::{self, UioIrq};
+use crate::platform;
 use crate::protocol::ipc::{
     decode_u32, decode_u64, HostCallDone, IpcStatus, IpcTransport, KernelStats, MessageKind,
-    MAX_PAYLOAD_LEN, OP_ECHO, OP_EVT_BOOT_READY, OP_EVT_HEARTBEAT, OP_EVT_HOST_CALL_DONE,
-    OP_GET_STATS, OP_HOST_ECHO, OP_HOST_GET_TIME, OP_PING, OP_TEST_CALL_HPS,
+    UsbTxDoneEvent, MAX_PAYLOAD_LEN, OP_ECHO, OP_EVT_BOOT_READY, OP_EVT_HEARTBEAT,
+    OP_EVT_HOST_CALL_DONE, OP_EVT_USB_TX_DONE, OP_GET_STATS, OP_HOST_ECHO, OP_HOST_GET_TIME,
+    OP_PING, OP_TEST_CALL_HPS,
 };
+use crate::protocol::m2s::validate_usb_tx_bounds;
 use crate::sim::{SimBackend, SimClockConfig, SimClient, SimIrqWaiter, SimWaitClock};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -54,6 +57,40 @@ pub trait AsyncIrqWaiter: fmt::Debug + Send + Sync {
     /// event count. A bounded timeout expiry is reported as
     /// [`UioError::IrqTimeout`] so the driver can poll rings and retry.
     fn wait_irq(&self, timeout: Duration) -> BoxFuture<'_, Result<u32, UioError>>;
+}
+
+impl AsyncIrqWaiter for Box<dyn AsyncIrqWaiter> {
+    fn enable(&self) -> Result<(), UioError> {
+        (**self).enable()
+    }
+
+    fn disable(&self) -> Result<(), UioError> {
+        (**self).disable()
+    }
+
+    fn wait_irq(&self, timeout: Duration) -> BoxFuture<'_, Result<u32, UioError>> {
+        (**self).wait_irq(timeout)
+    }
+}
+
+/// Polling-only [`AsyncIrqWaiter`] fallback used when `/dev/uioN` has no
+/// interrupt line (`UIO_IRQ_NONE`); always reports `IrqNotAvailable` so the
+/// driver transitions cleanly to periodic polling.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct PollOnlyAsyncIrqWaiter;
+
+impl AsyncIrqWaiter for PollOnlyAsyncIrqWaiter {
+    fn enable(&self) -> Result<(), UioError> {
+        Err(UioError::IrqNotAvailable)
+    }
+
+    fn disable(&self) -> Result<(), UioError> {
+        Ok(())
+    }
+
+    fn wait_irq(&self, _timeout: Duration) -> BoxFuture<'_, Result<u32, UioError>> {
+        Box::pin(async { Err(UioError::IrqNotAvailable) })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -449,6 +486,10 @@ impl IpcEvent {
         self.opcode == OP_EVT_HOST_CALL_DONE
     }
 
+    pub fn is_usb_tx_done(&self) -> bool {
+        self.opcode == OP_EVT_USB_TX_DONE
+    }
+
     pub fn boot_ready_uptime(&self) -> Option<u64> {
         if self.opcode != OP_EVT_BOOT_READY {
             return None;
@@ -472,6 +513,24 @@ impl IpcEvent {
         }
         HostCallDone::decode(&self.payload)
     }
+
+    pub fn usb_tx_done(&self) -> Option<UsbTxDoneEvent> {
+        if self.opcode != OP_EVT_USB_TX_DONE {
+            return None;
+        }
+        UsbTxDoneEvent::decode(&self.payload)
+    }
+}
+
+/// Receipt returned once a `USB_TX_DATA` buffer write and `MBOX_CMD_EVENT`
+/// doorbell have been serialized and dispatched to the M-mode monitor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UsbTxSendReceipt {
+    pub mbox_seq: u32,
+    pub buf_offset: u64,
+    pub len: usize,
+    pub cookie: u64,
+    pub expected_checksum: u64,
 }
 
 /// Correlated reply to an HPS -> Kernel request.
@@ -528,9 +587,62 @@ enum Command {
         timeout: Option<Duration>,
         reply: oneshot::Sender<Result<IpcResponse, IpcError>>,
     },
+    SendMailboxEvent {
+        event_id: u32,
+        arg0: u64,
+        arg1: u64,
+        arg2: u64,
+        timeout: Option<Duration>,
+        reply: oneshot::Sender<Result<u32, IpcError>>,
+    },
+    SendUsbTxData {
+        buf_offset: u64,
+        data: Vec<u8>,
+        cookie: u64,
+        timeout: Option<Duration>,
+        reply: oneshot::Sender<Result<UsbTxSendReceipt, IpcError>>,
+    },
     Shutdown {
         reply: oneshot::Sender<()>,
     },
+}
+
+enum OutgoingMailboxEvent {
+    Raw {
+        event_id: u32,
+        arg0: u64,
+        arg1: u64,
+        arg2: u64,
+        deadline: Instant,
+        reply: oneshot::Sender<Result<u32, IpcError>>,
+    },
+    UsbTx {
+        buf_offset: u64,
+        data: Vec<u8>,
+        cookie: u64,
+        deadline: Instant,
+        reply: oneshot::Sender<Result<UsbTxSendReceipt, IpcError>>,
+    },
+}
+
+impl OutgoingMailboxEvent {
+    fn deadline(&self) -> Instant {
+        match self {
+            OutgoingMailboxEvent::Raw { deadline, .. }
+            | OutgoingMailboxEvent::UsbTx { deadline, .. } => *deadline,
+        }
+    }
+
+    fn fail(self, err: IpcError) {
+        match self {
+            OutgoingMailboxEvent::Raw { reply, .. } => {
+                let _ = reply.send(Err(err));
+            }
+            OutgoingMailboxEvent::UsbTx { reply, .. } => {
+                let _ = reply.send(Err(err));
+            }
+        }
+    }
 }
 
 struct PendingRequest {
@@ -608,6 +720,9 @@ struct Driver<W: AsyncIrqWaiter> {
     pending: HashMap<u32, PendingRequest>,
     outgoing_reqs: VecDeque<u32>,
     outgoing_resps: VecDeque<OutgoingResponse>,
+    outgoing_mbox_events: VecDeque<OutgoingMailboxEvent>,
+    need_ipc_wake: bool,
+    last_doorbell_cmd: u64,
     next_corr_id: u32,
     irq_unavailable: bool,
     notify_supported: bool,
@@ -654,6 +769,56 @@ impl<W: AsyncIrqWaiter> Driver<W> {
                 self.outgoing_reqs.push_back(corr_id);
                 false
             }
+            Command::SendMailboxEvent {
+                event_id,
+                arg0,
+                arg1,
+                arg2,
+                timeout,
+                reply,
+            } => {
+                if u64::from(event_id) > platform::MBOX_REQ_META_FLAGS_MASK {
+                    let _ = reply.send(Err(IpcError::Mailbox(MailboxError::FlagsOutOfRange)));
+                    return false;
+                }
+                let budget = timeout.unwrap_or(self.options.default_request_timeout);
+                let deadline = Instant::now() + budget;
+                self.outgoing_mbox_events.push_back(OutgoingMailboxEvent::Raw {
+                    event_id,
+                    arg0,
+                    arg1,
+                    arg2,
+                    deadline,
+                    reply,
+                });
+                false
+            }
+            Command::SendUsbTxData {
+                buf_offset,
+                data,
+                cookie,
+                timeout,
+                reply,
+            } => {
+                if !validate_usb_tx_bounds(buf_offset, data.len() as u64) {
+                    let _ = reply.send(Err(IpcError::InvalidUsbTxRange {
+                        buf_offset,
+                        len: data.len(),
+                        max: platform::M2S_USB_TX_BUF_SIZE as usize,
+                    }));
+                    return false;
+                }
+                let budget = timeout.unwrap_or(self.options.default_request_timeout);
+                let deadline = Instant::now() + budget;
+                self.outgoing_mbox_events.push_back(OutgoingMailboxEvent::UsbTx {
+                    buf_offset,
+                    data,
+                    cookie,
+                    deadline,
+                    reply,
+                });
+                false
+            }
             Command::Shutdown { reply } => {
                 let _ = reply.send(());
                 true
@@ -662,7 +827,16 @@ impl<W: AsyncIrqWaiter> Driver<W> {
     }
 
     fn earliest_deadline(&self) -> Option<Instant> {
-        self.pending.values().map(|entry| entry.deadline).min()
+        let req_min = self.pending.values().map(|entry| entry.deadline).min();
+        let ev_min = self
+            .outgoing_mbox_events
+            .iter()
+            .map(OutgoingMailboxEvent::deadline)
+            .min();
+        match (req_min, ev_min) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     fn expire_deadlines(&mut self, progressed: &mut bool) {
@@ -681,6 +855,16 @@ impl<W: AsyncIrqWaiter> Driver<W> {
                 *progressed = true;
             }
         }
+        let mut remaining = VecDeque::with_capacity(self.outgoing_mbox_events.len());
+        while let Some(ev) = self.outgoing_mbox_events.pop_front() {
+            if ev.deadline() <= now {
+                ev.fail(IpcError::Timeout);
+                *progressed = true;
+            } else {
+                remaining.push_back(ev);
+            }
+        }
+        self.outgoing_mbox_events = remaining;
     }
 
     fn poll_responses(&mut self, progressed: &mut bool) -> Result<bool, IpcError> {
@@ -844,6 +1028,89 @@ impl<W: AsyncIrqWaiter> Driver<W> {
         Ok(())
     }
 
+    fn flush_mailbox_events(&mut self, progressed: &mut bool) -> Result<bool, IpcError> {
+        if self.outgoing_mbox_events.is_empty() {
+            return Ok(false);
+        }
+        if self.transport.mailbox.irq_status()?.pending {
+            return Ok(false);
+        }
+        let front = self.outgoing_mbox_events.pop_front().unwrap();
+        match front {
+            OutgoingMailboxEvent::Raw {
+                event_id,
+                arg0,
+                arg1,
+                arg2,
+                reply,
+                ..
+            } => match self
+                .transport
+                .try_send_mailbox_event(event_id, arg0, arg1, arg2)
+            {
+                Ok(Some(mbox_seq)) => {
+                    let _ = reply.send(Ok(mbox_seq));
+                    *progressed = true;
+                    Ok(true)
+                }
+                Ok(None) => {
+                    // Race fallback: doorbell became pending; re-queue at front.
+                    let _ = reply.send(Err(IpcError::QueueFull));
+                    Ok(false)
+                }
+                Err(err) => {
+                    let _ = reply.send(Err(err));
+                    *progressed = true;
+                    Ok(false)
+                }
+            },
+            OutgoingMailboxEvent::UsbTx {
+                buf_offset,
+                data,
+                cookie,
+                reply,
+                ..
+            } => {
+                let m2s = self.transport.m2s_queue();
+                let expected_checksum = match m2s.write_usb_tx_buf(buf_offset, &data) {
+                    Ok(sum) => sum,
+                    Err(err) => {
+                        let _ = reply.send(Err(err));
+                        *progressed = true;
+                        return Ok(false);
+                    }
+                };
+                match self.transport.try_send_mailbox_event(
+                    u32::from(platform::M2S_EVENT_USB_TX_DATA),
+                    buf_offset,
+                    data.len() as u64,
+                    cookie,
+                ) {
+                    Ok(Some(mbox_seq)) => {
+                        let _ = reply.send(Ok(UsbTxSendReceipt {
+                            mbox_seq,
+                            buf_offset,
+                            len: data.len(),
+                            cookie,
+                            expected_checksum,
+                        }));
+                        *progressed = true;
+                        Ok(true)
+                    }
+                    Ok(None) => {
+                        let _ = reply.send(Err(IpcError::QueueFull));
+                        Ok(false)
+                    }
+                    Err(err) => {
+                        let _ = reply.send(Err(err));
+                        *progressed = true;
+                        Ok(false)
+                    }
+                }
+            }
+        }
+    }
+
     fn tick(&mut self) -> Result<bool, IpcError> {
         let mut progressed = false;
         // W1C HPS_NOTIFY *before* polling the shared-BRAM rings so any core
@@ -856,11 +1123,27 @@ impl<W: AsyncIrqWaiter> Driver<W> {
         self.expire_deadlines(&mut progressed);
         let has_sent_pending = self.pending.values().any(|entry| entry.sent);
         if pushed_to_core || (freed_rsp && has_sent_pending) {
-            // Coalesce wakes: `wake_core_if_idle` reads IRQ_STATUS.PENDING and
-            // only stages/rings CMD_IPC when the mailbox is idle. Also wake
-            // after freeing f2h_rsp slots if sent requests remain in flight so
-            // a core stalled on f2h_rsp backpressure drains promptly.
-            let _ = self.transport.wake_core_if_idle()?;
+            self.need_ipc_wake = true;
+        }
+        // Serialize the single hardware mailbox doorbell cleanly:
+        // dispatch one queued typed CMD_EVENT when idle, otherwise satisfy
+        // any coalesced CMD_IPC wake when idle (zero OVERRUN, true coalescing).
+        let sent_event = self.flush_mailbox_events(&mut progressed)?;
+        if sent_event {
+            self.last_doorbell_cmd = platform::MBOX_CMD_EVENT;
+        } else if self.need_ipc_wake {
+            let pending = self.transport.mailbox.irq_status()?.pending;
+            if !pending {
+                if self.transport.wake_core_if_idle()? {
+                    self.last_doorbell_cmd = platform::MBOX_CMD_IPC;
+                    self.need_ipc_wake = false;
+                    progressed = true;
+                }
+            } else if self.last_doorbell_cmd == platform::MBOX_CMD_IPC {
+                // An in-flight CMD_IPC doorbell is already pending in hardware
+                // and will wake the core for all slots already published.
+                self.need_ipc_wake = false;
+            }
         }
         Ok(progressed)
     }
@@ -870,6 +1153,9 @@ impl<W: AsyncIrqWaiter> Driver<W> {
             if let Some(reply) = entry.reply {
                 let _ = reply.send(Err(IpcError::DriverStopped));
             }
+        }
+        while let Some(ev) = self.outgoing_mbox_events.pop_front() {
+            ev.fail(IpcError::DriverStopped);
         }
     }
 
@@ -917,10 +1203,17 @@ impl<W: AsyncIrqWaiter> Driver<W> {
 
             let next_deadline = self.earliest_deadline();
             let irq_enabled = !self.irq_unavailable;
+            let doorbell_retry_needed =
+                !self.outgoing_mbox_events.is_empty() || self.need_ipc_wake;
+            let irq_slice = if doorbell_retry_needed {
+                self.options.irq_wait_slice.min(self.options.poll_interval)
+            } else {
+                self.options.irq_wait_slice
+            };
             let wake = wait_for_wake(
                 &mut command_rx,
                 &self.waiter,
-                self.options.irq_wait_slice,
+                irq_slice,
                 irq_enabled,
                 next_deadline,
                 self.options.poll_interval,
@@ -1020,6 +1313,59 @@ impl AsyncIpcClient {
             )
         })
     }
+
+    /// Serializes and sends a raw typed `MBOX_CMD_EVENT` doorbell through the
+    /// single-owner IPC driver (waits for `IRQ_STATUS.PENDING == 0` so it
+    /// never collides with `CMD_IPC` wakeups or causes `OVERRUN`).
+    ///
+    /// Does not filter `event_id` beyond the 24-bit wire width so negative
+    /// tests can exercise M-mode monitor `malformed_count` rejection.
+    pub async fn send_mailbox_event(
+        &self,
+        event_id: u32,
+        arg0: u64,
+        arg1: u64,
+        arg2: u64,
+        timeout: Option<Duration>,
+    ) -> Result<u32, IpcError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.command_tx
+            .send(Command::SendMailboxEvent {
+                event_id,
+                arg0,
+                arg1,
+                arg2,
+                timeout,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| IpcError::DriverStopped)?;
+        reply_rx.await.map_err(|_| IpcError::DriverStopped)?
+    }
+
+    /// Stages `data` into uncached BRAM `USB_TX_BUF` at `buf_offset` (verified
+    /// byte-for-byte inside the single-owner driver) and rings a serialized
+    /// `MBOX_CMD_EVENT(M2S_EVENT_USB_TX_DATA)` doorbell with `cookie`.
+    pub async fn send_usb_tx_data(
+        &self,
+        buf_offset: u64,
+        data: &[u8],
+        cookie: u64,
+        timeout: Option<Duration>,
+    ) -> Result<UsbTxSendReceipt, IpcError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.command_tx
+            .send(Command::SendUsbTxData {
+                buf_offset,
+                data: data.to_vec(),
+                cookie,
+                timeout,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| IpcError::DriverStopped)?;
+        reply_rx.await.map_err(|_| IpcError::DriverStopped)?
+    }
 }
 
 /// Handle to a spawned IPC driver task and its inbound event receiver.
@@ -1107,6 +1453,9 @@ where
         pending: HashMap::new(),
         outgoing_reqs: VecDeque::new(),
         outgoing_resps: VecDeque::new(),
+        outgoing_mbox_events: VecDeque::new(),
+        need_ipc_wake: false,
+        last_doorbell_cmd: 0,
         next_corr_id: 1,
         irq_unavailable: false,
         notify_supported: true,
@@ -1770,6 +2119,100 @@ mod tests {
                 Err(UioError::IrqTimeout)
             ));
             waiter.disable().unwrap();
+        });
+    }
+
+    #[test]
+    fn driver_serializes_usb_tx_data_events_and_ipc_wakes_without_overrun() {
+        block_on(async {
+            let mut h = Harness::spawn(test_options());
+            let client = h.ipc.client();
+
+            // Enqueue a USB_TX_DATA event and a concurrent PING request; the
+            // single-owner driver must serialize the single hardware doorbell
+            // with zero OVERRUN and deliver both.
+            let payload = b"serialized-usb-tx-payload";
+            let expected_sum = crate::protocol::m2s::fnv1a_64(payload);
+            let usb_client = client.clone();
+            let usb_task = tokio::spawn(async move {
+                usb_client
+                    .send_usb_tx_data(16, payload, 0xCAFE_1234, Some(Duration::from_secs(1)))
+                    .await
+            });
+            let ping_client = client.clone();
+            let ping_task = tokio::spawn(async move { ping_client.ping().await });
+
+            // First doorbell arrives: either CMD_EVENT or CMD_IPC depending on
+            // task scheduling; ACK it and expect the second without OVERRUN.
+            let first = h.wait_doorbell().await;
+            assert!(!h.mailbox.overrun());
+            let second = h.wait_doorbell().await;
+            assert!(!h.mailbox.overrun());
+            let cmds = [first.0, second.0];
+            assert!(
+                cmds.contains(&platform::MBOX_CMD_EVENT)
+                    && cmds.contains(&platform::MBOX_CMD_IPC),
+                "expected both CMD_EVENT and CMD_IPC doorbells, got {cmds:?}"
+            );
+
+            let receipt = tokio::time::timeout(Duration::from_secs(1), usb_task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(receipt.buf_offset, 16);
+            assert_eq!(receipt.len, payload.len());
+            assert_eq!(receipt.cookie, 0xCAFE_1234);
+            assert_eq!(receipt.expected_checksum, expected_sum);
+
+            // Verify USB_TX_BUF bytes in shared BRAM match staged payload.
+            let m2s = crate::protocol::m2s::M2sEventQueue::new(h.mem.mmio());
+            assert_eq!(m2s.read_usb_tx_buf(16, payload.len()).unwrap(), payload);
+
+            // Complete PING reply and inject OP_EVT_USB_TX_DONE event.
+            let ping_req = h.take_hps_push(H2F_REQ_OFFSET, 0).await;
+            h.inject_rsp(
+                0,
+                1,
+                ping_req.corr_id,
+                OP_PING,
+                STATUS_OK,
+                &999u64.to_le_bytes(),
+            );
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(1), ping_task)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap(),
+                999
+            );
+
+            let mut done_wire = Vec::with_capacity(32);
+            done_wire.extend_from_slice(&7u32.to_le_bytes());
+            done_wire.extend_from_slice(&receipt.mbox_seq.to_le_bytes());
+            done_wire.extend_from_slice(&0xCAFE_1234u64.to_le_bytes());
+            done_wire.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+            done_wire.extend_from_slice(&expected_sum.to_le_bytes());
+            h.inject_event(0, 1, OP_EVT_USB_TX_DONE, &done_wire);
+
+            let evt = tokio::time::timeout(Duration::from_secs(1), h.ipc.next_event())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(evt.is_usb_tx_done());
+            assert_eq!(
+                evt.usb_tx_done(),
+                Some(UsbTxDoneEvent {
+                    event_seq: 7,
+                    mbox_seq: receipt.mbox_seq,
+                    transfer_cookie: 0xCAFE_1234,
+                    len: payload.len() as u64,
+                    checksum: expected_sum,
+                })
+            );
+            assert!(!h.mailbox.overrun());
+            h.ipc.shutdown().await;
         });
     }
 }

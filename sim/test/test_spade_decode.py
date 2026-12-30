@@ -74,6 +74,8 @@ def _ports(dut) -> dict[str, int]:
         "mul_op": int(dut.mul_op.value),
         "div_op": int(dut.div_op.value),
         "csr_address": int(dut.csr_address.value),
+        "bitmanip_op": int(dut.bitmanip_op.value) if hasattr(dut, "bitmanip_op") else 0,
+        "atomic_op": int(dut.atomic_op.value) if hasattr(dut, "atomic_op") else 0,
     }
 
 
@@ -255,6 +257,7 @@ async def reference_encodings_are_canonical(dut):
         ("ecall", {}, 0x00000073),
         ("ebreak", {}, 0x00100073),
         ("mret", {}, 0x30200073),
+        ("sret", {}, 0x10200073),
         ("jal", {"rd": 0, "imm": 0}, 0x0000006F),
         ("beq", {"rs1": 0, "rs2": 0, "imm": 8}, 0x00000463),
         ("beq", {"rs1": 1, "rs2": 2, "imm": -4}, 0xFE208EE3),
@@ -415,6 +418,33 @@ async def wfi_decodes_as_system_wfi(dut):
 
 
 @cocotb.test()
+async def sret_decodes_as_system_sret_and_sfence_stays_illegal(dut):
+    """SRET (0x10200073) decodes to SystemOp::Sret (index 11); SFENCE.VMA stays illegal."""
+    raw = ref.SUPPORTED["sret"].encoding({})
+    assert raw == 0x10200073, f"reference sret word {raw:#010x}"
+    expected = {
+        "kind": ref.KIND["System"],
+        "uses_rs1": 0,
+        "uses_rs2": 0,
+        "writes_rd": 0,
+        "immediate": 0,
+        "memory_op": ref.MEMORY_OP["None"],
+        "branch_op": ref.BRANCH_OP["None"],
+        "system_op": 11,          # SystemOp::Sret, appended after Wfi (10)
+        "mul_op": ref.MUL_OP["None"],
+        "div_op": ref.DIV_OP["None"],
+        "csr_address": 0,
+    }
+    await _check(dut, "sret", raw, expected)
+    await _check(dut, "sret rs1!=0", raw | (1 << 15), _illegal_expected())
+    await _check(dut, "sret rd!=0", raw | (1 << 7), _illegal_expected())
+    await _check(dut, "sret imm12 changed", raw ^ (1 << 22), _illegal_expected())
+    # SFENCE.VMA remains Illegal (Bare-only S-mode, no MMU).
+    await _check(dut, "sfence.vma x0, x0", 0x12000073, _illegal_expected())
+    await _check(dut, "sfence.vma x1, x2", 0x12208073, _illegal_expected())
+
+
+@cocotb.test()
 async def unsupported_extensions_and_reserved_encodings_are_illegal(dut):
     """Reference-backed unimplemented extensions decode Illegal (project
     policy: whitelist decode; this is a project decision, not an ISA claim
@@ -443,8 +473,9 @@ async def unsupported_extensions_and_reserved_encodings_are_illegal(dut):
         await _check(dut, f"reserved M-like funct7 f3={funct3}", raw, neutral)
 
     # extension opcode families: any funct pattern is unsupported here
+    # (AMO 0b0101111 is now implemented for RV64A and tested explicitly below.)
     families = {
-        "AMO": 0b0101111, "FP-load": 0b0000111, "FP-store": 0b0100111,
+        "FP-load": 0b0000111, "FP-store": 0b0100111,
         "FP-op": 0b1010011, "custom-0": 0b0001011, "custom-1": 0b1010111,
         "48b-1": 0b1110111, "48b-2": 0b1111111, "80b": 0b1111011,
     }
@@ -510,3 +541,101 @@ async def x0_semantics_are_format_level(dut):
     # checked under addi.
     semantic = _base_semantic("addi") | {"rd": 6, "rs1": 7, "imm": 0}
     await _check_case(dut, "addi", semantic)
+
+
+@cocotb.test()
+async def zbb_and_rv64a_decode_and_reject_reserved(dut):
+    """Verify all 24 RV64 Zbb ops, all 22 RV64A ops, and rejection of RV32/reserved encodings."""
+    if not hasattr(dut, "bitmanip_op") or not hasattr(dut, "atomic_op"):
+        return  # archive_spade_sv_decode_dut predates Zbb/A
+    neutral = _illegal_expected() | {"bitmanip_op": 0, "atomic_op": 0}
+
+    # All 24 RV64 Zbb encodings: (name, raw_word, BitManipOp, uses_rs2, imm, alu_b)
+    zbb_cases = [
+        ("andn",   (0b0100000 << 25) | (3 << 20) | (2 << 15) | (0b111 << 12) | (1 << 7) | 0b0110011, "ANDN",  1, 0, "RS2"),
+        ("orn",    (0b0100000 << 25) | (3 << 20) | (2 << 15) | (0b110 << 12) | (1 << 7) | 0b0110011, "ORN",   1, 0, "RS2"),
+        ("xnor",   (0b0100000 << 25) | (3 << 20) | (2 << 15) | (0b100 << 12) | (1 << 7) | 0b0110011, "XNOR",  1, 0, "RS2"),
+        ("min",    (0b0000101 << 25) | (3 << 20) | (2 << 15) | (0b100 << 12) | (1 << 7) | 0b0110011, "MIN",   1, 0, "RS2"),
+        ("minu",   (0b0000101 << 25) | (3 << 20) | (2 << 15) | (0b101 << 12) | (1 << 7) | 0b0110011, "MINU",  1, 0, "RS2"),
+        ("max",    (0b0000101 << 25) | (3 << 20) | (2 << 15) | (0b110 << 12) | (1 << 7) | 0b0110011, "MAX",   1, 0, "RS2"),
+        ("maxu",   (0b0000101 << 25) | (3 << 20) | (2 << 15) | (0b111 << 12) | (1 << 7) | 0b0110011, "MAXU",  1, 0, "RS2"),
+        ("rol",    (0b0110000 << 25) | (3 << 20) | (2 << 15) | (0b001 << 12) | (1 << 7) | 0b0110011, "ROL",   1, 0, "RS2"),
+        ("ror",    (0b0110000 << 25) | (3 << 20) | (2 << 15) | (0b101 << 12) | (1 << 7) | 0b0110011, "ROR",   1, 0, "RS2"),
+        ("rolw",   (0b0110000 << 25) | (3 << 20) | (2 << 15) | (0b001 << 12) | (1 << 7) | 0b0111011, "ROLW",  1, 0, "RS2"),
+        ("rorw",   (0b0110000 << 25) | (3 << 20) | (2 << 15) | (0b101 << 12) | (1 << 7) | 0b0111011, "RORW",  1, 0, "RS2"),
+        ("zext.h", (0b0000100 << 25) | (0 << 20) | (2 << 15) | (0b100 << 12) | (1 << 7) | 0b0111011, "ZEXTH", 0, 0, "RS2"),
+        ("clz",    (0x600 << 20) | (2 << 15) | (0b001 << 12) | (1 << 7) | 0b0010011, "CLZ",   0, 0, "IMM"),
+        ("ctz",    (0x601 << 20) | (2 << 15) | (0b001 << 12) | (1 << 7) | 0b0010011, "CTZ",   0, 0, "IMM"),
+        ("cpop",   (0x602 << 20) | (2 << 15) | (0b001 << 12) | (1 << 7) | 0b0010011, "CPOP",  0, 0, "IMM"),
+        ("sext.b", (0x604 << 20) | (2 << 15) | (0b001 << 12) | (1 << 7) | 0b0010011, "SEXTB", 0, 0, "IMM"),
+        ("sext.h", (0x605 << 20) | (2 << 15) | (0b001 << 12) | (1 << 7) | 0b0010011, "SEXTH", 0, 0, "IMM"),
+        ("orc.b",  (0x287 << 20) | (2 << 15) | (0b101 << 12) | (1 << 7) | 0b0010011, "ORCB",  0, 0, "IMM"),
+        ("rev8",   (0x6B8 << 20) | (2 << 15) | (0b101 << 12) | (1 << 7) | 0b0010011, "REV8",  0, 0, "IMM"),
+        ("rori",   (0b011000 << 26) | (45 << 20) | (2 << 15) | (0b101 << 12) | (1 << 7) | 0b0010011, "RORI",  0, 45, "IMM"),
+        ("clzw",   (0x600 << 20) | (2 << 15) | (0b001 << 12) | (1 << 7) | 0b0011011, "CLZW",  0, 0, "IMM"),
+        ("ctzw",   (0x601 << 20) | (2 << 15) | (0b001 << 12) | (1 << 7) | 0b0011011, "CTZW",  0, 0, "IMM"),
+        ("cpopw",  (0x602 << 20) | (2 << 15) | (0b001 << 12) | (1 << 7) | 0b0011011, "CPOPW", 0, 0, "IMM"),
+        ("roriw",  (0b0110000 << 25) | (19 << 20) | (2 << 15) | (0b101 << 12) | (1 << 7) | 0b0011011, "RORIW", 0, 19, "IMM"),
+    ]
+    for name, raw, bop, u2, imm, alu_b in zbb_cases:
+        await _check(dut, name, raw, {
+            "kind": ref.KIND["BitManip"],
+            "bitmanip_op": ref.BITMANIP_OP[bop],
+            "atomic_op": 0,
+            "uses_rs1": 1,
+            "uses_rs2": u2,
+            "writes_rd": 1,
+            "immediate": imm,
+            "alu_b": ref.ALU_B[alu_b],
+        })
+
+    # Rejected RV32-only and Zba/Zbs encodings.
+    for label, bad_raw in (
+        ("rv32 zext.h on OP", (0b0000100 << 25) | (0 << 20) | (2 << 15) | (0b100 << 12) | (1 << 7) | 0b0110011),
+        ("rv64 zext.h rs2!=0", (0b0000100 << 25) | (1 << 20) | (2 << 15) | (0b100 << 12) | (1 << 7) | 0b0111011),
+        ("rv32 rev8 shamt=0x18", (0x698 << 20) | (2 << 15) | (0b101 << 12) | (1 << 7) | 0b0010011),
+        ("zba sh1add", (0b0010000 << 25) | (3 << 20) | (2 << 15) | (0b010 << 12) | (1 << 7) | 0b0110011),
+        ("zbs bset", (0b0010100 << 25) | (3 << 20) | (2 << 15) | (0b001 << 12) | (1 << 7) | 0b0110011),
+    ):
+        await _check(dut, label, bad_raw, neutral)
+
+    # All 22 RV64A ops across all 4 aq/rl combinations.
+    amo_funct5 = [
+        (0b00010, "Lr", True),
+        (0b00011, "Sc", False),
+        (0b00001, "AmoSwap", False),
+        (0b00000, "AmoAdd", False),
+        (0b00100, "AmoXor", False),
+        (0b01100, "AmoAnd", False),
+        (0b01000, "AmoOr", False),
+        (0b10000, "AmoMin", False),
+        (0b10100, "AmoMax", False),
+        (0b11000, "AmoMinu", False),
+        (0b11100, "AmoMaxu", False),
+    ]
+    for f5, prefix, is_lr in amo_funct5:
+        for f3, suffix in ((0b010, "W"), (0b011, "D")):
+            for aqrl in range(4):
+                rs2 = 0 if is_lr else 7
+                raw = (f5 << 27) | (aqrl << 25) | (rs2 << 20) | (6 << 15) | (f3 << 12) | (5 << 7) | 0b0101111
+                await _check(dut, f"{prefix}{suffix} aqrl={aqrl}", raw, {
+                    "kind": ref.KIND["Atomic"],
+                    "atomic_op": ref.ATOMIC_OP[f"{prefix}{suffix}"],
+                    "bitmanip_op": 0,
+                    "uses_rs1": 1,
+                    "uses_rs2": 0 if is_lr else 1,
+                    "writes_rd": 1,
+                    "immediate": 0,
+                    "rs1": 6,
+                    "rd": 5,
+                })
+    # Rejected RV64A encodings: LR with rs2!=0, unsupported funct3 (Zabha .B/.H), Zacas AMOCAS (f5=00101).
+    for label, bad_raw in (
+        ("lr.w rs2!=0", (0b00010 << 27) | (1 << 20) | (6 << 15) | (0b010 << 12) | (5 << 7) | 0b0101111),
+        ("lr.d rs2!=0", (0b00010 << 27) | (3 << 20) | (6 << 15) | (0b011 << 12) | (5 << 7) | 0b0101111),
+        ("zabha amoadd.b", (0b00000 << 27) | (7 << 20) | (6 << 15) | (0b000 << 12) | (5 << 7) | 0b0101111),
+        ("zabha amoadd.h", (0b00000 << 27) | (7 << 20) | (6 << 15) | (0b001 << 12) | (5 << 7) | 0b0101111),
+        ("zacas amocas.w", (0b00101 << 27) | (7 << 20) | (6 << 15) | (0b010 << 12) | (5 << 7) | 0b0101111),
+        ("amo f3=100", (0b00000 << 27) | (7 << 20) | (6 << 15) | (0b100 << 12) | (5 << 7) | 0b0101111),
+    ):
+        await _check(dut, label, bad_raw, neutral)

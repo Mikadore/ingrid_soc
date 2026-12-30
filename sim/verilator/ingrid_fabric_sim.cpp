@@ -1,11 +1,19 @@
 // Standalone Verilator C++20 harness for `ingrid_fabric_sim_top`.
 //
-// Models the HPS-facing side of the Ingrid FPGA fabric over a persistent
-// multi-connection Unix domain socket (`AF_UNIX`, `SOCK_STREAM`):
+// Models the HPS-facing side of the Ingrid FPGA fabric and the shared 64 MiB
+// DDR3 SDRAM carveout over a persistent multi-connection Unix domain socket
+// (`AF_UNIX`, `SOCK_STREAM`):
 //   - Dual-clock picosecond event scheduler (`clk_hps` at 50 MHz, `clk_core`
 //     at `--core-hz` with `--core-phase-ps` phase offset).
 //   - HPS Avalon-MM master helpers (`readLatency=1`, byte enables) for
-//     BRAM (`0x20000`), mailbox (`0x100`), and bring-up (`0x40`).
+//     32 KiB BRAM (`0x8000`), mailbox (`0x100`), bring-up (`0x40`), and
+//     `ingrid_cache_ctrl` (`0x100`).
+//   - Shared 64 MiB behavioral `DdrMemoryModel` (`0x3000_0000..0x33FF_FFFF`)
+//     servicing BOTH core-side 256-bit `avm_ddr_*` (strictly validating
+//     `0x0180_0000..0x019F_FFFF`, `burstcount == 1`, and Avalon command
+//     stability under configurable waitrequest stalls & latency-0/latency-N
+//     read responses) AND HPS-side `Space::Ddr` / `LoadDdr` / `ReadDdr`,
+//     persisted across warm core restart.
 //   - Linux `uio_pdrv_genirq` level-sensitive IRQ model (`IRQ_DISABLE_UNLAZY`
 //     mask-on-delivery, immediate trigger on unmask when `mailbox_hps_irq` is
 //     already high, toggleable `UIO_IRQ_NONE` simulation).
@@ -25,6 +33,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <charconv>
 #include <csignal>
@@ -73,6 +82,17 @@ constexpr std::uint64_t kDefaultMaxIrqWaitNs = 100000000ULL; // 100 ms sim time 
 constexpr std::uint64_t kMaxCoreHz = 500000000000ULL;
 constexpr std::uint32_t kMaxPayloadBytes = 16U * 1024U * 1024U;
 constexpr std::uint32_t kMaxUartPushBytes = 64U * 1024U;
+constexpr std::uint32_t kDefaultDdrWaitCycles = 0U;
+constexpr std::uint32_t kDefaultDdrReadLatency = 1U;
+constexpr std::uint32_t kMaxDdrWaitCycles = 1024U;
+constexpr std::uint32_t kMaxDdrReadLatency = 1024U;
+
+constexpr std::uint32_t kDdrLineBytes = 32U;
+constexpr std::uint32_t kDdrLineWords = 8U;
+constexpr std::uint32_t kDdrWordBase = INGRID_DDR_F2SDRAM_WORD_BASE;
+constexpr std::uint32_t kDdrWordCount =
+    static_cast<std::uint32_t>(INGRID_DDR_SIZE / static_cast<std::uint64_t>(kDdrLineBytes));
+constexpr std::uint32_t kDdrWordEnd = kDdrWordBase + kDdrWordCount;
 
 volatile std::sig_atomic_t g_stop_requested = 0;
 
@@ -179,10 +199,10 @@ struct FileCloser {
         err = fmt::format("failed to stat file {}: {}", path.string(), size_ec.message());
         return false;
     }
-    const auto ram_size = static_cast<std::uint64_t>(INGRID_RAM_SIZE);
-    if (file_bytes > ram_size) {
-        err = fmt::format("bootloader image exceeds BRAM size ({} > {}): {}", file_bytes, ram_size,
-                          path.string());
+    const auto bram_size = static_cast<std::uint64_t>(INGRID_BRAM_SIZE);
+    if (file_bytes > bram_size) {
+        err = fmt::format("bootloader image exceeds 32 KiB BRAM size ({} > {}): {}", file_bytes,
+                          bram_size, path.string());
         return false;
     }
 
@@ -201,19 +221,348 @@ struct FileCloser {
     return true;
 }
 
+// Shared 64 MiB behavioral DDR3 SDRAM model servicing both HPS-side IPC
+// (`Space::Ddr`, `LoadDdr`, `ReadDdr`) and core-side 256-bit `avm_ddr_*`
+// transactions (strictly verifying window bounds, burstcount == 1, and Avalon
+// command stability under configurable waitrequest stalls and read latency).
+class DdrMemoryModel {
+public:
+    using LineWords = std::array<std::uint32_t, kDdrLineWords>;
+
+    struct Stats {
+        std::uint32_t core_reads = 0U;
+        std::uint32_t core_writes = 0U;
+        std::uint32_t violation_count = 0U;
+    };
+
+    DdrMemoryModel(std::uint32_t wait_cycles, std::uint32_t read_latency)
+        : mem_(static_cast<std::size_t>(INGRID_DDR_SIZE), 0U), wait_cycles_(wait_cycles),
+          read_latency_(read_latency) {}
+
+    [[nodiscard]] std::uint32_t wait_cycles() const noexcept { return wait_cycles_; }
+
+    [[nodiscard]] std::uint32_t read_latency() const noexcept { return read_latency_; }
+
+    [[nodiscard]] Stats stats(bool reset_counters) noexcept {
+        const Stats snap = stats_;
+        if (reset_counters) {
+            stats_ = Stats{};
+        }
+        return snap;
+    }
+
+    void set_timing(std::uint32_t wait_cycles, std::uint32_t read_latency) noexcept {
+        wait_cycles_ = wait_cycles;
+        read_latency_ = read_latency;
+    }
+
+    // Resets bus protocol tracking on hard `base_reset` while preserving
+    // 64 MiB SDRAM contents (matching real SDRAM persistence across reset).
+    void reset_bus_state() noexcept {
+        cmd_tracking_ = false;
+        stall_remaining_ = 0U;
+        pending_reads_.clear();
+    }
+
+    // HPS-side validated 8/16/32-bit reads and writes.
+    [[nodiscard]] Status hps_read(std::uint32_t width, std::uint64_t offset,
+                                  std::uint64_t& value_out) const {
+        if (width != 1U && width != 2U && width != 4U) {
+            return Status::InvalidArg;
+        }
+        if (offset > mem_.size() || (mem_.size() - offset) < static_cast<std::uint64_t>(width)) {
+            return Status::OutOfBounds;
+        }
+        if ((offset % static_cast<std::uint64_t>(width)) != 0ULL) {
+            return Status::InvalidArg;
+        }
+        std::uint64_t acc = 0ULL;
+        const auto base = static_cast<std::size_t>(offset);
+        for (std::uint32_t i = 0U; i < width; ++i) {
+            acc |= static_cast<std::uint64_t>(mem_.at(base + i)) << (8U * i);
+        }
+        value_out = acc;
+        return Status::Ok;
+    }
+
+    [[nodiscard]] Status hps_write(std::uint32_t width, std::uint64_t offset, std::uint64_t value) {
+        if (width != 1U && width != 2U && width != 4U) {
+            return Status::InvalidArg;
+        }
+        if (offset > mem_.size() || (mem_.size() - offset) < static_cast<std::uint64_t>(width)) {
+            return Status::OutOfBounds;
+        }
+        if ((offset % static_cast<std::uint64_t>(width)) != 0ULL) {
+            return Status::InvalidArg;
+        }
+        const auto base = static_cast<std::size_t>(offset);
+        for (std::uint32_t i = 0U; i < width; ++i) {
+            mem_.at(base + i) = static_cast<std::uint8_t>((value >> (8U * i)) & 0xFFU);
+        }
+        return Status::Ok;
+    }
+
+    [[nodiscard]] Status hps_load(std::uint64_t offset,
+                                  std::span<const std::uint8_t> data) noexcept {
+        if (offset > mem_.size() || (mem_.size() - offset) < data.size()) {
+            return Status::OutOfBounds;
+        }
+        if (!data.empty()) {
+            const auto base = static_cast<std::ptrdiff_t>(offset);
+            std::ranges::copy(data, std::next(mem_.begin(), base));
+        }
+        return Status::Ok;
+    }
+
+    [[nodiscard]] Status hps_read_bulk(std::uint64_t offset, std::uint32_t len,
+                                       std::vector<std::uint8_t>& out) const {
+        if (offset > mem_.size() || (mem_.size() - offset) < static_cast<std::uint64_t>(len)) {
+            return Status::OutOfBounds;
+        }
+        out.resize(len);
+        if (len > 0U) {
+            const auto begin = std::next(mem_.begin(), static_cast<std::ptrdiff_t>(offset));
+            std::copy_n(begin, len, out.begin());
+        }
+        return Status::Ok;
+    }
+
+    // Called RIGHT BEFORE a `clk_core` rising edge (`0 -> 1`). Processes the
+    // transaction the DUT is about to see accepted (or stalled) on this edge.
+    void on_before_core_posedge(Vingrid_fabric_sim_top& dut) {
+        if (dut.base_reset != 0U) {
+            reset_bus_state();
+            return;
+        }
+
+        const bool read = (dut.avm_ddr_read != 0U);
+        const bool write = (dut.avm_ddr_write != 0U);
+        const bool cmd_active = read || write;
+        const bool waitreq = (dut.avm_ddr_waitrequest != 0U);
+
+        if (!cmd_active) {
+            if (cmd_tracking_) {
+                flag_violation("avm_ddr command dropped while waitrequest=1");
+                cmd_tracking_ = false;
+                stall_remaining_ = 0U;
+            }
+            return;
+        }
+
+        if (read && write) {
+            flag_violation("avm_ddr asserted read and write simultaneously");
+            cmd_tracking_ = false;
+            stall_remaining_ = 0U;
+            return;
+        }
+
+        const std::uint32_t word_addr = dut.avm_ddr_address;
+        const std::uint8_t burst = dut.avm_ddr_burstcount;
+        const std::uint32_t be = dut.avm_ddr_byteenable;
+        const LineWords wdata = read_dut_writedata(dut);
+
+        if (cmd_tracking_ &&
+            (read != tracked_read_ || write != tracked_write_ || word_addr != tracked_addr_ ||
+             burst != tracked_burst_ || be != tracked_be_ || (write && wdata != tracked_wdata_))) {
+            flag_violation("avm_ddr command changed illegally while waitrequest=1");
+        }
+
+        if (waitreq) {
+            if (stall_remaining_ > 0U) {
+                --stall_remaining_;
+            }
+            return;
+        }
+
+        // Command accepted on this rising edge!
+        cmd_tracking_ = false;
+        stall_remaining_ = 0U;
+
+        const bool addr_ok = (word_addr >= kDdrWordBase && word_addr < kDdrWordEnd);
+        const bool burst_ok = (burst == 1U);
+        if (!addr_ok) {
+            flag_violation(fmt::format("out-of-window avm_ddr_address 0x{:07x} (allowed "
+                                       "0x{:07x}..0x{:07x})",
+                                       word_addr, kDdrWordBase, kDdrWordEnd - 1U));
+        }
+        if (!burst_ok) {
+            flag_violation(fmt::format("illegal avm_ddr_burstcount {} (expected 1)", burst));
+        }
+
+        if (write) {
+            if (stats_.core_writes < std::numeric_limits<std::uint32_t>::max()) {
+                ++stats_.core_writes;
+            }
+            if (addr_ok && burst_ok) {
+                write_line(word_addr - kDdrWordBase, wdata, be);
+            }
+        } else if (read) {
+            if (stats_.core_reads < std::numeric_limits<std::uint32_t>::max()) {
+                ++stats_.core_reads;
+            }
+            // For latency-0 reads, the response was already driven before this
+            // posedge and is being sampled right now; for latency >= 1, enqueue.
+            if (read_latency_ > 0U) {
+                const LineWords line =
+                    (addr_ok && burst_ok) ? read_line(word_addr - kDdrWordBase) : LineWords{};
+                pending_reads_.push_back(PendingRead{
+                    .cycles_left = read_latency_,
+                    .data = line,
+                });
+            }
+        }
+    }
+
+    // Called IMMEDIATELY AFTER a `clk_core` rising edge has evaluated (and on
+    // reset transitions). Updates `avm_ddr_waitrequest`, `avm_ddr_readdatavalid`,
+    // and `avm_ddr_readdata` for the upcoming `clk_core` posedge.
+    void update_outputs_after_core_posedge(Vingrid_fabric_sim_top& dut) {
+        if (dut.base_reset != 0U) {
+            reset_bus_state();
+            dut.avm_ddr_waitrequest = 1U;
+            dut.avm_ddr_readdatavalid = 0U;
+            write_dut_readdata(dut, LineWords{});
+            return;
+        }
+
+        // Advance any queued delayed read responses.
+        bool drive_rdv = false;
+        LineWords rdata_out{};
+        for (PendingRead& pr : pending_reads_) {
+            if (pr.cycles_left > 0U) {
+                --pr.cycles_left;
+            }
+        }
+        if (!pending_reads_.empty() && pending_reads_.front().cycles_left == 0U) {
+            drive_rdv = true;
+            rdata_out = pending_reads_.front().data;
+            pending_reads_.pop_front();
+        }
+
+        const bool read = (dut.avm_ddr_read != 0U);
+        const bool write = (dut.avm_ddr_write != 0U);
+        const bool cmd_active = read || write;
+
+        bool drive_waitreq = false;
+        if (cmd_active) {
+            if (!cmd_tracking_) {
+                cmd_tracking_ = true;
+                tracked_read_ = read;
+                tracked_write_ = write;
+                tracked_addr_ = dut.avm_ddr_address;
+                tracked_burst_ = dut.avm_ddr_burstcount;
+                tracked_be_ = dut.avm_ddr_byteenable;
+                tracked_wdata_ = read_dut_writedata(dut);
+                stall_remaining_ = wait_cycles_;
+            }
+
+            // Avoid colliding a latency-0 read response with an older delayed
+            // read response that happens to mature on the exact same cycle.
+            const bool latency0_collision = (read && !write && read_latency_ == 0U && drive_rdv);
+            if (stall_remaining_ > 0U || latency0_collision) {
+                drive_waitreq = true;
+            } else {
+                drive_waitreq = false;
+                if (read && !write && read_latency_ == 0U) {
+                    const std::uint32_t word_addr = dut.avm_ddr_address;
+                    const bool ok = (word_addr >= kDdrWordBase && word_addr < kDdrWordEnd &&
+                                     dut.avm_ddr_burstcount == 1U);
+                    drive_rdv = true;
+                    rdata_out = ok ? read_line(word_addr - kDdrWordBase) : LineWords{};
+                }
+            }
+        } else {
+            cmd_tracking_ = false;
+            stall_remaining_ = 0U;
+            drive_waitreq = false;
+        }
+
+        dut.avm_ddr_waitrequest = drive_waitreq ? 1U : 0U;
+        dut.avm_ddr_readdatavalid = drive_rdv ? 1U : 0U;
+        write_dut_readdata(dut, rdata_out);
+    }
+
+private:
+    struct PendingRead {
+        std::uint32_t cycles_left = 0U;
+        LineWords data{};
+    };
+
+    [[nodiscard]] static LineWords read_dut_writedata(const Vingrid_fabric_sim_top& dut) {
+        LineWords words{};
+        for (std::uint32_t w = 0U; w < kDdrLineWords; ++w) {
+            words.at(w) = dut.avm_ddr_writedata.at(w);
+        }
+        return words;
+    }
+
+    static void write_dut_readdata(Vingrid_fabric_sim_top& dut, const LineWords& words) {
+        for (std::uint32_t w = 0U; w < kDdrLineWords; ++w) {
+            dut.avm_ddr_readdata.at(w) = words.at(w);
+        }
+    }
+
+    [[nodiscard]] LineWords read_line(std::uint32_t line_idx) const {
+        LineWords words{};
+        const std::size_t base = static_cast<std::size_t>(line_idx) * kDdrLineBytes;
+        for (std::uint32_t w = 0U; w < kDdrLineWords; ++w) {
+            const std::size_t off = base + (static_cast<std::size_t>(w) * 4U);
+            words.at(w) = static_cast<std::uint32_t>(mem_.at(off)) |
+                          (static_cast<std::uint32_t>(mem_.at(off + 1U)) << 8U) |
+                          (static_cast<std::uint32_t>(mem_.at(off + 2U)) << 16U) |
+                          (static_cast<std::uint32_t>(mem_.at(off + 3U)) << 24U);
+        }
+        return words;
+    }
+
+    void write_line(std::uint32_t line_idx, const LineWords& words, std::uint32_t be) {
+        const std::size_t base = static_cast<std::size_t>(line_idx) * kDdrLineBytes;
+        for (std::uint32_t b = 0U; b < kDdrLineBytes; ++b) {
+            if ((be & (1U << b)) != 0U) {
+                const std::uint32_t word = words.at(b / 4U);
+                mem_.at(base + b) = static_cast<std::uint8_t>((word >> (8U * (b % 4U))) & 0xFFU);
+            }
+        }
+    }
+
+    void flag_violation(std::string_view detail) {
+        if (stats_.violation_count < std::numeric_limits<std::uint32_t>::max()) {
+            ++stats_.violation_count;
+        }
+        fmt::print(stderr, "DDR protocol violation #{}: {}\n", stats_.violation_count, detail);
+    }
+
+    std::vector<std::uint8_t> mem_;
+    std::uint32_t wait_cycles_ = 0U;
+    std::uint32_t read_latency_ = 1U;
+    Stats stats_{};
+
+    bool cmd_tracking_ = false;
+    bool tracked_read_ = false;
+    bool tracked_write_ = false;
+    std::uint32_t tracked_addr_ = 0U;
+    std::uint8_t tracked_burst_ = 0U;
+    std::uint32_t tracked_be_ = 0U;
+    LineWords tracked_wdata_{};
+    std::uint32_t stall_remaining_ = 0U;
+    std::deque<PendingRead> pending_reads_;
+};
+
 struct SimOptions {
     std::string socket_path;
     std::filesystem::path bootloader_path;
     std::string trace_path;
     std::uint64_t core_hz = INGRID_CORE_CLOCK_HZ;
     std::uint64_t core_phase_ps = kDefaultCorePhasePs;
+    std::uint32_t ddr_wait_cycles = kDefaultDdrWaitCycles;
+    std::uint32_t ddr_read_latency = kDefaultDdrReadLatency;
 };
 
 class FabricSimulator {
 public:
     FabricSimulator(SimOptions opts, std::vector<std::uint8_t> bootloader, bool has_bootloader)
         : opts_(std::move(opts)), bootloader_(std::move(bootloader)),
-          has_bootloader_(has_bootloader),
+          has_bootloader_(has_bootloader), ddr_(opts_.ddr_wait_cycles, opts_.ddr_read_latency),
           core_low_ps_(compute_core_period_ps(opts_.core_hz) / 2ULL),
           core_high_ps_(compute_core_period_ps(opts_.core_hz) - core_low_ps_),
           next_core_edge_ps_(compute_initial_core_edge_ps(opts_.core_hz, opts_.core_phase_ps)),
@@ -240,6 +589,7 @@ public:
         dut_->uart_rx = 1U;
         dut_->dbg_addr = 0U;
         idle_hps_buses();
+        ddr_.update_outputs_after_core_posedge(*dut_);
 
         eval_and_dump();
 
@@ -277,21 +627,25 @@ public:
     // ------------------------------------------------------------------
     void step_next_edge() {
         const std::uint64_t next_ps = std::min(next_hps_edge_ps_, next_core_edge_ps_);
+        const bool hps_edge = (next_hps_edge_ps_ == next_ps);
+        const bool core_edge = (next_core_edge_ps_ == next_ps);
+        const bool hps_posedge = hps_edge && (dut_->clk_hps == 0U);
+        const bool core_posedge = core_edge && (dut_->clk_core == 0U);
+
+        if (core_posedge) {
+            ddr_.on_before_core_posedge(*dut_);
+        }
+
         now_ps_ = next_ps;
 
-        bool hps_posedge = false;
-        bool core_posedge = false;
-
-        if (next_hps_edge_ps_ == next_ps) {
+        if (hps_edge) {
             const std::uint8_t next_val = (dut_->clk_hps != 0U) ? 0U : 1U;
             dut_->clk_hps = next_val;
-            hps_posedge = (next_val == 1U);
             next_hps_edge_ps_ += kHpsHalfPeriodPs;
         }
-        if (next_core_edge_ps_ == next_ps) {
+        if (core_edge) {
             const std::uint8_t next_val = (dut_->clk_core != 0U) ? 0U : 1U;
             dut_->clk_core = next_val;
-            core_posedge = (next_val == 1U);
             next_core_edge_ps_ += (next_val != 0U) ? core_high_ps_ : core_low_ps_;
         }
 
@@ -301,6 +655,8 @@ public:
             check_irq_delivery();
         }
         if (core_posedge) {
+            ddr_.update_outputs_after_core_posedge(*dut_);
+            eval_and_dump();
             tick_uart_on_core_posedge();
         }
     }
@@ -320,7 +676,7 @@ public:
     }
 
     // ------------------------------------------------------------------
-    // Hard reset (`base_reset`), preserving BRAM unless reload requested
+    // Hard reset (`base_reset`), preserving BRAM/DDR unless reload requested
     // ------------------------------------------------------------------
     void hard_reset(bool reload_bootloader) {
         idle_hps_buses();
@@ -328,6 +684,7 @@ public:
         dut_->uart_rx = 1U;
         dut_->base_reset = 1U;
         irq_enabled_ = false;
+        ddr_.update_outputs_after_core_posedge(*dut_);
         eval_and_dump();
 
         // Hold reset across multiple cycles of both clocks.
@@ -336,6 +693,7 @@ public:
         }
         step_until_hps_low();
         dut_->base_reset = 0U;
+        ddr_.update_outputs_after_core_posedge(*dut_);
         eval_and_dump();
         for (int i = 0; i < 4; ++i) {
             step_until_hps_posedge();
@@ -347,13 +705,16 @@ public:
     }
 
     // ------------------------------------------------------------------
-    // HPS Avalon-MM master operations (`clk_hps`, `readLatency=1`)
+    // HPS Avalon-MM master operations (`clk_hps`, `readLatency=1`) + DDR
     // ------------------------------------------------------------------
     [[nodiscard]] Status avmm_read(std::uint32_t raw_space, std::uint32_t width,
                                    std::uint64_t offset, std::uint64_t& value_out) {
         const std::optional<Space> space = parse_space(raw_space);
         if (!space.has_value()) {
             return Status::InvalidArg;
+        }
+        if (*space == Space::Ddr) {
+            return ddr_.hps_read(width, offset, value_out);
         }
         const Status chk = validate_access(*space, width, offset);
         if (chk != Status::Ok) {
@@ -370,7 +731,7 @@ public:
 
         switch (*space) {
         case Space::Bram:
-            dut_->bram_s1_address = word_addr & 0x1FFFFU;
+            dut_->bram_s1_address = static_cast<std::uint16_t>(word_addr & 0x7FFFU);
             dut_->bram_s1_byteenable = be;
             dut_->bram_s1_read = 1U;
             break;
@@ -384,6 +745,13 @@ public:
             dut_->bu_byteenable = be;
             dut_->bu_read = 1U;
             break;
+        case Space::CacheCtrl:
+            dut_->cache_address = static_cast<std::uint8_t>(word_addr & 0xFFU);
+            dut_->cache_byteenable = be;
+            dut_->cache_read = 1U;
+            break;
+        case Space::Ddr:
+            return Status::InternalError;
         }
 
         eval_and_dump();
@@ -400,6 +768,11 @@ public:
         case Space::Bringup:
             raw = dut_->bu_readdata;
             break;
+        case Space::CacheCtrl:
+            raw = dut_->cache_readdata;
+            break;
+        case Space::Ddr:
+            return Status::InternalError;
         }
 
         idle_hps_buses();
@@ -414,6 +787,9 @@ public:
         const std::optional<Space> space = parse_space(raw_space);
         if (!space.has_value()) {
             return Status::InvalidArg;
+        }
+        if (*space == Space::Ddr) {
+            return ddr_.hps_write(width, offset, write_val);
         }
         const Status chk = validate_access(*space, width, offset);
         if (chk != Status::Ok) {
@@ -451,6 +827,34 @@ public:
         }
     }
 
+    [[nodiscard]] Status load_ddr_bytes(std::uint64_t base_offset,
+                                        std::span<const std::uint8_t> data) noexcept {
+        return ddr_.hps_load(base_offset, data);
+    }
+
+    [[nodiscard]] Status read_ddr_bytes(std::uint64_t base_offset, std::uint32_t len,
+                                        std::vector<std::uint8_t>& out) const {
+        return ddr_.hps_read_bulk(base_offset, len, out);
+    }
+
+    [[nodiscard]] Status set_ddr_config(std::uint64_t wait_cycles, std::uint64_t read_latency,
+                                        std::uint64_t& packed_out,
+                                        std::uint32_t& violations_out) noexcept {
+        if (wait_cycles > kMaxDdrWaitCycles || read_latency > kMaxDdrReadLatency) {
+            return Status::InvalidArg;
+        }
+        ddr_.set_timing(static_cast<std::uint32_t>(wait_cycles),
+                        static_cast<std::uint32_t>(read_latency));
+        packed_out = static_cast<std::uint64_t>(ddr_.wait_cycles()) |
+                     (static_cast<std::uint64_t>(ddr_.read_latency()) << 32U);
+        violations_out = ddr_.stats(/*reset_counters=*/false).violation_count;
+        return Status::Ok;
+    }
+
+    [[nodiscard]] DdrMemoryModel::Stats get_ddr_stats(bool reset_counters) noexcept {
+        return ddr_.stats(reset_counters);
+    }
+
     // ------------------------------------------------------------------
     // Linux `uio_pdrv_genirq` level-sensitive IRQ model
     // ------------------------------------------------------------------
@@ -460,9 +864,6 @@ public:
         }
         irq_enabled_ = enable;
         if (irq_enabled_) {
-            // Level-sensitive IRQ: if mailbox_hps_irq is already asserted when
-            // userspace unmasks the line, deliver and mask immediately (matches
-            // ARM GIC IRQ_TYPE_LEVEL_HIGH + uio_pdrv_genirq IRQ_DISABLE_UNLAZY).
             check_irq_delivery();
         }
         return Status::Ok;
@@ -474,7 +875,6 @@ public:
             count_out = irq_count_;
             return Status::IrqNotAvailable;
         }
-        // Check if an event is already pending or deliverable right now.
         check_irq_delivery();
         if (irq_count_ != last_seen_count) {
             count_out = irq_count_;
@@ -551,7 +951,6 @@ public:
     }
 
 private:
-    // UART bit duration in clk_core cycles, matching ingrid_uart_wrapper.sv.
     static constexpr std::uint32_t kEffectiveUartDiv =
         (INGRID_UART_BAUD_DIVISOR == 0U) ? 1U : INGRID_UART_BAUD_DIVISOR;
     static constexpr std::uint32_t kUartClocksPerBit = kEffectiveUartDiv * INGRID_UART_OVERSAMPLE;
@@ -571,11 +970,15 @@ private:
     [[nodiscard]] static constexpr std::uint64_t space_span(Space space) noexcept {
         switch (space) {
         case Space::Bram:
-            return static_cast<std::uint64_t>(INGRID_RAM_SIZE);
+            return static_cast<std::uint64_t>(INGRID_BRAM_SIZE);
         case Space::Mbox:
             return static_cast<std::uint64_t>(INGRID_MAILBOX_CORE_SPAN);
         case Space::Bringup:
             return static_cast<std::uint64_t>(INGRID_BRINGUP_HPS_SPAN);
+        case Space::Ddr:
+            return static_cast<std::uint64_t>(INGRID_DDR_SIZE);
+        case Space::CacheCtrl:
+            return static_cast<std::uint64_t>(INGRID_CACHE_CTRL_CORE_SPAN);
         }
         return 0ULL;
     }
@@ -611,6 +1014,12 @@ private:
         dut_->mbox_writedata = 0U;
         dut_->mbox_byteenable = 0U;
 
+        dut_->cache_address = 0U;
+        dut_->cache_read = 0U;
+        dut_->cache_write = 0U;
+        dut_->cache_writedata = 0U;
+        dut_->cache_byteenable = 0U;
+
         dut_->bram_s1_address = 0U;
         dut_->bram_s1_read = 0U;
         dut_->bram_s1_write = 0U;
@@ -625,7 +1034,7 @@ private:
 
         switch (space) {
         case Space::Bram:
-            dut_->bram_s1_address = word_addr & 0x1FFFFU;
+            dut_->bram_s1_address = static_cast<std::uint16_t>(word_addr & 0x7FFFU);
             dut_->bram_s1_writedata = wdata;
             dut_->bram_s1_byteenable = be;
             dut_->bram_s1_write = 1U;
@@ -642,6 +1051,14 @@ private:
             dut_->bu_byteenable = be;
             dut_->bu_write = 1U;
             break;
+        case Space::CacheCtrl:
+            dut_->cache_address = static_cast<std::uint8_t>(word_addr & 0xFFU);
+            dut_->cache_writedata = wdata;
+            dut_->cache_byteenable = be;
+            dut_->cache_write = 1U;
+            break;
+        case Space::Ddr:
+            return;
         }
 
         eval_and_dump();
@@ -812,6 +1229,7 @@ private:
     SimOptions opts_;
     std::vector<std::uint8_t> bootloader_;
     bool has_bootloader_ = false;
+    DdrMemoryModel ddr_;
 
     std::uint64_t core_low_ps_ = 10000ULL;
     std::uint64_t core_high_ps_ = 10000ULL;
@@ -959,9 +1377,9 @@ bool handle_client(int client_fd, FabricSimulator& sim, bool& shutdown_requested
             break;
 
         case Opcode::LoadBram: {
-            const auto ram_size = static_cast<std::uint64_t>(INGRID_RAM_SIZE);
-            if (req.arg0 > ram_size ||
-                (ram_size - req.arg0) < static_cast<std::uint64_t>(req.width_or_len)) {
+            const auto bram_size = static_cast<std::uint64_t>(INGRID_BRAM_SIZE);
+            if (req.arg0 > bram_size ||
+                (bram_size - req.arg0) < static_cast<std::uint64_t>(req.width_or_len)) {
                 resp.status = Status::OutOfBounds;
             } else {
                 if (!req_payload.empty()) {
@@ -971,6 +1389,45 @@ bool handle_client(int client_fd, FabricSimulator& sim, bool& shutdown_requested
             }
             break;
         }
+
+        case Opcode::LoadDdr:
+            resp.status = sim.load_ddr_bytes(req.arg0, req_payload);
+            if (resp.status == Status::Ok) {
+                resp.value = static_cast<std::uint64_t>(req_payload.size());
+            }
+            break;
+
+        case Opcode::ReadDdr:
+            if (req.width_or_len > kMaxPayloadBytes) {
+                resp.status = Status::OutOfBounds;
+            } else {
+                resp.status = sim.read_ddr_bytes(req.arg0, req.width_or_len, resp_payload);
+                if (resp.status == Status::Ok) {
+                    resp.data_len = static_cast<std::uint32_t>(resp_payload.size());
+                    resp.value = static_cast<std::uint64_t>(resp_payload.size());
+                }
+            }
+            break;
+
+        case Opcode::SetDdrConfig: {
+            std::uint64_t packed = 0ULL;
+            std::uint32_t violations = 0U;
+            resp.status = sim.set_ddr_config(req.arg0, req.arg1, packed, violations);
+            resp.value = packed;
+            resp.extra = violations;
+            break;
+        }
+
+        case Opcode::GetDdrStats:
+            if (req.space != 0U && req.space != 1U) {
+                resp.status = Status::InvalidArg;
+            } else {
+                const DdrMemoryModel::Stats stats = sim.get_ddr_stats(req.space == 1U);
+                resp.value = static_cast<std::uint64_t>(stats.core_reads) |
+                             (static_cast<std::uint64_t>(stats.core_writes) << 32U);
+                resp.extra = stats.violation_count;
+            }
+            break;
 
         case Opcode::UartTakeTx: {
             std::uint32_t remaining = 0U;
@@ -1015,13 +1472,17 @@ void print_usage(std::string_view argv0) {
     fmt::print(stderr,
                "Usage: {} --socket <PATH> [options]\n"
                "Options:\n"
-               "  --socket <PATH>          Unix domain socket path (required)\n"
-               "  --bootloader <BIN_PATH>  Preload raw binary into BRAM at offset 0\n"
-               "  --core-hz <HZ>           Core clock frequency in Hz (default: {})\n"
-               "  --core-phase-ps <PS>     Core clock phase offset in ps (default: {})\n"
-               "  --trace <VCD_PATH>       Dump VCD waveform (requires VM_TRACE build)\n"
-               "  -h, --help               Show this help\n",
-               argv0, static_cast<std::uint64_t>(INGRID_CORE_CLOCK_HZ), kDefaultCorePhasePs);
+               "  --socket <PATH>            Unix domain socket path (required)\n"
+               "  --bootloader <BIN_PATH>    Preload raw binary into 32 KiB BRAM at offset 0\n"
+               "  --core-hz <HZ>             Core clock frequency in Hz (default: {})\n"
+               "  --core-phase-ps <PS>       Core clock phase offset in ps (default: {})\n"
+               "  --ddr-wait-cycles <N>      DDR avm_ddr waitrequest stall cycles (default: {})\n"
+               "  --ddr-read-latency <N>     DDR avm_ddr read latency cycles, 0=same-edge "
+               "(default: {})\n"
+               "  --trace <VCD_PATH>         Dump VCD waveform (requires VM_TRACE build)\n"
+               "  -h, --help                 Show this help\n",
+               argv0, static_cast<std::uint64_t>(INGRID_CORE_CLOCK_HZ), kDefaultCorePhasePs,
+               kDefaultDdrWaitCycles, kDefaultDdrReadLatency);
 }
 
 [[nodiscard]] std::optional<std::uint64_t> parse_u64(std::string_view text) noexcept {
@@ -1132,6 +1593,22 @@ int main(int argc, char** argv) {
                 return 2;
             }
             opts.core_phase_ps = *parsed;
+        } else if (arg == "--ddr-wait-cycles") {
+            const auto val = need_val("--ddr-wait-cycles");
+            const auto parsed = val.has_value() ? parse_u64(*val) : std::nullopt;
+            if (!parsed.has_value() || *parsed > kMaxDdrWaitCycles) {
+                fmt::print(stderr, "error: invalid --ddr-wait-cycles value\n");
+                return 2;
+            }
+            opts.ddr_wait_cycles = static_cast<std::uint32_t>(*parsed);
+        } else if (arg == "--ddr-read-latency") {
+            const auto val = need_val("--ddr-read-latency");
+            const auto parsed = val.has_value() ? parse_u64(*val) : std::nullopt;
+            if (!parsed.has_value() || *parsed > kMaxDdrReadLatency) {
+                fmt::print(stderr, "error: invalid --ddr-read-latency value\n");
+                return 2;
+            }
+            opts.ddr_read_latency = static_cast<std::uint32_t>(*parsed);
         } else if (arg == "--trace") {
             const auto val = need_val("--trace");
             if (!val.has_value()) {

@@ -93,12 +93,15 @@ async def reset_defaults_free_running_mtime_and_reserved_offsets(dut):
     assert await avm_read(dut, REG_MTIMECMP) == MAX_U64
     t0 = await avm_read(dut, REG_MTIME)
     assert t0 >= 2
+    assert int(dut.mtime_value.value) == t0 + 1  # incremented on avm_read's edge
     assert int(dut.irq_software.value) == 0
     assert int(dut.irq_timer.value) == 0
 
     await step(dut, 10)
+    assert int(dut.mtime_value.value) == t0 + 11
     t1 = await avm_read(dut, REG_MTIME)
     assert t1 == t0 + 11  # 1 cycle during t0 read + 10 stepped cycles
+    assert int(dut.mtime_value.value) == t1 + 1
 
     # Reserved offsets read 0 and ignore writes without stalling.
     await avm_write(dut, 0x18, 0xDEADBEEFCAFEBABE)

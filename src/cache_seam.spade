@@ -1,0 +1,340 @@
+// Unified cache seam for the RV64IM core's 64 MiB DDR window.
+//
+// This entity defines the stable hardware boundary between the 64-bit
+// core-facing DDR Avalon-MM path and the 256-bit (32-byte line) SDRAM-facing
+// Avalon-MM path (`hps_0.f2h_sdram0`, bridged through the platform wrapper).
+//
+// Current implementation: honest pass-through + 64-bit <-> 256-bit little-endian
+// lane adapter with ZERO cache storage, ZERO tag array, and ZERO hidden posted
+// write buffer. A future unified L1 cache (write-through or write-back) can
+// replace the internals behind this exact entity signature without changing the
+// core, platform wrapper address translation, QSys wiring, or maintenance
+// handshakes.
+//
+// Port contracts (`waitrequestAllowance = 0`, single-beat transfers):
+//   * Core-facing slave (`core_*`, `AvalonSlaveMM<64, 26>`):
+//     - `core_address[25:0]` is a 26-bit byte offset inside the 64 MiB DDR
+//       window (`0x000_0000 .. 0x3FF_FFFF`).
+//     - `core_address[25:5]` selects the 32-byte DDR line; `core_address[4:3]`
+//       selects the little-endian 64-bit lane (0..3); `core_address[2:0]` is
+//       ignored (sub-64-bit lane selection comes from `core_byteenable[7:0]`).
+//     - `core_waitrequest` stays asserted while idle and while any DDR transfer
+//       or maintenance handshake is active, and deasserts for exactly one
+//       registered cycle when a write is accepted by DDR (`WriteAck`) or when
+//       read data is returned (`ReadAckRespond`, with `core_readdatavalid = 1`
+//       on the same edge, matching `ingrid_spade_memory`'s latency-0 support).
+//       Because `core_waitrequest` only deasserts in registered ack states,
+//       there is no combinational path from `ddr_waitrequest` to
+//       `core_waitrequest`, and no core write retires before DDR accepts it.
+//     - A write with `core_byteenable == 0` completes locally (`WriteAck`)
+//       without issuing a DDR write.
+//     - Simultaneous `core_read && core_write` is rejected locally without
+//       issuing a DDR command and pulses `err_protocol`.
+//   * DDR-facing master (`ddr_*`, `AvalonMasterMM<256, 26>`):
+//     - `ddr_address[25:0]` is always 32-byte aligned (`ddr_address[4:0] == 0`).
+//     - All DDR command signals (`ddr_address`, `ddr_read`, `ddr_write`,
+//       `ddr_writedata`, `ddr_byteenable`) are driven solely from registered
+//       request state (gated by `!rst`), guaranteeing Avalon-MM command
+//       stability across arbitrary `ddr_waitrequest` stalls.
+//     - Reads always drive `ddr_byteenable = 32'hFFFF_FFFF` (full 32-byte line)
+//       and accept `ddr_readdatavalid` either on the acceptance edge (latency 0)
+//       or on any subsequent cycle (latency >= 1).
+//     - Writes map `core_writedata[63:0]` and `core_byteenable[7:0]` into the
+//       selected 64-bit lane of the 256-bit line (bytes `[lane*8 +: 8]`),
+//       driving zero on all other lanes.
+//   * Maintenance & status (`drain_*`, `inval_*`, `busy`, `err_protocol`):
+//     - `drain_req` / `drain_ack` and `inval_req` / `inval_ack` are
+//       level-sensitive 4-phase handshakes (`req` held high until `ack` rises,
+//       then lowered until `ack` drops).
+//     - If asserted mid-transaction, the active DDR read/write completes and
+//       retires to the core first; no new core command is accepted until the
+//       maintenance handshake finishes.
+//     - `drain_req` has priority over `inval_req` when both are asserted.
+//     - `busy` is high whenever `!rst` and the seam is not in `Idle`.
+//     - `err_protocol` pulses high (when `!rst`) on illegal simultaneous
+//       `core_read && core_write` or unexpected `ddr_readdatavalid` when no DDR
+//       read response can legally arrive.
+//
+// Platform-specific Cyclone V SDRAM bank-reordering barriers are owned outside
+// this entity (in the platform wrapper), keeping this seam platform-agnostic.
+
+use ingrid_spade::avalon_mm::{
+    AvalonMasterMM, AvalonSlaveMM, read_accepted, write_accepted,
+    require_avalon_width,
+};
+
+enum SeamState {
+    Idle,
+    IssueWrite,
+    WriteAck,
+    IssueRead,
+    WaitRead,
+    ReadAckRespond,
+    DrainAck,
+    InvalAck,
+}
+
+fn pack_line(w3: uint<64>, w2: uint<64>, w1: uint<64>, w0: uint<64>) -> uint<256> {
+    let hi: uint<128> = concat(w3, w2);
+    let lo: uint<128> = concat(w1, w0);
+    concat(hi, lo)
+}
+
+fn pack_byteenable(b3: uint<8>, b2: uint<8>, b1: uint<8>, b0: uint<8>) -> uint<32> {
+    let hi: uint<16> = concat(b3, b2);
+    let lo: uint<16> = concat(b1, b0);
+    concat(hi, lo)
+}
+
+fn expand_writedata(word: uint<64>, lane: uint<2>) -> uint<256> {
+    match lane {
+        0u2 => pack_line(0u64, 0u64, 0u64, word),
+        1u2 => pack_line(0u64, 0u64, word, 0u64),
+        2u2 => pack_line(0u64, word, 0u64, 0u64),
+        _ => pack_line(word, 0u64, 0u64, 0u64),
+    }
+}
+
+fn expand_byteenable(be: uint<8>, lane: uint<2>) -> uint<32> {
+    match lane {
+        0u2 => pack_byteenable(0u8, 0u8, 0u8, be),
+        1u2 => pack_byteenable(0u8, 0u8, be, 0u8),
+        2u2 => pack_byteenable(0u8, be, 0u8, 0u8),
+        _ => pack_byteenable(be, 0u8, 0u8, 0u8),
+    }
+}
+
+fn extract_lane(line: uint<256>, lane: uint<2>) -> uint<64> {
+    let lo: uint<128> = trunc(line);
+    let hi: uint<128> = trunc(line >> 128);
+    let w0: uint<64> = trunc(lo);
+    let w1: uint<64> = trunc(lo >> 64);
+    let w2: uint<64> = trunc(hi);
+    let w3: uint<64> = trunc(hi >> 64);
+    match lane {
+        0u2 => w0,
+        1u2 => w1,
+        2u2 => w2,
+        _ => w3,
+    }
+}
+
+#[no_mangle(all)]
+entity ingrid_cache_seam(
+    clk: clock,
+    rst: bool,
+    // Core-facing Avalon-MM slave (64-bit, 26-bit byte offset in 64 MiB DDR).
+    core_address: uint<26>,
+    core_read: bool,
+    core_write: bool,
+    core_writedata: uint<64>,
+    core_byteenable: uint<8>,
+    core_waitrequest: inv bool,
+    core_readdata: inv uint<64>,
+    core_readdatavalid: inv bool,
+    // DDR-facing Avalon-MM master (256-bit, 26-bit byte offset, 32-byte aligned).
+    ddr_waitrequest: bool,
+    ddr_readdata: uint<256>,
+    ddr_readdatavalid: bool,
+    ddr_address: inv uint<26>,
+    ddr_read: inv bool,
+    ddr_write: inv bool,
+    ddr_writedata: inv uint<256>,
+    ddr_byteenable: inv uint<32>,
+    // Explicit cache maintenance and status.
+    drain_req: bool,
+    drain_ack: inv bool,
+    inval_req: bool,
+    inval_ack: inv bool,
+    busy: inv bool,
+    err_protocol: inv bool,
+) {
+    require_avalon_width::<64, 8>();
+    require_avalon_width::<256, 32>();
+
+    let core_bus: AvalonSlaveMM<64, 26> = inv AvalonMasterMM::<64, 26> {
+        address: core_address,
+        read: core_read,
+        write: core_write,
+        writedata: core_writedata,
+        byteenable: core_byteenable,
+        waitrequest: core_waitrequest,
+        readdata: core_readdata,
+        readdatavalid: core_readdatavalid,
+    };
+    let ddr_bus: AvalonMasterMM<256, 26> = AvalonMasterMM::<256, 26> {
+        waitrequest: ddr_waitrequest,
+        readdata: ddr_readdata,
+        readdatavalid: ddr_readdatavalid,
+        address: ddr_address,
+        read: ddr_read,
+        write: ddr_write,
+        writedata: ddr_writedata,
+        byteenable: ddr_byteenable,
+    };
+
+    decl next_state;
+    reg(clk) state: SeamState reset(rst: SeamState::Idle) = next_state;
+
+    let (
+        is_idle,
+        is_issue_write,
+        is_write_ack,
+        is_issue_read,
+        is_wait_read,
+        is_read_ack_respond,
+        is_drain_ack,
+        is_inval_ack,
+    ) = match state {
+        SeamState::Idle           => (true,  false, false, false, false, false, false, false),
+        SeamState::IssueWrite     => (false, true,  false, false, false, false, false, false),
+        SeamState::WriteAck       => (false, false, true,  false, false, false, false, false),
+        SeamState::IssueRead      => (false, false, false, true,  false, false, false, false),
+        SeamState::WaitRead       => (false, false, false, false, true,  false, false, false),
+        SeamState::ReadAckRespond => (false, false, false, false, false, true,  false, false),
+        SeamState::DrainAck       => (false, false, false, false, false, false, true,  false),
+        SeamState::InvalAck       => (false, false, false, false, false, false, false, true),
+    };
+
+    let core_both_rw = core_bus.read && core_bus.write;
+    let ddr_write_done = write_accepted(is_issue_write, ddr_bus.waitrequest, rst);
+    let ddr_read_done = read_accepted(is_issue_read, ddr_bus.waitrequest, rst);
+    let ddr_read_expected = is_wait_read || ddr_read_done;
+    let ddr_read_arrived = !rst && ddr_read_expected && ddr_bus.readdatavalid;
+    let unexpected_ddr_rdv = !rst && ddr_bus.readdatavalid && !ddr_read_expected;
+
+    // Capture incoming core request in Idle only when no maintenance handshake
+    // is pending and the request is well-formed (and non-zero-BE for writes).
+    let capture_req = is_idle && !rst && !drain_req && !inval_req && !core_both_rw
+        && ((core_bus.write && (core_bus.byteenable != 0u8)) || core_bus.read);
+
+    let req_line_in: uint<26> = core_bus.address & 0x3FFFFE0u26;
+    let req_lane_in: uint<2> = trunc(core_bus.address >> 3);
+
+    reg(clk) req_line: uint<26> reset(rst: 0u26) =
+        if capture_req { req_line_in } else { req_line };
+    reg(clk) req_lane: uint<2> reset(rst: 0u2) =
+        if capture_req { req_lane_in } else { req_lane };
+    reg(clk) req_wdata: uint<64> reset(rst: 0u64) =
+        if capture_req { core_bus.writedata } else { req_wdata };
+    reg(clk) req_be: uint<8> reset(rst: 0u8) =
+        if capture_req { core_bus.byteenable } else { req_be };
+
+    reg(clk) saved_rdata: uint<64> reset(rst: 0u64) =
+        if ddr_read_arrived {
+            extract_lane(ddr_bus.readdata, req_lane)
+        } else {
+            saved_rdata
+        };
+
+    let next_state = match state {
+        SeamState::Idle => {
+            if drain_req {
+                SeamState::DrainAck
+            } else if inval_req {
+                SeamState::InvalAck
+            } else if core_both_rw {
+                SeamState::Idle
+            } else if core_bus.write {
+                if core_bus.byteenable == 0u8 {
+                    SeamState::WriteAck
+                } else {
+                    SeamState::IssueWrite
+                }
+            } else if core_bus.read {
+                SeamState::IssueRead
+            } else {
+                SeamState::Idle
+            }
+        },
+        SeamState::IssueWrite => {
+            if ddr_write_done {
+                SeamState::WriteAck
+            } else {
+                SeamState::IssueWrite
+            }
+        },
+        SeamState::WriteAck => {
+            if drain_req {
+                SeamState::DrainAck
+            } else if inval_req {
+                SeamState::InvalAck
+            } else {
+                SeamState::Idle
+            }
+        },
+        SeamState::IssueRead => {
+            if ddr_read_done {
+                if ddr_bus.readdatavalid {
+                    SeamState::ReadAckRespond
+                } else {
+                    SeamState::WaitRead
+                }
+            } else {
+                SeamState::IssueRead
+            }
+        },
+        SeamState::WaitRead => {
+            if ddr_bus.readdatavalid {
+                SeamState::ReadAckRespond
+            } else {
+                SeamState::WaitRead
+            }
+        },
+        SeamState::ReadAckRespond => {
+            if drain_req {
+                SeamState::DrainAck
+            } else if inval_req {
+                SeamState::InvalAck
+            } else {
+                SeamState::Idle
+            }
+        },
+        SeamState::DrainAck => {
+            if drain_req {
+                SeamState::DrainAck
+            } else {
+                SeamState::Idle
+            }
+        },
+        SeamState::InvalAck => {
+            if inval_req {
+                SeamState::InvalAck
+            } else {
+                SeamState::Idle
+            }
+        },
+    };
+
+    let zero256 = pack_line(0u64, 0u64, 0u64, 0u64);
+
+    // Core-facing slave outputs (registered ack states only; zero combinational
+    // feed-through from ddr_waitrequest).
+    set core_bus.waitrequest = rst || !(is_write_ack || is_read_ack_respond);
+    set core_bus.readdatavalid = !rst && is_read_ack_respond;
+    set core_bus.readdata = if !rst && is_read_ack_respond { saved_rdata } else { 0u64 };
+
+    // DDR-facing master outputs (purely from FFs, gated by !rst).
+    let ddr_cmd_active = !rst && (is_issue_write || is_issue_read);
+    set ddr_bus.address = if ddr_cmd_active { req_line } else { 0u26 };
+    set ddr_bus.write = !rst && is_issue_write;
+    set ddr_bus.read = !rst && is_issue_read;
+    set ddr_bus.writedata = if !rst && is_issue_write {
+        expand_writedata(req_wdata, req_lane)
+    } else {
+        zero256
+    };
+    set ddr_bus.byteenable = if !rst && is_issue_write {
+        expand_byteenable(req_be, req_lane)
+    } else if !rst && is_issue_read {
+        0xFFFFFFFFu32
+    } else {
+        0u32
+    };
+
+    // Maintenance handshakes and status.
+    set drain_ack = !rst && is_drain_ack;
+    set inval_ack = !rst && is_inval_ack;
+    set busy = !rst && !is_idle;
+    set err_protocol = !rst && (unexpected_ddr_rdv || core_both_rw);
+}

@@ -12,8 +12,8 @@ Files:
   - `src/lib.rs` — one coherent public API: generated `platform` constants,
     hardware primitives (`Mmio`, `MmioBackend`, map planning), HAL traits
     (`HardwareBackend`, `WaitClock`, `LinuxBackend`), pure-Rust Verilator IPC
-    backend (`sim`), composable protocols (`Mailbox`, `Bram`, `boot::execute`),
-    and the `IngridHps` facade.
+    backend (`sim`), composable protocols (`Mailbox`, `Bram`, `Ddr`,
+    `CacheCtrl`, `boot::execute`), and the `IngridHps` facade.
   - `src/backend.rs` — `HardwareBackend` + `WaitClock` HAL traits and
     `LinuxBackend` / `RealWaitClock` production implementations.
   - `src/sim/` — pure-Rust Verilator simulation backend (`SimBackend`,
@@ -30,19 +30,35 @@ Files:
     Poll}`), core-to-HPS notification status/ack (`HPS_NOTIFY`, `CAPS` bit 21),
     race-free UIO interrupt waiting with polling fallback, never `/dev/uioN` by
     index. The implementation is isolated so it can be revisited later.
-  - `src/protocol/bram.rs` — BRAM staging/readback verification, handoff
-    record, RESULT evidence area, bounded handoff wait. Composable with the
-    mailbox but not coupled to it.
-  - `src/protocol/boot.rs` — docs/19 §6.5 ordering as one reusable call
-    (`execute` and `execute_with_mode`).
+  - `src/protocol/bram.rs` — 32 KiB shared BRAM handoff record, RESULT
+    evidence area, and bounded handoff wait (`0x4000..0x7FFF` alongside
+    `m2s_events` and IPC v2).
+  - `src/protocol/m2s.rs` — resident M-mode monitor -> S-mode kernel event
+    queue (`0x4800..0x4FFF`, `INGRM2S1` header + 16 × 64 B SPSC slots +
+    896 B uncached `USB_TX_BUF` + FNV-1a 64-bit checksum verification).
+  - `src/protocol/ddr.rs` — 64 MiB DDR3 main-memory staging/readback
+    verification (`0x8000_0000..0x83FF_FFFF` <-> HPS phys
+    `0x3000_0000..0x33FF_FFFF`) supporting UIO `ingrid-ddr` (`UIO_MEM_PHYS`
+    noncached mmap) and explicit `/dev/mem` (`O_SYNC` multi-page mmap + ARM
+    `dmb sy`) fallback.
+  - `src/protocol/cache_ctrl.rs` — `ingrid_cache_ctrl` (`0xFF20_9000`, UIO
+    `ingrid-cache`) identity/capabilities (`HAS_CACHE_STORAGE=0` on the bypass
+    seam), live status/dirty-bank observation, `DRAIN`/`DRAIN_FORCE`/`INVAL_ALL`
+    maintenance commands, and sticky `ERR_CLEAR` recovery.
+  - `src/protocol/boot.rs` — docs/19 §6.5 ordering + DDR3 active-payload
+    ownership guard (`execute`, `execute_with_mode`, `check_staging_ownership`,
+    and low-level `send_request_without_staging` for `PAYLOAD_ACTIVE` tests).
   - `src/ghrd.rs` — `GhrdHardware` bridge/LED/SYSID helpers plus
     `BringupControl<B>` for `ingrid_bringup` (`0xFF20_7000..0xFF20_703F`)
-    core release, warm restart (`AUTO_RESUME=0/1`), watchdog timeout
-    configuration, and sticky error recovery (`ERR_TIMEOUT`/`ERR_OVERLAP`).
+    core release, warm restart (`AUTO_RESUME=0/1`), 4-bit Gray-coded
+    `DrainStage` decoding (`0..10`, including `BarrierCacheCtrl`, `DrainDdr`,
+    `InvalCache`, `HoldReset`), watchdog timeout configuration, and sticky
+    error recovery (`ERR_TIMEOUT`/`ERR_OVERLAP`).
   - `src/linux/` — private Linux adapters: UIO discovery/mmap and interrupt
-    control/wait, temporary
-    `/dev/mem` GHRD bridge/reset primitives, and read-only FPGA manager/configfs
-    overlay detection. They are not exposed directly to CLI callers.
+    control/wait, `/dev/mem` single-page GHRD bridge/reset primitives and
+    multi-page `O_SYNC` non-cached DDR3 fallback (`DevMem::map_region`), and
+    read-only FPGA manager/configfs overlay detection. They are not exposed
+    directly to CLI callers.
   - `src/irq.rs` — `IrqWaiter` event-source trait and typed UIO IRQ results.
   - `tests/verilator_e2e.rs` — library end-to-end tests spawning
     `INGRID_SIM_BIN` (cleanly skipped when unset).
@@ -60,25 +76,32 @@ Files:
 The library owns the Ingrid HPS/FPGA boundary API:
 - generated platform constants (`ingrid_hps::platform`), never hand-copied
   register offsets or region limits;
-- `Mmio` explicit volatile 8/16/32/64-bit accesses with bounds/alignment
-  checks and `dmb sy`/compiler barriers; 64-bit helpers are two ordered 32-bit
-  transactions (little-endian low/high), never assumed atomic. Views obtained
-  from a library mapping share ownership of the live mapping, so cloning one
-  (including moving it out of `Bram`/`Mailbox`) cannot outlive the mapping;
-  the only raw-pointer constructor (`Mmio::from_raw`) is `unsafe` and
-  documents its caller-owned-lifetime invariant;
+- `Mmio` explicit volatile 8/16/32/64-bit and bulk byte accesses with
+  bounds/alignment checks and `dmb sy`/compiler barriers; 64-bit helpers are
+  two ordered 32-bit transactions (little-endian low/high), never assumed
+  atomic. Views obtained from a library mapping share ownership of the live
+  mapping, so cloning one (including moving it out of `Bram`/`Ddr`/`Mailbox`/
+  `CacheCtrl`) cannot outlive the mapping; the only raw-pointer constructor
+  (`Mmio::from_raw`) is `unsafe` and documents its caller-owned-lifetime
+  invariant;
 - `UioDevice`/`UioMap`/`MapPlan` metadata and planning primitives;
 - `GhrdHardware` bridge/reset primitives and `BringupControl<B>`
   core-release/warm-restart/watchdog primitives (`RestartStatus`,
-  `CoreRestartOptions`, `CoreRestartOutcome`, `RestartClearOutcome`) for the
-  reviewed GHRD bring-up window;
+  `DrainStage`, `CoreRestartOptions`, `CoreRestartOutcome`,
+  `RestartClearOutcome`) for the reviewed GHRD bring-up window;
 - composable protocols `Mailbox` (`HpsNotifyStatus`, `HpsNotifyEvent`,
-  `WaitMode`, `WaitStrategyUsed`), `Bram`, `BootOptions`, `boot_execute`,
-  `boot_execute_with_mode`;
-- `IngridHps` facade returning typed results for UIO, BRAM playground,
-  mailbox status/info/notify-wait/ack, boot run (IRQ-assisted or polled), GHRD
-  bridge/LED/core release & warm-restart controls, FPGA manager/overlay
-  inspection, and UIO interrupt control/wait.
+  `WaitMode`, `WaitStrategyUsed`), `Bram` (32 KiB handoff/result/IPC v2),
+  `Ddr` (`DdrAccessMode`, `DdrSelector`, `DdrTransport`, strict core<->HPS
+  translation and uncached staging/verification), `CacheCtrl` (`CacheCaps`,
+  `CacheStatus`, `CacheWindowInfo`, `CacheErrorMask`, `CacheMaintOutcome`),
+  `BootOptions`, `check_staging_ownership`, `boot_execute`,
+  `boot_execute_with_mode`, and `boot_send_request_without_staging`;
+- `IngridHps` facade returning typed results for UIO, 32 KiB BRAM playground,
+  64 MiB DDR3 inspection/read/write/verify, `ingrid_cache_ctrl`
+  info/status/drain/invalidate/error-clear, mailbox status/info/notify-wait/ack,
+  DDR-staged boot run (IRQ-assisted or polled, guarded against overwriting an
+  active payload), GHRD bridge/LED/core release & warm-restart controls, FPGA
+  manager/overlay inspection, and UIO interrupt control/wait.
 
 Linux UIO, `/dev/mem`, FPGA manager/configfs overlay, bridge controls and
 resets are implemented behind these APIs. The CLI is the first thin client:
@@ -98,12 +121,25 @@ ingrid-hps ... bram info [--device NAME] [--map INDEX]
 ingrid-hps ... bram read --offset OFFSET [--width 8|16|32|64] [--count N]
 ingrid-hps ... bram write --offset OFFSET --value VALUE [--width 8|16|32|64]
 ingrid-hps ... bram fill --offset OFFSET --count N --value VALUE [--width 8|16|32|64]
+ingrid-hps ... ddr info [--device NAME] [--map INDEX] [--dev-mem]
+ingrid-hps ... ddr read --offset OFFSET [--width 8|16|32|64] [--count N] [--dev-mem]
+ingrid-hps ... ddr write --offset OFFSET --value VALUE [--width 8|16|32|64] [--dev-mem]
+ingrid-hps ... ddr verify --payload FILE [--base 0x80000000] [--dev-mem]
+ingrid-hps ... cache info [--device NAME]
+ingrid-hps ... cache status [--device NAME]
+ingrid-hps ... cache drain [--device NAME] [--force] [--timeout MS]
+ingrid-hps ... cache invalidate [--device NAME] [--timeout MS]
+ingrid-hps ... cache clear-errors [--device NAME] [--overlap] [--timeout] [--protocol] [--unmapped]
 ingrid-hps ... mbox info [--device NAME]
 ingrid-hps ... mbox status [--device NAME]
 ingrid-hps ... mbox notify-status [--device NAME]
 ingrid-hps ... mbox notify-ack [--device NAME]
 ingrid-hps ... mbox notify-wait [--device NAME] [--timeout MS] [--clear-first] [--no-ack]
-ingrid-hps ... boot run --payload FILE [--base BASE] [--entry ENTRY] [--seq N] [--timeout MS] [--wait-mode auto|irq|poll]
+ingrid-hps ... mbox send-event [--event-id ID|usb-tx-data] [--usb-tx-data TEXT] [--buf-offset OFF] [--len N] [--cookie N]
+ingrid-hps ... ipc status [--bram-device NAME] [--mbox-device NAME]
+ingrid-hps ... ipc usb-tx --data TEXT [--buf-offset OFF] [--cookie N] [--timeout MS]
+ingrid-hps ... ipc smoke [--echo TEXT] [--usb-tx-data TEXT] [--buf-offset OFF] [--cookie N] [--timeout MS]
+ingrid-hps ... boot run --payload FILE [--base BASE] [--entry ENTRY] [--seq N] [--timeout MS] [--wait-mode auto|irq|poll] [--mode m|s]
 ingrid-hps ghrd status
 ingrid-hps ghrd bridge enable
 ingrid-hps ghrd sysid
@@ -114,6 +150,7 @@ ingrid-hps core status
 ingrid-hps core restart [--hold|--auto-resume] [--timeout-ms MS] [--hw-timeout-cycles N]
 ingrid-hps core restart-clear [--timeout] [--overlap]
 ingrid-hps core restart-timeout [--cycles N]
+ingrid-hps core reboot (--payload FILE | --no-stage --img-len BYTES) [--base ADDR] [--entry-pc ADDR] [--mode m|s] [--wait-mode auto|irq|poll] [--timeout-ms MS] [--hw-timeout-cycles N] [--dev-mem]
 ```
 
 `--sysfs-root` / `INGRID_SYSFS_ROOT` and `--dev-root` / `INGRID_DEV_ROOT`
@@ -122,18 +159,36 @@ select fixture roots for host checks. `--sim-socket <PATH>` /
 (`build/sim/verilator-hps/ingrid_fabric_sim`) through `SimBackend` instead of
 Linux UIO/`/dev/mem`. `INGRID_DEV_MEM` selects the physical memory node for the
 temporary `ghrd`/`core` commands (default `/dev/mem`).
-UIO devices are discovered by sysfs name (`ghrd-bram`, `ingrid-mbox`) and
-never guessed by `/dev/uioN` index. `bram` defaults to `ghrd-bram` map 0;
-`mbox` defaults to `ingrid-mbox`. BRAM commands verify the reviewed GHRD
-window (`0xff220000..0xff23ffff`, 128 KiB) before mapping.
+UIO devices are discovered by sysfs name (`ghrd-bram`, `ingrid-mbox`,
+`ingrid-cache`, `ingrid-ddr`) and never guessed by `/dev/uioN` index. `bram`
+defaults to `ghrd-bram` map 0; `mbox` defaults to `ingrid-mbox`; `cache`
+defaults to `ingrid-cache`; `ddr` defaults to `ingrid-ddr` (auto-falling back
+to `/dev/mem` `O_SYNC` if the UIO node is absent, or explicitly forced via
+`--dev-mem`). BRAM commands verify the reviewed GHRD 32 KiB window
+(`0xff220000..0xff227fff`, 32 KiB) before mapping, and DDR commands verify the
+64 MiB carveout (`0x30000000..0x33ffffff`).
 
-Mailbox-preserved ordering rules (docs/19 §6.5): stage/verify image readback
-through the same UIO mapping; write staging fields (two ordered 32-bit stores
-each) and verify readback; ring doorbell last (one 32-bit store); wait with a
-real mandatory deadline and sequence match; surface sticky OVERRUN/ACK_ERROR.
-All accesses go through bounded volatile MMIO; mapping is `MAP_SHARED`,
-device memory is non-cached via the kernel UIO `pgprot_noncached` path, and
-the library adds explicit memory barriers.
+Mailbox-preserved ordering rules (docs/19 §6.5) and DDR3 ownership guard:
+- Before staging into DDR3, `boot::check_staging_ownership` / `IngridHps::boot_run`
+  inspects `ingrid_bringup` (`core_held`, `released`, `restart_busy`, pending
+  restart errors) and `ingrid_mailbox` (`core.ready`, `core.busy`,
+  `irq.pending`, `core.result == Accepted`) and refuses with a typed
+  `BootError::StagingRefused(StagingGuardReason)` instructing `core restart`
+  whenever DDR3 is owned by a running payload or the bootloader is not idle.
+  Low-level `boot::send_request_without_staging` /
+  `IngridHps::boot_send_doorbell_only` preserves the explicit doorbell-only
+  test path for `BOOT_REASON_PAYLOAD_ACTIVE` without touching DDR3.
+- Ordered staging sequence: verify mailbox `ID` -> ownership guard -> stage
+  payload into DDR3 (`0x8000_0000..0x83FF_FFFF` <-> HPS phys
+  `0x3000_0000..0x33FF_FFFF`) and verify byte-for-byte readback through the
+  same uncached mapping -> write mailbox staging fields (two ordered 32-bit
+  stores each) and verify readback -> ring doorbell last (one 32-bit store) ->
+  wait with a real mandatory deadline and sequence match -> read bootloader
+  `HANDOFF` (`0x4000`) and `RESULT` (`0x4040`) in uncached 32 KiB BRAM.
+- All accesses go through bounded volatile MMIO; UIO mappings are `MAP_SHARED`
+  non-cached via Linux `UIO_MEM_PHYS` (`pgprot_noncached`), the `/dev/mem` DDR3
+  fallback opens with `O_SYNC`, and `Mmio` adds explicit ARM `dmb sy` memory
+  barriers.
 
 ## UIO interrupts behind the API
 
@@ -235,32 +290,44 @@ Interactive CLI example against a live simulator:
 ```bash
 build/sim/verilator-hps/ingrid_fabric_sim \
   --socket /tmp/ingrid.sock \
-  --bootloader build/sw/bootloader/bootloader.bin &
+  --bootloader build/sw/bootloader/bootloader.bin \
+  --ddr-wait-cycles 2 --ddr-read-latency 3 &
 
 export INGRID_SIM_SOCKET=/tmp/ingrid.sock
+cargo run --locked --bin ingrid-hps -- cache info
+cargo run --locked --bin ingrid-hps -- ddr info
 cargo run --locked --bin ingrid-hps -- core status
 cargo run --locked --bin ingrid-hps -- core release
 cargo run --locked --bin ingrid-hps -- mbox status
-cargo run --locked --bin ingrid-hps -- boot run --payload build/sw/payload/payload.bin --wait-mode irq
+cargo run --locked --bin ingrid-hps -- boot run --payload build/sw/ddr-proof/ddr-proof.bin --wait-mode irq
+cargo run --locked --bin ingrid-hps -- cache drain --force
 cargo run --locked --bin ingrid-hps -- core restart --auto-resume
 cargo run --locked --bin ingrid-hps -- boot run --payload build/sw/uart-payload/uart-payload.bin --wait-mode irq
 ```
 
 Hardware validation boundary:
 - **Verified by `SimBackend` + `verilator_e2e` / `verilator_cli_e2e`:** the real
-  Rust HAL, `Mmio`, `Bram`, `Mailbox`, `BringupControl`, `boot::execute_with_mode`,
-  and `ingrid-hps` CLI talking to real RTL (Spade RV64IM core, `ingrid_bringup`,
-  `ingrid_mailbox`, `ingrid_uart`, `ingrid_clint`, dual-port shared BRAM) and real
-  linked Zig firmware (`bootloader.bin`, `payload.bin`, `uart-payload.bin`),
-  including `uio_pdrv_genirq` level-IRQ / `UIO_IRQ_NONE` fallback semantics, reject
-  recovery, warm restart (`--hold` & `--auto-resume`), and UART TX serial output.
+  Rust HAL, `Mmio`, `Bram`, `Ddr`, `CacheCtrl`, `Mailbox`, `BringupControl`,
+  `boot::execute_with_mode`, Tokio `AsyncIpc`, and `ingrid-hps` CLI talking to
+  real RTL (Spade RV64IM core + `ingrid_cache_seam`, `ingrid_spade_core_wrapper`,
+  `ingrid_bringup` 4-bit `drain_stage`, `ingrid_cache_ctrl`, `ingrid_mailbox`,
+  `ingrid_uart`, `ingrid_clint`, 32 KiB dual-port shared BRAM) plus the shared
+  64 MiB behavioral `DdrMemoryModel` and real linked Zig firmware
+  (`bootloader.bin`, `payload.bin`, `uart-payload.bin`, >128 KiB
+  `ddr-proof.bin`, and DDR-linked `kernel.bin` with bidirectional BRAM IPC v2),
+  including `uio_pdrv_genirq` level-IRQ / `UIO_IRQ_NONE` fallback semantics,
+  ownership-guard refusal, reject recovery, warm restart (`--hold` &
+  `--auto-resume`) with BRAM+DDR persistence under stalled DDR, and UART TX
+  serial output.
 - **Not verified by simulation (DE10-Nano hardware required):** hard ARM Cortex-A9
-  HPS peripherals, SoCFPGA lightweight bridge / L3 remap / SYSID / LED PIO
-  (`ghrd *`), Linux `fpga_manager` / configfs overlays, real kernel `uio_pdrv_genirq`
-  / GIC SPI 43 / DTB bindings, Quartus QSys interconnect timing closure, and board
-  I/O pins. `SimBackend` explicitly rejects `ghrd *`, `fpga_managers`, and
-  `overlay_endpoint_available` with `BackendError::HardwareRequired` instead of
-  faking SoCFPGA bridge registers.
+  HPS peripherals, real Cyclone V SDRAM controller (`f2h_sdram0`) and U-Boot
+  `applycfg` lifecycle, SoCFPGA lightweight bridge / L3 remap / SYSID / LED PIO
+  (`ghrd *`), explicit Linux `/dev/mem` `O_SYNC` DDR mapping (`ddr --dev-mem`),
+  Linux `fpga_manager` / configfs overlays, real kernel `uio_pdrv_genirq`
+  / GIC SPI 43 / DTB bindings, Quartus QSys interconnect timing closure, and
+  board I/O pins. `SimBackend` explicitly rejects `ghrd *`, `ddr --dev-mem`,
+  `fpga_managers`, and `overlay_endpoint_available` with
+  `BackendError::HardwareRequired` instead of faking SoCFPGA bridge registers.
 
 `toolchain/install-zig.sh` remains the Zig firmware toolchain. Cargo build
 outputs stay under `build/` (`.cargo/config.toml`; the Ninja HPS edge writes
@@ -281,19 +348,21 @@ Python-first build policy.
 
 These steps require a board session and were not executed by this migration:
 
-1. Update the board's boot artifacts with newly built DTB/boot files, or
+1. Update the board's boot artifacts (`soc_system.rbf`, DTB with
+   `kernel-de10-nano-ddr-cache.patch`, and `boot.scr` running `fpga load` +
+   `bridge enable 2` so U-Boot releases LWHPS2FPGA only while unconditionally
+   executing `fpgaport_rst = 0x1FF` and `f2sdram` `applycfg` before Linux), or
    flash the newly built image manually, then reboot. A build never writes an
    SD card or programs the FPGA.
 2. Verify the kernel command line includes `uio_pdrv_genirq.of_id=uio_pdrv_genirq`
-   and the UIO bindings exist (`/sys/class/uio/` names `ghrd-bram`,
-   `ingrid-mbox`).
-3. Copy the ARM Cortex-A9 binary manually (`scp build/hps/ingrid-hps`), load
-   the reviewed matching GHRD bitstream explicitly over JTAG, then enable the
-   lightweight bridge and check SYSID (`ghrd bridge enable`, `ghrd status`).
-   The build never programs the FPGA.
-4. Confirm UIO maps and exercise BRAM as root (`uio list/show`, `bram info`,
-   `bram write/read/fill`). Do not touch BRAM until the GHRD is loaded and
-   bridge enabled.
+   and all four UIO bindings exist (`/sys/class/uio/` names `ghrd-bram`,
+   `ingrid-mbox`, `ingrid-cache`, `ingrid-ddr`) with `0x30000000..0x33ffffff`
+   excluded from Linux system RAM (`/reserved-memory` `no-map`).
+3. Copy the ARM Cortex-A9 binary manually (`scp build/hps/ingrid-hps`), verify
+   bridge/SYSID (`ghrd status`) and `cache info` / `ddr info`.
+4. Confirm UIO maps and exercise BRAM and DDR3 as root (`uio list/show`,
+   `bram info`, `ddr info`, `cache info`). Do not touch fabric registers until
+   the matching bitstream is configured and bridges are enabled.
 5. Core/boot trial remains explicit manual: `core release`, `mbox status`,
    `boot run --payload FILE` and read RESULT area. Hardware boot is not
    claimed without this session.
@@ -312,16 +381,19 @@ before reading/writing the seven-bit PIO.
 
 - `core status` reports `CONTROL`/`STATUS`, halt snapshot (`HALTED` is inactive
   under the trap core), `RESTART_STATUS` (`RESTART_BUSY`, `CORE_HELD`,
-  `ERR_TIMEOUT`, `ERR_OVERLAP`, `STALL_ACTIVE`, `FAULT_STAGE`, `FSM_STATE`),
-  `RESTART_TIMEOUT`, and `RESTART_EPOCH`.
+  `ERR_TIMEOUT`, `ERR_OVERLAP`, `STALL_ACTIVE`, 4-bit `FAULT_STAGE` and
+  `LIVE_STAGE` `0..10`, `FSM_STATE`), `RESTART_TIMEOUT`, and `RESTART_EPOCH`.
 - `core release` writes `CONTROL.CORE_RELEASE` and verifies synchronized
   `CORE_RELEASED`; it refuses to release while `RESTART_BUSY` or sticky
   `ERR_TIMEOUT` is active.
 - `core restart [--hold|--auto-resume] [--timeout-ms MS] [--hw-timeout-cycles N]`
   performs an HPS-requested warm core restart: quiesces the core's Avalon-MM
-  master and executes the 4-slave write-commit barrier without resetting
-  `mm_interconnect_0` or `onchip_memory2_0`, synchronously soft-resets the
-  core, UART, CLINT, and mailbox, and either holds the core in reset
+  master (including any stalled/delayed DDR transaction), executes the 5-slave
+  low-bus write-commit barrier (`BRAM`, `MBOX`, `UART`, `CLINT`, `CACHE_CTRL`),
+  runs platform DDR drain (`DRAIN_DDR`) and `ingrid_cache_seam` invalidation
+  (`INVAL_CACHE`) without resetting `mm_interconnect_0`, `onchip_memory2_0`,
+  `ingrid_cache_seam`, or DDR3, synchronously soft-resets the core, UART,
+  CLINT, `ingrid_cache_ctrl`, and mailbox, and either holds the core in reset
   (`--hold`, `AUTO_RESUME=0`) or resumes from PC `0x0000` (`--auto-resume`,
   `AUTO_RESUME=1`, default). It verifies `RESTART_EPOCH` increments and the
   expected `CORE_HELD`/`CORE_RELEASED` state is reached within `--timeout-ms`.
@@ -331,6 +403,16 @@ before reading/writing the seven-bit PIO.
 - `core restart-timeout [--cycles N]` reads or programs the 50 MHz hardware
   quiesce watchdog cycle threshold (`0` disables the watchdog; default
   `5_000_000`, 100 ms).
+- `core reboot (--payload FILE | --no-stage --img-len BYTES) [--mode m|s] ...`
+  performs a single unified, idempotent DDR-safe warm core reset and DDR boot
+  from any core state (held, bootloader idle, running M-mode, or running
+  S-mode): pre-validates the DDR boot range (`InvalidBootRange`) before
+  touching reset registers, runs `core restart --hold` (reporting typed
+  `DrainStage` timeouts on stall without releasing the core), stages &
+  verifies `[base, base+len)` in DDR while the core is held in reset (or
+  verifies DDR readability with zero DDR writes under `--no-stage`), releases
+  the core, waits for `CORE_STATUS.CORE_READY` (`Mailbox::wait_ready_with_mode`),
+  and executes the ordered mailbox boot handoff.
 
 ## FPGA manager behind the API
 
@@ -344,25 +426,29 @@ command, SSH, networking, or hardware load is added in this migration.
 
 - Automated coverage: `cargo test --workspace --locked` runs the library's
   hardware-independent behavioral tests (UIO fixtures, temp-file mmap, MMIO
-  bounds/ordering, BRAM staging/handoff/result, mailbox sequencing/errors,
-  `HPS_NOTIFY` W1C readback & race-free UIO IRQ wait/fallback, boot ordering,
-  GHRD helpers, `BringupControl` warm-restart/watchdog/error-recovery state
-  machines, FPGA-manager reporting, and UIO interrupt enable/disable/wait/
-  timeout/hangup via pipe, socketpair and FIFO stand-ins). Fixture tests are
-  not hardware.
-- Board-verified (2026-12-26 / 2026-12-30, with FPGA configuration performed
-  manually over JTAG via `quartus_pgm`): `/sys/class/uio` `ghrd-bram` and
-  `ingrid-mbox` (both legacy IRQ-less polling fallback and live Linux
-  GIC/`uio_pdrv_genirq` SPI `43` interrupt delivery on the patched DTB:
-  `mbox notify-wait`/`notify-ack`, `boot run --wait-mode irq|auto`), `/dev/mem`
-  bridge/LED/SYSID, `core release`, repeatable warm core restart
-  (`core restart --hold` with BRAM preservation, 5× consecutive
+  bounds/ordering, 32 KiB BRAM handoff/result/IPC v2, 64 MiB DDR3 translation/
+  staging/verification and `O_SYNC` `/dev/mem` fallback, `ingrid_cache_ctrl`
+  capabilities/drain/invalidate/error-clear, mailbox sequencing/errors,
+  `HPS_NOTIFY` W1C readback & race-free UIO IRQ wait/fallback, boot ordering
+  and active-payload ownership guard, GHRD helpers, `BringupControl` 4-bit
+  `DrainStage` warm-restart/watchdog/error-recovery state machines,
+  FPGA-manager reporting, and UIO interrupt enable/disable/wait/timeout/hangup
+  via pipe, socketpair and FIFO stand-ins). Fixture tests are not hardware.
+- Board-verified (2026-12-26 / 2026-12-30 on the prior 128 KiB BRAM baseline,
+  with FPGA configuration performed manually over JTAG via `quartus_pgm`):
+  `/sys/class/uio` `ghrd-bram` and `ingrid-mbox` (both legacy IRQ-less polling
+  fallback and live Linux GIC/`uio_pdrv_genirq` SPI `43` interrupt delivery on
+  the patched DTB: `mbox notify-wait`/`notify-ack`, `boot run --wait-mode
+  irq|auto`), `/dev/mem` bridge/LED/SYSID, `core release`, repeatable warm core
+  restart (`core restart --hold` with BRAM preservation, 5× consecutive
   `core restart --auto-resume` payload switches, and `core restart-timeout`
   read/write/restore — resetting only the soft-core subsystem, distinct from
   FPGA reconfiguration), and end-to-end Zig `uart-payload` TX + `payload`
   boot handoff at 50 MHz (`docs/history/bringup-log/31-hps-uio-irq-and-warm-restart-bringup.md`).
-- **Pending / not implemented on DE10-Nano hardware:** Rust-controlled FPGA
-  programming (no SD-card writes, FPGA programming, SSH, or networking were
-  added; FPGA reconfiguration remains manual over JTAG), fabric UART RX board
-  validation, dedicated live-board RV64M and CLINT IRQ payload runs, and
+- **Pending / not yet verified on DE10-Nano hardware:** live board execution
+  with the new split 32 KiB BRAM / 64 MiB DDR3 bitstream (`f2h_sdram0`,
+  `ingrid-ddr`, `ingrid-cache`, U-Boot `boot.scr` compressed `.rbf` +
+  `bridge enable 2` `applycfg`), Rust-controlled FPGA programming (no SD-card
+  writes, FPGA programming, SSH, or networking were added), fabric UART RX
+  board validation, dedicated live-board RV64M and CLINT IRQ payload runs, and
   live-board fault injection of stalled-target watchdog recovery (`core restart-clear`).

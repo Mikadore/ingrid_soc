@@ -9,12 +9,15 @@ use clap::{Parser, Subcommand};
 use std::time::Duration;
 
 use ingrid_hps::error::{
-    BootError, BramError, GhrdError, HpsError, IpcError, MailboxError, UioError, WaitError,
+    BootError, BramError, CacheCtrlError, DdrError, GhrdError, HpsError, IpcError, MailboxError,
+    UioError, WaitError,
 };
 use ingrid_hps::platform;
 use ingrid_hps::{
-    AccessWidth, BootRunOptions, BoundaryConfig, BramSelector, CoreRestartOptions, CoreResult,
-    IngridHps, MboxInfo, RestartStatus, UioIrqControlResult, WaitMode,
+    AccessWidth, BootMode, BootRunOptions, BoundaryConfig, BramSelector, CacheErrorMask,
+    CacheStatus, CoreRebootOptions, CoreRestartOptions, CoreResult, DdrAccessMode, DdrSelector,
+    DdrTransport, IngridHps, KernelIpcVersion, M2sHeader, MboxInfo, RebootPayloadSource,
+    RestartStatus, UioIrqControlResult, WaitMode,
 };
 
 #[derive(Parser, Debug)]
@@ -48,13 +51,25 @@ enum Command {
     #[command(subcommand)]
     Uio(UioCommand),
 
-    /// GHRD BRAM playground commands.
+    /// GHRD BRAM playground commands (32 KiB on-chip RAM).
     #[command(subcommand)]
     Bram(BramCommand),
 
-    /// Ingrid mailbox inspection commands.
+    /// Ingrid DDR3 main-memory commands (64 MiB carveout).
+    #[command(subcommand)]
+    Ddr(DdrCommand),
+
+    /// Ingrid cache/DDR control block (`ingrid_cache_ctrl`) commands.
+    #[command(subcommand)]
+    Cache(CacheCommand),
+
+    /// Ingrid mailbox inspection and typed event commands.
     #[command(subcommand)]
     Mbox(MboxCommand),
+
+    /// Bidirectional IPC v2 (`0x5000..0x7FFF`) and M-to-S monitor event commands.
+    #[command(subcommand)]
+    Ipc(IpcCommand),
 
     /// Ordered HPS->bootloader boot request.
     #[command(subcommand)]
@@ -159,6 +174,109 @@ enum BramCommand {
 }
 
 #[derive(Subcommand, Debug)]
+enum DdrCommand {
+    /// Show DDR3 carveout mapping, core<->HPS translation, and active transport.
+    Info {
+        #[arg(long, default_value = "ingrid-ddr")]
+        device: String,
+        #[arg(long = "map", default_value = "0")]
+        map_index: usize,
+        /// Require explicit /dev/mem (O_SYNC) mapping instead of UIO auto-discovery.
+        #[arg(long)]
+        dev_mem: bool,
+    },
+    /// Read 8/16/32/64-bit words from DDR3 at a zero-based DDR byte offset.
+    Read {
+        #[arg(long, default_value = "ingrid-ddr")]
+        device: String,
+        #[arg(long = "map", default_value = "0")]
+        map_index: usize,
+        #[arg(long)]
+        dev_mem: bool,
+        #[arg(long, value_parser = parse_u64_auto)]
+        offset: u64,
+        #[arg(long, value_parser = parse_width)]
+        width: Option<AccessWidth>,
+        #[arg(long, value_parser = parse_positive_usize)]
+        count: Option<usize>,
+    },
+    /// Write and verify an 8/16/32/64-bit word in DDR3 at a zero-based DDR byte offset.
+    Write {
+        #[arg(long, default_value = "ingrid-ddr")]
+        device: String,
+        #[arg(long = "map", default_value = "0")]
+        map_index: usize,
+        #[arg(long)]
+        dev_mem: bool,
+        #[arg(long, value_parser = parse_u64_auto)]
+        offset: u64,
+        #[arg(long, value_parser = parse_width)]
+        width: Option<AccessWidth>,
+        #[arg(long, value_parser = parse_u64_auto)]
+        value: u64,
+    },
+    /// Verify a payload binary file against DDR3 contents at core address `--base`.
+    Verify {
+        #[arg(long, value_name = "FILE")]
+        payload: String,
+        #[arg(long, value_parser = parse_u64_auto)]
+        base: Option<u64>,
+        #[arg(long, default_value = "ingrid-ddr")]
+        device: String,
+        #[arg(long = "map", default_value = "0")]
+        map_index: usize,
+        #[arg(long)]
+        dev_mem: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum CacheCommand {
+    /// Inspect `ingrid_cache_ctrl` identity, capabilities, DDR window, and status.
+    Info {
+        #[arg(long, default_value = "ingrid-cache")]
+        device: String,
+    },
+    /// Inspect `ingrid_cache_ctrl` live status, dirty bank mask, errors, and epoch.
+    Status {
+        #[arg(long, default_value = "ingrid-cache")]
+        device: String,
+    },
+    /// Issue `CMD.DRAIN` (or `CMD.DRAIN_FORCE` with `--force`) and wait for completion.
+    Drain {
+        #[arg(long, default_value = "ingrid-cache")]
+        device: String,
+        /// Force readback barriers across all 8 SDRAM banks even when clean.
+        #[arg(long)]
+        force: bool,
+        #[arg(long, value_name = "MS", value_parser = parse_u64_auto)]
+        timeout: Option<u64>,
+    },
+    /// Issue `CMD.INVAL_ALL` and wait for completion.
+    Invalidate {
+        #[arg(long, default_value = "ingrid-cache")]
+        device: String,
+        #[arg(long, value_name = "MS", value_parser = parse_u64_auto)]
+        timeout: Option<u64>,
+    },
+    /// Clear sticky `ERR_*` status bits via W1C `ERR_CLEAR` (all bits if none specified).
+    ClearErrors {
+        #[arg(long, default_value = "ingrid-cache")]
+        device: String,
+        #[arg(long)]
+        overlap: bool,
+        #[arg(long)]
+        timeout: bool,
+        #[arg(long)]
+        protocol: bool,
+        #[arg(long)]
+        unmapped: bool,
+        #[arg(long, value_name = "MS", value_parser = parse_u64_auto)]
+        poll_timeout: Option<u64>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 enum MboxCommand {
     Info {
         #[arg(long, default_value = "ingrid-mbox")]
@@ -192,6 +310,98 @@ enum MboxCommand {
         #[arg(long)]
         no_ack: bool,
     },
+    /// Send a typed `MBOX_CMD_EVENT` doorbell to the resident M-mode monitor.
+    SendEvent {
+        #[arg(long, default_value = "ingrid-mbox")]
+        device: String,
+        #[arg(long, default_value = "ghrd-bram")]
+        bram_device: String,
+        /// 24-bit event ID (integer or 'usb-tx-data' / 'uart-rx'; default: 2 = USB_TX_DATA).
+        #[arg(long, default_value = "usb-tx-data", value_parser = parse_event_id)]
+        event_id: u32,
+        /// Optional UTF-8 payload staged into uncached BRAM USB_TX_BUF before ringing the doorbell.
+        #[arg(long, value_name = "TEXT")]
+        usb_tx_data: Option<String>,
+        /// USB_TX_BUF byte offset (`arg0`, default: 0).
+        #[arg(long, default_value = "0", value_parser = parse_u64_auto)]
+        buf_offset: u64,
+        /// Transfer byte length (`arg1`; inferred from `--usb-tx-data` when omitted).
+        #[arg(long, value_parser = parse_u64_auto)]
+        len: Option<u64>,
+        /// Transfer cookie (`arg2`, default: 1).
+        #[arg(long, default_value = "1", value_parser = parse_u64_auto)]
+        cookie: u64,
+        /// Raw override for `arg0` (`IMG_BASE`).
+        #[arg(long, value_parser = parse_u64_auto)]
+        arg0: Option<u64>,
+        /// Raw override for `arg1` (`IMG_LEN`).
+        #[arg(long, value_parser = parse_u64_auto)]
+        arg1: Option<u64>,
+        /// Raw override for `arg2` (`ENTRY_PC`, typed value only).
+        #[arg(long, value_parser = parse_u64_auto)]
+        arg2: Option<u64>,
+        /// Explicit doorbell sequence (default: DOORBELL_COUNT + 1).
+        #[arg(long, value_parser = parse_u64_auto)]
+        seq: Option<u64>,
+        /// Wait timeout in milliseconds (default: 2000).
+        #[arg(long, default_value = "2000", value_parser = parse_u64_auto)]
+        timeout: u64,
+        /// Return immediately after ringing the doorbell without waiting for M-mode ACK.
+        #[arg(long)]
+        no_wait_ack: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum IpcCommand {
+    /// Inspect IPC v2 (`0x5000..0x7FFF`) and M-to-S monitor (`0x4800..0x4FFF`) status read-only.
+    Status {
+        #[arg(long, default_value = "ghrd-bram")]
+        bram_device: String,
+        #[arg(long, default_value = "ingrid-mbox")]
+        mbox_device: String,
+    },
+    /// Send a `USB_TX_DATA` event over a single-process Tokio IPC v2 session and verify `OP_EVT_USB_TX_DONE` + FNV-1a checksum.
+    UsbTx {
+        #[arg(long, default_value = "ghrd-bram")]
+        bram_device: String,
+        #[arg(long, default_value = "ingrid-mbox")]
+        mbox_device: String,
+        /// UTF-8 payload written to BRAM USB_TX_BUF (1..=896 bytes).
+        #[arg(long, value_name = "TEXT")]
+        data: String,
+        /// Byte offset inside USB_TX_BUF (default: 0).
+        #[arg(long, default_value = "0", value_parser = parse_u64_auto)]
+        buf_offset: u64,
+        /// Transfer cookie correlated in `OP_EVT_USB_TX_DONE` and `m2s_events` header.
+        #[arg(long, default_value = "1", value_parser = parse_u64_auto)]
+        cookie: u64,
+        /// Timeout in milliseconds (default: 5000).
+        #[arg(long, default_value = "5000", value_parser = parse_u64_auto)]
+        timeout: u64,
+    },
+    /// Run a single-process bidirectional IPC v2 smoke check (PING, ECHO, GET_STATS, TEST_CALL_HPS, optional USB_TX_DATA).
+    Smoke {
+        #[arg(long, default_value = "ghrd-bram")]
+        bram_device: String,
+        #[arg(long, default_value = "ingrid-mbox")]
+        mbox_device: String,
+        /// Payload for the `ECHO` request.
+        #[arg(long, default_value = "ingrid-smode-ipc-smoke")]
+        echo: String,
+        /// Optional UTF-8 payload to also exercise Mailbox -> M-monitor -> SSIP -> S-handler `USB_TX_DATA`.
+        #[arg(long, value_name = "TEXT")]
+        usb_tx_data: Option<String>,
+        /// Byte offset inside USB_TX_BUF (default: 0).
+        #[arg(long, default_value = "0", value_parser = parse_u64_auto)]
+        buf_offset: u64,
+        /// Transfer cookie for optional `--usb-tx-data` (default: 0x55534201).
+        #[arg(long, default_value = "0x55534201", value_parser = parse_u64_auto)]
+        cookie: u64,
+        /// Timeout in milliseconds (default: 5000).
+        #[arg(long, default_value = "5000", value_parser = parse_u64_auto)]
+        timeout: u64,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -210,6 +420,9 @@ enum BootCommand {
         /// Result wait strategy: auto (IRQ with polling fallback), irq, or poll.
         #[arg(long, default_value = "auto", value_parser = parse_wait_mode)]
         wait_mode: WaitMode,
+        /// Target privilege mode: m (legacy M-mode, default) or s (S-mode via resident M-monitor).
+        #[arg(long, default_value = "m", value_parser = parse_boot_mode)]
+        mode: BootMode,
     },
 }
 
@@ -271,6 +484,42 @@ enum CoreCommand {
         #[arg(long, value_name = "CYCLES", value_parser = parse_u32_auto)]
         cycles: Option<u32>,
     },
+    /// Unified, idempotent DDR-safe warm core reset + DDR stage/verify + boot handoff.
+    Reboot {
+        /// Payload binary to stage into DDR while the core is held in reset.
+        #[arg(long, value_name = "FILE", conflicts_with = "no_stage")]
+        payload: Option<String>,
+        /// Reuse an image already present in DDR (zero DDR writes; requires --img-len).
+        #[arg(long, conflicts_with = "payload")]
+        no_stage: bool,
+        /// Image byte length in DDR when using --no-stage.
+        #[arg(long, value_name = "BYTES", value_parser = parse_u64_auto)]
+        img_len: Option<u64>,
+        /// Core DDR base address (default: 0x80000000).
+        #[arg(long, value_parser = parse_u64_auto)]
+        base: Option<u64>,
+        /// Core DDR entry point (default: --base; must be 4-byte aligned inside image).
+        #[arg(long = "entry-pc", alias = "entry", value_parser = parse_u64_auto)]
+        entry_pc: Option<u64>,
+        /// Target privilege mode: m (legacy M-mode, default) or s (S-mode via resident M-monitor).
+        #[arg(long, default_value = "m", value_parser = parse_boot_mode)]
+        mode: BootMode,
+        /// Wait strategy for CORE_READY and boot result: auto, irq, or poll.
+        #[arg(long, default_value = "auto", value_parser = parse_wait_mode)]
+        wait_mode: WaitMode,
+        /// Explicit doorbell sequence (default: DOORBELL_COUNT + 1 after soft-reset).
+        #[arg(long, value_parser = parse_u64_auto)]
+        seq: Option<u64>,
+        /// Timeout in milliseconds per bounded phase (default: 2000).
+        #[arg(long = "timeout-ms", alias = "timeout", value_name = "MS", value_parser = parse_u64_auto)]
+        timeout_ms: Option<u64>,
+        /// Optional hardware drain watchdog timeout in clk_0 cycles (0 = infinite).
+        #[arg(long, value_name = "CYCLES", value_parser = parse_u32_auto)]
+        hw_timeout_cycles: Option<u32>,
+        /// Require explicit /dev/mem (O_SYNC) mapping for DDR instead of UIO auto-discovery.
+        #[arg(long)]
+        dev_mem: bool,
+    },
 }
 
 
@@ -285,6 +534,22 @@ fn parse_wait_mode(raw: &str) -> Result<WaitMode, String> {
         "irq" => Ok(WaitMode::Irq),
         "poll" => Ok(WaitMode::Poll),
         _ => Err("--wait-mode must be one of: auto, irq, poll".to_string()),
+    }
+}
+
+fn parse_boot_mode(raw: &str) -> Result<BootMode, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "m" | "machine" | "m-mode" => Ok(BootMode::Machine),
+        "s" | "supervisor" | "s-mode" | "smode" => Ok(BootMode::Supervisor),
+        _ => Err("--mode must be one of: m, s".to_string()),
+    }
+}
+
+fn parse_event_id(raw: &str) -> Result<u32, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "usb-tx-data" | "usb_tx_data" => Ok(u32::from(platform::M2S_EVENT_USB_TX_DATA)),
+        "uart-rx" | "uart_rx" => Ok(u32::from(platform::M2S_EVENT_UART_RX)),
+        _ => parse_u32_auto(raw),
     }
 }
 
@@ -393,9 +658,50 @@ fn report_error(err: &HpsError, device_name: Option<&str>) {
         HpsError::Uio(UioError::GhrdBramRangeMismatch)
         | HpsError::Mailbox(MailboxError::GhrdBramRangeMismatch) => {
             eprintln!(
-                "Error: map does not match the reviewed GHRD BRAM window 0xff220000..0xff23ffff"
+                "Error: map does not match the reviewed GHRD BRAM window 0xff220000..0xff227fff"
             );
         }
+        HpsError::Uio(UioError::DdrRangeMismatch)
+        | HpsError::Ddr(DdrError::Uio(UioError::DdrRangeMismatch)) => {
+            eprintln!(
+                "Error: map does not match the Ingrid DDR3 carveout window 0x30000000..0x33ffffff"
+            );
+        }
+        HpsError::Uio(UioError::CacheCtrlRangeMismatch)
+        | HpsError::CacheCtrl(CacheCtrlError::Uio(UioError::CacheCtrlRangeMismatch)) => {
+            eprintln!(
+                "Error: map does not match the expected Ingrid cache/DDR control HPS window 0xff209000"
+            );
+        }
+        HpsError::Ddr(DdrError::Uio(UioError::DeviceNotFound))
+        | HpsError::CacheCtrl(CacheCtrlError::Uio(UioError::DeviceNotFound)) => {
+            eprintln!("Error: UIO device '{name}' not found");
+        }
+        HpsError::Boot(BootError::StagingRefused(reason)) => {
+            eprintln!("Error: {reason}");
+        }
+        HpsError::Boot(BootError::InvalidBootRange {
+            base,
+            entry,
+            img_len,
+            reason,
+        }) => {
+            eprintln!(
+                "Error: invalid DDR boot range (base 0x{base:x}, entry 0x{entry:x}, len 0x{img_len:x}): {reason}"
+            );
+        }
+        HpsError::Boot(BootError::Ddr(DdrError::ImageVerifyMismatch(offset))) => {
+            eprintln!(
+                "Error: staged DDR image readback mismatch at image byte offset 0x{offset:x}"
+            );
+        }
+        HpsError::Boot(BootError::Ddr(DdrError::ImageEmpty)) => {
+            eprintln!("Error: payload file is empty");
+        }
+        HpsError::Boot(BootError::Ddr(DdrError::ImageOutOfPayloadRegion)) => {
+            eprintln!("Error: image is not fully inside the DDR payload region");
+        }
+        HpsError::Boot(BootError::Ddr(err)) => eprintln!("Error: {err}"),
         HpsError::Mailbox(MailboxError::MalformedData) => {
             eprintln!("Error: malformed UIO metadata under {name}");
         }
@@ -493,7 +799,10 @@ fn main() {
     let exit_code = match cli.command {
         Command::Uio(cmd) => run_uio(&hps, cmd),
         Command::Bram(cmd) => run_bram(&hps, cmd),
+        Command::Ddr(cmd) => run_ddr(&hps, cmd),
+        Command::Cache(cmd) => run_cache(&hps, cmd),
         Command::Mbox(cmd) => run_mbox(&hps, cmd),
+        Command::Ipc(cmd) => run_ipc(&hps, cmd),
         Command::Boot(cmd) => run_boot(&hps, cmd),
         Command::Ghrd(cmd) => run_ghrd(&hps, cmd),
         Command::Core(cmd) => run_core(&hps, cmd),
@@ -503,6 +812,314 @@ fn main() {
 
 fn selector(device: String, map_index: usize) -> BramSelector {
     BramSelector { device, map_index }
+}
+
+fn ddr_selector(device: String, map_index: usize, dev_mem: bool) -> DdrSelector {
+    DdrSelector {
+        device,
+        map_index,
+        mode: if dev_mem {
+            DdrAccessMode::DevMem
+        } else {
+            DdrAccessMode::Auto
+        },
+    }
+}
+
+fn run_ddr(hps: &IngridHps, cmd: DdrCommand) -> i32 {
+    match cmd {
+        DdrCommand::Info {
+            device,
+            map_index,
+            dev_mem,
+        } => {
+            let sel = ddr_selector(device.clone(), map_index, dev_mem);
+            match hps.ddr_info(&sel) {
+                Ok(info) => {
+                    println!("Transport: {}", info.transport.kind_name());
+                    if let Some(path) = &info.dev_path {
+                        println!("Device file: {path}");
+                    }
+                    match &info.transport {
+                        DdrTransport::Uio {
+                            device_name,
+                            index,
+                            map_index,
+                            map_name,
+                        } => {
+                            println!("Device: {device_name} (uio{index}, map {map_index})");
+                            if !map_name.is_empty() {
+                                println!("Map name: {map_name}");
+                            }
+                        }
+                        DdrTransport::Sim { device_name, index } => {
+                            println!("Device: {device_name} (uio{index})");
+                        }
+                        DdrTransport::DevMem { path } => {
+                            println!("Fallback: {path} (O_SYNC noncached mmap + dmb sy)");
+                        }
+                        DdrTransport::Custom => {}
+                    }
+                    println!(
+                        "Core window: 0x{:08x}..0x{:08x}",
+                        info.core_base, info.core_end
+                    );
+                    println!(
+                        "HPS physical carveout: 0x{:08x}..0x{:08x}",
+                        info.hps_phys_base, info.hps_phys_end
+                    );
+                    println!(
+                        "Size: {} bytes ({} MiB); mapped: {} bytes",
+                        info.size_bytes,
+                        info.size_bytes / (1024 * 1024),
+                        info.mmio_len
+                    );
+                    0
+                }
+                Err(err) => {
+                    report_error(&err, Some(&device));
+                    1
+                }
+            }
+        }
+        DdrCommand::Read {
+            device,
+            map_index,
+            dev_mem,
+            offset,
+            width,
+            count,
+        } => {
+            let sel = ddr_selector(device.clone(), map_index, dev_mem);
+            let width = width.unwrap_or(AccessWidth::W32);
+            let count = count.unwrap_or(1);
+            match hps.ddr_read(&sel, offset, width, count) {
+                Ok(samples) => {
+                    for sample in samples {
+                        print_mmio_line(width, sample.offset, sample.value);
+                    }
+                    0
+                }
+                Err(err) => {
+                    report_error(&err, Some(&device));
+                    1
+                }
+            }
+        }
+        DdrCommand::Write {
+            device,
+            map_index,
+            dev_mem,
+            offset,
+            width,
+            value,
+        } => {
+            let sel = ddr_selector(device.clone(), map_index, dev_mem);
+            let width = width.unwrap_or(AccessWidth::W32);
+            match hps.ddr_write(&sel, offset, width, value) {
+                Ok(result) => {
+                    print_mmio_line(result.width, result.offset, result.value);
+                    println!(
+                        "DDR write verified (core 0x{:08x}, hps phys 0x{:08x}, readback 0x{:x})",
+                        result.core_addr, result.hps_phys_addr, result.readback
+                    );
+                    0
+                }
+                Err(err) => {
+                    report_error(&err, Some(&device));
+                    1
+                }
+            }
+        }
+        DdrCommand::Verify {
+            payload,
+            base,
+            device,
+            map_index,
+            dev_mem,
+        } => {
+            let sel = ddr_selector(device.clone(), map_index, dev_mem);
+            let base = base.unwrap_or(platform::PAYLOAD_BASE);
+            match hps.ddr_verify(&sel, &payload, base) {
+                Ok(result) => {
+                    println!(
+                        "DDR verify OK: {} ({} bytes) matches core 0x{:08x} (HPS phys 0x{:08x})",
+                        payload, result.len, result.base, result.hps_phys_base
+                    );
+                    0
+                }
+                Err(err) => {
+                    report_error(&err, Some(&device));
+                    1
+                }
+            }
+        }
+    }
+}
+
+fn print_cache_status(status: &CacheStatus) {
+    println!("STATUS: 0x{:016x}", status.raw);
+    println!("  BUSY:            {}", yes_no(status.busy));
+    println!("  DRAIN_DONE:      {}", yes_no(status.drain_done));
+    println!("  INVAL_DONE:      {}", yes_no(status.inval_done));
+    println!("  DDR_DIRTY:       {}", yes_no(status.ddr_dirty));
+    println!("  DIRTY_BANK_MASK: 0x{:02x}", status.dirty_bank_mask);
+    println!("  MAINT_EPOCH:     {}", status.maint_epoch);
+    println!(
+        "  ERRORS:          OVERLAP {}, TIMEOUT {}, PROTOCOL {}, UNMAPPED {}",
+        on_off(status.err_overlap),
+        on_off(status.err_timeout),
+        on_off(status.err_protocol),
+        on_off(status.err_unmapped),
+    );
+}
+
+fn run_cache(hps: &IngridHps, cmd: CacheCommand) -> i32 {
+    match cmd {
+        CacheCommand::Info { device } => match hps.cache_info(&device) {
+            Ok(info) => {
+                println!("Device: {} (uio{})", info.device_name, info.index);
+                println!("Device file: {}", info.dev_path);
+                if let Some(plan) = &info.plan {
+                    println!(
+                        "Physical window: 0x{:x}..0x{:x}",
+                        plan.physical_start,
+                        plan.physical_end()
+                    );
+                }
+                println!(
+                    "ID: 0x{:016x} ({})",
+                    info.id_raw,
+                    if info.id_ok { "ok" } else { "MISMATCH" }
+                );
+                println!(
+                    "CAPS: 0x{:016x} (version {}, expected {}: {})",
+                    info.caps.raw,
+                    info.caps.version,
+                    info.expected_version,
+                    if info.caps_ok { "ok" } else { "MISMATCH" }
+                );
+                println!(
+                    "  HAS_CACHE_STORAGE: {}",
+                    yes_no(info.caps.has_cache_storage)
+                );
+                println!("  UNIFIED_I_D:       {}", yes_no(info.caps.unified_i_d));
+                println!("  HAS_DRAIN:         {}", yes_no(info.caps.has_drain));
+                println!("  HAS_INVAL_ALL:     {}", yes_no(info.caps.has_inval_all));
+                println!("  HAS_WRITEBACK:     {}", yes_no(info.caps.has_writeback));
+                println!(
+                    "  LINE_BYTES:        {} (log2={})",
+                    info.caps.line_bytes(),
+                    info.caps.line_log2
+                );
+                println!(
+                    "  SIZE_KIB:          {} KiB; WAYS: {}",
+                    info.caps.size_kib, info.caps.ways
+                );
+                println!(
+                    "  DDR_WINDOW:        {} MiB (log2={})",
+                    info.caps.ddr_window_bytes() / (1024 * 1024),
+                    info.caps.ddr_window_log2
+                );
+                println!(
+                    "DDR_CORE_BASE:     0x{:016x}",
+                    info.window.ddr_core_base
+                );
+                println!("DDR_SPAN:          0x{:016x}", info.window.ddr_span);
+                println!(
+                    "DDR_HPS_PHYS_BASE: 0x{:016x}",
+                    info.window.ddr_hps_phys_base
+                );
+                print_cache_status(&info.status);
+                if info.id_ok && info.caps_ok { 0 } else { 1 }
+            }
+            Err(err) => {
+                report_error(&err, Some(&device));
+                1
+            }
+        },
+        CacheCommand::Status { device } => match hps.cache_status(&device) {
+            Ok(status) => {
+                print_cache_status(&status);
+                0
+            }
+            Err(err) => {
+                report_error(&err, Some(&device));
+                1
+            }
+        },
+        CacheCommand::Drain {
+            device,
+            force,
+            timeout,
+        } => {
+            let timeout_ms = timeout.unwrap_or(ingrid_hps::protocol::cache_ctrl::DEFAULT_TIMEOUT_MS);
+            match hps.cache_drain(&device, force, timeout_ms) {
+                Ok(out) => {
+                    println!(
+                        "Cache/DDR {} completed (epoch {} -> {})",
+                        if force { "forced drain" } else { "drain" },
+                        out.epoch_before,
+                        out.epoch_after
+                    );
+                    print_cache_status(&out.status);
+                    0
+                }
+                Err(err) => {
+                    report_error(&err, Some(&device));
+                    1
+                }
+            }
+        }
+        CacheCommand::Invalidate { device, timeout } => {
+            let timeout_ms = timeout.unwrap_or(ingrid_hps::protocol::cache_ctrl::DEFAULT_TIMEOUT_MS);
+            match hps.cache_invalidate(&device, timeout_ms) {
+                Ok(out) => {
+                    println!(
+                        "Cache invalidate-all completed (epoch {} -> {})",
+                        out.epoch_before, out.epoch_after
+                    );
+                    print_cache_status(&out.status);
+                    0
+                }
+                Err(err) => {
+                    report_error(&err, Some(&device));
+                    1
+                }
+            }
+        }
+        CacheCommand::ClearErrors {
+            device,
+            overlap,
+            timeout,
+            protocol,
+            unmapped,
+            poll_timeout,
+        } => {
+            let mask = if !(overlap || timeout || protocol || unmapped) {
+                CacheErrorMask::all()
+            } else {
+                CacheErrorMask {
+                    overlap,
+                    timeout,
+                    protocol,
+                    unmapped,
+                }
+            };
+            let timeout_ms = poll_timeout.unwrap_or(200);
+            match hps.cache_clear_errors(&device, mask, timeout_ms) {
+                Ok(status) => {
+                    println!("Cache error clear applied (mask 0x{:02x})", mask.to_raw());
+                    print_cache_status(&status);
+                    0
+                }
+                Err(err) => {
+                    report_error(&err, Some(&device));
+                    1
+                }
+            }
+        }
+    }
 }
 
 fn run_uio(hps: &IngridHps, cmd: UioCommand) -> i32 {
@@ -890,6 +1507,299 @@ fn run_mbox(hps: &IngridHps, cmd: MboxCommand) -> i32 {
                 1
             }
         },
+        MboxCommand::SendEvent {
+            device,
+            bram_device,
+            event_id,
+            usb_tx_data,
+            buf_offset,
+            len,
+            cookie,
+            arg0,
+            arg1,
+            arg2,
+            seq,
+            timeout,
+            no_wait_ack,
+        } => {
+            if let Some(text) = usb_tx_data {
+                if event_id == u32::from(platform::M2S_EVENT_USB_TX_DATA)
+                    && arg0.is_none()
+                    && arg1.is_none()
+                    && arg2.is_none()
+                    && len.is_none()
+                    && !no_wait_ack
+                {
+                    let bram_sel = selector(bram_device.clone(), 0);
+                    return match hps.mbox_send_usb_tx_data(
+                        &device,
+                        &bram_sel,
+                        buf_offset,
+                        text.as_bytes(),
+                        cookie,
+                        seq,
+                        timeout,
+                    ) {
+                        Ok(receipt) => {
+                            println!("USB_TX_DATA event sent on '{device}':");
+                            println!("  MBOX_SEQ:          {}", receipt.mbox_seq);
+                            println!("  BUF_OFFSET:        0x{:x}", receipt.buf_offset);
+                            println!("  LEN:               {} bytes", receipt.len);
+                            println!("  COOKIE:            0x{:016x}", receipt.cookie);
+                            println!(
+                                "  EXPECTED_CHECKSUM: 0x{:016x}",
+                                receipt.expected_checksum
+                            );
+                            0
+                        }
+                        Err(err) => {
+                            report_error(&err, Some(&device));
+                            1
+                        }
+                    };
+                }
+                let bram_sel = selector(bram_device.clone(), 0);
+                if let Err(err) = hps
+                    .open_m2s_queue(&bram_sel)
+                    .and_then(|q| q.write_usb_tx_buf(buf_offset, text.as_bytes()).map_err(HpsError::Ipc))
+                {
+                    report_error(&err, Some(&bram_device));
+                    return 1;
+                }
+                let eff_arg0 = arg0.unwrap_or(buf_offset);
+                let eff_arg1 = arg1.unwrap_or_else(|| len.unwrap_or(text.len() as u64));
+                let eff_arg2 = arg2.unwrap_or(cookie);
+                return match hps.mbox_send_event(
+                    &device,
+                    event_id,
+                    eff_arg0,
+                    eff_arg1,
+                    eff_arg2,
+                    seq,
+                    timeout,
+                    !no_wait_ack,
+                ) {
+                    Ok(receipt) => {
+                        println!("Mailbox event sent on '{device}':");
+                        println!("  SEQ:      {}", receipt.seq);
+                        println!("  EVENT_ID: 0x{:x}", receipt.event_id);
+                        println!("  ARG0:     0x{:016x}", receipt.arg0);
+                        println!("  ARG1:     0x{:016x}", receipt.arg1);
+                        println!("  ARG2:     0x{:016x}", receipt.arg2);
+                        0
+                    }
+                    Err(err) => {
+                        report_error(&err, Some(&device));
+                        1
+                    }
+                };
+            }
+            let eff_arg0 = arg0.unwrap_or(buf_offset);
+            let eff_arg1 = arg1.unwrap_or_else(|| len.unwrap_or(0));
+            let eff_arg2 = arg2.unwrap_or(cookie);
+            match hps.mbox_send_event(
+                &device,
+                event_id,
+                eff_arg0,
+                eff_arg1,
+                eff_arg2,
+                seq,
+                timeout,
+                !no_wait_ack,
+            ) {
+                Ok(receipt) => {
+                    println!("Mailbox event sent on '{device}':");
+                    println!("  SEQ:      {}", receipt.seq);
+                    println!("  EVENT_ID: 0x{:x}", receipt.event_id);
+                    println!("  ARG0:     0x{:016x}", receipt.arg0);
+                    println!("  ARG1:     0x{:016x}", receipt.arg1);
+                    println!("  ARG2:     0x{:016x}", receipt.arg2);
+                    0
+                }
+                Err(err) => {
+                    report_error(&err, Some(&device));
+                    1
+                }
+            }
+        }
+    }
+}
+
+fn print_m2s_header(m2s: &M2sHeader) {
+    println!(
+        "M2S_EVENTS: magic 0x{:016x} ({}), version {}, slots {} x {} B",
+        m2s.magic,
+        if m2s.is_initialized() {
+            "INGRM2S1 ok"
+        } else {
+            "uninitialized"
+        },
+        m2s.version,
+        m2s.slot_count,
+        m2s.slot_size
+    );
+    println!("  IPC_DOORBELL_EPOCH:   {}", m2s.ipc_doorbell_epoch);
+    println!(
+        "  PROD / CONS / PEND:   {} / {} / {}",
+        m2s.prod_count,
+        m2s.cons_count,
+        m2s.pending_slots()
+    );
+    println!(
+        "  OVERFLOW / MALFORMED: {} / {}",
+        m2s.overflow_count, m2s.malformed_count
+    );
+    println!("  LAST_MBOX_SEQ:        {}", m2s.last_mbox_seq);
+    println!("  USB_TX_DONE_COUNT:    {}", m2s.usb_tx_done_count);
+    println!("  LAST_USB_TX_COOKIE:   0x{:016x}", m2s.last_usb_tx_cookie);
+    println!("  LAST_USB_TX_LEN:      {}", m2s.last_usb_tx_len);
+    println!(
+        "  LAST_USB_TX_CHECKSUM: 0x{:016x}",
+        m2s.last_usb_tx_checksum
+    );
+}
+
+fn run_ipc(hps: &IngridHps, cmd: IpcCommand) -> i32 {
+    match cmd {
+        IpcCommand::Status {
+            bram_device,
+            mbox_device,
+        } => {
+            let bram_sel = selector(bram_device.clone(), 0);
+            match hps.ipc_status(&bram_sel, &mbox_device) {
+                Ok(snap) => {
+                    let ver_str = match snap.version {
+                        Some(KernelIpcVersion::V2) => "v2 (INGRIPC1 ok)",
+                        Some(KernelIpcVersion::V1) => "v1 (legacy)",
+                        None => "uninitialized",
+                    };
+                    println!(
+                        "IPC: magic 0x{:016x}, version {} ({ver_str}), slots {} x {} B",
+                        snap.header.magic,
+                        snap.header.version,
+                        snap.header.slot_count(),
+                        snap.header.slot_size()
+                    );
+                    println!(
+                        "  KERNEL_RX / TX / ERR: {} / {} / {}",
+                        snap.counters.kernel_rx_count,
+                        snap.counters.kernel_tx_count,
+                        snap.counters.kernel_err_count
+                    );
+                    println!(
+                        "  DROPPED_EVT / LATE_RSP: {} / {}",
+                        snap.counters.dropped_events, snap.counters.late_rsp_count
+                    );
+                    print_m2s_header(&snap.m2s);
+                    0
+                }
+                Err(err) => {
+                    report_error(&err, Some(&bram_device));
+                    1
+                }
+            }
+        }
+        IpcCommand::UsbTx {
+            bram_device,
+            mbox_device,
+            data,
+            buf_offset,
+            cookie,
+            timeout,
+        } => {
+            let bram_sel = selector(bram_device.clone(), 0);
+            match hps.ipc_usb_tx(
+                &bram_sel,
+                &mbox_device,
+                buf_offset,
+                data.as_bytes(),
+                cookie,
+                timeout,
+            ) {
+                Ok(out) => {
+                    let checksum_ok = out.done.checksum == out.receipt.expected_checksum
+                        && out.done.len == out.receipt.len as u64
+                        && out.done.transfer_cookie == out.receipt.cookie;
+                    println!(
+                        "IPC USB_TX_DATA {}: event_seq {}, mbox_seq {}, cookie 0x{:016x}, len {} bytes",
+                        if checksum_ok { "OK" } else { "MISMATCH" },
+                        out.done.event_seq,
+                        out.done.mbox_seq,
+                        out.done.transfer_cookie,
+                        out.done.len
+                    );
+                    println!(
+                        "  CHECKSUM: 0x{:016x} (expected 0x{:016x})",
+                        out.done.checksum, out.receipt.expected_checksum
+                    );
+                    print_m2s_header(&out.m2s_after);
+                    if checksum_ok { 0 } else { 1 }
+                }
+                Err(err) => {
+                    report_error(&err, Some(&mbox_device));
+                    1
+                }
+            }
+        }
+        IpcCommand::Smoke {
+            bram_device,
+            mbox_device,
+            echo,
+            usb_tx_data,
+            buf_offset,
+            cookie,
+            timeout,
+        } => {
+            let bram_sel = selector(bram_device.clone(), 0);
+            let usb_arg = usb_tx_data
+                .as_ref()
+                .map(|s| (buf_offset, s.as_bytes(), cookie));
+            match hps.ipc_smoke(&bram_sel, &mbox_device, echo.as_bytes(), usb_arg, timeout) {
+                Ok(out) => {
+                    let echo_ok = out.echoed == echo.as_bytes();
+                    println!("IPC smoke OK:");
+                    println!("  PING uptime_ticks: {}", out.uptime_ticks);
+                    println!(
+                        "  ECHO ({}): {:?}",
+                        if echo_ok { "match" } else { "MISMATCH" },
+                        String::from_utf8_lossy(&out.echoed)
+                    );
+                    println!(
+                        "  STATS: heartbeat {}, heap_used {}, heap_remaining {}, wfi_wakes {}",
+                        out.stats.heartbeat_count,
+                        out.stats.heap_used,
+                        out.stats.heap_remaining,
+                        out.stats.wfi_wakes
+                    );
+                    println!(
+                        "  HOST_CALL_DONE: corr_id {}, outcome {}, data {:?}",
+                        out.host_call.corr_id,
+                        out.host_call.outcome,
+                        String::from_utf8_lossy(&out.host_call.data)
+                    );
+                    let mut usb_ok = true;
+                    if let Some(usb) = &out.usb_tx {
+                        usb_ok = usb.done.checksum == usb.receipt.expected_checksum
+                            && usb.done.len == usb.receipt.len as u64
+                            && usb.done.transfer_cookie == usb.receipt.cookie;
+                        println!(
+                            "  USB_TX_DATA ({}): event_seq {}, cookie 0x{:016x}, len {}, checksum 0x{:016x}",
+                            if usb_ok { "OK" } else { "MISMATCH" },
+                            usb.done.event_seq,
+                            usb.done.transfer_cookie,
+                            usb.done.len,
+                            usb.done.checksum
+                        );
+                    }
+                    print_m2s_header(&out.m2s_after);
+                    if echo_ok && usb_ok { 0 } else { 1 }
+                }
+                Err(err) => {
+                    report_error(&err, Some(&mbox_device));
+                    1
+                }
+            }
+        }
     }
 }
 
@@ -947,6 +1857,7 @@ fn run_boot(hps: &IngridHps, cmd: BootCommand) -> i32 {
         seq,
         timeout,
         wait_mode,
+        mode,
     } = cmd;
     let base = base.unwrap_or(platform::PAYLOAD_BASE);
     let entry = entry.unwrap_or(base);
@@ -958,13 +1869,18 @@ fn run_boot(hps: &IngridHps, cmd: BootCommand) -> i32 {
         seq,
         timeout_ms,
         wait_mode,
+        mode,
     };
     match hps.boot_run(&options) {
         Ok(outcome) => {
             println!("Payload: {} ({} bytes)", payload, outcome.payload_len);
             println!(
-                "Staging: base 0x{:x}, entry 0x{:x}, seq {}, timeout {} ms",
-                outcome.base, outcome.entry, outcome.seq, outcome.timeout_ms
+                "Staging: base 0x{:x}, entry 0x{:x}, seq {}, mode {}, timeout {} ms",
+                outcome.base,
+                outcome.entry,
+                outcome.seq,
+                outcome.mode.name(),
+                outcome.timeout_ms
             );
             if outcome.status.result == CoreResult::Rejected {
                 println!(
@@ -1337,5 +2253,134 @@ fn run_core(hps: &IngridHps, cmd: CoreCommand) -> i32 {
                 }
             },
         },
+        CoreCommand::Reboot {
+            payload,
+            no_stage,
+            img_len,
+            base,
+            entry_pc,
+            mode,
+            wait_mode,
+            seq,
+            timeout_ms,
+            hw_timeout_cycles,
+            dev_mem,
+        } => {
+            let source = if no_stage {
+                let Some(len) = img_len else {
+                    eprintln!("Error: --no-stage requires --img-len <BYTES>");
+                    return 2;
+                };
+                RebootPayloadSource::ReuseDdr { img_len: len }
+            } else if let Some(path) = payload {
+                RebootPayloadSource::StageFile(path)
+            } else {
+                eprintln!("Error: specify either --payload <FILE> or --no-stage --img-len <BYTES>");
+                return 2;
+            };
+            let base = base.unwrap_or(platform::PAYLOAD_BASE);
+            let entry = entry_pc.unwrap_or(base);
+            let timeout_ms = timeout_ms.unwrap_or(ingrid_hps::protocol::boot::DEFAULT_TIMEOUT_MS);
+            let ddr_sel = ddr_selector("ingrid-ddr".to_string(), 0, dev_mem);
+            let opts = CoreRebootOptions {
+                payload: source,
+                base,
+                entry,
+                mode,
+                wait_mode,
+                seq,
+                timeout_ms,
+                hw_timeout_cycles,
+                ddr_selector: ddr_sel,
+            };
+            match hps.core_reboot(&opts) {
+                Ok(report) => {
+                    println!(
+                        "Core reboot completed (epoch {} -> {}, mode: {}, DDR: {})",
+                        report.restart.epoch_before,
+                        report.restart.epoch_after,
+                        report.mode.name(),
+                        if report.staged_to_ddr {
+                            format!(
+                                "staged {} bytes at 0x{:x} (non-overlapping DDR preserved)",
+                                report.payload_len, report.base
+                            )
+                        } else {
+                            format!(
+                                "reused {} bytes at 0x{:x} (zero DDR writes)",
+                                report.payload_len, report.base
+                            )
+                        }
+                    );
+                    println!(
+                        "Bootloader ready: CORE_READY {} (strategy: {})",
+                        yes_no(report.ready_status.ready),
+                        report.ready_wait_strategy.name()
+                    );
+                    println!(
+                        "Boot handoff: entry 0x{:x}, seq {}, result {} (reason {}, strategy: {})",
+                        report.entry,
+                        report.boot.seq,
+                        report.boot.status.result_name(),
+                        report.boot.status.reason_name(),
+                        report.boot.wait_strategy.name()
+                    );
+                    if report.boot.status.result == CoreResult::Rejected {
+                        eprintln!(
+                            "Error: bootloader rejected reboot handoff: {} (0x{:x})",
+                            report.boot.status.reason_name(),
+                            report.boot.status.reason
+                        );
+                        return 1;
+                    }
+                    if let Some(handoff) = report.boot.handoff {
+                        println!(
+                            "Handoff: magic 0x{:016x} seq {} state {} entry_pc 0x{:x} img_len {}",
+                            handoff.magic,
+                            handoff.seq,
+                            handoff.state_name(),
+                            handoff.entry_pc,
+                            handoff.img_len
+                        );
+                    }
+                    if let Some(evidence) = report.boot.evidence {
+                        if evidence.published {
+                            println!(
+                                "Payload evidence: magic 0x{:016x} counter 0x{:x} -> 0x{:x} ({})",
+                                evidence.second.magic,
+                                evidence.first.counter,
+                                evidence.second.counter,
+                                if evidence.advancing {
+                                    "advancing"
+                                } else {
+                                    "unchanged"
+                                }
+                            );
+                        } else {
+                            println!(
+                                "Payload evidence: result magic 0x{:016x}/0x{:016x} (not yet published)",
+                                evidence.first.magic, evidence.second.magic
+                            );
+                        }
+                    }
+                    0
+                }
+                Err(err) => {
+                    report_error(&err, Some("ingrid-mbox"));
+                    if matches!(
+                        err,
+                        HpsError::Ghrd(
+                            GhrdError::RestartTimeout { .. } | GhrdError::RestartPollTimeout { .. }
+                        ) | HpsError::Wait(WaitError::Timeout)
+                            | HpsError::Boot(BootError::Wait(WaitError::Timeout))
+                            | HpsError::Uio(UioError::IrqTimeout)
+                    ) {
+                        2
+                    } else {
+                        1
+                    }
+                }
+            }
+        }
     }
 }

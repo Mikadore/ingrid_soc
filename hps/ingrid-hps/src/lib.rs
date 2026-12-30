@@ -30,14 +30,16 @@ mod tests;
 pub use async_ipc::{
     spawn_ipc_driver, AsyncIpc, AsyncIpcClient, AsyncIpcOptions, AsyncIrqWaiter, BoxFuture,
     BuiltInHostHandler, HeartbeatEvent, HostRequestHandler, HostResponse, IpcEvent, IpcResponse,
-    LinuxAsyncIrqWaiter, SimAsyncIrqWaiter,
+    LinuxAsyncIrqWaiter, PollOnlyAsyncIrqWaiter, SimAsyncIrqWaiter, UsbTxSendReceipt,
 };
 pub use backend::{HardwareBackend, LinuxBackend, RealWaitClock, WaitClock};
 pub use config::{
     BoundaryConfig, DEFAULT_DEV_MEM, DEFAULT_DEV_ROOT, DEFAULT_SYSFS_ROOT, ENV_DEV_MEM,
     ENV_DEV_ROOT, ENV_SIM_SOCKET, ENV_SYSFS_ROOT,
 };
-pub use error::{AccessError, BackendError, HpsError, IpcError};
+pub use error::{
+    AccessError, BackendError, CacheCtrlError, DdrError, HpsError, IpcError, StagingGuardReason,
+};
 pub use ghrd::{
     BridgeEnableOutcome, BridgeStatus, BringupBus, BringupControl, BringupFsmState,
     CoreControlState, CoreRestartOptions, CoreRestartOutcome, DrainStage, GhrdHardware,
@@ -45,8 +47,10 @@ pub use ghrd::{
 };
 pub use hps::{
     BootRunOptions, BootRunOutcome, BramFillResult, BramInfo, BramSample, BramSelector,
-    BramWriteResult, FpgaManagerInfo, GhrdStatusOutcome, IngridHps, MboxInfo, MboxStatus,
-    ResultEvidence, SysIdOutcome, UioPlanInfo,
+    BramWriteResult, CacheCtrlInfo, CoreRebootOptions, CoreRebootReport, DdrInfo, DdrSample,
+    DdrVerifyResult, DdrWriteResult, FpgaManagerInfo, GhrdStatusOutcome, IngridHps,
+    IpcSmokeOutcome, IpcStatusSnapshot, IpcUsbTxOutcome, MboxEventReceipt, MboxInfo, MboxStatus,
+    RebootPayloadSource, ResultEvidence, SysIdOutcome, UioPlanInfo,
 };
 pub use irq::{IrqWaiter, UioIrqControlResult, UioIrqInfo, UioIrqWaitResult};
 /// Opaque UIO interrupt handle; its file descriptor never leaves the library.
@@ -54,12 +58,17 @@ pub use linux::uio::UioIrq;
 pub use mapping::{mmap_file_offset_for_map, plan_map, MapPlan, UioDevice, UioMap};
 pub use mmio::{AccessWidth, Mmio, MmioBackend};
 pub use protocol::{
-    boot_execute, boot_execute_with_mode, boot_reason_name, handoff_state_name, BootOptions, Bram,
-    Caps, CoreResult, CoreStatus, Handoff, HostCallDone, HpsNotifyEvent, HpsNotifyStatus, IrqStatus,
-    IpcCounters, IpcHeader, IpcMessage, IpcStatus, IpcTransport, KernelIpcVersion, KernelStats,
-    Mailbox, MessageKind, ResultArea, WaitMode, WaitStrategyUsed,
+    boot_execute, boot_execute_with_mode, boot_reason_name, boot_send_request_without_staging,
+    check_staging_ownership, fnv1a_64, handoff_state_name, m2s_event_name, validate_boot_range,
+    validate_usb_tx_bounds, BootMode, BootOptions, Bram, CacheCaps, CacheCtrl, CacheErrorMask,
+    CacheMaintOutcome, CacheStatus, CacheWindowInfo, Caps, CoreResult, CoreStatus, Ddr,
+    DdrAccessMode, DdrSelector, DdrTransport, Handoff, HostCallDone, HpsNotifyEvent,
+    HpsNotifyStatus, IpcCounters, IpcHeader, IpcMessage, IpcStatus, IpcTransport, IrqStatus,
+    KernelIpcVersion, KernelStats, M2sEventQueue, M2sHeader, M2sSlot, Mailbox, MessageKind,
+    ResultArea, UsbTxDoneEvent, WaitMode, WaitStrategyUsed, FNV1A_64_OFFSET, FNV1A_64_PRIME,
+    OP_EVT_USB_TX_DONE,
 };
 pub use sim::{
-    SimBackend, SimClient, SimClockConfig, SimControl, SimIrqWaiter, SimSpace, SimStatus,
-    SimWaitClock,
+    SimBackend, SimClient, SimClockConfig, SimControl, SimDdrConfig, SimDdrStats, SimIrqWaiter,
+    SimSpace, SimStatus, SimWaitClock,
 };

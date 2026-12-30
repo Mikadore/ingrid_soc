@@ -3,6 +3,8 @@
 use std::fmt;
 use std::io;
 
+use crate::ghrd::DrainStage;
+
 /// Hardware access failures reported by [`crate::mmio::Mmio`] before touching memory
 /// or when a custom [`crate::mmio::MmioBackend`] transport fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +52,8 @@ pub enum UioError {
     PathTooLong,
     MapWindowMismatch,
     GhrdBramRangeMismatch,
+    DdrRangeMismatch,
+    CacheCtrlRangeMismatch,
     /// The interrupt wait deadline expired before an event arrived.
     IrqTimeout,
     /// The UIO node has no interrupt (`UIO_IRQ_NONE`): the kernel returned
@@ -107,7 +111,13 @@ impl fmt::Display for UioError {
                 f.write_str("device is not mapped at the expected mailbox HPS window")
             }
             UioError::GhrdBramRangeMismatch => f.write_str(
-                "map does not match the reviewed GHRD BRAM window 0xff220000..0xff23ffff (131072 bytes)",
+                "map does not match the reviewed GHRD BRAM window 0xff220000..0xff227fff (32768 bytes)",
+            ),
+            UioError::DdrRangeMismatch => f.write_str(
+                "map does not match the Ingrid DDR3 carveout window 0x30000000..0x33ffffff (67108864 bytes)",
+            ),
+            UioError::CacheCtrlRangeMismatch => f.write_str(
+                "map does not match the expected Ingrid cache/DDR control HPS window 0xff209000",
             ),
             UioError::IrqTimeout => f.write_str("timed out waiting for a UIO interrupt"),
             UioError::IrqNotAvailable => f.write_str(
@@ -166,6 +176,7 @@ pub enum MailboxError {
     HpsNotificationUnsupported,
     StagingMismatch,
     SequenceOutOfRange,
+    FlagsOutOfRange,
 }
 
 impl fmt::Display for MailboxError {
@@ -208,6 +219,9 @@ impl fmt::Display for MailboxError {
             MailboxError::SequenceOutOfRange => {
                 f.write_str("the request sequence does not fit the 32-bit mailbox fields")
             }
+            MailboxError::FlagsOutOfRange => {
+                f.write_str("the REQ_META flags/event_id exceeds the 24-bit field [31:8]")
+            }
         }
     }
 }
@@ -230,7 +244,9 @@ impl From<UioError> for MailboxError {
             UioError::MapOffsetOutOfRange => MailboxError::MapOffsetOutOfRange,
             UioError::MapAddrUnaligned => MailboxError::MapAddrUnaligned,
             UioError::PathTooLong => MailboxError::PathTooLong,
-            UioError::MapWindowMismatch => MailboxError::MapWindowMismatch,
+            UioError::MapWindowMismatch
+            | UioError::DdrRangeMismatch
+            | UioError::CacheCtrlRangeMismatch => MailboxError::MapWindowMismatch,
             UioError::GhrdBramRangeMismatch => MailboxError::GhrdBramRangeMismatch,
             UioError::Io(err) => MailboxError::Io(err),
             // Interrupt errors are not produced by mailbox open/mapping; keep
@@ -384,13 +400,187 @@ impl From<AccessError> for HandoffWaitError {
     }
 }
 
+/// DDR3 main-memory staging, translation, and mapping failures.
+#[derive(Debug)]
+pub enum DdrError {
+    Uio(UioError),
+    DevMemOpen { path: String, source: io::Error },
+    AddressOutOfRange { address: u64, len: u64 },
+    ImageEmpty,
+    ImageOutOfPayloadRegion,
+    ImageVerifyMismatch(u64),
+    WriteReadbackMismatch { actual: u64, expected: u64 },
+    Access(AccessError),
+}
+
+impl fmt::Display for DdrError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DdrError::Uio(err) => write!(f, "{err}"),
+            DdrError::DevMemOpen { path, source } => {
+                write!(f, "cannot map DDR3 carveout via {path} (O_SYNC): {source}")
+            }
+            DdrError::AddressOutOfRange { address, len } => write!(
+                f,
+                "DDR3 range [0x{address:x}..+0x{len:x}) is outside the 64 MiB DDR window"
+            ),
+            DdrError::ImageEmpty => f.write_str("payload image is empty"),
+            DdrError::ImageOutOfPayloadRegion => {
+                f.write_str("image range is not fully inside the DDR payload region")
+            }
+            DdrError::ImageVerifyMismatch(offset) => write!(
+                f,
+                "staged DDR image readback mismatch at image byte offset 0x{offset:x}"
+            ),
+            DdrError::WriteReadbackMismatch { actual, expected } => write!(
+                f,
+                "DDR readback 0x{actual:x} does not match written value 0x{expected:x}"
+            ),
+            DdrError::Access(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl std::error::Error for DdrError {}
+
+impl From<UioError> for DdrError {
+    fn from(err: UioError) -> Self {
+        DdrError::Uio(err)
+    }
+}
+
+impl From<AccessError> for DdrError {
+    fn from(err: AccessError) -> Self {
+        DdrError::Access(err)
+    }
+}
+
+/// Cache/DDR control register block (`ingrid_cache_ctrl`) failures.
+#[derive(Debug)]
+pub enum CacheCtrlError {
+    Uio(UioError),
+    Access(AccessError),
+    NotIngridCacheCtrl,
+    UnsupportedCommand(&'static str),
+    Busy,
+    HardwareTimeout,
+    Overlap,
+    PollTimeout { busy: bool, maint_epoch: u32 },
+}
+
+impl fmt::Display for CacheCtrlError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CacheCtrlError::Uio(err) => write!(f, "{err}"),
+            CacheCtrlError::Access(err) => write!(f, "{err}"),
+            CacheCtrlError::NotIngridCacheCtrl => {
+                f.write_str("the device is not ingrid_cache_ctrl (ID/CAPS mismatch)")
+            }
+            CacheCtrlError::UnsupportedCommand(cmd) => {
+                write!(f, "ingrid_cache_ctrl does not advertise support for {cmd}")
+            }
+            CacheCtrlError::Busy => {
+                f.write_str("a cache/DDR maintenance operation is already in progress (STATUS.BUSY set)")
+            }
+            CacheCtrlError::HardwareTimeout => {
+                f.write_str("cache/DDR maintenance reported hardware timeout (STATUS.ERR_TIMEOUT set)")
+            }
+            CacheCtrlError::Overlap => {
+                f.write_str("overlapping cache/DDR maintenance command rejected (STATUS.ERR_OVERLAP set)")
+            }
+            CacheCtrlError::PollTimeout { busy, maint_epoch } => write!(
+                f,
+                "timed out polling cache/DDR maintenance completion (BUSY {}, epoch {maint_epoch})",
+                yes_no(*busy)
+            ),
+        }
+    }
+}
+
+impl std::error::Error for CacheCtrlError {}
+
+impl From<UioError> for CacheCtrlError {
+    fn from(err: UioError) -> Self {
+        CacheCtrlError::Uio(err)
+    }
+}
+
+impl From<AccessError> for CacheCtrlError {
+    fn from(err: AccessError) -> Self {
+        CacheCtrlError::Access(err)
+    }
+}
+
+/// Reason why the boot ownership guard refused to overwrite DDR3 payload memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StagingGuardReason {
+    /// A payload was previously accepted and owns DDR until warm restart.
+    PayloadActive { seq: u64 },
+    /// Core is held in reset (`CORE_HELD=1` or `CORE_RELEASED=0`).
+    CoreHeldInReset,
+    /// A warm core restart is currently in progress (`RESTART_STATUS.BUSY=1`).
+    RestartBusy,
+    /// Unacknowledged warm-restart error flags are set.
+    RestartErrorPending { err_timeout: bool, err_overlap: bool },
+    /// Bootloader has not published `CORE_STATUS.CORE_READY`.
+    BootloaderNotReady,
+    /// Core is currently servicing a mailbox request (`CORE_STATUS.BUSY=1`).
+    CoreBusy,
+    /// A mailbox doorbell request is already pending (`IRQ_STATUS.PENDING=1`).
+    DoorbellPending { pending_seq: u64 },
+}
+
+impl fmt::Display for StagingGuardReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StagingGuardReason::PayloadActive { seq } => write!(
+                f,
+                "a payload is already active in DDR (last accepted seq {seq}); refusing to overwrite DDR — run 'core restart' before booting another image"
+            ),
+            StagingGuardReason::CoreHeldInReset => f.write_str(
+                "core is held in reset; run 'core release' or 'core restart --auto-resume' before staging a payload",
+            ),
+            StagingGuardReason::RestartBusy => f.write_str(
+                "a warm core restart is in progress; wait for 'core restart' to finish before staging a payload",
+            ),
+            StagingGuardReason::RestartErrorPending {
+                err_timeout,
+                err_overlap,
+            } => write!(
+                f,
+                "unacknowledged restart error present (ERR_TIMEOUT {}, ERR_OVERLAP {}); run 'core restart-clear' and 'core restart' before staging a payload",
+                yes_no(*err_timeout),
+                yes_no(*err_overlap),
+            ),
+            StagingGuardReason::BootloaderNotReady => f.write_str(
+                "bootloader has not published CORE_READY; run 'core release' or 'core restart' before staging a payload",
+            ),
+            StagingGuardReason::CoreBusy => f.write_str(
+                "core is busy servicing a mailbox request (CORE_BUSY set); wait or run 'core restart' before staging a payload",
+            ),
+            StagingGuardReason::DoorbellPending { pending_seq } => write!(
+                f,
+                "mailbox doorbell request is already pending (seq {pending_seq}); wait or run 'core restart' before staging a payload",
+            ),
+        }
+    }
+}
+
 /// Composable boot sequence errors.
 #[derive(Debug)]
 pub enum BootError {
     Mailbox(MailboxError),
     Wait(WaitError),
     Bram(BramError),
+    Ddr(DdrError),
     Handoff(HandoffWaitError),
+    StagingRefused(StagingGuardReason),
+    InvalidBootRange {
+        base: u64,
+        entry: u64,
+        img_len: u64,
+        reason: &'static str,
+    },
     PayloadTooLarge(u64),
     PayloadRead(io::ErrorKind, String),
 }
@@ -401,7 +591,18 @@ impl fmt::Display for BootError {
             BootError::Mailbox(err) => write!(f, "{err}"),
             BootError::Wait(err) => write!(f, "{err}"),
             BootError::Bram(err) => write!(f, "{err}"),
+            BootError::Ddr(err) => write!(f, "{err}"),
             BootError::Handoff(err) => write!(f, "{err}"),
+            BootError::StagingRefused(reason) => write!(f, "{reason}"),
+            BootError::InvalidBootRange {
+                base,
+                entry,
+                img_len,
+                reason,
+            } => write!(
+                f,
+                "invalid DDR boot range (base 0x{base:x}, entry 0x{entry:x}, len 0x{img_len:x}): {reason}"
+            ),
             BootError::PayloadTooLarge(size) => write!(
                 f,
                 "payload file is larger than the payload region ({size} bytes)"
@@ -434,6 +635,12 @@ impl From<BramError> for BootError {
     }
 }
 
+impl From<DdrError> for BootError {
+    fn from(err: DdrError) -> Self {
+        BootError::Ddr(err)
+    }
+}
+
 impl From<HandoffWaitError> for BootError {
     fn from(err: HandoffWaitError) -> Self {
         BootError::Handoff(err)
@@ -454,18 +661,18 @@ pub enum GhrdError {
     RestartUnsupported,
     RestartBusy,
     RestartOverlap,
-    RestartTimeout { fault_stage: u8, stall_active: bool },
-    RestartStalled { live_stage: u8 },
+    RestartTimeout { fault_stage: DrainStage, stall_active: bool },
+    RestartStalled { live_stage: DrainStage },
     RestartPendingError {
         err_timeout: bool,
         err_overlap: bool,
         stall_active: bool,
-        fault_stage: u8,
+        fault_stage: DrainStage,
     },
     RestartPollTimeout {
         busy: bool,
         stall_active: bool,
-        live_stage: u8,
+        live_stage: DrainStage,
     },
     RestartEpochUnchanged { epoch: u32 },
     RestartAccess(AccessError),
@@ -516,11 +723,15 @@ impl GhrdError {
                 fault_stage,
                 stall_active,
             } => format!(
-                "core restart timed out in drain stage {fault_stage} (STALL_ACTIVE {})",
+                "core restart timed out in drain stage {} ({}) (STALL_ACTIVE {})",
+                fault_stage.name(),
+                fault_stage.code(),
                 yes_no(*stall_active)
             ),
             GhrdError::RestartStalled { live_stage } => format!(
-                "cannot clear ERR_TIMEOUT while bus target remains stalled (STALL_ACTIVE yes, live stage {live_stage})"
+                "cannot clear ERR_TIMEOUT while bus target remains stalled (STALL_ACTIVE yes, live stage {} ({}))",
+                live_stage.name(),
+                live_stage.code()
             ),
             GhrdError::RestartPendingError {
                 err_timeout,
@@ -528,19 +739,23 @@ impl GhrdError {
                 stall_active,
                 fault_stage,
             } => format!(
-                "unacknowledged restart error present (ERR_TIMEOUT {}, ERR_OVERLAP {}, STALL_ACTIVE {}, fault stage {fault_stage}); clear errors first",
+                "unacknowledged restart error present (ERR_TIMEOUT {}, ERR_OVERLAP {}, STALL_ACTIVE {}, fault stage {} ({})); clear errors first",
                 yes_no(*err_timeout),
                 yes_no(*err_overlap),
-                yes_no(*stall_active)
+                yes_no(*stall_active),
+                fault_stage.name(),
+                fault_stage.code()
             ),
             GhrdError::RestartPollTimeout {
                 busy,
                 stall_active,
                 live_stage,
             } => format!(
-                "timed out polling core restart completion (BUSY {}, STALL_ACTIVE {}, live stage {live_stage})",
+                "timed out polling core restart completion (BUSY {}, STALL_ACTIVE {}, live stage {} ({}))",
                 yes_no(*busy),
-                yes_no(*stall_active)
+                yes_no(*stall_active),
+                live_stage.name(),
+                live_stage.code()
             ),
             GhrdError::RestartEpochUnchanged { epoch } => format!(
                 "core restart reported DONE without advancing RESTART_EPOCH (still {epoch})"
@@ -620,6 +835,8 @@ pub enum IpcError {
     InvalidSlot(String),
     /// The payload exceeds the 224-byte per-slot capacity.
     PayloadTooLarge { len: usize, max: usize },
+    /// A `USB_TX_DATA` buffer offset/length exceeds the 896-byte BRAM `USB_TX_BUF`.
+    InvalidUsbTxRange { buf_offset: u64, len: usize, max: usize },
     /// The target ring/slot is not free (non-blocking backpressure).
     QueueFull,
     /// The driver task is no longer running.
@@ -670,6 +887,14 @@ impl fmt::Display for IpcError {
             IpcError::PayloadTooLarge { len, max } => write!(
                 f,
                 "IPC payload length {len} exceeds slot capacity {max}"
+            ),
+            IpcError::InvalidUsbTxRange {
+                buf_offset,
+                len,
+                max,
+            } => write!(
+                f,
+                "USB_TX_BUF range [0x{buf_offset:x}..+0x{len:x}) is invalid (require 1 <= len <= {max} and offset + len <= {max})"
             ),
             IpcError::QueueFull => f.write_str("IPC ring slot is not free"),
             IpcError::DriverStopped => f.write_str("IPC driver task is no longer running"),
@@ -768,6 +993,8 @@ pub enum HpsError {
     Mailbox(MailboxError),
     Wait(WaitError),
     Bram(BramError),
+    Ddr(DdrError),
+    CacheCtrl(CacheCtrlError),
     Boot(BootError),
     Ghrd(GhrdError),
     Fpga(FpgaManagerError),
@@ -784,6 +1011,8 @@ impl fmt::Display for HpsError {
             HpsError::Mailbox(err) => write!(f, "{err}"),
             HpsError::Wait(err) => write!(f, "{err}"),
             HpsError::Bram(err) => write!(f, "{err}"),
+            HpsError::Ddr(err) => write!(f, "{err}"),
+            HpsError::CacheCtrl(err) => write!(f, "{err}"),
             HpsError::Boot(err) => write!(f, "{err}"),
             HpsError::Ghrd(err) => write!(f, "{err}"),
             HpsError::Fpga(err) => write!(f, "{err}"),
@@ -823,6 +1052,18 @@ impl From<WaitError> for HpsError {
 impl From<BramError> for HpsError {
     fn from(err: BramError) -> Self {
         HpsError::Bram(err)
+    }
+}
+
+impl From<DdrError> for HpsError {
+    fn from(err: DdrError) -> Self {
+        HpsError::Ddr(err)
+    }
+}
+
+impl From<CacheCtrlError> for HpsError {
+    fn from(err: CacheCtrlError) -> Self {
+        HpsError::CacheCtrl(err)
     }
 }
 

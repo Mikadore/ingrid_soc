@@ -42,6 +42,7 @@ from sim.ref.reference import (
     MIE_MEIE,
     MIE_MTIE,
     MSTATUS_MIE_BIT,
+    MSTATUS_XL_FIXED,
 )
 from sim.test.spade_core_harness import (
     TRAP_LOG_BASE,
@@ -254,8 +255,8 @@ async def wfi_wake_with_mie_clear_resumes_without_trap(dut):
     assert log["handler_pc"] == 0 and log["mcause"] == 0, (
         f"unexpected trap with MIE clear: {log}"
     )
-    assert result.reg(6) == 0x1800, (
-        f"mstatus {result.reg(6):#x} != 0x1800: MIE must stay clear, no trap entry"
+    assert result.reg(6) == (MSTATUS_XL_FIXED | 0x1800), (
+        f"mstatus {result.reg(6):#x} != {(MSTATUS_XL_FIXED | 0x1800):#x}: MIE must stay clear, no trap entry"
     )
     assert result.reg(7) == 0, f"mcause {result.reg(7):#x} != 0"
     assert result.reg(8) == MIE_MEIE, (

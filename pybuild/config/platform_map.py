@@ -1,11 +1,11 @@
-"""Typed platform-map model: BRAM layout, mailbox map, boot protocol.
+"""Typed platform-map model: split BRAM + DDR3 layout, cache control, mailbox, boot protocol.
 
 pybuild provides the schema and its validation; the actual values live in the
 root ``build.py`` (``ProjectConfig.platform_map``) and are rendered by
 ``pybuild.mapgen`` into the firmware C header, the linker-script fragment,
 the HPS Rust constants module, the Zig firmware constants module, the
-mailbox SystemVerilog package, and a JSON view.  This is
-the single authoritative description; see docs/19-hps-boot-handoff.md.
+SystemVerilog map packages, a JSON view, and Markdown docs.  This is
+the single authoritative description.
 """
 
 from __future__ import annotations
@@ -71,6 +71,34 @@ class ClintBitfield:
 
 
 @dataclass(frozen=True)
+class CacheCtrlRegister:
+    """One 64-bit ingrid_cache_ctrl register, addressed by its 8-byte aligned offset."""
+
+    name: str
+    offset: int
+    access: str = "rw"
+
+
+@dataclass(frozen=True)
+class CacheCtrlBitfield:
+    """One named single-bit position inside a 64-bit ingrid_cache_ctrl register."""
+
+    register: str
+    name: str
+    bit: int
+
+
+@dataclass(frozen=True)
+class CacheCtrlField:
+    """One named multi-bit field inside a 64-bit ingrid_cache_ctrl register."""
+
+    register: str
+    name: str
+    shift: int
+    mask: int
+
+
+@dataclass(frozen=True)
 class BringupRegister:
     """One 32-bit ingrid_bringup register, addressed by its 4-byte aligned offset."""
 
@@ -100,7 +128,7 @@ class BringupField:
 
 @dataclass(frozen=True)
 class BringupEnum:
-    """One named 3-bit enumeration constant for ingrid_bringup stages/states."""
+    """One named enumeration constant for ingrid_bringup stages/states."""
 
     group: str
     name: str
@@ -117,11 +145,13 @@ class ReasonCode:
 
 @dataclass(frozen=True)
 class PlatformMapConfig:
-    """The declarative platform map for the HPS boot milestone."""
+    """The declarative platform map separating shared BRAM and DDR3 main memory."""
 
-    ram: Region
+    bram: Region
     boot: Region
     reserved: Region
+    ddr_core: Region
+    ddr_hps_phys_base: int
     payload: Region
     handoff: Region
     result: Region
@@ -149,6 +179,64 @@ class PlatformMapConfig:
     clint_core_span: int
     clint_regs: tuple[ClintRegister, ...]
     clint_bitfields: tuple[ClintBitfield, ...]
+    #: Shared BRAM byte offset within the lightweight HPS-to-FPGA bridge window.
+    bram_hps_page: int = 0x20000
+    #: Dual-clock DDR/cache control peripheral (core 64-bit view + HPS LW page).
+    cache_ctrl_core_base: int = 0x20300
+    cache_ctrl_core_span: int = 0x100
+    cache_ctrl_hps_page: int = 0x9000
+    cache_ctrl_hps_span: int = 0x1000
+    cache_ctrl_id: int = 0x494E475243414348  # "INGRCACH"
+    cache_ctrl_version: int = 1
+    cache_ctrl_line_log2: int = 5  # 32-byte line (256-bit f2h_sdram0 beat)
+    cache_ctrl_has_cache_storage: bool = False
+    cache_ctrl_unified_i_d: bool = True
+    cache_ctrl_has_drain: bool = True
+    cache_ctrl_has_inval_all: bool = True
+    cache_ctrl_has_writeback: bool = False
+    cache_ctrl_size_kib: int = 0
+    cache_ctrl_ways: int = 0
+    cache_ctrl_regs: tuple[CacheCtrlRegister, ...] = (
+        CacheCtrlRegister("ID", 0x00, "ro"),
+        CacheCtrlRegister("CAPS", 0x08, "ro"),
+        CacheCtrlRegister("CMD", 0x10, "wo"),
+        CacheCtrlRegister("STATUS", 0x18, "ro"),
+        CacheCtrlRegister("ERR_CLEAR", 0x20, "w1c"),
+        CacheCtrlRegister("DDR_CORE_BASE", 0x28, "ro"),
+        CacheCtrlRegister("DDR_SPAN", 0x30, "ro"),
+        CacheCtrlRegister("DDR_HPS_PHYS_BASE", 0x38, "ro"),
+    )
+    cache_ctrl_bitfields: tuple[CacheCtrlBitfield, ...] = (
+        CacheCtrlBitfield("CAPS", "HAS_CACHE_STORAGE", 16),
+        CacheCtrlBitfield("CAPS", "UNIFIED_I_D", 17),
+        CacheCtrlBitfield("CAPS", "HAS_DRAIN", 18),
+        CacheCtrlBitfield("CAPS", "HAS_INVAL_ALL", 19),
+        CacheCtrlBitfield("CAPS", "HAS_WRITEBACK", 20),
+        CacheCtrlBitfield("CMD", "DRAIN", 0),
+        CacheCtrlBitfield("CMD", "INVAL_ALL", 1),
+        CacheCtrlBitfield("CMD", "DRAIN_FORCE", 2),
+        CacheCtrlBitfield("STATUS", "BUSY", 0),
+        CacheCtrlBitfield("STATUS", "DRAIN_DONE", 1),
+        CacheCtrlBitfield("STATUS", "INVAL_DONE", 2),
+        CacheCtrlBitfield("STATUS", "DDR_DIRTY", 3),
+        CacheCtrlBitfield("STATUS", "ERR_OVERLAP", 4),
+        CacheCtrlBitfield("STATUS", "ERR_TIMEOUT", 5),
+        CacheCtrlBitfield("STATUS", "ERR_PROTOCOL", 6),
+        CacheCtrlBitfield("STATUS", "ERR_UNMAPPED", 7),
+        CacheCtrlBitfield("ERR_CLEAR", "ERR_OVERLAP", 4),
+        CacheCtrlBitfield("ERR_CLEAR", "ERR_TIMEOUT", 5),
+        CacheCtrlBitfield("ERR_CLEAR", "ERR_PROTOCOL", 6),
+        CacheCtrlBitfield("ERR_CLEAR", "ERR_UNMAPPED", 7),
+    )
+    cache_ctrl_fields: tuple[CacheCtrlField, ...] = (
+        CacheCtrlField("CAPS", "VERSION", 0, 0xFFFF),
+        CacheCtrlField("CAPS", "LINE_LOG2", 24, 0xFF),
+        CacheCtrlField("CAPS", "SIZE_KIB", 32, 0xFFFF),
+        CacheCtrlField("CAPS", "WAYS", 48, 0xFF),
+        CacheCtrlField("CAPS", "DDR_WINDOW_LOG2", 56, 0xFF),
+        CacheCtrlField("STATUS", "DIRTY_BANK_MASK", 8, 0xFF),
+        CacheCtrlField("STATUS", "MAINT_EPOCH", 32, 0xFFFF_FFFF),
+    )
     #: Verified Cyclone V HPS f2h_irq0 assignment for ingrid_mailbox.irq_hps.
     mailbox_hps_f2h_irq0_slot: int = 3
     mailbox_hps_irq_trigger: int = 4  # IRQ_TYPE_LEVEL_HIGH
@@ -169,12 +257,99 @@ class PlatformMapConfig:
     result_fields: tuple[MboxRegister, ...] = ()
     #: Kernel-managed HPS<->core shared IPC window inside ``reserved``.
     ipc: Region = Region("ipc", 0x5000, 0x3000)
+    #: Dedicated M-mode monitor -> S-mode kernel SPSC event queue + USB TX buffer inside ``reserved``.
+    m2s_events: Region = Region("m2s_events", 0x4800, 0x800)
+    m2s_events_magic: int = 0x3153324D52474E49  # "INGRM2S1" little-endian
+    m2s_events_version: int = 1
+    m2s_events_header_size: int = 0x80
+    m2s_events_slot_count: int = 16
+    m2s_events_slot_size: int = 64
     #: Mailbox doorbell command IDs stored in ``REQ_META[7:0]``.
     mailbox_cmd_boot: int = 1
     mailbox_cmd_ipc: int = 2
+    mailbox_cmd_event: int = 3
+    #: Boot mode flag bit inside ``REQ_META[31:8]`` (0 = legacy M-mode, 1 = S-mode).
+    boot_flag_smode: int = 1
 
     def __post_init__(self) -> None:
         validate_platform_map(self)
+
+    @property
+    def ram(self) -> Region:
+        """Compatibility alias for the shared on-chip BRAM window."""
+        return self.bram
+
+    @property
+    def bram_hps_phys_base(self) -> int:
+        return self.mailbox_hps_window_base + self.bram_hps_page
+
+    @property
+    def bram_hps_phys_end(self) -> int:
+        return self.bram_hps_phys_base + self.bram.size
+
+    @property
+    def bram_hps_span(self) -> int:
+        return self.bram.size
+
+    @property
+    def ddr_size(self) -> int:
+        return self.ddr_core.size
+
+    @property
+    def ddr_window_log2(self) -> int:
+        return self.ddr_core.size.bit_length() - 1
+
+    @property
+    def ddr_hps_phys_end(self) -> int:
+        return self.ddr_hps_phys_base + self.ddr_core.size
+
+    @property
+    def ddr_f2sdram_word_base(self) -> int:
+        """256-bit (32-byte) word base address on Cyclone V ``f2h_sdram0``."""
+        return self.ddr_hps_phys_base >> self.cache_ctrl_line_log2
+
+    @property
+    def ddr_f2sdram_word_prefix(self) -> int:
+        """High address prefix prepended to ``seam_ddr_address[window-1:line_log2]``."""
+        return self.ddr_hps_phys_base >> self.ddr_window_log2
+
+    def core_to_hps_ddr(self, core_addr: int, length: int = 1) -> int:
+        """Translate a core DDR alias address (and span) to HPS physical DDR."""
+        if length < 0:
+            raise ValueError(f"DDR span length must be non-negative, got {length}")
+        if core_addr < self.ddr_core.base or core_addr > self.ddr_core.end:
+            raise ValueError(
+                f"core address 0x{core_addr:x} outside DDR window "
+                f"[0x{self.ddr_core.base:x}, 0x{self.ddr_core.end:x})"
+            )
+        if length == 0:
+            if core_addr == self.ddr_core.end:
+                return self.ddr_hps_phys_end
+        elif core_addr + length > self.ddr_core.end:
+            raise ValueError(
+                f"core range [0x{core_addr:x}, 0x{core_addr + length:x}) exceeds DDR window "
+                f"[0x{self.ddr_core.base:x}, 0x{self.ddr_core.end:x})"
+            )
+        return self.ddr_hps_phys_base + (core_addr - self.ddr_core.base)
+
+    def hps_to_core_ddr(self, hps_phys: int, length: int = 1) -> int:
+        """Translate an HPS physical DDR carveout address (and span) to core alias."""
+        if length < 0:
+            raise ValueError(f"DDR span length must be non-negative, got {length}")
+        if hps_phys < self.ddr_hps_phys_base or hps_phys > self.ddr_hps_phys_end:
+            raise ValueError(
+                f"HPS physical address 0x{hps_phys:x} outside DDR carveout "
+                f"[0x{self.ddr_hps_phys_base:x}, 0x{self.ddr_hps_phys_end:x})"
+            )
+        if length == 0:
+            if hps_phys == self.ddr_hps_phys_end:
+                return self.ddr_core.end
+        elif hps_phys + length > self.ddr_hps_phys_end:
+            raise ValueError(
+                f"HPS range [0x{hps_phys:x}, 0x{hps_phys + length:x}) exceeds DDR carveout "
+                f"[0x{self.ddr_hps_phys_base:x}, 0x{self.ddr_hps_phys_end:x})"
+            )
+        return self.ddr_core.base + (hps_phys - self.ddr_hps_phys_base)
 
     @property
     def boot_stack_top(self) -> int:
@@ -182,8 +357,28 @@ class PlatformMapConfig:
         return self.boot.end
 
     @property
+    def m2s_events_slots_offset(self) -> int:
+        """Byte offset of the 16-slot M->S SPSC event ring inside ``m2s_events``."""
+        return self.m2s_events_header_size
+
+    @property
+    def m2s_usb_tx_buf_offset(self) -> int:
+        """Byte offset of the uncached BRAM USB TX staging buffer inside ``m2s_events``."""
+        return self.m2s_events_header_size + self.m2s_events_slot_count * self.m2s_events_slot_size
+
+    @property
+    def m2s_usb_tx_buf_base(self) -> int:
+        """Core byte address of the uncached BRAM USB TX staging buffer."""
+        return self.m2s_events.base + self.m2s_usb_tx_buf_offset
+
+    @property
+    def m2s_usb_tx_buf_size(self) -> int:
+        """Capacity in bytes of the uncached BRAM USB TX staging buffer."""
+        return self.m2s_events.size - self.m2s_usb_tx_buf_offset
+
+    @property
     def payload_default_base(self) -> int:
-        """Default HPS staging base for a raw payload image."""
+        """Default HPS staging base for a raw payload image (core DDR alias)."""
         return self.payload.base
 
     @property
@@ -247,6 +442,34 @@ class PlatformMapConfig:
         return self.clint_core_base + self.clint_core_span
 
     @property
+    def cache_ctrl_end(self) -> int:
+        return self.cache_ctrl_core_base + self.cache_ctrl_core_span
+
+    @property
+    def cache_ctrl_hps_phys_base(self) -> int:
+        return self.mailbox_hps_window_base + self.cache_ctrl_hps_page
+
+    @property
+    def cache_ctrl_line_bytes(self) -> int:
+        return 1 << self.cache_ctrl_line_log2
+
+    @property
+    def cache_ctrl_caps(self) -> int:
+        """CAPS read value for ``ingrid_cache_ctrl`` (honest bypass reporting)."""
+        return (
+            (self.cache_ctrl_version & 0xFFFF)
+            | ((1 if self.cache_ctrl_has_cache_storage else 0) << 16)
+            | ((1 if self.cache_ctrl_unified_i_d else 0) << 17)
+            | ((1 if self.cache_ctrl_has_drain else 0) << 18)
+            | ((1 if self.cache_ctrl_has_inval_all else 0) << 19)
+            | ((1 if self.cache_ctrl_has_writeback else 0) << 20)
+            | ((self.cache_ctrl_line_log2 & 0xFF) << 24)
+            | ((self.cache_ctrl_size_kib & 0xFFFF) << 32)
+            | ((self.cache_ctrl_ways & 0xFF) << 48)
+            | ((self.ddr_window_log2 & 0xFF) << 56)
+        )
+
+    @property
     def mailbox_hps_gic_spi(self) -> int:
         """ARM GIC SPI index (DT cell 1) for ``hps_0.f2h_irq0[slot]`` (base 40)."""
         return 40 + self.mailbox_hps_f2h_irq0_slot
@@ -263,7 +486,7 @@ class PlatformMapConfig:
     @property
     def barrier_addr_bram(self) -> int:
         """32-bit core address used as the shared-BRAM write-commit barrier read."""
-        return self.ram.base
+        return self.bram.base
 
     @property
     def barrier_addr_mbox(self) -> int:
@@ -279,6 +502,11 @@ class PlatformMapConfig:
     def barrier_addr_clint(self) -> int:
         """32-bit core address used as the CLINT write-commit barrier read."""
         return self.clint_core_base + self.clint_register("MSIP").offset
+
+    @property
+    def barrier_addr_cache_ctrl(self) -> int:
+        """32-bit core address used as the cache-control write-commit barrier read."""
+        return self.cache_ctrl_core_base + self.cache_ctrl_register("ID").offset
 
     @property
     def mailbox_caps(self) -> int:
@@ -311,6 +539,12 @@ class PlatformMapConfig:
                 return register
         raise KeyError(name)
 
+    def cache_ctrl_register(self, name: str) -> CacheCtrlRegister:
+        for register in self.cache_ctrl_regs:
+            if register.name == name:
+                return register
+        raise KeyError(name)
+
     def bringup_register(self, name: str) -> BringupRegister:
         for register in self.bringup_regs:
             if register.name == name:
@@ -322,26 +556,39 @@ def _aligned(value: int, alignment: int) -> bool:
     return value % alignment == 0
 
 
-def validate_platform_map(cfg: PlatformMapConfig) -> None:
-    ram, boot, reserved, payload = cfg.ram, cfg.boot, cfg.reserved, cfg.payload
+def _is_power_of_two(value: int) -> bool:
+    return value > 0 and (value & (value - 1)) == 0
 
-    if ram.size <= 0 or ram.size & (ram.size - 1):
-        raise ValueError("RAM size must be a positive power of two")
-    if ram.base % 8:
-        raise ValueError("RAM base must be 8-byte aligned")
-    if boot.base != ram.base:
-        raise ValueError("boot region must start at the RAM base (core reset address)")
+
+def _ranges_overlap(base_a: int, size_a: int, base_b: int, size_b: int) -> bool:
+    return base_a < base_b + size_b and base_b < base_a + size_a
+
+
+def validate_platform_map(cfg: PlatformMapConfig) -> None:
+    bram, boot, reserved = cfg.bram, cfg.boot, cfg.reserved
+    ddr_core, payload = cfg.ddr_core, cfg.payload
+    u32_limit = 1 << 32
+
+    # --- Shared BRAM (boot + reserved: handoff, result, ipc) -------------
+    if not _is_power_of_two(bram.size):
+        raise ValueError("BRAM size must be a positive power of two")
+    if bram.base < 0 or bram.end > u32_limit:
+        raise ValueError("BRAM window must fit inside the 32-bit core address space")
+    if not _aligned(bram.base, 8):
+        raise ValueError("BRAM base must be 8-byte aligned")
+    if boot.base != bram.base:
+        raise ValueError("boot region must start at the BRAM base (core reset address)")
     if reserved.base != boot.end:
         raise ValueError("reserved region must start where the boot region ends")
-    if payload.base != reserved.end:
-        raise ValueError("payload region must start where the reserved region ends")
-    if payload.end != ram.end:
-        raise ValueError("payload region must end at the RAM end")
-    for region in (boot, reserved, payload):
+    if reserved.end != bram.end:
+        raise ValueError("reserved region must end at the BRAM end")
+    for region in (boot, reserved):
         if region.size <= 0:
             raise ValueError(f"{region.name} region must be non-empty")
+        if not _aligned(region.base, 8) or not _aligned(region.size, 8):
+            raise ValueError(f"{region.name} region must be 8-byte aligned")
 
-    for region in (cfg.handoff, cfg.result, cfg.ipc):
+    for region in (cfg.handoff, cfg.result, cfg.m2s_events, cfg.ipc):
         if region.size <= 0:
             raise ValueError(f"{region.name} region must be non-empty")
         if region.base < reserved.base or region.end > reserved.end:
@@ -350,8 +597,21 @@ def validate_platform_map(cfg: PlatformMapConfig) -> None:
             raise ValueError(f"{region.name} must be 8-byte aligned")
     if cfg.handoff.end > cfg.result.base:
         raise ValueError("handoff and result areas must not overlap")
-    if cfg.result.end > cfg.ipc.base:
-        raise ValueError("result and ipc areas must not overlap")
+    if cfg.result.end > cfg.m2s_events.base:
+        raise ValueError("result and m2s_events areas must not overlap")
+    if cfg.m2s_events.end > cfg.ipc.base:
+        raise ValueError("m2s_events and ipc areas must not overlap")
+    if not _is_power_of_two(cfg.m2s_events_slot_count):
+        raise ValueError("m2s_events slot_count must be a positive power of two")
+    if cfg.m2s_events_slot_size < 64 or not _aligned(cfg.m2s_events_slot_size, 8):
+        raise ValueError("m2s_events slot_size must be at least 64 bytes and 8-byte aligned")
+    if cfg.m2s_events_header_size < 0x70 or not _aligned(cfg.m2s_events_header_size, 8):
+        raise ValueError("m2s_events header_size must be at least 0x70 bytes and 8-byte aligned")
+    if cfg.m2s_usb_tx_buf_size <= 0:
+        raise ValueError("m2s_events region must leave positive space for USB_TX_BUF")
+    cmds = (cfg.mailbox_cmd_boot, cfg.mailbox_cmd_ipc, cfg.mailbox_cmd_event)
+    if len(set(cmds)) != len(cmds) or any(not (1 <= c <= 0xFF) for c in cmds):
+        raise ValueError("mailbox command IDs must be unique values in 1..255")
     for region, fields in ((cfg.handoff, cfg.handoff_fields), (cfg.result, cfg.result_fields)):
         for field in fields:
             if not _aligned(field.offset, 8) or field.offset + 8 > region.size:
@@ -359,23 +619,125 @@ def validate_platform_map(cfg: PlatformMapConfig) -> None:
                     f"{region.name} field {field.name} must be an 8-byte field inside the region"
                 )
 
-    if cfg.mailbox_core_base < ram.end:
-        raise ValueError("mailbox core view must not overlap the RAM window")
+    # --- DDR3 main memory (core alias + HPS physical carveout + payload) --
+    if not _is_power_of_two(ddr_core.size):
+        raise ValueError("DDR size must be a positive power of two")
+    if not 3 <= cfg.cache_ctrl_line_log2 <= 12:
+        raise ValueError("cache line log2 must be in 3..12 (8 B..4 KiB)")
+    line_bytes = 1 << cfg.cache_ctrl_line_log2
+    if ddr_core.size < line_bytes:
+        raise ValueError("DDR size must be at least one cache/bus line")
+    if ddr_core.base < 0 or ddr_core.end > u32_limit:
+        raise ValueError("DDR core window must fit inside the 32-bit core physical address space")
+    if not _aligned(ddr_core.base, ddr_core.size):
+        raise ValueError("DDR core base must be naturally aligned to DDR size")
+    if cfg.ddr_hps_phys_base < 0 or cfg.ddr_hps_phys_end > u32_limit:
+        raise ValueError("DDR HPS physical carveout must fit inside the 32-bit HPS SDRAM space")
+    if not _aligned(cfg.ddr_hps_phys_base, ddr_core.size):
+        raise ValueError("DDR HPS physical base must be naturally aligned to DDR size")
+    if payload.size <= 0:
+        raise ValueError("payload region must be non-empty")
+    if not _aligned(payload.base, 8) or not _aligned(payload.size, 8):
+        raise ValueError("payload region must be 8-byte aligned")
+    if payload.base < ddr_core.base or payload.end > ddr_core.end:
+        raise ValueError("payload region must lie inside the DDR core window")
+    if _ranges_overlap(bram.base, bram.size, ddr_core.base, ddr_core.size):
+        raise ValueError("DDR core window must not overlap the BRAM window")
+
+    # --- Core-side MMIO windows (non-overlapping with BRAM, DDR, each other)
     if not _aligned(cfg.mailbox_core_base, 8):
         raise ValueError("mailbox core view must be 8-byte aligned")
-    if cfg.mailbox_core_span <= 0 or cfg.mailbox_core_span & (cfg.mailbox_core_span - 1):
+    if not _is_power_of_two(cfg.mailbox_core_span):
         raise ValueError("mailbox core span must be a positive power of two")
+    if cfg.mailbox_core_base < 0 or cfg.mailbox_core_base + cfg.mailbox_core_span > u32_limit:
+        raise ValueError("mailbox core view must fit in 32-bit physical space")
 
+    if not _aligned(cfg.uart_core_base, 8):
+        raise ValueError("UART core view must be 8-byte aligned")
+    if not _is_power_of_two(cfg.uart_core_span):
+        raise ValueError("UART core span must be a positive power of two")
+    if cfg.uart_core_base < 0 or cfg.uart_end > u32_limit:
+        raise ValueError("UART core view must fit in 32-bit physical space")
+
+    if not _aligned(cfg.clint_core_base, 8):
+        raise ValueError("CLINT core view must be 8-byte aligned")
+    if not _is_power_of_two(cfg.clint_core_span):
+        raise ValueError("CLINT core span must be a positive power of two")
+    if cfg.clint_core_base < 0 or cfg.clint_end > u32_limit:
+        raise ValueError("CLINT core view must fit in 32-bit physical space")
+
+    if not _aligned(cfg.cache_ctrl_core_base, 8):
+        raise ValueError("cache_ctrl core view must be 8-byte aligned")
+    if not _is_power_of_two(cfg.cache_ctrl_core_span):
+        raise ValueError("cache_ctrl core span must be a positive power of two")
+    if cfg.cache_ctrl_core_base < 0 or cfg.cache_ctrl_end > u32_limit:
+        raise ValueError("cache_ctrl core view must fit in 32-bit physical space")
+
+    core_windows = (
+        ("BRAM", bram.base, bram.size),
+        ("DDR", ddr_core.base, ddr_core.size),
+        ("mailbox", cfg.mailbox_core_base, cfg.mailbox_core_span),
+        ("UART", cfg.uart_core_base, cfg.uart_core_span),
+        ("CLINT", cfg.clint_core_base, cfg.clint_core_span),
+        ("cache_ctrl", cfg.cache_ctrl_core_base, cfg.cache_ctrl_core_span),
+    )
+    for idx, (name_a, base_a, span_a) in enumerate(core_windows):
+        for name_b, base_b, span_b in core_windows[idx + 1:]:
+            if _ranges_overlap(base_a, span_a, base_b, span_b):
+                raise ValueError(
+                    f"{name_b} core view must not overlap the {name_a} window"
+                )
+
+    # --- Lightweight HPS-to-FPGA bridge windows (1 MiB window) -----------
     window_size = 1 << 20  # lightweight HPS-to-FPGA window (1 MiB)
+    if not _aligned(cfg.mailbox_hps_window_base, 0x1000):
+        raise ValueError("HPS lightweight window base must be 4 KiB aligned")
+
+    if not _aligned(cfg.bram_hps_page, 0x1000):
+        raise ValueError("BRAM HPS page must be 4 KiB aligned for uio mmap")
+    if cfg.bram_hps_page < 0 or cfg.bram_hps_page + bram.size > window_size:
+        raise ValueError("BRAM HPS window must fit inside the 1 MiB bridge window")
+
     if not _aligned(cfg.mailbox_hps_page, 0x1000):
         raise ValueError("mailbox HPS page must be 4 KiB aligned for uio mmap")
     if cfg.mailbox_hps_span <= 0 or cfg.mailbox_hps_span > 0x1000:
         raise ValueError("mailbox HPS span must be non-zero and at most one page")
     if cfg.mailbox_hps_page < 0 or cfg.mailbox_hps_page + cfg.mailbox_hps_span > window_size:
         raise ValueError("mailbox HPS window must fit inside the 1 MiB bridge window")
-    if not _aligned(cfg.mailbox_hps_window_base, 0x1000):
-        raise ValueError("HPS lightweight window base must be 4 KiB aligned")
 
+    if not _aligned(cfg.cache_ctrl_hps_page, 0x1000):
+        raise ValueError("cache_ctrl HPS page must be 4 KiB aligned for uio mmap")
+    if cfg.cache_ctrl_hps_span <= 0 or cfg.cache_ctrl_hps_span > 0x1000:
+        raise ValueError("cache_ctrl HPS span must be non-zero and at most one page")
+    if (
+        cfg.cache_ctrl_hps_page < 0
+        or cfg.cache_ctrl_hps_page + cfg.cache_ctrl_hps_span > window_size
+    ):
+        raise ValueError("cache_ctrl HPS window must fit inside the 1 MiB bridge window")
+
+    if not _aligned(cfg.bringup_hps_page, 4):
+        raise ValueError("bringup HPS offset must be 4-byte aligned")
+    if not _is_power_of_two(cfg.bringup_hps_span):
+        raise ValueError("bringup HPS span must be a positive power of two")
+    if cfg.bringup_hps_span > 0x1000:
+        raise ValueError("bringup HPS span must be at most one page")
+    if cfg.bringup_hps_page < 0 or cfg.bringup_hps_page + cfg.bringup_hps_span > window_size:
+        raise ValueError("bringup HPS window must fit inside the 1 MiB bridge window")
+
+    hps_lw_windows = (
+        ("BRAM", cfg.bram_hps_page, bram.size),
+        ("mailbox", cfg.mailbox_hps_page, cfg.mailbox_hps_span),
+        ("bringup", cfg.bringup_hps_page, cfg.bringup_hps_span),
+        ("cache_ctrl", cfg.cache_ctrl_hps_page, cfg.cache_ctrl_hps_span),
+    )
+    for idx, (name_a, base_a, span_a) in enumerate(hps_lw_windows):
+        for name_b, base_b, span_b in hps_lw_windows[idx + 1:]:
+            if _ranges_overlap(base_a, span_a, base_b, span_b):
+                raise ValueError(
+                    f"{name_b} HPS window must not overlap the {name_a} HPS window"
+                )
+
+    # --- Mailbox registers -----------------------------------------------
     names = [register.name for register in cfg.mailbox_regs]
     offsets = [register.offset for register in cfg.mailbox_regs]
     if len(set(names)) != len(names):
@@ -388,18 +750,7 @@ def validate_platform_map(cfg: PlatformMapConfig) -> None:
         if register.offset + 8 > cfg.mailbox_core_span:
             raise ValueError(f"mailbox register {register.name} exceeds the core span")
 
-    if not _aligned(cfg.uart_core_base, 8):
-        raise ValueError("UART core view must be 8-byte aligned")
-    if cfg.uart_core_span <= 0 or cfg.uart_core_span & (cfg.uart_core_span - 1):
-        raise ValueError("UART core span must be a positive power of two")
-    for other_name, other_base, other_span in (
-        ("RAM", cfg.ram.base, cfg.ram.size),
-        ("mailbox", cfg.mailbox_core_base, cfg.mailbox_core_span),
-    ):
-        other_range = range(other_base, other_base + other_span)
-        if cfg.uart_core_base < other_base + other_span and other_base < cfg.uart_end:
-            raise ValueError(f"UART core view must not overlap the {other_name} window")
-
+    # --- UART registers & timing -----------------------------------------
     uart_reg_names = [register.name for register in cfg.uart_regs]
     uart_reg_offsets = [register.offset for register in cfg.uart_regs]
     if len(set(uart_reg_names)) != len(uart_reg_names):
@@ -453,18 +804,7 @@ def validate_platform_map(cfg: PlatformMapConfig) -> None:
             f"exceeds tolerance {cfg.uart_max_baud_error_ppm / 10_000:.2f}%"
         )
 
-    if not _aligned(cfg.clint_core_base, 8):
-        raise ValueError("CLINT core view must be 8-byte aligned")
-    if cfg.clint_core_span <= 0 or cfg.clint_core_span & (cfg.clint_core_span - 1):
-        raise ValueError("CLINT core span must be a positive power of two")
-    for other_name, other_base, other_span in (
-        ("RAM", cfg.ram.base, cfg.ram.size),
-        ("mailbox", cfg.mailbox_core_base, cfg.mailbox_core_span),
-        ("UART", cfg.uart_core_base, cfg.uart_core_span),
-    ):
-        if cfg.clint_core_base < other_base + other_span and other_base < cfg.clint_end:
-            raise ValueError(f"CLINT core view must not overlap the {other_name} window")
-
+    # --- CLINT registers -------------------------------------------------
     clint_reg_names = [register.name for register in cfg.clint_regs]
     clint_reg_offsets = [register.offset for register in cfg.clint_regs]
     if len(set(clint_reg_names)) != len(clint_reg_names):
@@ -496,6 +836,71 @@ def validate_platform_map(cfg: PlatformMapConfig) -> None:
             raise ValueError(f"duplicate CLINT bitfield {field.register}.{field.name}")
         seen_clint_bitfields.add(key)
 
+    # --- Cache/DDR control registers -------------------------------------
+    if not 1 <= cfg.cache_ctrl_version <= 0xFFFF:
+        raise ValueError("cache_ctrl version must fit in 16 bits")
+    if not 0x100000000 <= cfg.cache_ctrl_id < (1 << 64):
+        raise ValueError("cache_ctrl ID must be a nonzero 64-bit value")
+    if not 0 <= cfg.cache_ctrl_size_kib <= 0xFFFF:
+        raise ValueError("cache_ctrl size_kib must fit in 16 bits")
+    if not 0 <= cfg.cache_ctrl_ways <= 0xFF:
+        raise ValueError("cache_ctrl ways must fit in 8 bits")
+    if not cfg.cache_ctrl_has_cache_storage:
+        if cfg.cache_ctrl_size_kib != 0 or cfg.cache_ctrl_ways != 0 or cfg.cache_ctrl_has_writeback:
+            raise ValueError(
+                "bypass cache_ctrl (has_cache_storage=False) must report "
+                "size_kib=0, ways=0, has_writeback=False"
+            )
+    cache_reg_names = [register.name for register in cfg.cache_ctrl_regs]
+    cache_reg_offsets = [register.offset for register in cfg.cache_ctrl_regs]
+    if len(set(cache_reg_names)) != len(cache_reg_names):
+        raise ValueError("cache_ctrl register names must be unique")
+    if len(set(cache_reg_offsets)) != len(cache_reg_offsets):
+        raise ValueError("cache_ctrl register offsets must be unique")
+    if not cfg.cache_ctrl_regs:
+        raise ValueError("cache_ctrl register map must be non-empty")
+    for register in cfg.cache_ctrl_regs:
+        if not _aligned(register.offset, 8):
+            raise ValueError(f"cache_ctrl register {register.name} must be 8-byte aligned")
+        if register.offset + 8 > cfg.cache_ctrl_core_span:
+            raise ValueError(f"cache_ctrl register {register.name} exceeds the core span")
+        if register.access not in {"ro", "rw", "wo", "w1c", "rw1c"}:
+            raise ValueError(
+                f"cache_ctrl register {register.name} has unsupported access {register.access!r}"
+            )
+    cache_reg_by_name = {register.name: register for register in cfg.cache_ctrl_regs}
+    seen_cache_bitfields: set[tuple[str, str]] = set()
+    for field in cfg.cache_ctrl_bitfields:
+        if field.register not in cache_reg_by_name:
+            raise ValueError(
+                f"cache_ctrl bitfield {field.name} refers to unknown register {field.register}"
+            )
+        if not 0 <= field.bit < 64:
+            raise ValueError(f"cache_ctrl bitfield {field.register}.{field.name} outside 0..63")
+        key = (field.register, field.name)
+        if key in seen_cache_bitfields:
+            raise ValueError(f"duplicate cache_ctrl bitfield {field.register}.{field.name}")
+        seen_cache_bitfields.add(key)
+    seen_cache_fields: set[tuple[str, str]] = set()
+    for field in cfg.cache_ctrl_fields:
+        if field.register not in cache_reg_by_name:
+            raise ValueError(
+                f"cache_ctrl field {field.name} refers to unknown register {field.register}"
+            )
+        if (
+            not 0 <= field.shift < 64
+            or field.mask <= 0
+            or (field.mask << field.shift) >= (1 << 64)
+        ):
+            raise ValueError(
+                f"cache_ctrl field {field.register}.{field.name} does not fit in 64 bits"
+            )
+        key = (field.register, field.name)
+        if key in seen_cache_fields:
+            raise ValueError(f"duplicate cache_ctrl field {field.register}.{field.name}")
+        seen_cache_fields.add(key)
+
+    # --- Mailbox HPS IRQ & Bring-up registers ----------------------------
     if not 0 <= cfg.mailbox_hps_f2h_irq0_slot < 32:
         raise ValueError("mailbox HPS f2h_irq0 slot must be in 0..31")
     if cfg.mailbox_hps_irq_trigger not in {1, 2, 3, 4, 8}:
@@ -503,19 +908,6 @@ def validate_platform_map(cfg: PlatformMapConfig) -> None:
             f"mailbox HPS IRQ trigger {cfg.mailbox_hps_irq_trigger} is not a valid Linux IRQ_TYPE_* value"
         )
 
-    if not _aligned(cfg.bringup_hps_page, 4):
-        raise ValueError("bringup HPS offset must be 4-byte aligned")
-    if cfg.bringup_hps_span <= 0 or cfg.bringup_hps_span & (cfg.bringup_hps_span - 1):
-        raise ValueError("bringup HPS span must be a positive power of two")
-    if cfg.bringup_hps_span > 0x1000:
-        raise ValueError("bringup HPS span must be at most one page")
-    if cfg.bringup_hps_page < 0 or cfg.bringup_hps_page + cfg.bringup_hps_span > window_size:
-        raise ValueError("bringup HPS window must fit inside the 1 MiB bridge window")
-    if (
-        cfg.bringup_hps_page < cfg.mailbox_hps_page + cfg.mailbox_hps_span
-        and cfg.mailbox_hps_page < cfg.bringup_hps_page + cfg.bringup_hps_span
-    ):
-        raise ValueError("bringup HPS window must not overlap the mailbox HPS window")
     if not 1 <= cfg.bringup_default_timeout_cycles <= 0xFFFF_FFFF:
         raise ValueError("bringup default timeout cycles must fit in uint32 and be positive")
 
@@ -562,8 +954,11 @@ def validate_platform_map(cfg: PlatformMapConfig) -> None:
     seen_enum_names: set[tuple[str, str]] = set()
     seen_enum_values: set[tuple[str, int]] = set()
     for entry in cfg.bringup_enums:
-        if not 0 <= entry.value < 8:
-            raise ValueError(f"bringup enum {entry.group}.{entry.name} outside 3-bit range 0..7")
+        max_val = 16 if entry.group == "DRAIN_STAGE" else 8
+        if not 0 <= entry.value < max_val:
+            raise ValueError(
+                f"bringup enum {entry.group}.{entry.name} outside range 0..{max_val - 1}"
+            )
         name_key = (entry.group, entry.name)
         val_key = (entry.group, entry.value)
         if name_key in seen_enum_names:
@@ -573,6 +968,7 @@ def validate_platform_map(cfg: PlatformMapConfig) -> None:
         seen_enum_names.add(name_key)
         seen_enum_values.add(val_key)
 
+    # --- Barrier target existence checks ---------------------------------
     for reg_name in ("ID",):
         if reg_name not in names:
             raise ValueError(f"mailbox register map must define {reg_name} for barrier reads")
@@ -580,7 +976,10 @@ def validate_platform_map(cfg: PlatformMapConfig) -> None:
         raise ValueError("UART register map must define STATUS for barrier reads")
     if "MSIP" not in clint_reg_by_name:
         raise ValueError("CLINT register map must define MSIP for barrier reads")
+    if "ID" not in cache_reg_by_name:
+        raise ValueError("cache_ctrl register map must define ID for barrier reads")
 
+    # --- Protocol identities & reason codes ------------------------------
     if not 1 <= cfg.mailbox_version <= 0xFFFF:
         raise ValueError("mailbox version must fit in 16 bits")
     if cfg.mailbox_id >> 64:

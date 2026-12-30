@@ -24,9 +24,11 @@
 // writes RESULT magic INGRIDOK and counter 9, then parks in M-mode WFI with
 // mie=0 so no further Avalon transactions occur.
 
+const std = @import("std");
 const firmware = @import("firmware");
 const arch = firmware.arch;
 const evidence = firmware.evidence;
+const platform = firmware.platform;
 const pmp = firmware.pmp;
 
 extern const __umode_text_start: u8;
@@ -48,17 +50,19 @@ const MRET_INSN: u64 = 0x30200073;
 const WFI_INSN: u64 = 0x10500073;
 const EXPECTED_STAGES: u64 = 9;
 
-const startup_asm =
-    "la sp, _stack_top\n"
-    ++ "la t0, __bss_start\n"
-    ++ "la t1, __bss_end\n"
-    ++ "1:\n"
-    ++ "bgeu t0, t1, 2f\n"
-    ++ "sd zero, 0(t0)\n"
-    ++ "addi t0, t0, 8\n"
-    ++ "j 1b\n"
-    ++ "2:\n"
-    ++ "call payloadMain";
+const startup_asm = std.fmt.comptimePrint(
+    "li sp, {d}\n"
+        ++ "la t0, __bss_start\n"
+        ++ "la t1, __bss_end\n"
+        ++ "1:\n"
+        ++ "bgeu t0, t1, 2f\n"
+        ++ "sd zero, 0(t0)\n"
+        ++ "addi t0, t0, 8\n"
+        ++ "j 1b\n"
+        ++ "2:\n"
+        ++ "call payloadMain",
+    .{@as(u64, platform.boot_stack_top)},
+);
 
 export fn _start() linksection(".text.entry") callconv(.naked) noreturn {
     asm volatile (startup_asm);
