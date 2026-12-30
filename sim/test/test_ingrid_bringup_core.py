@@ -126,6 +126,12 @@ class MemoryResponder:
         d.avm_waitrequest.value = 0
         d.avm_readdata.value = 0
         d.avm_readdatavalid.value = 0
+        # Let reset and clock initialisation settle in this test's first delta
+        # before sampling outputs.  cocotb runs tests back-to-back in one
+        # simulation; starting while clk40 is high would otherwise expose the
+        # previous test's registered command outputs before this test's reset
+        # takes effect.
+        await Timer(1, unit="ns")
         while True:
             await FallingEdge(d.clk40)
             # The previous response (if any) was sampled at the last rising
