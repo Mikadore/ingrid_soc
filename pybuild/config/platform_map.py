@@ -169,6 +169,9 @@ class PlatformMapConfig:
     result_fields: tuple[MboxRegister, ...] = ()
     #: Kernel-managed HPS<->core shared IPC window inside ``reserved``.
     ipc: Region = Region("ipc", 0x5000, 0x3000)
+    #: Mailbox doorbell command IDs stored in ``REQ_META[7:0]``.
+    mailbox_cmd_boot: int = 1
+    mailbox_cmd_ipc: int = 2
 
     def __post_init__(self) -> None:
         validate_platform_map(self)

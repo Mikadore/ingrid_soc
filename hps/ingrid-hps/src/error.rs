@@ -602,6 +602,123 @@ impl From<io::Error> for FpgaManagerError {
     }
 }
 
+/// Shared-BRAM bidirectional IPC v2 transport and async-driver failures.
+#[derive(Debug)]
+pub enum IpcError {
+    /// The kernel IPC header magic has not been published yet.
+    Uninitialized,
+    /// The header magic is present but does not match `INGRIPC1`.
+    InvalidMagic { actual: u64 },
+    /// A recognizable header exists but its protocol version is not v2
+    /// (for example, the legacy v1 kernel layout with `version = 1`).
+    UnsupportedVersion(u64),
+    /// The v2 header metadata does not match the generated IPC layout.
+    InvalidHeader(String),
+    /// A consumed slot carried an unexpected `ring_seq`.
+    SequenceMismatch { expected: u32, actual: u32 },
+    /// A consumed slot failed structural validation.
+    InvalidSlot(String),
+    /// The payload exceeds the 224-byte per-slot capacity.
+    PayloadTooLarge { len: usize, max: usize },
+    /// The target ring/slot is not free (non-blocking backpressure).
+    QueueFull,
+    /// The driver task is no longer running.
+    DriverStopped,
+    /// The kernel replied with a non-OK status for a typed request helper.
+    RemoteStatus { opcode: u16, status: u16 },
+    /// The request deadline expired before a matching response arrived.
+    Timeout,
+    /// Mailbox staging / doorbell failure while waking the core.
+    Mailbox(MailboxError),
+    /// Underlying MMIO access failure.
+    Access(AccessError),
+    /// UIO / interrupt waiter failure.
+    Uio(UioError),
+    /// Blocking mailbox wait failure.
+    Wait(WaitError),
+    /// Host I/O failure.
+    Io(io::Error),
+}
+
+impl fmt::Display for IpcError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            IpcError::Uninitialized => {
+                f.write_str("kernel IPC v2 header has not been published (magic missing)")
+            }
+            IpcError::InvalidMagic { actual } => write!(
+                f,
+                "unexpected kernel IPC header magic 0x{actual:016x} (expected 0x494e475249504331 \"INGRIPC1\")"
+            ),
+            IpcError::UnsupportedVersion(version) => {
+                if *version == 1 {
+                    f.write_str(
+                        "kernel uses legacy IPC v1 (header version 1); this HPS driver requires IPC v2 (version 2)",
+                    )
+                } else {
+                    write!(f, "unsupported kernel IPC version {version}; expected version 2")
+                }
+            }
+            IpcError::InvalidHeader(message) => {
+                write!(f, "invalid kernel IPC v2 header: {message}")
+            }
+            IpcError::SequenceMismatch { expected, actual } => write!(
+                f,
+                "slot ring_seq {actual} does not match expected sequence {expected}; slot was freed"
+            ),
+            IpcError::InvalidSlot(message) => write!(f, "invalid IPC slot: {message}"),
+            IpcError::PayloadTooLarge { len, max } => write!(
+                f,
+                "IPC payload length {len} exceeds slot capacity {max}"
+            ),
+            IpcError::QueueFull => f.write_str("IPC ring slot is not free"),
+            IpcError::DriverStopped => f.write_str("IPC driver task is no longer running"),
+            IpcError::RemoteStatus { opcode, status } => write!(
+                f,
+                "kernel returned IPC status {status} for opcode 0x{opcode:04x}"
+            ),
+            IpcError::Timeout => f.write_str("timed out waiting for the IPC response"),
+            IpcError::Mailbox(err) => write!(f, "{err}"),
+            IpcError::Access(err) => write!(f, "{err}"),
+            IpcError::Uio(err) => write!(f, "{err}"),
+            IpcError::Wait(err) => write!(f, "{err}"),
+            IpcError::Io(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl std::error::Error for IpcError {}
+
+impl From<AccessError> for IpcError {
+    fn from(err: AccessError) -> Self {
+        IpcError::Access(err)
+    }
+}
+
+impl From<MailboxError> for IpcError {
+    fn from(err: MailboxError) -> Self {
+        IpcError::Mailbox(err)
+    }
+}
+
+impl From<UioError> for IpcError {
+    fn from(err: UioError) -> Self {
+        IpcError::Uio(err)
+    }
+}
+
+impl From<WaitError> for IpcError {
+    fn from(err: WaitError) -> Self {
+        IpcError::Wait(err)
+    }
+}
+
+impl From<io::Error> for IpcError {
+    fn from(err: io::Error) -> Self {
+        IpcError::Io(err)
+    }
+}
+
 /// Errors produced by hardware-access backends (e.g., simulator IPC transport
 /// errors or explicit rejection of hardware-only operations in simulation).
 #[derive(Debug)]
@@ -655,6 +772,7 @@ pub enum HpsError {
     Ghrd(GhrdError),
     Fpga(FpgaManagerError),
     Backend(BackendError),
+    Ipc(IpcError),
     Io(io::Error),
 }
 
@@ -670,6 +788,7 @@ impl fmt::Display for HpsError {
             HpsError::Ghrd(err) => write!(f, "{err}"),
             HpsError::Fpga(err) => write!(f, "{err}"),
             HpsError::Backend(err) => write!(f, "{err}"),
+            HpsError::Ipc(err) => write!(f, "{err}"),
             HpsError::Io(err) => write!(f, "{err}"),
         }
     }
@@ -728,6 +847,12 @@ impl From<FpgaManagerError> for HpsError {
 impl From<BackendError> for HpsError {
     fn from(err: BackendError) -> Self {
         HpsError::Backend(err)
+    }
+}
+
+impl From<IpcError> for HpsError {
+    fn from(err: IpcError) -> Self {
+        HpsError::Ipc(err)
     }
 }
 

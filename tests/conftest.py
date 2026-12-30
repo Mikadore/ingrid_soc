@@ -141,6 +141,7 @@ def fake_repo(tmp_path: Path) -> Path:
         "kernel/src/timer.zig",
         "kernel/src/mailbox.zig",
         "kernel/src/ipc.zig",
+        "kernel/src/ipc_v2.zig",
     ):
         _touch(root / path)
     _touch(root / "sw" / "tools" / "bin2hex.py", "#!/usr/bin/env python3\n")
@@ -153,6 +154,7 @@ def fake_repo(tmp_path: Path) -> Path:
         ".cargo/config.toml",
         "hps/ingrid-hps/Cargo.toml",
         "hps/ingrid-hps/build.rs",
+        "hps/ingrid-hps/src/async_ipc.rs",
         "hps/ingrid-hps/src/backend.rs",
         "hps/ingrid-hps/src/config.rs",
         "hps/ingrid-hps/src/error.rs",
@@ -168,6 +170,7 @@ def fake_repo(tmp_path: Path) -> Path:
         "hps/ingrid-hps/src/mmio.rs",
         "hps/ingrid-hps/src/protocol/boot.rs",
         "hps/ingrid-hps/src/protocol/bram.rs",
+        "hps/ingrid-hps/src/protocol/ipc.rs",
         "hps/ingrid-hps/src/protocol/mailbox.rs",
         "hps/ingrid-hps/src/protocol/mod.rs",
         "hps/ingrid-hps/src/sim/backend.rs",

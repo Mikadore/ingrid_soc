@@ -163,6 +163,7 @@ class TestFilesetsAgainstRealRepo:
             "build/sw/bootloader/bootloader.bin",
             "build/sw/payload/payload.bin",
             "build/sw/uart-payload/uart-payload.bin",
+            "build/kernel/kernel.bin",
         )
 
 

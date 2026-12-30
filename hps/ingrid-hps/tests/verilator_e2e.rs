@@ -15,13 +15,15 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ingrid_hps::error::{BackendError, BootError, HpsError, UioError, WaitError};
+use ingrid_hps::error::{BackendError, BootError, HpsError, IpcError, UioError, WaitError};
 use ingrid_hps::ghrd::{GHRD_BRAM_ADDR, GHRD_BRAM_SIZE};
 use ingrid_hps::protocol::mailbox::{self, HANDOFF_STATE_REJECTED};
-use ingrid_hps::sim::{SimBackend, SimControl};
+use ingrid_hps::protocol::ipc::HOST_CALL_OK;
+use ingrid_hps::sim::{SimBackend, SimClockConfig, SimControl, SimWaitClock};
 use ingrid_hps::{
-    platform, AccessWidth, BootRunOptions, BramSelector, CoreRestartOptions, CoreResult,
-    IngridHps, WaitMode, WaitStrategyUsed,
+    platform, spawn_ipc_driver, AccessWidth, AsyncIpc, AsyncIpcOptions, BootRunOptions,
+    BramSelector, BuiltInHostHandler, CoreRestartOptions, CoreResult, IpcEvent, IpcTransport,
+    KernelIpcVersion, IngridHps, SimAsyncIrqWaiter, WaitClock, WaitMode, WaitStrategyUsed,
 };
 
 static SOCKET_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -31,6 +33,7 @@ struct SimEnv {
     bootloader: PathBuf,
     payload: PathBuf,
     uart_payload: PathBuf,
+    kernel: PathBuf,
 }
 
 fn require_sim_env() -> Option<SimEnv> {
@@ -48,6 +51,7 @@ fn require_sim_env() -> Option<SimEnv> {
     let bootloader = root.join("build/sw/bootloader/bootloader.bin");
     let payload = root.join("build/sw/payload/payload.bin");
     let uart_payload = root.join("build/sw/uart-payload/uart-payload.bin");
+    let kernel = root.join("build/kernel/kernel.bin");
     assert!(
         sim_bin.is_file(),
         "INGRID_SIM_BIN does not exist: {}",
@@ -68,11 +72,17 @@ fn require_sim_env() -> Option<SimEnv> {
         "missing uart-payload image: {}",
         uart_payload.display()
     );
+    assert!(
+        kernel.is_file(),
+        "missing kernel image: {}",
+        kernel.display()
+    );
     Some(SimEnv {
         sim_bin,
         bootloader,
         payload,
         uart_payload,
+        kernel,
     })
 }
 
@@ -518,4 +528,200 @@ fn e2e_warm_restart_hold_preserves_bram_and_auto_resume_boots_uart_payload() {
         "unexpected UART TX banner: {:?}",
         String::from_utf8_lossy(&tx_bytes)
     );
+}
+
+async fn wait_ipc_event<F>(
+    ipc: &mut AsyncIpc,
+    timeout: Duration,
+    what: &str,
+    mut predicate: F,
+) -> IpcEvent
+where
+    F: FnMut(&IpcEvent) -> bool,
+{
+    tokio::time::timeout(timeout, async {
+        loop {
+            let event = ipc.next_event().await.expect("IPC event channel closed");
+            if predicate(&event) {
+                return event;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for IPC event: {what}"))
+}
+
+#[test]
+fn e2e_async_ipc_v2_kernel_flows_or_detects_legacy_v1() {
+    let Some(env) = require_sim_env() else {
+        return;
+    };
+    let sim = RunningSim::spawn(&env, "async-ipc-v2");
+    let hps = &sim.hps;
+
+    hps.core_release().unwrap();
+    assert!(hps.mbox_status(mailbox::DEVICE_NAME).unwrap().core.ready);
+
+    // Boot the linked Zig kernel from build/kernel/kernel.bin through the
+    // existing ordered bootloader flow.
+    let boot = hps
+        .boot_run(&BootRunOptions {
+            payload_path: path_string(&env.kernel),
+            wait_mode: WaitMode::Irq,
+            timeout_ms: 5000,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(boot.status.result, CoreResult::Accepted);
+    assert!(boot.handoff.is_some(), "kernel boot handoff missing");
+
+    // Probe the kernel IPC header, advancing simulated time until the kernel
+    // publishes INGRIPC1. Legacy v1 kernels are reported explicitly, never
+    // treated as a passing v2 run.
+    let bram = hps.open_bram(&BramSelector::default()).unwrap();
+    let mailbox_handle = hps.open_mailbox(mailbox::DEVICE_NAME).unwrap();
+    let transport = IpcTransport::new(bram, mailbox_handle);
+    let probe_clock = SimWaitClock::new(
+        sim.backend.client().clone(),
+        SimClockConfig {
+            poll_step_ns: 100_000,
+            ..Default::default()
+        },
+    );
+    let mut version: Option<KernelIpcVersion> = None;
+    for _ in 0..200 {
+        match transport.probe_kernel_version() {
+            Ok(found) => {
+                version = Some(found);
+                break;
+            }
+            Err(IpcError::Uninitialized) => {
+                WaitClock::sleep_poll(&probe_clock, Duration::from_millis(1));
+            }
+            Err(err) => panic!("unexpected IPC header probe failure: {err}"),
+        }
+    }
+    let version = version.expect("kernel never published the INGRIPC1 header");
+    match version {
+        KernelIpcVersion::V1 => {
+            eprintln!(
+                "verilator_e2e: kernel.bin uses legacy IPC v1 (header version 1); \
+                 skipping IPC v2 async assertions (requires the IPC v2 kernel build)"
+            );
+            return;
+        }
+        KernelIpcVersion::V2 => {}
+    }
+    transport
+        .validate_header()
+        .expect("kernel published an invalid IPC v2 header");
+
+    let waiter = SimAsyncIrqWaiter::from_backend(&sim.backend)
+        .expect("open simulator async IRQ waiter");
+    let options = AsyncIpcOptions {
+        default_request_timeout: Duration::from_secs(10),
+        irq_wait_slice: Duration::from_millis(100),
+        poll_interval: Duration::from_millis(1),
+        command_channel_capacity: 16,
+        event_channel_capacity: 64,
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build Tokio runtime for async IPC E2E");
+    runtime.block_on(async move {
+        let mut ipc = spawn_ipc_driver(
+            transport,
+            waiter,
+            Arc::new(BuiltInHostHandler),
+            options,
+        );
+        let client = ipc.client();
+
+        // Flow 2: boot-ready and periodic heartbeat events.
+        let boot_event = wait_ipc_event(
+            &mut ipc,
+            Duration::from_secs(30),
+            "EVT_BOOT_READY",
+            IpcEvent::is_boot_ready,
+        )
+        .await;
+        assert!(
+            boot_event.boot_ready_uptime().is_some(),
+            "malformed EVT_BOOT_READY payload: {:?}",
+            boot_event.payload
+        );
+
+        let heartbeat_event = wait_ipc_event(
+            &mut ipc,
+            Duration::from_secs(30),
+            "EVT_HEARTBEAT",
+            IpcEvent::is_heartbeat,
+        )
+        .await;
+        let heartbeat = heartbeat_event
+            .heartbeat()
+            .expect("malformed EVT_HEARTBEAT payload");
+        assert!(
+            heartbeat.heartbeat_count >= 1,
+            "heartbeat count did not advance: {heartbeat:?}"
+        );
+
+        // Flow 1: HPS -> kernel PING, ECHO, GET_STATS.
+        let uptime = tokio::time::timeout(Duration::from_secs(30), client.ping())
+            .await
+            .expect("PING timed out")
+            .expect("PING failed");
+        assert!(uptime > 0, "kernel uptime ticks must advance: {uptime}");
+
+        let echo_payload = b"ingrid-ipc-v2";
+        let echoed = tokio::time::timeout(
+            Duration::from_secs(30),
+            client.echo(echo_payload),
+        )
+        .await
+        .expect("ECHO timed out")
+        .expect("ECHO failed");
+        assert_eq!(echoed, echo_payload);
+
+        let stats = tokio::time::timeout(Duration::from_secs(30), client.get_stats())
+            .await
+            .expect("GET_STATS timed out")
+            .expect("GET_STATS failed");
+        assert!(stats.uptime_ticks > 0);
+        assert!(stats.heartbeat_count >= 1);
+        assert!(stats.heap_remaining > 0);
+
+        // Flow 3: TEST_CALL_HPS -> HOST_ECHO -> EVT_HOST_CALL_DONE.
+        let tag = b"hps-v2-tag";
+        let call_corr = tokio::time::timeout(
+            Duration::from_secs(30),
+            client.test_call_hps(100, tag),
+        )
+        .await
+        .expect("TEST_CALL_HPS timed out")
+        .expect("TEST_CALL_HPS failed");
+        assert_ne!(call_corr, 0, "kernel assigned corr_id 0");
+
+        let done_event = wait_ipc_event(
+            &mut ipc,
+            Duration::from_secs(30),
+            "EVT_HOST_CALL_DONE",
+            |event| {
+                event
+                    .host_call_done()
+                    .is_some_and(|done| done.corr_id == call_corr)
+            },
+        )
+        .await;
+        let done = done_event
+            .host_call_done()
+            .expect("malformed EVT_HOST_CALL_DONE payload");
+        assert_eq!(done.corr_id, call_corr);
+        assert_eq!(done.outcome, HOST_CALL_OK);
+        assert_eq!(done.remote_status, 0);
+        assert_eq!(done.data, tag);
+
+        ipc.shutdown().await;
+    });
 }

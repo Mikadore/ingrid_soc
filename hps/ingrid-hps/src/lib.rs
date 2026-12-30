@@ -7,6 +7,7 @@
 //! control/wait) stay behind this API.
 //! The CLI is a thin first client of the facade and protocol types.
 
+pub mod async_ipc;
 pub mod backend;
 pub mod config;
 pub mod error;
@@ -26,12 +27,17 @@ pub mod sim;
 #[cfg(test)]
 mod tests;
 
+pub use async_ipc::{
+    spawn_ipc_driver, AsyncIpc, AsyncIpcClient, AsyncIpcOptions, AsyncIrqWaiter, BoxFuture,
+    BuiltInHostHandler, HeartbeatEvent, HostRequestHandler, HostResponse, IpcEvent, IpcResponse,
+    LinuxAsyncIrqWaiter, SimAsyncIrqWaiter,
+};
 pub use backend::{HardwareBackend, LinuxBackend, RealWaitClock, WaitClock};
 pub use config::{
     BoundaryConfig, DEFAULT_DEV_MEM, DEFAULT_DEV_ROOT, DEFAULT_SYSFS_ROOT, ENV_DEV_MEM,
     ENV_DEV_ROOT, ENV_SIM_SOCKET, ENV_SYSFS_ROOT,
 };
-pub use error::{AccessError, BackendError, HpsError};
+pub use error::{AccessError, BackendError, HpsError, IpcError};
 pub use ghrd::{
     BridgeEnableOutcome, BridgeStatus, BringupBus, BringupControl, BringupFsmState,
     CoreControlState, CoreRestartOptions, CoreRestartOutcome, DrainStage, GhrdHardware,
@@ -49,8 +55,9 @@ pub use mapping::{mmap_file_offset_for_map, plan_map, MapPlan, UioDevice, UioMap
 pub use mmio::{AccessWidth, Mmio, MmioBackend};
 pub use protocol::{
     boot_execute, boot_execute_with_mode, boot_reason_name, handoff_state_name, BootOptions, Bram,
-    Caps, CoreResult, CoreStatus, Handoff, HpsNotifyEvent, HpsNotifyStatus, IrqStatus, Mailbox,
-    ResultArea, WaitMode, WaitStrategyUsed,
+    Caps, CoreResult, CoreStatus, Handoff, HostCallDone, HpsNotifyEvent, HpsNotifyStatus, IrqStatus,
+    IpcCounters, IpcHeader, IpcMessage, IpcStatus, IpcTransport, KernelIpcVersion, KernelStats,
+    Mailbox, MessageKind, ResultArea, WaitMode, WaitStrategyUsed,
 };
 pub use sim::{
     SimBackend, SimClient, SimClockConfig, SimControl, SimIrqWaiter, SimSpace, SimStatus,

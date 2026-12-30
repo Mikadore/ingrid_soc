@@ -444,6 +444,8 @@ class TestRealProjectMap:
         assert "#define INGRID_UART_STATUS_FRAME_ERROR_MASK 0x00000010" in header
         assert "#define INGRID_UART_IRQ_PENDING_RX_OVERRUN_BIT 1" in header
         assert "#define INGRID_MBOX_HPS_NOTIFY 0x00000058" in header
+        assert "#define INGRID_MBOX_CMD_BOOT 1" in header
+        assert "#define INGRID_MBOX_CMD_IPC 2" in header
         assert "#define INGRID_MBOX_CAPS_HPS_NOTIFY_BIT 21" in header
         assert "#define INGRID_MAILBOX_HPS_GIC_SPI 43U" in header
         assert "#define INGRID_BRINGUP_HPS_PHYS_BASE 0xFF207000" in header
@@ -463,6 +465,8 @@ class TestRealProjectMap:
         assert "pub const HANDOFF_MAGIC_OFFSET: u64 = 0x0;" in rust
         assert "pub const RESULT_COUNTER_OFFSET: u64 = 0x8;" in rust
         assert "pub const MBOX_ID_VALUE: u64 = 0x494e47524d424f58;" in rust
+        assert "pub const MBOX_CMD_BOOT: u64 = 1;" in rust
+        assert "pub const MBOX_CMD_IPC: u64 = 2;" in rust
         assert "pub const BOOT_REASON_NONE: u64 = 0;" in rust
         assert "pub const BOOT_REASON_PAYLOAD_ACTIVE: u64 = 6;" in rust
         assert "pub const UART_BASE: u64 = 0x20100;" in rust

@@ -259,7 +259,9 @@ against the Verilator fabric simulator carrying the Spade core,
 
 Scope boundary: `SimBackend` verifies the Rust protocol/CLI stack, Zig
 bootloader/payload execution, level-IRQ waiting and polling fallback, warm core
-restart, and fabric UART TX/RX in simulation. Hard HPS operations
+restart, fabric UART TX/RX, and (with a v2 kernel image) the Tokio async IPC
+v2 flows (`PING`/`ECHO`/`GET_STATS`, boot/heartbeat events, and
+`TEST_CALL_HPS` → `HOST_ECHO` → `EVT_HOST_CALL_DONE`) in simulation. Hard HPS operations
 (`ghrd` bridge/SysID/LED access and Linux `fpga-manager`/configfs checks) are
 deliberately not faked and return an explicit hardware-only error on
 `SimBackend`. Passing `ingrid test hps-sim` does not substitute for live
@@ -269,7 +271,11 @@ The Rust tests build sysfs-shaped fixture trees (including missing `name`
 files, malformed hex, ambiguous duplicate names, and non-`uioN` noise entries)
 in temporary directories and exercise discovery, map planning, MMIO
 bounds/alignment/ordering, a temp-file mmap path, BRAM staging/handoff/result,
-mailbox sequencing/errors, boot ordering, and GHRD helpers. The library
+mailbox sequencing/errors, boot ordering, GHRD helpers, IPC v2 wire
+encoding/owner-ordering/strict sequencing/coalesced `CMD_IPC` doorbells, and
+the single-owner Tokio driver (mock MMIO/IRQ flows including out-of-order
+replies, requester timeouts, late-response discard, bounded event channels,
+and Option A recovery). The library
 `build.rs` renders the authoritative platform constants from `build.py` into
 Cargo's `OUT_DIR`, so native Cargo works from a clean checkout; the
 Python/Ninja flow still generates the same view under `build/generated/`. The
