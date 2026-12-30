@@ -206,8 +206,13 @@ class TestSimulationLayout:
             assert cfg.dut not in project.filesets, cfg.dut
             for source in cfg.sources:
                 path = REPO_ROOT / str(source)
-                # Generated vendor HDL only exists after its generator edge.
-                if not str(source).startswith(str(project.platform.baseline_build_dir) + "/"):
+                # Generated HDL (QSys byproducts, Swim output, mapgen packages)
+                # only exists after its generator edge runs.
+                if not (
+                    str(source).startswith(str(project.platform.baseline_build_dir) + "/")
+                    or str(source).startswith("build/generated/")
+                    or str(source) == "build/spade.sv"
+                ):
                     assert path.is_file(), source
 
     def test_benches_never_reference_the_old_flat_layout(self) -> None:

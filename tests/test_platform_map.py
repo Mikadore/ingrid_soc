@@ -15,6 +15,10 @@ from pathlib import Path
 import pytest
 
 from pybuild.config.platform_map import (
+    BringupBitfield,
+    BringupEnum,
+    BringupField,
+    BringupRegister,
     ClintBitfield,
     ClintRegister,
     MboxRegister,
@@ -183,6 +187,50 @@ class TestPlatformMapValidation:
                 )
             )
 
+    def test_mailbox_hps_irq_and_bringup_map_are_validated(self) -> None:
+        with pytest.raises(ValueError):
+            PlatformMapConfig(**_base_config(mailbox_hps_f2h_irq0_slot=-1))
+        with pytest.raises(ValueError):
+            PlatformMapConfig(**_base_config(mailbox_hps_f2h_irq0_slot=32))
+        with pytest.raises(ValueError):
+            PlatformMapConfig(**_base_config(mailbox_hps_irq_trigger=99))
+        with pytest.raises(ValueError):
+            PlatformMapConfig(**_base_config(bringup_hps_page=0x7002))
+        with pytest.raises(ValueError):
+            PlatformMapConfig(**_base_config(bringup_hps_span=0x30))
+        with pytest.raises(ValueError):
+            PlatformMapConfig(**_base_config(bringup_hps_page=0x8000))
+        with pytest.raises(ValueError):
+            PlatformMapConfig(**_base_config(bringup_default_timeout_cycles=0))
+        with pytest.raises(ValueError):
+            PlatformMapConfig(
+                **_base_config(bringup_regs=(BringupRegister("CONTROL", 0x02),))
+            )
+        with pytest.raises(ValueError):
+            PlatformMapConfig(
+                **_base_config(bringup_regs=(BringupRegister("CONTROL", 0x40),))
+            )
+        with pytest.raises(ValueError):
+            PlatformMapConfig(
+                **_base_config(
+                    bringup_regs=(BringupRegister("CONTROL", 0x00),),
+                    bringup_bitfields=(BringupBitfield("NOPE", "CORE_RELEASE", 0),),
+                )
+            )
+        with pytest.raises(ValueError):
+            PlatformMapConfig(
+                **_base_config(
+                    bringup_regs=(BringupRegister("CONTROL", 0x00),),
+                    bringup_fields=(BringupField("CONTROL", "BAD", 30, 0x7),),
+                )
+            )
+        with pytest.raises(ValueError):
+            PlatformMapConfig(
+                **_base_config(
+                    bringup_enums=(BringupEnum("FSM_STATE", "OOB", 8),),
+                )
+            )
+
 
 @pytest.fixture(scope="module")
 def project():
@@ -243,9 +291,77 @@ class TestRealProjectMap:
             "ID": 0x00, "CAPS": 0x08, "ENTRY_PC": 0x10, "IMG_BASE": 0x18,
             "IMG_LEN": 0x20, "REQ_META": 0x28, "DOORBELL": 0x30,
             "IRQ_STATUS": 0x38, "ACK": 0x40, "CORE_STATUS": 0x48,
-            "DOORBELL_COUNT": 0x50,
+            "DOORBELL_COUNT": 0x50, "HPS_NOTIFY": 0x58,
         }
         assert {r.name: r.offset for r in pm.mailbox_regs} == expected
+        assert pm.mailbox_caps & (1 << 21) != 0
+        assert pm.mailbox_hps_f2h_irq0_slot == 3
+        assert pm.mailbox_hps_gic_spi == 43
+        assert pm.mailbox_hps_gic_id == 75
+        assert pm.mailbox_hps_irq_trigger == 4
+
+    def test_bringup_register_stage_and_barrier_map(self, project) -> None:
+        pm = project.platform_map
+        assert pm.bringup_hps_page == 0x7000
+        assert pm.bringup_hps_phys_base == 0xFF207000
+        assert pm.bringup_hps_span == 0x40
+        assert pm.bringup_default_timeout_cycles == 5_000_000
+        assert pm.barrier_addr_bram == 0x0000_0000
+        assert pm.barrier_addr_mbox == 0x0002_0000
+        assert pm.barrier_addr_uart == 0x0002_0108
+        assert pm.barrier_addr_clint == 0x0002_0200
+        assert {r.name: (r.offset, r.access) for r in pm.bringup_regs} == {
+            "CONTROL": (0x00, "rw"),
+            "STATUS": (0x04, "ro"),
+            "HALT_REASON": (0x08, "ro"),
+            "HALT_PC_LO": (0x0C, "ro"),
+            "HALT_PC_HI": (0x10, "ro"),
+            "RESTART_CTRL": (0x14, "wo"),
+            "RESTART_STATUS": (0x18, "rw1c"),
+            "RESTART_TIMEOUT": (0x1C, "rw"),
+            "RESTART_EPOCH": (0x20, "ro"),
+        }
+        bits = {(f.register, f.name): f.bit for f in pm.bringup_bitfields}
+        assert bits[("CONTROL", "CORE_RELEASE")] == 0
+        assert bits[("STATUS", "RESTART_CAPABLE")] == 2
+        assert bits[("STATUS", "CORE_HELD")] == 8
+        assert bits[("RESTART_CTRL", "RESTART_REQ")] == 0
+        assert bits[("RESTART_CTRL", "AUTO_RESUME")] == 1
+        assert bits[("RESTART_STATUS", "ERR_TIMEOUT")] == 2
+        assert bits[("RESTART_STATUS", "STALL_ACTIVE")] == 4
+        fields = {(f.register, f.name): (f.shift, f.mask) for f in pm.bringup_fields}
+        assert fields == {
+            ("STATUS", "FSM_STATE"): (9, 0x7),
+            ("STATUS", "DRAIN_STAGE"): (12, 0x7),
+            ("RESTART_STATUS", "FAULT_STAGE"): (8, 0x7),
+            ("RESTART_STATUS", "LIVE_STAGE"): (12, 0x7),
+        }
+        enums = {(e.group, e.name): e.value for e in pm.bringup_enums}
+        assert enums[("DRAIN_STAGE", "IDLE")] == 0
+        assert enums[("DRAIN_STAGE", "BARRIER_CLINT")] == 6
+        assert enums[("DRAIN_STAGE", "HOLD_RESET")] == 7
+        assert enums[("FSM_STATE", "IDLE")] == 0
+        assert enums[("FSM_STATE", "TIMEOUT")] == 6
+        assert enums[("FSM_STATE", "PARKED")] == 7
+
+        staged = {(str(src), str(dest)) for src, dest in project.platform.extra_staged}
+        assert (
+            "build/generated/ingrid_bringup_map_pkg.sv",
+            "ip/ingrid_bringup/ingrid_bringup_map_pkg.sv",
+        ) in staged
+        assert (
+            "build/generated/ingrid_bringup_map_pkg.sv",
+            "ip/ingrid_spade_core/ingrid_bringup_map_pkg.sv",
+        ) in staged
+
+    def test_mbox_irq_dt_patch_matches_platform_map(self, project) -> None:
+        pm = project.platform_map
+        patch = (REPO_ROOT / str(project.linux.kernel_uio_mbox_irq_patch)).read_text()
+        added = "\n".join(
+            ln for ln in patch.splitlines() if ln.startswith("+") and not ln.startswith("+++")
+        )
+        assert "interrupt-parent = <&intc>;" in added
+        assert f"interrupts = <0 {pm.mailbox_hps_gic_spi} IRQ_TYPE_LEVEL_HIGH>;" in added
 
     def test_uart_register_and_bitfield_map(self, project) -> None:
         pm = project.platform_map
@@ -289,11 +405,13 @@ class TestRealProjectMap:
     def test_rendered_views_agree_with_the_map(self, project) -> None:
         """Rendering is pure; compare against the checked-in generated files."""
         from pybuild.mapgen import (
+            render_bringup_pkg,
             render_clint_pkg,
             render_linker_fragment,
             render_mbox_pkg,
             render_platform_header,
             render_platform_json,
+            render_platform_markdown,
             render_platform_rust,
             render_platform_zig,
             render_uart_pkg,
@@ -317,6 +435,12 @@ class TestRealProjectMap:
         assert "#define INGRID_UART_IRQ_CLEAR 0x00000020" in header
         assert "#define INGRID_UART_STATUS_FRAME_ERROR_MASK 0x00000010" in header
         assert "#define INGRID_UART_IRQ_PENDING_RX_OVERRUN_BIT 1" in header
+        assert "#define INGRID_MBOX_HPS_NOTIFY 0x00000058" in header
+        assert "#define INGRID_MBOX_CAPS_HPS_NOTIFY_BIT 21" in header
+        assert "#define INGRID_MAILBOX_HPS_GIC_SPI 43U" in header
+        assert "#define INGRID_BRINGUP_HPS_PHYS_BASE 0xFF207000" in header
+        assert "#define INGRID_BRINGUP_RESTART_EPOCH 0x00000020" in header
+        assert "#define INGRID_BARRIER_ADDR_UART 0x00020108" in header
 
         ld = render_linker_fragment(pm)
         assert "INGRID_BOOT_STACK_TOP = 0x00004000;" in ld
@@ -348,6 +472,18 @@ class TestRealProjectMap:
         assert "pub const CLINT_MTIME: u64 = 0x8;" in rust
         assert "pub const CLINT_MTIMECMP: u64 = 0x10;" in rust
         assert "pub const CLINT_MSIP_PENDING_MASK: u64 = 0x1;" in rust
+        assert "pub const MBOX_HPS_NOTIFY: u64 = 0x58;" in rust
+        assert "pub const MBOX_CAPS_HPS_NOTIFY_BIT: u32 = 21;" in rust
+        assert "pub const MAILBOX_HPS_F2H_IRQ0_SLOT: u32 = 3;" in rust
+        assert "pub const MAILBOX_HPS_GIC_SPI: u32 = 43;" in rust
+        assert "pub const MAILBOX_HPS_GIC_ID: u32 = 75;" in rust
+        assert "pub const BRINGUP_HPS_PHYS_BASE: u64 = 0x00000000ff207000;" in rust
+        assert "pub const BRINGUP_DEFAULT_TIMEOUT_CYCLES: u32 = 5000000;" in rust
+        assert "pub const BRINGUP_RESTART_CTRL: u64 = 0x14;" in rust
+        assert "pub const BRINGUP_STATUS_RESTART_CAPABLE_BIT: u32 = 2;" in rust
+        assert "pub const BRINGUP_RESTART_STATUS_FAULT_STAGE_SHIFT: u32 = 8;" in rust
+        assert "pub const BRINGUP_DRAIN_STAGE_BARRIER_CLINT: u32 = 6;" in rust
+        assert "pub const BARRIER_ADDR_CLINT: u32 = 0x20200;" in rust
 
         zig = render_platform_zig(pm)
         assert f"pub const core_clock_hz: u64 = {pm.core_clock_hz};" in zig
@@ -363,10 +499,40 @@ class TestRealProjectMap:
         assert "pub const msip_pending_mask: u64 = 0x1;" in zig
         assert "pub const status_rx_ready_bit: u6 = 0;" in zig
         assert "pub const irq_clear_frame_error_mask: u64 = 0x4;" in zig
+        assert "pub const hps_notify: u64 = 0x58;" in zig
+        assert "pub const caps_hps_notify_bit: u6 = 21;" in zig
+        assert "pub const hps_gic_spi: u32 = 43;" in zig
+        assert "pub const bringup = struct {" in zig
+        assert "pub const barrier_addr_mbox: u32 = 0x20000;" in zig
+        assert "pub const restart_epoch: u64 = 0x20;" in zig
 
         pkg = render_mbox_pkg(pm)
         assert "INGRID_MBOX_DOORBELL_OFFSET = 8'h30;" in pkg
+        assert "INGRID_MBOX_HPS_NOTIFY_OFFSET = 8'h58;" in pkg
+        assert "INGRID_MBOX_CAPS_HPS_NOTIFY_BIT = 6'd21;" in pkg
+        assert "INGRID_MBOX_HPS_NOTIFY_COUNT_SHIFT = 6'd32;" in pkg
         assert "INGRID_MBOX_ID_VALUE = 64'h494e47524d424f58;" in pkg
+
+        bringup_pkg = render_bringup_pkg(pm)
+        assert "package ingrid_bringup_map_pkg;" in bringup_pkg
+        assert "INGRID_BRINGUP_HPS_PHYS_BASE = 32'hff207000;" in bringup_pkg
+        assert "INGRID_BRINGUP_HPS_SPAN = 32'h00000040;" in bringup_pkg
+        assert "INGRID_BRINGUP_DEFAULT_TIMEOUT_CYCLES = 32'd5000000;" in bringup_pkg
+        assert "INGRID_BARRIER_ADDR_BRAM = 32'h00000000;" in bringup_pkg
+        assert "INGRID_BARRIER_ADDR_MBOX = 32'h00020000;" in bringup_pkg
+        assert "INGRID_BARRIER_ADDR_UART = 32'h00020108;" in bringup_pkg
+        assert "INGRID_BARRIER_ADDR_CLINT = 32'h00020200;" in bringup_pkg
+        assert "INGRID_BRINGUP_RESTART_CTRL_OFFSET = 6'h14;" in bringup_pkg
+        assert "INGRID_BRINGUP_RESTART_STATUS_OFFSET = 6'h18;" in bringup_pkg
+        assert "INGRID_BRINGUP_RESTART_TIMEOUT_OFFSET = 6'h1c;" in bringup_pkg
+        assert "INGRID_BRINGUP_RESTART_EPOCH_OFFSET = 6'h20;" in bringup_pkg
+        assert "INGRID_BRINGUP_DRAIN_STAGE_HOLD_RESET = 3'd7;" in bringup_pkg
+        assert "INGRID_BRINGUP_FSM_STATE_TIMEOUT = 3'd6;" in bringup_pkg
+
+        md = render_platform_markdown(pm)
+        assert "GIC SPI `43`" in md
+        assert "## Core Bring-Up & Warm Restart (`ingrid_bringup`)" in md
+        assert "`RESTART_EPOCH`" in md
 
         uart_pkg = render_uart_pkg(pm)
         assert "package ingrid_uart_map_pkg;" in uart_pkg
@@ -390,6 +556,21 @@ class TestRealProjectMap:
         assert data["core_clock_hz"] == pm.core_clock_hz == 50_000_000
         assert data["core_pll_mhz"] == pm.core_pll_mhz_str == "50.0"
         assert data["mailbox"]["core_base"] == pm.mailbox_core_base
+        assert data["mailbox"]["hps_f2h_irq0_slot"] == 3
+        assert data["mailbox"]["hps_gic_spi"] == 43
+        assert data["mailbox"]["hps_gic_id"] == 75
+        assert data["mailbox"]["registers"]["HPS_NOTIFY"] == 0x58
+        assert data["bringup"]["hps_phys_base"] == 0xFF207000
+        assert data["bringup"]["hps_span"] == 0x40
+        assert data["bringup"]["default_timeout_cycles"] == 5_000_000
+        assert data["bringup"]["barrier_addrs"] == {
+            "BRAM": 0x0000_0000,
+            "MBOX": 0x0002_0000,
+            "UART": 0x0002_0108,
+            "CLINT": 0x0002_0200,
+        }
+        assert data["bringup"]["registers"]["RESTART_EPOCH"] == 0x20
+        assert data["bringup"]["enums"]["DRAIN_STAGE"]["HOLD_RESET"] == 7
         assert data["handoff"]["magic"] == pm.handoff_magic
         assert data["payload"]["base"] == pm.payload.base
         assert data["uart"]["core_base"] == pm.uart_core_base
@@ -418,8 +599,10 @@ class TestRealProjectMap:
 
     def test_generated_files_match_the_renderers_when_present(self, project) -> None:
         from pybuild.mapgen import (
+            render_bringup_pkg,
             render_clint_pkg,
             render_linker_fragment,
+            render_mbox_pkg,
             render_platform_header,
             render_platform_json,
             render_platform_rust,
@@ -437,6 +620,8 @@ class TestRealProjectMap:
             "ingrid_platform.rs": render_platform_rust(pm),
             "ingrid_platform.zig": render_platform_zig(pm),
             "ingrid_platform.json": render_platform_json(pm),
+            "ingrid_mbox_map_pkg.sv": render_mbox_pkg(pm),
+            "ingrid_bringup_map_pkg.sv": render_bringup_pkg(pm),
             "ingrid_uart_map_pkg.sv": render_uart_pkg(pm),
             "ingrid_clint_map_pkg.sv": render_clint_pkg(pm),
         }
@@ -512,6 +697,60 @@ class TestBin2HexCli:
             ":08000000000000000000006F89",
             ":00000001FF",
         ]
+
+
+class TestQsysAndIpWiring:
+    def test_soc_system_qsys_wires_hps_irq_and_soft_resets(self) -> None:
+        import xml.etree.ElementTree as ET
+
+        qsys = REPO_ROOT / "platform/ghrd/soc_system.qsys"
+        root = ET.parse(qsys).getroot()
+        conns = root.findall("connection")
+
+        # Goal 1: hps_0.f2h_irq0 slot 3 -> ingrid_mailbox.irq_hps.
+        irq_matches = [
+            [
+                p.attrib["value"]
+                for p in c.findall("parameter")
+                if p.attrib.get("name") == "irqNumber"
+            ]
+            for c in conns
+            if c.attrib.get("kind") == "interrupt"
+            and c.attrib.get("start") == "hps_0.f2h_irq0"
+            and c.attrib.get("end") == "ingrid_mailbox.irq_hps"
+        ]
+        assert irq_matches == [["3"]], f"expected f2h_irq0[3] -> ingrid_mailbox.irq_hps, got {irq_matches}"
+
+        # Goal 2: synchronous soft-reset conduits for mailbox, UART, and CLINT.
+        conduits = {
+            (c.attrib.get("start"), c.attrib.get("end"))
+            for c in conns
+            if c.attrib.get("kind") == "conduit"
+        }
+        assert ("ingrid_bringup.mbox_soft_reset", "ingrid_mailbox.soft_reset") in conduits
+        assert ("ingrid_spade_core.uart_soft_reset", "ingrid_uart.soft_reset") in conduits
+        assert ("ingrid_spade_core.clint_soft_reset", "ingrid_clint.soft_reset") in conduits
+
+    def test_hw_tcl_files_declare_new_interfaces_and_packages(self) -> None:
+        mbox_tcl = (REPO_ROOT / "platform/ghrd/ip/ingrid_mailbox/ingrid_mailbox_hw.tcl").read_text()
+        assert "add_interface irq_hps interrupt end" in mbox_tcl
+        assert "add_interface soft_reset conduit end" in mbox_tcl
+
+        bu_tcl = (REPO_ROOT / "platform/ghrd/ip/ingrid_bringup/ingrid_bringup_hw.tcl").read_text()
+        assert "add_interface_port s0 s0_address address Input 6" in bu_tcl
+        assert "add_interface mbox_soft_reset conduit end" in bu_tcl
+        assert "ingrid_bringup_map_pkg.sv" in bu_tcl
+
+        core_tcl = (REPO_ROOT / "platform/ghrd/ip/ingrid_spade_core/ingrid_spade_core_hw.tcl").read_text()
+        assert "add_interface uart_soft_reset conduit end" in core_tcl
+        assert "add_interface clint_soft_reset conduit end" in core_tcl
+        assert "ingrid_bringup_map_pkg.sv" in core_tcl
+
+        uart_tcl = (REPO_ROOT / "platform/ghrd/ip/ingrid_uart/ingrid_uart_hw.tcl").read_text()
+        assert "add_interface soft_reset conduit end" in uart_tcl
+
+        clint_tcl = (REPO_ROOT / "platform/ghrd/ip/ingrid_clint/ingrid_clint_hw.tcl").read_text()
+        assert "add_interface soft_reset conduit end" in clint_tcl
 
     def test_converter_cli_rejects_oversized_images(self, tmp_path: Path) -> None:
         import subprocess

@@ -3,12 +3,27 @@
 from __future__ import annotations
 
 import json
+import struct
 from pathlib import Path
 
 import pytest
 
 from pybuild.config.project import load_project
-from sw.tools.check_rv64i import UnsupportedInstruction, audit_elf, decode_instruction
+from sw.tools.check_rv64i import (
+    ELFCLASS64,
+    ELFDATA2LSB,
+    ELF_MAGIC,
+    EM_RISCV,
+    SHF_ALLOC,
+    SHF_EXECINSTR,
+    SHF_WRITE,
+    SHT_NOBITS,
+    SHT_PROGBITS,
+    SHT_SYMTAB,
+    UnsupportedInstruction,
+    audit_elf,
+    decode_instruction,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -101,3 +116,233 @@ class TestIngridIsaWhitelist:
         report = audit_elf(elf, platform, REPO_ROOT / str(cfg.bin), kind="payload")
         assert "ISA audit: PASS" in report
         assert "_start" in report
+
+    def test_built_bootloader_passes_full_elf_audit_if_present(self) -> None:
+        project = load_project(REPO_ROOT)
+        cfg = project.bootloader
+        elf = REPO_ROOT / str(cfg.elf)
+        if not elf.is_file():
+            pytest.skip("run `uv run ingrid build firmware` first")
+        platform = json.loads(
+            (REPO_ROOT / "build/generated/ingrid_platform.json").read_text()
+        )
+        report = audit_elf(elf, platform, REPO_ROOT / str(cfg.bin), kind="bootloader")
+        assert "ISA audit: PASS" in report
+        assert "__bss_start" in report
+        assert "__bss_end" in report
+
+
+def _build_synthetic_bootloader_elf(
+    *,
+    writable_sec_name: str | None = None,
+    writable_sec_bytes: bytes = b"",
+    bss_size: int = 0,
+) -> bytes:
+    """Build a minimal valid 64-bit little-endian RISC-V ELF for audit tests."""
+    # Single legal RV64I NOP (addi x0, x0, 0) in .text.entry at address 0x0.
+    text_bytes = struct.pack("<I", 0x00000013)
+
+    shstrtab = bytearray(b"\x00")
+    strtab = bytearray(b"\x00")
+
+    def add_str(buf: bytearray, text: str) -> int:
+        off = len(buf)
+        buf.extend(text.encode("ascii") + b"\x00")
+        return off
+
+    # Build section payloads and descriptors (section 0 is SHT_NULL).
+    sections: list[dict] = [
+        {
+            "name_off": 0, "type": 0, "flags": 0, "addr": 0,
+            "data": b"", "size": 0, "link": 0, "info": 0,
+            "align": 0, "entsize": 0,
+        }
+    ]
+    next_addr = 0
+    sections.append(
+        {
+            "name_off": add_str(shstrtab, ".text.entry"),
+            "type": SHT_PROGBITS,
+            "flags": SHF_ALLOC | SHF_EXECINSTR,
+            "addr": next_addr,
+            "data": text_bytes,
+            "size": len(text_bytes),
+            "link": 0,
+            "info": 0,
+            "align": 4,
+            "entsize": 0,
+        }
+    )
+    next_addr += len(text_bytes)
+
+    if writable_sec_name is not None:
+        next_addr = (next_addr + 7) & ~7
+        sections.append(
+            {
+                "name_off": add_str(shstrtab, writable_sec_name),
+                "type": SHT_PROGBITS,
+                "flags": SHF_ALLOC | SHF_WRITE,
+                "addr": next_addr,
+                "data": writable_sec_bytes,
+                "size": len(writable_sec_bytes),
+                "link": 0,
+                "info": 0,
+                "align": 8,
+                "entsize": 0,
+            }
+        )
+        next_addr += len(writable_sec_bytes)
+
+    bss_start = (next_addr + 7) & ~7
+    bss_end = bss_start + bss_size
+    if bss_size > 0:
+        sections.append(
+            {
+                "name_off": add_str(shstrtab, ".bss"),
+                "type": SHT_NOBITS,
+                "flags": SHF_ALLOC | SHF_WRITE,
+                "addr": bss_start,
+                "data": b"",
+                "size": bss_size,
+                "link": 0,
+                "info": 0,
+                "align": 8,
+                "entsize": 0,
+            }
+        )
+    bootloader_end = bss_end
+
+    # Symbols: STN_UNDEF + _start, __bss_start, __bss_end, _bootloader_end.
+    sym_entries = [struct.pack("<IBBHQQ", 0, 0, 0, 0, 0, 0)]
+    for sym_name, sym_val in (
+        ("_start", 0),
+        ("__bss_start", bss_start),
+        ("__bss_end", bss_end),
+        ("_bootloader_end", bootloader_end),
+    ):
+        sym_entries.append(
+            struct.pack("<IBBHQQ", add_str(strtab, sym_name), 0x12, 0, 1, sym_val, 0)
+        )
+    symtab_bytes = b"".join(sym_entries)
+
+    strtab_idx = len(sections) + 1
+    shstrtab_idx = len(sections) + 2
+    sections.append(
+        {
+            "name_off": add_str(shstrtab, ".symtab"),
+            "type": SHT_SYMTAB,
+            "flags": 0,
+            "addr": 0,
+            "data": symtab_bytes,
+            "size": len(symtab_bytes),
+            "link": strtab_idx,
+            "info": 1,
+            "align": 8,
+            "entsize": 24,
+        }
+    )
+    sections.append(
+        {
+            "name_off": add_str(shstrtab, ".strtab"),
+            "type": 3,  # SHT_STRTAB
+            "flags": 0,
+            "addr": 0,
+            "data": bytes(strtab),
+            "size": len(strtab),
+            "link": 0,
+            "info": 0,
+            "align": 1,
+            "entsize": 0,
+        }
+    )
+    shstrtab_name_off = add_str(shstrtab, ".shstrtab")
+    sections.append(
+        {
+            "name_off": shstrtab_name_off,
+            "type": 3,  # SHT_STRTAB
+            "flags": 0,
+            "addr": 0,
+            "data": bytes(shstrtab),
+            "size": len(shstrtab),
+            "link": 0,
+            "info": 0,
+            "align": 1,
+            "entsize": 0,
+        }
+    )
+
+    body = bytearray(64)  # Reserve 64-byte ELF64 header
+    shdrs = bytearray()
+    for sec in sections:
+        if sec["type"] in (0, SHT_NOBITS):
+            sec_off = 0
+        else:
+            sec_off = len(body)
+            body.extend(sec["data"])
+        shdrs.extend(
+            struct.pack(
+                "<IIQQQQIIQQ",
+                sec["name_off"],
+                sec["type"],
+                sec["flags"],
+                sec["addr"],
+                sec_off,
+                sec["size"],
+                sec["link"],
+                sec["info"],
+                sec["align"],
+                sec["entsize"],
+            )
+        )
+    e_shoff = len(body)
+    body.extend(shdrs)
+
+    e_ident = ELF_MAGIC + bytes([ELFCLASS64, ELFDATA2LSB, 1]) + bytes(9)
+    header = struct.pack(
+        "<16sHHIQQQIHHHHHH",
+        e_ident,
+        2,  # ET_EXEC
+        EM_RISCV,
+        1,  # EV_CURRENT
+        0,  # e_entry
+        0,  # e_phoff
+        e_shoff,
+        0,  # e_flags
+        64,  # e_ehsize
+        0,  # e_phentsize
+        0,  # e_phnum
+        64,  # e_shentsize
+        len(sections),
+        shstrtab_idx,
+    )
+    body[0:64] = header
+    return bytes(body)
+
+
+class TestBootloaderWarmRestartAudit:
+    _PLATFORM = {
+        "boot": {"base": 0x0, "size": 0x4000},
+        "ram": {"base": 0x0, "size": 0x20000},
+    }
+
+    def test_bootloader_without_writable_progbits_passes(self, tmp_path: Path) -> None:
+        elf_path = tmp_path / "clean_boot.elf"
+        elf_path.write_bytes(_build_synthetic_bootloader_elf(bss_size=16))
+        report = audit_elf(elf_path, self._PLATFORM, kind="bootloader")
+        assert "ISA audit: PASS" in report
+        assert "__bss_start: 0x8" in report
+        assert "__bss_end: 0x18" in report
+
+    @pytest.mark.parametrize("sec_name", [".data", ".sdata"])
+    def test_bootloader_with_nonempty_writable_progbits_is_rejected(
+        self, tmp_path: Path, sec_name: str
+    ) -> None:
+        elf_path = tmp_path / "dirty_boot.elf"
+        elf_path.write_bytes(
+            _build_synthetic_bootloader_elf(
+                writable_sec_name=sec_name,
+                writable_sec_bytes=b"\x01\x02\x03\x04\x05\x06\x07\x08",
+            )
+        )
+        with pytest.raises(ValueError, match="writable PROGBITS"):
+            audit_elf(elf_path, self._PLATFORM, kind="bootloader")

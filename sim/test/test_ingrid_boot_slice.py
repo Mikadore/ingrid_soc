@@ -32,10 +32,13 @@ Covered (docs/19 sections 3-7):
 from __future__ import annotations
 
 import json
+import struct
 from pathlib import Path
 
 import cocotb
 from cocotb.triggers import FallingEdge, RisingEdge, Timer
+
+from sw.tools.check_rv64i import decode_instruction
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -77,9 +80,35 @@ RESULT_ACCEPTED = 1
 RESULT_REJECTED = 2
 CMD_BOOT = 1
 
-REG_CONTROL = 0x00
-REG_STATUS = 0x04
-CORE_RELEASE_MASK = 0x1
+REG_CONTROL = PLATFORM["bringup"]["registers"]["CONTROL"]
+REG_STATUS = PLATFORM["bringup"]["registers"]["STATUS"]
+REG_RESTART_CTRL = PLATFORM["bringup"]["registers"]["RESTART_CTRL"]
+REG_RESTART_STATUS = PLATFORM["bringup"]["registers"]["RESTART_STATUS"]
+REG_RESTART_TIMEOUT = PLATFORM["bringup"]["registers"]["RESTART_TIMEOUT"]
+REG_RESTART_EPOCH = PLATFORM["bringup"]["registers"]["RESTART_EPOCH"]
+CORE_RELEASE_MASK = 1 << PLATFORM["bringup"]["bitfields"]["CONTROL"]["CORE_RELEASE"]
+RESTART_REQ_BIT = PLATFORM["bringup"]["bitfields"]["RESTART_CTRL"]["RESTART_REQ"]
+AUTO_RESUME_BIT = PLATFORM["bringup"]["bitfields"]["RESTART_CTRL"]["AUTO_RESUME"]
+RESTART_BUSY_MASK = 1 << PLATFORM["bringup"]["bitfields"]["RESTART_STATUS"]["BUSY"]
+RESTART_DONE_MASK = 1 << PLATFORM["bringup"]["bitfields"]["RESTART_STATUS"]["DONE"]
+RESTART_ERR_TIMEOUT_MASK = (
+    1 << PLATFORM["bringup"]["bitfields"]["RESTART_STATUS"]["ERR_TIMEOUT"]
+)
+RESTART_ERR_OVERLAP_MASK = (
+    1 << PLATFORM["bringup"]["bitfields"]["RESTART_STATUS"]["ERR_OVERLAP"]
+)
+RESTART_CORE_HELD_MASK = (
+    1 << PLATFORM["bringup"]["bitfields"]["RESTART_STATUS"]["CORE_HELD"]
+)
+STATUS_CORE_RELEASED_MASK = (
+    1 << PLATFORM["bringup"]["bitfields"]["STATUS"]["CORE_RELEASED"]
+)
+STATUS_RESTART_CAPABLE_MASK = (
+    1 << PLATFORM["bringup"]["bitfields"]["STATUS"]["RESTART_CAPABLE"]
+)
+STATUS_CORE_HELD_MASK = (
+    1 << PLATFORM["bringup"]["bitfields"]["STATUS"]["CORE_HELD"]
+)
 
 
 def _known_int(value):
@@ -96,6 +125,17 @@ def _bootloader_bytes() -> bytes:
 
 def _payload_bytes() -> bytes:
     return (REPO_ROOT / "build/sw/payload/payload.bin").read_bytes()
+
+
+def _uart_payload_bytes() -> bytes:
+    return (REPO_ROOT / "build/sw/uart-payload/uart-payload.bin").read_bytes()
+
+
+def _rv64i_blob(words: list[int]) -> bytes:
+    """Audit and pack raw RV64I instruction words for a small test payload."""
+    for word in words:
+        decode_instruction(word)
+    return b"".join(struct.pack("<I", w) for w in words)
 
 
 class ByteMemory:
@@ -407,6 +447,69 @@ class BootSliceBench:
         await self.bringup.write32(REG_CONTROL, CORE_RELEASE_MASK)
         await self.wait_core_status(lambda status: status & 1)
 
+    async def hps_notify_status(self) -> dict:
+        raw = await self.mbox.read64(MBOX["HPS_NOTIFY"])
+        return {
+            "raw": raw,
+            "pending": raw & 1,
+            "count": (raw >> 32) & 0xFFFFFFFF,
+        }
+
+    async def ack_hps_notify(self) -> dict:
+        await self.mbox.write32(MBOX["HPS_NOTIFY"], 1)
+        return await self.hps_notify_status()
+
+    async def wait_hps_irq(self, expected: int = 1, max_clk50_cycles: int = 20000) -> None:
+        for _ in range(max_clk50_cycles):
+            if _known_int(self.dut.mailbox_hps_irq.value) == expected:
+                return
+            await RisingEdge(self.dut.clk50)
+            await Timer(1, unit="ns")
+        raise AssertionError(
+            f"timed out waiting for mailbox_hps_irq == {expected}; "
+            f"actual={_known_int(self.dut.mailbox_hps_irq.value)} "
+            f"notify={await self.hps_notify_status()}"
+        )
+
+    async def restart_core(
+        self,
+        *,
+        auto_resume: bool = True,
+        timeout_cycles: int | None = None,
+        max_clk50_cycles: int = 20000,
+    ) -> dict:
+        """Issue a warm restart via ingrid_bringup and wait for clean completion."""
+        status_before = await self.bringup.read32(REG_STATUS)
+        assert status_before & STATUS_RESTART_CAPABLE_MASK, (
+            f"RESTART_CAPABLE not set: {status_before:#x}"
+        )
+        if timeout_cycles is not None:
+            await self.bringup.write32(REG_RESTART_TIMEOUT, timeout_cycles)
+        epoch_before = await self.bringup.read32(REG_RESTART_EPOCH)
+        ctrl = (1 << RESTART_REQ_BIT) | ((1 if auto_resume else 0) << AUTO_RESUME_BIT)
+        await self.bringup.write32(REG_RESTART_CTRL, ctrl)
+        for _ in range(max_clk50_cycles):
+            rstat = await self.bringup.read32(REG_RESTART_STATUS)
+            if (rstat & RESTART_BUSY_MASK) == 0:
+                assert (rstat & RESTART_DONE_MASK) != 0, f"restart did not complete: {rstat:#x}"
+                assert (rstat & RESTART_ERR_TIMEOUT_MASK) == 0, f"unexpected timeout: {rstat:#x}"
+                assert (rstat & RESTART_ERR_OVERLAP_MASK) == 0, f"unexpected overlap: {rstat:#x}"
+                epoch_after = await self.bringup.read32(REG_RESTART_EPOCH)
+                assert epoch_after == epoch_before + 1, (
+                    f"RESTART_EPOCH did not advance: {epoch_before} -> {epoch_after}"
+                )
+                return {
+                    "restart_status": rstat,
+                    "status": await self.bringup.read32(REG_STATUS),
+                    "epoch": epoch_after,
+                }
+            await RisingEdge(self.dut.clk50)
+            await Timer(1, unit="ns")
+        raise AssertionError(
+            f"warm restart timed out; status={await self.bringup.read32(REG_STATUS):#x} "
+            f"rstat={await self.bringup.read32(REG_RESTART_STATUS):#x}"
+        )
+
     async def stall(self, clk40_cycles: int = 100) -> None:
         for _ in range(clk40_cycles):
             await RisingEdge(self.dut.clk40)
@@ -685,3 +788,323 @@ async def doorbell_while_pending_sets_overrun_without_losing_request(dut):
     assert irq_status & (1 << 1) == 0
 
     await bench.wait_result_magic(RESULT["magic"])
+
+
+@cocotb.test()
+async def hps_notify_for_boot_ready_rejected_and_accepted_requests(dut):
+    """Goal 1: verify mailbox_hps_irq ordering for READY, REJECTED, and ACCEPTED."""
+    bench = await _boot_slice(dut, clk40_offset_ns=3)
+    assert _known_int(dut.mailbox_hps_irq.value) == 0
+    assert (await bench.hps_notify_status()) == {"raw": 0, "pending": 0, "count": 0}
+
+    # Release core and wait on mailbox_hps_irq (not polling CORE_STATUS first):
+    # CORE_STATUS.READY must already be visible the moment irq_hps rises.
+    await bench.bringup.write32(REG_CONTROL, CORE_RELEASE_MASK)
+    await bench.wait_hps_irq(1)
+    status = await bench.mbox.read64(MBOX["CORE_STATUS"])
+    assert status & 1, f"CORE_STATUS.READY not visible when irq_hps rose: {status:#x}"
+    assert _known_int(dut.mailbox_irq.value) == 0
+    notify = await bench.hps_notify_status()
+    assert notify["pending"] == 1 and notify["count"] == 1, notify
+
+    after_ack = await bench.ack_hps_notify()
+    assert after_ack["pending"] == 0 and after_ack["count"] == 1, after_ack
+    assert _known_int(dut.mailbox_hps_irq.value) == 0
+
+    # Rejected request: HANDOFF, CORE_STATUS, and ACK (PENDING==0) must all be
+    # published BEFORE notifyHps() raises mailbox_hps_irq.
+    payload = _payload_bytes()
+    await bench.submit(
+        entry=PAYLOAD_BASE,
+        img_base=PAYLOAD_BASE,
+        img_len=len(payload),
+        seq=1,
+        cmd=2,  # BAD_COMMAND
+    )
+    await bench.wait_hps_irq(1)
+    irq_status = await bench.mbox.read64(MBOX["IRQ_STATUS"])
+    assert (irq_status & 1) == 0, f"PENDING still set when irq_hps rose: {irq_status:#x}"
+    core_status = await bench.mbox.read64(MBOX["CORE_STATUS"])
+    assert ((core_status >> 4) & 0x3) == RESULT_REJECTED
+    assert ((core_status >> 8) & 0xFF) == REASONS["BAD_COMMAND"]
+    assert ((core_status >> 32) & 0xFFFFFFFF) == 1
+    handoff = await bench.wait_handoff(1, max_clk50_cycles=2)
+    assert handoff["state"] == RESULT_REJECTED and handoff["reason"] == REASONS["BAD_COMMAND"]
+    after_ack = await bench.ack_hps_notify()
+    assert after_ack["pending"] == 0 and after_ack["count"] == 2
+    assert _known_int(dut.mailbox_hps_irq.value) == 0
+
+    # Accepted request: HANDOFF, CORE_STATUS, and ACK visible when irq_hps rises.
+    await bench.submit(
+        entry=PAYLOAD_BASE,
+        img_base=PAYLOAD_BASE,
+        img_len=len(payload),
+        seq=2,
+    )
+    await bench.wait_hps_irq(1)
+    irq_status = await bench.mbox.read64(MBOX["IRQ_STATUS"])
+    assert (irq_status & 1) == 0, f"PENDING still set on accept irq_hps: {irq_status:#x}"
+    core_status = await bench.mbox.read64(MBOX["CORE_STATUS"])
+    assert ((core_status >> 4) & 0x3) == RESULT_ACCEPTED
+    assert ((core_status >> 32) & 0xFFFFFFFF) == 2
+    handoff = await bench.wait_handoff(2, max_clk50_cycles=2)
+    assert handoff["state"] == RESULT_ACCEPTED
+    after_ack = await bench.ack_hps_notify()
+    assert after_ack["pending"] == 0 and after_ack["count"] == 3
+    assert _known_int(dut.mailbox_hps_irq.value) == 0
+    await bench.wait_result_magic(RESULT["magic"])
+
+
+@cocotb.test()
+async def hps_notify_payload_active_rejection_from_uart_payload(dut):
+    """Goal 1: uart-payload raises mailbox_hps_irq on PAYLOAD_ACTIVE rejection."""
+    uart_payload = _uart_payload_bytes()
+    bench = await _boot_slice(dut, clk40_offset_ns=3, payload_bytes=uart_payload)
+    await bench.release_core()
+    await bench.wait_hps_irq(1)
+    await bench.ack_hps_notify()
+
+    await bench.submit(PAYLOAD_BASE, PAYLOAD_BASE, len(uart_payload), seq=1)
+    await bench.wait_hps_irq(1)
+    await bench.ack_hps_notify()
+    await bench.wait_result_magic(RESULT["magic"])
+    # Let payload install its trap handler and begin counting.
+    await bench.stall(200)
+
+    # Second doorbell must be rejected as PAYLOAD_ACTIVE and raise irq_hps.
+    await bench.submit(PAYLOAD_BASE, PAYLOAD_BASE, len(uart_payload), seq=2)
+    await bench.wait_hps_irq(1)
+    irq_status = await bench.mbox.read64(MBOX["IRQ_STATUS"])
+    assert (irq_status & 1) == 0, f"PENDING not cleared before irq_hps: {irq_status:#x}"
+    core_status = await bench.mbox.read64(MBOX["CORE_STATUS"])
+    assert ((core_status >> 4) & 0x3) == RESULT_REJECTED
+    assert ((core_status >> 8) & 0xFF) == REASONS["PAYLOAD_ACTIVE"]
+    assert ((core_status >> 32) & 0xFFFFFFFF) == 2
+    handoff = await bench.wait_handoff(2, max_clk50_cycles=2)
+    assert handoff["state"] == RESULT_REJECTED and handoff["reason"] == REASONS["PAYLOAD_ACTIVE"]
+    after_ack = await bench.ack_hps_notify()
+    assert after_ack["pending"] == 0 and after_ack["count"] == 3
+    assert _known_int(dut.mailbox_hps_irq.value) == 0
+
+
+@cocotb.test()
+async def hps_notify_unsolicited_payload_without_hps_doorbell(dut):
+    """Goal 1: payload notifies HPS directly without any HPS-to-core doorbell."""
+    # Pure RV64I blob at PAYLOAD_BASE (a0 = HANDOFF_BASE 0x4000, a1 = MBOX_BASE 0x20000):
+    #   0x00: addi t0, x0, 60        (delay so HPS acks boot-accept first)
+    #   0x04: addi t0, t0, -1
+    #   0x08: bne  t0, x0, -4        (loop at 0x04)
+    #   0x0c: addi t1, x0, 1         (HPS_NOTIFY W1S value = 1)
+    #   0x10: sd   t1, 0x48(a0)      (RESULT.COUNTER at 0x4048 = 1)
+    #   0x14: sd   t1, 0x58(a1)      (HPS_NOTIFY #1)
+    #   0x18: addi t0, x0, 60
+    #   0x1c: addi t0, t0, -1
+    #   0x20: bne  t0, x0, -4        (loop at 0x1c)
+    #   0x24: addi t2, x0, 2
+    #   0x28: sd   t2, 0x48(a0)      (RESULT.COUNTER at 0x4048 = 2)
+    #   0x2c: sd   t1, 0x58(a1)      (HPS_NOTIFY #2)
+    #   0x30: jal  x0, 0             (park)
+    unsolicited_blob = _rv64i_blob([
+        0x03C00293,  # addi t0, x0, 60
+        0xFFF28293,  # addi t0, t0, -1
+        0xFE029EE3,  # bne  t0, x0, -4
+        0x00100313,  # addi t1, x0, 1
+        0x04653423,  # sd   t1, 0x48(a0)
+        0x0465BC23,  # sd   t1, 0x58(a1)
+        0x03C00293,  # addi t0, x0, 60
+        0xFFF28293,  # addi t0, t0, -1
+        0xFE029EE3,  # bne  t0, x0, -4
+        0x00200393,  # addi t2, x0, 2
+        0x04753423,  # sd   t2, 0x48(a0)
+        0x0465BC23,  # sd   t1, 0x58(a1)
+        0x0000006F,  # jal  x0, 0
+    ])
+    bench = await _boot_slice(dut, clk40_offset_ns=3, payload_bytes=unsolicited_blob)
+    await bench.release_core()
+    await bench.wait_hps_irq(1)
+    await bench.ack_hps_notify()
+
+    await bench.submit(PAYLOAD_BASE, PAYLOAD_BASE, len(unsolicited_blob), seq=1)
+    await bench.wait_hps_irq(1)
+    ack_boot = await bench.ack_hps_notify()
+    assert ack_boot["count"] == 2
+    assert await bench.mbox.read64(MBOX["DOORBELL_COUNT"]) == 1
+    assert _known_int(dut.mailbox_irq.value) == 0
+
+    # Wait for unsolicited notification #1 (no second HPS doorbell ever sent!).
+    await bench.wait_hps_irq(1)
+    assert await bench.mbox.read64(MBOX["DOORBELL_COUNT"]) == 1
+    assert _known_int(dut.mailbox_irq.value) == 0
+    assert bench.responder.mem.read_word64(RESULT["base"] + RESULT["fields"]["COUNTER"]) >= 1
+    ack1 = await bench.ack_hps_notify()
+    assert ack1["count"] >= 3
+
+    # Wait until count reaches 4 (both unsolicited notifications arrived).
+    for _ in range(5000):
+        st = await bench.hps_notify_status()
+        if st["count"] == 4:
+            break
+        if st["pending"]:
+            await bench.ack_hps_notify()
+        await RisingEdge(dut.clk50)
+    st = await bench.hps_notify_status()
+    assert st["count"] == 4, f"expected 4 total notifications, got {st}"
+    assert await bench.mbox.read64(MBOX["DOORBELL_COUNT"]) == 1
+    assert _known_int(dut.mailbox_irq.value) == 0
+    assert bench.responder.mem.read_word64(RESULT["base"] + RESULT["fields"]["COUNTER"]) == 2
+    final = await bench.ack_hps_notify()
+    assert final["pending"] == 0 and _known_int(dut.mailbox_hps_irq.value) == 0
+
+
+@cocotb.test()
+async def hps_notify_async_ack_vs_notify_race_offset_phase(dut):
+    """Goal 1: concurrent core notify burst vs HPS W1C acks across async clocks."""
+    # RV64I blob: emit 24 back-to-back HPS_NOTIFY writes, then park.
+    #   0x00: addi t0, x0, 24
+    #   0x04: addi t1, x0, 1
+    #   0x08: sd   t1, 0x58(a1)
+    #   0x0c: addi t0, t0, -1
+    #   0x10: bne  t0, x0, -8
+    #   0x14: jal  x0, 0
+    burst_blob = _rv64i_blob([
+        0x01800293,  # addi t0, x0, 24
+        0x00100313,  # addi t1, x0, 1
+        0x0465BC23,  # sd   t1, 0x58(a1)
+        0xFFF28293,  # addi t0, t0, -1
+        0xFE029CE3,  # bne  t0, x0, -8
+        0x0000006F,  # jal  x0, 0
+    ])
+    bench = await _boot_slice(dut, clk40_offset_ns=7, payload_bytes=burst_blob)
+    await bench.release_core()
+    await bench.wait_hps_irq(1)
+    await bench.ack_hps_notify()
+
+    await bench.submit(PAYLOAD_BASE, PAYLOAD_BASE, len(burst_blob), seq=1)
+    # Continuously ack while the payload bursts 24 notifications (total 1+1+24=26).
+    expected_total = 26
+    seen_pending = 0
+    for _ in range(10000):
+        st = await bench.hps_notify_status()
+        if st["pending"]:
+            seen_pending += 1
+            await bench.ack_hps_notify()
+        if st["count"] == expected_total and (await bench.hps_notify_status())["pending"] == 0:
+            break
+        await RisingEdge(dut.clk50)
+    final = await bench.hps_notify_status()
+    assert final["count"] == expected_total, f"missed notifications: {final}"
+    assert final["pending"] == 0 and _known_int(dut.mailbox_hps_irq.value) == 0
+    assert seen_pending > 0
+
+
+@cocotb.test()
+async def warm_restart_multi_run_auto_resume_and_hold(dut):
+    """Goal 2 Tier 3: 5 consecutive mixed warm restarts with real Zig firmware."""
+    uart_payload = _uart_payload_bytes()
+    simple_payload = _payload_bytes()
+    bench = await _boot_slice(dut, clk40_offset_ns=3, payload_bytes=uart_payload)
+
+    # Canary word in upper payload region to verify shared RAM stays intact.
+    canary_addr = PAYLOAD_END - 8
+    canary_val = 0xCAFE_BABE_1234_5678
+    bench.responder.mem.write_word(canary_addr, canary_val)
+
+    # --- Run 1: boot uart-payload (seq=1), let it run & reject seq=2 ---
+    await bench.release_core()
+    await bench.wait_hps_irq(1)
+    await bench.ack_hps_notify()
+    await bench.submit(PAYLOAD_BASE, PAYLOAD_BASE, len(uart_payload), seq=1)
+    res1 = await bench.wait_result(1)
+    assert res1["result"] == RESULT_ACCEPTED
+    await bench.wait_result_magic(RESULT["magic"])
+    await bench.stall(250)
+    await bench.submit(PAYLOAD_BASE, PAYLOAD_BASE, len(uart_payload), seq=2)
+    res1_rej = await bench.wait_result(2)
+    assert res1_rej["reason"] == REASONS["PAYLOAD_ACTIVE"]
+    assert await bench.mbox.read64(MBOX["DOORBELL_COUNT"]) == 2
+
+    # --- Warm Restart #1 (AUTO_RESUME=1) mid-execution of uart-payload ---
+    r1 = await bench.restart_core(auto_resume=True)
+    assert r1["epoch"] == 1
+    assert (r1["status"] & STATUS_CORE_RELEASED_MASK) != 0
+    assert (r1["status"] & STATUS_CORE_HELD_MASK) == 0
+    # Wait for restarted bootloader's fresh READY + HPS_NOTIFY.
+    await bench.wait_hps_irq(1)
+    cs = await bench.mbox.read64(MBOX["CORE_STATUS"])
+    assert (cs & 1) == 1 and ((cs >> 4) & 0x3) == RESULT_NONE and (cs >> 32) == 0
+    assert await bench.mbox.read64(MBOX["DOORBELL_COUNT"]) == 0
+    assert (await bench.mbox.read64(MBOX["IRQ_STATUS"])) == 0
+    notify = await bench.ack_hps_notify()
+    assert notify["count"] == 1 and notify["pending"] == 0
+    # Bootloader zeroed stale HANDOFF & RESULT before READY.
+    assert bench.responder.mem.read_word64(HANDOFF["base"] + HANDOFF["fields"]["MAGIC"]) == 0
+    assert bench.responder.mem.read_word64(HANDOFF["base"] + HANDOFF["fields"]["SEQ"]) == 0
+    assert bench.responder.mem.read_word64(RESULT["base"] + RESULT["fields"]["MAGIC"]) == 0
+    assert bench.responder.mem.read_word64(RESULT["base"] + RESULT["fields"]["COUNTER"]) == 0
+    assert _known_int(dut.uart_irq.value) == 0
+    assert _known_int(dut.clint_irq_software.value) == 0
+    assert _known_int(dut.clint_irq_timer.value) == 0
+    assert bench.responder.mem.read_word64(canary_addr) == canary_val
+
+    # --- Run 2: stage simple payload & intentionally reuse seq=1 ---
+    bench.responder.mem.load(PAYLOAD_BASE, simple_payload)
+    await bench.submit(PAYLOAD_BASE, PAYLOAD_BASE, len(simple_payload), seq=1)
+    res2 = await bench.wait_result(1)
+    assert res2["result"] == RESULT_ACCEPTED
+    await bench.wait_hps_irq(1)
+    await bench.ack_hps_notify()
+    await bench.wait_result_magic(RESULT["magic"])
+    await bench.stall(200)
+    run2_counter = bench.responder.mem.read_word64(
+        RESULT["base"] + RESULT["fields"]["COUNTER"]
+    )
+    assert run2_counter > 0
+
+    # --- Warm Restart #2 (AUTO_RESUME=0, restart-and-hold) ---
+    r2 = await bench.restart_core(auto_resume=False)
+    assert r2["epoch"] == 2
+    assert (r2["restart_status"] & RESTART_CORE_HELD_MASK) != 0
+    assert (r2["status"] & STATUS_CORE_HELD_MASK) != 0
+    assert (r2["status"] & STATUS_CORE_RELEASED_MASK) == 0
+    assert await bench.mbox.read64(MBOX["CORE_STATUS"]) == 0
+    assert await bench.mbox.read64(MBOX["DOORBELL_COUNT"]) == 0
+    assert (await bench.hps_notify_status()) == {"raw": 0, "pending": 0, "count": 0}
+    assert _known_int(dut.mailbox_hps_irq.value) == 0
+    # Verify core issues zero commands while held, and Run 2 RESULT is still
+    # intact in shared RAM for post-mortem inspection before CORE_RELEASE!
+    cmd_count_held = len(bench.responder.commands)
+    await bench.stall(100)
+    assert len(bench.responder.commands) == cmd_count_held
+    assert bench.responder.mem.read_word64(RESULT["base"] + RESULT["fields"]["MAGIC"]) == RESULT["magic"]
+    assert bench.responder.mem.read_word64(RESULT["base"] + RESULT["fields"]["COUNTER"]) >= run2_counter
+
+    # --- Warm Restart #3 (restart while already in C_HELD, AUTO_RESUME=0) ---
+    r3 = await bench.restart_core(auto_resume=False)
+    assert r3["epoch"] == 3
+    assert (r3["status"] & STATUS_CORE_HELD_MASK) != 0
+    assert (r3["status"] & STATUS_CORE_RELEASED_MASK) == 0
+
+    # Now release core -> Run 3 boots cleanly, clears stale RESULT, publishes READY.
+    await bench.bringup.write32(REG_CONTROL, CORE_RELEASE_MASK)
+    await bench.wait_hps_irq(1)
+    assert bench.responder.mem.read_word64(RESULT["base"] + RESULT["fields"]["MAGIC"]) == 0
+    assert (await bench.ack_hps_notify())["count"] == 1
+    await bench.submit(PAYLOAD_BASE, PAYLOAD_BASE, len(simple_payload), seq=1)
+    assert (await bench.wait_result(1))["result"] == RESULT_ACCEPTED
+    await bench.wait_result_magic(RESULT["magic"])
+    await bench.stall(100)
+
+    # --- Warm Restart #4 (AUTO_RESUME=1) + #5 (AUTO_RESUME=1) ---
+    for expected_epoch in (4, 5):
+        r = await bench.restart_core(auto_resume=True)
+        assert r["epoch"] == expected_epoch
+        await bench.wait_hps_irq(1)
+        assert (await bench.ack_hps_notify())["count"] == 1
+        assert bench.responder.mem.read_word64(RESULT["base"] + RESULT["fields"]["MAGIC"]) == 0
+        await bench.submit(PAYLOAD_BASE, PAYLOAD_BASE, len(simple_payload), seq=1)
+        assert (await bench.wait_result(1))["result"] == RESULT_ACCEPTED
+        await bench.wait_result_magic(RESULT["magic"])
+        await bench.stall(80)
+
+    # Shared RAM canary survived all 5 warm restarts untouched.
+    assert bench.responder.mem.read_word64(canary_addr) == canary_val

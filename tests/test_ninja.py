@@ -357,6 +357,27 @@ class TestGeneration:
                     f"{cfg.dut} run edge must track {source}"
                 )
 
+    def test_restart_torture_targets_support_both_simulators_and_block_without_qsys(
+        self, fake_repo: Path, tool_env, fake_home: Path
+    ) -> None:
+        """The real-interconnect restart torture suite exposes first-class
+        Verilator and Questa Ninja targets that block cleanly without QSys
+        while leaving default smoke tests unaffected."""
+        project = load_project(fake_repo)
+        _, targets = graph_gen.build_graph(project, _inv(fake_repo, tool_env))
+        assert targets["test-restart-torture-verilator"].ready
+        assert targets["test-restart-torture-questa"].ready
+
+        qsys_generate = (
+            fake_home / "altera_lite" / "25.1std" / "quartus"
+            / "sopc_builder" / "bin" / "qsys-generate"
+        )
+        qsys_generate.unlink()
+        _, targets_no_qsys = graph_gen.build_graph(project, _inv(fake_repo, tool_env))
+        assert not targets_no_qsys["test-restart-torture-verilator"].ready
+        assert not targets_no_qsys["test-restart-torture-questa"].ready
+        assert targets_no_qsys["test-smoke-verilator"].ready
+
     def test_regenerate_tracks_the_description_and_implementation(self, fake_repo: Path, tool_env) -> None:
         """The REGENERATE edge must fire when build.py or pybuild changes."""
         (fake_repo / "pybuild").mkdir(exist_ok=True)

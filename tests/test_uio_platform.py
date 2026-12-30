@@ -14,6 +14,7 @@ from pybuild.config.project import load_project
 REPO_ROOT = Path(__file__).resolve().parents[1]
 UIO_PATCH = REPO_ROOT / "image/kernel-de10-nano-uio-bram.patch"
 MBOX_PATCH = REPO_ROOT / "image/kernel-de10-nano-uio-mbox.patch"
+MBOX_IRQ_PATCH = REPO_ROOT / "image/kernel-de10-nano-uio-mbox-irq.patch"
 QSYS = REPO_ROOT / "platform/ghrd/soc_system.qsys"
 EXPECTED_PHYSICAL_START = 0xFF220000
 EXPECTED_PHYSICAL_END = 0xFF23FFFF
@@ -171,14 +172,82 @@ class TestGhrdBramDeviceTree:
             text=True,
         )
 
+    def test_mbox_irq_patch_adds_gic_spi_43_level_high_and_reverses(self, tmp_path: Path) -> None:
+        git = shutil.which("git")
+        if git is None:
+            pytest.skip("git is not installed")
+        text = MBOX_IRQ_PATCH.read_text()
+        assert "arch/arm/boot/dts/intel/socfpga/socfpga_cyclone5_de10nano.dts" in text
+        added = "\n".join(ln for ln in text.splitlines() if ln.startswith("+") and not ln.startswith("+++"))
+        assert "interrupt-parent = <&intc>;" in added
+        assert "interrupts = <0 43 IRQ_TYPE_LEVEL_HIGH>;" in added
+
+        rel = Path("arch/arm/boot/dts/intel/socfpga/socfpga_cyclone5_de10nano.dts")
+        target = tmp_path / rel
+        target.parent.mkdir(parents=True)
+        # Existing tree with BRAM + MBOX patches already applied: the IRQ patch
+        # must add only interrupt-parent and interrupts to mbox@8000.
+        target.write_text(
+            "// SPDX-License-Identifier: GPL-2.0+\n"
+            "/ {\n"
+            "\tsoc {\n"
+            "\t\tfpga: bus@ff200000 {\n"
+            '\t\t\tcompatible = "simple-bus";\n'
+            "\t\t\treg = <0xff200000 0x00200000>;\n"
+            "\t\t\tranges = <0x00000000 0xff200000 0x00200000>;\n"
+            "\t\t\t#address-cells = <1>;\n"
+            "\t\t\t#size-cells = <1>;\n"
+            "\n"
+            "\t\t\tbram@20000 {\n"
+            '\t\t\t\tcompatible = "uio_pdrv_genirq";\n'
+            '\t\t\t\tlinux,uio-name = "ghrd-bram";\n'
+            "\t\t\t\treg = <0x00020000 0x00020000>;\n"
+            "\t\t\t};\n"
+            "\t\t\t/*\n"
+            "\t\t\t * Here the devices will appear if an FPGA image is\n"
+            "\t\t\t * loaded. Their description is expected to be added\n"
+            "\t\t\t */\n"
+            "\t\t};\n"
+            "\t};\n"
+            "};\n"
+        )
+        for patch_file in (MBOX_PATCH, MBOX_IRQ_PATCH):
+            subprocess.run(
+                [git, "apply", "--check", str(patch_file)],
+                cwd=tmp_path,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            subprocess.run(
+                [git, "apply", str(patch_file)],
+                cwd=tmp_path,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+        applied = target.read_text()
+        assert applied.count("mbox@8000 {") == 1
+        assert "interrupt-parent = <&intc>;" in applied
+        assert "interrupts = <0 43 IRQ_TYPE_LEVEL_HIGH>;" in applied
+        subprocess.run(
+            [git, "apply", "--reverse", "--check", str(MBOX_IRQ_PATCH)],
+            cwd=tmp_path,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
     def test_bootargs_set_built_in_driver_of_id(self) -> None:
         project = load_project(REPO_ROOT)
         args = project.image.boot.extra_bootargs.split()
         assert "uio_pdrv_genirq.of_id=uio_pdrv_genirq" in args
         assert str(project.linux.kernel_uio_patch) == "image/kernel-de10-nano-uio-bram.patch"
         assert str(project.linux.kernel_uio_mbox_patch) == "image/kernel-de10-nano-uio-mbox.patch"
+        assert str(project.linux.kernel_uio_mbox_irq_patch) == "image/kernel-de10-nano-uio-mbox-irq.patch"
         assert (REPO_ROOT / str(project.linux.kernel_uio_patch)).is_file()
         assert (REPO_ROOT / str(project.linux.kernel_uio_mbox_patch)).is_file()
+        assert (REPO_ROOT / str(project.linux.kernel_uio_mbox_irq_patch)).is_file()
 
     def test_tracked_qsys_map_matches_expected_physical_window(self) -> None:
         text = QSYS.read_text()
