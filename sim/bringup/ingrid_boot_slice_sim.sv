@@ -1,21 +1,8 @@
 // Two-clock vertical-slice simulation top for the HPS boot milestone
-// (docs/19): the Spade core wrapper, the bring-up register block, and the
-// real ingrid_mailbox RTL, with the core's Avalon master, the HPS-side
-// mailbox view, and the bring-up slave exported to Cocotb.
-//
-// The Cocotb bench models the shared RAM behind `avm`, decodes the mailbox
-// window at INGRID_MAILBOX_BASE (0x20000), the UART window at
-// INGRID_UART_BASE (0x20100), and bridges core-domain commands to the
-// mailbox's 50 MHz s0 port the way Platform Designer's handshake crossing
-// does (waitrequest until the destination-side transaction completes) and to
-// the real UART Avalon-MM slave.  The mailbox IRQ crosses 50 -> 40 MHz
-// through a simulation model of the Platform Designer IRQ clock crosser (the
-// single CDC owner); the UART IRQ is already in the 40 MHz core clock
-// domain.  Both feed the wrapper's 2-bit external interrupt vector, reduced
-// to the core's scalar irq_external.
-//
-// clk40 and clk50 are independent clocks; base_reset is asserted for both
-// domains and deasserted by the bench.
+// (docs/19), RISC-V-to-HPS mailbox IRQ (Goal 1), and repeatable warm core
+// restart (Goal 2): the Spade core wrapper, the bring-up register block,
+// ingrid_mailbox, ingrid_uart, and ingrid_clint across independent clk40 and
+// clk50 clocks.
 module ingrid_boot_slice_sim (
     input  logic        clk40,
     input  logic        clk50,
@@ -40,8 +27,8 @@ module ingrid_boot_slice_sim (
     input  logic [7:0]  mbox_s0_byteenable,
     output logic [63:0] mbox_s0_readdata,
 
-    // Bring-up register Avalon-MM slave (bench register master).
-    input  logic [4:0]  bu_address,
+    // Bring-up register Avalon-MM slave (64-byte span, bench register master).
+    input  logic [5:0]  bu_address,
     input  logic        bu_read,
     input  logic        bu_write,
     input  logic [31:0] bu_writedata,
@@ -81,25 +68,36 @@ module ingrid_boot_slice_sim (
     output logic        clint_irq_software,
     output logic        clint_irq_timer,
 
-    // Observation: pre-synchronizer mailbox IRQ level and the reduced QSys
-    // interrupt vector {UART (bit1), mailbox crosser (bit0)}.
+    // Observation: pre-synchronizer mailbox IRQs, reduced core vector, and
+    // warm-restart soft-reset signals.
     output logic        mailbox_irq,
+    output logic        mailbox_hps_irq,
     output logic [1:0]  irq_external_vector,
+    output logic        mbox_soft_rst,
+    output logic        uart_soft_rst,
+    output logic        clint_soft_rst,
 
     // Architectural register observation (payload evidence).
     input  logic [4:0]  dbg_addr,
     output logic [63:0] dbg_value
 );
     logic        core_release;
+    logic        restart_req;
+    logic        reset_phase_go;
     logic        core_released;
+    logic        drain_ack;
+    logic        reset_ack;
+    logic [2:0]  drain_stage_gray;
     logic        core_halt;
     logic [2:0]  core_halt_reason;
     logic [63:0] core_halt_pc;
     logic        mbox_irq;
+    logic        mbox_irq_hps;
     logic [2:0]  mbox_irq_sync_pipe;
     logic        mbox_irq_sync;
 
     assign mailbox_irq = mbox_irq;
+    assign mailbox_hps_irq = mbox_irq_hps;
     assign irq_external_vector = {uart_irq, mbox_irq_sync};
 
     // Model of the Platform Designer altera_irq_clock_crosser (50 -> 40 MHz)
@@ -118,6 +116,8 @@ module ingrid_boot_slice_sim (
         .clk               (clk40),
         .rst               (base_reset),
         .core_release      (core_release),
+        .restart_req       (restart_req),
+        .reset_phase_go    (reset_phase_go),
         .irq_external      (irq_external_vector),
         .irq_software      (clint_irq_software),
         .irq_timer         (clint_irq_timer),
@@ -133,29 +133,41 @@ module ingrid_boot_slice_sim (
         .halt_reason       (core_halt_reason),
         .halt_pc           (core_halt_pc),
         .core_released     (core_released),
+        .drain_ack         (drain_ack),
+        .reset_ack         (reset_ack),
+        .drain_stage_gray  (drain_stage_gray),
+        .uart_soft_rst     (uart_soft_rst),
+        .clint_soft_rst    (clint_soft_rst),
         .dbg_addr          (dbg_addr),
         .dbg_value         (dbg_value)
     );
 
     ingrid_bringup u_bringup (
-        .clk           (clk50),
-        .reset         (base_reset),
-        .halt          (core_halt),
-        .halt_reason   (core_halt_reason),
-        .halt_pc       (core_halt_pc),
-        .core_released (core_released),
-        .core_release  (core_release),
-        .s0_address    (bu_address),
-        .s0_read       (bu_read),
-        .s0_write      (bu_write),
-        .s0_writedata  (bu_writedata),
-        .s0_byteenable (bu_byteenable),
-        .s0_readdata   (bu_readdata)
+        .clk              (clk50),
+        .reset            (base_reset),
+        .halt             (core_halt),
+        .halt_reason      (core_halt_reason),
+        .halt_pc          (core_halt_pc),
+        .core_released    (core_released),
+        .drain_ack        (drain_ack),
+        .reset_ack        (reset_ack),
+        .drain_stage_gray (drain_stage_gray),
+        .core_release     (core_release),
+        .restart_req      (restart_req),
+        .reset_phase_go   (reset_phase_go),
+        .mbox_soft_rst    (mbox_soft_rst),
+        .s0_address       (bu_address),
+        .s0_read          (bu_read),
+        .s0_write         (bu_write),
+        .s0_writedata     (bu_writedata),
+        .s0_byteenable    (bu_byteenable),
+        .s0_readdata      (bu_readdata)
     );
 
     ingrid_uart_wrapper u_uart (
         .clk             (clk40),
         .reset           (base_reset),
+        .soft_reset      (uart_soft_rst),
         .s_address       (uart_s_address),
         .s_read          (uart_s_read),
         .s_write         (uart_s_write),
@@ -172,6 +184,7 @@ module ingrid_boot_slice_sim (
     ingrid_clint_wrapper u_clint (
         .clk             (clk40),
         .reset           (base_reset),
+        .soft_reset      (clint_soft_rst),
         .s_address       (clint_s_address),
         .s_read          (clint_s_read),
         .s_write         (clint_s_write),
@@ -187,6 +200,7 @@ module ingrid_boot_slice_sim (
     ingrid_mailbox u_mailbox (
         .clk           (clk50),
         .reset         (base_reset),
+        .soft_reset    (mbox_soft_rst),
         .s0_address    (mbox_s0_address),
         .s0_read       (mbox_s0_read),
         .s0_write      (mbox_s0_write),
@@ -199,6 +213,7 @@ module ingrid_boot_slice_sim (
         .s1_writedata  (mbox_writedata),
         .s1_byteenable (mbox_byteenable),
         .s1_readdata   (mbox_readdata),
-        .irq           (mbox_irq)
+        .irq           (mbox_irq),
+        .irq_hps       (mbox_irq_hps)
     );
 endmodule

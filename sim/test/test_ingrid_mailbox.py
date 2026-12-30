@@ -36,6 +36,7 @@ Covered contract (docs/19 §4.2-§4.4):
 """
 
 import os
+import random
 from pathlib import Path
 
 import cocotb
@@ -61,6 +62,7 @@ CAPS_VALUE = _PLATFORM.mailbox_caps
 _ZERO_NAMES = (
     "ENTRY_PC", "IMG_BASE", "IMG_LEN", "REQ_META",
     "DOORBELL", "IRQ_STATUS", "ACK", "CORE_STATUS", "DOORBELL_COUNT",
+    "HPS_NOTIFY",
 )
 
 
@@ -81,9 +83,11 @@ class Mailbox:
         cocotb.start_soon(self.clk.start())
 
     def drive(self, *, s0_en=0, s0_addr=0, s0_wen=0, s0_wdata=0, s0_be=0xFF,
-              s1_en=0, s1_addr=0, s1_wen=0, s1_wdata=0, s1_be=0xF):
+              s1_en=0, s1_addr=0, s1_wen=0, s1_wdata=0, s1_be=0xF,
+              soft_reset=0):
         """Drive both ports' inputs for one cycle (no edge crossed)."""
         d = self.dut
+        d.soft_reset.value = bool(soft_reset)
         d.s0_read.value = bool(s0_en and not s0_wen)
         d.s0_write.value = bool(s0_en and s0_wen)
         d.s0_address.value = s0_addr
@@ -161,6 +165,8 @@ async def test_reset_values_both_views(dut):
     await mb.reset()
 
     assert _int(dut.irq.value) == 0, "irq must be low after reset"
+    assert _int(dut.irq_hps.value) == 0, "irq_hps must be low after reset"
+    assert (CAPS_VALUE >> 21) & 1 == 1, "CAPS bit 21 (HPS_NOTIFY) must be set"
 
     assert await mb.core_read(WORD["ID"]) == ID_VALUE
     assert await mb.core_read(WORD["CAPS"]) == CAPS_VALUE
@@ -496,17 +502,19 @@ async def test_read_latency_and_unmapped_access(dut):
     await mb.idle(2)
     assert _int(dut.s1_readdata.value) == ID_VALUE >> 32
 
-    # Unmapped offsets read 0 on both views...
-    for word in (11, 12, 31):
+    # Unmapped offsets read 0 on both views (0x58/word 11 is HPS_NOTIFY)...
+    for word in (12, 13, 31):
         assert await mb.core_read(word) == 0, f"core word {word} must read 0"
-    for off in (0x58, 0x5C, 0x90, 0xFC):
+    for off in (0x60, 0x64, 0x90, 0xFC):
         assert await mb.hps_read(off) == 0, f"HPS offset {off:#x} must read 0"
 
     # ...and unmapped writes change nothing observable.
-    await mb.core_write(11, 0xFFFF_FFFF_FFFF_FFFF)
-    await mb.hps_write(0x58, 0xFFFF_FFFF)
+    await mb.core_write(12, 0xFFFF_FFFF_FFFF_FFFF)
+    await mb.hps_write(0x60, 0xFFFF_FFFF)
     assert _int(dut.irq.value) == 0
+    assert _int(dut.irq_hps.value) == 0
     assert await mb.core_read(WORD["DOORBELL_COUNT"]) == 0
+    assert await mb.core_read(WORD["HPS_NOTIFY"]) == 0
 
     # Writes to read-only registers are ignored on both views.
     await mb.core_write(WORD["ID"], 0)
@@ -648,3 +656,449 @@ async def test_irq_is_level_flag_of_pending(dut):
     # And it can rise again for the next accepted request.
     await mb.hps_write(REG["DOORBELL"], 0x1)
     assert _int(dut.irq.value) == 1
+
+
+@cocotb.test()
+async def test_hps_notify_basic_and_write_immunity(dut):
+    """HPS_NOTIFY: core W1S sets pending + increments count; HPS W1C clears
+    pending while count persists; byte-enable, data-0, and high-word writes
+    are properly guarded."""
+    mb = Mailbox(dut)
+    await mb.reset()
+
+    assert _int(dut.irq_hps.value) == 0
+    assert await mb.core_read(WORD["HPS_NOTIFY"]) == 0
+    assert await hps_read64(mb, "HPS_NOTIFY") == 0
+
+    # Core writes with byte 0 disabled or bit 0 clear must have no effect.
+    await mb.core_write(WORD["HPS_NOTIFY"], 0xFFFF_FFFF_FFFF_FFFF, be=0x00)
+    await mb.core_write(WORD["HPS_NOTIFY"], 0xFFFF_FFFF_FFFF_FFFF, be=0xFE)
+    await mb.core_write(WORD["HPS_NOTIFY"], 0xFFFF_FFFF_FFFF_FFFE, be=0xFF)
+    await mb.core_write(WORD["HPS_NOTIFY"], 0, be=0xFF)
+    assert _int(dut.irq_hps.value) == 0
+    assert await mb.core_read(WORD["HPS_NOTIFY"]) == 0
+
+    # Valid core W1S (only byte 0 enabled is sufficient) asserts irq_hps and
+    # increments the upper 32-bit monotonic NOTIFY_COUNT without touching irq.
+    await mb.core_write(WORD["HPS_NOTIFY"], 0x1, be=0x01)
+    assert _int(dut.irq_hps.value) == 1
+    assert _int(dut.irq.value) == 0
+    assert await mb.core_read(WORD["HPS_NOTIFY"]) == (1 << 32) | 1
+    assert await mb.hps_read(REG["HPS_NOTIFY"]) == 1
+    assert await mb.hps_read(REG["HPS_NOTIFY"] + 4) == 1
+
+    # HPS high-word writes must neither clear pending nor overwrite RO count.
+    await mb.hps_write(REG["HPS_NOTIFY"] + 4, 0xFFFF_FFFF, be=0xF)
+    await mb.hps_write(REG["HPS_NOTIFY"] + 4, 0x0000_0000, be=0xF)
+    assert _int(dut.irq_hps.value) == 1
+    assert await hps_read64(mb, "HPS_NOTIFY") == (1 << 32) | 1
+
+    # HPS low-word writes with byte 0 disabled or bit 0 clear must not clear.
+    await mb.hps_write(REG["HPS_NOTIFY"], 0xFFFF_FFFF, be=0x0)
+    await mb.hps_write(REG["HPS_NOTIFY"], 0xFFFF_FFFF, be=0xE)
+    await mb.hps_write(REG["HPS_NOTIFY"], 0xFFFF_FFFE, be=0xF)
+    await mb.hps_write(REG["HPS_NOTIFY"], 0x0000_0000, be=0xF)
+    assert _int(dut.irq_hps.value) == 1
+    assert await hps_read64(mb, "HPS_NOTIFY") == (1 << 32) | 1
+
+    # Valid HPS W1C clears pending & drops irq_hps; NOTIFY_COUNT persists.
+    await mb.hps_write(REG["HPS_NOTIFY"], 0x1, be=0x1)
+    assert _int(dut.irq_hps.value) == 0
+    assert _int(dut.irq.value) == 0
+    assert await hps_read64(mb, "HPS_NOTIFY") == (1 << 32) | 0
+    assert await mb.core_read(WORD["HPS_NOTIFY"]) == (1 << 32) | 0
+
+
+@cocotb.test()
+async def test_hps_notify_same_edge_set_wins_and_coalescing(dut):
+    """Coalescing bursts increment count once per set; simultaneous core W1S
+    and HPS W1C lets set win so no notification is ever lost."""
+    mb = Mailbox(dut)
+    await mb.reset()
+
+    # Coalescing burst of 7 core W1S events before any HPS W1C.
+    for i in range(1, 8):
+        await mb.core_write(WORD["HPS_NOTIFY"], 1)
+        assert _int(dut.irq_hps.value) == 1
+        assert await mb.hps_read(REG["HPS_NOTIFY"] + 4) == i
+
+    # Single HPS W1C clears pending while count remains 7.
+    await mb.hps_write(REG["HPS_NOTIFY"], 1)
+    assert _int(dut.irq_hps.value) == 0
+    assert await hps_read64(mb, "HPS_NOTIFY") == (7 << 32) | 0
+
+    # Same-edge core W1S + HPS W1C starting from pending == 0: set wins.
+    await mb.cycle(
+        s0_en=1, s0_addr=WORD["HPS_NOTIFY"], s0_wen=1, s0_wdata=1, s0_be=0x01,
+        s1_en=1, s1_addr=REG["HPS_NOTIFY"], s1_wen=1, s1_wdata=1, s1_be=0x1,
+    )
+    assert _int(dut.irq_hps.value) == 1
+    assert await hps_read64(mb, "HPS_NOTIFY") == (8 << 32) | 1
+
+    # Same-edge core W1S + HPS W1C starting from pending == 1: set wins.
+    await mb.cycle(
+        s0_en=1, s0_addr=WORD["HPS_NOTIFY"], s0_wen=1, s0_wdata=1, s0_be=0xFF,
+        s1_en=1, s1_addr=REG["HPS_NOTIFY"], s1_wen=1, s1_wdata=1, s1_be=0xF,
+    )
+    assert _int(dut.irq_hps.value) == 1
+    assert await hps_read64(mb, "HPS_NOTIFY") == (9 << 32) | 1
+
+    # Hard reset clears pending and count together.
+    await mb.reset()
+    assert _int(dut.irq_hps.value) == 0
+    assert await hps_read64(mb, "HPS_NOTIFY") == 0
+
+
+@cocotb.test()
+async def test_soft_reset_clears_all_state_and_keeps_s1_reads_live(dut):
+    """Synchronous soft_reset wipes all protocol state (including HPS_NOTIFY)
+    and suppresses writes on both ports while keeping s1 ID/CAPS reads live."""
+    mb = Mailbox(dut)
+    await mb.reset()
+
+    # Populate every single piece of protocol state.
+    await hps_write64(mb, "ENTRY_PC", 0x1122_3344_5566_7788)
+    await hps_write64(mb, "IMG_BASE", 0x0000_0000_0000_8000)
+    await hps_write64(mb, "IMG_LEN", 0x0000_0000_0000_0400)
+    await hps_write64(mb, "REQ_META", (0x55 << 32) | 1)
+    await mb.hps_write(REG["DOORBELL"], 1)           # accepted -> pending
+    await mb.hps_write(REG["DOORBELL"], 1)           # refused -> overrun
+    await mb.core_write(WORD["ACK"], 0x99 << 32)     # mismatch -> ack_error
+    await mb.core_write(WORD["CORE_STATUS"], 0xCAFE_BABE_0000_0001)
+    for _ in range(3):
+        await mb.core_write(WORD["HPS_NOTIFY"], 1)
+
+    assert _int(dut.irq.value) == 1
+    assert _int(dut.irq_hps.value) == 1
+    assert await mb.hps_read(REG["HPS_NOTIFY"] + 4) == 3
+
+    # Cycle 1 of soft_reset: concurrent s1 read of IRQ_STATUS must return 0
+    # immediately, while concurrent s0 write to HPS_NOTIFY is suppressed.
+    s0_r, s1_r = await mb.cycle(
+        soft_reset=1,
+        s0_en=1, s0_addr=WORD["HPS_NOTIFY"], s0_wen=1, s0_wdata=1,
+        s1_en=1, s1_addr=REG["IRQ_STATUS"], s1_wen=0,
+    )
+    assert s0_r == 0
+    assert s1_r == 0, "cleared protocol registers must read 0 during soft_reset"
+    assert _int(dut.irq.value) == 0, "soft_reset must drop irq"
+    assert _int(dut.irq_hps.value) == 0, "soft_reset must drop irq_hps"
+
+    # Cycles 2..5 of soft_reset: ID and CAPS remain readable on s1 with zero
+    # stall while concurrent s0 writes are ignored.
+    for addr, expected in (
+        (REG["ID"], ID_VALUE & 0xFFFF_FFFF),
+        (REG["ID"] + 4, ID_VALUE >> 32),
+        (REG["CAPS"], CAPS_VALUE & 0xFFFF_FFFF),
+        (REG["CAPS"] + 4, CAPS_VALUE >> 32),
+        (REG["CORE_STATUS"], 0),
+        (REG["HPS_NOTIFY"], 0),
+        (REG["HPS_NOTIFY"] + 4, 0),
+    ):
+        _, s1_r = await mb.cycle(
+            soft_reset=1,
+            s0_en=1, s0_addr=WORD["CORE_STATUS"], s0_wen=1,
+            s0_wdata=0xDEAD_BEEF_DEAD_BEEF,
+            s1_en=1, s1_addr=addr, s1_wen=0,
+        )
+        assert s1_r == expected, f"soft_reset s1 read {addr:#x} got {s1_r:#x}"
+
+    # Concurrent s1 writes during soft_reset must also be suppressed.
+    await mb.cycle(
+        soft_reset=1,
+        s1_en=1, s1_addr=REG["ENTRY_PC"], s1_wen=1, s1_wdata=0x1234_5678,
+    )
+    await mb.cycle(
+        soft_reset=1,
+        s1_en=1, s1_addr=REG["DOORBELL"], s1_wen=1, s1_wdata=1,
+    )
+
+    # Release soft_reset: all protocol registers must be zero and usable again.
+    await mb.idle(1)
+    assert _int(dut.irq.value) == 0
+    assert _int(dut.irq_hps.value) == 0
+    for name in _ZERO_NAMES:
+        assert await mb.core_read(WORD[name]) == 0, f"core {name} not cleared"
+        assert await hps_read64(mb, name) == 0, f"HPS {name} not cleared"
+
+    # Fresh doorbell + HPS_NOTIFY work from zeroed counters.
+    await hps_write64(mb, "REQ_META", (1 << 32) | 1)
+    await mb.hps_write(REG["DOORBELL"], 1)
+    await mb.core_write(WORD["HPS_NOTIFY"], 1)
+    assert _int(dut.irq.value) == 1
+    assert _int(dut.irq_hps.value) == 1
+    assert await mb.core_read(WORD["DOORBELL_COUNT"]) == 1
+    assert await hps_read64(mb, "HPS_NOTIFY") == (1 << 32) | 1
+
+
+@cocotb.test()
+async def test_bidirectional_randomized_torture_5000_cycles(dut):
+    """5000-cycle reproducible randomized scoreboard exercising concurrent
+    HPS->core doorbells/ACKs, core->HPS notifications/W1C, reads on both
+    ports, partial byte enables, soft_reset, and hard reset."""
+    mb = Mailbox(dut)
+    await mb.reset()
+
+    rng = random.Random(0x50C1_B1D1)
+
+    def merge_bytes(cur, be, data):
+        out = cur
+        for lane in range(8):
+            if (be >> lane) & 1:
+                mask = 0xFF << (8 * lane)
+                out = (out & ~mask) | (data & mask)
+        return out
+
+    # Reference model state matching ingrid_mailbox.sv exactly.
+    st = {
+        "stage_entry_pc": 0,
+        "stage_img_base": 0,
+        "stage_img_len": 0,
+        "stage_req_meta": 0,
+        "shadow_entry_pc": 0,
+        "shadow_img_base": 0,
+        "shadow_img_len": 0,
+        "shadow_req_meta": 0,
+        "pending": 0,
+        "pending_seq": 0,
+        "overrun": 0,
+        "ack_error": 0,
+        "core_status": 0,
+        "doorbell_count": 0,
+        "hps_pending": 0,
+        "hps_notify_count": 0,
+        "s0_readdata": 0,
+        "s1_readdata": 0,
+    }
+
+    def s0_comb(word):
+        if word == WORD["ID"]:
+            return ID_VALUE
+        if word == WORD["CAPS"]:
+            return CAPS_VALUE
+        if word == WORD["ENTRY_PC"]:
+            return st["shadow_entry_pc"]
+        if word == WORD["IMG_BASE"]:
+            return st["shadow_img_base"]
+        if word == WORD["IMG_LEN"]:
+            return st["shadow_img_len"]
+        if word == WORD["REQ_META"]:
+            return st["shadow_req_meta"]
+        if word == WORD["IRQ_STATUS"]:
+            return (
+                (st["pending_seq"] << 32)
+                | (st["ack_error"] << 2)
+                | (st["overrun"] << 1)
+                | st["pending"]
+            )
+        if word == WORD["CORE_STATUS"]:
+            return st["core_status"]
+        if word == WORD["DOORBELL_COUNT"]:
+            return st["doorbell_count"]
+        if word == WORD["HPS_NOTIFY"]:
+            return (st["hps_notify_count"] << 32) | st["hps_pending"]
+        return 0
+
+    def s1_comb(addr):
+        idx = (addr >> 3) & 0x1F
+        high = (addr >> 2) & 1
+        if idx == WORD["ID"]:
+            val = ID_VALUE
+        elif idx == WORD["CAPS"]:
+            val = CAPS_VALUE
+        elif idx == WORD["ENTRY_PC"]:
+            val = st["stage_entry_pc"]
+        elif idx == WORD["IMG_BASE"]:
+            val = st["stage_img_base"]
+        elif idx == WORD["IMG_LEN"]:
+            val = st["stage_img_len"]
+        elif idx == WORD["REQ_META"]:
+            val = st["stage_req_meta"]
+        elif idx == WORD["IRQ_STATUS"]:
+            val = (
+                (st["pending_seq"] << 32)
+                | (st["ack_error"] << 2)
+                | (st["overrun"] << 1)
+                | st["pending"]
+            )
+        elif idx == WORD["CORE_STATUS"]:
+            val = st["core_status"]
+        elif idx == WORD["DOORBELL_COUNT"]:
+            val = st["doorbell_count"]
+        elif idx == WORD["HPS_NOTIFY"]:
+            val = (st["hps_notify_count"] << 32) | st["hps_pending"]
+        else:
+            val = 0
+        return (val >> 32) if high else (val & 0xFFFF_FFFF)
+
+    s0_words = list(WORD.values()) + [12, 31]
+    s1_addrs = [off + h for off in REG.values() for h in (0, 4)] + [0x60, 0xFC]
+
+    for cyc in range(5000):
+        hard_rst = 1 if rng.randrange(400) == 0 else 0
+        soft_rst = 1 if (not hard_rst and rng.randrange(140) == 0) else 0
+
+        # Choose s0 op (bias toward active protocol ops + reads).
+        r0 = rng.randrange(10)
+        if r0 < 2:
+            s0_en, s0_wen, s0_addr, s0_wdata, s0_be = 0, 0, 0, 0, 0xFF
+        elif r0 < 5:
+            s0_en, s0_wen = 1, 0
+            s0_addr = rng.choice(s0_words)
+            s0_wdata, s0_be = 0, 0xFF
+        else:
+            s0_en, s0_wen = 1, 1
+            op = rng.randrange(5)
+            if op == 0:
+                s0_addr = WORD["HPS_NOTIFY"]
+                s0_wdata = rng.choice([0, 1, 0xFFFF_FFFF_FFFF_FFFE, 0xFFFF_FFFF_FFFF_FFFF])
+                s0_be = rng.choice([0x00, 0x01, 0x02, 0xFE, 0xFF])
+            elif op == 1:
+                s0_addr = WORD["ACK"]
+                # Bias 60% toward matching pending_seq so doorbells cycle rapidly.
+                seq = st["pending_seq"] if rng.randrange(5) < 3 else rng.getrandbits(32)
+                s0_wdata = (seq << 32) | rng.getrandbits(32)
+                s0_be = rng.choice([0x00, 0xFF])
+            elif op == 2:
+                s0_addr = WORD["CORE_STATUS"]
+                s0_wdata = rng.getrandbits(64)
+                s0_be = rng.randrange(256)
+            else:
+                s0_addr = rng.choice(s0_words)
+                s0_wdata = rng.getrandbits(64)
+                s0_be = rng.randrange(256)
+
+        # Choose s1 op.
+        r1 = rng.randrange(10)
+        if r1 < 2:
+            s1_en, s1_wen, s1_addr, s1_wdata, s1_be = 0, 0, 0, 0, 0xF
+        elif r1 < 5:
+            s1_en, s1_wen = 1, 0
+            s1_addr = rng.choice(s1_addrs)
+            s1_wdata, s1_be = 0, 0xF
+        else:
+            s1_en, s1_wen = 1, 1
+            op = rng.randrange(6)
+            if op == 0:
+                s1_addr = REG["HPS_NOTIFY"] + rng.choice([0, 0, 0, 4])
+                s1_wdata = rng.choice([0, 1, 0xFFFF_FFFE, 0xFFFF_FFFF])
+                s1_be = rng.choice([0x0, 0x1, 0x2, 0xE, 0xF])
+            elif op == 1:
+                s1_addr = REG["DOORBELL"] + rng.choice([0, 4])
+                s1_wdata = rng.getrandbits(32)
+                s1_be = rng.choice([0x0, 0x1, 0x8, 0xF])
+            elif op == 2:
+                s1_addr = REG["IRQ_STATUS"] + rng.choice([0, 0, 4])
+                s1_wdata = rng.choice([0, 0b010, 0b100, 0b110, 0xFFFF_FFFF])
+                s1_be = rng.choice([0x0, 0x1, 0x2, 0xF])
+            elif op == 3:
+                s1_addr = rng.choice([
+                    REG["ENTRY_PC"], REG["ENTRY_PC"] + 4,
+                    REG["IMG_BASE"], REG["IMG_BASE"] + 4,
+                    REG["IMG_LEN"], REG["IMG_LEN"] + 4,
+                    REG["REQ_META"], REG["REQ_META"] + 4,
+                ])
+                s1_wdata = rng.getrandbits(32)
+                s1_be = rng.randrange(16)
+            else:
+                s1_addr = rng.choice(s1_addrs)
+                s1_wdata = rng.getrandbits(32)
+                s1_be = rng.randrange(16)
+
+        dut.reset.value = hard_rst
+        s0_obs, s1_obs = await mb.cycle(
+            s0_en=s0_en, s0_addr=s0_addr, s0_wen=s0_wen, s0_wdata=s0_wdata, s0_be=s0_be,
+            s1_en=s1_en, s1_addr=s1_addr, s1_wen=s1_wen, s1_wdata=s1_wdata, s1_be=s1_be,
+            soft_reset=soft_rst,
+        )
+
+        # Advance reference model using pre-edge snapshot.
+        nxt = dict(st)
+        if hard_rst:
+            for k in nxt:
+                nxt[k] = 0
+        elif soft_rst:
+            for k in nxt:
+                if k != "s1_readdata":
+                    nxt[k] = 0
+            if s1_en and not s1_wen:
+                idx = (s1_addr >> 3) & 0x1F
+                if idx in (WORD["ID"], WORD["CAPS"]):
+                    nxt["s1_readdata"] = s1_comb(s1_addr)
+                else:
+                    nxt["s1_readdata"] = 0
+        else:
+            if s0_en and not s0_wen:
+                nxt["s0_readdata"] = s0_comb(s0_addr)
+            if s1_en and not s1_wen:
+                nxt["s1_readdata"] = s1_comb(s1_addr)
+
+            # s1 writes
+            if s1_en and s1_wen and s1_be != 0:
+                idx = (s1_addr >> 3) & 0x1F
+                high = (s1_addr >> 2) & 1
+                be64 = (s1_be << 4) if high else s1_be
+                wd64 = (s1_wdata << 32) if high else s1_wdata
+                if idx == WORD["ENTRY_PC"]:
+                    nxt["stage_entry_pc"] = merge_bytes(st["stage_entry_pc"], be64, wd64)
+                elif idx == WORD["IMG_BASE"]:
+                    nxt["stage_img_base"] = merge_bytes(st["stage_img_base"], be64, wd64)
+                elif idx == WORD["IMG_LEN"]:
+                    nxt["stage_img_len"] = merge_bytes(st["stage_img_len"], be64, wd64)
+                elif idx == WORD["REQ_META"]:
+                    nxt["stage_req_meta"] = merge_bytes(st["stage_req_meta"], be64, wd64)
+                elif idx == WORD["DOORBELL"]:
+                    if not st["pending"]:
+                        nxt["shadow_entry_pc"] = st["stage_entry_pc"]
+                        nxt["shadow_img_base"] = st["stage_img_base"]
+                        nxt["shadow_img_len"] = st["stage_img_len"]
+                        nxt["shadow_req_meta"] = st["stage_req_meta"]
+                        nxt["pending"] = 1
+                        nxt["pending_seq"] = (st["stage_req_meta"] >> 32) & 0xFFFF_FFFF
+                        nxt["doorbell_count"] = (st["doorbell_count"] + 1) & 0xFFFF_FFFF_FFFF_FFFF
+                    else:
+                        nxt["overrun"] = 1
+                elif idx == WORD["IRQ_STATUS"]:
+                    if not high and (s1_be & 1):
+                        if (s1_wdata >> 1) & 1:
+                            nxt["overrun"] = 0
+                        if (s1_wdata >> 2) & 1:
+                            nxt["ack_error"] = 0
+
+            # s0 writes (evaluated after s1 in always_ff)
+            if s0_en and s0_wen and s0_be != 0:
+                if s0_addr == WORD["ACK"]:
+                    if st["pending"] and (((s0_wdata >> 32) & 0xFFFF_FFFF) == st["pending_seq"]):
+                        nxt["pending"] = 0
+                    else:
+                        nxt["ack_error"] = 1
+                elif s0_addr == WORD["CORE_STATUS"]:
+                    nxt["core_status"] = merge_bytes(st["core_status"], s0_be, s0_wdata)
+
+            # HPS_NOTIFY (core set wins over HPS W1C)
+            core_set = (
+                s0_en and s0_wen and s0_addr == WORD["HPS_NOTIFY"]
+                and (s0_be & 1) and (s0_wdata & 1)
+            )
+            hps_clr = (
+                s1_en and s1_wen and ((s1_addr >> 3) & 0x1F) == WORD["HPS_NOTIFY"]
+                and (((s1_addr >> 2) & 1) == 0) and (s1_be & 1) and (s1_wdata & 1)
+            )
+            if core_set:
+                nxt["hps_pending"] = 1
+                nxt["hps_notify_count"] = (st["hps_notify_count"] + 1) & 0xFFFF_FFFF
+            elif hps_clr:
+                nxt["hps_pending"] = 0
+
+        st = nxt
+        assert _int(dut.irq.value) == st["pending"], f"cycle {cyc}: irq mismatch"
+        assert _int(dut.irq_hps.value) == st["hps_pending"], f"cycle {cyc}: irq_hps mismatch"
+        assert s0_obs == st["s0_readdata"], (
+            f"cycle {cyc}: s0_readdata {s0_obs:#x} != {st['s0_readdata']:#x}"
+        )
+        assert s1_obs == st["s1_readdata"], (
+            f"cycle {cyc}: s1_readdata {s1_obs:#x} != {st['s1_readdata']:#x}"
+        )
+
+    dut.reset.value = 0
+    dut.soft_reset.value = 0

@@ -158,7 +158,7 @@ class TestQsysUartIntegration:
         assert "set_interface_property irq associatedReset reset" in mailbox_hw
 
         wrapper = CORE_WRAPPER.read_text()
-        assert "input  logic [1:0]  irq_external," in wrapper
+        assert "input  wire logic [1:0]  irq_external," in wrapper
         assert "wire core_irq_external = |irq_external;" in wrapper
         assert ".irq_external      (core_irq_external)," in wrapper
         assert "irq_meta" not in wrapper
@@ -192,7 +192,7 @@ class TestQsysUartIntegration:
         assert "import ingrid_uart_map_pkg::*;" in wrapper
         assert "module ingrid_uart_wrapper" in wrapper
         assert "ingrid_uart u_ingrid_uart" in wrapper
-        assert ".rst             (reset)," in wrapper
+        assert ".rst             (reset | soft_reset)," in wrapper
         assert ".baud_divisor    (INGRID_UART_BAUD_DIVISOR)," in wrapper
         assert ".irq_uart        (irq)" in wrapper
 

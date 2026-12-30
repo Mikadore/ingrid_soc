@@ -248,7 +248,10 @@ async def held_reset_default_issues_no_commands(dut):
 
     # The default after configuration: release bit is 0, core is held reset.
     assert await bench.bus.read(REG_CONTROL) == 0
-    assert await bench.bus.read(REG_STATUS) == 0
+    status = await bench.bus.read(REG_STATUS)
+    assert (status & 0x3) == 0, f"expected HALTED=0, CORE_RELEASED=0, got {status:#x}"
+    assert (status & (1 << 2)) != 0, f"expected RESTART_CAPABLE=1, got {status:#x}"
+    assert (status & (1 << 8)) != 0, f"expected CORE_HELD=1, got {status:#x}"
     assert await bench.bus.read(REG_HALT_REASON) == 0
     assert await bench.bus.read(REG_HALT_PC_LO) == 0
     assert await bench.bus.read(REG_HALT_PC_HI) == 0
@@ -301,7 +304,9 @@ async def run_program_and_check(dut, clk40_offset_ns=0):
     # Release the core through the HPS-facing register interface.
     await bench.bus.write(REG_CONTROL, 1)
     status = await bench.poll_status(0x2, 0x2)
-    assert status == 0x2, f"expected CORE_RELEASED only, got {status:#x}"
+    assert (status & 0x3) == 0x2, f"expected CORE_RELEASED only, got {status:#x}"
+    assert (status & (1 << 2)) != 0, f"expected RESTART_CAPABLE=1, got {status:#x}"
+    assert (status & (1 << 8)) == 0, f"expected CORE_HELD=0 after release, got {status:#x}"
 
     # Completion is the mailbox write observed by the slave memory model;
     # the legacy halt status registers remain inactive with the trap core.
@@ -311,7 +316,7 @@ async def run_program_and_check(dut, clk40_offset_ns=0):
     )
 
     status = await bench.bus.read(REG_STATUS)
-    assert status == 0x2, f"expected CORE_RELEASED only, got {status:#x}"
+    assert (status & 0x3) == 0x2, f"expected CORE_RELEASED only, got {status:#x}"
     assert int(dut.status_halt.value) == 0
     assert await bench.bus.read(REG_HALT_REASON) == 0
     assert await bench.bus.read(REG_HALT_PC_LO) == 0
