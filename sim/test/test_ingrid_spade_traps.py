@@ -459,7 +459,9 @@ async def mret_returns_to_continued_program_and_restores_mstatus(dut):
     )
     assert log["mstatus"] == 0x1880, "trap entry must set MPIE=old MIE, MIE=0"
     assert result.reg(5) == 77, "MRET must return to mepc+4 and continue"
-    assert result.reg(6) == 0x1888, "MRET must restore MIE and set MPIE=1"
+    assert result.reg(6) == 0x0088, (
+        "MRET must restore MIE, set MPIE=1, and set MPP=U (0)"
+    )
     assert_writes_subset(result, allowed_log_addresses(mailbox=True))
 
 
@@ -842,7 +844,9 @@ async def handler_fixes_misaligned_load_and_returns(dut):
     assert log["mstatus"] == 0x1800
     assert result.reg(10) == 77, "faulting load must not write rd"
     assert result.reg(11) == 99, "handler must return to mepc+4"
-    assert result.reg(12) == 0x1880, "MRET must set MPIE and restore MIE"
+    assert result.reg(12) == 0x0080, (
+        "MRET must set MPIE=1, restore MIE, and set MPP=U (0)"
+    )
     assert not any(c[2] == 0x300 for c in result.command_log)
     assert result.memory.word(0x300, 8) == 0x1122334455667788
     assert_writes_subset(result, allowed_log_addresses())

@@ -31,7 +31,13 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 class TestZigFirmwareConfig:
     def test_rv64_images_target_only_rv64i_base_policies(self) -> None:
         project = load_project(REPO_ROOT)
-        for cfg in (project.rv64_bringup, project.bootloader, project.payload, project.uart_payload):
+        for cfg in (
+            project.rv64_bringup,
+            project.bootloader,
+            project.payload,
+            project.uart_payload,
+            project.umode_payload,
+        ):
             assert cfg.target == "riscv64-freestanding"
             assert cfg.cpu == "baseline_rv64-c-m-a-f-d-zaamo-zalrsc-zca-zmmul"
             assert cfg.optimize == "ReleaseSmall"
@@ -57,6 +63,18 @@ class TestZigFirmwareConfig:
         }
         assert (
             REPO_ROOT / "sim/test/test_ingrid_boot_slice_zig_uart.py"
+        ).is_file()
+        umode = project.umode_payload
+        for path in (
+            umode.source, umode.linker_script, umode.bin2hex,
+            umode.library_root, *umode.library_sources, *umode.generated_inputs,
+        ):
+            assert (REPO_ROOT / str(path)).is_file(), path
+        assert "test_ingrid_boot_slice_umode" in {
+            name for name, _ in project.sim.spade_tests
+        }
+        assert (
+            REPO_ROOT / "sim/test/test_ingrid_boot_slice_umode.py"
         ).is_file()
 
 
@@ -107,6 +125,19 @@ class TestIngridIsaWhitelist:
     def test_built_payload_passes_full_elf_audit_if_present(self) -> None:
         project = load_project(REPO_ROOT)
         cfg = project.uart_payload
+        elf = REPO_ROOT / str(cfg.elf)
+        if not elf.is_file():
+            pytest.skip("run `uv run ingrid build firmware` first")
+        platform = json.loads(
+            (REPO_ROOT / "build/generated/ingrid_platform.json").read_text()
+        )
+        report = audit_elf(elf, platform, REPO_ROOT / str(cfg.bin), kind="payload")
+        assert "ISA audit: PASS" in report
+        assert "_start" in report
+
+    def test_built_umode_payload_passes_full_elf_audit_if_present(self) -> None:
+        project = load_project(REPO_ROOT)
+        cfg = project.umode_payload
         elf = REPO_ROOT / str(cfg.elf)
         if not elf.is_file():
             pytest.skip("run `uv run ingrid build firmware` first")

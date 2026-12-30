@@ -381,6 +381,8 @@ class ProjectConfig:
     payload: ZigImageConfig
     #: Zig UART demo payload migrated from the former Rust payload.
     uart_payload: ZigImageConfig
+    #: Zig U-mode + PMP smoke payload.
+    umode_payload: ZigImageConfig
     #: bender targets linted by the `lint` alias, in project.filesets
     lint_filesets: tuple[str, ...]
     quartus: QuartusFlowConfig

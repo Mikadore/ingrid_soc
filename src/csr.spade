@@ -6,6 +6,7 @@
 // on a rising clock edge for trap entry, MRET, or a successful CSR commit,
 // with deterministic priority rst > trap_valid > mret_valid > csr_commit.
 use ingrid_spade::common::SystemOp;
+use ingrid_spade::pmp::{pmp_cfg_apply_write, pmp_addr_apply_write};
 
 pub struct MachineCsrResult {
     csr_read_value: uint<64>,
@@ -22,6 +23,17 @@ pub struct MachineCsrResult {
     mie: uint<64>,
     mip: uint<64>,
     mscratch: uint<64>,
+    privilege: uint<2>,
+    is_user_mode: bool,
+    pmpcfg0: uint<64>,
+    pmpaddr0: uint<64>,
+    pmpaddr1: uint<64>,
+    pmpaddr2: uint<64>,
+    pmpaddr3: uint<64>,
+    pmpaddr4: uint<64>,
+    pmpaddr5: uint<64>,
+    pmpaddr6: uint<64>,
+    pmpaddr7: uint<64>,
 }
 
 pub entity ingrid_machine_csr(
@@ -50,16 +62,37 @@ pub entity ingrid_machine_csr(
     decl next_mtval;
     decl next_mie;
     decl next_mscratch;
+    decl next_priv;
+    decl next_pmpcfg0;
+    decl next_pmpaddr0;
+    decl next_pmpaddr1;
+    decl next_pmpaddr2;
+    decl next_pmpaddr3;
+    decl next_pmpaddr4;
+    decl next_pmpaddr5;
+    decl next_pmpaddr6;
+    decl next_pmpaddr7;
 
-    // mstatus stores the canonical read value: MPP fixed at 3 (bits 12:11)
-    // with only MPIE (bit 7) and MIE (bit 3) writable.
+    // mstatus stores the canonical read value: MPP[12:11] supports M (3)
+    // and U (0), with illegal encodings 01/10 normalizing to U (0), plus
+    // MPIE (bit 7) and MIE (bit 3). Current privilege resets to M (3).
     reg(clk) mstatus_r: uint<64> reset(rst: 0x1800u64) = next_mstatus;
+    reg(clk) priv_r: uint<2> reset(rst: 3u2) = next_priv;
     reg(clk) mtvec_r: uint<64> reset(rst: 0u64) = next_mtvec;
     reg(clk) mepc_r: uint<64> reset(rst: 0u64) = next_mepc;
     reg(clk) mcause_r: uint<64> reset(rst: 0u64) = next_mcause;
     reg(clk) mtval_r: uint<64> reset(rst: 0u64) = next_mtval;
     reg(clk) mie_r: uint<64> reset(rst: 0u64) = next_mie;
     reg(clk) mscratch_r: uint<64> reset(rst: 0u64) = next_mscratch;
+    reg(clk) pmpcfg0_r: uint<64> reset(rst: 0u64) = next_pmpcfg0;
+    reg(clk) pmpaddr0_r: uint<64> reset(rst: 0u64) = next_pmpaddr0;
+    reg(clk) pmpaddr1_r: uint<64> reset(rst: 0u64) = next_pmpaddr1;
+    reg(clk) pmpaddr2_r: uint<64> reset(rst: 0u64) = next_pmpaddr2;
+    reg(clk) pmpaddr3_r: uint<64> reset(rst: 0u64) = next_pmpaddr3;
+    reg(clk) pmpaddr4_r: uint<64> reset(rst: 0u64) = next_pmpaddr4;
+    reg(clk) pmpaddr5_r: uint<64> reset(rst: 0u64) = next_pmpaddr5;
+    reg(clk) pmpaddr6_r: uint<64> reset(rst: 0u64) = next_pmpaddr6;
+    reg(clk) pmpaddr7_r: uint<64> reset(rst: 0u64) = next_pmpaddr7;
 
     // mip is not stored: its implemented bits (3/7/11) are the live,
     // synchronous core interrupt inputs. Writes to mip are ignored.
@@ -96,7 +129,16 @@ pub entity ingrid_machine_csr(
         || csr_address == 0x341u12
         || csr_address == 0x342u12
         || csr_address == 0x343u12
-        || csr_address == 0x344u12;
+        || csr_address == 0x344u12
+        || csr_address == 0x3A0u12
+        || csr_address == 0x3B0u12
+        || csr_address == 0x3B1u12
+        || csr_address == 0x3B2u12
+        || csr_address == 0x3B3u12
+        || csr_address == 0x3B4u12
+        || csr_address == 0x3B5u12
+        || csr_address == 0x3B6u12
+        || csr_address == 0x3B7u12;
 
     // Old value for an address. Unsupported addresses read as zero and are
     // rejected by csr_illegal before any write/read-suppression logic.
@@ -109,12 +151,27 @@ pub entity ingrid_machine_csr(
         0x342 => mcause_r,
         0x343 => mtval_r,
         0x344 => mip_value,
+        0x3A0 => pmpcfg0_r,
+        0x3B0 => pmpaddr0_r,
+        0x3B1 => pmpaddr1_r,
+        0x3B2 => pmpaddr2_r,
+        0x3B3 => pmpaddr3_r,
+        0x3B4 => pmpaddr4_r,
+        0x3B5 => pmpaddr5_r,
+        0x3B6 => pmpaddr6_r,
+        0x3B7 => pmpaddr7_r,
         _ => 0u64,
     };
 
     // Illegal is checked before rd/rs1/x0 read/write suppression so an
     // unsupported address or operation traps even for CSRRS x0 / CSRRW rd=x0.
-    let csr_illegal_internal = csr_check && (!is_csr_op || !address_supported);
+    // In U-mode every M-mode CSR (csr[9:8] == 2'b11) is privilege-illegal with
+    // no CSR write and no rd update.
+    let is_m_mode = priv_r == 3u2;
+    let csr_privilege_bits: uint<2> = trunc(csr_address >> 8);
+    let csr_privilege_illegal = !is_m_mode && csr_privilege_bits == 3u2;
+    let csr_illegal_internal = csr_check
+        && (!is_csr_op || !address_supported || csr_privilege_illegal);
 
     // CSRRW[I] skips the old-value read when rd is x0. The other forms always
     // return the old value (even with rd=x0). Illegal/low-check returns zero.
@@ -166,19 +223,38 @@ pub entity ingrid_machine_csr(
     let commit_mcause = commit_allowed && csr_address == 0x342u12;
     let commit_mtval = commit_allowed && csr_address == 0x343u12;
     // 0x344 mip has no stored state; writes are supported but ignored.
+    let commit_pmpcfg0 = commit_allowed && csr_address == 0x3A0u12;
+    let commit_pmpaddr0 = commit_allowed && csr_address == 0x3B0u12;
+    let commit_pmpaddr1 = commit_allowed && csr_address == 0x3B1u12;
+    let commit_pmpaddr2 = commit_allowed && csr_address == 0x3B2u12;
+    let commit_pmpaddr3 = commit_allowed && csr_address == 0x3B3u12;
+    let commit_pmpaddr4 = commit_allowed && csr_address == 0x3B4u12;
+    let commit_pmpaddr5 = commit_allowed && csr_address == 0x3B5u12;
+    let commit_pmpaddr6 = commit_allowed && csr_address == 0x3B6u12;
+    let commit_pmpaddr7 = commit_allowed && csr_address == 0x3B7u12;
 
-    // WARL masks and fixed fields (section 5).
-    let mstatus_write_value: uint<64> = 0x1800u64 | (write_base_value & 0x88u64);
+    // WARL masks and fixed fields (section 5). mstatus.MPP legalizes any
+    // encoding other than M (2'b11), including 2'b01/2'b10, to U (2'b00).
+    let mstatus_mpp: uint<64> = if (write_base_value & 0x1800u64) == 0x1800u64 {
+        0x1800u64
+    } else {
+        0u64
+    };
+    let mstatus_write_value: uint<64> = mstatus_mpp | (write_base_value & 0x88u64);
     let mie_write_value: uint<64> = write_base_value & 0x888u64;
     let mtvec_write_value: uint<64> = (write_base_value & 0xfffffffffffffffcu64)
         | (if (write_base_value & 3u64) == 1u64 { 1u64 } else { 0u64 });
     let mepc_write_value: uint<64> = write_base_value & 0xfffffffffffffffcu64;
 
-    // Trap entry: MIE <- 0, MPIE <- old MIE, MPP remains fixed M (3).
-    let trap_mstatus_value: uint<64> = 0x1800u64
+    // Trap entry always targets M-mode: MPP <- old current privilege,
+    // MIE <- 0, MPIE <- old MIE.
+    let current_priv64: uint<64> = zext(priv_r);
+    let trap_mstatus_value: uint<64> = (current_priv64 << 11)
         | (if (mstatus_r & 0x8u64) != 0u64 { 0x80u64 } else { 0u64 });
-    // MRET: MIE <- old MPIE, MPIE <- 1, MPP remains fixed M (3).
-    let mret_mstatus_value: uint<64> = 0x1800u64 | 0x80u64
+    // MRET restores privilege from old MPP (legalizing defensively to M only
+    // for 3, otherwise U), sets MPP <- U (0), MIE <- old MPIE, MPIE <- 1.
+    let mret_priv: uint<2> = if (mstatus_r & 0x1800u64) == 0x1800u64 { 3u2 } else { 0u2 };
+    let mret_mstatus_value: uint<64> = 0x80u64
         | (if (mstatus_r & 0x80u64) != 0u64 { 0x8u64 } else { 0u64 });
 
     // Trap entry and MRET are mutually exclusive in the core; if tested
@@ -216,13 +292,68 @@ pub entity ingrid_machine_csr(
     };
     let next_mie: uint<64> = if commit_mie { mie_write_value } else { mie_r };
     let next_mscratch: uint<64> = if commit_mscratch { write_base_value } else { mscratch_r };
+    let next_priv: uint<2> = if trap_valid {
+        3u2
+    } else if mret_valid {
+        mret_priv
+    } else {
+        priv_r
+    };
+    let next_pmpcfg0: uint<64> = if commit_pmpcfg0 {
+        pmp_cfg_apply_write(pmpcfg0_r, write_base_value)
+    } else {
+        pmpcfg0_r
+    };
+    let next_pmpaddr0: uint<64> = if commit_pmpaddr0 {
+        pmp_addr_apply_write(pmpcfg0_r, 0u3, pmpaddr0_r, write_base_value)
+    } else {
+        pmpaddr0_r
+    };
+    let next_pmpaddr1: uint<64> = if commit_pmpaddr1 {
+        pmp_addr_apply_write(pmpcfg0_r, 1u3, pmpaddr1_r, write_base_value)
+    } else {
+        pmpaddr1_r
+    };
+    let next_pmpaddr2: uint<64> = if commit_pmpaddr2 {
+        pmp_addr_apply_write(pmpcfg0_r, 2u3, pmpaddr2_r, write_base_value)
+    } else {
+        pmpaddr2_r
+    };
+    let next_pmpaddr3: uint<64> = if commit_pmpaddr3 {
+        pmp_addr_apply_write(pmpcfg0_r, 3u3, pmpaddr3_r, write_base_value)
+    } else {
+        pmpaddr3_r
+    };
+    let next_pmpaddr4: uint<64> = if commit_pmpaddr4 {
+        pmp_addr_apply_write(pmpcfg0_r, 4u3, pmpaddr4_r, write_base_value)
+    } else {
+        pmpaddr4_r
+    };
+    let next_pmpaddr5: uint<64> = if commit_pmpaddr5 {
+        pmp_addr_apply_write(pmpcfg0_r, 5u3, pmpaddr5_r, write_base_value)
+    } else {
+        pmpaddr5_r
+    };
+    let next_pmpaddr6: uint<64> = if commit_pmpaddr6 {
+        pmp_addr_apply_write(pmpcfg0_r, 6u3, pmpaddr6_r, write_base_value)
+    } else {
+        pmpaddr6_r
+    };
+    let next_pmpaddr7: uint<64> = if commit_pmpaddr7 {
+        pmp_addr_apply_write(pmpcfg0_r, 7u3, pmpaddr7_r, write_base_value)
+    } else {
+        pmpaddr7_r
+    };
 
-    // Pending/enable semantics: mip is live, mie stores only bits 3/7/11,
-    // and global enable is mstatus.MIE (bit 3). interrupt_cause is computed
-    // independently of global MIE; only interrupt_pending is gated by it.
-    // Priority: external (11) > software (3) > timer (7).
+    // Pending/enable semantics: mip is live, mie stores only bits 3/7/11.
+    // In M-mode global enable is mstatus.MIE (bit 3); while executing in
+    // U-mode M-mode interrupts are always globally enabled (mstatus.MIE is
+    // ignored). interrupt_cause is independent of global enable; only
+    // interrupt_pending is gated by it. Priority: external (11) > software
+    // (3) > timer (7).
     let enabled_pending = mie_r & mip_value;
-    let interrupt_pending_internal = ((mstatus_r & 0x8u64) != 0u64) && (enabled_pending != 0u64);
+    let global_interrupt_enable = !is_m_mode || ((mstatus_r & 0x8u64) != 0u64);
+    let interrupt_pending_internal = global_interrupt_enable && (enabled_pending != 0u64);
     let interrupt_cause_internal: uint<64> = if (enabled_pending & 0x800u64) != 0u64 {
         0x800000000000000bu64
     } else if (enabled_pending & 0x8u64) != 0u64 {
@@ -262,6 +393,17 @@ pub entity ingrid_machine_csr(
         mie: mie_r,
         mip: mip_value,
         mscratch: mscratch_r,
+        privilege: priv_r,
+        is_user_mode: !is_m_mode,
+        pmpcfg0: pmpcfg0_r,
+        pmpaddr0: pmpaddr0_r,
+        pmpaddr1: pmpaddr1_r,
+        pmpaddr2: pmpaddr2_r,
+        pmpaddr3: pmpaddr3_r,
+        pmpaddr4: pmpaddr4_r,
+        pmpaddr5: pmpaddr5_r,
+        pmpaddr6: pmpaddr6_r,
+        pmpaddr7: pmpaddr7_r,
     }
 }
 
@@ -300,6 +442,8 @@ entity ingrid_spade_csr_dut(
     mie: inv uint<64>,
     mip: inv uint<64>,
     mscratch: inv uint<64>,
+    privilege: inv uint<2>,
+    is_user_mode: inv bool,
 ) {
     let result = inst ingrid_machine_csr(
         clk: clk,
@@ -335,4 +479,6 @@ entity ingrid_spade_csr_dut(
     set mie = result.mie;
     set mip = result.mip;
     set mscratch = result.mscratch;
+    set privilege = result.privilege;
+    set is_user_mode = result.is_user_mode;
 }

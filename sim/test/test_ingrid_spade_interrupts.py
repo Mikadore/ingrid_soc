@@ -721,8 +721,8 @@ async def mret_restores_mie_and_returns_without_reentry_when_irq_drops(dut):
     assert log["mstatus"] == 0x1880, "trap entry must clear MIE and set MPIE"
     assert log["mie"] == MIE_MSIE
     assert result.reg(5) == 77, "MRET must return to mepc and continue"
-    assert result.reg(6) == 0x1888, (
-        "MRET must restore MIE from MPIE and set MPIE=1"
+    assert result.reg(6) == 0x0088, (
+        "MRET must restore MIE from MPIE, set MPIE=1, and set MPP=U (0)"
     )
     # Main program, not the handler, wrote the mailbox.
     assert result.completion_write is not None
@@ -769,7 +769,7 @@ async def mret_reenters_while_irq_held_then_handler_disables_source(dut):
     assert result.memory.word(0x720, 8) == 2, "interrupt must re-enter after MRET"
     assert result.reg(27) == 2
     assert result.reg(5) == 55
-    assert result.reg(6) == 0x1888
+    assert result.reg(6) == 0x0088
     allowed = {
         LOG_BASE, LOG_BASE + 8, 0x720, DEFAULT_MAILBOX
     }

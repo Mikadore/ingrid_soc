@@ -46,9 +46,11 @@ SHF_EXECINSTR = 0x4
 SHF_WRITE = 0x1
 SHN_UNDEF = 0
 
-# The eight machine CSRs implemented by src/csr.spade (docs/18 section 5).
+# The machine CSRs implemented by src/csr.spade: the original eight plus
+# pmpcfg0 and pmpaddr0..pmpaddr7 (entries 0..7).
 SUPPORTED_CSRS = frozenset(
-    {0x300, 0x304, 0x305, 0x340, 0x341, 0x342, 0x343, 0x344}
+    {0x300, 0x304, 0x305, 0x340, 0x341, 0x342, 0x343, 0x344, 0x3A0}
+    | {0x3B0 + i for i in range(8)}
 )
 
 # Rust lld emitted explicit `$xrv64i...` mapping symbols; Zig emits plain `$x`.

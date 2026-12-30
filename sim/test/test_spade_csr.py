@@ -24,7 +24,19 @@ from sim.ref.reference import (
     CAUSE_LOAD_MISALIGNED,
     CAUSE_STORE_ACCESS,
     CAUSE_STORE_MISALIGNED,
+    CAUSE_ECALL_U,
     CSR_ADDRESSES,
+    CSR_PMPADDR0,
+    CSR_PMPADDR1,
+    CSR_PMPADDR2,
+    CSR_PMPADDR3,
+    CSR_PMPADDR4,
+    CSR_PMPADDR5,
+    CSR_PMPADDR6,
+    CSR_PMPADDR7,
+    CSR_PMPCFG0,
+    PMP_CSR_ADDRESSES,
+    PMP_CSRS,
     CSR_MCAUSE,
     CSR_MEPC,
     CSR_MIE,
@@ -52,6 +64,8 @@ from sim.ref.reference import (
     MSTATUS_MIE_BIT,
     MSTATUS_MPIE_BIT,
     MSTATUS_MPP_FIXED,
+    MSTATUS_MPP_U,
+    csr_mstatus_mpp_warl,
     MachineCsrModel,
     csr_interrupt_cause,
     csr_interrupt_pending,
@@ -75,7 +89,10 @@ ALL_CSRS = (
 )
 ALL_OPS = (CSRRW, CSRRS, CSRRC, CSRRWI, CSRRSI, CSRRCI)
 ILLEGAL_OPS = (0, 1, 2, 3, 10, 11, 12, 13, 14, 15)
-UNSUPPORTED_ADDRS = (0x000, 0x100, 0x301, 0x302, 0x303, 0x306, 0x33F, 0x345, 0x7C0, 0xFFF)
+UNSUPPORTED_ADDRS = (
+    0x000, 0x100, 0x301, 0x302, 0x303, 0x306, 0x33F, 0x345,
+    0x3A1, 0x3A2, 0x3A3, 0x3B8, 0x3BF, 0x7C0, 0xFFF,
+)
 
 STATE_OUTPUTS = (
     "mstatus",
@@ -260,6 +277,8 @@ def assert_dut_matches_model(dut, model: MachineCsrModel, *, trap_cause: int = 0
     assert int(dut.interrupt_cause.value) == model.interrupt_cause
     assert int(dut.mret_target.value) == model.mret_target
     assert int(dut.trap_target.value) == model.trap_target(trap_cause)
+    assert int(dut.privilege.value) == model.privilege
+    assert bool(int(dut.is_user_mode.value)) == model.is_user_mode
 
 
 @cocotb.test()
@@ -329,7 +348,7 @@ async def every_supported_address_readable(dut):
     }
     for address, value in values.items():
         await bench.commit(CSRRW, address, source=value)
-    await bench.commit(CSRRW, CSR_MSTATUS, source=MSTATUS_MIE_BIT | MSTATUS_MPIE_BIT)
+    await bench.commit(CSRRW, CSR_MSTATUS, source=0x1800 | MSTATUS_MIE_BIT | MSTATUS_MPIE_BIT)
     await bench.commit(CSRRW, CSR_MIE, source=0x888)
     await bench.commit(CSRRW, CSR_MTVEC, source=0x123456789ABCDEF1)
     for address in ALL_CSRS:
@@ -358,13 +377,18 @@ async def every_supported_address_readable(dut):
 async def csr_masks_warl_and_full_transfers(dut):
     bench = CsrBench(dut)
     await bench.reset()
-    # mstatus: only MIE/MPIE stored, MPP fixed 3.
+    # mstatus: MPP is WARL over M (3) and U (0); encodings 01/10 normalize
+    # to U (0), and only MIE/MPIE are writable besides MPP.
     cases = [
-        (0, 0x1800),
+        (0, 0x0000),
         (MASK64, 0x1888),
-        (MSTATUS_MIE_BIT, 0x1808),
-        (MSTATUS_MPIE_BIT, 0x1880),
-        (0x00000000FFFFF777, 0x1800),
+        (MSTATUS_MIE_BIT, 0x0008),
+        (MSTATUS_MPIE_BIT, 0x0080),
+        (0x0000000000001800, 0x1800),
+        (0x0000000000000800, 0x0000),  # MPP=01 illegal -> U
+        (0x0000000000001000, 0x0000),  # MPP=10 illegal -> U
+        (0x0000000000001008, 0x0008),  # MPP=10 illegal -> U, MIE kept
+        (0x00000000FFFFF777, 0x0000),
     ]
     for source, expected in cases:
         await bench.commit(CSRRW, CSR_MSTATUS, source=source)
@@ -710,7 +734,7 @@ async def trap_entry_and_mret_updates(dut):
 
     # Trap with old MIE=1: MIE<=0, MPIE<=1, MPP fixed 3; mepc masked;
     # mcause/mtval full; mtvec/mie/mscratch unchanged.
-    await bench.commit(CSRRW, CSR_MSTATUS, source=MSTATUS_MIE_BIT)
+    await bench.commit(CSRRW, CSR_MSTATUS, source=0x1800 | MSTATUS_MIE_BIT)
     assert int(dut.mstatus.value) == 0x1808
     cause = IRQ_CAUSE_BIT | IRQ_CODE_EXTERNAL
     await bench.trap(cause, 0x100000003, 0xFFFFFFFFFFFFFFFF)
@@ -740,14 +764,17 @@ async def trap_entry_and_mret_updates(dut):
     assert snap["mcause"] == CAUSE_BREAKPOINT
     assert snap["mtval"] == 0
 
-    # MRET: MIE <= old MPIE, MPIE <= 1, MPP stays 3; only mstatus changes.
-    # Case old MPIE=1, old MIE=0 -> MIE=1, MPIE=1.
-    await bench.commit(CSRRW, CSR_MSTATUS, source=MSTATUS_MPIE_BIT)
+    # MRET: privilege <= old MPP, MPP <= U (0), MIE <= old MPIE,
+    # MPIE <= 1; only mstatus (and privilege) changes.
+    # Case old MPP=M, old MPIE=1, old MIE=0 -> returns to M with MIE=1,
+    # MPIE=1, MPP=U (0).
+    await bench.commit(CSRRW, CSR_MSTATUS, source=0x1800 | MSTATUS_MPIE_BIT)
     await bench.commit(CSRRW, CSR_MEPC, source=0x0000000012345678)
     before = await bench.snapshot()
     await bench.mret()
     snap = await bench.snapshot()
-    assert snap["mstatus"] == 0x1888
+    assert snap["mstatus"] == 0x0088
+    assert int(dut.privilege.value) == 3
     assert snap["mepc"] == before["mepc"] == 0x12345678
     assert snap["mret_target"] == 0x12345678
     assert snap["mcause"] == before["mcause"]
@@ -755,10 +782,42 @@ async def trap_entry_and_mret_updates(dut):
     assert snap["mtvec"] == before["mtvec"]
     assert snap["mie"] == before["mie"]
     assert snap["mscratch"] == before["mscratch"]
-    # Case old MPIE=0, old MIE=1 -> MIE=0, MPIE=1.
-    await bench.commit(CSRRW, CSR_MSTATUS, source=MSTATUS_MIE_BIT)
+    # Case old MPP=M, old MPIE=0, old MIE=1 -> returns to M with MIE=0,
+    # MPIE=1, MPP=U.
+    await bench.commit(CSRRW, CSR_MSTATUS, source=0x1800 | MSTATUS_MIE_BIT)
     await bench.mret()
-    assert int(dut.mstatus.value) == 0x1880
+    assert int(dut.mstatus.value) == 0x0080
+    assert int(dut.privilege.value) == 3
+    # Case old MPP=U -> MRET drops to U; M-mode CSRs become privilege-illegal
+    # until a trap returns to M.
+    await bench.commit(CSRRW, CSR_MSTATUS, source=0)
+    await bench.mret()
+    assert int(dut.privilege.value) == 0
+    assert int(dut.mstatus.value) == 0x0080
+    value, illegal = await bench.query(CSRRW, CSR_MSCRATCH, rd=1, source=0x55)
+    assert illegal and value == 0
+    value, illegal = await bench.query(CSRRS, CSR_MSTATUS, rd=1, source=0)
+    assert illegal and value == 0
+    value, illegal = await bench.query(CSRRW, CSR_PMPCFG0, rd=1, source=MASK64)
+    assert illegal and value == 0
+    bench.drive(
+        csr_check=1,
+        csr_commit=1,
+        csr_op=CSRRW,
+        csr_address=CSR_MSCRATCH,
+        csr_source=0xDEAD,
+        csr_rd=1,
+    )
+    await bench.tick()
+    bench.drive(csr_check=0, csr_commit=0)
+    await _settle()
+    assert int(dut.mscratch.value) == 0x1122334455667788, (
+        "U-mode CSR write must not update the M-mode CSR"
+    )
+    await bench.trap(CAUSE_ECALL_U, 0x2000, 0)
+    snap = await bench.snapshot()
+    assert int(dut.privilege.value) == 3
+    assert snap["mstatus"] & 0x1800 == 0, "trap from U saves MPP=U"
 
 
 @cocotb.test()
@@ -792,9 +851,9 @@ async def request_priority_and_reset_override(dut):
     assert snap["mstatus"] == 0x1800, "MRET update must lose to trap"
     assert snap["mstatus"] == csr_mstatus_read(False, False)
 
-    # mret_valid > csr_commit (trap_valid=0).
+    # mret_valid > csr_commit (trap_valid=0). MPP=M so MRET stays in M-mode.
     await bench.commit(CSRRW, CSR_MSCRATCH, source=0x2222)
-    await bench.commit(CSRRW, CSR_MSTATUS, source=MSTATUS_MPIE_BIT)
+    await bench.commit(CSRRW, CSR_MSTATUS, source=0x1800 | MSTATUS_MPIE_BIT)
     await bench.commit(CSRRW, CSR_MEPC, source=0x600)
     bench.drive(
         csr_check=1,
@@ -810,7 +869,7 @@ async def request_priority_and_reset_override(dut):
     await _settle()
     snap = await bench.snapshot()
     assert snap["mscratch"] == 0x2222, "CSR commit must lose to mret"
-    assert snap["mstatus"] == csr_mstatus_read(True, True) == 0x1888
+    assert snap["mstatus"] == csr_mstatus_read(True, True, mpp=MSTATUS_MPP_U) == 0x0088
     assert snap["mepc"] == 0x600
 
     # Reset has priority over all requests and only resets clocked state;
@@ -839,6 +898,126 @@ async def request_priority_and_reset_override(dut):
     for address in ALL_CSRS:
         assert snap[CSR_NAMES[address]] == CSR_RESETS[address]
     assert snap["mepc"] == 0 and snap["mcause"] == 0 and snap["mtval"] == 0
+
+
+@cocotb.test()
+async def pmp_csr_reset_warl_lock_and_unlock(dut):
+    bench = CsrBench(dut)
+    await bench.reset()
+    # Reset values for the nine PMP CSRs.
+    for address in PMP_CSR_ADDRESSES:
+        value, illegal = await bench.query(CSRRS, address, rd=1, source=0)
+        assert (value, illegal) == (0, False), f"{CSR_NAMES[address]} reset"
+
+    # pmpaddr WARL: only physical address bits [31:2] (30 bits) are stored;
+    # upper bits are zero and read back as zero.
+    for index, address in enumerate(PMP_CSRS):
+        pattern = (0xFFFFFFFFFFFFFFFF ^ (index << 4)) & MASK64
+        await bench.commit(CSRRW, address, source=pattern)
+        value, illegal = await bench.query(CSRRS, address, rd=1, source=0)
+        assert (value, illegal) == (pattern & 0x3FFFFFFF, False)
+
+    # pmpcfg0 byte WARL: reserved bits [6:5] are zero; reserved R=0,W=1 is
+    # forced to R=0,W=0; otherwise L/A/X/W/R are kept.
+    raw_cfg = 0
+    raw_cfg |= 0x62 << 0    # reserved bits + R=0,W=1 -> 0x00
+    raw_cfg |= 0x17 << 8    # NA4 RXW -> 0x17
+    raw_cfg |= 0x9D << 16   # L=1 NAPOT RX -> 0x9D (locked)
+    raw_cfg |= 0x0B << 24   # TOR R+W (R=1) -> 0x0B
+    raw_cfg |= 0x1A << 32   # NAPOT W+X, R=0 -> W forced 0 -> 0x18
+    raw_cfg |= 0xFF << 40   # all ones -> L=1, reserved cleared, RXW -> 0x9F
+    raw_cfg |= 0x81 << 48   # L=1 OFF R=1 -> 0x81
+    raw_cfg |= 0x38 << 56   # reserved bits only -> 0x18 (A=3,X? actually 0x38 -> A=3 + reserved 0x20/0x30? let's compute) -> 0x18
+    await bench.commit(CSRRW, CSR_PMPCFG0, source=raw_cfg)
+    expected_cfg = (
+        0x00
+        | (0x17 << 8)
+        | (0x9D << 16)
+        | (0x0B << 24)
+        | (0x18 << 32)
+        | (0x9F << 40)
+        | (0x81 << 48)
+        | (0x18 << 56)
+    )
+    value, illegal = await bench.query(CSRRS, CSR_PMPCFG0, rd=1, source=0)
+    assert (value, illegal) == (expected_cfg, False), (
+        f"pmpcfg0 WARL read {value:#x} != {expected_cfg:#x}"
+    )
+
+    # Locked cfg bytes (entry 2 L=1, entry 5 L=1, entry 6 L=1) ignore writes;
+    # unlocked bytes are updated and normalized. New write tries to clear all
+    # lock bits and change every byte.
+    new_cfg = 0xFFFFFFFFFFFFFFFF
+    await bench.commit(CSRRW, CSR_PMPCFG0, source=new_cfg)
+    value, _ = await bench.query(CSRRS, CSR_PMPCFG0, rd=1, source=0)
+    assert (value >> 16) & 0xFF == 0x9D, "locked entry 2 cfg byte changed"
+    assert (value >> 40) & 0xFF == 0x9F, "locked entry 5 cfg byte changed"
+    assert (value >> 48) & 0xFF == 0x81, "locked entry 6 cfg byte changed"
+    # Unlocked bytes accept 0xFF with reserved bits cleared and RXW kept = 0x9F.
+    assert (value & 0xFF) == 0x9F
+    assert (value >> 8) & 0xFF == 0x9F
+    assert (value >> 24) & 0xFF == 0x9F
+    assert (value >> 32) & 0xFF == 0x9F
+    assert (value >> 56) & 0xFF == 0x9F
+
+    # Reset clears PMP configuration and all locks until reset/warm restart.
+    await bench.reset()
+    for address in PMP_CSR_ADDRESSES:
+        value, illegal = await bench.query(CSRRS, address, rd=1, source=0)
+        assert (value, illegal) == (0, False)
+
+    # pmpaddr lock by own L bit and by next entry's locked TOR mode.
+    await bench.commit(CSRRW, CSR_PMPADDR0, source=0x111)
+    await bench.commit(CSRRW, CSR_PMPADDR1, source=0x222)
+    await bench.commit(CSRRW, CSR_PMPADDR2, source=0x333)
+    # Entry 0 locked: pmpaddr0 frozen. Entry 1 TOR+L: pmpaddr0 also frozen
+    # (already) and pmpaddr1 frozen by its own L. Entry 2 TOR+L locks
+    # pmpaddr1 and pmpaddr2.
+    cfg = (
+        (0x80 | 0x0B) << 0       # entry 0 L=1 TOR R+W
+        | (0x80 | 0x08 | 0x08) << 8  # entry 1 L=1 TOR (bits A=1 -> 0x08)
+        | (0x80 | 0x18) << 16     # entry 2 L=1 NAPOT (not TOR)
+    )
+    await bench.commit(CSRRW, CSR_PMPCFG0, source=cfg)
+    for address, value in (
+        (CSR_PMPADDR0, 0xAAA),
+        (CSR_PMPADDR1, 0xBBB),
+        (CSR_PMPADDR2, 0xCCC),
+    ):
+        await bench.commit(CSRRW, address, source=value)
+        read, _ = await bench.query(CSRRS, address, rd=1, source=0)
+        expected = {
+            CSR_PMPADDR0: 0x111,
+            CSR_PMPADDR1: 0x222,
+            CSR_PMPADDR2: 0x333,
+        }[address]
+        assert read == expected, f"{CSR_NAMES[address]} lock failed: {read:#x}"
+
+    # Separate reset: entry 1 locked TOR must lock pmpaddr0 even when entry 0
+    # itself is unlocked; entry 1 locked NA4 must not lock pmpaddr0.
+    await bench.reset()
+    await bench.commit(CSRRW, CSR_PMPADDR0, source=0x123)
+    await bench.commit(CSRRW, CSR_PMPADDR1, source=0x456)
+    cfg_tor = ((0x00) << 0) | ((0x80 | 0x08) << 8)  # cfg0 OFF unlocked, cfg1 L=1 TOR
+    await bench.commit(CSRRW, CSR_PMPCFG0, source=cfg_tor)
+    await bench.commit(CSRRW, CSR_PMPADDR0, source=0x777)
+    read0, _ = await bench.query(CSRRS, CSR_PMPADDR0, rd=1, source=0)
+    assert read0 == 0x123, "entry 1 locked TOR must lock pmpaddr0 (i-1)"
+    await bench.commit(CSRRW, CSR_PMPADDR1, source=0x888)
+    read1, _ = await bench.query(CSRRS, CSR_PMPADDR1, rd=1, source=0)
+    assert read1 == 0x456, "locked entry 1 must lock pmpaddr1"
+
+    await bench.reset()
+    await bench.commit(CSRRW, CSR_PMPADDR0, source=0x123)
+    await bench.commit(CSRRW, CSR_PMPADDR1, source=0x456)
+    cfg_na4 = ((0x00) << 0) | ((0x80 | 0x10) << 8)  # entry 1 L=1 NA4
+    await bench.commit(CSRRW, CSR_PMPCFG0, source=cfg_na4)
+    await bench.commit(CSRRW, CSR_PMPADDR0, source=0x777)
+    read0, _ = await bench.query(CSRRS, CSR_PMPADDR0, rd=1, source=0)
+    assert read0 == 0x777, "locked NA4 entry 1 must not lock pmpaddr0"
+    await bench.commit(CSRRW, CSR_PMPADDR1, source=0x888)
+    read1, _ = await bench.query(CSRRS, CSR_PMPADDR1, rd=1, source=0)
+    assert read1 == 0x456, "locked entry 1 must still lock pmpaddr1"
 
 
 @cocotb.test()

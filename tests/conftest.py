@@ -88,6 +88,9 @@ def fake_repo(tmp_path: Path) -> Path:
         "test_ingrid_core_slot",
         "test_ingrid_boot_slice",
         "test_ingrid_boot_slice_zig_uart",
+        "test_ingrid_boot_slice_umode",
+        "test_ingrid_spade_umode_pmp",
+        "test_spade_pmp",
         "test_ingrid_uart_irq",
         "test_spade_clint",
         "test_ingrid_clint_irq",
@@ -103,9 +106,11 @@ def fake_repo(tmp_path: Path) -> Path:
         _touch(root / "sw" / "payload" / name)
     for name in ("uart-payload.zig", "link.ld"):
         _touch(root / "sw" / "uart-payload" / name)
+    for name in ("umode-payload.zig", "link.ld"):
+        _touch(root / "sw" / "umode-payload" / name)
     for name in (
         "firmware.zig", "arch.zig", "mmio.zig", "clint.zig", "mailbox.zig",
-        "uart.zig", "evidence.zig",
+        "uart.zig", "evidence.zig", "pmp.zig",
     ):
         _touch(root / "sw" / "zig" / name)
     _touch(root / "sw" / "tools" / "bin2hex.py", "#!/usr/bin/env python3\n")

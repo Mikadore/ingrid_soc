@@ -60,6 +60,7 @@ ALIAS_RV64_BRINGUP = "rv64-bringup"
 ALIAS_BOOTLOADER = "bootloader"
 ALIAS_PAYLOAD = "payload"
 ALIAS_UART_PAYLOAD = "uart-payload"
+ALIAS_UMODE_PAYLOAD = "umode-payload"
 ALIAS_HPS = "hps"
 ALIAS_TEST_HPS = "test-hps-rust"
 ALIAS_TEST_SMOKE_VERILATOR = "test-smoke-verilator"
@@ -349,6 +350,11 @@ def _firmware(
         project.uart_payload,
         ALIAS_UART_PAYLOAD,
         "Zig fabric-UART demo payload (ELF/dis/binary/map/audit)",
+    )
+    emit_image(
+        project.umode_payload,
+        ALIAS_UMODE_PAYLOAD,
+        "Zig U-mode + PMP smoke payload (ELF/dis/binary/map/audit)",
     )
     return edges, aliases, results
 

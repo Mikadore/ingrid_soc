@@ -2,7 +2,7 @@
 
 **Sources:** `src/avalon_mm.spade`, `src/memory_unit.spade`, `src/main.spade`, `src/common.spade`
 
-`ingrid_spade_memory` adapts the core's internal instruction-fetch and data-access ready/valid (`std::rv::Rv`) channels onto a single 64-bit, byte-addressed **Avalon-MM** master. The master signal bundle `AvalonMasterMM<DWIDTH, AWIDTH>` lives in the shared `src/avalon_mm.spade` module; the adapter instantiates it with a 64-bit data width and 32-bit address width. It serializes all bus traffic to one outstanding transaction at a time, steers little-endian byte lanes, extracts and extends sub-word loads, and detects natural-alignment faults locally without emitting a bus command.
+`ingrid_spade_memory` adapts the core's internal instruction-fetch and data-access ready/valid (`std::rv::Rv`) channels onto a single 64-bit, byte-addressed **Avalon-MM** master. PMP permission checks happen in the core before these channels accept a fetch/load/store request, so a PMP-denied access never reaches the adapter or drives `avm_read`/`avm_write`. The master signal bundle `AvalonMasterMM<DWIDTH, AWIDTH>` lives in the shared `src/avalon_mm.spade` module; the adapter instantiates it with a 64-bit data width and 32-bit address width. It serializes all bus traffic to one outstanding transaction at a time, steers little-endian byte lanes, extracts and extends sub-word loads, and detects natural-alignment faults locally without emitting a bus command.
 
 ## 0. Shared Avalon-MM Subset and Helpers (`src/avalon_mm.spade`)
 
@@ -96,16 +96,41 @@ For reads, `load_result` shifts `avm_readdata` right by `offset * 8`, truncates 
 
 ---
 
-## 3. Fault Detection Split (Out-of-Range vs. Misaligned)
+## 3. Fault Detection Split (PMP, Out-of-Range, and Misaligned)
 
-Memory faults are split cleanly across `src/main.spade` and `src/memory_unit.spade` so **no illegal or misaligned access ever asserts `avm_read` or `avm_write`**:
+Memory faults are split cleanly across `src/main.spade`, `src/pmp.spade`, and
+`src/memory_unit.spade` so **no PMP-denied, out-of-range, or misaligned access
+ever asserts `avm_read` or `avm_write`** and no slave side effect can occur:
 
 | Condition | Where Checked | Bus Command Emitted? | Resulting Core Trap |
 |---|---|---|---|
-| Effective data address `alu.result >> 32 != 0` | `src/main.spade` (`DataRequest`) | **No** — `data_req` stays `None`; adapter stays `Idle` | Cause `5` (Load access fault) or `7` (Store access fault), `mtval = alu.result` |
-| In-range data address violates natural alignment (or `MemoryOp::None`) | `src/memory_unit.spade` (`Issue`) | **No** — `avm_read = false`, `avm_write = false`; adapter enters `Respond` with `fault = true` | Core consumes local fault in `DataResponse` → Cause `4` (Load misaligned) or `6` (Store misaligned), `mtval = alu.result` |
+| PMP-denied fetch (full 4-byte span, current privilege) | `src/main.spade` (`FetchRequest`) + `src/pmp.spade` matcher | **No** — `fetch_allowed = false`; adapter stays `Idle` | Cause `1` (Instruction access fault), `mepc = pc`, `mtval = pc` |
+| PMP-denied load/store (full 1/2/4/8-byte span, current privilege) | `src/main.spade` (`Compute`) + `src/pmp.spade` matcher | **No** — never enters `DataRequest`; `avm_read = false`, `avm_write = false` | Cause `5` (Load access fault) or `7` (Store access fault), `mtval = alu.result` |
+| Effective data address `alu.result >> 32 != 0` (PMP-allowed) | `src/main.spade` (`DataRequest`) | **No** — `data_req` stays `None`; adapter stays `Idle` | Cause `5` (Load access fault) or `7` (Store access fault), `mtval = alu.result` |
+| In-range, PMP-allowed data address violates natural alignment (or `MemoryOp::None`) | `src/memory_unit.spade` (`Issue`) | **No** — `avm_read = false`, `avm_write = false`; adapter enters `Respond` with `fault = true` | Core consumes local fault in `DataResponse` → Cause `4` (Load misaligned) or `6` (Store misaligned), `mtval = alu.result` |
 | Fetch PC `pc >> 32 != 0` or `(pc & 3) != 0` | `src/main.spade` (`FetchRequest`) | **No** — `fetch_allowed = false` | Cause `0` (misaligned) or `1` (access fault), `mtval = pc` |
 | Defensive adapter fetch fault (`FetchResponse.fault`) | `src/memory_unit.spade` (`Issue`) → `FetchResponse` | **No** | Consumed in `FetchResponse` → Cause `1`, `mepc = pc`, `mtval = pc` |
+
+### PMP Gating Contract
+
+The core checks PMP in `FetchRequest` (fetch) and `Compute` (load/store) before
+the memory adapter receives a request. The matcher in `src/pmp.spade` supports
+`OFF`, `TOR`, `NA4`, and `NAPOT` with lowest-number-entry priority, M-mode
+default allow / U-mode default deny, unlocked M-mode bypass, locked-entry M/X/R/W
+enforcement, and full multi-byte span checks across 4-byte PMP granules. The
+pinned memory adapter itself remains privilege-agnostic; it simply never sees a
+PMP-denied request, so accepted Avalon commands are exactly the PMP-allowed
+transfers. PMP constrains only this core Avalon-MM master, not the HPS's
+separate Avalon-MM path into shared BRAM or HPS peripherals.
+
+Exception priority is deterministic: at a `FetchRequest` boundary an eligible
+interrupt beats fetch misalignment/PMP faults; `Compute` resolves `pc+4`
+sequential faults before a load/store PMP access fault; a PMP-denied load/store
+raises cause 5/7 with `mtval = address` before `DataRequest` even if also
+misaligned or out of range, whereas PMP-allowed out-of-range traps in
+`DataRequest` (5/7) and PMP-allowed misaligned in-range traps in `DataResponse`
+(4/6). Full detail is in [Machine/User CSR Unit, Exceptions, PMP, and
+Interrupts](./csr-and-traps.md).
 
 > [!WARNING]
 > **No Avalon bus-error detection:** `AvalonMasterMM` does not include an Avalon `response` (error/decode-error) input. Accessing an unmapped 32-bit physical address (for instance, an unmapped hole above `0x0002_02FF`) will not trap inside the core; behavior is governed by the Platform Designer interconnect.
