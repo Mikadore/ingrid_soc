@@ -3346,3 +3346,747 @@ mod bringup_restart {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Shared HAL: custom MmioBackend, deterministic WaitClock, and SimBackend IPC
+// ---------------------------------------------------------------------------
+
+mod hal_and_sim {
+    use std::io::{Read, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::Duration;
+
+    use super::TempDir;
+    use crate::backend::WaitClock;
+    use crate::config::BoundaryConfig;
+    use crate::error::{
+        AccessError, BackendError, GhrdError, HandoffWaitError, HpsError, MailboxError, UioError,
+        WaitError,
+    };
+    use crate::ghrd::{
+        BringupControl, CoreRestartOptions, GHRD_BRAM_ADDR, GHRD_BRAM_SIZE, GHRD_BRAM_UIO_NAME,
+    };
+    use crate::hps::{BramSelector, IngridHps};
+    use crate::mmio::{AccessLog, AccessWidth, Mmio, MmioBackend};
+    use crate::platform;
+    use crate::protocol::bram::Bram;
+    use crate::protocol::mailbox::{self, CoreResult, Mailbox, WaitMode, WaitStrategyUsed};
+    use crate::sim::{
+        RequestHeader, ResponseHeader, SimBackend, SimClient, SimClockConfig, SimOpcode, SimSpace,
+        SimStatus, REQUEST_HEADER_LEN, RESPONSE_HEADER_LEN, SIM_MAGIC, SIM_PROTOCOL_VERSION,
+    };
+
+    #[derive(Debug)]
+    struct VecMmioBackend {
+        bytes: Mutex<Vec<u8>>,
+        fail_next: AtomicBool,
+    }
+
+    impl VecMmioBackend {
+        fn new(len: usize) -> Self {
+            Self {
+                bytes: Mutex::new(vec![0u8; len]),
+                fail_next: AtomicBool::new(false),
+            }
+        }
+
+        fn check_fault(&self) -> Result<(), AccessError> {
+            if self.fail_next.swap(false, Ordering::SeqCst) {
+                return Err(AccessError::Transport("injected transport fault".to_string()));
+            }
+            Ok(())
+        }
+    }
+
+    impl MmioBackend for VecMmioBackend {
+        fn len(&self) -> usize {
+            self.bytes.lock().unwrap().len()
+        }
+
+        fn read8(&self, offset: usize) -> Result<u8, AccessError> {
+            self.check_fault()?;
+            Ok(self.bytes.lock().unwrap()[offset])
+        }
+
+        fn read16(&self, offset: usize) -> Result<u16, AccessError> {
+            self.check_fault()?;
+            let guard = self.bytes.lock().unwrap();
+            Ok(u16::from_le_bytes([guard[offset], guard[offset + 1]]))
+        }
+
+        fn read32(&self, offset: usize) -> Result<u32, AccessError> {
+            self.check_fault()?;
+            let guard = self.bytes.lock().unwrap();
+            Ok(u32::from_le_bytes([
+                guard[offset],
+                guard[offset + 1],
+                guard[offset + 2],
+                guard[offset + 3],
+            ]))
+        }
+
+        fn write8(&self, offset: usize, value: u8) -> Result<(), AccessError> {
+            self.check_fault()?;
+            self.bytes.lock().unwrap()[offset] = value;
+            Ok(())
+        }
+
+        fn write16(&self, offset: usize, value: u16) -> Result<(), AccessError> {
+            self.check_fault()?;
+            let mut guard = self.bytes.lock().unwrap();
+            guard[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+            Ok(())
+        }
+
+        fn write32(&self, offset: usize, value: u32) -> Result<(), AccessError> {
+            self.check_fault()?;
+            let mut guard = self.bytes.lock().unwrap();
+            guard[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            Ok(())
+        }
+    }
+
+    #[derive(Debug)]
+    struct FakeClock {
+        now_ns: AtomicU64,
+        poll_step_ns: u64,
+        scale_div: u64,
+        poll_sleeps: AtomicU64,
+    }
+
+    impl FakeClock {
+        fn new(poll_step_ns: u64, scale_div: u64) -> Self {
+            Self {
+                now_ns: AtomicU64::new(0),
+                poll_step_ns,
+                scale_div,
+                poll_sleeps: AtomicU64::new(0),
+            }
+        }
+    }
+
+    impl WaitClock for FakeClock {
+        fn now_ns(&self) -> u64 {
+            self.now_ns.load(Ordering::SeqCst)
+        }
+
+        fn scale_timeout_ns(&self, timeout: Duration) -> u64 {
+            if timeout.is_zero() {
+                return 0;
+            }
+            let div = u128::from(self.scale_div.max(1));
+            (timeout.as_nanos() / div).max(1).min(u64::MAX as u128) as u64
+        }
+
+        fn sleep_poll(&self, _interval: Duration) {
+            self.poll_sleeps.fetch_add(1, Ordering::SeqCst);
+            self.now_ns.fetch_add(self.poll_step_ns, Ordering::SeqCst);
+        }
+
+        fn sleep_evidence(&self, _interval: Duration) {
+            self.now_ns.fetch_add(100_000, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn custom_mmio_backend_enforces_bounds_alignment_two_32bit_split_and_faults() {
+        let backend = Arc::new(VecMmioBackend::new(32));
+        let log = AccessLog::new();
+        let mmio = Mmio::from_backend(Arc::clone(&backend) as Arc<dyn MmioBackend + Send + Sync>)
+            .with_access_log(log.clone());
+
+        assert_eq!(mmio.len(), 32);
+        assert!(!mmio.is_empty());
+
+        // Bounds and alignment checks happen in the shared Mmio frontend.
+        assert_eq!(mmio.read32(29), Err(AccessError::AccessOutOfBounds));
+        assert_eq!(mmio.write32(2, 0), Err(AccessError::AccessMisaligned));
+        assert_eq!(mmio.read16(1), Err(AccessError::AccessMisaligned));
+        assert_eq!(mmio.read64(2), Err(AccessError::AccessMisaligned));
+        assert_eq!(mmio.write64(28, 0), Err(AccessError::AccessOutOfBounds));
+
+        // 8/16/32/64-bit roundtrip.
+        mmio.write8(1, 0x5A).unwrap();
+        mmio.write16(2, 0xBEEF).unwrap();
+        mmio.write32(4, 0x1234_5678).unwrap();
+        mmio.write64(8, 0xFEDC_BA98_7654_3210).unwrap();
+
+        assert_eq!(mmio.read8(1).unwrap(), 0x5A);
+        assert_eq!(mmio.read16(2).unwrap(), 0xBEEF);
+        assert_eq!(mmio.read32(4).unwrap(), 0x1234_5678);
+        assert_eq!(mmio.read64(8).unwrap(), 0xFEDC_BA98_7654_3210);
+
+        // Verify write64 issued two ordered 32-bit writes: low at 8, high at 12.
+        let events = log.events();
+        let write64_events: Vec<_> = events
+            .iter()
+            .filter(|e| e.write && (e.offset == 8 || e.offset == 12))
+            .collect();
+        assert_eq!(write64_events.len(), 2);
+        assert_eq!(write64_events[0].offset, 8);
+        assert_eq!(write64_events[0].width, 4);
+        assert_eq!(write64_events[0].value, 0x7654_3210);
+        assert_eq!(write64_events[1].offset, 12);
+        assert_eq!(write64_events[1].width, 4);
+        assert_eq!(write64_events[1].value, 0xFEDC_BA98);
+
+        // Backend transport errors propagate cleanly without panicking.
+        backend.fail_next.store(true, Ordering::SeqCst);
+        assert!(matches!(mmio.read32(0), Err(AccessError::Transport(_))));
+    }
+
+    #[test]
+    fn deterministic_wait_clock_drives_bram_mailbox_and_bringup_timeouts_without_sleeping() {
+        // 10_000 ns poll step, 50x timeout scaling: 1 ms timeout => 20_000 ns => 2 poll sleeps.
+        let clock = Arc::new(FakeClock::new(10_000, 50));
+
+        // Bram::wait_handoff expires purely via FakeClock.
+        let bram_mmio = Mmio::from_backend(Arc::new(VecMmioBackend::new(platform::RAM_SIZE as usize)));
+        let bram = Bram::from_mmio_with_clock(bram_mmio, Arc::clone(&clock) as Arc<dyn WaitClock>);
+        assert!(matches!(
+            bram.wait_handoff(1, 1),
+            Err(HandoffWaitError::Timeout)
+        ));
+        assert_eq!(clock.poll_sleeps.load(Ordering::SeqCst), 2);
+        assert_eq!(clock.now_ns.load(Ordering::SeqCst), 20_000);
+
+        // Mailbox::wait_result expires purely via FakeClock.
+        let mbox_mmio =
+            Mmio::from_backend(Arc::new(VecMmioBackend::new(platform::MAILBOX_CORE_SPAN as usize)));
+        let mbox =
+            Mailbox::from_mmio_with_clock(mbox_mmio, Arc::clone(&clock) as Arc<dyn WaitClock>);
+        assert!(matches!(mbox.wait_result(1, 1), Err(WaitError::Timeout)));
+        assert_eq!(clock.poll_sleeps.load(Ordering::SeqCst), 4);
+        assert_eq!(clock.now_ns.load(Ordering::SeqCst), 40_000);
+
+        // BringupControl::core_restart poll timeout expires via FakeClock.
+        let bringup_mmio = Mmio::from_backend(Arc::new(VecMmioBackend::new(
+            platform::BRINGUP_HPS_SPAN as usize,
+        )));
+        bringup_mmio
+            .write32(
+                platform::BRINGUP_STATUS as usize,
+                platform::BRINGUP_STATUS_RESTART_CAPABLE_MASK,
+            )
+            .unwrap();
+        let ctrl =
+            BringupControl::with_clock(bringup_mmio, Arc::clone(&clock) as Arc<dyn WaitClock>);
+        assert!(matches!(
+            ctrl.core_restart(&CoreRestartOptions {
+                auto_resume: true,
+                hw_timeout_cycles: None,
+                poll_timeout_ms: 1,
+            }),
+            Err(GhrdError::RestartPollTimeout { .. })
+        ));
+        assert_eq!(clock.poll_sleeps.load(Ordering::SeqCst), 6);
+    }
+
+    #[test]
+    fn sim_ipc_headers_encode_and_decode_exact_little_endian_wire_format() {
+        let mut req = RequestHeader::new(SimOpcode::Write);
+        req.space = SimSpace::Bringup as u32;
+        req.width_or_len = 4;
+        req.arg0 = 0x18;
+        req.arg1 = 0xDEAD_BEEF_CAFE_BABE;
+        let bytes = req.encode();
+        assert_eq!(bytes.len(), REQUEST_HEADER_LEN);
+        assert_eq!(&bytes[0..4], &SIM_MAGIC.to_le_bytes());
+        assert_eq!(&bytes[4..6], &SIM_PROTOCOL_VERSION.to_le_bytes());
+        assert_eq!(&bytes[6..8], &(SimOpcode::Write as u16).to_le_bytes());
+        assert_eq!(&bytes[8..12], &2u32.to_le_bytes());
+        assert_eq!(&bytes[12..16], &4u32.to_le_bytes());
+        assert_eq!(&bytes[16..24], &0x18u64.to_le_bytes());
+        assert_eq!(&bytes[24..32], &0xDEAD_BEEF_CAFE_BABEu64.to_le_bytes());
+        assert_eq!(RequestHeader::decode(&bytes), req);
+
+        let resp = ResponseHeader::ok(0x1234_5678_9ABC_DEF0, 1, 8);
+        let rbytes = resp.encode();
+        assert_eq!(rbytes.len(), RESPONSE_HEADER_LEN);
+        assert_eq!(&rbytes[0..4], &SIM_MAGIC.to_le_bytes());
+        assert_eq!(&rbytes[4..6], &(SimStatus::Ok as u16).to_le_bytes());
+        assert_eq!(&rbytes[6..8], &0u16.to_le_bytes());
+        assert_eq!(&rbytes[8..12], &8u32.to_le_bytes());
+        assert_eq!(&rbytes[12..16], &1u32.to_le_bytes());
+        assert_eq!(&rbytes[16..24], &0x1234_5678_9ABC_DEF0u64.to_le_bytes());
+        assert_eq!(ResponseHeader::decode(&rbytes), resp);
+    }
+
+    struct MockSimState {
+        bram: Vec<u8>,
+        mbox: Vec<u8>,
+        bringup: Vec<u8>,
+        time_ns: u64,
+        irq_available: bool,
+        irq_enabled: bool,
+        irq_count: u32,
+        uart_tx: Vec<u8>,
+        uart_rx: Vec<u8>,
+        regs: [u64; 32],
+        reset_count: u32,
+    }
+
+    impl MockSimState {
+        fn new() -> Self {
+            let mut mbox = vec![0u8; platform::MAILBOX_CORE_SPAN as usize];
+            mbox[platform::MBOX_ID as usize..platform::MBOX_ID as usize + 8]
+                .copy_from_slice(&platform::MBOX_ID_VALUE.to_le_bytes());
+            mbox[platform::MBOX_CAPS as usize..platform::MBOX_CAPS as usize + 8]
+                .copy_from_slice(&platform::MBOX_CAPS_VALUE.to_le_bytes());
+
+            let mut bringup = vec![0u8; platform::BRINGUP_HPS_SPAN as usize];
+            let status_init = platform::BRINGUP_STATUS_RESTART_CAPABLE_MASK
+                | platform::BRINGUP_STATUS_CORE_HELD_MASK;
+            bringup[platform::BRINGUP_STATUS as usize..platform::BRINGUP_STATUS as usize + 4]
+                .copy_from_slice(&status_init.to_le_bytes());
+            bringup[platform::BRINGUP_RESTART_TIMEOUT as usize
+                ..platform::BRINGUP_RESTART_TIMEOUT as usize + 4]
+                .copy_from_slice(&platform::BRINGUP_DEFAULT_TIMEOUT_CYCLES.to_le_bytes());
+
+            let mut regs = [0u64; 32];
+            regs[10] = 0x4000;
+
+            Self {
+                bram: vec![0u8; platform::RAM_SIZE as usize],
+                mbox,
+                bringup,
+                time_ns: 100,
+                irq_available: true,
+                irq_enabled: false,
+                irq_count: 0,
+                uart_tx: b"INGRID\r\n".to_vec(),
+                uart_rx: Vec::new(),
+                regs,
+                reset_count: 0,
+            }
+        }
+
+        fn mem_mut(&mut self, space: u32) -> Option<&mut [u8]> {
+            match SimSpace::from_u32(space)? {
+                SimSpace::Bram => Some(&mut self.bram),
+                SimSpace::Mbox => Some(&mut self.mbox),
+                SimSpace::Bringup => Some(&mut self.bringup),
+            }
+        }
+
+        fn handle(&mut self, req: RequestHeader, payload: &[u8]) -> (ResponseHeader, Vec<u8>, bool) {
+            let Some(op) = SimOpcode::from_u16(req.opcode) else {
+                return (ResponseHeader::error(SimStatus::InvalidArg), Vec::new(), false);
+            };
+            match op {
+                SimOpcode::Ping => (
+                    ResponseHeader::ok(self.time_ns, u32::from(self.irq_available), 0),
+                    Vec::new(),
+                    false,
+                ),
+                SimOpcode::Read => {
+                    let width = req.width_or_len as usize;
+                    let off = req.arg0 as usize;
+                    if !matches!(width, 1 | 2 | 4) || off % width != 0 {
+                        return (ResponseHeader::error(SimStatus::InvalidArg), Vec::new(), false);
+                    }
+                    let Some(mem) = self.mem_mut(req.space) else {
+                        return (ResponseHeader::error(SimStatus::InvalidArg), Vec::new(), false);
+                    };
+                    if off + width > mem.len() {
+                        return (ResponseHeader::error(SimStatus::OutOfBounds), Vec::new(), false);
+                    }
+                    let mut val = 0u64;
+                    for i in 0..width {
+                        val |= u64::from(mem[off + i]) << (8 * i);
+                    }
+                    self.time_ns += 20;
+                    (ResponseHeader::ok(val, 0, 0), Vec::new(), false)
+                }
+                SimOpcode::Write => {
+                    let width = req.width_or_len as usize;
+                    let off = req.arg0 as usize;
+                    if !matches!(width, 1 | 2 | 4) || off % width != 0 {
+                        return (ResponseHeader::error(SimStatus::InvalidArg), Vec::new(), false);
+                    }
+                    let Some(mem) = self.mem_mut(req.space) else {
+                        return (ResponseHeader::error(SimStatus::InvalidArg), Vec::new(), false);
+                    };
+                    if off + width > mem.len() {
+                        return (ResponseHeader::error(SimStatus::OutOfBounds), Vec::new(), false);
+                    }
+                    for i in 0..width {
+                        mem[off + i] = ((req.arg1 >> (8 * i)) & 0xFF) as u8;
+                    }
+                    // Minimal behavioral hooks for mock bringup & mailbox.
+                    if req.space == SimSpace::Bringup as u32
+                        && off == platform::BRINGUP_CONTROL as usize
+                        && (req.arg1 & 1) != 0
+                    {
+                        let status = platform::BRINGUP_STATUS_CORE_RELEASED_MASK
+                            | platform::BRINGUP_STATUS_RESTART_CAPABLE_MASK;
+                        self.bringup[4..8].copy_from_slice(&status.to_le_bytes());
+                        let ready = 1u64 << platform::MBOX_CORE_STATUS_READY_BIT;
+                        self.mbox[platform::MBOX_CORE_STATUS as usize
+                            ..platform::MBOX_CORE_STATUS as usize + 8]
+                            .copy_from_slice(&ready.to_le_bytes());
+                    }
+                    if req.space == SimSpace::Mbox as u32
+                        && off == platform::MBOX_DOORBELL as usize
+                        && (req.arg1 & 1) != 0
+                    {
+                        // Simulate accepted response + level IRQ immediately on next wait.
+                        let req_meta = u64::from_le_bytes(
+                            self.mbox[platform::MBOX_REQ_META as usize
+                                ..platform::MBOX_REQ_META as usize + 8]
+                                .try_into()
+                                .unwrap(),
+                        );
+                        let seq = req_meta >> platform::MBOX_REQ_META_SEQ_SHIFT;
+                        let accepted = (1u64 << platform::MBOX_CORE_STATUS_READY_BIT)
+                            | (platform::MBOX_RESULT_ACCEPTED
+                                << platform::MBOX_CORE_STATUS_RESULT_SHIFT)
+                            | (seq << platform::MBOX_CORE_STATUS_SEQ_SHIFT);
+                        self.mbox[platform::MBOX_CORE_STATUS as usize
+                            ..platform::MBOX_CORE_STATUS as usize + 8]
+                            .copy_from_slice(&accepted.to_le_bytes());
+                        let db_off = platform::MBOX_DOORBELL_COUNT as usize;
+                        let prev = u64::from_le_bytes(
+                            self.mbox[db_off..db_off + 8].try_into().unwrap(),
+                        );
+                        self.mbox[db_off..db_off + 8].copy_from_slice(&(prev + 1).to_le_bytes());
+                        if self.irq_available {
+                            self.irq_count += 1;
+                        }
+                    }
+                    if req.space == SimSpace::Mbox as u32
+                        && off == platform::MBOX_HPS_NOTIFY as usize
+                        && (req.arg1 & 1) != 0
+                    {
+                        self.mbox[off] &= !1;
+                    }
+                    self.time_ns += 20;
+                    (ResponseHeader::ok(0, 0, 0), Vec::new(), false)
+                }
+                SimOpcode::StepNs => {
+                    self.time_ns = self.time_ns.saturating_add(req.arg0);
+                    (ResponseHeader::ok(self.time_ns, 0, 0), Vec::new(), false)
+                }
+                SimOpcode::GetTimeNs => {
+                    (ResponseHeader::ok(self.time_ns, 0, 0), Vec::new(), false)
+                }
+                SimOpcode::IrqOpen | SimOpcode::IrqInfo => (
+                    ResponseHeader::ok(
+                        u64::from(self.irq_count),
+                        u32::from(self.irq_available),
+                        0,
+                    ),
+                    Vec::new(),
+                    false,
+                ),
+                SimOpcode::IrqSetEnable => {
+                    if !self.irq_available {
+                        return (
+                            ResponseHeader::error(SimStatus::IrqNotAvailable),
+                            Vec::new(),
+                            false,
+                        );
+                    }
+                    self.irq_enabled = req.space != 0;
+                    (ResponseHeader::ok(0, 0, 0), Vec::new(), false)
+                }
+                SimOpcode::IrqWait => {
+                    if !self.irq_available {
+                        return (
+                            ResponseHeader::error(SimStatus::IrqNotAvailable),
+                            Vec::new(),
+                            false,
+                        );
+                    }
+                    let last_seen = req.arg0 as u32;
+                    if self.irq_count != last_seen {
+                        self.irq_enabled = false;
+                        (
+                            ResponseHeader::ok(u64::from(self.irq_count), 0, 0),
+                            Vec::new(),
+                            false,
+                        )
+                    } else {
+                        let step = req.arg1.min(100_000);
+                        self.time_ns = self.time_ns.saturating_add(step);
+                        (ResponseHeader::error(SimStatus::IrqTimeout), Vec::new(), false)
+                    }
+                }
+                SimOpcode::SetIrqAvailable => {
+                    self.irq_available = req.space != 0;
+                    (ResponseHeader::ok(0, 0, 0), Vec::new(), false)
+                }
+                SimOpcode::Reset => {
+                    self.reset_count += 1;
+                    (ResponseHeader::ok(0, 0, 0), Vec::new(), false)
+                }
+                SimOpcode::LoadBram => {
+                    let off = req.arg0 as usize;
+                    if off + payload.len() > self.bram.len() {
+                        return (ResponseHeader::error(SimStatus::OutOfBounds), Vec::new(), false);
+                    }
+                    self.bram[off..off + payload.len()].copy_from_slice(payload);
+                    (ResponseHeader::ok(0, 0, 0), Vec::new(), false)
+                }
+                SimOpcode::UartTakeTx => {
+                    let max = req.width_or_len as usize;
+                    let take = if max == 0 || max >= self.uart_tx.len() {
+                        std::mem::take(&mut self.uart_tx)
+                    } else {
+                        self.uart_tx.drain(..max).collect()
+                    };
+                    (
+                        ResponseHeader::ok(0, 0, take.len() as u32),
+                        take,
+                        false,
+                    )
+                }
+                SimOpcode::UartPushRx => {
+                    self.uart_rx.extend_from_slice(payload);
+                    (ResponseHeader::ok(0, 0, 0), Vec::new(), false)
+                }
+                SimOpcode::DbgReadReg => {
+                    if req.space >= 32 {
+                        return (ResponseHeader::error(SimStatus::OutOfBounds), Vec::new(), false);
+                    }
+                    (
+                        ResponseHeader::ok(self.regs[req.space as usize], 0, 0),
+                        Vec::new(),
+                        false,
+                    )
+                }
+                SimOpcode::Shutdown => (ResponseHeader::ok(0, 0, 0), Vec::new(), true),
+            }
+        }
+    }
+
+    fn serve_connection(mut stream: UnixStream, state: &Arc<Mutex<MockSimState>>) -> bool {
+        loop {
+            let mut hbuf = [0u8; REQUEST_HEADER_LEN];
+            if stream.read_exact(&mut hbuf).is_err() {
+                return false;
+            }
+            let req = RequestHeader::decode(&hbuf);
+            assert_eq!(req.magic, SIM_MAGIC);
+            assert_eq!(req.version, SIM_PROTOCOL_VERSION);
+            let mut payload = Vec::new();
+            if matches!(
+                SimOpcode::from_u16(req.opcode),
+                Some(SimOpcode::LoadBram | SimOpcode::UartPushRx)
+            ) && req.width_or_len > 0
+            {
+                payload.resize(req.width_or_len as usize, 0);
+                stream.read_exact(&mut payload).unwrap();
+            }
+            let (resp, out, shutdown) = state.lock().unwrap().handle(req, &payload);
+            stream.write_all(&resp.encode()).unwrap();
+            if !out.is_empty() {
+                stream.write_all(&out).unwrap();
+            }
+            stream.flush().unwrap();
+            if shutdown {
+                return true;
+            }
+        }
+    }
+
+    #[test]
+    fn sim_backend_socket_roundtrip_covers_hal_irq_control_and_hw_boundaries() {
+        let dir = TempDir::new("sim-mock-sock");
+        let sock_path = dir.path().join("sim.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let state = Arc::new(Mutex::new(MockSimState::new()));
+        let state_srv = Arc::clone(&state);
+
+        let server = thread::spawn(move || {
+            for incoming in listener.incoming() {
+                let stream = incoming.unwrap();
+                if serve_connection(stream, &state_srv) {
+                    break;
+                }
+            }
+        });
+
+        let sim = Arc::new(SimBackend::connect(&sock_path).unwrap());
+        let ctrl = sim.control();
+        let hps = IngridHps::with_sim_backend(Arc::clone(&sim));
+        assert_eq!(hps.backend_name(), "verilator-sim");
+
+        // UIO discovery & planning.
+        let devs = hps.uio_devices().unwrap();
+        assert_eq!(devs.len(), 2);
+        assert_eq!(devs[0].name, GHRD_BRAM_UIO_NAME);
+        assert_eq!(devs[1].name, mailbox::DEVICE_NAME);
+        let bram_plan = hps.plan_uio(GHRD_BRAM_UIO_NAME, 0).unwrap();
+        assert_eq!(bram_plan.plan.physical_start, GHRD_BRAM_ADDR);
+        assert_eq!(bram_plan.plan.mappable_length, GHRD_BRAM_SIZE);
+        let mbox_plan = hps.plan_uio(mailbox::DEVICE_NAME, 0).unwrap();
+        assert_eq!(mbox_plan.plan.physical_start, platform::MAILBOX_HPS_PHYS_BASE);
+        assert_eq!(mbox_plan.plan.mappable_length, platform::MAILBOX_CORE_SPAN);
+
+        // Window & unknown device rejections match Linux semantics.
+        assert!(matches!(
+            hps.open_bram(&BramSelector {
+                device: "missing".to_string(),
+                map_index: 0,
+            }),
+            Err(HpsError::Uio(UioError::DeviceNotFound))
+        ));
+        assert!(matches!(
+            hps.open_bram(&BramSelector {
+                device: GHRD_BRAM_UIO_NAME.to_string(),
+                map_index: 1,
+            }),
+            Err(HpsError::Uio(UioError::MapNotFound))
+        ));
+        assert!(matches!(
+            hps.open_bram(&BramSelector {
+                device: mailbox::DEVICE_NAME.to_string(),
+                map_index: 0,
+            }),
+            Err(HpsError::Uio(UioError::GhrdBramRangeMismatch))
+        ));
+        assert!(matches!(
+            hps.open_mailbox(GHRD_BRAM_UIO_NAME),
+            Err(HpsError::Mailbox(MailboxError::MapWindowMismatch))
+        ));
+
+        // BRAM 8/16/32/64-bit read/write over IPC.
+        let sel = BramSelector::default();
+        hps.bram_write(&sel, 0x8000, AccessWidth::W8, 0xAB).unwrap();
+        hps.bram_write(&sel, 0x8002, AccessWidth::W16, 0xCDEF)
+            .unwrap();
+        hps.bram_write(&sel, 0x8004, AccessWidth::W32, 0x1122_3344)
+            .unwrap();
+        hps.bram_write(&sel, 0x8008, AccessWidth::W64, 0x0123_4567_89AB_CDEF)
+            .unwrap();
+        assert_eq!(
+            hps.bram_read(&sel, 0x8008, AccessWidth::W64, 1).unwrap()[0].value,
+            0x0123_4567_89AB_CDEF
+        );
+
+        // Bringup release + mailbox status + IRQ info/timeout/UIO_IRQ_NONE.
+        let st_before = hps.core_restart_status().unwrap();
+        assert!(!st_before.released && st_before.restart_capable);
+        let released = hps.core_release().unwrap();
+        assert!(released.requested && released.released);
+        let mbox_st = hps.mbox_status(mailbox::DEVICE_NAME).unwrap();
+        assert!(mbox_st.core.ready);
+
+        // ghrd-bram has no IRQ; ingrid-mbox does.
+        let bram_irq_info = hps.uio_irq_info(GHRD_BRAM_UIO_NAME).unwrap();
+        assert_eq!(bram_irq_info.irq_declared, Some(false));
+        assert!(matches!(
+            hps.uio_irq_enable(GHRD_BRAM_UIO_NAME),
+            Err(HpsError::Uio(UioError::IrqNotAvailable))
+        ));
+        let mbox_irq_info = hps.uio_irq_info(mailbox::DEVICE_NAME).unwrap();
+        assert_eq!(mbox_irq_info.irq_declared, Some(true));
+        assert!(matches!(
+            hps.uio_irq_wait(mailbox::DEVICE_NAME, Some(Duration::from_millis(10)), true),
+            Err(HpsError::Uio(UioError::IrqTimeout))
+        ));
+
+        // Boot execute over mock IPC with WaitMode::Irq, then toggle UIO_IRQ_NONE.
+        let mbox = hps.open_mailbox(mailbox::DEVICE_NAME).unwrap();
+        let bram = hps.open_bram(&sel).unwrap();
+        let irq = hps.open_uio_irq(mailbox::DEVICE_NAME).unwrap();
+        let (boot_st, strategy) = crate::protocol::boot::execute_with_mode(
+            &mbox,
+            &bram,
+            &[0x13, 0x00, 0x00, 0x00],
+            &crate::BootOptions {
+                seq: 1,
+                ..Default::default()
+            },
+            WaitMode::Irq,
+            Some(&*irq),
+        )
+        .unwrap();
+        assert_eq!(boot_st.result, CoreResult::Accepted);
+        assert_eq!(strategy, WaitStrategyUsed::Irq);
+
+        ctrl.set_irq_available(false).unwrap();
+        assert_eq!(
+            hps.uio_irq_info(mailbox::DEVICE_NAME).unwrap().irq_declared,
+            Some(false)
+        );
+        assert!(matches!(
+            hps.uio_irq_enable(mailbox::DEVICE_NAME),
+            Err(HpsError::Uio(UioError::IrqNotAvailable))
+        ));
+        ctrl.set_irq_available(true).unwrap();
+
+        // SimControl operations (UART, LOAD_BRAM, DBG_READ_REG, STEP_NS, RESET).
+        ctrl.load_bram(0x8100, &[1, 2, 3, 4]).unwrap();
+        assert_eq!(
+            hps.bram_read(&sel, 0x8100, AccessWidth::W32, 1).unwrap()[0].value,
+            0x0403_0201
+        );
+        assert_eq!(ctrl.uart_take_tx(6).unwrap(), b"INGRID");
+        assert_eq!(ctrl.uart_take_tx(0).unwrap(), b"\r\n");
+        ctrl.uart_push_rx(b"hi").unwrap();
+        assert_eq!(state.lock().unwrap().uart_rx, b"hi");
+        assert_eq!(ctrl.dbg_read_reg(10).unwrap(), 0x4000);
+        let t0 = ctrl.time_ns().unwrap();
+        let t1 = ctrl.step_ns(500).unwrap();
+        assert_eq!(t1, t0 + 500);
+        ctrl.reset(true).unwrap();
+        assert_eq!(state.lock().unwrap().reset_count, 1);
+
+        // Hard DE10-Nano HPS/Linux operations MUST explicitly fail with HardwareRequired.
+        assert!(matches!(
+            hps.ghrd_status(),
+            Err(HpsError::Backend(BackendError::HardwareRequired { .. }))
+        ));
+        assert!(matches!(
+            hps.ghrd_sysid(),
+            Err(HpsError::Backend(BackendError::HardwareRequired { .. }))
+        ));
+        assert!(matches!(
+            hps.enable_bridge(),
+            Err(HpsError::Backend(BackendError::HardwareRequired { .. }))
+        ));
+        assert!(matches!(
+            hps.led_get(),
+            Err(HpsError::Backend(BackendError::HardwareRequired { .. }))
+        ));
+        assert!(matches!(
+            hps.led_set(1),
+            Err(HpsError::Backend(BackendError::HardwareRequired { .. }))
+        ));
+        assert!(matches!(
+            hps.fpga_managers(),
+            Err(HpsError::Backend(BackendError::HardwareRequired { .. }))
+        ));
+        assert!(matches!(
+            hps.overlay_endpoint_available(),
+            Err(HpsError::Backend(BackendError::HardwareRequired { .. }))
+        ));
+
+        // Verify BoundaryConfig::resolve_sim_socket precedence.
+        assert_eq!(
+            BoundaryConfig::resolve_sim_socket(Some("/tmp/cli.sock")).as_deref(),
+            Some("/tmp/cli.sock")
+        );
+        assert_eq!(BoundaryConfig::resolve_sim_socket(Some("   ")), None);
+
+        // Clean shutdown stops the server thread.
+        ctrl.shutdown().unwrap();
+        server.join().unwrap();
+
+        // Also check SimClockConfig scaling defaults.
+        let cfg = SimClockConfig::default();
+        assert_eq!(cfg.poll_step_ns, 10_000);
+        assert_eq!(cfg.evidence_step_ns, 100_000);
+        assert_eq!(cfg.timeout_scale_div, 50);
+        let (a, _b) = UnixStream::pair().unwrap();
+        let clock = crate::sim::SimWaitClock::new(SimClient::from_stream(a, "pair"), cfg);
+        assert_eq!(clock.scale_timeout_ns(Duration::ZERO), 0);
+        assert_eq!(clock.scale_timeout_ns(Duration::from_millis(2000)), 40_000_000);
+        assert_eq!(clock.scale_timeout_ns(Duration::from_nanos(1)), 1);
+    }
+}

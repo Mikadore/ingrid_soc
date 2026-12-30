@@ -28,6 +28,20 @@ pub trait IrqWaiter {
     fn wait_irq(&self, timeout: Option<Duration>) -> Result<u32, UioError>;
 }
 
+impl IrqWaiter for Box<dyn IrqWaiter> {
+    fn enable_irq(&self) -> Result<(), UioError> {
+        (**self).enable_irq()
+    }
+
+    fn disable_irq(&self) -> Result<(), UioError> {
+        (**self).disable_irq()
+    }
+
+    fn wait_irq(&self, timeout: Option<Duration>) -> Result<u32, UioError> {
+        (**self).wait_irq(timeout)
+    }
+}
+
 /// Result of a UIO interrupt wait through the facade.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UioIrqWaitResult {

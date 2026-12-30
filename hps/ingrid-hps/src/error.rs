@@ -3,11 +3,15 @@
 use std::fmt;
 use std::io;
 
-/// Hardware access failures reported by [`crate::mmio::Mmio`] before touching memory.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Hardware access failures reported by [`crate::mmio::Mmio`] before touching memory
+/// or when a custom [`crate::mmio::MmioBackend`] transport fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AccessError {
     AccessOutOfBounds,
     AccessMisaligned,
+    /// Underlying custom MMIO backend transport failed (for example, a
+    /// Verilator simulator IPC error or broken socket).
+    Transport(String),
 }
 
 impl fmt::Display for AccessError {
@@ -18,6 +22,9 @@ impl fmt::Display for AccessError {
             }
             AccessError::AccessMisaligned => {
                 f.write_str("access offset is not aligned for the requested width")
+            }
+            AccessError::Transport(message) => {
+                write!(f, "MMIO backend transport error: {message}")
             }
         }
     }
@@ -595,6 +602,47 @@ impl From<io::Error> for FpgaManagerError {
     }
 }
 
+/// Errors produced by hardware-access backends (e.g., simulator IPC transport
+/// errors or explicit rejection of hardware-only operations in simulation).
+#[derive(Debug)]
+pub enum BackendError {
+    /// Operation requires physical DE10-Nano HPS hardware (SoCFPGA bridges,
+    /// SYSID/LED PIO, or Linux `fpga_manager`/configfs) that is intentionally
+    /// not emulated by this backend.
+    HardwareRequired {
+        operation: &'static str,
+        reason: String,
+    },
+    /// Protocol framing or unexpected-status failure on the simulator IPC link.
+    SimProtocol(String),
+    /// Socket I/O error communicating with the Verilator simulator.
+    SimIo(io::Error),
+}
+
+impl fmt::Display for BackendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BackendError::HardwareRequired { operation, reason } => {
+                write!(f, "'{operation}' requires physical DE10-Nano hardware: {reason}")
+            }
+            BackendError::SimProtocol(message) => {
+                write!(f, "simulator IPC protocol error: {message}")
+            }
+            BackendError::SimIo(err) => {
+                write!(f, "simulator IPC I/O error: {err}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for BackendError {}
+
+impl From<io::Error> for BackendError {
+    fn from(err: io::Error) -> Self {
+        BackendError::SimIo(err)
+    }
+}
+
 /// Unified library error for the high-level boundary facade and CLI.
 #[derive(Debug)]
 pub enum HpsError {
@@ -606,6 +654,7 @@ pub enum HpsError {
     Boot(BootError),
     Ghrd(GhrdError),
     Fpga(FpgaManagerError),
+    Backend(BackendError),
     Io(io::Error),
 }
 
@@ -620,6 +669,7 @@ impl fmt::Display for HpsError {
             HpsError::Boot(err) => write!(f, "{err}"),
             HpsError::Ghrd(err) => write!(f, "{err}"),
             HpsError::Fpga(err) => write!(f, "{err}"),
+            HpsError::Backend(err) => write!(f, "{err}"),
             HpsError::Io(err) => write!(f, "{err}"),
         }
     }
@@ -672,6 +722,12 @@ impl From<GhrdError> for HpsError {
 impl From<FpgaManagerError> for HpsError {
     fn from(err: FpgaManagerError) -> Self {
         HpsError::Fpga(err)
+    }
+}
+
+impl From<BackendError> for HpsError {
+    fn from(err: BackendError) -> Self {
+        HpsError::Backend(err)
     }
 }
 

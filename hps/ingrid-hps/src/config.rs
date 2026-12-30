@@ -8,6 +8,7 @@ pub const DEFAULT_DEV_ROOT: &str = "/dev";
 pub const ENV_DEV_ROOT: &str = "INGRID_DEV_ROOT";
 pub const DEFAULT_DEV_MEM: &str = "/dev/mem";
 pub const ENV_DEV_MEM: &str = "INGRID_DEV_MEM";
+pub const ENV_SIM_SOCKET: &str = "INGRID_SIM_SOCKET";
 
 #[derive(Debug, Clone)]
 pub struct BoundaryConfig {
@@ -61,5 +62,14 @@ impl BoundaryConfig {
             dev_root: dev,
             dev_mem_path: dev_mem,
         }
+    }
+
+    /// Resolves the optional Verilator simulator Unix socket path from an
+    /// explicit CLI flag with `INGRID_SIM_SOCKET` environment fallback.
+    pub fn resolve_sim_socket(sim_socket: Option<&str>) -> Option<String> {
+        sim_socket
+            .map(str::to_string)
+            .or_else(|| std::env::var(ENV_SIM_SOCKET).ok())
+            .filter(|value| !value.trim().is_empty())
     }
 }

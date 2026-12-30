@@ -4,28 +4,30 @@
 
 use std::fs;
 use std::io;
-use std::thread;
+use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
+use crate::backend::{HardwareBackend, LinuxBackend};
 use crate::config::BoundaryConfig;
 use crate::error::{AccessError, BootError, BramError, HpsError, WaitError};
 use crate::ghrd::{
-    BridgeEnableOutcome, BridgeStatus, CoreControlState, CoreRestartOptions, CoreRestartOutcome,
-    GhrdHardware, LedReadback, RestartClearOutcome, RestartStatus, SysIdInfo, GHRD_BRAM_ADDR,
-    GHRD_BRAM_END, GHRD_SYSID,
+    BridgeEnableOutcome, BridgeStatus, BringupBus, BringupControl, CoreControlState,
+    CoreRestartOptions, CoreRestartOutcome, LedReadback, RestartClearOutcome, RestartStatus,
+    SysIdInfo, GHRD_BRAM_ADDR, GHRD_BRAM_END,
 };
 use crate::irq::{IrqWaiter, UioIrqControlResult, UioIrqInfo, UioIrqWaitResult};
-use crate::linux::{fpga_manager, uio};
-use crate::linux::uio::UioIrq;
+use crate::linux::uio;
 use crate::mapping::{find_map_by_index, plan_map, MapPlan, UioDevice, UioMap};
 use crate::mmio::AccessWidth;
 use crate::platform;
 use crate::protocol::boot::{self, BootOptions, DEFAULT_TIMEOUT_MS as BOOT_DEFAULT_TIMEOUT_MS};
+use crate::protocol::bram::{Bram, Handoff, ResultArea};
 use crate::protocol::mailbox::{
     self, Caps, CoreResult, CoreStatus, HpsNotifyEvent, HpsNotifyStatus, IrqStatus, Mailbox,
     WaitMode, WaitStrategyUsed,
 };
-use crate::protocol::bram::{Bram, Handoff, ResultArea};
+use crate::sim::SimBackend;
 
 pub const EVIDENCE_INTERVAL_MS: u64 = 50;
 
@@ -183,15 +185,45 @@ pub struct FpgaManagerInfo {
 #[derive(Debug, Clone)]
 pub struct IngridHps {
     config: BoundaryConfig,
+    backend: Arc<dyn HardwareBackend>,
 }
 
 impl IngridHps {
+    /// Constructs a facade backed by the real Linux HPS backend
+    /// (`LinuxBackend`: sysfs UIO, `/dev/uioN`, `/dev/mem`, `fpga_manager`).
     pub fn new(config: BoundaryConfig) -> Self {
-        Self { config }
+        let backend: Arc<dyn HardwareBackend> = Arc::new(LinuxBackend::new(config.clone()));
+        Self { config, backend }
+    }
+
+    /// Constructs a facade using an injected [`HardwareBackend`] (for example
+    /// [`crate::sim::SimBackend`] or a custom test backend).
+    pub fn with_backend(config: BoundaryConfig, backend: Arc<dyn HardwareBackend>) -> Self {
+        Self { config, backend }
+    }
+
+    /// Constructs a facade backed by an existing [`SimBackend`].
+    pub fn with_sim_backend(sim: Arc<SimBackend>) -> Self {
+        Self::with_backend(BoundaryConfig::default(), sim)
+    }
+
+    /// Connects to a Verilator fabric simulator over `socket_path` and returns
+    /// an [`IngridHps`] facade backed by [`SimBackend`].
+    pub fn connect_sim(socket_path: impl AsRef<Path>) -> Result<Self, HpsError> {
+        let sim = SimBackend::connect(socket_path)?;
+        Ok(Self::with_sim_backend(Arc::new(sim)))
     }
 
     pub fn config(&self) -> &BoundaryConfig {
         &self.config
+    }
+
+    pub fn backend_name(&self) -> &'static str {
+        self.backend.name()
+    }
+
+    pub fn uio_dev_path(&self, index: usize) -> Result<String, HpsError> {
+        self.backend.uio_dev_path(index)
     }
 
     /// The configuration used by this boundary facade. Keeps Linux roots
@@ -205,7 +237,7 @@ impl IngridHps {
     // ---------------------------------------------------------------------
 
     pub fn uio_devices(&self) -> Result<Vec<UioDevice>, HpsError> {
-        Ok(uio::discover_io_devices(&self.config.sysfs_root)?)
+        self.backend.uio_devices()
     }
 
     pub fn find_uio_device(&self, name: &str) -> Result<UioDevice, HpsError> {
@@ -217,7 +249,7 @@ impl IngridHps {
     pub fn plan_uio(&self, name: &str, map_index: usize) -> Result<UioPlanInfo, HpsError> {
         let device = self.find_uio_device(name)?;
         let map = find_map_by_index(&device, map_index)?.clone();
-        let plan = plan_map(&map, uio::page_size())?;
+        let plan = plan_map(&map, self.backend.page_size())?;
         Ok(UioPlanInfo { device, map, plan })
     }
 
@@ -225,58 +257,26 @@ impl IngridHps {
     // UIO interrupt primitives (device discovered by sysfs name).
     // ---------------------------------------------------------------------
 
-    fn uio_irq_target(&self, name: &str) -> Result<(UioDevice, String), HpsError> {
-        let device = self.find_uio_device(name)?;
-        let dev_path = uio::format_device_path(&self.config.dev_root, device.index)?;
-        Ok((device, dev_path))
-    }
-
     /// Opens the interrupt event source of a named UIO device. The handle is
     /// an [`IrqWaiter`] that protocol layers can hold across waits.
-    pub fn open_uio_irq(&self, device: &str) -> Result<UioIrq, HpsError> {
-        let found = self.find_uio_device(device)?;
-        Ok(uio::open_irq_in(&self.config.dev_root, &found)?)
+    pub fn open_uio_irq(&self, device: &str) -> Result<Box<dyn IrqWaiter>, HpsError> {
+        self.backend.open_irq(device)
     }
 
     /// Optional sysfs IRQ metadata (event count, device-tree `interrupts`
     /// hint). Never fails merely because a device has no interrupt.
     pub fn uio_irq_info(&self, device: &str) -> Result<UioIrqInfo, HpsError> {
-        let (found, dev_path) = self.uio_irq_target(device)?;
-        let info = uio::irq_sysfs_info(&self.config.sysfs_root, &found)?;
-        Ok(UioIrqInfo {
-            device_name: found.name,
-            index: found.index,
-            dev_path,
-            event_count: info.event_count,
-            irq_declared: info.irq_declared,
-        })
-    }
-
-    fn uio_irq_control(&self, device: &str, enable: bool) -> Result<UioIrqControlResult, HpsError> {
-        let (found, dev_path) = self.uio_irq_target(device)?;
-        let irq = UioIrq::open_path(&dev_path)?;
-        tracing::debug!(device = %found.name, path = %dev_path, enable, "UIO irqcontrol");
-        if enable {
-            irq.enable_irq()?;
-        } else {
-            irq.disable_irq()?;
-        }
-        Ok(UioIrqControlResult {
-            device_name: found.name,
-            index: found.index,
-            dev_path,
-            enabled: enable,
-        })
+        self.backend.uio_irq_info(device)
     }
 
     /// Enables (re-arms) the UIO interrupt: writes `1u32` to `/dev/uioN`.
     pub fn uio_irq_enable(&self, device: &str) -> Result<UioIrqControlResult, HpsError> {
-        self.uio_irq_control(device, true)
+        self.backend.uio_irq_enable(device)
     }
 
     /// Disables (masks) the UIO interrupt: writes `0u32` to `/dev/uioN`.
     pub fn uio_irq_disable(&self, device: &str) -> Result<UioIrqControlResult, HpsError> {
-        self.uio_irq_control(device, false)
+        self.backend.uio_irq_disable(device)
     }
 
     /// Waits for a UIO interrupt on a named device.
@@ -289,29 +289,16 @@ impl IngridHps {
         timeout: Option<Duration>,
         rearm_before_wait: bool,
     ) -> Result<UioIrqWaitResult, HpsError> {
-        let (found, dev_path) = self.uio_irq_target(device)?;
-        let irq = UioIrq::open_path(&dev_path)?;
-        if rearm_before_wait {
-            irq.enable_irq()?;
-        }
-        tracing::debug!(device = %found.name, path = %dev_path, ?timeout, rearm_before_wait, "UIO irq wait");
-        let count = irq.wait_irq(timeout)?;
-        Ok(UioIrqWaitResult {
-            device_name: found.name,
-            index: found.index,
-            dev_path,
-            count,
-            rearmed: rearm_before_wait,
-        })
+        self.backend
+            .uio_irq_wait(device, timeout, rearm_before_wait)
     }
 
     // ---------------------------------------------------------------------
     // BRAM playground primitives.
     // ---------------------------------------------------------------------
 
-    fn open_bram(&self, selector: &BramSelector) -> Result<Bram, HpsError> {
-        Bram::open(&self.config, &selector.device, selector.map_index)
-            .map_err(HpsError::Uio)
+    pub fn open_bram(&self, selector: &BramSelector) -> Result<Bram, HpsError> {
+        self.backend.open_bram(selector)
     }
 
     pub fn bram_info(&self, selector: &BramSelector) -> Result<BramInfo, HpsError> {
@@ -321,8 +308,7 @@ impl IngridHps {
             .as_ref()
             .ok_or(HpsError::Access(AccessError::AccessOutOfBounds))?
             .clone();
-        let dev_path = uio::format_device_path(&self.config.dev_root, bram.index)
-            .map_err(HpsError::Uio)?;
+        let dev_path = self.backend.uio_dev_path(bram.index)?;
         Ok(BramInfo {
             device_name: bram.device_name.clone(),
             index: bram.index,
@@ -457,8 +443,8 @@ impl IngridHps {
     // Mailbox/boot protocol facade.
     // ---------------------------------------------------------------------
 
-    fn open_mailbox(&self, device: &str) -> Result<Mailbox, HpsError> {
-        Mailbox::open(&self.config, device).map_err(HpsError::Mailbox)
+    pub fn open_mailbox(&self, device: &str) -> Result<Mailbox, HpsError> {
+        self.backend.open_mailbox(device)
     }
 
     pub fn mbox_info(&self, device: &str) -> Result<MboxInfo, HpsError> {
@@ -469,8 +455,7 @@ impl IngridHps {
         let id_ok = id_raw == platform::MBOX_ID_VALUE;
         let expected_version = (platform::MBOX_CAPS_VALUE & 0xFFFF) as u16;
         let caps_ok = caps.version == expected_version;
-        let dev_path = uio::format_device_path(&self.config.dev_root, mbox.index)
-            .map_err(HpsError::Uio)?;
+        let dev_path = self.backend.uio_dev_path(mbox.index)?;
         Ok(MboxInfo {
             device_name: device.to_string(),
             index: mbox.index,
@@ -536,7 +521,7 @@ impl IngridHps {
 
     pub fn boot_run(&self, options: &BootRunOptions) -> Result<BootRunOutcome, HpsError> {
         let mbox = self.open_mailbox(mailbox::DEVICE_NAME)?;
-        let bram = Bram::open(&self.config, crate::protocol::bram::DEVICE_NAME, 0)?;
+        let bram = self.open_bram(&BramSelector::default())?;
         mbox.id()?;
 
         let metadata = fs::metadata(&options.payload_path)
@@ -572,7 +557,7 @@ impl IngridHps {
             WaitMode::Irq => Some(self.open_uio_irq(mailbox::DEVICE_NAME)?),
             WaitMode::Auto => self.open_uio_irq(mailbox::DEVICE_NAME).ok(),
         };
-        let waiter: Option<&dyn IrqWaiter> = irq_handle.as_ref().map(|h| h as &dyn IrqWaiter);
+        let waiter: Option<&dyn IrqWaiter> = irq_handle.as_deref();
         let (status, wait_strategy) = boot::execute_with_mode(
             &mbox,
             &bram,
@@ -587,8 +572,10 @@ impl IngridHps {
             let record = bram
                 .wait_handoff(seq, options.timeout_ms)
                 .map_err(|err| HpsError::Boot(BootError::Handoff(err)))?;
+            let clock = self.backend.clock();
+            clock.settle_before_evidence();
             let first = bram.result_area()?;
-            thread::sleep(Duration::from_millis(EVIDENCE_INTERVAL_MS));
+            clock.sleep_evidence(Duration::from_millis(EVIDENCE_INTERVAL_MS));
             let second = bram.result_area()?;
             let published = first.magic == platform::RESULT_MAGIC
                 && second.magic == platform::RESULT_MAGIC;
@@ -618,66 +605,48 @@ impl IngridHps {
     // GHRD bridge/reset/bring-up controls behind the API.
     // ---------------------------------------------------------------------
 
-    fn hardware(&self) -> GhrdHardware {
-        GhrdHardware::new(&self.config.dev_mem_path)
+    fn bringup_control(&self) -> Result<BringupControl<Box<dyn BringupBus>>, HpsError> {
+        let bus = self.backend.bringup_bus()?;
+        Ok(BringupControl::with_clock(bus, self.backend.clock()))
     }
 
     pub fn ghrd_status(&self) -> Result<GhrdStatusOutcome, HpsError> {
-        let hardware = self.hardware();
-        let bridge = hardware.bridge_status()?;
-        let mut sysid = None;
-        let mut sysid_matches = false;
-        if bridge.enabled {
-            let info = hardware.sysid()?;
-            sysid_matches = info.id == GHRD_SYSID;
-            sysid = Some(info);
-        }
-        Ok(GhrdStatusOutcome {
-            bridge,
-            sysid,
-            expected_sysid: GHRD_SYSID,
-            sysid_matches,
-        })
+        self.backend.ghrd_status()
     }
 
     pub fn ghrd_sysid(&self) -> Result<SysIdOutcome, HpsError> {
-        let info = self.hardware().sysid()?;
-        Ok(SysIdOutcome {
-            matches: info.id == GHRD_SYSID,
-            expected_sysid: GHRD_SYSID,
-            info,
-        })
+        self.backend.ghrd_sysid()
     }
 
     pub fn enable_bridge(&self) -> Result<BridgeEnableOutcome, HpsError> {
-        Ok(self.hardware().enable_bridge()?)
+        self.backend.enable_bridge()
     }
 
     pub fn led_get(&self) -> Result<u8, HpsError> {
-        Ok(self.hardware().led_get()?)
+        self.backend.led_get()
     }
 
     pub fn led_set(&self, value: u8) -> Result<LedReadback, HpsError> {
-        Ok(self.hardware().led_set(value)?)
+        self.backend.led_set(value)
     }
 
     pub fn core_release(&self) -> Result<CoreControlState, HpsError> {
-        Ok(self.hardware().core_release()?)
+        Ok(self.bringup_control()?.core_release()?)
     }
 
     pub fn core_status(&self) -> Result<CoreControlState, HpsError> {
-        Ok(self.hardware().core_status()?)
+        Ok(self.bringup_control()?.core_status()?)
     }
 
     pub fn core_restart_status(&self) -> Result<RestartStatus, HpsError> {
-        Ok(self.hardware().core_restart_status()?)
+        Ok(self.bringup_control()?.restart_status()?)
     }
 
     pub fn core_restart(
         &self,
         options: &CoreRestartOptions,
     ) -> Result<CoreRestartOutcome, HpsError> {
-        Ok(self.hardware().core_restart(options)?)
+        Ok(self.bringup_control()?.core_restart(options)?)
     }
 
     pub fn core_restart_clear_errors(
@@ -686,12 +655,14 @@ impl IngridHps {
         clear_overlap: bool,
     ) -> Result<RestartClearOutcome, HpsError> {
         Ok(self
-            .hardware()
-            .core_restart_clear_errors(clear_timeout, clear_overlap)?)
+            .bringup_control()?
+            .clear_restart_errors(clear_timeout, clear_overlap)?)
     }
 
     pub fn core_restart_set_timeout(&self, cycles: u32) -> Result<u32, HpsError> {
-        Ok(self.hardware().core_restart_set_timeout(cycles)?)
+        Ok(self
+            .bringup_control()?
+            .set_restart_timeout_cycles(cycles)?)
     }
 
     // ---------------------------------------------------------------------
@@ -699,18 +670,10 @@ impl IngridHps {
     // ---------------------------------------------------------------------
 
     pub fn fpga_managers(&self) -> Result<Vec<FpgaManagerInfo>, HpsError> {
-        let managers = fpga_manager::discover_fpga_managers(&self.config.sysfs_root)?;
-        Ok(managers
-            .into_iter()
-            .map(|m| FpgaManagerInfo {
-                index: m.index,
-                name: m.name,
-                state: m.state,
-            })
-            .collect())
+        self.backend.fpga_managers()
     }
 
     pub fn overlay_endpoint_available(&self) -> Result<bool, HpsError> {
-        Ok(fpga_manager::overlay_endpoint_available(&self.config.sysfs_root)?)
+        self.backend.overlay_endpoint_available()
     }
 }

@@ -33,6 +33,11 @@ struct Cli {
     #[arg(long, global = true, value_name = "PATH")]
     dev_root: Option<String>,
 
+    /// Connect to a Verilator fabric simulator Unix domain socket instead of
+    /// local Linux UIO and /dev/mem (env fallback: INGRID_SIM_SOCKET).
+    #[arg(long, global = true, value_name = "PATH")]
+    sim_socket: Option<String>,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -457,10 +462,24 @@ fn main() {
         .init();
 
     let cli = Cli::parse();
-    tracing::debug!(sysfs_root = ?cli.sysfs_root, dev_root = ?cli.dev_root, "ingrid-hps boundary client dispatched");
+    tracing::debug!(
+        sysfs_root = ?cli.sysfs_root,
+        dev_root = ?cli.dev_root,
+        sim_socket = ?cli.sim_socket,
+        "ingrid-hps boundary client dispatched"
+    );
 
     let config = BoundaryConfig::resolve(cli.sysfs_root.as_deref(), cli.dev_root.as_deref());
-    let hps = IngridHps::new(config);
+    let hps = match BoundaryConfig::resolve_sim_socket(cli.sim_socket.as_deref()) {
+        Some(socket_path) => match IngridHps::connect_sim(&socket_path) {
+            Ok(hps) => hps,
+            Err(err) => {
+                eprintln!("Error: cannot connect to simulator socket '{socket_path}': {err}");
+                std::process::exit(1);
+            }
+        },
+        None => IngridHps::new(config),
+    };
 
     let exit_code = match cli.command {
         Command::Uio(cmd) => run_uio(&hps, cmd),
@@ -495,10 +514,13 @@ fn run_uio(hps: &IngridHps, cmd: UioCommand) -> i32 {
         },
         UioCommand::Show { device } => match hps.find_uio_device(&device) {
             Ok(device) => {
+                let dev_path = hps
+                    .uio_dev_path(device.index)
+                    .unwrap_or_else(|_| format!("/dev/uio{}", device.index));
                 println!("Device: {}", device.name);
                 println!("  Index:    {}", device.index);
                 println!("  DevNode:  {}", device.dev_node);
-                println!("  DevPath:  /dev/uio{}", device.index);
+                println!("  DevPath:  {dev_path}");
                 println!("  Maps:     {}", device.maps.len());
                 for map in device.maps {
                     println!();
@@ -865,10 +887,14 @@ fn run_mbox(hps: &IngridHps, cmd: MboxCommand) -> i32 {
 fn print_mbox_info(hps: &IngridHps, info: &MboxInfo) {
     println!("Device: {} (uio{})", info.device_name, info.index);
     println!("Device file: {}", info.dev_path);
-    println!(
-        "Sysfs root: {}; device root: {}",
-        hps.config().sysfs_root, hps.config().dev_root
-    );
+    if hps.backend_name() == "linux" {
+        println!(
+            "Sysfs root: {}; device root: {}",
+            hps.config().sysfs_root, hps.config().dev_root
+        );
+    } else {
+        println!("Backend: {}", hps.backend_name());
+    }
     if let Some(plan) = &info.plan {
         println!(
             "Physical window: 0x{:x}..0x{:x}",

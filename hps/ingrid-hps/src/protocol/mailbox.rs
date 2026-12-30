@@ -15,9 +15,10 @@
 //! - polled result waits use a real deadline, always perform at least one poll,
 //!   and distinguish stale results from sticky OVERRUN/ACK_ERROR diagnostics.
 
-use std::thread;
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
+use crate::backend::{RealWaitClock, WaitClock};
 use crate::config::BoundaryConfig;
 use crate::error::{AccessError, MailboxError, UioError, WaitError};
 use crate::irq::IrqWaiter;
@@ -271,6 +272,7 @@ pub struct Mailbox {
     pub index: usize,
     pub plan: Option<MapPlan>,
     pub device_name: String,
+    clock: Arc<dyn WaitClock>,
 }
 
 impl Mailbox {
@@ -301,18 +303,42 @@ impl Mailbox {
             index: device.index,
             plan: Some(plan),
             device_name: device_name.to_string(),
+            clock: RealWaitClock::shared(),
         })
     }
 
     /// Wraps an existing MMIO window over the register file (advanced/test
     /// instantiation). The window must cover `MAILBOX_CORE_SPAN` bytes.
     pub fn from_mmio(mmio: Mmio) -> Self {
+        Self::from_mmio_with_clock(mmio, RealWaitClock::shared())
+    }
+
+    /// Wraps an existing MMIO window with an explicit [`WaitClock`].
+    pub fn from_mmio_with_clock(mmio: Mmio, clock: Arc<dyn WaitClock>) -> Self {
         Self {
             _mapped: None,
             mmio,
             index: 0,
             plan: None,
             device_name: DEVICE_NAME.to_string(),
+            clock,
+        }
+    }
+
+    pub(crate) fn from_backend_parts(
+        mmio: Mmio,
+        index: usize,
+        plan: Option<MapPlan>,
+        device_name: String,
+        clock: Arc<dyn WaitClock>,
+    ) -> Self {
+        Self {
+            _mapped: None,
+            mmio,
+            index,
+            plan,
+            device_name,
+            clock,
         }
     }
 
@@ -548,7 +574,12 @@ impl Mailbox {
             && status.seq != seq
             && irq.pending_seq != seq
         {
-            return Err(WaitError::StaleResult);
+            // Confirm this was not a torn low/high 32-bit read across a
+            // concurrent 64-bit CORE_STATUS update before reporting StaleResult.
+            let confirm = self.core_status().map_err(WaitError::Access)?;
+            if confirm.raw == status.raw {
+                return Err(WaitError::StaleResult);
+            }
         }
         Ok(None)
     }
@@ -564,6 +595,24 @@ impl Mailbox {
         Ok(None)
     }
 
+    fn wait_result_budget_ns(&self, seq: u64, budget_ns: u64) -> Result<CoreStatus, WaitError> {
+        if seq > u32::MAX as u64 {
+            return Err(WaitError::SequenceOutOfRange);
+        }
+        let start_ns = self.clock.now_ns();
+        let deadline_ns = start_ns.saturating_add(budget_ns);
+        loop {
+            if let Some(status) = self.sample_result(seq)? {
+                return Ok(status);
+            }
+            if self.clock.now_ns() >= deadline_ns {
+                return Err(WaitError::Timeout);
+            }
+            self.clock
+                .sleep_poll(Duration::from_millis(POLL_INTERVAL_MS));
+        }
+    }
+
     /// Polls CORE_STATUS and IRQ_STATUS until the core publishes a matching
     /// result, with a real deadline and at least one poll. Sticky OVERRUN /
     /// ACK_ERROR diagnostics are surfaced as errors; an expired deadline is
@@ -573,20 +622,50 @@ impl Mailbox {
     /// Use [`Self::wait_result_irq`] or [`Self::wait_result_with_mode`] for
     /// UIO interrupt-driven waiting with optional polling fallback.
     pub fn wait_result(&self, seq: u64, timeout_ms: u64) -> Result<CoreStatus, WaitError> {
+        let budget_ns = self
+            .clock
+            .scale_timeout_ns(Duration::from_millis(timeout_ms));
+        self.wait_result_budget_ns(seq, budget_ns)
+    }
+
+    fn wait_result_irq_budget_ns<W: IrqWaiter + ?Sized>(
+        &self,
+        seq: u64,
+        budget_ns: u64,
+        waiter: &W,
+    ) -> Result<CoreStatus, WaitError> {
         if seq > u32::MAX as u64 {
             return Err(WaitError::SequenceOutOfRange);
         }
-        let deadline = Instant::now()
-            .checked_add(Duration::from_millis(timeout_ms))
-            .ok_or(WaitError::Timeout)?;
+        self.require_hps_notify_for_wait()?;
+        let start_ns = self.clock.now_ns();
+        let deadline_ns = start_ns.saturating_add(budget_ns);
         loop {
+            let still_pending = self
+                .acknowledge_hps_notify_unchecked()
+                .map_err(WaitError::Access)?;
             if let Some(status) = self.sample_result(seq)? {
                 return Ok(status);
             }
-            if Instant::now() >= deadline {
+            let now_ns = self.clock.now_ns();
+            if now_ns >= deadline_ns {
                 return Err(WaitError::Timeout);
             }
-            thread::sleep(Duration::from_millis(POLL_INTERVAL_MS));
+            if still_pending {
+                continue;
+            }
+            waiter.enable_irq().map_err(WaitError::Irq)?;
+            let remaining_ns = deadline_ns.saturating_sub(self.clock.now_ns());
+            match waiter.wait_irq(Some(Duration::from_nanos(remaining_ns))) {
+                Ok(_count) => continue,
+                Err(UioError::IrqTimeout) => {
+                    if let Some(status) = self.sample_result(seq)? {
+                        return Ok(status);
+                    }
+                    return Err(WaitError::Timeout);
+                }
+                Err(err) => return Err(WaitError::Irq(err)),
+            }
         }
     }
 
@@ -609,40 +688,10 @@ impl Mailbox {
         timeout_ms: u64,
         waiter: &W,
     ) -> Result<CoreStatus, WaitError> {
-        if seq > u32::MAX as u64 {
-            return Err(WaitError::SequenceOutOfRange);
-        }
-        self.require_hps_notify_for_wait()?;
-        let deadline = Instant::now()
-            .checked_add(Duration::from_millis(timeout_ms))
-            .ok_or(WaitError::Timeout)?;
-        loop {
-            let still_pending = self
-                .acknowledge_hps_notify_unchecked()
-                .map_err(WaitError::Access)?;
-            if let Some(status) = self.sample_result(seq)? {
-                return Ok(status);
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(WaitError::Timeout);
-            }
-            if still_pending {
-                continue;
-            }
-            waiter.enable_irq().map_err(WaitError::Irq)?;
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            match waiter.wait_irq(Some(remaining)) {
-                Ok(_count) => continue,
-                Err(UioError::IrqTimeout) => {
-                    if let Some(status) = self.sample_result(seq)? {
-                        return Ok(status);
-                    }
-                    return Err(WaitError::Timeout);
-                }
-                Err(err) => return Err(WaitError::Irq(err)),
-            }
-        }
+        let budget_ns = self
+            .clock
+            .scale_timeout_ns(Duration::from_millis(timeout_ms));
+        self.wait_result_irq_budget_ns(seq, budget_ns, waiter)
     }
 
     /// Race-free UIO interrupt wait for `CORE_STATUS.CORE_READY` (e.g., after
@@ -653,9 +702,11 @@ impl Mailbox {
         waiter: &W,
     ) -> Result<CoreStatus, WaitError> {
         self.require_hps_notify_for_wait()?;
-        let deadline = Instant::now()
-            .checked_add(Duration::from_millis(timeout_ms))
-            .ok_or(WaitError::Timeout)?;
+        let start_ns = self.clock.now_ns();
+        let budget_ns = self
+            .clock
+            .scale_timeout_ns(Duration::from_millis(timeout_ms));
+        let deadline_ns = start_ns.saturating_add(budget_ns);
         loop {
             let still_pending = self
                 .acknowledge_hps_notify_unchecked()
@@ -663,16 +714,16 @@ impl Mailbox {
             if let Some(status) = self.sample_ready()? {
                 return Ok(status);
             }
-            let now = Instant::now();
-            if now >= deadline {
+            let now_ns = self.clock.now_ns();
+            if now_ns >= deadline_ns {
                 return Err(WaitError::Timeout);
             }
             if still_pending {
                 continue;
             }
             waiter.enable_irq().map_err(WaitError::Irq)?;
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            match waiter.wait_irq(Some(remaining)) {
+            let remaining_ns = deadline_ns.saturating_sub(self.clock.now_ns());
+            match waiter.wait_irq(Some(Duration::from_nanos(remaining_ns))) {
                 Ok(_count) => continue,
                 Err(UioError::IrqTimeout) => {
                     if let Some(status) = self.sample_ready()? {
@@ -703,7 +754,11 @@ impl Mailbox {
         ack_on_receive: bool,
     ) -> Result<HpsNotifyEvent, WaitError> {
         self.require_hps_notify_for_wait()?;
-        let deadline = timeout.and_then(|t| Instant::now().checked_add(t));
+        let deadline_ns = timeout.map(|t| {
+            let start = self.clock.now_ns();
+            let budget = self.clock.scale_timeout_ns(t);
+            start.saturating_add(budget)
+        });
         if clear_stale_first {
             let _ = self
                 .acknowledge_hps_notify_unchecked()
@@ -731,13 +786,14 @@ impl Mailbox {
                     waited_on_irq,
                 });
             }
-            if let Some(d) = deadline {
-                if Instant::now() >= d {
+            if let Some(d) = deadline_ns {
+                if self.clock.now_ns() >= d {
                     return Err(WaitError::Timeout);
                 }
             }
             waiter.enable_irq().map_err(WaitError::Irq)?;
-            let remaining = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+            let remaining =
+                deadline_ns.map(|d| Duration::from_nanos(d.saturating_sub(self.clock.now_ns())));
             match waiter.wait_irq(remaining) {
                 Ok(count) => {
                     uio_irq_count = Some(count);
@@ -787,9 +843,12 @@ impl Mailbox {
                 Ok((status, WaitStrategyUsed::Irq))
             }
             WaitMode::Auto => {
-                let start = Instant::now();
+                let start_ns = self.clock.now_ns();
+                let total_budget_ns = self
+                    .clock
+                    .scale_timeout_ns(Duration::from_millis(timeout_ms));
                 if let Some(waiter) = waiter {
-                    match self.wait_result_irq(seq, timeout_ms, waiter) {
+                    match self.wait_result_irq_budget_ns(seq, total_budget_ns, waiter) {
                         Ok(status) => return Ok((status, WaitStrategyUsed::Irq)),
                         Err(
                             WaitError::HpsNotificationUnsupported
@@ -804,9 +863,9 @@ impl Mailbox {
                         Err(other) => return Err(other),
                     }
                 }
-                let elapsed_ms = start.elapsed().as_millis().min(u64::MAX as u128) as u64;
-                let rem_ms = timeout_ms.saturating_sub(elapsed_ms);
-                let status = self.wait_result(seq, rem_ms)?;
+                let elapsed_ns = self.clock.now_ns().saturating_sub(start_ns);
+                let rem_ns = total_budget_ns.saturating_sub(elapsed_ns);
+                let status = self.wait_result_budget_ns(seq, rem_ns)?;
                 Ok((status, WaitStrategyUsed::PolledFallback))
             }
         }
