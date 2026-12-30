@@ -46,7 +46,8 @@ build/                   generated build.ninja + stamps/logs + build/spade.sv + 
 Bender.yml               ordered HDL source sets; Bender.lock pins HDL dependencies
 quartus/                 headless Quartus project scripts + ported SDC/pins
 platform/                Platform Designer (Qsys) HPS Tcl + reviewed GHRD (`platform/ghrd/`)
-sw/                      Zig soft-core firmware tree (library + apps) + tools
+sw/                      Zig soft-core firmware tree (library + bootloader + probes/apps) + tools
+kernel/                  Standalone Zig 0.17.1 RV64IM kernel baseline (`kernel/README.md`)
 toolchain/               Zig firmware + legacy xPack RISC-V GCC; Rust, Bender, Swim, Conan 2 install scripts; container recipes
 docs/                    pure GFM Markdown documentation (living + history/)
 docs-site/               standalone Sphinx (Read the Docs theme) wrapper config

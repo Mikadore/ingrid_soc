@@ -25,6 +25,10 @@ source = "sw/bootloader/README.md"
 dest = "subsystems/firmware/bootloader.md"
 
 [[external_pages]]
+source = "kernel/README.md"
+dest = "subsystems/firmware/zig-kernel.md"
+
+[[external_pages]]
 source = "rtl/ingrid/README.md"
 dest = "subsystems/rtl/reference-components.md"
 
@@ -111,6 +115,7 @@ pages = [
     "subsystems/firmware/zig-firmware.md",
     "subsystems/firmware/zig-library.md",
     "subsystems/firmware/bootloader.md",
+    "subsystems/firmware/zig-kernel.md",
 ]
 
 [[sections]]
