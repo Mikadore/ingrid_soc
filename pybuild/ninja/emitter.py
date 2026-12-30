@@ -96,6 +96,8 @@ def render(manifest: NinjaManifest) -> str:
             build_line += " " + " ".join(esc_path(i) for i in edge.inputs)
         if edge.implicit:
             build_line += " | " + " ".join(esc_path(i) for i in edge.implicit)
+        if edge.order_only:
+            build_line += " || " + " ".join(esc_path(i) for i in edge.order_only)
         lines.append(build_line)
         lines.append(f"  cmd = {esc_value(_edge_command(edge))}")
         desc = edge.description or edge.rule

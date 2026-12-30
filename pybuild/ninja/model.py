@@ -29,6 +29,7 @@ class NinjaEdge:
     outputs: tuple[PurePosixPath, ...]  # repo-relative
     inputs: tuple[PurePosixPath, ...] = ()  # explicit
     implicit: tuple[PurePosixPath, ...] = ()
+    order_only: tuple[PurePosixPath, ...] = ()
     command: str = ""  # shell-quoted argv string, run from the repo root
     workdir: PurePosixPath | None = None  # repo-relative cwd prefix (cd && ...)
     description: str = ""

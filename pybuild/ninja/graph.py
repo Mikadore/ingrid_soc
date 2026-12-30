@@ -806,21 +806,35 @@ def _soc(
         # example the mailbox register-map package rendered from the platform
         # map by the register-map edge).
         extra_staged_pairs = tuple((src, bd / dest) for src, dest in pd.extra_staged)
-        # The staged system enables onchip_memory2_0.initMemContent. The
-        # qsys-generate run rewrites the auto-named init file to all zeros, so
-        # this edge overwrites it with the linked bootloader image *after*
-        # generation; declaring it as an output keeps the Quartus compile (and
-        # any firmware change) correctly ordered (docs/19 section 7).
-        init_hex = (
-            bd / pd.baseline_system / "synthesis" / "submodules"
-            / f"{pd.baseline_system}_onchip_memory2_0.hex"
+        # The staged system enables onchip_memory2_0.initMemContent, and
+        # ingrid_spade_core_hw.tcl sets ANALYZE_HDL=false (qsys-generate only
+        # checks that spade.quartus.sv exists and copies it into submodules/).
+        # Decoupling both copies into lightweight post-QSys staging edges means
+        # Spade-only and bootloader-only edits skip the ~90s qsys-generate step
+        # while QSys regenerations (when .qsys/_hw.tcl/map files change) still
+        # re-sync both files immediately via their `qip` input dependency.
+        staged_spade_submod = (
+            bd / pd.baseline_system / "synthesis" / "submodules" / "spade.sv"
         )
-        # Every file the QSYS edge produces; the Quartus compile consumes them
-        # all, so a regenerated system or a new bootloader image recompiles.
-        qsys_variant_outputs = (
+        init_hex_name = f"{pd.baseline_system}_onchip_memory2_0.hex"
+        init_hex = (
+            bd / pd.baseline_system / "synthesis" / "submodules" / init_hex_name
+        )
+        # quartus_cdb --update_mif resolves bare INIT_FILE parameters from the
+        # Quartus project directory (`bd/`), whereas quartus_map resolves the
+        # QIP SOURCE_FILE under `submodules/`. Staging the HEX to both paths
+        # keeps full compiles and fast MIF updates in lockstep.
+        root_init_hex = bd / init_hex_name
+        qsys_structural_outputs = (
             qip, sopc, *staged_sources,
             *(dest for _, dest in extra_staged_pairs),
-            init_hex, *pd_generated_outputs,
+            *pd_generated_outputs,
+        )
+        qsys_variant_outputs = (
+            *qsys_structural_outputs,
+            staged_spade_submod,
+            init_hex,
+            root_init_hex,
         )
         if (qsys_generate.found and swim.found and python.found
                 and bootloader_ready):
@@ -857,34 +871,59 @@ def _soc(
             remove_outputs = "rm -f " + " ".join(
                 shq(str(p)) for p in remove_targets
             )
-            place_init = shjoin(["cp", str(project.bootloader.hex), str(init_hex)])
-            variant_outputs = qsys_variant_outputs
-            variant_inputs = (
-                *pd.baseline_sources, core_verilog,
+            qsys_outputs = qsys_structural_outputs
+            qsys_inputs = (
+                *pd.baseline_sources,
                 *(src for src, _ in extra_staged_pairs),
                 platform_json, *qsys_stage_dep,
-                project.bootloader.hex,
             )
+            qsys_order_only: tuple[PurePosixPath, ...] = (core_verilog,) if baseline else ()
             if not baseline:
-                variant_outputs = (*variant_outputs, override_staged)
-                variant_inputs = (*variant_inputs, override_output)
+                qsys_outputs = (*qsys_outputs, override_staged)
+                qsys_inputs = (*qsys_inputs, override_output)
             edges.append(NinjaEdge(
-                rule="QSYS_BASELINE", outputs=variant_outputs,
-                inputs=variant_inputs,
+                rule="QSYS_BASELINE", outputs=qsys_outputs,
+                inputs=qsys_inputs,
+                order_only=qsys_order_only,
                 command=(f"{stage} && {remove_outputs} && "
                          f"{{ {generate} && test -s {shq(str(qip))} && test -s {shq(str(sopc))}; }} "
-                         f"|| {{ {remove_outputs}; exit 1; }} "
-                         f"&& {place_init}"),
+                         f"|| {{ {remove_outputs}; exit 1; }}"),
                 pool=POOL_QUARTUS,
                 # The command removes and recreates these outputs before running
                 # qsys-generate. Ninja's restat compares mtimes, not contents, so
-                # it cannot hide an unchanged-content regeneration here. Let
-                # downstream edges run when Qsys inputs change; normal repeat
-                # builds stay incremental through the content-stable core input.
+                # it cannot hide an unchanged-content regeneration here. Spade
+                # RTL and bootloader HEX are staged by separate downstream edges
+                # so pure core/firmware edits skip qsys-generate altogether.
+            ))
+            spade_stage_src = core_verilog if baseline else override_staged
+            assert spade_stage_src is not None
+            edges.append(NinjaEdge(
+                rule="GHRD_STAGE_SPADE",
+                outputs=(staged_spade_submod,),
+                inputs=(spade_stage_src, qip),
+                command=(
+                    f"{shjoin(['mkdir', '-p', str(staged_spade_submod.parent)])} && "
+                    f"{shjoin(['cp', str(spade_stage_src), str(staged_spade_submod)])}"
+                ),
+                description=f"stage Quartus Spade HDL -> {staged_spade_submod}",
+            ))
+            edges.append(NinjaEdge(
+                rule="GHRD_STAGE_INIT_HEX",
+                outputs=(init_hex, root_init_hex),
+                inputs=(project.bootloader.hex, qip),
+                command=(
+                    f"{shjoin(['mkdir', '-p', str(init_hex.parent)])} && "
+                    f"{shjoin(['cp', str(project.bootloader.hex), str(init_hex)])} && "
+                    f"{shjoin(['cp', str(project.bootloader.hex), str(root_init_hex)])}"
+                ),
+                description=f"stage bootloader HEX -> {init_hex} (+ project root for --update_mif)",
             ))
             gen_target = f"platform-generate{suffix}"
-            aliases.append(NinjaAlias(f"ghrd{suffix}-generate", (str(qip), str(sopc))))
-            aliases.append(NinjaAlias(gen_target, (str(qip), str(sopc))))
+            gen_alias_deps = (
+                str(qip), str(sopc), str(staged_spade_submod), str(init_hex), str(root_init_hex),
+            )
+            aliases.append(NinjaAlias(f"ghrd{suffix}-generate", gen_alias_deps))
+            aliases.append(NinjaAlias(gen_target, gen_alias_deps))
             results.append(TargetResult(name=gen_target, group=TargetId.SOC,
                 description=("Generate the reviewed DE10-Nano GHRD baseline"
                              if baseline else
@@ -911,10 +950,10 @@ def _soc(
         if (qsys_generate.found and quartus_sh.found and swim.found
                 and python.found and bootloader_ready):
             compile_cmd = shjoin([str(quartus_sh.path), "--flow", "compile", pd.baseline_project])
-            variant_outputs = qsys_variant_outputs
+            compile_inputs = qsys_variant_outputs
             if not baseline:
-                variant_outputs = (*variant_outputs, override_staged)
-            edges.append(NinjaEdge(rule="QUARTUS_COMPILE", outputs=(sof,), inputs=variant_outputs,
+                compile_inputs = (*compile_inputs, override_staged)
+            edges.append(NinjaEdge(rule="QUARTUS_COMPILE", outputs=(sof,), inputs=compile_inputs,
                 workdir=bd, pool=POOL_QUARTUS,
                 command=f"rm -f {shq(str(sof.relative_to(bd)))} && {compile_cmd}"))
             aliases.append(NinjaAlias(compile_target, (str(sof),)))
@@ -967,6 +1006,144 @@ def _soc(
                              if baseline else
                              "Convert the ARCHIVED SV-core GHRD build to RBF (opt-in)"),
                 ready=False, in_group_alias=False, blockers=blockers))
+
+        # Fast developer-iteration and bootloader-only MIF/HEX update targets
+        # (baseline GHRD only; never replace full `ghrd-bitstream` sign-off).
+        if baseline:
+            quartus_ops_src = project.root / "pybuild" / "quartus_ops.py"
+            quartus_ops_dep = (_P("pybuild/quartus_ops.py"),) if quartus_ops_src.is_file() else ()
+            fast_project = f"{pd.baseline_project}_fast"
+            fast_sof = bd / "output_files" / f"{fast_project}.sof"
+            fast_rbf = bd / f"{fast_project}.rbf"
+            staged_base_qsf = bd / f"{pd.baseline_project}.qsf"
+
+            if (qsys_generate.found and quartus_sh.found and swim.found
+                    and python.found and bootloader_ready):
+                fast_cmd = shjoin([
+                    str(python.path), "-m", "pybuild.quartus_ops", "compile-fast",
+                    "--quartus-sh", str(quartus_sh.path),
+                    "--project-dir", str(bd),
+                    "--base-qsf", str(staged_base_qsf),
+                    "--fast-project", fast_project,
+                    "--sof", str(fast_sof),
+                ])
+                edges.append(NinjaEdge(
+                    rule="QUARTUS_COMPILE_FAST",
+                    outputs=(fast_sof,),
+                    inputs=(*qsys_variant_outputs, *quartus_ops_dep),
+                    pool=POOL_QUARTUS,
+                    command=fast_cmd,
+                    description=f"fast dev Quartus compile (FAST FIT, no STA) -> {fast_sof}",
+                ))
+                aliases.append(NinjaAlias("ghrd-bitstream-fast", (str(fast_sof),)))
+                results.append(TargetResult(
+                    name="ghrd-bitstream-fast",
+                    group=TargetId.SOC,
+                    description="Fast dev GHRD compile (FAST FIT, skips STA; not for timing sign-off)",
+                    ready=True,
+                    in_group_alias=False,
+                    outputs=(str(fast_sof),),
+                    ninja_target="ghrd-bitstream-fast",
+                ))
+                for target_name, proj_name, rev_name, target_sof in (
+                    ("ghrd-update-mif", pd.baseline_project, pd.baseline_project, sof),
+                    ("ghrd-update-mif-fast", fast_project, fast_project, fast_sof),
+                ):
+                    stamp = bd / "output_files" / f"{rev_name}.mif-updated.stamp"
+                    mif_cmd = shjoin([
+                        str(python.path), "-m", "pybuild.quartus_ops", "update-mif",
+                        "--quartus-sh", str(quartus_sh.path),
+                        "--project-dir", str(bd),
+                        "--project", proj_name,
+                        "--revision", rev_name,
+                        "--expected-hex", init_hex_name,
+                        "--sof", str(target_sof),
+                        "--stamp", str(stamp),
+                        "--spade-submod", str(staged_spade_submod),
+                    ])
+                    edges.append(NinjaEdge(
+                        rule="QUARTUS_UPDATE_MIF",
+                        outputs=(stamp,),
+                        inputs=(init_hex, root_init_hex, *quartus_ops_dep),
+                        pool=POOL_QUARTUS,
+                        command=mif_cmd,
+                        description=f"update bootloader HEX in {target_sof} (--update_mif + asm)",
+                    ))
+                    aliases.append(NinjaAlias(target_name, (str(stamp),)))
+                    results.append(TargetResult(
+                        name=target_name,
+                        group=TargetId.SOC,
+                        description=f"Refresh bootloader HEX in {target_sof.name} without refit (~20s)",
+                        ready=True,
+                        in_group_alias=False,
+                        outputs=(str(stamp),),
+                        ninja_target=target_name,
+                    ))
+            else:
+                fast_blockers = tuple(b for b in (
+                    _missing_tool_blocker(inv, ToolId.QSYS_GENERATE, "needed to generate the GHRD baseline"),
+                    _missing_tool_blocker(inv, ToolId.QUARTUS_SH, "needed to compile the GHRD baseline"),
+                    _missing_tool_blocker(inv, ToolId.SWIM, "needed to generate the Spade shell component"),
+                    _missing_tool_blocker(inv, ToolId.PYTHON, "needed to run Quartus build helpers"),
+                    _missing_tool_blocker(inv, ToolId.ZIG,
+                                          "needed to build/link the Zig bootloader embedded in the GHRD image"),
+                ) if b is not None)
+                for target_name, desc in (
+                    ("ghrd-bitstream-fast", "Fast dev GHRD compile (FAST FIT, skips STA; not for timing sign-off)"),
+                    ("ghrd-update-mif", f"Refresh bootloader HEX in {sof.name} without refit (~20s)"),
+                    ("ghrd-update-mif-fast", f"Refresh bootloader HEX in {fast_sof.name} without refit (~20s)"),
+                ):
+                    results.append(TargetResult(
+                        name=target_name,
+                        group=TargetId.SOC,
+                        description=desc,
+                        ready=False,
+                        in_group_alias=False,
+                        blockers=fast_blockers,
+                    ))
+
+            if (qsys_generate.found and quartus_sh.found and quartus_cpf.found
+                    and swim.found and python.found and bootloader_ready):
+                cpf_fast_cmd = shjoin([
+                    str(quartus_cpf.path), "-c",
+                    str(fast_sof.relative_to(bd)),
+                    str(fast_rbf.relative_to(bd)),
+                ])
+                edges.append(NinjaEdge(
+                    rule="QUARTUS_RBF",
+                    outputs=(fast_rbf,),
+                    inputs=(fast_sof,),
+                    workdir=bd,
+                    command=cpf_fast_cmd,
+                ))
+                aliases.append(NinjaAlias("ghrd-rbf-fast", (str(fast_rbf),)))
+                results.append(TargetResult(
+                    name="ghrd-rbf-fast",
+                    group=TargetId.SOC,
+                    description="Convert fast dev GHRD SOF to RBF",
+                    ready=True,
+                    in_group_alias=False,
+                    outputs=(str(fast_rbf),),
+                    ninja_target="ghrd-rbf-fast",
+                ))
+            else:
+                rbf_fast_blockers = tuple(b for b in (
+                    _missing_tool_blocker(inv, ToolId.QSYS_GENERATE, "needed to generate the GHRD baseline"),
+                    _missing_tool_blocker(inv, ToolId.QUARTUS_SH, "needed to compile the GHRD baseline"),
+                    _missing_tool_blocker(inv, ToolId.QUARTUS_CPF, "needed to convert the GHRD bitstream"),
+                    _missing_tool_blocker(inv, ToolId.SWIM, "needed to generate the Spade shell component"),
+                    _missing_tool_blocker(inv, ToolId.PYTHON, "needed to run Quartus build helpers"),
+                    _missing_tool_blocker(inv, ToolId.ZIG,
+                                          "needed to build/link the Zig bootloader embedded in the GHRD image"),
+                ) if b is not None)
+                results.append(TargetResult(
+                    name="ghrd-rbf-fast",
+                    group=TargetId.SOC,
+                    description="Convert fast dev GHRD SOF to RBF",
+                    ready=False,
+                    in_group_alias=False,
+                    blockers=rbf_fast_blockers,
+                ))
 
     emit_ghrd_variant(project.platform, "", baseline=True)
     if project.platform_archive_sv is not None:
@@ -2321,8 +2498,12 @@ _RULES: tuple[NinjaRule, ...] = (
     NinjaRule("VERILATOR_LINT", "verilator lint $out"),
     NinjaRule("QUARTUS_PROJECT", "quartus_sh project $out"),
     NinjaRule("QUARTUS_COMPILE", "quartus_sh --flow compile [pool: quartus]"),
+    NinjaRule("QUARTUS_COMPILE_FAST", "quartus fast dev compile (FAST FIT, no STA) [pool: quartus]"),
+    NinjaRule("QUARTUS_UPDATE_MIF", "quartus_cdb --update_mif + quartus_asm [pool: quartus]"),
     NinjaRule("QUARTUS_RBF", "quartus_cpf rbf $out"),
     NinjaRule("QSYS_BASELINE", "generate reviewed GHRD Platform Designer system"),
+    NinjaRule("GHRD_STAGE_SPADE", "stage Quartus Spade HDL $out"),
+    NinjaRule("GHRD_STAGE_INIT_HEX", "stage bootloader HEX $out"),
     NinjaRule("COCOTB_RUN", "cocotb run $out"),
     NinjaRule("COCOTB_EXPECTED_FAILURE", "cocotb expected-failure run $out"),
     NinjaRule("SIM_SOURCES", "simulation source list $out"),

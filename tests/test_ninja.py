@@ -188,13 +188,44 @@ class TestGeneration:
             if edge.rule == "SPADE_QUARTUS"
         )
         qsys = next(edge for edge in manifest.edges if edge.rule == "QSYS_BASELINE")
+        stage_spade = next(edge for edge in manifest.edges if edge.rule == "GHRD_STAGE_SPADE")
+        stage_hex = next(edge for edge in manifest.edges if edge.rule == "GHRD_STAGE_INIT_HEX")
 
         assert transform.outputs == (project.spade.quartus_verilog,)
         assert transform.inputs == (
             project.spade.committed_verilog,
             Path("pybuild/spade_verilog.py"),
         )
-        assert project.spade.quartus_verilog in qsys.inputs
+        # QSys generation depends on spade.quartus.sv only as an order-only
+        # prerequisite (needed on clean checkouts) and not on bootloader.hex,
+        # so Spade-only and bootloader-only edits skip qsys-generate.
+        assert project.spade.quartus_verilog not in qsys.inputs
+        assert project.spade.quartus_verilog in qsys.order_only
+        assert project.bootloader.hex not in qsys.inputs
+        assert project.spade.quartus_verilog in stage_spade.inputs
+        assert project.bootloader.hex in stage_hex.inputs
+        assert Path("build/ghrd/soc_system/synthesis/soc_system.qip") in stage_spade.inputs
+        assert Path("build/ghrd/soc_system/synthesis/soc_system.qip") in stage_hex.inputs
+        assert Path("build/ghrd/soc_system_onchip_memory2_0.hex") in stage_hex.outputs
+
+    def test_ghrd_fast_and_update_mif_targets_are_wired(
+        self, fake_repo: Path, tool_env
+    ) -> None:
+        project = load_project(fake_repo)
+        result = graph_gen.generate(project, _inv(fake_repo, tool_env))
+        for name in (
+            "ghrd-bitstream-fast",
+            "ghrd-rbf-fast",
+            "ghrd-update-mif",
+            "ghrd-update-mif-fast",
+        ):
+            target = result.targets[name]
+            assert target.ready
+            assert not target.in_group_alias
+        assert "build build/ghrd/output_files/DE10_NANO_SoC_GHRD_fast.sof: QUARTUS_COMPILE_FAST" in result.content
+        assert "build build/ghrd/output_files/DE10_NANO_SoC_GHRD.mif-updated.stamp: QUARTUS_UPDATE_MIF" in result.content
+        assert "build build/ghrd/output_files/DE10_NANO_SoC_GHRD_fast.mif-updated.stamp: QUARTUS_UPDATE_MIF" in result.content
+        assert " || build/spade.quartus.sv" in result.content
 
     def test_quartus_project_edge_has_multiple_outputs(self, fake_repo: Path, tool_env) -> None:
         project = load_project(fake_repo)
