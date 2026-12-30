@@ -846,9 +846,12 @@ class TestStandaloneZigKernel:
         with pytest.raises(UnsupportedInstruction):
             decode_instruction(word, allow_m=False)
 
-    def test_rv64im_profile_accepts_fence_i_and_rejects_a_c_f_d_and_reserved_misc_mem(self) -> None:
+    def test_rv64im_profile_accepts_fence_i_and_cbo_and_rejects_a_c_f_d_and_reserved_misc_mem(self) -> None:
         assert decode_instruction(0x0000100F, allow_m=True) == "fence.i"
-        for word in (0x00000001, 0x0000002F, 0x00000053, 0x0000200F):
+        assert decode_instruction(0x0000200F, allow_m=True) == "cbo.inval"
+        assert decode_instruction(0x0010200F, allow_m=True) == "cbo.clean"
+        assert decode_instruction(0x0020200F, allow_m=True) == "cbo.flush"
+        for word in (0x00000001, 0x0000002F, 0x00000053, 0x0040200F, 0x0000300F):
             with pytest.raises(UnsupportedInstruction):
                 decode_instruction(word, allow_m=True)
 

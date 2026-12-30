@@ -8,13 +8,14 @@ Covers:
      halfword), C.EBREAK at pc%4==2, and MRET/SRET returning to 2-byte aligned PCs.
   3. 2-beat PMP & 32-bit range continuation faults (mtval = pc + 2, zero Beat-2
      Avalon bus read to denied/out-of-range continuation halfword!).
-  4. RV64 Zcb compressed operations (c.lbu/c.lhu/c.lh/c.sb/c.sh/c.mul/c.zext.b/
-     c.sext.b/c.zext.h/c.sext.h/c.not), misaligned c.lh/c.lhu/c.sh traps with
-     zero bus traffic, and reserved Zcb illegal traps.
+  4. RV64 Zcb compressed operations (all 12/12: c.lbu/c.lhu/c.lh/c.sb/c.sh/
+     c.mul/c.zext.b/c.sext.b/c.zext.h/c.sext.h/c.zext.w->add.uw/c.not),
+     misaligned c.lh/c.lhu/c.sh traps with zero bus traffic, and reserved Zcb
+     illegal traps.
   5. Zifencei (FENCE.I): legal in M/S/U modes, ignores imm12/rs1/rd, increments
      minstret, clears Zalrsc reservation, asserts order_req + fence_i_req across
      order_ack stalls, self-modifying code, and top-of-space !seq_ok trap.
-  6. QEMU differential reference (`-cpu rv64,c=true,zbb=true,zcb=true,a=true,zifencei=true`)
+  6. QEMU differential reference (`-cpu rv64,c=true,zba=true,zbb=true,zcb=true,a=true,zifencei=true`)
      matching all 32 architectural registers bit-for-bit!
 """
 
@@ -187,6 +188,10 @@ def _c_zext_h(rdp: int) -> int:
 
 def _c_sext_h(rdp: int) -> int:
     return _c_zcb_unary(rdp, 0b011)
+
+
+def _c_zext_w(rdp: int) -> int:
+    return _c_zcb_unary(rdp, 0b100)
 
 
 def _c_not(rdp: int) -> int:
@@ -434,10 +439,9 @@ async def qemu_differential_mixed_rv64c_and_all_24_zbb(dut):
 
 @cocotb.test()
 async def zcb_all_supported_ops_and_misaligned_and_reserved_traps(dut):
-    """Exercise RV64 Zcb loads/stores/mul/extend/not, misaligned c.lh/c.lhu/c.sh, and reserved traps."""
-    # 1. Functional execution of all 11 non-Zba RV64 Zcb instructions under stalls
-    #    (c.zext.w -> ADD.UW decompression is verified in test_spade_decompress.py
-    #    and executes end-to-end once coalesced with Zba).
+    """Exercise all 12 RV64 Zcb loads/stores/mul/extend/not (incl. c.zext.w), misaligned traps, and reserved traps."""
+    # 1. Functional execution of all 12/12 RV64 Zcb instructions under stalls
+    #    (including c.zext.w -> ADD.UW rd', rd', x0 executed via Zba).
     seed: dict[int, int] = {}
     seed_word(seed, 0x1000, 0xAAAA_BBBB_CCCC_DDDD)
     seed_word(seed, 0x1008, 0x1122_3344_8001_7F80)
@@ -470,7 +474,7 @@ async def zcb_all_supported_ops_and_misaligned_and_reserved_traps(dut):
         (2, _c_lh(12, 8, 0)),              # x12 = 0x0000_0000_0000_0345
         # c.mul (uses M multiplier!)
         (2, _c_mul(12, 13)),               # x12 = 0x0345 * 0x81 = 0x1A605
-        # Unary ops: c.zext.b, c.sext.b, c.zext.h, c.sext.h, c.not
+        # Unary ops: c.zext.b, c.sext.b, c.zext.h, c.sext.h, c.zext.w, c.not
         (4, addi(-1, 0, 8)),               # x8 = 0xFFFF_FFFF_FFFF_FFFF
         (2, _c_zext_b(8)),                 # x8 = 0xFF
         (2, _c_mv(16, 8)),                 # x16 = 0xFF (saved)
@@ -480,6 +484,12 @@ async def zcb_all_supported_ops_and_misaligned_and_reserved_traps(dut):
         (2, _c_mv(18, 8)),                 # x18 = 0xFFFF (saved)
         (2, _c_sext_h(8)),                 # x8 = -1 (sext(0xFFFF))
         (2, _c_mv(19, 8)),                 # x19 = -1 (saved)
+        (2, _c_zext_w(8)),                 # x8 = 0x0000_0000_FFFF_FFFF (clears upper 32b!)
+        (2, _c_mv(20, 8)),                 # x20 = 0x0000_0000_FFFF_FFFF (saved)
+        (4, lui(8, 0x80001)),              # x8 = 0xFFFF_FFFF_8000_1000 (bit 31 set!)
+        (4, addi(0x234, 8, 8)),            # x8 = 0xFFFF_FFFF_8000_1234
+        (2, _c_zext_w(8)),                 # x8 = 0x0000_0000_8000_1234 (no sign ext!)
+        (2, _c_mv(21, 8)),                 # x21 = 0x0000_0000_8000_1234 (saved)
         (2, _c_not(15)),                   # x15 = ~0x93
         (4, mailbox_store()),
     ])
@@ -503,6 +513,8 @@ async def zcb_all_supported_ops_and_misaligned_and_reserved_traps(dut):
     assert res.reg(17) == MASK64
     assert res.reg(18) == 0xFFFF
     assert res.reg(19) == MASK64
+    assert res.reg(20) == 0x0000_0000_FFFF_FFFF
+    assert res.reg(21) == 0x0000_0000_8000_1234
     # Upper 32 bits of 0x1000 and 0x1008 untouched (byte/halfword lane isolation).
     assert res.memory.word(0x1000, 8) == 0xAAAA_BBBB_2493_7281
     assert res.memory.word(0x1008, 8) == 0x1122_3344_F810_0345
@@ -562,11 +574,9 @@ async def zcb_all_supported_ops_and_misaligned_and_reserved_traps(dut):
 
 @cocotb.test(skip=not QEMU_USABLE)
 async def qemu_differential_zcb_and_fence_i(dut):
-    """Cross-check RV64 Zcb (11 non-Zba ops) + FENCE.I bit-for-bit against QEMU."""
+    """Cross-check all 12/12 RV64 Zcb ops (including c.zext.w via Zba) + FENCE.I bit-for-bit against QEMU."""
     if not QEMU_USABLE:
         raise RuntimeError(QEMU_REASON)
-    # Note: c.zext.w -> ADD.UW decompression is verified in test_spade_decompress.py;
-    # full c.zext.w execution joins this differential check once coalesced with Zba.
     items: list[tuple[int, int]] = [
         (4, addi(0, 0, 2)),
         (4, addi(0, 0, 3)),
@@ -588,6 +598,10 @@ async def qemu_differential_zcb_and_fence_i(dut):
         (2, _c_sext_b(11)),
         (2, _c_zext_h(11)),
         (2, _c_sext_h(11)),
+        (2, _c_mv(16, 11)),                # x16 = -128 (0xFFFF_FFFF_FFFF_FF80)
+        (2, _c_zext_w(11)),                # c.zext.w -> 0x0000_0000_FFFF_FF80 (via Zba add.uw!)
+        (4, lui(9, 0x80005)),              # x9 = 0xFFFF_FFFF_8000_5000 (bit 31 set)
+        (2, _c_zext_w(9)),                 # c.zext.w -> 0x0000_0000_8000_5000
         (4, fence_i()),                    # canonical FENCE.I
         (4, 0xFFF1908F),                   # FENCE.I with nonzero imm12/rs1/rd (ignored!)
         (2, _c_nop()),                     # test straddling FENCE.I at pc%4==2!
@@ -608,7 +622,7 @@ async def qemu_differential_zcb_and_fence_i(dut):
     expected = qref.run_reference_bytes(
         full_bytes,
         first_dump_pc,
-        cpu="rv64,c=true,zbb=true,zcb=true,a=true,zifencei=true",
+        cpu="rv64,c=true,zba=true,zbb=true,zcb=true,a=true,zifencei=true",
     )
     result = await run_core(dut, [], program_bytes=full_bytes, completion_address=0x27F0)
     result.assert_completed()

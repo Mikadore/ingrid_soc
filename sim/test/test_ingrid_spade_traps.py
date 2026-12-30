@@ -206,15 +206,17 @@ async def ecall_and_ebreak_enter_handler_never_halt(dut):
 
 @cocotb.test()
 async def illegal_encodings_trap_with_zero_extended_instruction_mtval(dut):
-    # WFI (0x10500073), SRET (0x10200073), FENCE.I (0x0000100F), and RV64M are
+    # WFI (0x10500073), SRET (0x10200073), FENCE.I (0x0000100F), Zicbom
+    # cbo.{inval,clean,flush} (funct3=2, imm12=0..2), and RV64M are
     # implemented; reserved funct7/funct3 patterns in OP, OP-32, and MISC-MEM
-    # remain illegal alongside SFENCE.VMA.
+    # remain illegal alongside SFENCE.VMA and cbo.zero.
     illegal_words = [
         0x8000000B,                                  # custom-0 (bit 31 set)
         0x0000007B,                                  # custom-3
         0x04A00033,                                  # OP with reserved funct7=0000010
         0x023312BB,                                  # OP-32 M-space reserved funct3=001
-        i_type(0, 0, 2, 0, 0x0F),                    # MISC-MEM reserved funct3=2
+        i_type(0, 0, 3, 0, 0x0F),                    # MISC-MEM reserved funct3=3
+        i_type(4, 0, 2, 0, 0x0F),                    # cbo.zero (Zicboz unsupported)
         0x12000073,                                  # SFENCE.VMA (Bare-only S-mode)
         0x12208073,                                  # SFENCE.VMA rs1!=0, rs2!=0
         0x40000033 | (1 << 12),                      # sub with funct3=1

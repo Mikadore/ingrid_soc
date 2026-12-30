@@ -19,8 +19,9 @@ Covers:
      (including `x16` matching bits `[24:20]`), cycle count parity with `nop`,
      and `pc = 0xFFFF_FFFC` next-PC fault without `order_req`; meanwhile real
      `FENCE` encodings (`0x0330000F`, `0x0000000F`, `0x8330000F`, and 1-bit
-     neighbors of `pause`) still assert `order_req`, and `FENCE.I` /
-     `0x0100100F` still trap Illegal (cause 2) without `order_req`.
+     neighbors of `pause`) still assert `order_req`, and reserved `MISC-MEM`
+     `funct3=3` (`0x0000300F` / `0x0100300F`) trap Illegal (cause 2) without
+     `order_req`.
   4. QEMU differential cross-check (`-cpu rv64,c=true,zbb=true,a=true,
      zihintntl=true,zicbop=true,zihintpause=true`) matching all 32 registers.
 """
@@ -439,7 +440,8 @@ async def zihintpause_never_asserts_order_req_while_fence_does(dut):
 
     # Sub-test B: Verify PAUSE asserts 0 barriers while normal FENCE and every
     # 1-bit-adjacent MISC-MEM funct3=000 encoding STILL assert order_req, and
-    # FENCE.I (0x0000100F) + 0x0100100F trap Illegal (cause 2) without order_req!
+    # reserved MISC-MEM funct3=3 (0x0000300F / 0x0100300F) trap Illegal (cause 2)
+    # without order_req!
     handler_b = [
         csrrs(20, CSR_MCAUSE, 0),
         addi(1, 29, 29),

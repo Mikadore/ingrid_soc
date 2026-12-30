@@ -1435,10 +1435,12 @@ class MachineCsrModel:
         instret_retire: bool = False,
         wrote_mcycle: bool = False,
         wrote_minstret: bool = False,
+        mcountinhibit: int | None = None,
     ) -> None:
-        if not wrote_mcycle and not (self.mcountinhibit & 0x1):
+        inhibit = self.mcountinhibit if mcountinhibit is None else mcountinhibit
+        if not wrote_mcycle and not (inhibit & 0x1):
             self.mcycle = (self.mcycle + 1) & MASK64
-        if not wrote_minstret and instret_retire and not (self.mcountinhibit & 0x4):
+        if not wrote_minstret and instret_retire and not (inhibit & 0x4):
             self.minstret = (self.minstret + 1) & MASK64
 
     def csr_query(
@@ -1471,6 +1473,7 @@ class MachineCsrModel:
         advance_counters: bool = False,
     ) -> None:
         """Apply a legal CSR write on a rising edge."""
+        pre_mcountinhibit = self.mcountinhibit
         wrote_mcycle = False
         wrote_minstret = False
         if (
@@ -1567,6 +1570,7 @@ class MachineCsrModel:
                 instret_retire=instret_retire,
                 wrote_mcycle=wrote_mcycle,
                 wrote_minstret=wrote_minstret,
+                mcountinhibit=pre_mcountinhibit,
             )
 
     def trap(self, cause: int, pc: int, tval: int) -> None:

@@ -1,28 +1,32 @@
 # Spade workspace and simulation path
 
 The repository root is the Swim project. `ingrid_spade_core` is a sequential
-RV64IM M/U-mode core connecting fetch, decoder, register file, registered ALU,
+**RV64IMACSU + `Zicsr` + `Zicntr` + `Zihpm` (0-mapped) + `Zifencei` + `Zba` +
+`Zbb` + `Zbs` + `Zcb` + `Zicbom` + `Zicbop` + `Zihintntl` + `Zihintpause` +
+`Zimop` + `Zcmop`** M/S/U-mode core (`satp=Bare`, no MMU) connecting fetch,
+decompressor (`src/decompress.spade`), decoder (`src/decode.spade`), register
+file, registered ALU (`src/alu.spade`), bitmanip unit (`src/bitmanip.spade`),
 RV64M multiplier/divider (`src/multiplier.spade`, `src/divider.spade`),
-machine/PMP CSR block (`src/csr.spade`, `src/pmp.spade`), and the Avalon memory
-adapter (`src/memory_unit.spade`), alongside core-domain peripherals
+M/S/U/PMP/counter CSR block (`src/csr.spade`, `src/pmp.spade`), and the Avalon
+memory adapter (`src/memory_unit.spade`), alongside core-domain peripherals
 `src/uart.spade`, `src/clint.spade`, and the 16 KiB DDR3 unified L1 cache
 `src/cache_l1_v0.spade`. The shared Avalon-MM signal bundles and helpers for
 Ingrid's current single-beat, byte-enabled, explicit-`readdatavalid`,
 `waitrequestAllowance = 0` traffic subset live in `src/avalon_mm.spade`; the
 memory adapter, core, UART, CLINT, L1 cache, and adapter test top all use it
 without changing their exported flat HDL ports. It implements the unprivileged
-RV64I base integer set, all 13 RV64M multiply/divide instructions
-([RV64M](rv64m-extension.md)), genuine `WFI`
-([HPS Boot Handoff](../../features/hps-boot-handoff.md)), Machine and User
-privilege modes with 8-entry PMP (`pmpcfg0`/`pmpaddr0..7`), and 23 M-mode CSRs
-(trap/interrupt CSRs, `misa`, `0xF11`–`0xF15` MRO Machine Information CSRs with
-`csr[11:10] == 2'b11` read-only write-trap enforcement, plus PMP CSRs), the six
-Zicsr operations, `MRET`, the documented synchronous trap causes, and the three
+RV64IMAC base + bitmanip/compressed/cache/hint/MOP extensions, genuine `WFI`
+([HPS Boot Handoff](../../features/hps-boot-handoff.md)), Machine/Supervisor/User
+privilege modes with 8-entry PMP (`pmpcfg0`/`pmpaddr0..7`), and 131 CSRs (44
+M/S/PMP/`Zicntr`/envcfg CSRs + 87 hardwired-zero `Zihpm` v0 CSRs, with
+`csr[11:10] == 2'b11` read-only write-trap enforcement), the six Zicsr
+operations, `MRET`/`SRET`, the documented synchronous trap causes, and the three
 level-sensitive interrupt inputs (`irq_external`, `irq_software`, `irq_timer`).
 It does not implement virtual memory / MMU, F/D extensions, or Linux
 (DDR3 is backed by the 16 KiB direct-mapped write-through `ingrid_cache_l1_v0`
-and `Zifencei` `FENCE.I` is implemented via platform barrier + L1 invalidation;
-see [DDR3 & L1 Cache](../../features/ddr3-and-l1-cache.md)). After reset the core
+and `Zifencei` `FENCE.I` + `Zicbom` `cbo.{inval,clean,flush}` are implemented
+via the platform wrapper + L1 cache; see
+[DDR3 & L1 Cache](../../features/ddr3-and-l1-cache.md)). After reset the core
 begins in M-mode fetching at byte address zero. For a visual guided walkthrough
 of the core and its modules, see
 [Ingrid Core Overview](../../core-overview/index.md).
