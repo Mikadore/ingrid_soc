@@ -134,13 +134,16 @@ DE10-Nano User Manual Table 3-11:
 | Signal | Top-level port | FPGA package pin | Arduino header signal | Adapter/Pi connection |
 |---|---|---|---|---|
 | Fabric TX | `FABRIC_UART_TX` | `PIN_AG13` | D0/RX (`Arduino_IO0`) | Pi physical pin 10, GPIO15/RXD0 |
-| Fabric RX | `FABRIC_UART_RX` | `PIN_AF13` | D1/TX (`Arduino_IO1`) | Pi physical pin 8, GPIO14/TXD0 |
+| Fabric RX | `FABRIC_UART_RX` | `PIN_AG10` | D2 (`Arduino_IO2`) | Pi physical pin 8, GPIO14/TXD0 |
 | Ground | — | board GND | Arduino header GND | Pi physical pin 6, GND |
 
-Both FPGA pins use `3.3-V LVTTL` in the QSF. D0/RX is the FPGA TX output in
-this design; D1/TX is the FPGA RX input. The Arduino labels describe the
-usual Arduino-side direction. Do not apply 5 V to these signals or connect
-either board's power pin. The onboard J4 FT232R is HPS-only.
+Both FPGA pins use `3.3-V LVTTL` in the QSF, and `FABRIC_UART_RX` enables
+`WEAK_PULL_UP_RESISTOR ON` so an unconnected RX pin idles high instead of
+generating continuous framing errors. D0/RX is the FPGA TX output in this
+design; D2 (`Arduino_IO2`) is the FPGA RX input (moved from D1/`PIN_AF13`
+after live bring-up found `PIN_AF13` stuck low on the target DE10-Nano). Do
+not apply 5 V to these signals or connect either board's power pin. The
+onboard J4 FT232R is HPS-only.
 
 ### Raspberry Pi Zero 2 W wiring
 
@@ -152,7 +155,7 @@ ends. Cross TX and RX, and connect ground:
 | DE10-Nano Arduino header | FPGA signal | Raspberry Pi Zero 2 W header | Pi signal |
 |---|---|---:|---|
 | D0/RX (`Arduino_IO0`) | FPGA TX (`FABRIC_UART_TX`, `PIN_AG13`) | physical pin 10 | GPIO15 / RXD0 (`/dev/serial0` receive) |
-| D1/TX (`Arduino_IO1`) | FPGA RX (`FABRIC_UART_RX`, `PIN_AF13`) | physical pin 8 | GPIO14 / TXD0 (`/dev/serial0` transmit) |
+| D2 (`Arduino_IO2`) | FPGA RX (`FABRIC_UART_RX`, `PIN_AG10`) | physical pin 8 | GPIO14 / TXD0 (`/dev/serial0` transmit) |
 | GND | common ground | physical pin 6 | GND |
 
 The UART signals are already 3.3 V; connect only TX, RX, and ground. The Pi
@@ -165,16 +168,14 @@ console so `/dev/serial0` is available to the reader. Open it at 115200 baud,
 `picocom -b 115200 /dev/serial0`. Start the reader before issuing `boot run`
 so the one-time `INGRID\r\n` banner is not missed.
 
-**Hardware status (updated 2026-12-26; see [docs/28-hps-uart-board-evidence.md](../history/bringup-log/28-hps-uart-board-evidence.md)):**
-the Dec 25 UART GHRD SOF (`e15fd98`) was programmed over JTAG on the
-DE10-Nano and booted with the migrated Rust `ingrid-hps` CLI and Zig
-`uart-payload.bin`. `pi-zero` captured `INGRID\r\n` cleanly on `/dev/serial0`
-at 115200 8N1 across both an initial run and a post-power-cycle cold-boot
-rerun, and a second doorbell was rejected with `PAYLOAD_ACTIVE` (`0x6`) while
-the payload counter kept advancing. Bidirectional RX echo (`pi-zero ->
-DE10-Nano` on `PIN_AF13`) returned no bytes and remains open to check on the
-physical RX jumper/path. The onboard J4 interface remains the HPS Linux
-console.
+**Hardware status (updated 2026-12-30; earlier TX-only run in [docs/28-hps-uart-board-evidence.md](../history/bringup-log/28-hps-uart-board-evidence.md)):**
+after moving `FABRIC_UART_RX` to `PIN_AG10` (`Arduino_IO2`) with
+`WEAK_PULL_UP_RESISTOR ON`, live DE10-Nano testing with the polled
+`sw/uart-rx-probe` firmware verified:
+- empty-header idle (`ovr = 0`, `fe = 0`),
+- physical loopback (`Arduino_IO0 ↔ Arduino_IO2`: 4/4 bytes `"U5RX"` matched, `ovr = 0`, `fe = 0`), and
+- bidirectional Pi Zero 2 W exchange (`pi-zero` `/dev/serial0` at 115200 8N1 sending `"HI!\n"` into `Arduino_IO2` and capturing `RX n=0x1..0x4` responses from `Arduino_IO0`, `ovr = 0`, `fe = 0`).
+The onboard J4 interface remains the HPS Linux console.
 
 ## 4. Verification status in this tree
 
@@ -212,5 +213,5 @@ console.
   completed successfully with Quartus Prime 25.1 Standard Lite for
   `5CSEBA6U23I7`. The fitter and Timing Analyzer completed; the fitted pin
   report confirms `FABRIC_UART_TX` on `AG13` (Arduino D0/RX) and
-  `FABRIC_UART_RX` on `AF13` (Arduino D1/TX), both 3.3-V LVTTL. The board
-  programming/observation step remains manual.
+  `FABRIC_UART_RX` on `AG10` (Arduino D2, `WEAK_PULL_UP_RESISTOR ON`), both
+  3.3-V LVTTL. Board programming remains explicit/manual.

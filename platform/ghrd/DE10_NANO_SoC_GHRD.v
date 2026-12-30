@@ -83,10 +83,11 @@ module DE10_NANO_SoC_GHRD(
     //////////// SW //////////
     input    [ 3: 0]    SW,
 
-    //////////// Fabric UART (Arduino header D0/D1) //////////
-    // D0/RX = Arduino_IO0/PIN_AG13 is TX from the FPGA; D1/TX =
-    // Arduino_IO1/PIN_AF13 is RX to the FPGA. The onboard J4 FT232R is
-    // wired only to the HPS UART, not to these fabric pins.
+    //////////// Fabric UART (Arduino header D0/D2) //////////
+    // D0/RX = Arduino_IO0/PIN_AG13 is TX from the FPGA; D2 =
+    // Arduino_IO2/PIN_AG10 is RX to the FPGA (with weak pull-up enabled in
+    // the QSF). The onboard J4 FT232R is wired only to the HPS UART, not to
+    // these fabric pins.
     output              FABRIC_UART_TX,
     input               FABRIC_UART_RX
 );
@@ -202,7 +203,7 @@ soc_system u0(
                .hps_0_f2h_debug_reset_req_reset_n(~hps_debug_reset),        //      hps_0_f2h_debug_reset_req.reset_n
                .hps_0_f2h_stm_hw_events_stm_hwevents(stm_hw_events),        //        hps_0_f2h_stm_hw_events.stm_hwevents
                .hps_0_f2h_warm_reset_req_reset_n(~hps_warm_reset),          //       hps_0_f2h_warm_reset_req.reset_n
-               // Fabric UART to Arduino D0/RX and D1/TX header pins
+               // Fabric UART to Arduino D0/RX and D2 header pins
                .uart_tx(FABRIC_UART_TX),                                    //                               uart.tx
                .uart_rx(FABRIC_UART_RX)                                     //                               uart.rx
 

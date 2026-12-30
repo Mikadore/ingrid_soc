@@ -65,6 +65,7 @@ ALIAS_BOOTLOADER = "bootloader"
 ALIAS_PAYLOAD = "payload"
 ALIAS_UART_PAYLOAD = "uart-payload"
 ALIAS_UMODE_PAYLOAD = "umode-payload"
+ALIAS_UART_RX_PROBE = "uart-rx-probe"
 ALIAS_INGRID_KERNEL = "ingrid-kernel"
 ALIAS_HPS = "hps"
 ALIAS_HPS_SIM = "hps-sim"
@@ -364,6 +365,12 @@ def _firmware(
         ALIAS_UMODE_PAYLOAD,
         "Zig U-mode + PMP smoke payload (ELF/dis/binary/map/audit)",
     )
+    if project.uart_rx_probe is not None:
+        emit_image(
+            project.uart_rx_probe,
+            ALIAS_UART_RX_PROBE,
+            "Minimal polled Zig UART RX probe (ELF/dis/binary/map/audit)",
+        )
 
     if project.kernel is not None:
         kcfg = project.kernel

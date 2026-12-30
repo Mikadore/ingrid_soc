@@ -493,6 +493,8 @@ class ProjectConfig:
     #: Optional standalone Zig kernel project (kernel/build.zig) staged via the
     #: bootloader payload flow.
     kernel: ZigKernelConfig | None = None
+    #: Optional minimal polled UART RX hardware probe payload.
+    uart_rx_probe: ZigImageConfig | None = None
     #: build-system policy records (pybuild.config.decisions); build.py
     #: passes them explicitly so the description dependency is visible.
     decisions: tuple[Decision, ...] = ALL_DECISIONS
