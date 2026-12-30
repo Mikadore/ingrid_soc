@@ -1,10 +1,14 @@
 """Prepare Swim-generated SystemVerilog for the Quartus parser.
 
-Spade emits escaped module identifiers such as ``\\std::conv::...``. These
-are valid Verilog identifiers, but Quartus 25.1 parses ``::`` as a scope
-operator even inside an escaped identifier. For the Quartus input only, this
-module maps each scoped escaped identifier to a deterministic flat identifier.
-The original Swim output remains the source for Bender and simulation.
+Spade emits escaped module identifiers such as ``\\std::conv::...`` and
+Yosys-style ``(* src = "..." *)`` source-location attributes. The scoped
+escaped identifiers are valid Verilog, but Quartus 25.1 parses ``::`` as a
+scope operator even inside an escaped identifier; and Quartus emits thousands
+of ``Warning (10335): Unrecognized synthesis attribute "src"`` diagnostics for
+the ``src`` annotations. For the Quartus input only, this module strips those
+``src`` attributes (preserving all other synthesis attributes) and maps each
+scoped escaped identifier to a deterministic flat identifier. The original
+Swim output remains untouched for Bender and simulation.
 """
 
 from __future__ import annotations
@@ -17,6 +21,14 @@ from pathlib import Path
 from pybuild.ninja.emitter import write_if_changed
 
 _ESCAPED_IDENTIFIER = re.compile(r"\\([^\s]+)")
+_SRC_ATTR_LINE = re.compile(r'^[ \t]*\(\*[ \t]*src[ \t]*=[ \t]*"[^"]*"[ \t]*\*\)[ \t]*\r?\n', re.MULTILINE)
+_SRC_ATTR_INLINE = re.compile(r'\(\*[ \t]*src[ \t]*=[ \t]*"[^"]*"[ \t]*\*\)[ \t]*')
+
+
+def strip_src_attributes(systemverilog: str) -> str:
+    """Remove Yosys/Spade ``(* src = "..." *)`` annotations unrecognized by Quartus."""
+    without_lines = _SRC_ATTR_LINE.sub("", systemverilog)
+    return _SRC_ATTR_INLINE.sub("", without_lines)
 
 
 def flatten_scoped_identifier(identifier: str) -> str:
@@ -38,16 +50,21 @@ def flatten_scoped_identifiers(systemverilog: str) -> str:
     return _ESCAPED_IDENTIFIER.sub(replace, systemverilog)
 
 
+def prepare_quartus_verilog(systemverilog: str) -> str:
+    """Prepare generated Spade SystemVerilog for Quartus synthesis."""
+    return flatten_scoped_identifiers(strip_src_attributes(systemverilog))
+
+
 def write_quartus_verilog(source: Path, output: Path) -> bool:
     """Render a Quartus-compatible copy, preserving its mtime on no-op runs."""
     text = source.read_text(encoding="utf-8")
-    return write_if_changed(output, flatten_scoped_identifiers(text))
+    return write_if_changed(output, prepare_quartus_verilog(text))
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="pybuild.spade_verilog",
-        description="Flatten scoped identifiers in the Quartus copy of Spade RTL.",
+        description="Prepare the Quartus copy of Spade RTL (strip src attrs, flatten scoped names).",
     )
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)

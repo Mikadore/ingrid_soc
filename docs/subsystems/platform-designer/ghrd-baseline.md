@@ -83,11 +83,14 @@ resets `default_nettype wire` at its end; it sits directly after `spade.sv`
 in the component filesets, so the rest of the compile order is unaffected.
 
 Spade's generated escaped module identifiers include `::` namespace
-separators. Quartus 25.1 parses those as scope operators and rejects the
-otherwise valid identifiers, so the Ninja graph also produces
-`build/spade.quartus.sv` with deterministic flat module names for Platform
-Designer. The original `build/spade.sv` remains the Bender and simulation
-input; neither generated file should be edited by hand.
+separators, and Swim emits Yosys-style `(* src = "..." *)` source-location
+attributes. Quartus 25.1 parses `::` as a scope operator (failing compilation)
+and emits thousands of `Warning (10335)` diagnostics for `src` attributes, so
+the Ninja graph produces `build/spade.quartus.sv` via `pybuild.spade_verilog`
+with `(* src = "..." *)` stripped (preserving all other synthesis attributes)
+and deterministic flat module names for Platform Designer. The original
+`build/spade.sv` remains the Bender and simulation input; neither generated
+file should be edited by hand.
 
 The QSF now explicitly registers the top-level HDL and removes the dangling
 `intr_capturer.v` entry, which did not exist in the reviewed copy. The
@@ -102,10 +105,14 @@ With Quartus Prime Lite 25.1std installed:
 ```bash
 source toolchain/env-quartus.sh
 uv run ingrid graph soc
-ninja -f build/build.ninja platform-generate  # Qsys and sopcinfo
-ninja -f build/build.ninja ghrd-bitstream      # full compile, SOF and handoff
-ninja -f build/build.ninja ghrd-rbf            # optional SOF to RBF conversion
-ninja -f build/build.ninja test-ip-questa      # Questa cocotb suite for the RAM IP
+ninja -f build/build.ninja platform-generate      # Qsys, sopcinfo, staged Spade & bootloader HEX
+ninja -f build/build.ninja ghrd-bitstream         # full sign-off compile, SOF, and 4-corner STA
+ninja -f build/build.ninja ghrd-rbf               # optional SOF to RBF conversion
+ninja -f build/build.ninja ghrd-bitstream-fast    # fast dev compile (FAST FIT, skips STA -> *_fast.sof)
+ninja -f build/build.ninja ghrd-rbf-fast          # optional fast dev SOF to RBF conversion
+ninja -f build/build.ninja ghrd-update-mif        # bootloader-only HEX refresh in DE10_NANO_SoC_GHRD.sof (~20s)
+ninja -f build/build.ninja ghrd-update-mif-fast   # bootloader-only HEX refresh in DE10_NANO_SoC_GHRD_fast.sof (~20s)
+ninja -f build/build.ninja test-ip-questa         # Questa cocotb suite for the RAM IP
 ```
 
 Python declares the input files in `build.py` and Ninja stages only those
@@ -115,7 +122,28 @@ directory. Platform Designer component metadata and the wrapper for the
 Spade core are staged under
 `platform/ghrd/ip/ingrid_spade_core/`; the HPS bring-up register component is
 staged under `platform/ghrd/ip/ingrid_bringup/`; the Swim-generated
-`build/spade.sv` is an input to the `platform-generate` edge. `soc` continues to mean the existing
+`build/spade.sv` is transformed into `build/spade.quartus.sv` and staged into
+`build/ghrd/soc_system/synthesis/submodules/spade.sv` by a dedicated post-QSys
+Ninja edge (`GHRD_STAGE_SPADE`), and `build/sw/bootloader/bootloader.hex` is
+staged by `GHRD_STAGE_INIT_HEX` (both into `submodules/` and the project root
+for `quartus_cdb --update_mif`). Because `QSYS_BASELINE` only has an
+order-only prerequisite on `build/spade.quartus.sv`, pure Spade RTL edits and
+bootloader-only edits skip the ~90s `qsys-generate` run while QSys structural
+edits (`.qsys`, `*_hw.tcl`, platform map/clock) regenerate QSys and re-sync
+both files automatically.
+
+> [!NOTE]
+> **Sign-off vs. fast developer iteration:** `ghrd-bitstream-fast` writes an
+> isolated `build/ghrd/output_files/DE10_NANO_SoC_GHRD_fast.sof` using
+> `FITTER_EFFORT "FAST FIT"`, `PLACEMENT_EFFORT_MULTIPLIER 0.5`,
+> `ROUTER_EFFORT_MULTIPLIER 0.5`, `OPTIMIZE_MULTI_CORNER_TIMING OFF`, and
+> skips `quartus_sta`. It is intended
+> for rapid functional iteration only; always run `ghrd-bitstream` for full
+> 4-corner timing sign-off. `ghrd-update-mif` and `ghrd-update-mif-fast`
+> refresh only the on-chip RAM bootloader HEX inside an already-fitted database
+> via `quartus_cdb --update_mif` + `quartus_asm` (verifying that
+> `soc_system_onchip_memory2_0.hex` was processed, not skipped) and do not
+> pick up RTL changes. `soc` continues to mean the existing
 blinky smoke design. The future `ingrid-platform-generate` remains blocked
 pending Ingrid's own map, IRQs and wiring; this reference build does not
 resolve them. Connecting the core does not verify core execution,
