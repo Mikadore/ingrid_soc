@@ -1,11 +1,20 @@
 `default_nettype none
-import ingrid_svc_pkg::*;
+import ingrid_svc_pkg::alu_asrc_e;
+import ingrid_svc_pkg::alu_bsrc_e;
+import ingrid_svc_pkg::alu_op_e;
+import ingrid_svc_pkg::branch_op_e;
+import ingrid_svc_pkg::div_op_e;
+import ingrid_svc_pkg::kind_e;
+import ingrid_svc_pkg::mem_op_e;
+import ingrid_svc_pkg::mul_op_e;
+import ingrid_svc_pkg::sys_op_e;
+import ingrid_svc_pkg::uop_t;
 
 // Thin flat-port DUT for the internal decoder Cocotb suite. Enum outputs
 // carry the typed package encoding values (same numeric mapping as
 // sim/ref/reference.py) rather than compiler-chosen struct packing.
 module ingrid_svc_decode_dut (
-    input  logic [31:0] instr,
+    input  wire logic [31:0] instr,
     output logic        illegal,
     output kind_e       kind,
     output logic [4:0]  rs1,

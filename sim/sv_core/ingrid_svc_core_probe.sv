@@ -1,20 +1,20 @@
 `default_nettype none
-import ingrid_svc_pkg::*;
+import ingrid_svc_pkg::state_e;
 
 // Probe wrapper for internal core verification. The boundary ports are a
 // straight pass-through of ingrid_svc_core; the extra observation outputs are
 // simulation-only hierarchical reads of action/state registers. Verilator and
 // Questa resolve these references; synthesis never compiles this top.
 module ingrid_svc_core_probe (
-    input  logic        clk,
-    input  logic        rst,
-    input  logic        avm_waitrequest,
-    input  logic [63:0] avm_readdata,
-    input  logic        avm_readdatavalid,
-    input  logic        irq_software,
-    input  logic        irq_timer,
-    input  logic        irq_external,
-    input  logic [4:0]  dbg_addr,
+    input  wire logic        clk,
+    input  wire logic        rst,
+    input  wire logic        avm_waitrequest,
+    input  wire logic [63:0] avm_readdata,
+    input  wire logic        avm_readdatavalid,
+    input  wire logic        irq_software,
+    input  wire logic        irq_timer,
+    input  wire logic        irq_external,
+    input  wire logic [4:0]  dbg_addr,
     output logic [31:0] avm_address,
     output logic        avm_read,
     output logic        avm_write,

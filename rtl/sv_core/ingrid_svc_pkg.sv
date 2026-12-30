@@ -5,9 +5,6 @@
 // fixed 32-bit instruction width INSTR_WIDTH, physical Avalon address width
 // ADDR_WIDTH. The drop-in boundary currently requires ADDR_WIDTH == 32.
 package ingrid_svc_pkg;
-    parameter int unsigned XLEN = 64;
-    parameter int unsigned INSTR_WIDTH = 32;
-    parameter int unsigned ADDR_WIDTH = 32;
 
     typedef enum logic [3:0] {
         ALU_OP_ADD,
@@ -164,9 +161,9 @@ package ingrid_svc_pkg;
     localparam logic [63:0] CAUSE_ECALL = 64'd11;
 
     localparam logic [63:0] IRQ_CAUSE_BIT = 64'h8000000000000000;
-    localparam logic [63:0] IRQ_CAUSE_EXT = 64'h800000000000000b;
-    localparam logic [63:0] IRQ_CAUSE_SW = 64'h8000000000000003;
-    localparam logic [63:0] IRQ_CAUSE_TIMER = 64'h8000000000000007;
+    localparam logic [63:0] IRQ_CAUSE_EXT = IRQ_CAUSE_BIT | 64'd11;
+    localparam logic [63:0] IRQ_CAUSE_SW = IRQ_CAUSE_BIT | 64'd3;
+    localparam logic [63:0] IRQ_CAUSE_TIMER = IRQ_CAUSE_BIT | 64'd7;
 
     // mip / mie implemented bit positions for the three core IRQ inputs.
     localparam logic [63:0] IRQ_PENDING_SW = 64'h0000000000000008;
@@ -184,37 +181,27 @@ package ingrid_svc_pkg;
     localparam logic [11:0] CSR_MIP = 12'h344;
 
     // ---- Immediate extraction helpers (package-level, fully combinational).
-    function automatic logic [63:0] imm_i(input logic [31:0] instr);
-        logic [11:0] raw;
-        raw = instr[31:20];
+    function automatic logic [63:0] imm_i(input logic [11:0] raw);
         imm_i = {{52{raw[11]}}, raw};
     endfunction
 
-    function automatic logic [63:0] imm_s(input logic [31:0] instr);
-        logic [11:0] raw;
-        raw = {instr[31:25], instr[11:7]};
+    function automatic logic [63:0] imm_s(input logic [11:0] raw);
         imm_s = {{52{raw[11]}}, raw};
     endfunction
 
-    function automatic logic [63:0] imm_b(input logic [31:0] instr);
-        logic [12:0] raw;
-        raw = {instr[31], instr[7], instr[30:25], instr[11:8], 1'b0};
+    function automatic logic [63:0] imm_b(input logic [12:0] raw);
         imm_b = {{51{raw[12]}}, raw};
     endfunction
 
-    function automatic logic [31:0] imm_u32(input logic [31:0] instr);
-        imm_u32 = {instr[31:12], 12'b0};
+    function automatic logic [31:0] imm_u32(input logic [19:0] raw);
+        imm_u32 = {raw, 12'b0};
     endfunction
 
-    function automatic logic [63:0] imm_u(input logic [31:0] instr);
-        logic [31:0] raw;
-        raw = imm_u32(instr);
-        imm_u = {{32{raw[31]}}, raw};
+    function automatic logic [63:0] imm_u(input logic [19:0] raw);
+        imm_u = {{32{raw[19]}}, raw, 12'b0};
     endfunction
 
-    function automatic logic [63:0] imm_j(input logic [31:0] instr);
-        logic [20:0] raw;
-        raw = {instr[31], instr[19:12], instr[20], instr[30:21], 1'b0};
+    function automatic logic [63:0] imm_j(input logic [20:0] raw);
         imm_j = {{43{raw[20]}}, raw};
     endfunction
 
@@ -236,9 +223,9 @@ package ingrid_svc_pkg;
 
     // Fetch half selection by physical address bit 2.
     function automatic logic [31:0] fetch_instruction(
-        input logic [63:0] readdata, input logic [2:0] addr_low
+        input logic [63:0] readdata, input logic addr_byte2
     );
-        fetch_instruction = addr_low[2] ? readdata[63:32] : readdata[31:0];
+        fetch_instruction = addr_byte2 ? readdata[63:32] : readdata[31:0];
     endfunction
 
     // Extract a naturally aligned little-endian data access lane and extend.

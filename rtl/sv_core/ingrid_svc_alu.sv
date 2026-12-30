@@ -1,5 +1,27 @@
 `default_nettype none
-import ingrid_svc_pkg::*;
+import ingrid_svc_pkg::ALU_OP_ADD;
+import ingrid_svc_pkg::ALU_OP_ADDW;
+import ingrid_svc_pkg::ALU_OP_AND;
+import ingrid_svc_pkg::ALU_OP_OR;
+import ingrid_svc_pkg::ALU_OP_SLL;
+import ingrid_svc_pkg::ALU_OP_SLLW;
+import ingrid_svc_pkg::ALU_OP_SLT;
+import ingrid_svc_pkg::ALU_OP_SLTU;
+import ingrid_svc_pkg::ALU_OP_SRA;
+import ingrid_svc_pkg::ALU_OP_SRAW;
+import ingrid_svc_pkg::ALU_OP_SRL;
+import ingrid_svc_pkg::ALU_OP_SRLW;
+import ingrid_svc_pkg::ALU_OP_SUB;
+import ingrid_svc_pkg::ALU_OP_SUBW;
+import ingrid_svc_pkg::ALU_OP_XOR;
+import ingrid_svc_pkg::BR_EQUAL;
+import ingrid_svc_pkg::BR_GREATER_OR_EQUAL_SIGNED;
+import ingrid_svc_pkg::BR_GREATER_OR_EQUAL_UNSIGNED;
+import ingrid_svc_pkg::BR_LESS_SIGNED;
+import ingrid_svc_pkg::BR_LESS_UNSIGNED;
+import ingrid_svc_pkg::BR_NOT_EQUAL;
+import ingrid_svc_pkg::alu_op_e;
+import ingrid_svc_pkg::branch_op_e;
 
 // Combinational RV64I ALU plus deliberately separate datapaths:
 // - one shared 65-bit adder/subtractor for ADD/SUB/ADDW/SUBW and SLT/SLTU;
@@ -8,17 +30,17 @@ import ingrid_svc_pkg::*;
 // - a separate branch comparator;
 // - separate PC+imm and 65-bit PC+4 adders outside the ALU result path.
 module ingrid_svc_alu (
-    input  alu_op_e    op,
-    input  logic [63:0] a,
-    input  logic [63:0] b,
+    input  wire alu_op_e    op,
+    input  wire logic [63:0] a,
+    input  wire logic [63:0] b,
     output logic [63:0] result,
-    input  logic [63:0] pc,
-    input  logic [63:0] pc_imm,
+    input  wire logic [63:0] pc,
+    input  wire logic [63:0] pc_imm,
     output logic [63:0] pc_plus_imm,
     output logic [64:0] pc_plus_four_wide,
-    input  branch_op_e  branch_op,
-    input  logic [63:0] cmp_a,
-    input  logic [63:0] cmp_b,
+    input  wire branch_op_e  branch_op,
+    input  wire logic [63:0] cmp_a,
+    input  wire logic [63:0] cmp_b,
     output logic        branch_taken
 );
     logic [64:0] add_a;

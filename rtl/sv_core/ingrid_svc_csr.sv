@@ -1,5 +1,25 @@
 `default_nettype none
-import ingrid_svc_pkg::*;
+import ingrid_svc_pkg::CSR_MCAUSE;
+import ingrid_svc_pkg::CSR_MEPC;
+import ingrid_svc_pkg::CSR_MIE;
+import ingrid_svc_pkg::CSR_MIP;
+import ingrid_svc_pkg::CSR_MSCRATCH;
+import ingrid_svc_pkg::CSR_MSTATUS;
+import ingrid_svc_pkg::CSR_MTVAL;
+import ingrid_svc_pkg::CSR_MTVEC;
+import ingrid_svc_pkg::IRQ_CAUSE_EXT;
+import ingrid_svc_pkg::IRQ_CAUSE_SW;
+import ingrid_svc_pkg::IRQ_CAUSE_TIMER;
+import ingrid_svc_pkg::IRQ_PENDING_EXT;
+import ingrid_svc_pkg::IRQ_PENDING_SW;
+import ingrid_svc_pkg::IRQ_PENDING_TIMER;
+import ingrid_svc_pkg::SYS_CSRRC;
+import ingrid_svc_pkg::SYS_CSRRCI;
+import ingrid_svc_pkg::SYS_CSRRS;
+import ingrid_svc_pkg::SYS_CSRRSI;
+import ingrid_svc_pkg::SYS_CSRRW;
+import ingrid_svc_pkg::SYS_CSRRWI;
+import ingrid_svc_pkg::sys_op_e;
 
 // M-mode CSR storage, query/write semantics and trap/interrupt bookkeeping
 // (docs/18 sections 3.1, 5 and 6). Query outputs are combinational and remain
@@ -7,23 +27,23 @@ import ingrid_svc_pkg::*;
 // rst > trap_valid > mret_valid > csr_commit. `mip` is a live combinational
 // view of the three synchronous IRQ inputs and has no stored state.
 module ingrid_svc_csr (
-    input  logic        clk,
-    input  logic        rst,
-    input  logic        csr_check,
-    input  logic        csr_commit,
-    input  sys_op_e     csr_op,
-    input  logic [11:0] csr_address,
-    input  logic [63:0] csr_source,
-    input  logic [4:0]  csr_source_field,
-    input  logic [4:0]  csr_rd,
-    input  logic        trap_valid,
-    input  logic [63:0] trap_cause,
-    input  logic [63:0] trap_pc,
-    input  logic [63:0] trap_tval,
-    input  logic        mret_valid,
-    input  logic        irq_software,
-    input  logic        irq_timer,
-    input  logic        irq_external,
+    input  wire logic        clk,
+    input  wire logic        rst,
+    input  wire logic        csr_check,
+    input  wire logic        csr_commit,
+    input  wire sys_op_e     csr_op,
+    input  wire logic [11:0] csr_address,
+    input  wire logic [63:0] csr_source,
+    input  wire logic [4:0]  csr_source_field,
+    input  wire logic [4:0]  csr_rd,
+    input  wire logic        trap_valid,
+    input  wire logic [63:0] trap_cause,
+    input  wire logic [63:0] trap_pc,
+    input  wire logic [63:0] trap_tval,
+    input  wire logic        mret_valid,
+    input  wire logic        irq_software,
+    input  wire logic        irq_timer,
+    input  wire logic        irq_external,
     output logic [63:0] csr_read_value,
     output logic        csr_illegal,
     output logic        interrupt_pending,
@@ -41,7 +61,6 @@ module ingrid_svc_csr (
 );
     localparam logic [63:0] MSTATUS_MPP_FIXED = 64'h0000000000001800;
     localparam logic [63:0] ADDR_MASK = 64'hfffffffffffffffc;
-    localparam logic [63:0] ALL_ONES = 64'hffffffffffffffff;
 
     logic [63:0] mstatus_q, mtvec_q, mepc_q, mcause_q, mtval_q, mie_q, mscratch_q;
     logic        is_csr_op_v, is_immediate_op_v, is_read_write_op_v;

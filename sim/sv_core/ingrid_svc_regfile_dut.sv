@@ -4,15 +4,15 @@
 // selects which instance's combinational read outputs are exposed through
 // style_mlab (0 = flops, 1 = replicated MLAB arrays + valid mask).
 module ingrid_svc_regfile_dut (
-    input  logic        clk,
-    input  logic        rst,
-    input  logic [4:0]  rs1,
-    input  logic [4:0]  rs2,
-    input  logic [4:0]  dbg_addr,
-    input  logic        wr_valid,
-    input  logic [4:0]  wr_rd,
-    input  logic [63:0] wr_data,
-    input  logic        style_mlab,
+    input  wire logic        clk,
+    input  wire logic        rst,
+    input  wire logic [4:0]  rs1,
+    input  wire logic [4:0]  rs2,
+    input  wire logic [4:0]  dbg_addr,
+    input  wire logic        wr_valid,
+    input  wire logic [4:0]  wr_rd,
+    input  wire logic [63:0] wr_data,
+    input  wire logic        style_mlab,
     output logic [63:0] rs1_data,
     output logic [63:0] rs2_data,
     output logic [63:0] dbg_data

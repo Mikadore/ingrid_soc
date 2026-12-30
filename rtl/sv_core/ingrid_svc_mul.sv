@@ -1,5 +1,11 @@
 `default_nettype none
-import ingrid_svc_pkg::*;
+import ingrid_svc_pkg::MUL_OP_MUL;
+import ingrid_svc_pkg::MUL_OP_MULH;
+import ingrid_svc_pkg::MUL_OP_MULHSU;
+import ingrid_svc_pkg::MUL_OP_MULHU;
+import ingrid_svc_pkg::MUL_OP_MULW;
+import ingrid_svc_pkg::MUL_OP_NONE;
+import ingrid_svc_pkg::mul_op_e;
 
 // RV64M multiplier: pipelined signed 65 x 65 multiply with operand
 // normalization selected by MulOp (sign/zero extend per MULH/MULHSU/MULHU),
@@ -10,13 +16,13 @@ import ingrid_svc_pkg::*;
 // hold under backpressure; reset clears all state.
 (* multstyle = "dsp" *)
 module ingrid_svc_mul (
-    input  logic        clk,
-    input  logic        rst,
-    input  logic        request_valid,
-    input  mul_op_e     request_op,
-    input  logic [63:0] request_a,
-    input  logic [63:0] request_b,
-    input  logic        response_ready,
+    input  wire logic        clk,
+    input  wire logic        rst,
+    input  wire logic        request_valid,
+    input  wire mul_op_e     request_op,
+    input  wire logic [63:0] request_a,
+    input  wire logic [63:0] request_b,
+    input  wire logic        response_ready,
     output logic        request_ready,
     output logic        response_valid,
     output logic [63:0] response_result
@@ -76,6 +82,7 @@ module ingrid_svc_mul (
         endcase
     end
 
+    /* verilator lint_off UNUSEDSIGNAL */
     function automatic logic [63:0] extract_result(
         input mul_op_e op, input logic signed [129:0] product
     );
@@ -87,6 +94,7 @@ module ingrid_svc_mul (
             default: extract_result = 64'b0;
         endcase
     endfunction
+    /* verilator lint_on UNUSEDSIGNAL */
 
     always_ff @(posedge clk) begin
         if (rst) begin

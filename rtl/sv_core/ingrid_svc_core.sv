@@ -1,5 +1,59 @@
 `default_nettype none
-import ingrid_svc_pkg::*;
+import ingrid_svc_pkg::ASRC_PC;
+import ingrid_svc_pkg::BSRC_IMM;
+import ingrid_svc_pkg::CAUSE_BREAKPOINT;
+import ingrid_svc_pkg::CAUSE_ECALL;
+import ingrid_svc_pkg::CAUSE_ILLEGAL;
+import ingrid_svc_pkg::CAUSE_INSN_ACCESS;
+import ingrid_svc_pkg::CAUSE_INSN_MISALIGNED;
+import ingrid_svc_pkg::CAUSE_LOAD_ACCESS;
+import ingrid_svc_pkg::CAUSE_LOAD_MISALIGNED;
+import ingrid_svc_pkg::CAUSE_STORE_ACCESS;
+import ingrid_svc_pkg::CAUSE_STORE_MISALIGNED;
+import ingrid_svc_pkg::KIND_ALU;
+import ingrid_svc_pkg::KIND_BRANCH;
+import ingrid_svc_pkg::KIND_DEAD;
+import ingrid_svc_pkg::KIND_DIVIDE;
+import ingrid_svc_pkg::KIND_FENCE;
+import ingrid_svc_pkg::KIND_ILLEGAL;
+import ingrid_svc_pkg::KIND_JUMP;
+import ingrid_svc_pkg::KIND_JUMP_REGISTER;
+import ingrid_svc_pkg::KIND_LOAD;
+import ingrid_svc_pkg::KIND_MULTIPLY;
+import ingrid_svc_pkg::KIND_STORE;
+import ingrid_svc_pkg::KIND_SYSTEM;
+import ingrid_svc_pkg::ST_BOUNDARY;
+import ingrid_svc_pkg::ST_DECODE;
+import ingrid_svc_pkg::ST_EXECUTE;
+import ingrid_svc_pkg::ST_FETCH;
+import ingrid_svc_pkg::ST_FETCH_WAIT;
+import ingrid_svc_pkg::ST_MDU_REQ;
+import ingrid_svc_pkg::ST_MDU_RESP;
+import ingrid_svc_pkg::ST_MEM;
+import ingrid_svc_pkg::ST_MEM_ISSUE;
+import ingrid_svc_pkg::ST_MEM_WAIT;
+import ingrid_svc_pkg::ST_WFI;
+import ingrid_svc_pkg::SYS_CSRRC;
+import ingrid_svc_pkg::SYS_CSRRCI;
+import ingrid_svc_pkg::SYS_CSRRS;
+import ingrid_svc_pkg::SYS_CSRRSI;
+import ingrid_svc_pkg::SYS_CSRRW;
+import ingrid_svc_pkg::SYS_CSRRWI;
+import ingrid_svc_pkg::SYS_EBREAK;
+import ingrid_svc_pkg::SYS_ECALL;
+import ingrid_svc_pkg::SYS_MRET;
+import ingrid_svc_pkg::SYS_WFI;
+import ingrid_svc_pkg::alu_asrc_e;
+import ingrid_svc_pkg::alu_bsrc_e;
+import ingrid_svc_pkg::alu_op_e;
+import ingrid_svc_pkg::fetch_instruction;
+import ingrid_svc_pkg::lane_width_mask;
+import ingrid_svc_pkg::load_lane_value;
+import ingrid_svc_pkg::mem_alignment_mask;
+import ingrid_svc_pkg::shifted_byteenable;
+import ingrid_svc_pkg::state_e;
+import ingrid_svc_pkg::store_lane_data;
+import ingrid_svc_pkg::uop_t;
 
 // From-scratch SystemVerilog Ingrid RV64IM+Zicsr M-mode core with the exact
 // ingrid_spade_core drop-in boundary (docs/30 section 1). One instruction in
@@ -14,15 +68,15 @@ module ingrid_svc_core #(
     parameter int unsigned INSTR_WIDTH = 32,
     parameter int unsigned ADDR_WIDTH = 32
 ) (
-    input  logic        clk,
-    input  logic        rst,
-    input  logic        avm_waitrequest,
-    input  logic [63:0] avm_readdata,
-    input  logic        avm_readdatavalid,
-    input  logic        irq_software,
-    input  logic        irq_timer,
-    input  logic        irq_external,
-    input  logic [4:0]  dbg_addr,
+    input  wire logic        clk,
+    input  wire logic        rst,
+    input  wire logic        avm_waitrequest,
+    input  wire logic [63:0] avm_readdata,
+    input  wire logic        avm_readdatavalid,
+    input  wire logic        irq_software,
+    input  wire logic        irq_timer,
+    input  wire logic        irq_external,
+    input  wire logic [4:0]  dbg_addr,
     output logic [31:0] avm_address,
     output logic        avm_read,
     output logic        avm_write,
@@ -39,8 +93,8 @@ module ingrid_svc_core #(
     // non-default instantiations remain outside the supported boundary.
 
     state_e      state_q, next_state_v;
-    logic [63:0] pc_q, next_pc_v;
-    logic [31:0] instruction_q, next_instruction_v;
+    logic [XLEN-1:0] pc_q, next_pc_v;
+    logic [INSTR_WIDTH-1:0] instruction_q, next_instruction_v;
     uop_t        uop_q, next_uop_v;
     logic [63:0] rs1_val_q, next_rs1_val_v, rs2_val_q, next_rs2_val_v;
     logic [63:0] mem_rsp_data_q, next_mem_rsp_data_v;
@@ -48,7 +102,7 @@ module ingrid_svc_core #(
     logic        mem_store_accepted_q, next_mem_store_accepted_v;
 
     // Registered Avalon outputs.
-    logic [31:0] avm_address_q, next_avm_address_v;
+    logic [ADDR_WIDTH-1:0] avm_address_q, next_avm_address_v;
     logic        avm_read_q, next_avm_read_v;
     logic        avm_write_q, next_avm_write_v;
     logic [63:0] avm_writedata_q, next_avm_writedata_v;
@@ -79,8 +133,11 @@ module ingrid_svc_core #(
     logic        interrupt_pending_v;
     logic [63:0] csr_read_value_v, interrupt_cause_v, csr_trap_target_v;
     logic [63:0] csr_mret_target_v;
+    /* verilator lint_off UNUSEDSIGNAL */
     logic [63:0] csr_mstatus_v, csr_mtvec_v, csr_mepc_v;
-    logic [63:0] csr_mcause_v, csr_mtval_v, csr_mie_v, csr_mip_v, csr_mscratch_v;
+    logic [63:0] csr_mcause_v, csr_mtval_v, csr_mscratch_v;
+    /* verilator lint_on UNUSEDSIGNAL */
+    logic [63:0] csr_mie_v, csr_mip_v;
 
     // Trap and commit signals produced by the trap-selection block.
     logic        trap_taken_v;
@@ -106,7 +163,7 @@ module ingrid_svc_core #(
     logic        mem_misaligned_v;
     logic [7:0]  mem_lane_mask_v, mem_byteenable_v;
     logic [63:0] mem_store_data_v;
-    logic [31:0] fetch_addr_v;
+    logic [ADDR_WIDTH-1:0] fetch_addr_v;
 
     assign pc_plus_four_v = alu_pc_plus_four_wide_v[63:0];
     assign pc_aligned_v = (pc_q[1:0] == 2'b00);
@@ -134,7 +191,7 @@ module ingrid_svc_core #(
     assign taken_target_v = (is_branch_v && branch_taken_v) || is_jump_v || is_jalr_v;
     assign seq_needed_v = is_alu_v || is_fence_v || is_load_v || is_store_v
         || (is_branch_v && !branch_taken_v);
-    assign target_v = is_jalr_v ? (alu_result_v & 64'hfffffffffffffffe) : alu_result_v;
+    assign target_v = is_jalr_v ? (alu_result_v & 64'hfffffffffffffffe) : alu_pc_plus_imm_v;
     assign target_aligned_v = (target_v[1:0] == 2'b00);
     assign target_in_range_v = (target_v[63:32] == 32'd0);
     assign mret_target_aligned_v = (csr_mret_target_v[1:0] == 2'b00);
@@ -487,13 +544,13 @@ module ingrid_svc_core #(
                         next_avm_byteenable_v = avm_byteenable_q;
                         next_state_v = ST_FETCH_WAIT;
                     end else if (avm_readdatavalid) begin
-                        next_instruction_v = fetch_instruction(avm_readdata, pc_q[2:0]);
+                        next_instruction_v = fetch_instruction(avm_readdata, pc_q[2]);
                         next_state_v = ST_DECODE;
                     end else begin
                         next_state_v = ST_FETCH_WAIT;
                     end
                 end else if (avm_readdatavalid) begin
-                    next_instruction_v = fetch_instruction(avm_readdata, pc_q[2:0]);
+                    next_instruction_v = fetch_instruction(avm_readdata, pc_q[2]);
                     next_state_v = ST_DECODE;
                 end else begin
                     next_state_v = ST_FETCH_WAIT;

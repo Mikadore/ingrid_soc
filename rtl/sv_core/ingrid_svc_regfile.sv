@@ -13,14 +13,14 @@
 module ingrid_svc_regfile #(
     parameter string REGFILE_STYLE = "flops"
 ) (
-    input  logic        clk,
-    input  logic        rst,
-    input  logic [4:0]  rs1,
-    input  logic [4:0]  rs2,
-    input  logic [4:0]  dbg_addr,
-    input  logic        wr_valid,
-    input  logic [4:0]  wr_rd,
-    input  logic [63:0] wr_data,
+    input  wire logic        clk,
+    input  wire logic        rst,
+    input  wire logic [4:0]  rs1,
+    input  wire logic [4:0]  rs2,
+    input  wire logic [4:0]  dbg_addr,
+    input  wire logic        wr_valid,
+    input  wire logic [4:0]  wr_rd,
+    input  wire logic [63:0] wr_data,
     output logic [63:0] rs1_data,
     output logic [63:0] rs2_data,
     output logic [63:0] dbg_data

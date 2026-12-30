@@ -1,19 +1,20 @@
 `default_nettype none
-import ingrid_svc_pkg::*;
+import ingrid_svc_pkg::alu_op_e;
+import ingrid_svc_pkg::branch_op_e;
 
 // Thin flat-port DUT for the internal ALU/PC/branch unit suite.
 module ingrid_svc_alu_dut (
-    input  alu_op_e     op,
-    input  logic [63:0] a,
-    input  logic [63:0] b,
+    input  wire alu_op_e     op,
+    input  wire logic [63:0] a,
+    input  wire logic [63:0] b,
     output logic [63:0] result,
-    input  logic [63:0] pc,
-    input  logic [63:0] pc_imm,
+    input  wire logic [63:0] pc,
+    input  wire logic [63:0] pc_imm,
     output logic [63:0] pc_plus_imm,
     output logic [64:0] pc_plus_four_wide,
-    input  branch_op_e  branch_op,
-    input  logic [63:0] cmp_a,
-    input  logic [63:0] cmp_b,
+    input  wire branch_op_e  branch_op,
+    input  wire logic [63:0] cmp_a,
+    input  wire logic [63:0] cmp_b,
     output logic        branch_taken
 );
     ingrid_svc_alu u_alu (

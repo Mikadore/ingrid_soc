@@ -1,18 +1,27 @@
 `default_nettype none
-import ingrid_svc_pkg::*;
+import ingrid_svc_pkg::DIV_OP_DIV;
+import ingrid_svc_pkg::DIV_OP_DIVU;
+import ingrid_svc_pkg::DIV_OP_DIVUW;
+import ingrid_svc_pkg::DIV_OP_DIVW;
+import ingrid_svc_pkg::DIV_OP_NONE;
+import ingrid_svc_pkg::DIV_OP_REM;
+import ingrid_svc_pkg::DIV_OP_REMU;
+import ingrid_svc_pkg::DIV_OP_REMUW;
+import ingrid_svc_pkg::DIV_OP_REMW;
+import ingrid_svc_pkg::div_op_e;
 
 // RV64M iterative radix-2 divider. One request slot (idle only); divide-by-
 // zero and signed overflow take a no-iteration fast path. Normal operations
 // run 32 iterations for W forms and 64 for 64-bit forms, then hold the
 // response under backpressure until consumed. Reset clears mid-operation.
 module ingrid_svc_div (
-    input  logic        clk,
-    input  logic        rst,
-    input  logic        request_valid,
-    input  div_op_e     request_op,
-    input  logic [63:0] request_a,
-    input  logic [63:0] request_b,
-    input  logic        response_ready,
+    input  wire logic        clk,
+    input  wire logic        rst,
+    input  wire logic        request_valid,
+    input  wire div_op_e     request_op,
+    input  wire logic [63:0] request_a,
+    input  wire logic [63:0] request_b,
+    input  wire logic        response_ready,
     output logic        request_ready,
     output logic        response_valid,
     output logic [63:0] response_result
@@ -125,7 +134,7 @@ module ingrid_svc_div (
     always_comb begin
         word_calc_v = is_word_op(op_q);
         last_iteration_v = (count_q == (word_calc_v ? 7'd31 : 7'd63));
-        shifted_remainder_v = {remainder_q[63:0], dividend_q[63]};
+        shifted_remainder_v = (remainder_q << 1) | {64'b0, dividend_q[63]};
         wide_divisor_v = {1'b0, divisor_q};
         subtract_divisor_v = (shifted_remainder_v >= wide_divisor_v);
         step_remainder_v = subtract_divisor_v

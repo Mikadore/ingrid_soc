@@ -1,12 +1,101 @@
 `default_nettype none
-import ingrid_svc_pkg::*;
+import ingrid_svc_pkg::ALU_OP_ADD;
+import ingrid_svc_pkg::ALU_OP_ADDW;
+import ingrid_svc_pkg::ALU_OP_AND;
+import ingrid_svc_pkg::ALU_OP_OR;
+import ingrid_svc_pkg::ALU_OP_SLL;
+import ingrid_svc_pkg::ALU_OP_SLLW;
+import ingrid_svc_pkg::ALU_OP_SLT;
+import ingrid_svc_pkg::ALU_OP_SLTU;
+import ingrid_svc_pkg::ALU_OP_SRA;
+import ingrid_svc_pkg::ALU_OP_SRAW;
+import ingrid_svc_pkg::ALU_OP_SRL;
+import ingrid_svc_pkg::ALU_OP_SRLW;
+import ingrid_svc_pkg::ALU_OP_SUB;
+import ingrid_svc_pkg::ALU_OP_SUBW;
+import ingrid_svc_pkg::ALU_OP_XOR;
+import ingrid_svc_pkg::ASRC_PC;
+import ingrid_svc_pkg::ASRC_RS1;
+import ingrid_svc_pkg::BR_EQUAL;
+import ingrid_svc_pkg::BR_GREATER_OR_EQUAL_SIGNED;
+import ingrid_svc_pkg::BR_GREATER_OR_EQUAL_UNSIGNED;
+import ingrid_svc_pkg::BR_LESS_SIGNED;
+import ingrid_svc_pkg::BR_LESS_UNSIGNED;
+import ingrid_svc_pkg::BR_NONE;
+import ingrid_svc_pkg::BR_NOT_EQUAL;
+import ingrid_svc_pkg::BSRC_IMM;
+import ingrid_svc_pkg::BSRC_RS2;
+import ingrid_svc_pkg::DIV_OP_DIV;
+import ingrid_svc_pkg::DIV_OP_DIVU;
+import ingrid_svc_pkg::DIV_OP_DIVUW;
+import ingrid_svc_pkg::DIV_OP_DIVW;
+import ingrid_svc_pkg::DIV_OP_NONE;
+import ingrid_svc_pkg::DIV_OP_REM;
+import ingrid_svc_pkg::DIV_OP_REMU;
+import ingrid_svc_pkg::DIV_OP_REMUW;
+import ingrid_svc_pkg::DIV_OP_REMW;
+import ingrid_svc_pkg::KIND_ALU;
+import ingrid_svc_pkg::KIND_BRANCH;
+import ingrid_svc_pkg::KIND_DIVIDE;
+import ingrid_svc_pkg::KIND_FENCE;
+import ingrid_svc_pkg::KIND_ILLEGAL;
+import ingrid_svc_pkg::KIND_JUMP;
+import ingrid_svc_pkg::KIND_JUMP_REGISTER;
+import ingrid_svc_pkg::KIND_LOAD;
+import ingrid_svc_pkg::KIND_MULTIPLY;
+import ingrid_svc_pkg::KIND_STORE;
+import ingrid_svc_pkg::KIND_SYSTEM;
+import ingrid_svc_pkg::MEM_OP_LB;
+import ingrid_svc_pkg::MEM_OP_LBU;
+import ingrid_svc_pkg::MEM_OP_LD;
+import ingrid_svc_pkg::MEM_OP_LH;
+import ingrid_svc_pkg::MEM_OP_LHU;
+import ingrid_svc_pkg::MEM_OP_LW;
+import ingrid_svc_pkg::MEM_OP_LWU;
+import ingrid_svc_pkg::MEM_OP_NONE;
+import ingrid_svc_pkg::MEM_OP_SB;
+import ingrid_svc_pkg::MEM_OP_SD;
+import ingrid_svc_pkg::MEM_OP_SH;
+import ingrid_svc_pkg::MEM_OP_SW;
+import ingrid_svc_pkg::MUL_OP_MUL;
+import ingrid_svc_pkg::MUL_OP_MULH;
+import ingrid_svc_pkg::MUL_OP_MULHSU;
+import ingrid_svc_pkg::MUL_OP_MULHU;
+import ingrid_svc_pkg::MUL_OP_MULW;
+import ingrid_svc_pkg::MUL_OP_NONE;
+import ingrid_svc_pkg::SYS_CSRRC;
+import ingrid_svc_pkg::SYS_CSRRCI;
+import ingrid_svc_pkg::SYS_CSRRS;
+import ingrid_svc_pkg::SYS_CSRRSI;
+import ingrid_svc_pkg::SYS_CSRRW;
+import ingrid_svc_pkg::SYS_CSRRWI;
+import ingrid_svc_pkg::SYS_EBREAK;
+import ingrid_svc_pkg::SYS_ECALL;
+import ingrid_svc_pkg::SYS_MRET;
+import ingrid_svc_pkg::SYS_NONE;
+import ingrid_svc_pkg::SYS_WFI;
+import ingrid_svc_pkg::alu_op_e;
+import ingrid_svc_pkg::branch_op_e;
+import ingrid_svc_pkg::div_op_e;
+import ingrid_svc_pkg::imm_b;
+import ingrid_svc_pkg::imm_i;
+import ingrid_svc_pkg::imm_j;
+import ingrid_svc_pkg::imm_s;
+import ingrid_svc_pkg::imm_u;
+import ingrid_svc_pkg::kind_e;
+import ingrid_svc_pkg::mem_op_e;
+import ingrid_svc_pkg::mul_op_e;
+import ingrid_svc_pkg::sys_op_e;
+import ingrid_svc_pkg::uop_t;
+import ingrid_svc_pkg::zext5;
+import ingrid_svc_pkg::zext6;
 
 // Purely combinational RV64I+RV64M+Zicsr/system/MRET/WFI decoder.
 // Legality edges mirror src/decode.spade: whitelist decode by opcode/funct
 // with exact SYSTEM funct3=000 encodings, FENCE funct3=0 only, OP/OP-32
 // funct7=0000001 M operations, and reserved OP-32 M-space funct3 illegal.
 module ingrid_svc_decode (
-    input  logic [31:0] instr,
+    input  wire logic [31:0] instr,
     output uop_t       decoded
 );
 
@@ -97,12 +186,12 @@ module ingrid_svc_decode (
 
             7'b0010011: begin // OP-IMM (RV64I)
                 priority case (funct3)
-                    3'b000: begin valid_v = 1'b1; kind_v = KIND_ALU; alu_op_v = ALU_OP_ADD; imm_v = imm_i(instr); end
-                    3'b010: begin valid_v = 1'b1; kind_v = KIND_ALU; alu_op_v = ALU_OP_SLT; imm_v = imm_i(instr); end
-                    3'b011: begin valid_v = 1'b1; kind_v = KIND_ALU; alu_op_v = ALU_OP_SLTU; imm_v = imm_i(instr); end
-                    3'b100: begin valid_v = 1'b1; kind_v = KIND_ALU; alu_op_v = ALU_OP_XOR; imm_v = imm_i(instr); end
-                    3'b110: begin valid_v = 1'b1; kind_v = KIND_ALU; alu_op_v = ALU_OP_OR; imm_v = imm_i(instr); end
-                    3'b111: begin valid_v = 1'b1; kind_v = KIND_ALU; alu_op_v = ALU_OP_AND; imm_v = imm_i(instr); end
+                    3'b000: begin valid_v = 1'b1; kind_v = KIND_ALU; alu_op_v = ALU_OP_ADD; imm_v = imm_i(instr[31:20]); end
+                    3'b010: begin valid_v = 1'b1; kind_v = KIND_ALU; alu_op_v = ALU_OP_SLT; imm_v = imm_i(instr[31:20]); end
+                    3'b011: begin valid_v = 1'b1; kind_v = KIND_ALU; alu_op_v = ALU_OP_SLTU; imm_v = imm_i(instr[31:20]); end
+                    3'b100: begin valid_v = 1'b1; kind_v = KIND_ALU; alu_op_v = ALU_OP_XOR; imm_v = imm_i(instr[31:20]); end
+                    3'b110: begin valid_v = 1'b1; kind_v = KIND_ALU; alu_op_v = ALU_OP_OR; imm_v = imm_i(instr[31:20]); end
+                    3'b111: begin valid_v = 1'b1; kind_v = KIND_ALU; alu_op_v = ALU_OP_AND; imm_v = imm_i(instr[31:20]); end
                     3'b001: if (funct6 == 6'b000000) begin
                         valid_v = 1'b1; kind_v = KIND_ALU; alu_op_v = ALU_OP_SLL;
                         imm_v = zext6(instr[25:20]);
@@ -124,7 +213,7 @@ module ingrid_svc_decode (
                 // OP-IMM-32 shift immediates are the zext low 5 bits.
                 if (funct3 == 3'b000) begin
                     valid_v = 1'b1; kind_v = KIND_ALU; alu_op_v = ALU_OP_ADDW;
-                    imm_v = imm_i(instr);
+                    imm_v = imm_i(instr[31:20]);
                 end else if (funct3 == 3'b001 && funct7 == 7'b0000000) begin
                     valid_v = 1'b1; kind_v = KIND_ALU; alu_op_v = ALU_OP_SLLW;
                     imm_v = zext5(instr[24:20]);
@@ -148,7 +237,7 @@ module ingrid_svc_decode (
                     3'b110: begin valid_v = 1'b1; kind_v = KIND_LOAD; mem_op_v = MEM_OP_LWU; end
                     default: valid_v = 1'b0;
                 endcase
-                if (valid_v) begin alu_op_v = ALU_OP_ADD; imm_v = imm_i(instr); end
+                if (valid_v) begin alu_op_v = ALU_OP_ADD; imm_v = imm_i(instr[31:20]); end
             end
 
             7'b0100011: begin // STORE
@@ -159,7 +248,7 @@ module ingrid_svc_decode (
                     3'b011: begin valid_v = 1'b1; kind_v = KIND_STORE; mem_op_v = MEM_OP_SD; end
                     default: valid_v = 1'b0;
                 endcase
-                if (valid_v) begin alu_op_v = ALU_OP_ADD; imm_v = imm_s(instr); end
+                if (valid_v) begin alu_op_v = ALU_OP_ADD; imm_v = imm_s({instr[31:25], instr[11:7]}); end
             end
 
             7'b1100011: begin // BRANCH
@@ -172,26 +261,26 @@ module ingrid_svc_decode (
                     3'b111: begin valid_v = 1'b1; kind_v = KIND_BRANCH; branch_op_v = BR_GREATER_OR_EQUAL_UNSIGNED; end
                     default: valid_v = 1'b0;
                 endcase
-                if (valid_v) begin alu_op_v = ALU_OP_ADD; imm_v = imm_b(instr); end
+                if (valid_v) begin alu_op_v = ALU_OP_ADD; imm_v = imm_b({instr[31], instr[7], instr[30:25], instr[11:8], 1'b0}); end
             end
 
             7'b1101111: begin // JAL
-                valid_v = 1'b1; kind_v = KIND_JUMP; alu_op_v = ALU_OP_ADD; imm_v = imm_j(instr);
+                valid_v = 1'b1; kind_v = KIND_JUMP; alu_op_v = ALU_OP_ADD; imm_v = imm_j({instr[31], instr[19:12], instr[20], instr[30:21], 1'b0});
             end
 
             7'b1100111: begin // JALR (funct3 must be 000)
                 if (funct3 == 3'b000) begin
                     valid_v = 1'b1; kind_v = KIND_JUMP_REGISTER; alu_op_v = ALU_OP_ADD;
-                    imm_v = imm_i(instr);
+                    imm_v = imm_i(instr[31:20]);
                 end
             end
 
             7'b0110111: begin // LUI
-                valid_v = 1'b1; kind_v = KIND_ALU; alu_op_v = ALU_OP_ADD; imm_v = imm_u(instr);
+                valid_v = 1'b1; kind_v = KIND_ALU; alu_op_v = ALU_OP_ADD; imm_v = imm_u(instr[31:12]);
             end
 
             7'b0010111: begin // AUIPC
-                valid_v = 1'b1; kind_v = KIND_ALU; alu_op_v = ALU_OP_ADD; imm_v = imm_u(instr);
+                valid_v = 1'b1; kind_v = KIND_ALU; alu_op_v = ALU_OP_ADD; imm_v = imm_u(instr[31:12]);
             end
 
             7'b0001111: begin // FENCE (funct3=0 only); FENCE.I illegal
