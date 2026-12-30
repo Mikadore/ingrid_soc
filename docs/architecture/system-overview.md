@@ -68,9 +68,9 @@ continue to the [Ingrid Core Overview](../core-overview/index.md).
 | Parameter | Value | Notes |
 |---|---|---|
 | `XLEN` | 64 bits | Architectural registers, PC, immediates, ALU, multiplier/divider, CSRs, and Avalon-MM data path |
-| `INSTR_WIDTH` | 16 / 32 bits | Variable-length RV64C (`Zca`+`Zcb`, IALIGN=16) + 32-bit base/M/A/`Zba`/`Zbb`/`Zbs`/`Zifencei`/`Zicbom`/Zicsr encodings (separate from `XLEN`) |
+| `INSTR_WIDTH` | 16 / 32 bits | Variable-length RV64C (`Zca`+`Zcb`+`Zcmop`, IALIGN=16) + 32-bit base/M/A/`Zba`/`Zbb`/`Zbs`/`Zifencei`/`Zicbom`/`Zimop`/Zicsr encodings (separate from `XLEN`) |
 | `ADDR_WIDTH` | 32 bits | External byte-address interface width (separate from `XLEN`) |
-| Implemented ISA | RV64IMACSU + `Zicsr` + `Zicntr` + `Zifencei` + `Zba` + `Zbb` + `Zbs` + `Zcb` + `Zicbom` + `Zicbop` + `Zihintntl` + `Zihintpause` (`satp=Bare`) + 8-entry PMP | `misa = 0x8000_0000_0014_1105`; single-hart RAM-only `Zaamo`+`Zalrsc` (`amo_allowed`); `FENCE.I` runs platform barrier + 1-cycle L1 `inval_all`; `Zicbom` (`cbo.{inval,clean,flush}`, `menvcfg`/`senvcfg`); `Zihintntl` (`ntl.*`/`c.ntl.*`) and `Zicbop` (`prefetch.{i,r,w}`) execute as non-faulting NOPs with zero bus accesses in M/S/U; `Zihintpause` (`pause`, `0x0100000F`) executes as a non-ordering ALU NOP without asserting `order_req`; S-mode `satp=Bare` only (no MMU, `SFENCE.VMA` illegal); see [S-Mode & M-Monitor](../features/s-mode-and-monitor.md) and [CSR & Traps](../core-overview/csr-and-traps.md) |
+| Implemented ISA | RV64IMACSU + `Zicsr` + `Zicntr` + `Zihpm` (0-mapped) + `Zifencei` + `Zba` + `Zbb` + `Zbs` + `Zcb` + `Zicbom` + `Zicbop` + `Zihintntl` + `Zihintpause` + `Zimop` + `Zcmop` (`satp=Bare`) + 8-entry PMP | `misa = 0x8000_0000_0014_1105`; single-hart RAM-only `Zaamo`+`Zalrsc` (`amo_allowed`); `FENCE.I` runs platform barrier + 1-cycle L1 `inval_all`; `Zicbom` (`cbo.{inval,clean,flush}`, `menvcfg`/`senvcfg`); `Zihintntl` (`ntl.*`/`c.ntl.*`) and `Zicbop` (`prefetch.{i,r,w}`) execute as non-faulting NOPs with zero bus accesses in M/S/U; `Zihintpause` (`pause`, `0x0100000F`) executes as a non-ordering ALU NOP without asserting `order_req`; `Zimop` (`mop.r.*`/`mop.rr.*`) writes `0` to `rd` and `Zcmop` (`c.mop.{1..15}`) executes as canonical NOP; `Zihpm` CSRs (`mhpmcounter3..31`, `hpmcounter3..31`, `mhpmevent3..31`) are currently mapped to hardwired `0` (no live event counters yet); S-mode `satp=Bare` only (no MMU, `SFENCE.VMA` illegal); see [S-Mode & M-Monitor](../features/s-mode-and-monitor.md) and [CSR & Traps](../core-overview/csr-and-traps.md) |
 | Core Bus | Single 64-bit Avalon-MM master, split in wrapper | Low valid windows (`0x0..0x7FFF`, `0x20000..0x203FF`) → `avm`; DDR (`0x8000_0000..0x83FF_FFFF`) → `ingrid_cache_l1_v0` → 256-bit `avm_ddr`; unmapped 32-bit addresses intercepted locally (`ERR_UNMAPPED`) |
 | Shared BRAM | 32 KiB true dual-port `onchip_memory2_0` | Port `s1` on HPS LW bridge (`0xFF22_0000..0xFF22_7FFF`, UIO `ghrd-bram`); port `s2` on core `avm` (`0x0..0x7FFF`); holds Zig bootloader (16 KiB) + handoff/result/IPC v2 (16 KiB), uncached |
 | Main Memory (DDR3) | 64 MiB HPS SDRAM carveout (`f2h_sdram0`) | Core alias `0x8000_0000..0x83FF_FFFF` ↔ HPS physical `0x3000_0000..0x33FF_FFFF` (DT `/reserved-memory` `no-map` + UIO `ingrid-ddr`); accessed via 16 KiB direct-mapped write-through `ingrid_cache_l1_v0` and hardware-bounded 256-bit `avm_ddr` with Cyclone V `dirty_bank_mask[7:0]` ordering ([DDR3 & L1 Cache](../features/ddr3-and-l1-cache.md)) |
@@ -149,7 +149,11 @@ verification contracts are agreed:
 - Set-associative / write-back L1 cache (`HAS_WRITEBACK = 1`) beyond `src/cache_l1_v0.spade`
   (currently 16 KiB direct-mapped write-through; see [DDR3 & L1 Cache](../features/ddr3-and-l1-cache.md)).
 - Floating-point (`F`, `D`, `C.FLD*`/`C.FSD*`), vector (`V`), `Zabha`, `Zacas`,
-  and `Zihpm` (`mhpmcounter3..31`).
+  `Zbc`, and `Zicboz` (`cbo.zero`).
+- Live hardware-backed performance counters (`mhpmcounter3..31` / `mhpmevent3..31`
+  wired to microarchitectural/cache/DDR events, `Sscofpmf`, and SBI PMU) beyond
+  the current hardwired-zero `Zihpm` v0 baseline (see the
+  [Future Real Performance Counters Roadmap](../core-overview/csr-and-traps.md#7-future-real-performance-counters-roadmap)).
 - Multi-hart FPGA-side coherent interconnect / atomic arbiter (current `RV64A`
   is single-hart core-local).
 - PLIC (current external interrupts use a 2-bit wired vector reduced into

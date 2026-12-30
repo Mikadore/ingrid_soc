@@ -1,6 +1,7 @@
-// Sequential RV64IMACSU + Zicntr + Zifencei + Zba + Zbb + Zbs + Zcb + Zicbom
-// + Zicbop + Zihintntl + Zihintpause core (single-hart Bare S-mode without
-// MMU, 8-entry PMP with G=0, unified 64-bit Avalon-MM master).
+// Sequential RV64IMACSU + Zicsr + Zicntr + Zihpm (0-mapped) + Zifencei + Zba +
+// Zbb + Zbs + Zcb + Zicbom + Zicbop + Zihintntl + Zihintpause + Zimop + Zcmop
+// core (single-hart Bare S-mode without MMU, 8-entry PMP with G=0, unified
+// 64-bit Avalon-MM master).
 //
 // 50 MHz Cyclone V timing-closure microarchitecture:
 //   - Single shared 30-bit PMP checker (`pmp_access_allowed_precomp`) using
@@ -337,12 +338,16 @@ entity ingrid_spade_core(
     let raw_rs1_idx: uint<5> = trunc(raw_canon >> 15);
     let raw_rs2_idx: uint<5> = trunc(raw_canon >> 20);
     let raw_opcode: uint<7> = trunc(raw_canon);
+    let raw_funct3: uint<3> = trunc(raw_canon >> 12);
     let decoded = DecodedInstruction::decode(raw_canon);
     let (rs1_raw, rs2, dbg_read) = inst regfile::regfile::<64>(
         clk:, rst:, rs1: raw_rs1_idx, rs2: raw_rs2_idx, dbg: dbg_addr, wr: writeback,
     );
-    // LUI zeroes operand A (rs1=0); all other instructions use rs1_raw directly.
-    let rs1_eff: uint<64> = if raw_opcode == 0b0110111u7 { 0u64 } else { rs1_raw };
+    // LUI and Zimop (SYSTEM funct3=100) zero operand A (a=0, b=imm); all other
+    // instructions use rs1_raw directly.
+    let zero_alu_a: bool = raw_opcode == 0b0110111u7
+        || (raw_opcode == 0b1110011u7 && raw_funct3 == 0b100u3);
+    let rs1_eff: uint<64> = if zero_alu_a { 0u64 } else { rs1_raw };
     let prepare_a = match decoded.alu_a { AluASource::PC => pc, AluASource::RS1 => rs1_eff };
     let prepare_b = match decoded.alu_b { AluBSource::IMM => decoded.immediate, AluBSource::RS2 => rs2 };
     // Branch comparison uses rs1_raw/rs2 directly from regfile (zero decode delay!).

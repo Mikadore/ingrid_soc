@@ -1,15 +1,16 @@
-// RV64C (Zca + Zcb integer compressed extensions) decompressor and
-// fetch-to-decode boundary (PR #72 blueprint + RV64 Zcb v1.0).
+// RV64C (Zca + Zcb + Zcmop v1.0 integer compressed extensions) decompressor
+// and fetch-to-decode boundary (PR #72 blueprint + RV64 Zcb v1.0 + Zcmop v1.0).
 //
 // Scope:
-//   - Base RV64C integer instructions (Zca) plus RV64 Zcb additional
-//     compressed instructions (c.lbu, c.lhu, c.lh, c.sb, c.sh, c.mul,
-//     c.zext.b, c.sext.b, c.zext.h, c.sext.h, c.zext.w -> ADD.UW, c.not).
+//   - Base RV64C integer instructions (Zca), RV64 Zcb additional compressed
+//     instructions (c.lbu, c.lhu, c.lh, c.sb, c.sh, c.mul, c.zext.b, c.sext.b,
+//     c.zext.h, c.sext.h, c.zext.w -> ADD.UW, c.not), and Zcmop
+//     (`C.MOP.{1,3,5,7,9,11,13,15}`).
 //   - F/D compressed loads/stores (C.FLD, C.FSD, C.FLDSP, C.FSDSP) and all
 //     reserved encodings emit canonical_instruction = 0 (decoded as Illegal
 //     Instruction with mtval/stval = zext(raw16)).
-//   - RISC-V spec-defined HINT encodings expand to canonical NOP (0x00000013 =
-//     ADDI x0, x0, 0).
+//   - RISC-V spec-defined HINT encodings and Zcmop `C.MOP.n` expand to
+//     canonical NOP (0x00000013 = ADDI x0, x0, 0).
 //   - 32-bit uncompressed instructions (bits [1:0] == 2'b11) pass through
 //     unchanged with length_bytes = 4.
 //   - 16-bit compressed instructions always zero-extend raw_instruction to 32
@@ -229,7 +230,8 @@ pub fn decompress_halfword(raw16: uint<16>) -> uint<32> {
             } else {
                 enc_i(imm6_sext12, 0u5, 0b000u3, rd, 0b0010011u7)
             },
-            // C.ADDI16SP (rd==2) / C.LUI (rd!=2).
+            // C.ADDI16SP (rd==2) / Zcmop C.MOP.{1,3,5,7,9,11,13,15} (imm6==0,
+            // odd rd in 1..15) / C.LUI (rd!=2, nzimm!=0).
             0b011 => if rd == 2u5 {
                 if addi16sp_imm10 == 0u10 {
                     illegal
@@ -237,8 +239,14 @@ pub fn decompress_halfword(raw16: uint<16>) -> uint<32> {
                     enc_i(sext10_to_12(addi16sp_imm10), 2u5, 0b000u3, 2u5, 0b0010011u7)
                 }
             } else if imm6 == 0u6 {
-                // C.LUI with nzimm==0 is reserved even when rd==0.
-                illegal
+                // Zcmop v1.0: C.MOP.n for odd n in {1, 3, ..., 15} (rd[4]==0 && rd[0]==1)
+                // expands to canonical NOP (ADDI x0, x0, 0) without modifying x{n}.
+                // C.LUI x0, 0 and all even / rd>=16 imm6==0 encodings remain reserved.
+                if b11 == 0u1 && b7 == 1u1 {
+                    nop
+                } else {
+                    illegal
+                }
             } else if rd == 0u5 {
                 // C.LUI with rd==0 and nzimm!=0 is HINT -> NOP.
                 nop

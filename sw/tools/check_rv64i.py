@@ -55,8 +55,11 @@ SHN_UNDEF = 0
 #     mideleg, mie, mtvec, mcounteren, menvcfg, mcountinhibit, mscratch, mepc,
 #     mcause, mtval, mip
 #   - PMP (entries 0..7): pmpcfg0, pmpaddr0..pmpaddr7
-#   - Zicntr base counters (NO Zihpm, NO mhpmcounter*, NO RV32 *h):
+#   - Zicntr base counters (NO RV32 *h):
 #     mcycle, minstret (MRW); cycle, time, instret (URO)
+#   - Zihpm hardwired-zero v0 HPM counters/events (NO RV32 *h):
+#     mhpmevent3..31 (0x323..0x33F, MRW), mhpmcounter3..31 (0xB03..0xB1F, MRW),
+#     hpmcounter3..31 (0xC03..0xC1F, URO)
 #   - Machine Information (MRO): mvendorid, marchid, mimpid, mhartid, mconfigptr
 SUPPORTED_CSRS = frozenset(
     {
@@ -74,6 +77,9 @@ SUPPORTED_CSRS = frozenset(
         0xF11, 0xF12, 0xF13, 0xF14, 0xF15,
     }
     | {0x3B0 + i for i in range(8)}
+    | {0x320 + i for i in range(3, 32)}
+    | {0xB00 + i for i in range(3, 32)}
+    | {0xC00 + i for i in range(3, 32)}
 )
 
 # Rust lld emitted explicit `$xrv64i...` mapping symbols; Zig emits plain `$x`.
@@ -82,13 +88,13 @@ RV64I_MAPPING_SYMBOL = re.compile(
     r"^\$xrv(?:32|64)i[0-9]+p[0-9]+(?:_(?:zicsr|zifencei|zihintntl|zicbop|zihintpause)[0-9]+p[0-9]+)*$"
 )
 RV64IM_MAPPING_SYMBOL = re.compile(
-    r"^\$xrv64i[0-9]+p[0-9]+(?:_(?:m|zicsr|zicntr|zifencei|zicbom|zihintntl|zicbop|zihintpause)[0-9]+p[0-9]+)*$"
+    r"^\$xrv64i[0-9]+p[0-9]+(?:_(?:m|zicsr|zicntr|zihpm|zifencei|zicbom|zihintntl|zicbop|zihintpause|zimop)[0-9]+p[0-9]+)*$"
 )
 RV64IMAC_ZBB_MAPPING_SYMBOL = re.compile(
-    r"^\$xrv64i[0-9]+p[0-9]+(?:_(?:m|a|c|zicsr|zicntr|zifencei|zicbom|zaamo|zalrsc|zca|zcb|zbb|zmmul|zihintntl|zicbop|zihintpause)[0-9]+p[0-9]+)*$"
+    r"^\$xrv64i[0-9]+p[0-9]+(?:_(?:m|a|c|zicsr|zicntr|zihpm|zifencei|zicbom|zaamo|zalrsc|zca|zcb|zbb|zmmul|zihintntl|zicbop|zihintpause|zimop|zcmop)[0-9]+p[0-9]+)*$"
 )
 RV64IMAC_ZBA_ZBB_ZBS_MAPPING_SYMBOL = re.compile(
-    r"^\$xrv64i[0-9]+p[0-9]+(?:_(?:m|a|c|b|zicsr|zicntr|zifencei|zicbom|zaamo|zalrsc|zca|zcb|zba|zbb|zbs|zmmul|zihintntl|zicbop|zihintpause)[0-9]+p[0-9]+)*$"
+    r"^\$xrv64i[0-9]+p[0-9]+(?:_(?:m|a|c|b|zicsr|zicntr|zihpm|zifencei|zicbom|zaamo|zalrsc|zca|zcb|zba|zbb|zbs|zmmul|zihintntl|zicbop|zihintpause|zimop|zcmop)[0-9]+p[0-9]+)*$"
 )
 
 HELLO_BASE = 0x80000000
@@ -159,6 +165,8 @@ def decode_compressed_instruction(half: int) -> str:
         if funct3 == 3:
             nzimm = (((half >> 12) & 1) << 5) | ((half >> 2) & 0x1F)
             if nzimm == 0:
+                if (rd & 0x11) == 0x01:
+                    return f"c.mop.{rd}"
                 raise UnsupportedInstruction(f"reserved C.LUI/C.ADDI16SP nzimm=0 ({half:#06x})")
             return "c.addi16sp" if rd == 2 else "c.lui"
         if funct3 == 4:
@@ -482,6 +490,14 @@ def _op(
             if word in system:
                 return system[word]
             raise UnsupportedInstruction(f"SYSTEM encoding {word:#010x}")
+        if funct3 == 4:
+            if (imm12 & 0xB3C) == 0x81C:
+                n = (((imm12 >> 10) & 1) << 4) | (((imm12 >> 6) & 3) << 2) | (imm12 & 3)
+                return f"mop.r.{n}"
+            if (funct7 & 0x59) == 0x41:
+                n = (((imm12 >> 10) & 1) << 2) | ((imm12 >> 6) & 3)
+                return f"mop.rr.{n}"
+            raise UnsupportedInstruction(f"unsupported SYSTEM funct3=4 encoding {word:#010x}")
         csr_names = {
             1: "csrrw", 2: "csrrs", 3: "csrrc",
             5: "csrrwi", 6: "csrrsi", 7: "csrrci",
@@ -740,8 +756,10 @@ def _check_ddr_sign_extension(
                 elif op == 1:
                     if funct3 in (5, 6, 7):  # c.j/c.beqz/c.bnez
                         sext_regs.clear()
-                    elif funct3 in (1, 2, 3):  # c.addiw/c.li/c.lui/c.addi16sp
-                        sext_regs.pop((half >> 7) & 0x1F, None)
+                    elif funct3 in (1, 2, 3):  # c.addiw/c.li/c.lui/c.addi16sp (c.mop.n is pure NOP)
+                        nzimm = (((half >> 12) & 1) << 5) | ((half >> 2) & 0x1F)
+                        if not (funct3 == 3 and nzimm == 0):
+                            sext_regs.pop((half >> 7) & 0x1F, None)
                     elif funct3 == 4:  # c.srli/c.srai/c.andi/c.sub/xor/or/and/subw/addw
                         sext_regs.pop(8 + ((half >> 7) & 0x7), None)
                 elif op == 2:
@@ -802,6 +820,8 @@ def _check_ddr_sign_extension(
                     sext_regs[rd] = sext_regs[rs1]
                 else:
                     sext_regs.pop(rd, None)
+            elif opcode == 0x73 and funct3 == 4:  # Zimop (writes 0 to rd)
+                sext_regs.pop(rd, None)
             elif opcode in (0x63, 0x6F, 0x73):  # BRANCH, JAL, SYSTEM
                 sext_regs.clear()
             else:
@@ -1331,23 +1351,25 @@ def audit_elf(
         ]
     if isa == "rv64imac_zba_zbb_zbs":
         isa_label = (
-            "RV64IMAC + Zba + Zbb + Zbs + Zcb + Zifencei + Zicntr + Zicbom + "
-            "Zihintntl + Zicbop + Zihintpause + documented Zicsr/MRET/SRET/WFI subset"
+            "RV64IMAC + Zba + Zbb + Zbs + Zicntr + Zihpm (0-mapped) + Zifencei + "
+            "Zcb + Zicbom + Zihintntl + Zicbop + Zihintpause + Zimop + Zcmop + "
+            "documented Zicsr/MRET/SRET/WFI subset"
         )
     elif isa == "rv64imac_zbb":
         isa_label = (
-            "RV64IMAC + Zbb + Zcb + Zifencei + Zicntr + Zicbom + "
-            "Zihintntl + Zicbop + Zihintpause + documented Zicsr/MRET/SRET/WFI subset"
+            "RV64IMAC + Zbb + Zicntr + Zihpm (0-mapped) + Zifencei + Zcb + "
+            "Zicbom + Zihintntl + Zicbop + Zihintpause + Zimop + Zcmop + "
+            "documented Zicsr/MRET/SRET/WFI subset"
         )
     elif allow_m:
         isa_label = (
             "RV64IM + Zifencei + Zicbom + Zihintntl + Zicbop + Zihintpause + "
-            "documented Zicsr/MRET/SRET/WFI subset"
+            "Zimop + Zihpm (0-mapped) + documented Zicsr/MRET/SRET/WFI subset"
         )
     else:
         isa_label = (
-            "RV32/RV64 base + Zifencei + Zicbom + Zihintntl + Zicbop + Zihintpause + "
-            "documented Zicsr/MRET/SRET/WFI subset"
+            "RV32/RV64 base + Zifencei + Zicbom + Zihintntl + Zicbop + "
+            "Zihintpause + Zimop + documented Zicsr/MRET/SRET/WFI subset"
         )
     lines += [
         "instruction histogram: "

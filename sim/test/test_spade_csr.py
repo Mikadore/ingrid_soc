@@ -77,8 +77,12 @@ from sim.ref.reference import (
     CSR_RESETS,
     DELEG_CSRS,
     ENVCFG_CSRS,
+    HPMCOUNTER_CSRS,
     MACHINE_INFO_CSRS,
+    MHPMCOUNTER_CSRS,
+    MHPMEVENT_CSRS,
     ZICNTR_CSRS,
+    ZIHPM_CSRS,
     MARCHID_VALUE,
     MCONFIGPTR_VALUE,
     MHARTID_VALUE,
@@ -141,9 +145,9 @@ ALL_CSRS = (
 ALL_OPS = (CSRRW, CSRRS, CSRRC, CSRRWI, CSRRSI, CSRRCI)
 ILLEGAL_OPS = (0, 1, 2, 3, 10, 11, 12, 13, 14, 15)
 UNSUPPORTED_ADDRS = (
-    0x000, 0x181, 0x323, 0x33F, 0x345,
+    0x000, 0x181, 0x321, 0x322, 0x345,
     0x3A1, 0x3A2, 0x3A3, 0x3B8, 0x3BF, 0x7C0,
-    0xB03, 0xB1F, 0xB80, 0xB82, 0xC03, 0xC1F, 0xC80, 0xC81, 0xC82,
+    0xB01, 0xB20, 0xB80, 0xB82, 0xB83, 0xC20, 0xC80, 0xC81, 0xC82, 0xC83,
     0xF10, 0xF16, 0xFFF,
 )
 
@@ -1448,6 +1452,77 @@ async def menvcfg_and_senvcfg_warl_reset_and_privilege_gating(dut):
 
 
 @cocotb.test()
+async def zihpm_hardwired_zero_csrs_privilege_and_ro_rules(dut):
+    """Verify all 87 Zihpm CSRs (mhpmevent3..31, mhpmcounter3..31, hpmcounter3..31)."""
+    bench = CsrBench(dut)
+    await bench.reset()
+
+    # M-mode: mhpmevent3..31 (MRW) and mhpmcounter3..31 (MRW) read 0 and ignore writes.
+    for addr in MHPMEVENT_CSRS + MHPMCOUNTER_CSRS:
+        for op in ALL_OPS:
+            old, illegal = await bench.query(
+                op, addr, rd=5, source=MASK64, source_field=0x1F, expect_legal=True
+            )
+            assert not illegal and old == 0
+        await bench.commit(CSRRW, addr, rd=5, source=MASK64, source_field=1)
+        after, illegal = await bench.query(CSRRS, addr, rd=5, source=0, expect_legal=True)
+        assert not illegal and after == 0
+
+    # M-mode: hpmcounter3..31 (URO) pure reads return 0; ALL write forms trap Illegal!
+    ro_write_cases = (
+        (CSRRW, 0, 0, 0),
+        (CSRRW, 5, MASK64, 1),
+        (CSRRWI, 0, 0, 0),
+        (CSRRS, 5, 0, 1),       # rs1 != x0 even with runtime 0 -> writes -> illegal
+        (CSRRC, 5, 0, 2),
+        (CSRRSI, 5, 0, 1),
+        (CSRRCI, 5, 0, 1),
+    )
+    for addr in HPMCOUNTER_CSRS:
+        for op in (CSRRS, CSRRC, CSRRSI, CSRRCI):
+            val, illegal = await bench.query(
+                op, addr, rd=5, source=MASK64, source_field=0, expect_legal=True
+            )
+            assert not illegal and val == 0
+        for op, rd, src, field in ro_write_cases:
+            val, illegal = await bench.query(op, addr, rd=rd, source=src, source_field=field)
+            assert illegal and val == 0, f"hpmcounter {addr:#x} write op={op} must trap"
+
+    # mcounteren/scounteren/mcountinhibit keep HPM bits [31:3] WARL-0.
+    await bench.commit(CSRRW, CSR_MCOUNTEREN, source=MASK64)
+    assert int(dut.mcounteren.value) == 0x7
+    await bench.commit(CSRRW, CSR_SCOUNTEREN, source=MASK64)
+    assert int(dut.scounteren.value) == 0x7
+    await bench.commit(CSRRW, CSR_MCOUNTINHIBIT, source=MASK64)
+    assert int(dut.mcountinhibit.value) == 0x5
+
+    # Adjacent gaps & RV32 *h high-half counters remain Illegal in M-mode.
+    for bad in (0x321, 0x322, 0xB01, 0xB20, 0xB80, 0xB83, 0xB9F, 0xC20, 0xC80, 0xC83, 0xC9F):
+        val, illegal = await bench.query(CSRRS, bad, rd=5, source=0)
+        assert illegal and val == 0, f"unsupported addr {bad:#x} must trap in M-mode"
+
+    # Drop to S-mode: mhpmevent*/mhpmcounter* trap (M-only), hpmcounter* trap (mcounteren[31:3]==0).
+    await bench.commit(CSRRW, CSR_MSTATUS, source=0x0800)
+    await bench.mret()
+    assert int(dut.privilege.value) == 1
+    for addr in ZIHPM_CSRS:
+        val, illegal = await bench.query(CSRRS, addr, rd=5, source=0)
+        assert illegal and val == 0, f"S-mode read of {addr:#x} must trap"
+        val, illegal = await bench.query(CSRRW, addr, rd=0, source=1)
+        assert illegal and val == 0, f"S-mode write of {addr:#x} must trap"
+
+    # Drop to U-mode: all 87 Zihpm CSRs trap on read and write.
+    await bench.commit(CSRRW, CSR_SSTATUS, source=0)
+    await bench.sret()
+    assert int(dut.privilege.value) == 0
+    for addr in ZIHPM_CSRS:
+        val, illegal = await bench.query(CSRRS, addr, rd=5, source=0)
+        assert illegal and val == 0, f"U-mode read of {addr:#x} must trap"
+        val, illegal = await bench.query(CSRRW, addr, rd=0, source=1)
+        assert illegal and val == 0, f"U-mode write of {addr:#x} must trap"
+
+
+@cocotb.test()
 async def model_cross_check_random_sequences(dut):
     bench = CsrBench(dut)
     await bench.reset()
@@ -1459,6 +1534,7 @@ async def model_cross_check_random_sequences(dut):
         + DELEG_CSRS
         + ENVCFG_CSRS
         + ZICNTR_CSRS
+        + ZIHPM_CSRS
         + (CSR_MISA,)
         + MACHINE_INFO_CSRS
         + UNSUPPORTED_ADDRS

@@ -132,11 +132,12 @@ impl RawInstruction {
 }
 
 impl DecodedInstruction {
-    // Decode a canonical 32-bit RV64IMACSU + Zba + Zbb + Zbs + Zicbom +
-    // Zifencei + Zihintntl + Zicbop + Zihintpause instruction into control
-    // information (compressed 16-bit RV64C Zca + Zcb / Zihintntl c.ntl.*
-    // instructions are expanded upstream in src/decompress.spade). CSR
-    // storage, privilege checks, and traps live in src/csr.spade and src/main.spade.
+    // Decode a canonical 32-bit RV64IMACSU + Zicsr + Zicntr + Zihpm(0-mapped) +
+    // Zifencei + Zba + Zbb + Zbs + Zicbom + Zicbop + Zihintntl + Zihintpause +
+    // Zimop instruction into control information (compressed 16-bit RV64C
+    // Zca + Zcb + Zcmop / Zihintntl c.ntl.* instructions are expanded upstream
+    // in src/decompress.spade). CSR storage, privilege checks, and traps live
+    // in src/csr.spade and src/main.spade.
     pub fn decode(raw: RawInstruction) -> DecodedInstruction {
         let opcode = raw.opcode();
         let funct3 = raw.funct3();
@@ -332,6 +333,17 @@ impl DecodedInstruction {
             _ => false,
         };
 
+        // RV64 Zimop v1.0: MOP.R.0..31 (32 ops) and MOP.RR.0..7 (8 ops) in
+        // SYSTEM (opcode 0b1110011, funct3 0b100). Both write 0u64 to rd via
+        // the ALU ADD path (main.spade zeroes operand A directly on
+        // opcode=1110011 && funct3=100; immediate=0, alu_b=IMM). Neighboring
+        // SYSTEM funct3=100 encodings outside these masks stay Illegal.
+        let is_zimop_r = opcode == 0b1110011 && funct3 == 0b100
+            && (imm12_raw & 0xB3Cu12) == 0x81Cu12;
+        let is_zimop_rr = opcode == 0b1110011 && funct3 == 0b100
+            && (funct7 & 0b1011001u7) == 0b1000001u7;
+        let is_zimop = is_zimop_r || is_zimop_rr;
+
         let (kind, alu_op, memory_op, branch_op, system_op) = match opcode {
             0b0110011 => {
                 let op = match (funct7, funct3) {
@@ -476,7 +488,9 @@ impl DecodedInstruction {
             } else {
                 (InstructionKind::Illegal, AluOp::ADD, MemoryOp::None, BranchOp::None, SystemOp::None)
             },
-            0b1110011 => {
+            0b1110011 => if is_zimop {
+                (InstructionKind::Alu, AluOp::ADD, MemoryOp::None, BranchOp::None, SystemOp::None)
+            } else {
                 let op = match funct3 {
                     0b000 => match raw {
                         // SYSTEM with funct3=000: exact 32-bit matches only.
@@ -512,7 +526,7 @@ impl DecodedInstruction {
             0b0000011 => true, 0b0100011 => true, 0b0101111 => true,
             0b1100011 => true, 0b1100111 => true,
             0b0001111 => is_cbo_op,
-            0b1110011 => is_csr && !csr_immediate,
+            0b1110011 => (is_csr && !csr_immediate) || is_zimop,
             _ => false,
         };
         let uses_rs2 = valid && (
@@ -521,12 +535,13 @@ impl DecodedInstruction {
             || opcode == 0b0100011
             || (opcode == 0b0101111 && !is_lr_op)
             || opcode == 0b1100011
+            || is_zimop_rr
         );
         let writes_rd = valid && match opcode {
             0b0110011 => true, 0b0111011 => true, 0b0010011 => true, 0b0011011 => true,
             0b0000011 => true, 0b0101111 => true,
             0b1101111 => true, 0b1100111 => true, 0b0110111 => true, 0b0010111 => true,
-            0b1110011 => is_csr,
+            0b1110011 => is_csr || is_zimop,
             _ => false,
         };
         let immediate: uint<64> = if !valid { 0 } else {
@@ -559,7 +574,7 @@ impl DecodedInstruction {
         } else { AluASource::RS1 };
         let alu_b = if valid && (opcode == 0b0010011 || opcode == 0b0011011 || opcode == 0b0000011 ||
             opcode == 0b0100011 || opcode == 0b0101111 || opcode == 0b1100011 || opcode == 0b1101111 ||
-            opcode == 0b1100111 || opcode == 0b0110111 || opcode == 0b0010111 || opcode == 0b0001111) {
+            opcode == 0b1100111 || opcode == 0b0110111 || opcode == 0b0010111 || opcode == 0b0001111 || is_zimop) {
             AluBSource::IMM
         } else { AluBSource::RS2 };
         let csr_address: uint<12> = if valid && is_csr { trunc(raw >> 20) } else { 0 };

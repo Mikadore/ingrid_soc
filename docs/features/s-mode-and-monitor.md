@@ -41,6 +41,9 @@ compatible.
 | M-mode CSRs (`csr[9:8] == 2'b11`) | Legal (RO write traps) | Illegal Instruction (cause 2) | Illegal Instruction (cause 2) |
 | S-mode CSRs (`csr[9:8] == 2'b01`) | Legal | Legal | Illegal Instruction (cause 2) |
 | `Zicntr` URO (`cycle`/`time`/`instret`) | Legal | Legal iff `mcounteren[bit] == 1` | Legal iff `mcounteren[bit] && scounteren[bit]` |
+| `Zihpm` MRW (`mhpmevent3..31`, `mhpmcounter3..31`) | Hardwired `0` (RAZ/WI) | Illegal Instruction (cause 2) | Illegal Instruction (cause 2) |
+| `Zihpm` URO (`hpmcounter3..31`) | Reads `0`; writes trap (cause 2) | Illegal Instruction (cause 2; `mcounteren[31:3]==0`) | Illegal Instruction (cause 2; `mcounteren[31:3]==0`) |
+| `Zimop` (`MOP.R.0..31`, `MOP.RR.0..7`) & `Zcmop` (`C.MOP.{1..15}`) | Legal (`rd = 0` / NOP) | Legal (`rd = 0` / NOP) | Legal (`rd = 0` / NOP) |
 
 ### Hardware Delegation Masks & Resident Monitor Configuration
 
@@ -195,9 +198,15 @@ on `f2h_req`: `[0..4] event_seq (u32)`, `[4..8] mbox_seq (u32)`,
 
 - **Static privilege audit (`sw/tools/check_rv64i.py --kind kernel`):** defaults
   to `--privilege s`, rejecting every `mret`, every M-mode CSR
-  (`csr[9:8] == 2'b11`, including `mcycle`/`minstret`/`mcounteren`/`mcountinhibit`)
-  outside the capped 64 B `.text.smode_neg_test` probe section, and every write
-  to read-only CSRs (`csr[11:10] == 2'b11`).
+  (`csr[9:8] == 2'b11`, including `mcycle`/`minstret`/`mcounteren`/
+  `mcountinhibit` and hardwired-zero `Zihpm` `mhpmevent3..31`/
+  `mhpmcounter3..31`) outside the capped 64 B `.text.smode_neg_test` probe
+  section, and every write to read-only CSRs (`csr[11:10] == 2'b11`, including
+  `hpmcounter3..31`).
+- **Hardwired-zero `Zihpm` v0 note:** All 29 HPM event/counter CSRs are
+  currently hardwired `0` (`mcounteren[31:3] = scounteren[31:3] = 0`); see the
+  [Future Real Performance Counters Roadmap](../core-overview/csr-and-traps.md#7-future-real-performance-counters-roadmap)
+  for planned live cache/DDR/core event counters and SBI PMU integration.
 - **Kernel boot self-tests (`kernel/src/main.zig`):** verify `satp == 0` and
   non-Bare write ignored, S→M `SBI_FID_PING`, delegated U-mode `ECALL`
   (`scause = 8`, `sscratch` stack swap, `sret`), negative M-CSR read

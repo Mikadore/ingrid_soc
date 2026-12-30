@@ -9,7 +9,7 @@ Covers:
      is NEVER inhibited and reads live `mtime_value`.
   4. mcounteren (0x306, mask 0x7) & scounteren (0x106, mask 0x7) gating for
      URO cycle (0xC00), time (0xC01), instret (0xC02) across M/S/U, URO RO
-     write traps (cause 2), and unsupported HPM / RV32 *h rejection (cause 2).
+     write traps (cause 2), and unsupported gap / RV32 *h rejection (cause 2).
 """
 
 from __future__ import annotations
@@ -207,13 +207,13 @@ async def counteren_gating_uro_ro_traps_and_unsupported_hpm_rejections(dut):
         csrrs(1, CSR_MCOUNTEREN, 0),         # x1 == 0x7
         csrrw(0, CSR_SCOUNTEREN, 11),
         csrrs(2, CSR_SCOUNTEREN, 0),         # x2 == 0x7
-        # M-mode URO writes trap Illegal (cause 2); unsupported HPM/*h trap cause 2.
+        # M-mode URO writes trap Illegal (cause 2); unsupported gap/*h CSRs trap cause 2.
         addi(0, 0, 29),                      # x29 = trap counter
         csrrw(0, CSR_CYCLE, 11),             # trap 1 (RO write)
         csrrw(0, CSR_TIME, 11),              # trap 2 (RO write)
         csrrw(0, CSR_INSTRET, 11),           # trap 3 (RO write)
-        csrrs(0, 0xB03, 0),                  # trap 4 (mhpmcounter3 unsupported)
-        csrrs(0, 0xC03, 0),                  # trap 5 (hpmcounter3 unsupported)
+        csrrs(0, 0xB01, 0),                  # trap 4 (reserved 0xB01 unsupported)
+        csrrs(0, 0xC20, 0),                  # trap 5 (0xC20 past hpmcounter31 unsupported)
         csrrs(0, 0xC80, 0),                  # trap 6 (RV32 cycleh unsupported)
         csrrs(0, 0xC81, 0),                  # trap 7 (RV32 timeh unsupported)
         csrrs(0, 0xB80, 0),                  # trap 8 (RV32 mcycleh unsupported)

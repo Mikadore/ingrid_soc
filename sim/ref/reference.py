@@ -598,6 +598,51 @@ EXPECTED_CONTROL: dict[str, Expected] = {
 }
 
 
+# --- Zimop / Zcmop encoding helpers (v1.0, verified against riscv-none-elf-as) -
+
+ZIMOP_MOP_R_COUNT = 32
+ZIMOP_MOP_RR_COUNT = 8
+ZCMOP_INDICES = (1, 3, 5, 7, 9, 11, 13, 15)
+
+
+def encode_mop_r(n: int, rd: int, rs1: int) -> int:
+    """Assemble a 32-bit Zimop MOP.R.n (n in 0..31) instruction word."""
+    assert 0 <= n < ZIMOP_MOP_R_COUNT
+    imm12 = (
+        0x81C
+        | (((n >> 4) & 0x1) << 10)
+        | (((n >> 2) & 0x3) << 6)
+        | (n & 0x3)
+    )
+    return (
+        (imm12 << 20)
+        | ((rs1 & 0x1F) << 15)
+        | (0b100 << 12)
+        | ((rd & 0x1F) << 7)
+        | 0x73
+    )
+
+
+def encode_mop_rr(n: int, rd: int, rs1: int, rs2: int) -> int:
+    """Assemble a 32-bit Zimop MOP.RR.n (n in 0..7) instruction word."""
+    assert 0 <= n < ZIMOP_MOP_RR_COUNT
+    funct7 = 0x41 | (((n >> 2) & 0x1) << 5) | ((n & 0x3) << 1)
+    return (
+        (funct7 << 25)
+        | ((rs2 & 0x1F) << 20)
+        | ((rs1 & 0x1F) << 15)
+        | (0b100 << 12)
+        | ((rd & 0x1F) << 7)
+        | 0x73
+    )
+
+
+def encode_c_mop(n: int) -> int:
+    """Assemble a 16-bit Zcmop C.MOP.n (odd n in 1..15) halfword."""
+    assert n in ZCMOP_INDICES
+    return (0b011 << 13) | ((n & 0x1F) << 7) | 0b01
+
+
 # --- M-mode trap/CSR contract reference (docs/18) ---------------------------
 #
 # This is an independent Python model of the CSR/exception semantics in
@@ -625,6 +670,8 @@ CSR_MTVEC = 0x305
 CSR_MCOUNTEREN = 0x306
 CSR_MENVCFG = 0x30A
 CSR_MCOUNTINHIBIT = 0x320
+CSR_MHPMEVENT3 = 0x323
+CSR_MHPMEVENT31 = 0x33F
 CSR_MSCRATCH = 0x340
 CSR_MEPC = 0x341
 CSR_MCAUSE = 0x342
@@ -641,9 +688,13 @@ CSR_PMPADDR6 = 0x3B6
 CSR_PMPADDR7 = 0x3B7
 CSR_MCYCLE = 0xB00
 CSR_MINSTRET = 0xB02
+CSR_MHPMCOUNTER3 = 0xB03
+CSR_MHPMCOUNTER31 = 0xB1F
 CSR_CYCLE = 0xC00
 CSR_TIME = 0xC01
 CSR_INSTRET = 0xC02
+CSR_HPMCOUNTER3 = 0xC03
+CSR_HPMCOUNTER31 = 0xC1F
 CSR_MVENDORID = 0xF11
 CSR_MARCHID = 0xF12
 CSR_MIMPID = 0xF13
@@ -711,7 +762,14 @@ CSR_NAMES = {
     CSR_MIMPID: "mimpid",
     CSR_MHARTID: "mhartid",
     CSR_MCONFIGPTR: "mconfigptr",
+    **{0x320 + i: f"mhpmevent{i}" for i in range(3, 32)},
+    **{0xB00 + i: f"mhpmcounter{i}" for i in range(3, 32)},
+    **{0xC00 + i: f"hpmcounter{i}" for i in range(3, 32)},
 }
+MHPMEVENT_CSRS = tuple(0x320 + i for i in range(3, 32))
+MHPMCOUNTER_CSRS = tuple(0xB00 + i for i in range(3, 32))
+HPMCOUNTER_CSRS = tuple(0xC00 + i for i in range(3, 32))
+ZIHPM_CSRS = MHPMEVENT_CSRS + MHPMCOUNTER_CSRS + HPMCOUNTER_CSRS
 PMP_CSRS = tuple(CSR_PMPADDR0 + i for i in range(8))
 PMP_CSR_ADDRESSES = (CSR_PMPCFG0,) + PMP_CSRS
 SUPERVISOR_CSRS = (
@@ -793,6 +851,7 @@ CSR_RESETS = {
     CSR_MIMPID: MIMPID_VALUE,
     CSR_MHARTID: MHARTID_VALUE,
     CSR_MCONFIGPTR: MCONFIGPTR_VALUE,
+    **{addr: 0 for addr in ZIHPM_CSRS},
 }
 
 MSTATUS_MPP_FIXED = MSTATUS_XL_FIXED | 0x1800  # reset mstatus: SXL=2, UXL=2, MPP=M
@@ -1333,6 +1392,12 @@ class MachineCsrModel:
             return MHARTID_VALUE, False
         if address == CSR_MCONFIGPTR:
             return MCONFIGPTR_VALUE, False
+        if (
+            CSR_MHPMEVENT3 <= address <= CSR_MHPMEVENT31
+            or CSR_MHPMCOUNTER3 <= address <= CSR_MHPMCOUNTER31
+            or CSR_HPMCOUNTER3 <= address <= CSR_HPMCOUNTER31
+        ):
+            return 0, False
         return 0, True
 
     # -- CSR operations -----------------------------------------------------
@@ -1352,6 +1417,9 @@ class MachineCsrModel:
         return False
 
     def _uro_counter_allowed(self, address: int) -> bool:
+        if CSR_HPMCOUNTER3 <= address <= CSR_HPMCOUNTER31:
+            # mcounteren[31:3] and scounteren[31:3] are WARL-0 for hardwired-zero Zihpm.
+            return self.privilege == PRV_M
         bit = {CSR_CYCLE: 0x1, CSR_TIME: 0x2, CSR_INSTRET: 0x4}.get(address, 0)
         if not bit:
             return True
