@@ -301,7 +301,7 @@ pub fn decompress_halfword(raw16: uint<16>) -> uint<32> {
                         enc_i(0u12, rs1, 0b000u3, 1u5, 0b1100111u7) // C.JALR -> JALR x1, 0(rs1)
                     }
                 } else if rd == 0u5 {
-                    nop // C.ADD rd==0, rs2!=0 is HINT -> NOP.
+                    nop // C.ADD rd==0, rs2!=0 is HINT -> NOP (includes Zihintntl c.ntl.{p1,pall,s1,all}: rs2=2..5).
                 } else {
                     enc_r(0b0000000u7, rs2, rd, 0b000u3, rd, 0b0110011u7) // C.ADD -> ADD rd, rd, rs2
                 }

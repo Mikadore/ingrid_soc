@@ -141,6 +141,64 @@ UNSUPPORTED: dict[str, Instruction] = {
     "sfence.vma": _SFENCE_VMA_INSN,
 }
 
+# --- No-op hint extensions (Zihintntl, Zicbop, Zihintpause) -----------------
+#
+# All three extensions occupy standard RISC-V HINT encodings:
+#   - Zihintntl: 32-bit ADD x0, x0, x2..x5 and 16-bit C.ADD x0, x2..x5 (Zca).
+#   - Zicbop:    ORI x0, rs1, (offset[11:5] << 5) | {0, 1, 3} (32-byte aligned).
+#   - Zihintpause: exact 32-bit FENCE W, 0 (`0x0100000F`), decoded by Ingrid as
+#     a non-ordering ALU NOP (does not assert `order_req`).
+
+ZIHINTNTL_32: dict[str, int] = {
+    "ntl.p1":   0x00200033,  # add x0, x0, x2
+    "ntl.pall": 0x00300033,  # add x0, x0, x3
+    "ntl.s1":   0x00400033,  # add x0, x0, x4
+    "ntl.all":  0x00500033,  # add x0, x0, x5
+}
+
+ZIHINTNTL_16: dict[str, int] = {
+    "c.ntl.p1":   0x900A,  # c.add x0, x2
+    "c.ntl.pall": 0x900E,  # c.add x0, x3
+    "c.ntl.s1":   0x9012,  # c.add x0, x4
+    "c.ntl.all":  0x9016,  # c.add x0, x5
+}
+
+ZICBOP_SUBOPS: dict[str, int] = {
+    "prefetch.i": 0b00000,
+    "prefetch.r": 0b00001,
+    "prefetch.w": 0b00011,
+}
+
+ZIHINTPAUSE_ENCODING: int = 0x0100000F
+
+PAUSE_INSN = Instruction(
+    "pause",
+    (),
+    (
+        (31, 28, 0),
+        (27, 24, 1),
+        (23, 20, 0),
+        (19, 15, 0),
+        (14, 12, 0),
+        (11, 7, 0),
+        (6, 2, 0x03),
+        (1, 0, 3),
+    ),
+    "rv_zihintpause",
+)
+
+
+def encode_zicbop(mnemonic: str, rs1: int, offset: int = 0) -> int:
+    """Encode a 32-bit Zicbop prefetch.{i,r,w} instruction (ORI x0, rs1, imm)."""
+    if mnemonic not in ZICBOP_SUBOPS:
+        raise ValueError(f"unknown Zicbop mnemonic {mnemonic!r}")
+    if not (0 <= rs1 < 32):
+        raise ValueError(f"rs1 out of range: {rs1}")
+    if offset % 32 != 0 or not (-2048 <= offset <= 2016):
+        raise ValueError(f"Zicbop offset must be 32-byte aligned in [-2048, 2016], got {offset}")
+    imm12 = (offset & 0xFE0) | ZICBOP_SUBOPS[mnemonic]
+    return (imm12 << 20) | (rs1 << 15) | (0b110 << 12) | 0b0010011
+
 # --- Ingrid control-signal encodings ---------------------------------------
 #
 # Variant indices follow declaration order in src/common.spade and
@@ -502,6 +560,10 @@ EXPECTED_CONTROL: dict[str, Expected] = {
                imm=u_immediate),
     # fence (ALU signals are neutral; not asserted)
     "fence": E("Fence", u1=False, u2=False, wr=False, imm=zero_immediate),
+    # Zihintpause pause (0x0100000F): decoded as a non-ordering ALU NOP
+    # (0 + 0 -> x0, rd=0, writes_rd=False) so spinlocks do not assert order_req.
+    "pause": E("Alu", op="ADD", a="RS1", b="IMM", u1=False, u2=False, wr=False,
+               imm=zero_immediate),
     # system without CSR operands
     "ecall":  E("System", u1=False, u2=False, wr=False, imm=zero_immediate,
                 sys="Ecall"),

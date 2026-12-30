@@ -1,6 +1,6 @@
 # Ingrid Core Overview
 
-The **Ingrid Spade Core** (`ingrid_spade_core`) is a sequential, single-hart, in-order **RV64IMAC + `Zba` + `Zbb` + `Zbs` + `Zicsr` + `Zicntr` + `Zicbom`** processor with **M/S/U privilege modes (`satp=Bare`, no MMU)** and an **8-entry PMP**, written in [Spade](https://spade-lang.org/) under `src/` and integrated into the DE10-Nano Cyclone V (`5CSEBA6U23I7`) SoC fabric via Platform Designer.
+The **Ingrid Spade Core** (`ingrid_spade_core`) is a sequential, single-hart, in-order **RV64IMAC + `Zba` + `Zbb` + `Zbs` + `Zicsr` + `Zicntr` + `Zicbom` + `Zihintntl` + `Zicbop` + `Zihintpause`** processor with **M/S/U privilege modes (`satp=Bare`, no MMU)** and an **8-entry PMP**, written in [Spade](https://spade-lang.org/) under `src/` and integrated into the DE10-Nano Cyclone V (`5CSEBA6U23I7`) SoC fabric via Platform Designer.
 
 It executes one instruction at a time with no pipeline and no speculation, backed on the 64 MiB DDR3 window by a 16 KiB direct-mapped write-through unified L1 cache (`ingrid_cache_l1_v0`, leaving the 32 KiB shared BRAM uncached). Architectural registers, the program counter, immediates, and ALU/`Zba`/`Zbb`/`Zbs`/MDU datapaths are 64 bits wide (`XLEN = 64`), instructions use variable-length 16-bit (`RV64C`/`Zca`, IALIGN=16) and 32-bit encodings, and physical bus addresses are 32 bits wide (`ADDR_WIDTH = 32`) behind a single 64-bit **Avalon-MM** master interface.
 
@@ -189,7 +189,8 @@ stateDiagram-v2
 | `ECALL`, `EBREAK`, `Illegal` | `Execute` | 1 | Enters trap handler directly (`FetchRequest`). |
 | `CSR*`, `MRET` | `Execute` | 1 | Commits CSR + `rd` (or restores `mstatus`/`pc`) in `Execute`. |
 | `WFI` (when `(mie & mip) == 0`) | `Execute` → `Wait` | 1 + wait | No bus traffic in `Wait`; wakes on `(mie & mip) != 0`. |
-| `ALU`, `FENCE`, `Branch`, `JAL`/`JALR` | `Execute` → `Compute` | 2 | Commits in `Compute`. |
+| `ALU`, `PAUSE` (`Zihintpause`), `Zihintntl`, `Zicbop`, `Branch`, `JAL`/`JALR` | `Execute` → `Compute` | 2 | Commits in `Compute` with zero `order_req` barrier. |
+| `FENCE` (non-`PAUSE`) | `Execute` → `Compute` | 2 + barrier | Asserts `order_req` and waits in `Compute` for `order_ack`. |
 | `MUL`, `MULH`, `MULHU`, `MULHSU`, `MULW` | `Execute` → `MduRequest` → `MduResponse` | 3 | Registered 64×64→128 multiply (1 cycle in `MduResponse`). |
 | `DIV*`/`REM*` (divisor == 0) | `Execute` → `MduRequest` → `MduResponse` | 3 | Fast-path zero-divisor result (1 cycle in `MduResponse`). |
 | `DIV*`/`REM*` (divisor != 0) | `Execute` → `MduRequest` → `MduResponse` | 67 | 64 restoring cycles + 1 `Response` cycle in `ingrid_divider`. |

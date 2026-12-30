@@ -76,15 +76,17 @@ SUPPORTED_CSRS = frozenset(
 
 # Rust lld emitted explicit `$xrv64i...` mapping symbols; Zig emits plain `$x`.
 # Accept plain `$x` and the documented ISA-profile mapping symbol names only.
-RV64I_MAPPING_SYMBOL = re.compile(r"^\$xrv(?:32|64)i[0-9]+p[0-9]+$")
+RV64I_MAPPING_SYMBOL = re.compile(
+    r"^\$xrv(?:32|64)i[0-9]+p[0-9]+(?:_(?:zihintntl|zicbop|zihintpause)[0-9]+p[0-9]+)*$"
+)
 RV64IM_MAPPING_SYMBOL = re.compile(
-    r"^\$xrv64i[0-9]+p[0-9]+(?:_(?:m|zicsr|zicntr|zicbom)[0-9]+p[0-9]+)*$"
+    r"^\$xrv64i[0-9]+p[0-9]+(?:_(?:m|zicsr|zicntr|zicbom|zihintntl|zicbop|zihintpause)[0-9]+p[0-9]+)*$"
 )
 RV64IMAC_ZBB_MAPPING_SYMBOL = re.compile(
-    r"^\$xrv64i[0-9]+p[0-9]+(?:_(?:m|a|c|zicsr|zicntr|zicbom|zaamo|zalrsc|zca|zbb|zmmul)[0-9]+p[0-9]+)*$"
+    r"^\$xrv64i[0-9]+p[0-9]+(?:_(?:m|a|c|zicsr|zicntr|zicbom|zaamo|zalrsc|zca|zbb|zmmul|zihintntl|zicbop|zihintpause)[0-9]+p[0-9]+)*$"
 )
 RV64IMAC_ZBA_ZBB_ZBS_MAPPING_SYMBOL = re.compile(
-    r"^\$xrv64i[0-9]+p[0-9]+(?:_(?:m|a|c|b|zicsr|zicntr|zaamo|zalrsc|zca|zba|zbb|zbs|zmmul)[0-9]+p[0-9]+)*$"
+    r"^\$xrv64i[0-9]+p[0-9]+(?:_(?:m|a|c|b|zicsr|zicntr|zicbom|zaamo|zalrsc|zca|zba|zbb|zbs|zmmul|zihintntl|zicbop|zihintpause)[0-9]+p[0-9]+)*$"
 )
 
 HELLO_BASE = 0x80000000
@@ -194,6 +196,15 @@ def decode_compressed_instruction(half: int) -> str:
             return "c.ebreak"
         if rs2 == 0:
             return "c.jalr"
+        if rd == 0:
+            c_ntl = {
+                2: "c.ntl.p1",
+                3: "c.ntl.pall",
+                4: "c.ntl.s1",
+                5: "c.ntl.all",
+            }
+            if rs2 in c_ntl:
+                return c_ntl[rs2]
         return "c.add"
     if funct3 == 6:
         return "c.swsp"
@@ -212,7 +223,9 @@ def _op(
     allow_zbs: bool = False,
 ) -> str:
     opcode = word & 0x7F
+    rd = (word >> 7) & 0x1F
     funct3 = (word >> 12) & 0x7
+    rs1 = (word >> 15) & 0x1F
     funct7 = (word >> 25) & 0x7F
     funct6 = (word >> 26) & 0x3F
     imm12 = (word >> 20) & 0xFFF
@@ -247,6 +260,11 @@ def _op(
             return names[funct3]
         raise UnsupportedInstruction(f"store funct3={funct3}")
     if opcode == 0x13:
+        if funct3 == 6 and rd == 0:
+            zicbop = {0: "prefetch.i", 1: "prefetch.r", 3: "prefetch.w"}
+            subop = imm12 & 0x1F
+            if subop in zicbop:
+                return zicbop[subop]
         names = {0: "addi", 2: "slti", 3: "sltiu", 4: "xori", 6: "ori", 7: "andi"}
         if funct3 in names:
             return names[funct3]
@@ -311,6 +329,10 @@ def _op(
             f"OP-IMM-32 funct3={funct3} funct7={funct7:#x} imm12={imm12:#x}"
         )
     if opcode == 0x33:
+        if funct7 == 0x00 and funct3 == 0 and rd == 0 and rs1 == 0:
+            ntl = {2: "ntl.p1", 3: "ntl.pall", 4: "ntl.s1", 5: "ntl.all"}
+            if rs2 in ntl:
+                return ntl[rs2]
         names = {
             (0x00, 0): "add", (0x20, 0): "sub",
             (0x00, 1): "sll", (0x00, 2): "slt",
@@ -401,6 +423,8 @@ def _op(
             return f"{amo_ops[funct5]}.{suffix}"
         raise UnsupportedInstruction(f"unsupported AMO funct5={funct5:#x}")
     if opcode == 0x0F:
+        if word == 0x0100000F:
+            return "pause"
         if funct3 == 0:
             return "fence"
         if funct3 == 1:
@@ -1262,13 +1286,25 @@ def audit_elf(
             f"end {limit_end:#x})",
         ]
     if isa == "rv64imac_zba_zbb_zbs":
-        isa_label = "RV64IMAC + Zba + Zbb + Zbs + Zicntr + documented Zicsr/MRET/SRET/WFI subset"
+        isa_label = (
+            "RV64IMAC + Zba + Zbb + Zbs + Zicntr + Zihintntl + Zicbop + Zihintpause + "
+            "documented Zicsr/MRET/SRET/WFI subset"
+        )
     elif isa == "rv64imac_zbb":
-        isa_label = "RV64IMAC + Zbb + Zicntr + documented Zicsr/MRET/SRET/WFI subset"
+        isa_label = (
+            "RV64IMAC + Zbb + Zicntr + Zihintntl + Zicbop + Zihintpause + "
+            "documented Zicsr/MRET/SRET/WFI subset"
+        )
     elif allow_m:
-        isa_label = "RV64IM + documented Zicsr/MRET/SRET/WFI subset"
+        isa_label = (
+            "RV64IM + Zihintntl + Zicbop + Zihintpause + "
+            "documented Zicsr/MRET/SRET/WFI subset"
+        )
     else:
-        isa_label = "RV32/RV64 base + documented Zicsr/MRET/SRET/WFI subset"
+        isa_label = (
+            "RV32/RV64 base + Zihintntl + Zicbop + Zihintpause + "
+            "documented Zicsr/MRET/SRET/WFI subset"
+        )
     lines += [
         "instruction histogram: "
         + ", ".join(f"{k}={v}" for k, v in sorted(mnemonics.items())),

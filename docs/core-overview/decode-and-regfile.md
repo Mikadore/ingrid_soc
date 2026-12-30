@@ -8,7 +8,7 @@ Fetched instructions pass through the combinational RV64C (`Zca`) decompressor (
 
 ## 1. Supported ISA Matrix (`src/decompress.spade`, `src/decode.spade`)
 
-The core implements **RV64I**, **RV64M**, **RV64A (`Zaamo` + `Zalrsc`, single-hart RAM-only)**, **RV64C (`Zca`)**, **RV64 `Zba` + `Zbb` + `Zbs`**, **`Zicsr`**, **`Zicntr`**, **`Zicbom` (v1.0)**, `FENCE`, `ECALL`, `EBREAK`, `MRET`, `SRET`, and `WFI` (`misa = 0x8000_0000_0014_1105`). Every encoding not listed below decodes to `InstructionKind::Illegal` and raises an illegal-instruction trap (cause 2, `tval = zext(raw16)` for compressed illegals or `zext(raw32)` for 32-bit illegals).
+The core implements **RV64I**, **RV64M**, **RV64A (`Zaamo` + `Zalrsc`, single-hart RAM-only)**, **RV64C (`Zca`)**, **RV64 `Zba` + `Zbb` + `Zbs`**, **`Zicsr`**, **`Zicntr`**, **`Zicbom` (v1.0)**, **`Zihintntl`**, **`Zicbop`**, **`Zihintpause`**, `FENCE`, `ECALL`, `EBREAK`, `MRET`, `SRET`, and `WFI` (`misa = 0x8000_0000_0014_1105`). Every encoding not listed below decodes to `InstructionKind::Illegal` and raises an illegal-instruction trap (cause 2, `tval = zext(raw16)` for compressed illegals or `zext(raw32)` for 32-bit illegals).
 
 ### Base Integer RV64I
 
@@ -27,7 +27,8 @@ The core implements **RV64I**, **RV64M**, **RV64A (`Zaamo` + `Zalrsc`, single-ha
 | `0b1100011` (`BRANCH`) | B | `000`, `001`, `100`–`111` | — | `BEQ`, `BNE`, `BLT`, `BGE`, `BLTU`, `BGEU` | `Branch` | `BranchOp::*` (`A = PC`, `B = b_imm`) |
 | `0b1101111` (`JAL`) | J | — | — | `JAL` | `Jump` | `AluOp::ADD` (`A = PC`, `B = j_imm`) |
 | `0b1100111` (`JALR`) | I | `000` | — | `JALR` | `JumpRegister` | `AluOp::ADD` (`A = RS1`, `B = i_imm`) |
-| `0b0001111` (`MISC-MEM`) | I | `000` | — | `FENCE` | `Fence` | Waits for the platform ordering barrier |
+| `0b0001111` (`MISC-MEM`) | I | `000` | exact `0x0100000F` | `PAUSE` (`Zihintpause`) | `Alu` | Non-ordering ALU NOP (`0 + 0 -> x0`, no `order_req`) |
+| `0b0001111` (`MISC-MEM`) | I | `000` | other `fm`/`pred`/`succ`/`rs1`/`rd` | `FENCE` | `Fence` | Waits for the platform ordering barrier (`order_req`) |
 | `0b0001111` (`MISC-MEM`) | I (`rd = 0`) | `010` | `imm[11:0] = 0x000 / 0x001 / 0x002` | `CBO.INVAL`, `CBO.CLEAN`, `CBO.FLUSH` | `Cbo` | `CboOp::{Inval, Clean, Flush}` (Zicbom v1.0; 32 B block `rs1 & ~31`) |
 
 ### RV64M Multiply and Divide
@@ -71,7 +72,18 @@ The core implements **RV64I**, **RV64M**, **RV64A (`Zaamo` + `Zalrsc`, single-ha
 
 - **Quadrant 0 (`00`):** `C.ADDI4SPN` (`nzuimm != 0`), `C.LW`, `C.LD`, `C.SW`, `C.SD`. (`0x0000`, `C.FLD`, `C.FSD`, and reserved encodings trap Illegal.)
 - **Quadrant 1 (`01`):** `C.NOP`, `C.ADDI`, `C.ADDIW` (`rd != 0`), `C.LI`, `C.ADDI16SP`/`C.LUI` (`nzimm != 0`), `C.SRLI`, `C.SRAI`, `C.ANDI`, `C.SUB`, `C.XOR`, `C.OR`, `C.AND`, `C.SUBW`, `C.ADDW`, `C.J`, `C.BEQZ`, `C.BNEZ`. Standard spec HINTs expand to `NOP` (`addi x0, x0, 0`).
-- **Quadrant 2 (`10`):** `C.SLLI`, `C.LWSP` (`rd != 0`), `C.LDSP` (`rd != 0`), `C.JR` (`rs1 != 0`), `C.MV`, `C.EBREAK`, `C.JALR`, `C.ADD`, `C.SWSP`, `C.SDSP`. (`C.FLDSP`/`C.FSDSP` and reserved encodings trap Illegal.)
+- **Quadrant 2 (`10`):** `C.SLLI`, `C.LWSP` (`rd != 0`), `C.LDSP` (`rd != 0`), `C.JR` (`rs1 != 0`), `C.MV`, `C.EBREAK`, `C.JALR`, `C.ADD` (with `rd = 0, rs2 != 0` HINTs including `Zihintntl` `C.NTL.{P1,PALL,S1,ALL}` expanding to `NOP`), `C.SWSP`, `C.SDSP`. (`C.FLDSP`/`C.FSDSP` and reserved encodings trap Illegal.)
+
+### No-Op Hint Extensions (`Zihintntl`, `Zicbop`, `Zihintpause`)
+
+All three standard RISC-V hint extensions execute legally in M, S, and U modes, advance `pc` by `length_bytes` (`+2` or `+4`), increment `minstret` by `1`, leave `x0`–`x31` unchanged, emit zero data bus accesses, and never trap on operand addresses:
+
+| Extension | Mnemonics | Encoding Space | Core Behavior |
+|---|---|---|---|
+| `Zihintntl` (32-bit) | `NTL.P1`, `NTL.PALL`, `NTL.S1`, `NTL.ALL` | `ADD x0, x0, x2..x5` (`0x00200033`–`0x00500033`) | `InstructionKind::Alu` (`AluOp::ADD`, `rd = x0`); pure non-faulting NOP. |
+| `Zihintntl` + `Zca` (16-bit) | `C.NTL.P1`, `C.NTL.PALL`, `C.NTL.S1`, `C.NTL.ALL` | `C.ADD x0, x2..x5` (`0x900A`, `0x900E`, `0x9012`, `0x9016`) | Decompressed to canonical `NOP` (`0x00000013`, `length_bytes = 2`); `C.EBREAK` (`0x9002`) and `C.JALR` (`rs1 != 0, rs2 = 0`) remain intact. |
+| `Zicbop` | `PREFETCH.I`, `PREFETCH.R`, `PREFETCH.W` | `ORI x0, rs1, (off[11:5] << 5) \| {0, 1, 3}` (`opcode = 0x13`, `rd = 0`, `funct3 = 110`) | `InstructionKind::Alu` (`AluOp::OR`, `rd = x0`); zero memory accesses and zero traps even on unmapped, high-64-bit, MMIO, or PMP-denied `rs1` addresses in M/S/U modes. |
+| `Zihintpause` | `PAUSE` | Exact `0x0100000F` (`FENCE W, 0` with `fm = 0`, `rs1 = 0`, `rd = 0`) | Decoded explicitly as `InstructionKind::Alu` (`AluOp::ADD`, `A = RS1 = x0`, `B = IMM = 0`, `rd = 0`, `writes_rd = false`) so spinlocks do **not** assert `order_req` or trigger a platform barrier; all other `MISC-MEM` `funct3 = 000` encodings remain ordering `Fence`. |
 
 ### RV64 `Zba` + `Zbb` + `Zbs` Bit Manipulation (40 Instructions, `src/bitmanip.spade`)
 

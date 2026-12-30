@@ -233,3 +233,37 @@ async def fetch_fault_propagates_cleanly(dut):
     await Timer(1, unit="ns")
     assert int(dut.fetch_fault.value) == 1
     assert int(dut.length_bytes.value) == 4
+
+
+@cocotb.test()
+async def zihintntl_compressed_hints_and_cebreak_cjalr_exact(dut):
+    """Explicitly verify Zihintntl c.ntl.{p1,pall,s1,all} -> NOP, C.EBREAK -> EBREAK, C.JALR -> JALR."""
+    dut.fetch_fault_in.value = 0
+    for name, half in (
+        ("c.ntl.p1", 0x900A),
+        ("c.ntl.pall", 0x900E),
+        ("c.ntl.s1", 0x9012),
+        ("c.ntl.all", 0x9016),
+    ):
+        dut.raw_in.value = 0xBEEF0000 | half
+        await Timer(1, unit="ns")
+        assert int(dut.raw_instruction.value) == half, name
+        assert int(dut.canonical_instruction.value) == NOP, name
+        assert int(dut.length_bytes.value) == 2, name
+        assert int(dut.fetch_fault.value) == 0, name
+
+    # C.EBREAK (0x9002) must remain EBREAK (0x00100073).
+    dut.raw_in.value = 0xCAFE9002
+    await Timer(1, unit="ns")
+    assert int(dut.raw_instruction.value) == 0x9002
+    assert int(dut.canonical_instruction.value) == 0x00100073
+    assert int(dut.length_bytes.value) == 2
+
+    # C.JALR (bit12=1, rd!=0, rs2=0) must remain JALR x1, 0(rs1).
+    for rs1 in (1, 2, 10, 31):
+        half = (0b100 << 13) | (1 << 12) | (rs1 << 7) | 0b10
+        dut.raw_in.value = 0xDEAD0000 | half
+        await Timer(1, unit="ns")
+        assert int(dut.raw_instruction.value) == half
+        assert int(dut.canonical_instruction.value) == _enc_i(0, rs1, 0, 1, 0x67)
+        assert int(dut.length_bytes.value) == 2

@@ -906,3 +906,55 @@ async def test_zicbom_ddr3_coherence_clean_inval_flush_cbie_and_mmio_faults(dut)
     assert any(kind == "read" and pbyte == DDR_HPS_PHYS_BASE + (4 << 12) for (_t, kind, _w, pbyte, _be, _d) in p5_trace)
     st = await bench.cache_ctrl.read64(CACHE_CTRL_REGS["STATUS"])
     assert (st & (ST_ERR_PROTOCOL | ST_ERR_UNMAPPED)) == 0, f"unexpected cache_ctrl error bits: {st:#x}"
+
+
+@cocotb.test()
+async def test_pause_does_not_drain_dirty_ddr_banks_unlike_fence(dut):
+    """Zihintpause PAUSE (0x0100000F) leaves dirty_bank_mask set; FENCE rw,rw drains it."""
+    ddr_slot = DDR_CORE_BASE + 0x14000  # bank 4
+    cache_ctrl_status = 0x20318         # CACHE_CTRL.STATUS (core s0)
+    magic = 0x50415553                  # "SUAP" / PAUS
+
+    insns: list[int] = []
+    insns.extend(_li_u32(5, ddr_slot))
+    insns.extend(_li_u32(6, cache_ctrl_status))
+    insns.extend(_li_u32(7, 0x11223344))
+    # Dirty DDR bank 4, run 8x PAUSE, sample CACHE_CTRL.STATUS into x11.
+    insns.append(_sd(0, 7, 5))
+    insns.extend([0x0100000F] * 8)      # pause x8 (must NOT assert core_order_req!)
+    insns.append(_ld(0, 6, 11))         # x11: dirty_bank_mask[4] must still be 1!
+    # Now execute real FENCE rw, rw and sample CACHE_CTRL.STATUS into x12.
+    insns.append(0x0330000F)            # fence rw, rw (MUST drain bank 4!)
+    insns.append(_ld(0, 6, 12))         # x12: dirty_bank_mask must now be 0!
+    # Publish x11, x12, and magic to RESULT.
+    insns.extend(_li_u32(15, RESULT["base"]))
+    insns.append(_sd(0x08, 11, 15))
+    insns.append(_sd(0x10, 12, 15))
+    insns.extend(_li_u32(10, magic))
+    insns.append(_sd(0x00, 10, 15))
+    insns.append(wfi())
+
+    payload = _pack(insns)
+    bench = BootSliceBench(dut)
+    bench.load_images(payload_bytes=payload)
+    await bench.reset()
+    await bench.release_core()
+    await bench.submit(PAYLOAD_BASE, PAYLOAD_BASE, len(payload), seq=1)
+    assert (await bench.wait_result(1))["result"] == RESULT_ACCEPTED
+
+    for _ in range(12000):
+        if bench.responder.mem.read_word64(RESULT["base"]) == magic:
+            break
+        await RisingEdge(dut.clk40)
+    assert bench.responder.mem.read_word64(RESULT["base"]) == magic
+
+    st_after_pause = bench.responder.mem.read_word64(RESULT["base"] + 0x08)
+    st_after_fence = bench.responder.mem.read_word64(RESULT["base"] + 0x10)
+    mask_after_pause = (st_after_pause >> 8) & 0xFF
+    mask_after_fence = (st_after_fence >> 8) & 0xFF
+    assert (mask_after_pause & (1 << 4)) != 0, (
+        f"PAUSE unexpectedly drained dirty DDR bank 4: status={st_after_pause:#x}"
+    )
+    assert mask_after_fence == 0, (
+        f"FENCE rw,rw did not drain dirty DDR banks: status={st_after_fence:#x}"
+    )

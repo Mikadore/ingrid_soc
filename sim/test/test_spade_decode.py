@@ -739,3 +739,107 @@ async def zicbom_decode_and_reject_reserved_and_cbo_zero(dut):
         for rd in (1, 2, 15, 31):
             raw = (imm12 << 20) | (5 << 15) | (0b010 << 12) | (rd << 7) | 0b0001111
             await _check(dut, f"cbo imm12={imm12:#x} rd={rd}", raw, neutral)
+
+
+@cocotb.test()
+async def zihintntl_zicbop_and_zihintpause_decode_contract(dut):
+    """Verify Zihintntl, Zicbop, and exact Zihintpause PAUSE (non-Fence ALU NOP) decoding."""
+    if not hasattr(dut, "bitmanip_op") or not hasattr(dut, "atomic_op"):
+        return  # archive_spade_sv_decode_dut predates Zihintpause
+
+    # Zihintntl 32-bit encodings (ADD x0, x0, x2..x5): legal ALU NOPs.
+    for name, raw in ref.ZIHINTNTL_32.items():
+        rs2 = (raw >> 20) & 0x1F
+        await _check(dut, name, raw, {
+            "kind": ref.KIND["Alu"],
+            "alu_op": ref.ALU_OP["ADD"],
+            "alu_a": ref.ALU_A["RS1"],
+            "alu_b": ref.ALU_B["RS2"],
+            "rd": 0,
+            "rs1": 0,
+            "rs2": rs2,
+            "uses_rs1": 1,
+            "uses_rs2": 1,
+            "writes_rd": 1,
+            "immediate": 0,
+            "memory_op": ref.MEMORY_OP["None"],
+            "branch_op": ref.BRANCH_OP["None"],
+            "system_op": ref.SYSTEM_OP["None"],
+            "bitmanip_op": 0,
+            "atomic_op": 0,
+        })
+
+    # Zicbop prefetch.{i,r,w} (ORI x0, rs1, (offset[11:5] << 5) | subop): legal ALU NOPs.
+    for name in ("prefetch.i", "prefetch.r", "prefetch.w"):
+        for rs1 in (0, 5, 31):
+            for offset in (-2048, -32, 0, 32, 2016):
+                raw = ref.encode_zicbop(name, rs1, offset)
+                imm12 = (raw >> 20) & 0xFFF
+                await _check(dut, f"{name} x{rs1}, {offset}", raw, {
+                    "kind": ref.KIND["Alu"],
+                    "alu_op": ref.ALU_OP["OR"],
+                    "alu_a": ref.ALU_A["RS1"],
+                    "alu_b": ref.ALU_B["IMM"],
+                    "rd": 0,
+                    "rs1": rs1,
+                    "uses_rs1": 1,
+                    "uses_rs2": 0,
+                    "writes_rd": 1,
+                    "immediate": ref.i_immediate({"imm": imm12}),
+                    "memory_op": ref.MEMORY_OP["None"],
+                    "branch_op": ref.BRANCH_OP["None"],
+                    "system_op": ref.SYSTEM_OP["None"],
+                    "bitmanip_op": 0,
+                    "atomic_op": 0,
+                })
+
+    # Exact Zihintpause `pause` (0x0100000F): non-Fence ALU NOP (does not assert order_req).
+    pause_word = ref.PAUSE_INSN.encoding({})
+    assert pause_word == ref.ZIHINTPAUSE_ENCODING == 0x0100000F
+    await _check(dut, "pause", pause_word, {
+        "kind": ref.KIND["Alu"],
+        "alu_op": ref.ALU_OP["ADD"],
+        "alu_a": ref.ALU_A["RS1"],
+        "alu_b": ref.ALU_B["IMM"],
+        "rd": 0,
+        "rs1": 0,
+        "uses_rs1": 0,
+        "uses_rs2": 0,
+        "writes_rd": 0,
+        "immediate": 0,
+        "memory_op": ref.MEMORY_OP["None"],
+        "branch_op": ref.BRANCH_OP["None"],
+        "system_op": ref.SYSTEM_OP["None"],
+        "mul_op": ref.MUL_OP["None"],
+        "div_op": ref.DIV_OP["None"],
+        "csr_address": 0,
+        "bitmanip_op": 0,
+        "atomic_op": 0,
+    })
+
+    # All other MISC-MEM funct3=000 encodings stay ordering FENCE.
+    for label, word in (
+        ("fence 0,0", 0x0000000F),
+        ("fence rw,rw", 0x0330000F),
+        ("fence iorw,iorw", 0x0FF0000F),
+        ("fence.tso", 0x8330000F),
+        ("fence w,w", 0x0110000F),
+        ("fence fm=1 pred=1", 0x1100000F),
+        ("fence rs1=1 pred=1", 0x0100800F),
+        ("fence rd=1 pred=1", 0x0100008F),
+    ):
+        await _check(dut, label, word, {
+            "kind": ref.KIND["Fence"],
+            "uses_rs1": 0,
+            "uses_rs2": 0,
+            "writes_rd": 0,
+            "immediate": 0,
+            "memory_op": ref.MEMORY_OP["None"],
+            "branch_op": ref.BRANCH_OP["None"],
+            "system_op": ref.SYSTEM_OP["None"],
+        })
+
+    # Non-zero funct3 in MISC-MEM (including fence.i and pred=1 with funct3=1) stay Illegal.
+    neutral = _illegal_expected() | {"bitmanip_op": 0, "atomic_op": 0, "cbo_op": 0}
+    await _check(dut, "fence.i", 0x0000100F, neutral)
+    await _check(dut, "pause-like funct3=1", 0x0100100F, neutral)
