@@ -13,6 +13,7 @@ Rendered views (all under ``build/generated/``):
 * ``ingrid_platform.rs``  -- HPS Rust boundary constants module;
 * ``ingrid_platform.zig`` -- Zig soft-core firmware constants module;
 * ``ingrid_mbox_map_pkg.sv`` -- mailbox register offsets for the RTL;
+* ``ingrid_bringup_map_pkg.sv`` -- bring-up/restart registers, stages, and barriers;
 * ``ingrid_uart_map_pkg.sv`` -- UART register/bitfield constants for the RTL;
 * ``ingrid_clint_map_pkg.sv`` -- CLINT register/bitfield constants for the RTL;
 * ``ingrid_platform.json`` -- machine-readable view for host tests.
@@ -128,9 +129,36 @@ def render_platform_header(cfg: PlatformMapConfig) -> str:
         f"#define INGRID_MAILBOX_HPS_SPAN {_h(cfg.mailbox_hps_span)}",
         f"#define INGRID_MBOX_ID_VALUE {_h(cfg.mailbox_id, 16)}",
         f"#define INGRID_MBOX_CAPS_VALUE {_h(cfg.mailbox_caps, 16)}",
+        f"#define INGRID_MAILBOX_HPS_F2H_IRQ0_SLOT {cfg.mailbox_hps_f2h_irq0_slot}U",
+        f"#define INGRID_MAILBOX_HPS_GIC_SPI {cfg.mailbox_hps_gic_spi}U",
+        f"#define INGRID_MAILBOX_HPS_GIC_ID {cfg.mailbox_hps_gic_id}U",
+        f"#define INGRID_MAILBOX_HPS_IRQ_TRIGGER {cfg.mailbox_hps_irq_trigger}U",
     ]
     for register in cfg.mailbox_regs:
         lines.append(f"#define INGRID_MBOX_{register.name} {_h(register.offset)}")
+    lines += [
+        "",
+        "/* HPS bring-up & warm-restart control block (32-bit HPS view). */",
+        f"#define INGRID_BRINGUP_HPS_PHYS_BASE {_h(cfg.bringup_hps_phys_base)}",
+        f"#define INGRID_BRINGUP_HPS_SPAN {_h(cfg.bringup_hps_span)}",
+        f"#define INGRID_BRINGUP_DEFAULT_TIMEOUT_CYCLES {cfg.bringup_default_timeout_cycles}U",
+        f"#define INGRID_BARRIER_ADDR_BRAM {_h(cfg.barrier_addr_bram)}",
+        f"#define INGRID_BARRIER_ADDR_MBOX {_h(cfg.barrier_addr_mbox)}",
+        f"#define INGRID_BARRIER_ADDR_UART {_h(cfg.barrier_addr_uart)}",
+        f"#define INGRID_BARRIER_ADDR_CLINT {_h(cfg.barrier_addr_clint)}",
+    ]
+    for register in cfg.bringup_regs:
+        lines.append(f"#define INGRID_BRINGUP_{register.name} {_h(register.offset)}")
+    for field in cfg.bringup_bitfields:
+        prefix = f"INGRID_BRINGUP_{field.register}_{field.name}"
+        lines.append(f"#define {prefix}_BIT {field.bit}")
+        lines.append(f"#define {prefix}_MASK {_h(1 << field.bit)}")
+    for field in cfg.bringup_fields:
+        prefix = f"INGRID_BRINGUP_{field.register}_{field.name}"
+        lines.append(f"#define {prefix}_SHIFT {field.shift}")
+        lines.append(f"#define {prefix}_MASK {_h(field.mask)}")
+    for entry in cfg.bringup_enums:
+        lines.append(f"#define INGRID_BRINGUP_{entry.group}_{entry.name} {entry.value}U")
     lines += [
         "",
         "/* Avalon-MM UART (core 64-bit byte-addressed view; lane 0 registers). */",
@@ -169,6 +197,9 @@ def render_platform_header(cfg: PlatformMapConfig) -> str:
         "#define INGRID_MBOX_IRQ_OVERRUN_BIT 1",
         "#define INGRID_MBOX_IRQ_ACK_ERROR_BIT 2",
         "#define INGRID_MBOX_IRQ_PENDING_SEQ_SHIFT 32",
+        "#define INGRID_MBOX_CAPS_HPS_NOTIFY_BIT 21",
+        "#define INGRID_MBOX_HPS_NOTIFY_PENDING_BIT 0",
+        "#define INGRID_MBOX_HPS_NOTIFY_COUNT_SHIFT 32",
         "#define INGRID_MBOX_CORE_STATUS_READY_BIT 0",
         "#define INGRID_MBOX_CORE_STATUS_BUSY_BIT 1",
         "#define INGRID_MBOX_CORE_STATUS_RESULT_SHIFT 4",
@@ -255,6 +286,10 @@ def render_platform_zig(cfg: PlatformMapConfig) -> str:
         f"    pub const hps_span: u64 = {u64(cfg.mailbox_hps_span)};",
         f"    pub const id_value: u64 = 0x{cfg.mailbox_id:016x};",
         f"    pub const caps_value: u64 = 0x{cfg.mailbox_caps:016x};",
+        f"    pub const hps_f2h_irq0_slot: u32 = {cfg.mailbox_hps_f2h_irq0_slot};",
+        f"    pub const hps_gic_spi: u32 = {cfg.mailbox_hps_gic_spi};",
+        f"    pub const hps_gic_id: u32 = {cfg.mailbox_hps_gic_id};",
+        f"    pub const hps_irq_trigger: u32 = {cfg.mailbox_hps_irq_trigger};",
     ]
     for register in cfg.mailbox_regs:
         lines.append(f"    pub const {register.name.lower()}: u64 = 0x{register.offset:x};")
@@ -266,6 +301,9 @@ def render_platform_zig(cfg: PlatformMapConfig) -> str:
         "    pub const irq_overrun_bit: u6 = 1;",
         "    pub const irq_ack_error_bit: u6 = 2;",
         "    pub const irq_pending_seq_shift: u6 = 32;",
+        "    pub const caps_hps_notify_bit: u6 = 21;",
+        "    pub const hps_notify_pending_bit: u6 = 0;",
+        "    pub const hps_notify_count_shift: u6 = 32;",
         "    pub const core_status_ready_bit: u6 = 0;",
         "    pub const core_status_busy_bit: u6 = 1;",
         "    pub const core_status_result_shift: u6 = 4;",
@@ -305,6 +343,31 @@ def render_platform_zig(cfg: PlatformMapConfig) -> str:
         name = f"{field.register.lower()}_{field.name.lower()}"
         lines.append(f"    pub const {name}_bit: u6 = {field.bit};")
         lines.append(f"    pub const {name}_mask: u64 = 0x{1 << field.bit:x};")
+    lines += [
+        "};",
+        "",
+        "pub const bringup = struct {",
+        f"    pub const hps_phys_base: u64 = 0x{cfg.bringup_hps_phys_base:016x};",
+        f"    pub const hps_span: u64 = {u64(cfg.bringup_hps_span)};",
+        f"    pub const default_timeout_cycles: u32 = {cfg.bringup_default_timeout_cycles};",
+        f"    pub const barrier_addr_bram: u32 = 0x{cfg.barrier_addr_bram:x};",
+        f"    pub const barrier_addr_mbox: u32 = 0x{cfg.barrier_addr_mbox:x};",
+        f"    pub const barrier_addr_uart: u32 = 0x{cfg.barrier_addr_uart:x};",
+        f"    pub const barrier_addr_clint: u32 = 0x{cfg.barrier_addr_clint:x};",
+    ]
+    for register in cfg.bringup_regs:
+        lines.append(f"    pub const {register.name.lower()}: u64 = 0x{register.offset:x};")
+    for field in cfg.bringup_bitfields:
+        name = f"{field.register.lower()}_{field.name.lower()}"
+        lines.append(f"    pub const {name}_bit: u5 = {field.bit};")
+        lines.append(f"    pub const {name}_mask: u32 = 0x{1 << field.bit:x};")
+    for field in cfg.bringup_fields:
+        name = f"{field.register.lower()}_{field.name.lower()}"
+        lines.append(f"    pub const {name}_shift: u5 = {field.shift};")
+        lines.append(f"    pub const {name}_mask: u32 = 0x{field.mask:x};")
+    for entry in cfg.bringup_enums:
+        name = f"{entry.group.lower()}_{entry.name.lower()}"
+        lines.append(f"    pub const {name}: u32 = {entry.value};")
     lines += [
         "};",
         "",
@@ -368,6 +431,10 @@ def render_platform_rust(cfg: PlatformMapConfig) -> str:
         f"pub const MAILBOX_HPS_SPAN: u64 = {u64(cfg.mailbox_hps_span)};",
         f"pub const MBOX_ID_VALUE: u64 = 0x{cfg.mailbox_id:016x};",
         f"pub const MBOX_CAPS_VALUE: u64 = 0x{cfg.mailbox_caps:016x};",
+        f"pub const MAILBOX_HPS_F2H_IRQ0_SLOT: u32 = {cfg.mailbox_hps_f2h_irq0_slot};",
+        f"pub const MAILBOX_HPS_GIC_SPI: u32 = {cfg.mailbox_hps_gic_spi};",
+        f"pub const MAILBOX_HPS_GIC_ID: u32 = {cfg.mailbox_hps_gic_id};",
+        f"pub const MAILBOX_HPS_IRQ_TRIGGER: u32 = {cfg.mailbox_hps_irq_trigger};",
     ]
     for register in cfg.mailbox_regs:
         lines.append(
@@ -383,6 +450,9 @@ def render_platform_rust(cfg: PlatformMapConfig) -> str:
         "pub const MBOX_IRQ_OVERRUN_BIT: u32 = 1;",
         "pub const MBOX_IRQ_ACK_ERROR_BIT: u32 = 2;",
         "pub const MBOX_IRQ_PENDING_SEQ_SHIFT: u32 = 32;",
+        "pub const MBOX_CAPS_HPS_NOTIFY_BIT: u32 = 21;",
+        "pub const MBOX_HPS_NOTIFY_PENDING_BIT: u32 = 0;",
+        "pub const MBOX_HPS_NOTIFY_COUNT_SHIFT: u32 = 32;",
         "pub const MBOX_CORE_STATUS_READY_BIT: u32 = 0;",
         "pub const MBOX_CORE_STATUS_BUSY_BIT: u32 = 1;",
         "pub const MBOX_CORE_STATUS_RESULT_SHIFT: u32 = 4;",
@@ -418,6 +488,30 @@ def render_platform_rust(cfg: PlatformMapConfig) -> str:
         prefix = f"CLINT_{field.register.upper()}_{field.name.upper()}"
         lines.append(f"pub const {prefix}_BIT: u32 = {field.bit};")
         lines.append(f"pub const {prefix}_MASK: u64 = 0x{1 << field.bit:x};")
+    lines += [
+        "",
+        f"pub const BRINGUP_HPS_PHYS_BASE: u64 = 0x{cfg.bringup_hps_phys_base:016x};",
+        f"pub const BRINGUP_HPS_SPAN: u64 = {u64(cfg.bringup_hps_span)};",
+        f"pub const BRINGUP_DEFAULT_TIMEOUT_CYCLES: u32 = {cfg.bringup_default_timeout_cycles};",
+        f"pub const BARRIER_ADDR_BRAM: u32 = 0x{cfg.barrier_addr_bram:x};",
+        f"pub const BARRIER_ADDR_MBOX: u32 = 0x{cfg.barrier_addr_mbox:x};",
+        f"pub const BARRIER_ADDR_UART: u32 = 0x{cfg.barrier_addr_uart:x};",
+        f"pub const BARRIER_ADDR_CLINT: u32 = 0x{cfg.barrier_addr_clint:x};",
+    ]
+    for register in cfg.bringup_regs:
+        lines.append(f"pub const BRINGUP_{register.name.upper()}: u64 = 0x{register.offset:x};")
+    for field in cfg.bringup_bitfields:
+        prefix = f"BRINGUP_{field.register.upper()}_{field.name.upper()}"
+        lines.append(f"pub const {prefix}_BIT: u32 = {field.bit};")
+        lines.append(f"pub const {prefix}_MASK: u32 = 0x{1 << field.bit:x};")
+    for field in cfg.bringup_fields:
+        prefix = f"BRINGUP_{field.register.upper()}_{field.name.upper()}"
+        lines.append(f"pub const {prefix}_SHIFT: u32 = {field.shift};")
+        lines.append(f"pub const {prefix}_MASK: u32 = 0x{field.mask:x};")
+    for entry in cfg.bringup_enums:
+        lines.append(
+            f"pub const BRINGUP_{entry.group.upper()}_{entry.name.upper()}: u32 = {entry.value};"
+        )
     lines += [""]
     for reason in cfg.reasons:
         lines.append(
@@ -435,11 +529,49 @@ def render_mbox_pkg(cfg: PlatformMapConfig) -> str:
         f"    localparam logic [31:0] INGRID_MBOX_CORE_SPAN = 32'h{cfg.mailbox_core_span:x};",
         f"    localparam logic [63:0] INGRID_MBOX_ID_VALUE = 64'h{cfg.mailbox_id:016x};",
         f"    localparam logic [63:0] INGRID_MBOX_CAPS_VALUE = 64'h{cfg.mailbox_caps:016x};",
+        "    localparam logic [5:0] INGRID_MBOX_CAPS_HPS_NOTIFY_BIT = 6'd21;",
+        "    localparam logic [5:0] INGRID_MBOX_HPS_NOTIFY_PENDING_BIT = 6'd0;",
+        "    localparam logic [5:0] INGRID_MBOX_HPS_NOTIFY_COUNT_SHIFT = 6'd32;",
     ]
     for register in cfg.mailbox_regs:
         lines.append(
             f"    localparam logic [7:0] INGRID_MBOX_{register.name.upper()}_OFFSET = "
             f"8'h{register.offset:02x};"
+        )
+    lines.extend(("endpackage", ""))
+    return "\n".join(lines)
+
+
+def render_bringup_pkg(cfg: PlatformMapConfig) -> str:
+    """Bring-up/restart register offsets, bitfields, stages, and barrier addresses."""
+    lines = [
+        "// Generated by pybuild.mapgen from build.py. Do not edit.",
+        "package ingrid_bringup_map_pkg;",
+        f"    localparam logic [31:0] INGRID_BRINGUP_HPS_PHYS_BASE = 32'h{cfg.bringup_hps_phys_base:08x};",
+        f"    localparam logic [31:0] INGRID_BRINGUP_HPS_SPAN = 32'h{cfg.bringup_hps_span:08x};",
+        f"    localparam logic [31:0] INGRID_BRINGUP_DEFAULT_TIMEOUT_CYCLES = 32'd{cfg.bringup_default_timeout_cycles};",
+        f"    localparam logic [31:0] INGRID_BARRIER_ADDR_BRAM = 32'h{cfg.barrier_addr_bram:08x};",
+        f"    localparam logic [31:0] INGRID_BARRIER_ADDR_MBOX = 32'h{cfg.barrier_addr_mbox:08x};",
+        f"    localparam logic [31:0] INGRID_BARRIER_ADDR_UART = 32'h{cfg.barrier_addr_uart:08x};",
+        f"    localparam logic [31:0] INGRID_BARRIER_ADDR_CLINT = 32'h{cfg.barrier_addr_clint:08x};",
+    ]
+    for register in cfg.bringup_regs:
+        lines.append(
+            f"    localparam logic [5:0] INGRID_BRINGUP_{register.name.upper()}_OFFSET = "
+            f"6'h{register.offset:02x};"
+        )
+    for field in cfg.bringup_bitfields:
+        prefix = f"INGRID_BRINGUP_{field.register.upper()}_{field.name.upper()}"
+        lines.append(f"    localparam int unsigned {prefix}_BIT = {field.bit};")
+        lines.append(f"    localparam logic [31:0] {prefix}_MASK = 32'h{1 << field.bit:08x};")
+    for field in cfg.bringup_fields:
+        prefix = f"INGRID_BRINGUP_{field.register.upper()}_{field.name.upper()}"
+        lines.append(f"    localparam int unsigned {prefix}_SHIFT = {field.shift};")
+        lines.append(f"    localparam logic [31:0] {prefix}_MASK = 32'h{field.mask:08x};")
+    for entry in cfg.bringup_enums:
+        lines.append(
+            f"    localparam logic [2:0] INGRID_BRINGUP_{entry.group.upper()}_{entry.name.upper()} = "
+            f"3'd{entry.value};"
         )
     lines.extend(("endpackage", ""))
     return "\n".join(lines)
@@ -526,7 +658,49 @@ def render_platform_json(cfg: PlatformMapConfig) -> str:
             "id": cfg.mailbox_id,
             "caps": cfg.mailbox_caps,
             "version": cfg.mailbox_version,
+            "hps_f2h_irq0_slot": cfg.mailbox_hps_f2h_irq0_slot,
+            "hps_gic_spi": cfg.mailbox_hps_gic_spi,
+            "hps_gic_id": cfg.mailbox_hps_gic_id,
+            "hps_irq_trigger": cfg.mailbox_hps_irq_trigger,
             "registers": {r.name: r.offset for r in cfg.mailbox_regs},
+        },
+        "bringup": {
+            "hps_phys_base": cfg.bringup_hps_phys_base,
+            "hps_page": cfg.bringup_hps_page,
+            "hps_span": cfg.bringup_hps_span,
+            "default_timeout_cycles": cfg.bringup_default_timeout_cycles,
+            "barrier_addrs": {
+                "BRAM": cfg.barrier_addr_bram,
+                "MBOX": cfg.barrier_addr_mbox,
+                "UART": cfg.barrier_addr_uart,
+                "CLINT": cfg.barrier_addr_clint,
+            },
+            "registers": {r.name: r.offset for r in cfg.bringup_regs},
+            "access": {r.name: r.access for r in cfg.bringup_regs},
+            "bitfields": {
+                register: {
+                    field.name: field.bit
+                    for field in cfg.bringup_bitfields
+                    if field.register == register
+                }
+                for register in [r.name for r in cfg.bringup_regs]
+            },
+            "fields": {
+                register: {
+                    field.name: {"shift": field.shift, "mask": field.mask}
+                    for field in cfg.bringup_fields
+                    if field.register == register
+                }
+                for register in [r.name for r in cfg.bringup_regs]
+            },
+            "enums": {
+                group: {
+                    entry.name: entry.value
+                    for entry in cfg.bringup_enums
+                    if entry.group == group
+                }
+                for group in dict.fromkeys(e.group for e in cfg.bringup_enums)
+            },
         },
         "uart": {
             "core_base": cfg.uart_core_base,
@@ -611,6 +785,7 @@ def render_platform_markdown(cfg: PlatformMapConfig) -> str:
         "",
         f"- Core Avalon-MM base: `{_h(cfg.mailbox_core_base)}` (span `{_h(cfg.mailbox_core_span, 3)}`)",
         f"- HPS physical base: `{_h(cfg.mailbox_hps_phys_base)}` (lightweight bridge offset `{_h(cfg.mailbox_hps_page, 4)}`, span `{_h(cfg.mailbox_hps_span, 4)}`)",
+        f"- HPS interrupt (`irq_hps`): `hps_0.f2h_irq0[{cfg.mailbox_hps_f2h_irq0_slot}]` → GIC SPI `{cfg.mailbox_hps_gic_spi}` (GIC ID `{cfg.mailbox_hps_gic_id}`, DT trigger `{cfg.mailbox_hps_irq_trigger}` = `IRQ_TYPE_LEVEL_HIGH`)",
         f"- `ID` value: `{_h(cfg.mailbox_id, 16)}` · `CAPS` value: `{_h(cfg.mailbox_caps, 16)}` · version `{cfg.mailbox_version}`",
         "",
         "| Register | Offset |",
@@ -670,6 +845,44 @@ def render_platform_markdown(cfg: PlatformMapConfig) -> str:
     ]
     for bf in cfg.clint_bitfields:
         lines.append(f"| `{bf.register}` | `{bf.name}` | `{bf.bit}` | `{_h(1 << bf.bit, 2)}` |")
+    if cfg.bringup_regs:
+        lines += [
+            "",
+            "## Core Bring-Up & Warm Restart (`ingrid_bringup`)",
+            "",
+            f"- HPS physical base: `{_h(cfg.bringup_hps_phys_base)}` (lightweight bridge offset `{_h(cfg.bringup_hps_page, 4)}`, span `{_h(cfg.bringup_hps_span, 2)}`)",
+            f"- Default drain timeout: `{cfg.bringup_default_timeout_cycles:,}` cycles (`clk_0` 50 MHz)",
+            f"- Write-commit barrier addresses: BRAM `{_h(cfg.barrier_addr_bram)}`, Mailbox `{_h(cfg.barrier_addr_mbox)}`, UART `{_h(cfg.barrier_addr_uart)}`, CLINT `{_h(cfg.barrier_addr_clint)}`",
+            "",
+            "| Register | Offset | Access |",
+            "|---|---|---|",
+        ]
+        for reg in cfg.bringup_regs:
+            lines.append(f"| `{reg.name}` | `{_h(reg.offset, 2)}` | `{reg.access}` |")
+        if cfg.bringup_bitfields:
+            lines += [
+                "",
+                "| Register | Bitfield | Bit | Mask |",
+                "|---|---|---|---|",
+            ]
+            for bf in cfg.bringup_bitfields:
+                lines.append(f"| `{bf.register}` | `{bf.name}` | `{bf.bit}` | `{_h(1 << bf.bit, 8)}` |")
+        if cfg.bringup_fields:
+            lines += [
+                "",
+                "| Register | Field | Shift | Mask |",
+                "|---|---|---|---|",
+            ]
+            for field in cfg.bringup_fields:
+                lines.append(f"| `{field.register}` | `{field.name}` | `{field.shift}` | `{_h(field.mask, 2)}` |")
+        if cfg.bringup_enums:
+            lines += [
+                "",
+                "| Group | Name | Value |",
+                "|---|---|---|",
+            ]
+            for entry in cfg.bringup_enums:
+                lines.append(f"| `{entry.group}` | `{entry.name}` | `{entry.value}` |")
     lines.append("")
     return "\n".join(lines)
 
@@ -682,6 +895,7 @@ def write_views(project: ProjectConfig) -> tuple[Path, ...]:
     platform_rs = project.abs(f"{GENERATED_DIR}/ingrid_platform.rs")
     platform_zig = project.abs(f"{GENERATED_DIR}/ingrid_platform.zig")
     mbox_pkg = project.abs(f"{GENERATED_DIR}/ingrid_mbox_map_pkg.sv")
+    bringup_pkg = project.abs(f"{GENERATED_DIR}/ingrid_bringup_map_pkg.sv")
     uart_pkg = project.abs(f"{GENERATED_DIR}/ingrid_uart_map_pkg.sv")
     clint_pkg = project.abs(f"{GENERATED_DIR}/ingrid_clint_map_pkg.sv")
     platform_json = project.abs(f"{GENERATED_DIR}/ingrid_platform.json")
@@ -694,6 +908,7 @@ def write_views(project: ProjectConfig) -> tuple[Path, ...]:
         (platform_rs, render_platform_rust(cfg)),
         (platform_zig, render_platform_zig(cfg)),
         (mbox_pkg, render_mbox_pkg(cfg)),
+        (bringup_pkg, render_bringup_pkg(cfg)),
         (uart_pkg, render_uart_pkg(cfg)),
         (clint_pkg, render_clint_pkg(cfg)),
         (platform_json, render_platform_json(cfg)),
@@ -702,7 +917,7 @@ def write_views(project: ProjectConfig) -> tuple[Path, ...]:
         path.write_text(text)
     return (
         sv_path, h_path, platform_h, platform_ld, platform_rs,
-        platform_zig, mbox_pkg, uart_pkg, clint_pkg, platform_json,
+        platform_zig, mbox_pkg, bringup_pkg, uart_pkg, clint_pkg, platform_json,
     )
 
 

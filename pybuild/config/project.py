@@ -99,21 +99,32 @@ class IpTestConfig:
     """One opt-in vendor-IP cocotb suite.
 
     DUTs in this group are not Bender source sets: they combine a
-    simulation-only repo wrapper (``sim/ip/``) with generated vendor HDL
-    paths produced by other edges (for example the GHRD on-chip RAM model,
-    a ``platform-generate`` byproduct).  They never join the smoke aliases;
+    simulation-only repo wrapper (``sim/ip/`` or ``sim/bringup/``) with
+    generated vendor HDL paths produced by other edges (for example the GHRD
+    on-chip RAM model or ``soc_system_mm_interconnect_0``, both
+    ``platform-generate`` byproducts).  They never join the smoke aliases;
     the Ninja graph runs them only where both the simulator and the
     generator are available.
     """
 
     test_module: str
     dut: str
-    #: ordered compile sources (repo wrapper first? generated vendor HDL
-    #: first, so the wrapper can reference it -- order matters).
+    #: ordered compile sources (packages before importers; generated vendor HDL
+    #: before wrappers that reference it -- order matters).
     sources: tuple[PurePosixPath, ...]
     #: extra precompiled Questa libraries needed at elaboration (``-L``);
     #: vendor models such as altera_mf IP live outside the compiled sources.
     vsim_libs: tuple[str, ...] = ()
+    #: simulators supported by this IP suite (default Questa-only for altera_mf).
+    simulators: tuple[str, ...] = ("questa",)
+    #: optional Verilog primitive files relative to the Quartus install root
+    #: (parent of ``quartus/``), resolved dynamically from ``qsys-generate``.
+    quartus_ip_sources: tuple[PurePosixPath, ...] = ()
+    #: optional extra Ninja input files read by the bench at runtime
+    #: (e.g., linked firmware images).
+    extra_inputs: tuple[PurePosixPath, ...] = ()
+    #: optional dedicated Ninja alias stem (emits ``<alias_stem>-<sim>``).
+    alias_stem: str | None = None
 
 
 @dataclass(frozen=True)
@@ -330,6 +341,7 @@ class LinuxFlowConfig:
     kernel_serial_patch: PurePosixPath
     kernel_uio_patch: PurePosixPath
     kernel_uio_mbox_patch: PurePosixPath
+    kernel_uio_mbox_irq_patch: PurePosixPath
     kernel_dtb: str  # kernel-built name
     uboot_build_dir: PurePosixPath
     kernel_build_dir: PurePosixPath

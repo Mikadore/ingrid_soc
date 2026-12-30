@@ -71,6 +71,43 @@ class ClintBitfield:
 
 
 @dataclass(frozen=True)
+class BringupRegister:
+    """One 32-bit ingrid_bringup register, addressed by its 4-byte aligned offset."""
+
+    name: str
+    offset: int
+    access: str = "rw"
+
+
+@dataclass(frozen=True)
+class BringupBitfield:
+    """One named single-bit position inside an ingrid_bringup register."""
+
+    register: str
+    name: str
+    bit: int
+
+
+@dataclass(frozen=True)
+class BringupField:
+    """One named multi-bit field inside an ingrid_bringup register."""
+
+    register: str
+    name: str
+    shift: int
+    mask: int
+
+
+@dataclass(frozen=True)
+class BringupEnum:
+    """One named 3-bit enumeration constant for ingrid_bringup stages/states."""
+
+    group: str
+    name: str
+    value: int
+
+
+@dataclass(frozen=True)
 class ReasonCode:
     """A boot-request reject/diagnostic reason shared across firmware views."""
 
@@ -112,6 +149,17 @@ class PlatformMapConfig:
     clint_core_span: int
     clint_regs: tuple[ClintRegister, ...]
     clint_bitfields: tuple[ClintBitfield, ...]
+    #: Verified Cyclone V HPS f2h_irq0 assignment for ingrid_mailbox.irq_hps.
+    mailbox_hps_f2h_irq0_slot: int = 3
+    mailbox_hps_irq_trigger: int = 4  # IRQ_TYPE_LEVEL_HIGH
+    #: HPS-facing ingrid_bringup register block (core release + warm restart).
+    bringup_hps_page: int = 0x7000
+    bringup_hps_span: int = 0x40
+    bringup_default_timeout_cycles: int = 5_000_000
+    bringup_regs: tuple[BringupRegister, ...] = ()
+    bringup_bitfields: tuple[BringupBitfield, ...] = ()
+    bringup_fields: tuple[BringupField, ...] = ()
+    bringup_enums: tuple[BringupEnum, ...] = ()
     #: UART serial timing parameters derived from ``core_clock_hz``.
     uart_target_baud: int = 115_200
     uart_oversample: int = 16
@@ -194,6 +242,40 @@ class PlatformMapConfig:
         return self.clint_core_base + self.clint_core_span
 
     @property
+    def mailbox_hps_gic_spi(self) -> int:
+        """ARM GIC SPI index (DT cell 1) for ``hps_0.f2h_irq0[slot]`` (base 40)."""
+        return 40 + self.mailbox_hps_f2h_irq0_slot
+
+    @property
+    def mailbox_hps_gic_id(self) -> int:
+        """Cyclone V GIC interrupt ID for ``hps_0.f2h_irq0[slot]`` (base 72)."""
+        return 72 + self.mailbox_hps_f2h_irq0_slot
+
+    @property
+    def bringup_hps_phys_base(self) -> int:
+        return self.mailbox_hps_window_base + self.bringup_hps_page
+
+    @property
+    def barrier_addr_bram(self) -> int:
+        """32-bit core address used as the shared-BRAM write-commit barrier read."""
+        return self.ram.base
+
+    @property
+    def barrier_addr_mbox(self) -> int:
+        """32-bit core address used as the mailbox write-commit barrier read."""
+        return self.mailbox_core_base + self.register("ID").offset
+
+    @property
+    def barrier_addr_uart(self) -> int:
+        """32-bit core address used as the UART write-commit barrier read."""
+        return self.uart_core_base + self.uart_register("STATUS").offset
+
+    @property
+    def barrier_addr_clint(self) -> int:
+        """32-bit core address used as the CLINT write-commit barrier read."""
+        return self.clint_core_base + self.clint_register("MSIP").offset
+
+    @property
     def mailbox_caps(self) -> int:
         """CAPS read value: version plus the implemented feature bits."""
         return (
@@ -203,6 +285,7 @@ class PlatformMapConfig:
             | (1 << 18)  # sticky OVERRUN diagnostic
             | (1 << 19)  # sticky ACK_ERROR diagnostic
             | (1 << 20)  # DOORBELL_COUNT present
+            | ((1 << 21) if any(r.name == "HPS_NOTIFY" for r in self.mailbox_regs) else 0)
         )
 
     def register(self, name: str) -> MboxRegister:
@@ -219,6 +302,12 @@ class PlatformMapConfig:
 
     def clint_register(self, name: str) -> ClintRegister:
         for register in self.clint_regs:
+            if register.name == name:
+                return register
+        raise KeyError(name)
+
+    def bringup_register(self, name: str) -> BringupRegister:
+        for register in self.bringup_regs:
             if register.name == name:
                 return register
         raise KeyError(name)
@@ -397,6 +486,91 @@ def validate_platform_map(cfg: PlatformMapConfig) -> None:
         if key in seen_clint_bitfields:
             raise ValueError(f"duplicate CLINT bitfield {field.register}.{field.name}")
         seen_clint_bitfields.add(key)
+
+    if not 0 <= cfg.mailbox_hps_f2h_irq0_slot < 32:
+        raise ValueError("mailbox HPS f2h_irq0 slot must be in 0..31")
+    if cfg.mailbox_hps_irq_trigger not in {1, 2, 3, 4, 8}:
+        raise ValueError(
+            f"mailbox HPS IRQ trigger {cfg.mailbox_hps_irq_trigger} is not a valid Linux IRQ_TYPE_* value"
+        )
+
+    if not _aligned(cfg.bringup_hps_page, 4):
+        raise ValueError("bringup HPS offset must be 4-byte aligned")
+    if cfg.bringup_hps_span <= 0 or cfg.bringup_hps_span & (cfg.bringup_hps_span - 1):
+        raise ValueError("bringup HPS span must be a positive power of two")
+    if cfg.bringup_hps_span > 0x1000:
+        raise ValueError("bringup HPS span must be at most one page")
+    if cfg.bringup_hps_page < 0 or cfg.bringup_hps_page + cfg.bringup_hps_span > window_size:
+        raise ValueError("bringup HPS window must fit inside the 1 MiB bridge window")
+    if (
+        cfg.bringup_hps_page < cfg.mailbox_hps_page + cfg.mailbox_hps_span
+        and cfg.mailbox_hps_page < cfg.bringup_hps_page + cfg.bringup_hps_span
+    ):
+        raise ValueError("bringup HPS window must not overlap the mailbox HPS window")
+    if not 1 <= cfg.bringup_default_timeout_cycles <= 0xFFFF_FFFF:
+        raise ValueError("bringup default timeout cycles must fit in uint32 and be positive")
+
+    bringup_reg_names = [register.name for register in cfg.bringup_regs]
+    bringup_reg_offsets = [register.offset for register in cfg.bringup_regs]
+    if len(set(bringup_reg_names)) != len(bringup_reg_names):
+        raise ValueError("bringup register names must be unique")
+    if len(set(bringup_reg_offsets)) != len(bringup_reg_offsets):
+        raise ValueError("bringup register offsets must be unique")
+    for register in cfg.bringup_regs:
+        if not _aligned(register.offset, 4):
+            raise ValueError(f"bringup register {register.name} must be 4-byte aligned")
+        if register.offset + 4 > cfg.bringup_hps_span:
+            raise ValueError(f"bringup register {register.name} exceeds the bringup span")
+        if register.access not in {"ro", "rw", "wo", "w1c", "rw1c"}:
+            raise ValueError(
+                f"bringup register {register.name} has unsupported access {register.access!r}"
+            )
+    bringup_reg_by_name = {register.name: register for register in cfg.bringup_regs}
+    seen_bringup_bitfields: set[tuple[str, str]] = set()
+    for field in cfg.bringup_bitfields:
+        if field.register not in bringup_reg_by_name:
+            raise ValueError(
+                f"bringup bitfield {field.name} refers to unknown register {field.register}"
+            )
+        if not 0 <= field.bit < 32:
+            raise ValueError(f"bringup bitfield {field.register}.{field.name} outside 0..31")
+        key = (field.register, field.name)
+        if key in seen_bringup_bitfields:
+            raise ValueError(f"duplicate bringup bitfield {field.register}.{field.name}")
+        seen_bringup_bitfields.add(key)
+    seen_bringup_fields: set[tuple[str, str]] = set()
+    for field in cfg.bringup_fields:
+        if field.register not in bringup_reg_by_name:
+            raise ValueError(
+                f"bringup field {field.name} refers to unknown register {field.register}"
+            )
+        if not 0 <= field.shift < 32 or field.mask <= 0 or (field.mask << field.shift) > 0xFFFF_FFFF:
+            raise ValueError(f"bringup field {field.register}.{field.name} does not fit in 32 bits")
+        key = (field.register, field.name)
+        if key in seen_bringup_fields:
+            raise ValueError(f"duplicate bringup field {field.register}.{field.name}")
+        seen_bringup_fields.add(key)
+    seen_enum_names: set[tuple[str, str]] = set()
+    seen_enum_values: set[tuple[str, int]] = set()
+    for entry in cfg.bringup_enums:
+        if not 0 <= entry.value < 8:
+            raise ValueError(f"bringup enum {entry.group}.{entry.name} outside 3-bit range 0..7")
+        name_key = (entry.group, entry.name)
+        val_key = (entry.group, entry.value)
+        if name_key in seen_enum_names:
+            raise ValueError(f"duplicate bringup enum {entry.group}.{entry.name}")
+        if val_key in seen_enum_values:
+            raise ValueError(f"duplicate bringup enum value {entry.group}={entry.value}")
+        seen_enum_names.add(name_key)
+        seen_enum_values.add(val_key)
+
+    for reg_name in ("ID",):
+        if reg_name not in names:
+            raise ValueError(f"mailbox register map must define {reg_name} for barrier reads")
+    if "STATUS" not in uart_reg_by_name:
+        raise ValueError("UART register map must define STATUS for barrier reads")
+    if "MSIP" not in clint_reg_by_name:
+        raise ValueError("CLINT register map must define MSIP for barrier reads")
 
     if not 1 <= cfg.mailbox_version <= 0xFFFF:
         raise ValueError("mailbox version must fit in 16 bits")
