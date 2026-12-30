@@ -98,6 +98,34 @@ records**. For current behavior, always consult the living docs under
   TX (`INGRID\r\n`, divisor `27`)
   ([30-50mhz-single-source-clock-bringup](bringup-log/30-50mhz-single-source-clock-bringup.md)).
 
+### Phase 7 — Core-to-HPS UIO Interrupts & Repeatable Warm Core Restart (2026-12-30)
+- **RISC-V-to-HPS interrupts via mailbox UIO:** Added `HPS_NOTIFY` (`0x58`:
+  bit `0` direct-FF `hps_pending` driving `irq_hps`, `[63:32]` 32-bit monotonic
+  `hps_notify_count`, core W1S beats HPS W1C on same edge) and `CAPS` bit 21 in
+  `ingrid_mailbox`, wired `ingrid_mailbox.irq_hps` → `hps_0.f2h_irq0[3]`
+  (`FPGA_IRQ3`, GIC ID `75`, GIC SPI `43`, active-high level `4`) in
+  `soc_system.qsys`, added incremental DT patch
+  `image/kernel-de10-nano-uio-mbox-irq.patch`, implemented race-free
+  `uio_pdrv_genirq` wait/ack/rearm (`WaitMode::{Auto, Irq, Poll}` with polling
+  fallback) and `mbox notify-{status,ack,wait}` in `hps/ingrid-hps` +
+  `ingrid-hps` CLI, and added `mailbox.notifyHps()` notifications in the Zig
+  bootloader and `uart-payload`.
+- **Repeatable HPS-requested warm core restart:** Expanded `ingrid_bringup` to
+  64 B (`0xFF20_7000..0xFF20_703F`, 9 registers with `RESTART_CTRL`,
+  `RESTART_STATUS`, `RESTART_TIMEOUT`, `RESTART_EPOCH`), implemented the
+  wrapper Avalon-MM quiesce + 4-slave write-commit barrier shim (keeping
+  `mm_interconnect_0` and `onchip_memory2_0` continuously out of reset to avoid
+  clock-crosser toggle corruption), added synchronous `soft_reset` conduits to
+  `ingrid_mailbox`, `ingrid_uart`, and `ingrid_clint`, enforced warm-restart
+  boot safety in the Zig bootloader (`.data`/`.sdata == 0`, `_start` `.bss`
+  clear, `HANDOFF`/`RESULT` zeroing), exposed `BringupControl` and
+  `ingrid-hps core restart*`, and added the real-QSys-interconnect torture
+  bench (`ingrid_restart_qsys_sim`).
+- **Verification boundary:** Verified via `qsys-generate`, Verilator/Questa
+  simulation, pytest, and Rust host tests; **live DE10-Nano hardware
+  verification of SPI `43` UIO interrupt delivery and warm core restart is
+  pending**.
+
 ---
 
 ## Legacy Document ID Lookup (`docs/01`–`docs/29`)

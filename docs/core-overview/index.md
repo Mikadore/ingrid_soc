@@ -53,9 +53,9 @@ flowchart LR
     AVM_CDC -->|"s0 (0x20000)"| MBOX
     MBOX -->|"irq (PENDING level)"| IRQ_CDC
     IRQ_CDC -->|"irq_external bit 0"| CORE
-    BRINGUP -->|"sticky core_release"| REL_CDC
-    REL_CDC -->|"core_rst = rst or ~release_sync"| CORE
-    CORE -->|"legacy status snapshot"| STAT_CDC
+    BRINGUP -->|"core_release / restart handshake"| REL_CDC
+    REL_CDC -->|"core_rst / periph_soft_rst"| CORE
+    CORE -->|"status / drain_ack / reset_ack / stage_gray"| STAT_CDC
     STAT_CDC --> BRINGUP
 ```
 
@@ -63,10 +63,11 @@ flowchart LR
 
 | Boundary | Direction | Mechanism | Notes |
 |---|---|---|---|
-| Core Avalon master → BRAM `s2` / Mailbox `s0` | `core_pll` ↔ `clk_0` | QSys `altera_avalon_st_handshake_clock_crosser` | Single outstanding command; core stalls on `avm_waitrequest`. Both domains must reset together (never core-only mid-run). |
-| Mailbox doorbell IRQ (`ingrid_mailbox.irq`) | `clk_0` → `core_pll` | `mailbox_irq_crosser` (`altera_irq_clock_crosser`) | Single CDC owner for mailbox IRQ. Feeds `irq_external[0]`; wrapper adds no second synchronizer. |
-| Sticky reset release (`core_release`) | `clk_0` → `core_pll` | Two-flop synchronizer in `ingrid_spade_core_wrapper` | Write-one-to-set (`CONTROL[0]`); holds core in synchronous reset until released by HPS. |
-| Legacy halt status & `core_released` | `core_pll` → `clk_0` | Snapshot in wrapper + 2-FF sync + capture in `ingrid_bringup` | Under M-mode traps, `halt` stays `0`; `STATUS.CORE_RELEASED` confirms reset deassertion. |
+| Core Avalon master → BRAM `s2` / Mailbox `s0` | `core_pll` ↔ `clk_0` | QSys `altera_avalon_st_handshake_clock_crosser` | Single outstanding command; core stalls on `avm_waitrequest`. During warm core restart, `mm_interconnect_0` stays out of reset while the wrapper quiesces `avm` and issues 4 sequential write-commit barrier reads (BRAM, Mailbox, UART, CLINT) before resetting the core, peripherals, and mailbox. |
+| Mailbox doorbell IRQ (`ingrid_mailbox.irq`) | `clk_0` → `core_pll` | `mailbox_irq_crosser` (`altera_irq_clock_crosser`) | Single CDC owner for HPS→core mailbox IRQ. Feeds `irq_external[0]`; wrapper adds no second synchronizer. |
+| Mailbox HPS notify IRQ (`ingrid_mailbox.irq_hps`) | `clk_0` → HPS GIC | Direct glitch-free FF (`hps_pending`) into `hps_0.f2h_irq0[3]` | Active-high level (GIC SPI 43 / GIC ID 75); synchronized inside Cyclone V HPS hard macro. |
+| Core release & warm-restart control (`core_release`, `restart_req`, `reset_phase_go`) | `clk_0` → `core_pll` | 2-FF / 3-FF synchronizers in `ingrid_spade_core_wrapper` | Controls initial release (`CONTROL[0]`) and repeatable warm restart (`RESTART_CTRL`, `AUTO_RESUME=0/1`). |
+| Core status & restart acks (`halt`, `core_released`, `drain_ack`, `reset_ack`, `drain_stage_gray[2:0]`) | `core_pll` → `clk_0` | 2-FF synchronizers + Gray-coded stage in `ingrid_bringup` | Reports live/fault drain stage, handshake acks, and synchronized `CORE_RELEASED` / `CORE_HELD`. |
 | Mailbox staging → shadow handoff | Single 50 MHz domain | Atomic doorbell latch inside `ingrid_mailbox` | Not a clock crossing: isolates HPS speculative staging (`s1`) from the core's read-only shadow (`s0`). |
 
 ---
@@ -219,7 +220,7 @@ All base addresses, spans, and register offsets are declared once in `build.py` 
 | `0x0000_4040`–`0x0000_407F` | 64 B | `onchip_memory2_0.s2` | 50 MHz (CDC) | **RESULT area** — payload evidence convention (`MAGIC = "INGRIDOK"`, `COUNTER`). |
 | `0x0000_4080`–`0x0000_7FFF` | ~16 KiB | `onchip_memory2_0.s2` | 50 MHz (CDC) | **RESERVED** remainder of the 16 KiB reserved BRAM window (`0x04000`–`0x07FFF`). |
 | `0x0000_8000`–`0x0001_FFFF` | 96 KiB | `onchip_memory2_0.s2` | 50 MHz (CDC) | **PAYLOAD region** — HPS stages executable soft-core binaries here. |
-| `0x0002_0000`–`0x0002_00FF` | 256 B | `ingrid_mailbox.s0` | 50 MHz (CDC) | **Doorbell Mailbox** (64-bit, 32 words: `ID`, `CAPS`, shadow staging regs, `IRQ_STATUS`, `ACK`, `CORE_STATUS`, `DOORBELL_COUNT`). |
+| `0x0002_0000`–`0x0002_00FF` | 256 B | `ingrid_mailbox.s0` | 50 MHz (CDC) | **Doorbell Mailbox** (64-bit, 32 words: `ID`, `CAPS`, shadow staging regs, `IRQ_STATUS`, `ACK`, `CORE_STATUS`, `DOORBELL_COUNT`, `HPS_NOTIFY`). |
 | `0x0002_0100`–`0x0002_01FF` | 256 B | `ingrid_uart.s0` | `core_pll` (native) | **Fabric UART** (`DATA`, `STATUS`, `IRQ_ENABLE`, `IRQ_PENDING`, `IRQ_CLEAR`; lane 0, 8N1 115200 nominal via generated baud divisor). |
 | `0x0002_0200`–`0x0002_02FF` | 256 B | `ingrid_clint.s0` | `core_pll` (native) | **CLINT** (`0x00 MSIP`, `0x08 MTIME`, `0x10 MTIMECMP`; `core_clock_hz` tick). |
 
@@ -233,8 +234,8 @@ All base addresses, spans, and register offsets are declared once in `build.py` 
 | `0x0000_4000` | `0xFF20_4000` | `dipsw_pio.s1` | 32-bit | GHRD DIP switches (`f2h_irq0[0]`) |
 | `0x0000_5000` | `0xFF20_5000` | `button_pio.s1` | 32-bit | GHRD pushbuttons (`f2h_irq0[1]`) |
 | `0x0000_6000` | `0xFF20_6000` | `ILC.avalon_slave` | 32-bit | GHRD Interrupt Latency Counter |
-| `0x0000_7000` | `0xFF20_7000` | `ingrid_bringup.s0` | 32-bit | Sticky `CORE_RELEASE` (`0x00`), `STATUS` (`0x04`), legacy halt snapshot (`0x08`–`0x10`) |
-| `0x0000_8000` | `0xFF20_8000` | `ingrid_mailbox.s1` | 32-bit | HPS view of mailbox (256 B registers in a 4 KiB UIO page `ingrid-mbox`; low/high 32-bit words) |
+| `0x0000_7000` | `0xFF20_7000` | `ingrid_bringup.s0` | 32-bit | 64 B bring-up & repeatable warm-restart block (`CONTROL`, `STATUS`, `HALT_*`, `RESTART_CTRL`, `RESTART_STATUS`, `RESTART_TIMEOUT`, `RESTART_EPOCH`) |
+| `0x0000_8000` | `0xFF20_8000` | `ingrid_mailbox.s1` | 32-bit | HPS view of mailbox (256 B registers in a 4 KiB UIO page `ingrid-mbox`; `irq_hps` on `f2h_irq0[3]`, GIC SPI 43 / ID 75) |
 | `0x0002_0000` | `0xFF22_0000` | `onchip_memory2_0.s1` | 32→64-bit | 128 KiB shared BRAM (`0xFF22_0000`–`0xFF23_FFFF`, UIO device `ghrd-bram`) |
 
 ### Interrupt Routing Summary

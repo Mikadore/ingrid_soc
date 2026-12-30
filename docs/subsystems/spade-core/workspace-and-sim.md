@@ -108,54 +108,50 @@ hardware behavior.
 
 ### GHRD integration
 
-The DE10-Nano GHRD baseline instantiates the shell through a small
-Platform Designer wrapper (`platform/ghrd/ip/ingrid_spade_core/`). The
-component metadata exposes `clk`, active-high `reset`, the `avm`
-Avalon-MM master, the `status` basic conduit (halt, reason, PC, and
-core-released indication), a `control` conduit carrying the sticky
-core-release input, the `debug` conduit described above, a 2-bit
-`irq_external` interrupt receiver vector, and the separate `irq_timer`
-conduit. The wrapper reduces `irq_external` to the core's scalar input and
-ties `irq_software` low. In the saved system the master connects to
-`onchip_memory2_0.s2` (64-bit data port of the dual-port 128 KiB on-chip
-RAM), `ingrid_mailbox.s0` at `0x20000`, and the Avalon-MM UART `s0` at
-`0x20100`; the shell is clocked by the 40 MHz `core_pll.outclk0`, the
-mailbox is on 50 MHz `clk_0` with its interrupt crossing through the QSys
-IRQ clock crosser, the UART is on the 40 MHz core clock, and the HPS path
-remains `mm_bridge_0.m0 -> onchip_memory2_0.s1` at 50 MHz. Platform Designer
-generates handshake Avalon clock crossings for the core's command and
-response paths. Firmware identifies external IRQ sources from the mailbox
-and UART registers and services all pending sources; see
-[docs/23-uart.md](../../features/fabric-uart.md) for the UART/IRQ contract.
+The DE10-Nano GHRD baseline instantiates the shell through a Platform Designer
+wrapper (`platform/ghrd/ip/ingrid_spade_core/`). The component metadata exposes
+`clk`, active-high `reset`, the `avm` Avalon-MM master, the `status` conduit
+(halt, reason, PC, core-released, `drain_ack`, `reset_ack`, and registered
+Gray-coded `drain_stage_gray[2:0]`), the `control` conduit (`core_release`,
+`restart_req`, `reset_phase_go`), point-to-point `uart_soft_reset` and
+`clint_soft_reset` conduits (both driven from registered `periph_soft_rst` to
+satisfy QSys 1-to-1 conduit rules), the `debug` conduit described above, a
+2-bit `irq_external` interrupt receiver vector, and separate `irq_software` /
+`irq_timer` conduits. The wrapper reduces `irq_external` to the core's scalar
+input and wires `irq_software` and `irq_timer` from `ingrid_clint`. In the
+saved system the master connects to `onchip_memory2_0.s2` (64-bit data port of
+the dual-port 128 KiB on-chip RAM), `ingrid_mailbox.s0` at `0x20000`,
+`ingrid_uart.s0` at `0x20100`, and `ingrid_clint.s0` at `0x20200`. The shell,
+UART, and CLINT run on `core_pll.outclk0` (50 MHz default from
+`PlatformMapConfig.core_clock_hz` in `build.py`), while the mailbox and shared
+RAM run on 50 MHz `clk_0`; Platform Designer generates handshake Avalon clock
+crossings for the core's command and response paths to RAM and mailbox, and a
+single `clk_0`→`core_pll` IRQ clock crosser for the mailbox's core-facing
+interrupt. `ingrid_mailbox.irq_hps` connects directly to `hps_0.f2h_irq0[3]`
+(GIC SPI `43`, active-high level `4`). Firmware identifies external IRQ sources
+from the mailbox and UART registers and services all pending sources; see
+[docs/23-uart.md](../../features/fabric-uart.md) and
+[Platform Wrapper and Bus](../../core-overview/platform-wrapper-and-bus.md).
 
 The wrapper holds the core in synchronous reset while its 50 MHz
-`core_release` input is low, synchronizing the sticky release level into
-the 40 MHz domain through a two-flop synchronizer. On the first core clock
-edge where `halt` is observed, the wrapper latches `halt_reason` and
+`core_release` input is low (or during a warm restart's reset/hold phase),
+synchronizing `core_release` and `restart_req` via 2-FF synchronizers and
+`reset_phase_go` via a 3-FF synchronizer plus 2 hold cycles. On the first core
+clock edge where `halt` is observed, the wrapper latches `halt_reason` and
 `halt_pc` together with a `halt` flag so the multi-bit payload is stable
-before crossing to the HPS domain. The small `ingrid_bringup` Platform
-Designer component on the 50 MHz `clk_0` domain connects to
-`mm_bridge_0.m0` at `0x00007000–0x0000701f` (HPS physical
-`0xff207000–0xff20701f`) and exposes:
-
-| Offset | HPS physical | Register | Access/reset | Behavior |
-|---:|---:|---|---|---|
-| `0x00` | `0xff207000` | `CONTROL` | W1S / `0` | bit 0 `CORE_RELEASE`: write 1 sets; write 0 ignored; sticky until FPGA/base reset |
-| `0x04` | `0xff207004` | `STATUS` | RO / `0` | bit 0 `HALTED` (synchronized latch), bit 1 `CORE_RELEASED` (core reset deasserted) |
-| `0x08` | `0xff207008` | `HALT_REASON` | RO / `0` | bits [2:0] captured `HaltReason` index (`Ebreak` = 3) |
-| `0x0c` | `0xff20700c` | `HALT_PC_LO` | RO / `0` | low 32 bits of coherent captured halt PC |
-| `0x10` | `0xff207010` | `HALT_PC_HI` | RO / `0` | high 32 bits of coherent captured halt PC |
-
-Unmapped offsets read 0 and ignore writes. The status payload is held
-stable by the core-domain wrapper; the bringup block synchronizes the
-halt indication through two flops and waits one extra 50 MHz cycle before
-capturing reason/PC, so the captured register triple is coherent. The
-generated map confirms the 32-byte window does not overlap ILC
-(`0x6000–0x60ff`) or any other HPS slave. With `CONTROL.CORE_RELEASE`
-reset to 0 at configuration, the core stays off the Avalon bus while the
-HPS bridge and RAM remain accessible; the HPS writes the program and
-result-area sentinels, verifies them, and then releases the core. The
-RAM's fabric-side contents are not initialized by the saved system.
+before crossing to the HPS domain. The `ingrid_bringup` Platform Designer
+component on the 50 MHz `clk_0` domain connects to `mm_bridge_0.m0` at
+`0x00007000–0x0000703f` (HPS physical `0xff207000–0xff20703f`, 64 bytes) and
+exposes 9 registers (`CONTROL`, `STATUS`, `HALT_REASON`, `HALT_PC_LO`,
+`HALT_PC_HI`, `RESTART_CTRL`, `RESTART_STATUS`, `RESTART_TIMEOUT`, and
+`RESTART_EPOCH` — see the generated
+[Platform Map](../../architecture/generated-platform-map.md) and
+[Platform Wrapper and Bus](../../core-overview/platform-wrapper-and-bus.md)).
+Unmapped offsets read 0 and ignore writes. The generated map confirms the
+64-byte window does not overlap ILC (`0x6000–0x60ff`) or `ingrid_mailbox`
+(`0x8000–0x80ff`). With `CONTROL.CORE_RELEASE` reset to 0 at configuration,
+the core stays off the Avalon bus while the HPS bridge and RAM remain
+accessible.
 
 The first controlled program run through these controls is documented
 in [docs/15-core-program-bringup.md](../../history/bringup-log/15-core-program-bringup.md). That board
@@ -179,19 +175,25 @@ simulation/toolchain compatibility update has not been re-run on the board.
 - Register file, PC, instruction and machine CSRs reset to the values in
   docs/18 §5 (M-mode, `mstatus=0x1800`, MIE=0); a committed RAM write from
   before the reset stays (RAM behavior). Legacy halt outputs stay inactive.
-- In the GHRD bring-up path, FPGA configuration holds the core in reset
-  through the wrapper's synchronized release input (`CONTROL` reset
-  value 0); no Avalon request exists before the first release. The release
-  bit is write-one-to-set and stays set until FPGA/base reset, so the HPS
-  cannot assert a core-only reset during a running program. Do not rely on
-  the generated handshake clock crosser to drop an outstanding transaction
-  on a partial reset: cocotb simulation of the generated 139-bit crosser
-  (`sim/test/test_ghrd_clock_crosser_reset.py`) shows that resetting only
-  the destination side re-presents a pending token after release, and
-  resetting only the source side after consumption creates a phantom zero
-  token; asserting both sides together clears the buffered token. Repeat
-  board runs therefore use a fresh FPGA configuration rather than an
-  in-flight HPS reset.
+- **Partial clock-crosser reset hazard and warm-restart quiesce contract:**
+  Cocotb simulation of the generated 139-bit handshake clock crosser
+  (`sim/test/test_ghrd_clock_crosser_reset.py`) proved that resetting only one
+  side corrupts toggle parity (re-presenting a pending token or injecting a
+  phantom zero token). For repeatable **HPS-requested warm core restart**,
+  `mm_interconnect_0` and `onchip_memory2_0` are therefore **never** reset.
+  Instead, `ingrid_bringup` drives a synchronized quiesce handshake: the
+  wrapper stops forwarding new core commands while preserving Avalon command
+  stability (`waitrequest`), waits for any in-flight core read response, and
+  executes 4 sequential side-effect-free barrier reads (`BRAM 0x0`, `MBOX ID
+  0x20000`, `UART STATUS 0x20108`, `CLINT MSIP 0x20200`) to guarantee all
+  prior posted writes have committed across the clock crossings before
+  synchronously resetting the core, `ingrid_uart`, `ingrid_clint`, and
+  `ingrid_mailbox` (`soft_reset`). Only after reset completes does
+  `ingrid_bringup` either park the core in reset (`AUTO_RESUME=0`) or release
+  it to restart from PC `0x0000` (`AUTO_RESUME=1`). See
+  [Platform Wrapper and Bus](../../core-overview/platform-wrapper-and-bus.md)
+  for the full FSM, watchdog, and timeout-recovery contract. (Live DE10-Nano
+  hardware verification of warm restart is pending.)
 
 ### Avalon-MM host
 

@@ -43,9 +43,32 @@ discovered by sysfs name (never hardcoded `/dev/uioN` indexes):
 | Lightweight Offset | HPS Physical Range | Size | QSys Target | UIO Device Name |
 |---|---|---|---|---|
 | `0x0000_6000` | `0xFF20_6000` – `0xFF20_60FF` | 256 B | `ILC.avalon_slave` (GHRD interrupt latency counter) | — |
-| `0x0000_7000` | `0xFF20_7000` – `0xFF20_701F` | 32 B | `ingrid_bringup` (core reset release & legacy status) | — |
-| `0x0000_8000` | `0xFF20_8000` – `0xFF20_8FFF` | 4 KiB page (256 B regs) | `ingrid_mailbox` (HPS 32-bit half-word view) | `ingrid-mbox` |
+| `0x0000_7000` | `0xFF20_7000` – `0xFF20_703F` | 64 B | `ingrid_bringup` (core release, repeatable warm restart, watchdog, epoch) | — |
+| `0x0000_8000` | `0xFF20_8000` – `0xFF20_8FFF` | 4 KiB page (256 B regs) | `ingrid_mailbox` (HPS 32-bit half-word view; `irq_hps` on `f2h_irq0[3]`) | `ingrid-mbox` |
 | `0x0002_0000` | `0xFF22_0000` – `0xFF23_FFFF` | 128 KiB | `onchip_memory2_0.s1` (shared dual-port BRAM) | `ghrd-bram` |
+
+## Interrupt Routing (Fabric → HPS via GIC / UIO)
+
+Cyclone V `hps_0.f2h_irq0[31:0]` maps to ARM Cortex-A9 GIC interrupt IDs `72..103`
+(GIC SPI `40..71`, active-high level-sensitive; `f2h_irq1[31:0]` maps to GIC IDs
+`104..135`, SPI `72..103`, currently unconnected):
+
+| `f2h_irq0` Slot | GIC SPI (DT cell 1) | GIC ID | Trigger | Source in `soc_system.qsys` | Linux / DT Binding |
+|---:|---:|---:|---|---|---|
+| `0` | `40` | `72` | Level high (`4`) | `dipsw_pio.irq` | GHRD legacy (`ILC` bit 0) |
+| `1` | `41` | `73` | Level high (`4`) | `button_pio.irq` | GHRD legacy (`ILC` bit 1) |
+| `2` | `42` | `74` | Level high (`4`) | `jtag_uart.irq` | GHRD legacy (`ILC` bit 2) |
+| `3` | `43` | `75` | Level high (`4`) | `ingrid_mailbox.irq_hps` (`HPS_NOTIFY[0]`) | `mbox@8000` (`ingrid-mbox`, `uio_pdrv_genirq`, `<0 43 IRQ_TYPE_LEVEL_HIGH>`) |
+
+> [!NOTE]
+> The DT interrupt binding lives in the incremental patch
+> `image/kernel-de10-nano-uio-mbox-irq.patch` (applied after
+> `image/kernel-de10-nano-uio-mbox.patch`). Because `IRQ_TYPE_LEVEL_HIGH` (`4`)
+> is in `IRQ_TYPE_LEVEL_MASK`, Linux `uio_pdrv_genirq` enables
+> `IRQ_DISABLE_UNLAZY` and masks SPI 43 immediately in the GIC on delivery until
+> userspace clears `HPS_NOTIFY` (with MMIO readback) and re-arms `/dev/uioN`.
+> Live DE10-Nano hardware delivery of SPI 43 remains unverified until tested on
+> board with a rebuilt bitstream and DTB.
 
 ## Interrupt Routing (Core M-mode)
 

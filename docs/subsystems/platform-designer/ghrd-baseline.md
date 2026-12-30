@@ -5,16 +5,23 @@
 > includes the 128 KiB Quartus-initialized `onchip_memory2_0` (carrying the
 > linked Zig bootloader HEX), the `core_pll` RV64IM `ingrid_spade_core`
 > (50 MHz default, staged from `PlatformMapConfig.core_clock_hz` in `build.py`),
-> the 50 MHz `ingrid_mailbox` doorbell (`0x20000` core / `0xFF20_8000` HPS), the
+> the 64-byte `ingrid_bringup` warm-restart sequencer (`0x7000..0x703F` LW /
+> `0xFF20_7000..0xFF20_703F` HPS), the 50 MHz `ingrid_mailbox` doorbell
+> (`0x20000` core / `0xFF20_8000` HPS) with `irq_hps` wired to
+> `hps_0.f2h_irq0[3]` (GIC SPI `43`, active-high level `4`), the
 > `core_pll`-domain `ingrid_uart` (`0x20100`, wired to Arduino D0/D1, with
 > build-generated baud divisor), and the `core_pll`-domain `ingrid_clint`
-> (`0x20200`, driving `irq_software` and `irq_timer`). Mailbox and UART external
+> (`0x20200`, driving `irq_software` and `irq_timer`). Synchronous soft-reset
+> conduits (`mbox_soft_rst`, `uart_soft_rst`, `clint_soft_rst`) allow
+> repeatable HPS-requested warm core restart without resetting
+> `mm_interconnect_0` or `onchip_memory2_0`. Mailbox and UART external
 > interrupts feed the core's 2-bit `irq_external` vector (mailbox via the single
 > `clk_0`→`core_pll` `altera_irq_clock_crosser`). See
 > [HPS Boot Handoff](../../features/hps-boot-handoff.md),
 > [Fabric UART](../../features/fabric-uart.md),
-> [CLINT](../../features/clint.md), and
-> [Memory & IRQ Map](../../architecture/memory-and-irq-map.md) for current
+> [CLINT](../../features/clint.md),
+> [Platform Wrapper and Bus](../../core-overview/platform-wrapper-and-bus.md),
+> and [Memory & IRQ Map](../../architecture/memory-and-irq-map.md) for current
 > contracts. Earlier historical bring-up sections below are retained for
 > provenance.
 

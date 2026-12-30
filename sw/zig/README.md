@@ -7,14 +7,17 @@ and startup logic. It leaves room for a future Zig runtime/OS without building
 one now.
 
 - `firmware.zig` — root library module exporting `platform`, `arch`, `mmio`,
-  `mailbox`, `uart` and `evidence`.
+  `clint`, `mailbox`, `uart` and `evidence`.
 - `arch.zig` — RV64I/Zicsr machine-mode trap/handoff helpers (`mcause`/`mtvec`/
   `mie`/`wstatus`, MRET/WFI, boot-stack handoff jump).
 - `mmio.zig` — explicit volatile byte-addressed MMIO helpers.
+- `clint.zig` — core-domain CLINT (`MSIP`, `MTIME`, `MTIMECMP`) helpers.
 - `mailbox.zig` — docs/19 mailbox protocol operations: READY/NONE publication,
   BUSY marking, guarded overflow-free request validation in §6.3 order,
-  HANDOFF-first / CORE_STATUS / ACK-last publication, unexpected-trap and
-  payload-active rejection paths.
+  HANDOFF-first / CORE_STATUS / ACK / `notifyHps()` publication,
+  `HPS_NOTIFY` helpers (`notifyHps()`, `readHpsNotify()`, `hpsNotifyPending()`,
+  `hpsNotifyCount()`) usable by both the bootloader and unsolicited payloads,
+  and unexpected-trap / payload-active rejection paths.
 - `uart.zig` — fabric Avalon-MM UART helpers for docs/23 (control/status
   accesses, DATA lane-0 byte writes, RX drain/echo, sticky error W1C,
   combined external IRQ source checks).
