@@ -67,6 +67,13 @@ proc elaborate {} {
     set_interface_property irq_sender associatedReset reset
     set_interface_property irq_sender ENABLED true
     add_interface_port irq_sender irq irq Output 1
+
+    # Synchronous active-high warm-restart clear from core wrapper (core clock).
+    add_interface soft_reset conduit end
+    set_interface_property soft_reset associatedClock clk
+    set_interface_property soft_reset associatedReset reset
+    set_interface_property soft_reset ENABLED true
+    add_interface_port soft_reset soft_reset soft_reset Input 1
 }
 
 # Filesets are declared at module scope (Platform Designer rejects

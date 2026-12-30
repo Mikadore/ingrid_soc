@@ -99,6 +99,12 @@ set ingrid_clk50 [get_clocks {FPGA_CLK1_50}]
 set ingrid_clk40 [get_clocks {*core_pll*PLL_OUTPUT_COUNTER*divclk}]
 set_false_path -from $ingrid_clk40 -to [get_registers {*ingrid_bringup*|halt_meta}]
 set_false_path -from $ingrid_clk40 -to [get_registers {*ingrid_bringup*|released_meta}]
+set_false_path -from $ingrid_clk40 -to [get_registers {*ingrid_bringup*|drain_ack_meta}]
+set_false_path -from $ingrid_clk40 -to [get_registers {*ingrid_bringup*|reset_ack_meta}]
+# Gray-coded 3-bit live drain stage: bound skew well within one 50 MHz period.
+set ingrid_stage_meta [get_registers {*ingrid_bringup*|drain_stage_gray_meta*}]
+set_max_delay -from $ingrid_clk40 -to $ingrid_stage_meta 20.000
+set_false_path -hold -from $ingrid_clk40 -to $ingrid_stage_meta
 set ingrid_status_capture [get_registers {*ingrid_bringup*|*capture*}]
 # The payload and halt flag are launched together. The destination captures
 # the payload only after the halt synchronizer and an extra destination edge.
@@ -106,6 +112,8 @@ set ingrid_status_capture [get_registers {*ingrid_bringup*|*capture*}]
 set_max_delay -from $ingrid_clk40 -to $ingrid_status_capture 20.000
 set_false_path -hold -from $ingrid_clk40 -to $ingrid_status_capture
 set_false_path -from $ingrid_clk50 -to [get_registers {*ingrid_spade_core_wrapper*release_meta*}]
+set_false_path -from $ingrid_clk50 -to [get_registers {*ingrid_spade_core_wrapper*restart_req_meta*}]
+set_false_path -from $ingrid_clk50 -to [get_registers {*ingrid_spade_core_wrapper*reset_phase_meta0*}]
 # External-device interrupt sources: the mailbox doorbell (50 MHz clk_0) is
 # the only crossing and is synchronized into the 40 MHz core domain by the
 # Platform Designer altera_irq_clock_crosser instance `mailbox_irq_crosser`

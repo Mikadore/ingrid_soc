@@ -12,6 +12,8 @@ import ingrid_uart_map_pkg::*;
 module ingrid_uart_wrapper (
     input  wire logic        clk,
     input  wire logic        reset,
+    // Synchronous warm-restart clear from ingrid_spade_core_wrapper (same clock).
+    input  wire logic        soft_reset,
 
     // Core-side Avalon-MM slave: 64-bit data, 8-bit byte address within the
     // 256-byte window (QSys addressUnits SYMBOLS, span 0x100), 8 byte lanes.
@@ -34,7 +36,7 @@ module ingrid_uart_wrapper (
 
     ingrid_uart u_ingrid_uart (
         .clk             (clk),
-        .rst             (reset),
+        .rst             (reset | soft_reset),
         .s_address       ({24'b0, s_address}),
         .s_read          (s_read),
         .s_write         (s_write),

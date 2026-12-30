@@ -65,6 +65,13 @@ proc elaborate {} {
     set_interface_property irq_timer associatedReset reset
     set_interface_property irq_timer ENABLED true
     add_interface_port irq_timer irq_timer irq_timer Output 1
+
+    # Synchronous active-high warm-restart clear from core wrapper (core clock).
+    add_interface soft_reset conduit end
+    set_interface_property soft_reset associatedClock clk
+    set_interface_property soft_reset associatedReset reset
+    set_interface_property soft_reset ENABLED true
+    add_interface_port soft_reset soft_reset soft_reset Input 1
 }
 
 add_fileset QUARTUS_SYNTH QUARTUS_SYNTH "" ""

@@ -34,6 +34,7 @@ proc spade_synth {entity_name} {
         send_message error "ingrid_spade_core: build/spade.sv not found; run Swim first"
         return
     }
+    add_fileset_file ingrid_bringup_map_pkg.sv SYSTEM_VERILOG PATH ingrid_bringup_map_pkg.sv
     add_fileset_file spade.sv SYSTEM_VERILOG PATH $spade
     add_fileset_file ingrid_spade_core_wrapper.sv SYSTEM_VERILOG PATH ingrid_spade_core_wrapper.sv
 }
@@ -78,21 +79,36 @@ proc elaborate {} {
     add_interface_port avm avm_readdata readdata Input 64
     add_interface_port avm avm_readdatavalid readdatavalid Input 1
 
-    # Halt-on-fault status and debug observation (see
-    # docs/12-spade-workspace.md). Plain conduits: they may stay unconnected
-    # in the saved system until a consumer (LED, GPIO, HPS bridge) is agreed.
+    # Halt-on-fault and restart handshake status to ingrid_bringup.
     add_interface status conduit end
     set_interface_property status ENABLED true
     add_interface_port status halt halt Output 1
     add_interface_port status halt_reason halt_reason Output 3
     add_interface_port status halt_pc halt_pc Output 64
     add_interface_port status core_released core_released Output 1
+    add_interface_port status drain_ack drain_ack Output 1
+    add_interface_port status reset_ack reset_ack Output 1
+    add_interface_port status drain_stage_gray drain_stage_gray Output 3
 
-    # Sticky release request from the HPS-facing bring-up register block.
-    # It is asynchronous to clk and synchronized inside the wrapper.
+    # Release and warm-restart control from ingrid_bringup (async clk_0 -> core_pll).
     add_interface control conduit end
     set_interface_property control ENABLED true
     add_interface_port control core_release core_release Input 1
+    add_interface_port control restart_req restart_req Input 1
+    add_interface_port control reset_phase_go reset_phase_go Input 1
+
+    # Synchronous core-domain soft-reset conduits (point-to-point for QSys).
+    add_interface uart_soft_reset conduit end
+    set_interface_property uart_soft_reset associatedClock clk
+    set_interface_property uart_soft_reset associatedReset reset
+    set_interface_property uart_soft_reset ENABLED true
+    add_interface_port uart_soft_reset uart_soft_rst soft_reset Output 1
+
+    add_interface clint_soft_reset conduit end
+    set_interface_property clint_soft_reset associatedClock clk
+    set_interface_property clint_soft_reset associatedReset reset
+    set_interface_property clint_soft_reset ENABLED true
+    add_interface_port clint_soft_reset clint_soft_rst soft_reset Output 1
 
     # External-device interrupt receiver vector in the 40 MHz core clock
     # domain. Platform Designer connects the mailbox doorbell (through the

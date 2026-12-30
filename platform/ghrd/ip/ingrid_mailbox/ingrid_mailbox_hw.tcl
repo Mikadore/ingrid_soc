@@ -84,6 +84,20 @@ proc elaborate {} {
     set_interface_property irq associatedReset reset
     set_interface_property irq ENABLED true
     add_interface_port irq irq irq Output 1
+
+    # Active-high level interrupt sender (HPS_NOTIFY) to HPS f2h_irq0.
+    add_interface irq_hps interrupt end
+    set_interface_property irq_hps associatedClock clk
+    set_interface_property irq_hps associatedReset reset
+    set_interface_property irq_hps ENABLED true
+    add_interface_port irq_hps irq_hps irq Output 1
+
+    # Synchronous active-high warm-restart clear from ingrid_bringup (clk_0).
+    add_interface soft_reset conduit end
+    set_interface_property soft_reset associatedClock clk
+    set_interface_property soft_reset associatedReset reset
+    set_interface_property soft_reset ENABLED true
+    add_interface_port soft_reset soft_reset soft_reset Input 1
 }
 
 # Filesets are declared at module scope (Platform Designer rejects
