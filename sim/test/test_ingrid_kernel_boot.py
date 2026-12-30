@@ -1,4 +1,4 @@
-"""Vertical-slice simulation of the standalone Zig RV64IM kernel (Milestone 4).
+"""Vertical-slice simulation of the standalone Zig RV64IM kernel (Milestone 5).
 
 DUT: ``ingrid_boot_slice_sim`` (bootloader embedded in [0x0000, 0x4000); HPS
 stages ``build/kernel/kernel.bin`` into the 96 KiB kernel-private payload
@@ -6,20 +6,20 @@ region; ``UART_BAUD_DIVISOR`` defaults to 1 via ``SimConfig.test_params`` for
 fast simulation while synthesis stays at 27 / 115200 baud).
 
 Verifies:
-  1. Normal M4 boot + live trap/IRQ handling:
+  1. Normal M5 boot + tickless timer + race-free WFI idle + UART RX IRQ:
      - Bootloader handoff succeeds with magic ``INGRIDHO`` and accepted state.
-     - Kernel switches ``sp`` into its dedicated 8 KiB top-of-payload stack
-       ``[0x1E000, 0x20000)``, leaving ``[0x0000, 0x3000)`` untouched.
      - Kernel emits structured CLINT-timestamped ``std.log`` lines for boot,
-       memory layout, and trap vector self-tests (synchronous M-mode ``ecall``
-       + asynchronous CLINT ``MSI``).
-     - Driving a real UART RX frame into ``dut.uart_rx`` triggers ``MEI``,
-       demuxes to ``onUart``, drains the RX FIFO, drops ``uart_irq`` cleanly,
-       and logs ``INFO(irq): uart rx=0x5a count=1``.
-     - Kernel publishes ``RESULT`` magic ``INGRIDOK`` + advancing heartbeat.
+       memory layout, trap self-tests (``ecall`` + CLINT ``MSI``), and the
+       200 us one-shot CLINT timer + ``WFI`` wake self-test.
+     - Kernel enters its 1 ms periodic heartbeat + ``WFI`` idle loop,
+       publishing ``RESULT`` magic ``INGRIDOK`` and advancing ``COUNTER`` on
+       each CLINT ``MTI`` tick.
+     - Driving two UART RX frames (``'Z'``, ``'!'``) wakes ``WFI`` immediately
+       via ``MEI`` -> ``onUart``, logs both bytes, drops ``uart_irq == 0``, and
+       continues advancing the periodic timer heartbeat.
   2. Panic path:
-     - Corrupting a stack guard word in BRAM triggers the real Zig ``@panic``
-       -> ``std.debug.FullPanic`` -> ``kernel.panic.handle`` path, emitting
+     - Corrupting a stack guard word in BRAM while idling in ``WFI`` triggers
+       the real Zig ``@panic`` on the next timer wake, emitting
        ``PANIC: stack guard corrupted ra=0x... sp=0x... guard=BAD`` over UART
        and publishing ``INGRIDER`` + return address + panic flags in ``RESULT``.
 """
@@ -31,7 +31,7 @@ import re
 from pathlib import Path
 
 import cocotb
-from cocotb.triggers import FallingEdge, RisingEdge, Timer, with_timeout
+from cocotb.triggers import FallingEdge, Timer, with_timeout
 
 from sim.test.test_ingrid_boot_slice import (
     BootSliceBench,
@@ -91,12 +91,23 @@ async def _drive_uart_rx(dut, byte: int) -> None:
     await Timer(SIM_UART_BIT_PERIOD_PS, unit="ps")
 
 
+async def _wait_counter_gt(bench: BootSliceBench, threshold: int, max_ms: int = 3) -> int:
+    """Poll RESULT.COUNTER in 50 us steps until it exceeds ``threshold``."""
+    counter_addr = RESULT["base"] + RESULT["fields"]["COUNTER"]
+    for _ in range(max_ms * 20):
+        val = bench.responder.mem.read_word64(counter_addr)
+        if val > threshold:
+            return val
+        await Timer(50_000, unit="ns")
+    return bench.responder.mem.read_word64(counter_addr)
+
+
 def _kernel_bytes() -> bytes:
     return (REPO_ROOT / "build/kernel/kernel.bin").read_bytes()
 
 
 async def _boot_kernel(dut):
-    """Common setup: boot M4 kernel and return (bench, kernel_img, boot_snap, uart_text)."""
+    """Common setup: boot M5 kernel and return (bench, kernel_img, boot_snap, uart_text)."""
     kernel_img = _kernel_bytes()
     bench = BootSliceBench(dut)
     bench.load_images(payload_bytes=kernel_img)
@@ -107,7 +118,7 @@ async def _boot_kernel(dut):
     )
     boot_code_snapshot = bytes(bench.responder.mem.data[0:0x3000])
 
-    log_task = cocotb.start_soon(_capture_uart_lines(dut, 3))
+    log_task = cocotb.start_soon(_capture_uart_lines(dut, 4))
     await bench.release_core()
     await bench.submit(
         entry=PAYLOAD_BASE,
@@ -133,20 +144,20 @@ async def _boot_kernel(dut):
 
 
 @cocotb.test()
-async def kernel_m4_boots_runs_trap_self_tests_and_handles_uart_rx_irq(dut):
+async def kernel_m5_boots_runs_tickless_timer_wfi_and_uart_irq(dut):
     bench, kernel_img, boot_code_snapshot, uart_text = await _boot_kernel(dut)
     ipc = PLATFORM["ipc"]
 
     lines = uart_text.split("\r\n")
-    assert len(lines) == 4 and lines[3] == "", f"expected 3 CRLF lines, got {uart_text!r}"
+    assert len(lines) == 5 and lines[4] == "", f"expected 4 CRLF lines, got {uart_text!r}"
 
     boot_match = re.fullmatch(
-        rf"\[\d+\.\d{{3}}s\] INFO\(boot\): INGRID KERNEL M4 "
+        rf"\[\d+\.\d{{3}}s\] INFO\(boot\): INGRID KERNEL M5 "
         rf"seq=1 entry=0x{PAYLOAD_BASE:x} len={len(kernel_img)} "
         rf"clk={int(PLATFORM['core_clock_hz'])}",
         lines[0],
     )
-    assert boot_match is not None, f"unexpected M4 boot log line: {lines[0]!r}"
+    assert boot_match is not None, f"unexpected M5 boot log line: {lines[0]!r}"
 
     mem_match = re.fullmatch(
         rf"\[\d+\.\d{{3}}s\] INFO\(mem\): heap=0x([0-9a-f]+)\.\.0x{STACK_GUARD_BOTTOM:x} "
@@ -154,7 +165,7 @@ async def kernel_m4_boots_runs_trap_self_tests_and_handles_uart_rx_irq(dut):
         rf"ipc=0x{ipc['base']:x}\.\.0x{ipc['end']:x} guard=ok",
         lines[1],
     )
-    assert mem_match is not None, f"unexpected M4 mem log line: {lines[1]!r}"
+    assert mem_match is not None, f"unexpected M5 mem log line: {lines[1]!r}"
     heap_base = int(mem_match.group(1), 16)
     assert PAYLOAD_BASE < heap_base < STACK_GUARD_BOTTOM
     assert (heap_base % 16) == 0
@@ -163,25 +174,24 @@ async def kernel_m4_boots_runs_trap_self_tests_and_handles_uart_rx_irq(dut):
         r"\[\d+\.\d{3}s\] INFO\(trap\): mtvec=0x([0-9a-f]+) ecall=ok msi=1",
         lines[2],
     )
-    assert trap_match is not None, f"unexpected M4 trap log line: {lines[2]!r}"
+    assert trap_match is not None, f"unexpected M5 trap log line: {lines[2]!r}"
     mtvec_val = int(trap_match.group(1), 16)
     assert PAYLOAD_BASE <= mtvec_val < PAYLOAD_END
-    assert (mtvec_val & 0x3) == 0, f"mtvec {mtvec_val:#x} is not Direct-mode 4B aligned"
+    assert (mtvec_val & 0x3) == 0
+
+    timer_match = re.fullmatch(
+        r"\[\d+\.\d{3}s\] INFO\(timer\): oneshot=ok wfi_wakes=(\d+)",
+        lines[3],
+    )
+    assert timer_match is not None, f"unexpected M5 timer log line: {lines[3]!r}"
+    assert int(timer_match.group(1)) >= 1, "expected at least one WFI wake during one-shot wait"
 
     await bench.wait_result_magic(RESULT["magic"])
-    counter_1 = 0
-    for _ in range(200):
-        counter_1 = bench.responder.mem.read_word64(
-            RESULT["base"] + RESULT["fields"]["COUNTER"]
-        )
-        if counter_1 != 0:
-            break
-        await RisingEdge(dut.clk50)
-    assert 0 < counter_1 < 0x10000, (
-        f"kernel heartbeat counter started uninitialized: {counter_1:#x}"
-    )
+    # Wait for the 1 ms periodic CLINT heartbeat timer to fire at least once.
+    counter_1 = await _wait_counter_gt(bench, 0, max_ms=3)
+    assert 0 < counter_1 < 100, f"unexpected initial periodic heartbeat counter: {counter_1}"
 
-    # Exercise live MEI -> onUart IRQ dispatch with two bytes ('Z', '!').
+    # Wake WFI immediately via MEI -> onUart with two bytes ('Z', '!').
     irq_log_task = cocotb.start_soon(_capture_uart_lines(dut, 2))
     await _drive_uart_rx(dut, ord("Z"))
     await _drive_uart_rx(dut, ord("!"))
@@ -195,20 +205,10 @@ async def kernel_m4_boots_runs_trap_self_tests_and_handles_uart_rx_irq(dut):
     )
     assert int(dut.uart_irq.value) == 0, "uart_irq level remained asserted after ISR drain"
 
-    # Verify heartbeat continues advancing after servicing interrupts.
-    counter_after_irq_1 = bench.responder.mem.read_word64(
-        RESULT["base"] + RESULT["fields"]["COUNTER"]
-    )
-    counter_after_irq_2 = counter_after_irq_1
-    for _ in range(2000):
-        await RisingEdge(dut.clk50)
-        counter_after_irq_2 = bench.responder.mem.read_word64(
-            RESULT["base"] + RESULT["fields"]["COUNTER"]
-        )
-        if counter_after_irq_2 > counter_after_irq_1:
-            break
-    assert counter_after_irq_2 > counter_after_irq_1, (
-        f"kernel heartbeat stalled after IRQ ({counter_after_irq_1:#x} -> {counter_after_irq_2:#x})"
+    # Confirm the 1 ms periodic timer keeps firing after waking WFI for UART RX.
+    counter_2 = await _wait_counter_gt(bench, counter_1, max_ms=3)
+    assert counter_2 > counter_1, (
+        f"periodic timer heartbeat did not advance ({counter_1} -> {counter_2})"
     )
 
     for idx in range(STACK_GUARD_SIZE // 8):
@@ -222,7 +222,7 @@ async def kernel_m4_boots_runs_trap_self_tests_and_handles_uart_rx_irq(dut):
     await Timer(1, unit="ns")
     sp_val = int(dut.dbg_value.value)
     assert STACK_BOTTOM <= sp_val <= PAYLOAD_END, (
-        f"kernel sp {sp_val:#x} is outside M4 stack "
+        f"kernel sp {sp_val:#x} is outside M5 stack "
         f"[{STACK_BOTTOM:#x}, {PAYLOAD_END:#x}]"
     )
     assert (sp_val % 16) == 0, f"kernel sp {sp_val:#x} is not 16-byte aligned"
@@ -233,17 +233,17 @@ async def kernel_m4_boots_runs_trap_self_tests_and_handles_uart_rx_irq(dut):
 
 
 @cocotb.test()
-async def kernel_m4_panic_reports_uart_and_bram_on_stack_guard_corruption(dut):
+async def kernel_m5_panic_reports_uart_and_bram_on_stack_guard_corruption(dut):
     bench, _kernel_img, _boot_snapshot, _uart_text = await _boot_kernel(dut)
     await bench.wait_result_magic(RESULT["magic"])
 
-    for _ in range(200):
-        if bench.responder.mem.read_word64(RESULT["base"] + RESULT["fields"]["COUNTER"]) > 0:
-            break
-        await RisingEdge(dut.clk50)
+    # Wait until the first 1 ms periodic timer wake has completed.
+    counter_1 = await _wait_counter_gt(bench, 0, max_ms=3)
+    assert counter_1 >= 1
 
     panic_task = cocotb.start_soon(_capture_uart_lines(dut, 1))
 
+    # Corrupt the top guard word; the next 1 ms timer wake from WFI detects it.
     top_guard_addr = STACK_GUARD_BOTTOM + STACK_GUARD_SIZE - 8
     bench.responder.mem.data[top_guard_addr] ^= 0x01
 

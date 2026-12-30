@@ -1,6 +1,7 @@
-//! Ingrid RV64IM Zig kernel — Milestone 4 entry point
-//! (verified boot, memory ownership, structured `std.log` + root panic, and
-//! full 31-GPR `TrapFrame` + Direct-mode M-mode interrupt handling).
+//! Ingrid RV64IM Zig kernel — Milestone 5 entry point
+//! (minimal kernel baseline: verified boot, explicit memory ownership,
+//! structured `std.log` + root panic, full 31-GPR `TrapFrame` + interrupt
+//! dispatch, tickless CLINT timer queue, and race-free `WFI` idle loop).
 //!
 //! Bootloader handoff contract (docs/19 §6.4):
 //!   pc = INGRID_PAYLOAD_BASE (0x8000)
@@ -19,6 +20,7 @@ const arch = kernel.arch;
 const clint = kernel.clint;
 const mem = kernel.mem;
 const platform = kernel.platform;
+const timer = kernel.timer;
 const trap = kernel.trap;
 const uart = kernel.uart;
 
@@ -32,16 +34,23 @@ pub const panic = std.debug.FullPanic(kernel.panic.handle);
 const boot_log = std.log.scoped(.boot);
 const mem_log = std.log.scoped(.mem);
 const trap_log = std.log.scoped(.trap);
+const timer_log = std.log.scoped(.timer);
 const irq_log = std.log.scoped(.irq);
 
-// BSS-backed liveness counter so startup's .bss clear is directly observable
-// via RESULT.COUNTER even when BRAM contains stale non-zero bytes.
+// BSS-backed liveness counter driven by the 1 ms periodic CLINT timer so
+// startup's .bss clear and periodic timer wakeups are observable in RESULT.
 export var heartbeat_counter: u64 align(8) = 0;
 const heartbeat_ptr: *volatile u64 = @ptrCast(&heartbeat_counter);
 
-// M4 trap self-test counters and ISR-to-main-loop UART RX SPSC ring.
+// M4/M5 runtime state: trap counters, timer queue, WFI stats, UART RX SPSC ring.
 var ecall_count: u64 = 0;
 var msi_count: u64 = 0;
+var timer_irq_due: bool = false;
+var oneshot_fired: bool = false;
+var wfi_wake_count: u64 = 0;
+var timer_queue: timer.DefaultQueue = timer.DefaultQueue.init();
+var result_writer: ?mem.ResultWriter = null;
+
 var uart_rx_ring: [32]u8 = @splat(0);
 var uart_rx_head: usize = 0;
 var uart_rx_tail: usize = 0;
@@ -49,6 +58,9 @@ var uart_rx_total: u64 = 0;
 
 const ecall_count_ptr: *volatile u64 = @ptrCast(&ecall_count);
 const msi_count_ptr: *volatile u64 = @ptrCast(&msi_count);
+const timer_irq_due_ptr: *volatile bool = @ptrCast(&timer_irq_due);
+const oneshot_fired_ptr: *volatile bool = @ptrCast(&oneshot_fired);
+const wfi_wake_count_ptr: *volatile u64 = @ptrCast(&wfi_wake_count);
 const uart_rx_head_ptr: *volatile usize = @ptrCast(&uart_rx_head);
 const uart_rx_tail_ptr: *volatile usize = @ptrCast(&uart_rx_tail);
 const uart_rx_total_ptr: *volatile u64 = @ptrCast(&uart_rx_total);
@@ -82,9 +94,14 @@ fn onSoftware(_: *trap.TrapFrame) void {
     msi_count_ptr.* = msi_count_ptr.* +% 1;
 }
 
+fn onTimer(_: *trap.TrapFrame) void {
+    // Disarm MTIMECMP immediately so the level-triggered MTI line drops before
+    // mret; callbacks execute in normal kernel context inside processDueTimers.
+    clint.disarmTimer();
+    timer_irq_due_ptr.* = true;
+}
+
 fn onUart(_: *trap.TrapFrame) void {
-    // Drain the entire RX FIFO and clear sticky errors so the level-triggered
-    // MEI line drops before mret (formatting/logging stays out of ISR context).
     while (uart.readByteIfReady()) |byte| {
         const head = uart_rx_head_ptr.*;
         const next_head = (head + 1) & (uart_rx_ring.len - 1);
@@ -105,6 +122,41 @@ fn popUartRxByte() ?u8 {
     const byte = @as(*volatile u8, @ptrCast(&uart_rx_ring[tail])).*;
     uart_rx_tail_ptr.* = (tail + 1) & (uart_rx_ring.len - 1);
     return byte;
+}
+
+inline fn hasPendingWork() bool {
+    return timer_irq_due_ptr.* or (uart_rx_tail_ptr.* != uart_rx_head_ptr.*);
+}
+
+/// Race-free WFI sleep: mask `mstatus.MIE` before checking pending work so an
+/// interrupt arriving between the check and `wfi` leaves `mip` set and wakes
+/// `CoreState::Wait` immediately, then `enableGlobalInterrupts()` takes it.
+fn waitForWork() void {
+    arch.disableGlobalInterrupts();
+    if (!hasPendingWork()) {
+        wfi_wake_count_ptr.* = wfi_wake_count_ptr.* +% 1;
+        arch.wfi();
+    }
+    arch.enableGlobalInterrupts();
+}
+
+fn processDueTimers() void {
+    if (!timer_irq_due_ptr.*) return;
+    timer_irq_due_ptr.* = false;
+    _ = timer_queue.fireDue(clint.readMtime());
+    timer.syncHardware(&timer_queue);
+}
+
+fn onOneshotSelfTest(_: u64, _: usize) void {
+    oneshot_fired_ptr.* = true;
+}
+
+fn onHeartbeatTimer(_: u64, _: usize) void {
+    const next = heartbeat_ptr.* +% 1;
+    heartbeat_ptr.* = next;
+    if (result_writer) |writer| {
+        writer.writeCounter(next);
+    }
 }
 
 noinline fn invokeSelfTestEcall(a: u64, b: u64) u64 {
@@ -129,7 +181,7 @@ fn verifyHeapAndIpc(heap: *mem.KernelHeap, ipc: mem.SharedRegion) bool {
     heap.reset();
     if (heap.used() != 0) ok = false;
 
-    const probe_val: u64 = 0x494E_4752_4950_4334; // "INGRIPC4"
+    const probe_val: u64 = 0x494E_4752_4950_4335; // "INGRIPC5"
     ipc.writeU64(0, probe_val) catch return false;
     const readback = ipc.readU64(0) catch return false;
     ipc.writeU64(0, 0) catch return false;
@@ -139,8 +191,6 @@ fn verifyHeapAndIpc(heap: *mem.KernelHeap, ipc: mem.SharedRegion) bool {
 }
 
 export fn kernelMain(handoff_base: u64, mbox_base: u64) callconv(.c) noreturn {
-    // Mask all interrupts before doing anything else so leftover bootloader
-    // mie.MEIE / mtvec cannot fire before we install our own trap vector.
     arch.disableInterrupts();
     clint.disarmTimer();
     clint.writeMsip(false);
@@ -148,6 +198,7 @@ export fn kernelMain(handoff_base: u64, mbox_base: u64) callconv(.c) noreturn {
 
     var handles = mem.init() catch @panic("mem init failed");
     kernel.panic.registerStackGuard(handles.stack_guard);
+    result_writer = handles.result;
 
     if (handoff_base != handles.layout.handoff.base or mbox_base != platform.mbox.base) {
         @panic("invalid boot registers");
@@ -155,7 +206,7 @@ export fn kernelMain(handoff_base: u64, mbox_base: u64) callconv(.c) noreturn {
     const rec = handles.handoff.readValidated() catch @panic("invalid handoff record");
 
     boot_log.info(
-        "INGRID KERNEL M4 seq={d} entry=0x{x} len={d} clk={d}",
+        "INGRID KERNEL M5 seq={d} entry=0x{x} len={d} clk={d}",
         .{ rec.seq, rec.entry_pc, rec.img_len, platform.core_clock_hz },
     );
 
@@ -178,21 +229,22 @@ export fn kernelMain(handoff_base: u64, mbox_base: u64) callconv(.c) noreturn {
     if (!guard_ok) @panic("stack guard corrupted");
     if (!self_test_ok) @panic("memory self-test failed");
 
-    // Install Direct-mode M-mode trap vector and register M4 handlers.
+    // Install Direct-mode M-mode trap vector and register M4/M5 handlers.
     trap.setHandlers(.{
+        .on_timer = &onTimer,
         .on_software = &onSoftware,
         .on_uart = &onUart,
         .on_ecall = &onEcall,
     });
     const mtvec = trap.install();
 
-    // 1. Synchronous M-mode ecall self-test (verifies full TrapFrame + mepc+=4).
+    // 1. Synchronous M-mode ecall self-test.
     const ecall_res = invokeSelfTestEcall(40, 2);
     if (ecall_res != 42 or ecall_count_ptr.* != 1) {
         @panic("ecall trap self-test failed");
     }
 
-    // 2. Asynchronous CLINT MSI self-test (verifies IRQ entry, level clear, mret).
+    // 2. Asynchronous CLINT MSI self-test.
     arch.setMieBits(arch.mie_msie_mask);
     arch.enableGlobalInterrupts();
     clint.writeMsip(true);
@@ -207,6 +259,23 @@ export fn kernelMain(handoff_base: u64, mbox_base: u64) callconv(.c) noreturn {
         .{ mtvec, msi_count_ptr.* },
     );
 
+    // 3. Tickless CLINT one-shot timer + WFI wake self-test (200 us).
+    timer_queue = timer.DefaultQueue.init();
+    arch.setMieBits(arch.mie_mtie_mask);
+    const oneshot_delay = timer.usToTicks(200, platform.clint.tick_hz);
+    _ = timer_queue.scheduleAfter(clint.readMtime(), oneshot_delay, &onOneshotSelfTest, 0) catch {
+        @panic("oneshot timer schedule failed");
+    };
+    timer.syncHardware(&timer_queue);
+    while (!oneshot_fired_ptr.*) {
+        waitForWork();
+        processDueTimers();
+    }
+    timer_log.info(
+        "oneshot=ok wfi_wakes={d}",
+        .{wfi_wake_count_ptr.*},
+    );
+
     // Enable UART RX external interrupts (MEI) after draining any stale bytes.
     while (uart.readByteIfReady() != null) {}
     uart.clearIrqErrors(
@@ -215,18 +284,24 @@ export fn kernelMain(handoff_base: u64, mbox_base: u64) callconv(.c) noreturn {
     uart.setIrqEnable(platform.uart.irq_enable_rx_ready_mask);
     arch.setMieBits(arch.mie_meie_mask);
 
+    // Arm the 1 ms periodic heartbeat timer (1,000 Hz) and enter WFI idle loop.
+    const heartbeat_period = timer.msToTicks(1, platform.clint.tick_hz);
+    _ = timer_queue.schedulePeriodic(clint.readMtime(), heartbeat_period, &onHeartbeatTimer, 0) catch {
+        @panic("heartbeat timer schedule failed");
+    };
+    timer.syncHardware(&timer_queue);
+
     handles.result.writeOk();
     var logged_rx: u64 = 0;
     while (true) {
         if (!handles.stack_guard.isIntact()) {
             @panic("stack guard corrupted");
         }
+        processDueTimers();
         while (popUartRxByte()) |byte| {
             logged_rx +%= 1;
             irq_log.info("uart rx=0x{x} count={d}", .{ byte, logged_rx });
         }
-        const next = heartbeat_ptr.* +% 1;
-        heartbeat_ptr.* = next;
-        handles.result.writeCounter(next);
+        waitForWork();
     }
 }

@@ -138,6 +138,7 @@ def fake_repo(tmp_path: Path) -> Path:
         "kernel/src/log.zig",
         "kernel/src/panic.zig",
         "kernel/src/trap.zig",
+        "kernel/src/timer.zig",
     ):
         _touch(root / path)
     _touch(root / "sw" / "tools" / "bin2hex.py", "#!/usr/bin/env python3\n")

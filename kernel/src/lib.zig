@@ -14,6 +14,7 @@ pub const fmt = @import("fmt.zig");
 pub const log = @import("log.zig");
 pub const panic = @import("panic.zig");
 pub const trap = @import("trap.zig");
+pub const timer = @import("timer.zig");
 
 test {
     _ = clint;
@@ -23,4 +24,5 @@ test {
     _ = log;
     _ = panic;
     _ = trap;
+    _ = timer;
 }

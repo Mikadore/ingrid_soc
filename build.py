@@ -771,6 +771,7 @@ def project(root: Path) -> ProjectConfig:
                 "kernel/src/log.zig",
                 "kernel/src/panic.zig",
                 "kernel/src/trap.zig",
+                "kernel/src/timer.zig",
             )
         ),
         build_dir=_P("build/kernel"),
