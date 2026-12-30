@@ -230,6 +230,11 @@ records**. For current behavior, always consult the living docs under
   post-reboot persistence
   ([32-ddr3-smode-rv64imacsu-bringup](bringup-log/32-ddr3-smode-rv64imacsu-bringup.md),
   [DE10-Nano DDR3 & S-Mode Acceptance Runbook](../getting-started/ddr-acceptance-runbook.md)).
+- **Ordering review follow-up:** `FENCE` and both sides of each RAM atomic now
+  wait for low-bus readbacks and dirty-bank DDR drains. The new handshake was
+  added after the board run above; that historical board result does not verify
+  the revised hardware. The clean-checkout Python firmware-audit tests also
+  skip unavailable optional images independently.
 
 ---
 

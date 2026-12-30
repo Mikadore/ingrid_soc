@@ -109,6 +109,41 @@ def _seed_u64(addr: int, value: int) -> dict[int, int]:
 
 
 @cocotb.test()
+async def fence_and_atomics_wait_for_platform_ordering(dut):
+    """A stalled platform barrier blocks FENCE and both sides of LR/SC."""
+    bench = CoreBench(dut)
+    bench.load_program([
+        addi(0x100, 0, 1),
+        addi(7, 0, 2),
+        0x0FF0000F,  # fence iorw, iorw
+        _lr_d(3, 1, aq=1),
+        _sc_d(4, 2, 1, rl=1),
+        mailbox_store(),
+    ])
+    await bench.reset()
+    dut.order_ack.value = 0
+    barriers = 0
+    for _ in range(3000):
+        if int(dut.order_req.value):
+            barriers += 1
+            previous_commands = bench.commands
+            for _ in range(8):
+                await bench.step()
+                assert int(dut.order_req.value) == 1
+                assert bench.commands == previous_commands
+            dut.order_ack.value = 1
+            await bench.step()
+            dut.order_ack.value = 0
+        if await bench.step():
+            break
+    else:
+        assert False, "core did not reach completion"
+    assert barriers == 5  # FENCE plus pre/post barriers for LR and SC.
+    assert await bench.read_register(4) == 0
+    assert bench.memory.word(0x100, 8) == 7
+
+
+@cocotb.test()
 async def lr_sc_success_lane_isolation_and_all_failure_cases_no_bus_write(dut):
     """Verify LR/SC .W/.D success + every SC-fail & reservation-clear case with zero bus write on fail."""
     seed = {}

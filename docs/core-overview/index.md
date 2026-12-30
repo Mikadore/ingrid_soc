@@ -147,18 +147,24 @@ stateDiagram-v2
     Execute --> MduRequest : Multiply / Divide
     Execute --> Compute : ALU / BitManip / Load / Store / Atomic / Branch / Jump / Fence
 
-    Compute --> FetchRequest : trap / ALU / BitManip / Branch / Jump / Fence
+    Compute --> FetchRequest : trap / ALU / BitManip / Branch / Jump / acknowledged Fence
+    Compute --> Compute : Fence waits for platform barrier
     Compute --> DataRequest : Load / Store / Atomic & seq_ok (data_addr_r <= alu.result)
 
-    DataRequest --> FetchRequest : range / PMP / !amo_allowed / atomic misalign / SC fail
+    DataRequest --> FetchRequest : range / PMP / !amo_allowed / atomic misalign
+    DataRequest --> AtomicOrderBefore : valid atomic prior to data operation
+    AtomicOrderBefore --> DataRequest : platform barrier acknowledged
+    DataRequest --> AtomicOrderAfter : SC fail
     DataRequest --> DataRequest : !data_ready
     DataRequest --> DataResponse : Load / Store / LR / valid SC
     DataRequest --> AmoReadResponse : AMO read handshake
     DataResponse --> DataResponse : !data_done
-    DataResponse --> FetchRequest : data_done (commit or misaligned trap 4/6)
+    DataResponse --> FetchRequest : non-atomic completion or fault
+    DataResponse --> AtomicOrderAfter : LR or SC completion
     AmoReadResponse --> AmoWriteRequest : AMO read done (non-interruptible)
     AmoWriteRequest --> AmoWriteResponse : AMO write handshake
-    AmoWriteResponse --> FetchRequest : AMO commit
+    AmoWriteResponse --> AtomicOrderAfter : AMO commit
+    AtomicOrderAfter --> FetchRequest : platform barrier acknowledged
 
     MduRequest --> FetchRequest : !seq_ok trap (cause 1)
     MduRequest --> MduRequest : !mdu_request_accepted

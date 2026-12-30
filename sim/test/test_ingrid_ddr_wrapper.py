@@ -232,6 +232,63 @@ async def test_large_139kib_ddr_proof_with_stalls_and_latencies(dut):
 
 
 @cocotb.test()
+async def test_fence_orders_posted_ddr_writes_across_banks(dut):
+    """An HPS observer sees DDR data before the later DDR publication flag."""
+    data_addr = DDR_CORE_BASE + 0x16000  # bank 6, away from program text
+    flag_addr = DDR_CORE_BASE + 0x15000  # bank 5
+    data_word = DDR_F2SDRAM_WORD_BASE + ((data_addr - DDR_CORE_BASE) >> 5)
+    flag_word = DDR_F2SDRAM_WORD_BASE + ((flag_addr - DDR_CORE_BASE) >> 5)
+    bank6_barrier = DDR_F2SDRAM_WORD_BASE + (6 << 7)
+    value = 0x12345678
+
+    insns = []
+    insns.extend(_li_u32(5, data_addr))
+    insns.extend(_li_u32(6, flag_addr))
+    insns.extend(_li_u32(10, value))
+    insns.append(_sd(0, 10, 5))
+    insns.append(0x0330000F)  # fence rw, rw
+    insns.append(_sd(0, 10, 6))
+    insns.extend(_li_u32(15, RESULT["base"]))
+    insns.extend(_li_u32(7, RESULT["magic"] & 0xFFFF_FFFF))
+    insns.extend(_li_u32(8, (RESULT["magic"] >> 32) & 0xFFFF_FFFF))
+    insns.extend([slli(8, 8, 32), _or(7, 7, 8), _sd(0, 7, 15), wfi()])
+    payload = _pack(insns)
+    bench = BootSliceBench(dut)
+    bench.load_images(payload_bytes=payload)
+
+    # Model a posted write held in bank 6 until that bank's readback barrier.
+    # The flag in bank 5 commits immediately and samples HPS-visible data.
+    original_write = bench.ddr.write_line_by_word_addr
+    original_read = bench.ddr.read_line_by_word_addr
+    pending = []
+    observations = []
+
+    def write_with_reordering(addr, data, be):
+        if addr == data_word:
+            pending.append((addr, data, be))
+        else:
+            if addr == flag_word:
+                observations.append(bench.ddr.read_word64(data_addr))
+            original_write(addr, data, be)
+
+    def read_with_bank_barrier(addr):
+        if addr == bank6_barrier:
+            while pending:
+                original_write(*pending.pop(0))
+        return original_read(addr)
+
+    bench.ddr.write_line_by_word_addr = write_with_reordering
+    bench.ddr.read_line_by_word_addr = read_with_bank_barrier
+    await bench.reset()
+    await bench.release_core()
+    await bench.submit(PAYLOAD_BASE, PAYLOAD_BASE, len(payload), seq=1)
+    assert (await bench.wait_result(1))["result"] == RESULT_ACCEPTED
+    await bench.wait_result_magic(RESULT["magic"])
+    assert observations == [value]
+    assert not pending
+
+
+@cocotb.test()
 async def test_multibank_dirty_mask_auto_drain_before_bram_and_mailbox_writes(dut):
     """Writing DDR banks {0,2,5,7} then BRAM RESULT auto-drains exact banks BEFORE BRAM write."""
     # Payload writes DDR banks 0, 2, 5, 7 -> writes BRAM RESULT+0x10 -> writes DDR banks 1, 4

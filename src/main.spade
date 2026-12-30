@@ -162,6 +162,8 @@ enum CoreState {
     AmoWriteResponse,
     TrapEntry,
     CsrCommit,
+    AtomicOrderBefore,
+    AtomicOrderAfter,
 }
 
 struct PreparedExec {
@@ -208,10 +210,12 @@ entity ingrid_spade_core(
     irq_software: bool, irq_timer: bool, irq_external: bool,
     mtime_value: uint<64>,
     amo_allowed: bool,
+    order_ack: bool,
     dbg_addr: uint<5>,
     avm_address: inv uint<32>, avm_read: inv bool, avm_write: inv bool,
     avm_writedata: inv uint<64>, avm_byteenable: inv uint<8>,
     amo_addr: inv uint<32>,
+    order_req: inv bool,
     halt: inv bool, halt_reason: inv HaltReason, halt_pc: inv uint<64>,
     dbg_value: inv uint<64>,
 ) {
@@ -227,6 +231,7 @@ entity ingrid_spade_core(
     decl next_res_addr;
     decl next_res_is_d;
     decl next_amo_old;
+    decl next_atomic_order_ready;
     decl next_trap_cause;
     decl next_trap_tval;
     decl next_trap_epc;
@@ -275,6 +280,7 @@ entity ingrid_spade_core(
     reg(clk) res_addr_r: uint<32> reset(rst: 0u32) = next_res_addr;
     reg(clk) res_is_d_r: bool reset(rst: false) = next_res_is_d;
     reg(clk) amo_old_r: uint<64> reset(rst: 0u64) = next_amo_old;
+    reg(clk) atomic_order_ready: bool reset(rst: false) = next_atomic_order_ready;
     // Latched trap descriptor applied in TrapEntry (1-cycle decoupling of
     // PMP/ALU/IRQ from CSR delegation and 64-bit mtvec/stvec adder).
     reg(clk) trap_cause_r: uint<64> reset(rst: 0u64) = next_trap_cause;
@@ -301,6 +307,8 @@ entity ingrid_spade_core(
     let awaiting_amo_write = match state { CoreState::AmoWriteResponse => true, _ => false };
     let in_trap_entry = match state { CoreState::TrapEntry => true, _ => false };
     let committing_csr = match state { CoreState::CsrCommit => true, _ => false };
+    let atomic_order_before = match state { CoreState::AtomicOrderBefore => true, _ => false };
+    let atomic_order_after = match state { CoreState::AtomicOrderAfter => true, _ => false };
 
     // Drive regfile read addresses directly from fetched_r FF bits so regfile
     // reads run IN PARALLEL with DecodedInstruction::decode (never in series!).
@@ -506,7 +514,7 @@ entity ingrid_spade_core(
 
     let data_addr32: uint<32> = trunc(data_addr_r);
     let res_match = res_valid_r && (res_addr_r == data_addr32) && (res_is_d_r == prepared.atomic_is_d);
-    let sc_fail_commit = requesting_data && !rst && !data_request_trap
+    let sc_fail_commit = requesting_data && !rst && !data_request_trap && atomic_order_ready
         && prepared.is_sc && !res_match;
 
     // --- Memory Adapter Requests & Responses ---
@@ -532,7 +540,8 @@ entity ingrid_spade_core(
     } else {
         prepared.memory_op
     };
-    let data_req_valid = (requesting_data && !rst && !data_request_trap && !sc_fail_commit)
+    let data_req_valid = (requesting_data && !rst && !data_request_trap && !sc_fail_commit
+        && (!prepared.is_atomic || atomic_order_ready))
         || (requesting_amo_write && !rst);
     let data_req_wdata = if requesting_amo_write { amo_write_value } else { prepared.write_data };
     let data_request = Rv {
@@ -721,7 +730,7 @@ entity ingrid_spade_core(
     // Local per-state commit flags (NEVER depend on global `enter_trap`!).
     let alu_commit = computing && !rst && !compute_seq_trap && prepared.is_alu;
     let bitmanip_commit = computing && !rst && !compute_seq_trap && prepared.is_bitmanip;
-    let fence_commit = computing && !rst && !compute_seq_trap && prepared.is_fence;
+    let fence_commit = computing && !rst && !compute_seq_trap && prepared.is_fence && order_ack;
     let branch_taken_commit = computing && !rst && !compute_target_trap && prepared.is_branch && prepared.branch_taken;
     let branch_untaken_commit = computing && !rst && !compute_seq_trap && prepared.is_branch && !prepared.branch_taken;
     let jump_commit = computing && !rst && !compute_target_trap && prepared.is_jump_or_jalr;
@@ -818,6 +827,13 @@ entity ingrid_spade_core(
 
     let amo_read_ok = awaiting_amo_read && !rst && data_done && !data_fault;
     let next_amo_old = if amo_read_ok { load_value } else { amo_old_r };
+    let next_atomic_order_ready = if computing && prepared.is_atomic {
+        false
+    } else if atomic_order_before && order_ack {
+        true
+    } else {
+        atomic_order_ready
+    };
 
     let next_trap_cause = if enter_trap { pending_trap_cause } else { trap_cause_r };
     let next_trap_tval = if enter_trap { pending_trap_tval } else { trap_tval_r };
@@ -889,18 +905,20 @@ entity ingrid_spade_core(
         CoreState::Compute => if compute_trap { CoreState::TrapEntry }
             else if prepared.is_csr { CoreState::CsrCommit }
             else if prepared.is_load || prepared.is_store || prepared.is_atomic { CoreState::DataRequest }
+            else if prepared.is_fence && !order_ack { CoreState::Compute }
             else { CoreState::FetchRequest },
         CoreState::CsrCommit => CoreState::FetchRequest,
         CoreState::TrapEntry => CoreState::FetchRequest,
         CoreState::DataRequest => if data_request_trap { CoreState::TrapEntry }
-            else if sc_fail_commit { CoreState::FetchRequest }
+            else if prepared.is_atomic && !atomic_order_ready { CoreState::AtomicOrderBefore }
+            else if sc_fail_commit { CoreState::AtomicOrderAfter }
             else if data_ready {
                 if prepared.is_amo { CoreState::AmoReadResponse } else { CoreState::DataResponse }
             } else {
                 CoreState::DataRequest
             },
         CoreState::DataResponse => if data_response_trap { CoreState::TrapEntry }
-            else if data_done { CoreState::FetchRequest }
+            else if data_done { if prepared.is_atomic { CoreState::AtomicOrderAfter } else { CoreState::FetchRequest } }
             else { CoreState::DataResponse },
         CoreState::AmoReadResponse => if amo_response_trap { CoreState::TrapEntry }
             else if data_done { CoreState::AmoWriteRequest }
@@ -908,7 +926,7 @@ entity ingrid_spade_core(
         CoreState::AmoWriteRequest => if !rst && data_ready { CoreState::AmoWriteResponse }
             else { CoreState::AmoWriteRequest },
         CoreState::AmoWriteResponse => if amo_response_trap { CoreState::TrapEntry }
-            else if data_done { CoreState::FetchRequest }
+            else if data_done { CoreState::AtomicOrderAfter }
             else { CoreState::AmoWriteResponse },
         CoreState::Wait => if wait_wake_trap { CoreState::TrapEntry }
             else if wait_wake { CoreState::FetchRequest }
@@ -918,8 +936,16 @@ entity ingrid_spade_core(
             else { CoreState::MduRequest },
         CoreState::MduResponse => if mdu_response_consumed { CoreState::FetchRequest }
             else { CoreState::MduResponse },
+        CoreState::AtomicOrderBefore => if order_ack { CoreState::DataRequest }
+            else { CoreState::AtomicOrderBefore },
+        CoreState::AtomicOrderAfter => if order_ack { CoreState::FetchRequest }
+            else { CoreState::AtomicOrderAfter },
     };
 
+    // Conservative full ordering around every atomic covers both aq and rl;
+    // FENCE waits for the same platform barrier before it retires.
+    set order_req = !rst && ((computing && prepared.is_fence && !compute_seq_trap)
+        || atomic_order_before || atomic_order_after);
     set amo_addr = data_addr32;
     set halt = false;
     set halt_reason = HaltReason::None;

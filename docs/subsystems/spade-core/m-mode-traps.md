@@ -463,10 +463,10 @@ Precise priority/timing by state:
 
 ## 8. FENCE and reset
 
-`FENCE` remains as documented in `docs/12-spade-workspace.md`: a no-op that
-issues no bus traffic, completing through existing serialization (all earlier
-commands accepted/responded before later ones) and subject to the same
-`pc+4` range check before commit. `FENCE.I` remains illegal (cause 2).
+`FENCE` requests a platform ordering barrier and retires only after the wrapper
+has completed low-bus readbacks and drained dirty DDR banks. It remains subject
+to the sequential-PC range check before commit. `FENCE.I` remains illegal
+(cause 2).
 
 Reset is synchronous active-high, reset privilege is M-mode (MPP fixed M), PC=0,
 state=FetchRequest, register file zero, CSRs at §5 reset values, and
