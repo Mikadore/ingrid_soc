@@ -8,7 +8,7 @@ Fetched instructions pass through the combinational RV64C (`Zca`) decompressor (
 
 ## 1. Supported ISA Matrix (`src/decompress.spade`, `src/decode.spade`)
 
-The core implements **RV64I**, **RV64M**, **RV64A (`Zaamo` + `Zalrsc`, single-hart RAM-only)**, **RV64C (`Zca`)**, **RV64 `Zbb`**, **`Zicsr`**, **`Zicntr`**, **`Zicbom` (v1.0)**, `FENCE`, `ECALL`, `EBREAK`, `MRET`, `SRET`, and `WFI` (`misa = 0x8000_0000_0014_1105`). Every encoding not listed below decodes to `InstructionKind::Illegal` and raises an illegal-instruction trap (cause 2, `tval = zext(raw16)` for compressed illegals or `zext(raw32)` for 32-bit illegals).
+The core implements **RV64I**, **RV64M**, **RV64A (`Zaamo` + `Zalrsc`, single-hart RAM-only)**, **RV64C (`Zca`)**, **RV64 `Zba` + `Zbb` + `Zbs`**, **`Zicsr`**, **`Zicntr`**, **`Zicbom` (v1.0)**, `FENCE`, `ECALL`, `EBREAK`, `MRET`, `SRET`, and `WFI` (`misa = 0x8000_0000_0014_1105`). Every encoding not listed below decodes to `InstructionKind::Illegal` and raises an illegal-instruction trap (cause 2, `tval = zext(raw16)` for compressed illegals or `zext(raw32)` for 32-bit illegals).
 
 ### Base Integer RV64I
 
@@ -73,17 +73,19 @@ The core implements **RV64I**, **RV64M**, **RV64A (`Zaamo` + `Zalrsc`, single-ha
 - **Quadrant 1 (`01`):** `C.NOP`, `C.ADDI`, `C.ADDIW` (`rd != 0`), `C.LI`, `C.ADDI16SP`/`C.LUI` (`nzimm != 0`), `C.SRLI`, `C.SRAI`, `C.ANDI`, `C.SUB`, `C.XOR`, `C.OR`, `C.AND`, `C.SUBW`, `C.ADDW`, `C.J`, `C.BEQZ`, `C.BNEZ`. Standard spec HINTs expand to `NOP` (`addi x0, x0, 0`).
 - **Quadrant 2 (`10`):** `C.SLLI`, `C.LWSP` (`rd != 0`), `C.LDSP` (`rd != 0`), `C.JR` (`rs1 != 0`), `C.MV`, `C.EBREAK`, `C.JALR`, `C.ADD`, `C.SWSP`, `C.SDSP`. (`C.FLDSP`/`C.FSDSP` and reserved encodings trap Illegal.)
 
-### RV64 `Zbb` Bit Manipulation (24 Instructions, `src/bitmanip.spade`)
+### RV64 `Zba` + `Zbb` + `Zbs` Bit Manipulation (40 Instructions, `src/bitmanip.spade`)
 
-Evaluated combinationally in `Compute` (`InstructionKind::BitManip`):
+Evaluated combinationally in `Compute` (`InstructionKind::BitManip`) on registered `prepared` operands:
 
-| Group | Instructions | Notes |
+| Extension / Group | Instructions | Notes |
 |---|---|---|
-| Unary count & sign/zero extend | `CLZ`, `CTZ`, `CPOP`, `CLZW`, `CTZW`, `CPOPW`, `SEXT.B`, `SEXT.H`, `ZEXT.H` | RV64 `ZEXT.H` uses `OP-32` (`0x3B`, `rs2 = 0`); RV32 `OP` encoding rejected. |
-| Byte permutation | `ORC.B`, `REV8` | RV64 `REV8` uses `imm12 = 0x6B8`; RV32 `0x698` rejected. |
-| Logic with negate | `ANDN`, `ORN`, `XNOR` | `OP` (`0x33`), `funct7 = 0x20`. |
-| Signed/unsigned min/max | `MIN`, `MINU`, `MAX`, `MAXU` | `OP` (`0x33`), `funct7 = 0x05`. |
-| Bitwise rotations | `ROL`, `ROR`, `RORI`, `ROLW`, `RORW`, `RORIW` | 64-bit (`shamt[5:0]`) and sign-extended 32-bit (`shamt[4:0]`). |
+| `Zba` address generation (8) | `ADD.UW` (`ZEXT.W` when `rs2 = x0`), `SH1ADD`, `SH2ADD`, `SH3ADD`, `SH1ADD.UW`, `SH2ADD.UW`, `SH3ADD.UW`, `SLLI.UW` | All 7 shift-and-add ops share one 64-bit adder (`zext(rs1[31:0])` for `*.UW`, full 64-bit results with no 32-bit sign extension); `SLLI.UW` (`OP-IMM-32` `0x1B`, `funct6 = 000010`) uses a 6-bit `shamt` and shares the 64-bit left shifter with `ROL`. |
+| `Zbb` unary count & sign/zero extend (9) | `CLZ`, `CTZ`, `CPOP`, `CLZW`, `CTZW`, `CPOPW`, `SEXT.B`, `SEXT.H`, `ZEXT.H` | RV64 `ZEXT.H` uses `OP-32` (`0x3B`, `rs2 = 0`); RV32 `OP` encoding rejected. |
+| `Zbb` byte permutation (2) | `ORC.B`, `REV8` | RV64 `REV8` uses `imm12 = 0x6B8`; RV32 `0x698` rejected. |
+| `Zbb` logic with negate (3) | `ANDN`, `ORN`, `XNOR` | `OP` (`0x33`), `funct7 = 0x20`. |
+| `Zbb` signed/unsigned min/max (4) | `MIN`, `MINU`, `MAX`, `MAXU` | `OP` (`0x33`), `funct7 = 0x05`. |
+| `Zbb` bitwise rotations (6) | `ROL`, `ROR`, `RORI`, `ROLW`, `RORW`, `RORIW` | 64-bit (`shamt[5:0]`) and sign-extended 32-bit (`shamt[4:0]`). |
+| `Zbs` single-bit ops (8) | `BCLR`, `BCLRI`, `BEXT`, `BEXTI`, `BINV`, `BINVI`, `BSET`, `BSETI` | Bit index masked to low 6 bits (`rs2[5:0]` / `imm[5:0]`); `BEXT`/`BEXTI` return `0` or `1` and share the 64-bit right shifter with `ROR`/`RORI`. |
 
 ### RV64A (`Zaamo` + `Zalrsc`, Single-Hart RAM-Only, `opcode = 0b0101111`)
 
@@ -103,11 +105,11 @@ Evaluated combinationally in `Compute` (`InstructionKind::BitManip`):
 
 An instruction decodes to `InstructionKind::Illegal` whenever:
 
-- **Unsupported extensions:** any floating-point (`F`/`D`, including `C.FLD*`/`C.FSD*`), vector (`V`), `Zabha`, `Zacas`, `Zba`/`Zbc`/`Zbs`, or custom opcode is encountered.
+- **Unsupported extensions:** any floating-point (`F`/`D`, including `C.FLD*`/`C.FSD*`), vector (`V`), `Zabha`, `Zacas`, `Zbc` (`CLMUL*`), or custom opcode is encountered.
 - **`MISC-MEM` with unsupported `funct3` or CBO fields:** `FENCE.I` (`funct3 = 001`), `funct3 >= 011`, `CBO.ZERO` (`Zicboz`, `funct3 = 010`, `imm[11:0] = 0x004`), reserved `funct3 = 010` `imm[11:0]` values, and any `CBO.*` with `rd != 0` decode as `Illegal`.
 - **`JALR` with `funct3 != 000`** or **`BRANCH` with `funct3 = 010`/`011`** or **`LOAD` with `funct3 = 111`** or **`STORE` with `funct3 >= 100`**.
 - **Reserved `OP-32` M encodings:** `opcode = 0b0111011`, `funct7 = 0000001`, and `funct3` in `{001, 010, 011}` are explicitly rejected.
-- **Invalid shift / Zbb / AMO encodings:** `ZEXT.H` with `rs2 != 0`, RV32 `REV8`/`ZEXT.H`, `LR` with `rs2 != 0`, AMO with `funct3` not in `{010, 011}`, or invalid shift `funct6`/`funct7`.
+- **Invalid shift / bitmanip / AMO encodings:** `ZEXT.H` with `rs2 != 0`, RV32 `REV8`/`ZEXT.H`, non-matching `Zba`/`Zbs` `funct7`/`funct6`/`funct3` neighbors, `LR` with `rs2 != 0`, AMO with `funct3` not in `{010, 011}`, or invalid shift `funct6`/`funct7`.
 - **Strict `SYSTEM` `funct3 = 000` matching:** only the exact 32-bit encodings of `ECALL`, `EBREAK`, `MRET`, `SRET`, and `WFI` are accepted; non-zero `rs1`/`rd` fields, `SFENCE.VMA`, `URET`, and system hints are illegal.
 - **`SYSTEM` with `funct3 = 100`:** illegal.
 - **Illegal CSR accesses:** `decode.spade` identifies the six Zicsr operations structurally and forwards `csr_address = instr[31:20]`; `ingrid_machine_csr` (`src/csr.spade`) validates whether the 12-bit address is implemented (44 M/S/PMP/Zicntr/envcfg/MRO CSRs; no `Zihpm` or RV32 `*h`), checks privilege (`priv < csr[9:8]` plus `mcounteren`/`scounteren` for URO counters) and read-only write legality (`csr[11:10] == 2'b11 && write_enabled`), and raises `csr_illegal` (cause 2) if illegal.
@@ -125,8 +127,8 @@ All standard RISC-V immediates are sign-extended to 64 bits (`uint<64>`), except
 | `b_imm` | `{raw[31], raw[7], raw[30:25], raw[11:8], 1'b0}` (13 bits) | Sign-extended to 64 bits | `BRANCH` |
 | `u_imm` | `{raw[31:12], 12'b0}` (32 bits) | Sign-extended to 64 bits | `LUI`, `AUIPC` |
 | `j_imm` | `{raw[31], raw[19:12], raw[20], raw[30:21], 1'b0}` (21 bits) | Sign-extended to 64 bits | `JAL` |
-| 6-bit `shamt` | `raw[25:20]` (6 bits) | Zero-extended to 64 bits | `SLLI`, `SRLI`, `SRAI` |
-| 5-bit `shamt` | `raw[24:20]` (5 bits) | Zero-extended to 64 bits | `SLLIW`, `SRLIW`, `SRAIW` |
+| 6-bit `shamt` | `raw[25:20]` (6 bits) | Zero-extended to 64 bits | `SLLI`, `SRLI`, `SRAI`, `SLLI.UW`, `RORI`, `BCLRI`, `BEXTI`, `BINVI`, `BSETI` |
+| 5-bit `shamt` | `raw[24:20]` (5 bits) | Zero-extended to 64 bits | `SLLIW`, `SRLIW`, `SRAIW`, `RORIW` |
 | CSR `zimm` | `raw[19:15]` (5 bits) | Zero-extended to 64 bits | `CSRRWI`, `CSRRSI`, `CSRRCI` |
 | Illegal / other | `0` | — | `Illegal`, `OP`, `OP-32`, `FENCE`, non-imm `SYSTEM` |
 

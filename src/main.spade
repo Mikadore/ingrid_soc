@@ -1,5 +1,5 @@
-// Sequential RV64IMACSU + Zicntr + Zbb core (single-hart Bare S-mode without
-// MMU, 8-entry PMP with G=0, unified 64-bit Avalon-MM master).
+// Sequential RV64IMACSU + Zicntr + Zba + Zbb + Zbs core (single-hart Bare
+// S-mode without MMU, 8-entry PMP with G=0, unified 64-bit Avalon-MM master).
 //
 // 50 MHz Cyclone V timing-closure microarchitecture:
 //   - Single shared 30-bit PMP checker (`pmp_access_allowed_precomp`) using

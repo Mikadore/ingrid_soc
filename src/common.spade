@@ -93,8 +93,9 @@ pub enum SystemOp {
     Sret,
 }
 
-// RV64 Zbb basic bit-manipulation operation select (24 architectural ops + None).
-// Appended in a dedicated enum so AluOp indices stay unchanged for ALU probes.
+// RV64 Zba + Zbb + Zbs bit-manipulation operation select (40 architectural ops + None).
+// Appended in a dedicated enum so AluOp indices stay unchanged for ALU probes;
+// Zba (25..32) and Zbs (33..40) are appended after Zbb (1..24) to preserve indices.
 pub enum BitManipOp {
     None,
     ANDN,
@@ -121,6 +122,22 @@ pub enum BitManipOp {
     RORIW,
     ORCB,
     REV8,
+    ADDUW,
+    SH1ADD,
+    SH2ADD,
+    SH3ADD,
+    SH1ADDUW,
+    SH2ADDUW,
+    SH3ADDUW,
+    SLLIUW,
+    BCLR,
+    BCLRI,
+    BEXT,
+    BEXTI,
+    BINV,
+    BINVI,
+    BSET,
+    BSETI,
 }
 
 // RV64A (Zalrsc + Zaamo) atomic memory operation select (22 architectural ops + None).
