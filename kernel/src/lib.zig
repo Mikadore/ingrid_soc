@@ -17,6 +17,7 @@ pub const trap = @import("trap.zig");
 pub const timer = @import("timer.zig");
 pub const mailbox = @import("mailbox.zig");
 pub const ipc = @import("ipc.zig");
+pub const ipc_v2 = @import("ipc_v2.zig");
 
 test {
     _ = clint;
@@ -28,4 +29,5 @@ test {
     _ = trap;
     _ = timer;
     _ = ipc;
+    _ = ipc_v2;
 }
