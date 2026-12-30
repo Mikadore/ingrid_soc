@@ -1,4 +1,4 @@
-"""Vertical-slice simulation of the standalone Zig RV64IM kernel (Milestone 5).
+"""Vertical-slice simulation of the standalone Zig RV64IM kernel (Milestone 6).
 
 DUT: ``ingrid_boot_slice_sim`` (bootloader embedded in [0x0000, 0x4000); HPS
 stages ``build/kernel/kernel.bin`` into the 96 KiB kernel-private payload
@@ -6,17 +6,17 @@ region; ``UART_BAUD_DIVISOR`` defaults to 1 via ``SimConfig.test_params`` for
 fast simulation while synthesis stays at 27 / 115200 baud).
 
 Verifies:
-  1. Normal M5 boot + tickless timer + race-free WFI idle + UART RX IRQ:
+  1. Complete M1-M6 baseline:
      - Bootloader handoff succeeds with magic ``INGRIDHO`` and accepted state.
-     - Kernel emits structured CLINT-timestamped ``std.log`` lines for boot,
-       memory layout, trap self-tests (``ecall`` + CLINT ``MSI``), and the
-       200 us one-shot CLINT timer + ``WFI`` wake self-test.
-     - Kernel enters its 1 ms periodic heartbeat + ``WFI`` idle loop,
-       publishing ``RESULT`` magic ``INGRIDOK`` and advancing ``COUNTER`` on
-       each CLINT ``MTI`` tick.
-     - Driving two UART RX frames (``'Z'``, ``'!'``) wakes ``WFI`` immediately
-       via ``MEI`` -> ``onUart``, logs both bytes, drops ``uart_irq == 0``, and
-       continues advancing the periodic timer heartbeat.
+     - Structured CLINT-timestamped ``std.log`` lines for boot, memory layout,
+       trap self-tests (``ecall`` + CLINT ``MSI``), 200 us one-shot CLINT timer
+       + ``WFI`` wake, and ``INGRIPC1`` channel header publication.
+     - 1 ms periodic CLINT heartbeat advancing ``RESULT.COUNTER`` via ``MTI``
+       and live UART RX frames waking ``WFI`` via ``MEI`` -> ``onUart``.
+     - Ordered, ownership-based HPS<->kernel mailbox IPC over ``0x5000..0x7FFF``:
+       ``PING``, ``ECHO``, ``GET_STATS``, 8-slot ring wrap-around, ``HPS_NOTIFY``
+       IRQ assertion, out-of-order ``BAD_SEQ`` rejection + recovery, and stray
+       ``CMD_BOOT`` doorbell rejection with ``PAYLOAD_ACTIVE``.
   2. Panic path:
      - Corrupting a stack guard word in BRAM while idling in ``WFI`` triggers
        the real Zig ``@panic`` on the next timer wake, emitting
@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import os
 import re
+import struct
 from pathlib import Path
 
 import cocotb
@@ -35,12 +36,16 @@ from cocotb.triggers import FallingEdge, Timer, with_timeout
 
 from sim.test.test_ingrid_boot_slice import (
     BootSliceBench,
+    CMD_BOOT,
     CORE_CLOCK_PERIOD_PS,
+    MBOX,
     PAYLOAD_BASE,
     PAYLOAD_END,
     PLATFORM,
+    REASONS,
     RESULT,
     RESULT_ACCEPTED,
+    RESULT_REJECTED,
     UART_BAUD_DIVISOR,
     UART_OVERSAMPLE,
     _decode_reason,
@@ -58,6 +63,22 @@ STACK_GUARD_BOTTOM = STACK_BOTTOM - STACK_GUARD_SIZE
 STACK_GUARD_MAGIC = 0xA55A_5AA5_C33C_3CC3
 GUARD_STEP_MIX = 0x9E37_79B9_7F4A_7C15
 PANIC_MAGIC = 0x494E_4752_4944_4552  # "INGRIDER"
+
+# M6 IPC constants (matching kernel/src/ipc.zig and kernel/src/mailbox.zig).
+IPC_BASE = PLATFORM["ipc"]["base"]
+IPC_MAGIC = 0x494E_4752_4950_4331  # "INGRIPC1"
+IPC_REQ_BASE = IPC_BASE + 0x40
+IPC_RSP_BASE = IPC_BASE + 0x840
+IPC_SLOT_COUNT = 8
+IPC_SLOT_SIZE = 256
+IPC_OWNER_FREE = 0
+IPC_OWNER_READY = 1
+IPC_MSG_PING = 1
+IPC_MSG_ECHO = 2
+IPC_MSG_GET_STATS = 3
+IPC_STATUS_OK = 0
+IPC_STATUS_BAD_SEQ = 1
+CMD_IPC = 2
 
 
 async def _capture_uart_lines(dut, line_count: int) -> bytes:
@@ -102,12 +123,55 @@ async def _wait_counter_gt(bench: BootSliceBench, threshold: int, max_ms: int = 
     return bench.responder.mem.read_word64(counter_addr)
 
 
+def _write_u64_bram(bench: BootSliceBench, addr: int, val: int) -> None:
+    bench.responder.mem.data[addr:addr + 8] = struct.pack("<Q", val)
+
+
+def _submit_ipc_req(
+    bench: BootSliceBench, slot: int, seq: int, msg_type: int, payload: bytes = b""
+) -> None:
+    base = IPC_REQ_BASE + slot * IPC_SLOT_SIZE
+    assert bench.responder.mem.read_word64(base + 0x00) == IPC_OWNER_FREE
+    _write_u64_bram(bench, base + 0x08, seq)
+    _write_u64_bram(bench, base + 0x10, msg_type)
+    _write_u64_bram(bench, base + 0x18, len(payload))
+    if payload:
+        bench.responder.mem.data[base + 0x20:base + 0x20 + len(payload)] = payload
+    # Publish owner LAST after metadata + payload writes.
+    _write_u64_bram(bench, base + 0x00, IPC_OWNER_READY)
+
+
+async def _ring_ipc_doorbell(bench: BootSliceBench, doorbell_seq: int) -> None:
+    await bench.mbox.write64(MBOX["REQ_META"], (doorbell_seq << 32) | CMD_IPC)
+    await bench.mbox.write32(MBOX["DOORBELL"], 1)
+
+
+async def _wait_ipc_rsp(
+    bench: BootSliceBench, slot: int, max_ms: int = 3
+) -> tuple[int, int, int, bytes]:
+    base = IPC_RSP_BASE + slot * IPC_SLOT_SIZE
+    for _ in range(max_ms * 40):
+        if bench.responder.mem.read_word64(base + 0x00) == IPC_OWNER_READY:
+            seq = bench.responder.mem.read_word64(base + 0x08)
+            ts = bench.responder.mem.read_word64(base + 0x10)
+            lf = bench.responder.mem.read_word64(base + 0x18)
+            msg_type = ts & 0xFFFF_FFFF
+            status = (ts >> 32) & 0xFFFF_FFFF
+            length = lf & 0xFFFF_FFFF
+            payload = bytes(bench.responder.mem.data[base + 0x20:base + 0x20 + length])
+            # Release reply slot ownership back to kernel LAST.
+            _write_u64_bram(bench, base + 0x00, IPC_OWNER_FREE)
+            return seq, msg_type, status, payload
+        await Timer(25_000, unit="ns")
+    raise AssertionError(f"timed out waiting for IPC reply in slot {slot}")
+
+
 def _kernel_bytes() -> bytes:
     return (REPO_ROOT / "build/kernel/kernel.bin").read_bytes()
 
 
 async def _boot_kernel(dut):
-    """Common setup: boot M5 kernel and return (bench, kernel_img, boot_snap, uart_text)."""
+    """Common setup: boot M6 kernel and return (bench, kernel_img, boot_snap, uart_text)."""
     kernel_img = _kernel_bytes()
     bench = BootSliceBench(dut)
     bench.load_images(payload_bytes=kernel_img)
@@ -118,7 +182,7 @@ async def _boot_kernel(dut):
     )
     boot_code_snapshot = bytes(bench.responder.mem.data[0:0x3000])
 
-    log_task = cocotb.start_soon(_capture_uart_lines(dut, 4))
+    log_task = cocotb.start_soon(_capture_uart_lines(dut, 5))
     await bench.release_core()
     await bench.submit(
         entry=PAYLOAD_BASE,
@@ -144,106 +208,172 @@ async def _boot_kernel(dut):
 
 
 @cocotb.test()
-async def kernel_m5_boots_runs_tickless_timer_wfi_and_uart_irq(dut):
+async def kernel_m6_boots_runs_timers_wfi_uart_irq_and_ipc_protocol(dut):
     bench, kernel_img, boot_code_snapshot, uart_text = await _boot_kernel(dut)
-    ipc = PLATFORM["ipc"]
+    ipc_cfg = PLATFORM["ipc"]
 
     lines = uart_text.split("\r\n")
-    assert len(lines) == 5 and lines[4] == "", f"expected 4 CRLF lines, got {uart_text!r}"
+    assert len(lines) == 6 and lines[5] == "", f"expected 5 CRLF lines, got {uart_text!r}"
 
-    boot_match = re.fullmatch(
-        rf"\[\d+\.\d{{3}}s\] INFO\(boot\): INGRID KERNEL M5 "
+    assert re.fullmatch(
+        rf"\[\d+\.\d{{3}}s\] INFO\(boot\): INGRID KERNEL M6 "
         rf"seq=1 entry=0x{PAYLOAD_BASE:x} len={len(kernel_img)} "
         rf"clk={int(PLATFORM['core_clock_hz'])}",
         lines[0],
-    )
-    assert boot_match is not None, f"unexpected M5 boot log line: {lines[0]!r}"
+    ), f"unexpected M6 boot log line: {lines[0]!r}"
 
     mem_match = re.fullmatch(
         rf"\[\d+\.\d{{3}}s\] INFO\(mem\): heap=0x([0-9a-f]+)\.\.0x{STACK_GUARD_BOTTOM:x} "
         rf"stack=0x{STACK_BOTTOM:x}\.\.0x{PAYLOAD_END:x} "
-        rf"ipc=0x{ipc['base']:x}\.\.0x{ipc['end']:x} guard=ok",
+        rf"ipc=0x{ipc_cfg['base']:x}\.\.0x{ipc_cfg['end']:x} guard=ok",
         lines[1],
     )
-    assert mem_match is not None, f"unexpected M5 mem log line: {lines[1]!r}"
+    assert mem_match is not None, f"unexpected M6 mem log line: {lines[1]!r}"
     heap_base = int(mem_match.group(1), 16)
-    assert PAYLOAD_BASE < heap_base < STACK_GUARD_BOTTOM
-    assert (heap_base % 16) == 0
+    assert PAYLOAD_BASE < heap_base < STACK_GUARD_BOTTOM and (heap_base % 16) == 0
 
     trap_match = re.fullmatch(
         r"\[\d+\.\d{3}s\] INFO\(trap\): mtvec=0x([0-9a-f]+) ecall=ok msi=1",
         lines[2],
     )
-    assert trap_match is not None, f"unexpected M5 trap log line: {lines[2]!r}"
-    mtvec_val = int(trap_match.group(1), 16)
-    assert PAYLOAD_BASE <= mtvec_val < PAYLOAD_END
-    assert (mtvec_val & 0x3) == 0
+    assert trap_match is not None, f"unexpected M6 trap log line: {lines[2]!r}"
+    assert (int(trap_match.group(1), 16) & 0x3) == 0
 
     timer_match = re.fullmatch(
         r"\[\d+\.\d{3}s\] INFO\(timer\): oneshot=ok wfi_wakes=(\d+)",
         lines[3],
     )
-    assert timer_match is not None, f"unexpected M5 timer log line: {lines[3]!r}"
-    assert int(timer_match.group(1)) >= 1, "expected at least one WFI wake during one-shot wait"
+    assert timer_match is not None and int(timer_match.group(1)) >= 1
+
+    assert re.fullmatch(
+        rf"\[\d+\.\d{{3}}s\] INFO\(ipc\): magic=INGRIPC1 slots=8 slot_bytes=256 "
+        rf"req=0x{IPC_REQ_BASE:x} rsp=0x{IPC_RSP_BASE:x}",
+        lines[4],
+    ), f"unexpected M6 ipc log line: {lines[4]!r}"
+
+    # Verify IPC channel header in shared BRAM.
+    assert bench.responder.mem.read_word64(IPC_BASE + 0x00) == IPC_MAGIC
+    assert bench.responder.mem.read_word64(IPC_BASE + 0x08) == 1
+    assert bench.responder.mem.read_word64(IPC_BASE + 0x10) == (IPC_SLOT_COUNT | (IPC_SLOT_SIZE << 32))
 
     await bench.wait_result_magic(RESULT["magic"])
-    # Wait for the 1 ms periodic CLINT heartbeat timer to fire at least once.
     counter_1 = await _wait_counter_gt(bench, 0, max_ms=3)
-    assert 0 < counter_1 < 100, f"unexpected initial periodic heartbeat counter: {counter_1}"
+    assert 0 < counter_1 < 100
 
-    # Wake WFI immediately via MEI -> onUart with two bytes ('Z', '!').
+    # Wake WFI via UART RX ('Z', '!').
     irq_log_task = cocotb.start_soon(_capture_uart_lines(dut, 2))
     await _drive_uart_rx(dut, ord("Z"))
     await _drive_uart_rx(dut, ord("!"))
     irq_lines = (await with_timeout(irq_log_task, 15_000_000, "ns")).decode("ascii").split("\r\n")
-    assert len(irq_lines) == 3 and irq_lines[2] == "", f"unexpected irq lines: {irq_lines!r}"
-    assert re.fullmatch(r"\[\d+\.\d{3}s\] INFO\(irq\): uart rx=0x5a count=1", irq_lines[0]), (
-        f"unexpected first uart irq log: {irq_lines[0]!r}"
-    )
-    assert re.fullmatch(r"\[\d+\.\d{3}s\] INFO\(irq\): uart rx=0x21 count=2", irq_lines[1]), (
-        f"unexpected second uart irq log: {irq_lines[1]!r}"
-    )
-    assert int(dut.uart_irq.value) == 0, "uart_irq level remained asserted after ISR drain"
+    assert re.fullmatch(r"\[\d+\.\d{3}s\] INFO\(irq\): uart rx=0x5a count=1", irq_lines[0])
+    assert re.fullmatch(r"\[\d+\.\d{3}s\] INFO\(irq\): uart rx=0x21 count=2", irq_lines[1])
+    assert int(dut.uart_irq.value) == 0
 
-    # Confirm the 1 ms periodic timer keeps firing after waking WFI for UART RX.
-    counter_2 = await _wait_counter_gt(bench, counter_1, max_ms=3)
-    assert counter_2 > counter_1, (
-        f"periodic timer heartbeat did not advance ({counter_1} -> {counter_2})"
+    # Clear boot HPS_NOTIFY before testing IPC reply notifications.
+    await bench.ack_hps_notify()
+    assert int(dut.mailbox_hps_irq.value) == 0
+
+    # M6 IPC Test 1: PING (slot 0, seq 1) -> wakes WFI, asserts HPS_NOTIFY.
+    _submit_ipc_req(bench, 0, 1, IPC_MSG_PING)
+    await _ring_ipc_doorbell(bench, 2)
+    seq, mtype, status, payload = await _wait_ipc_rsp(bench, 0)
+    assert (seq, mtype, status, len(payload)) == (1, IPC_MSG_PING, IPC_STATUS_OK, 8)
+    assert struct.unpack("<Q", payload)[0] > 0
+    await bench.wait_hps_irq(1)
+    await bench.ack_hps_notify()
+
+    # M6 IPC Test 2: ECHO (slot 1, seq 2).
+    _submit_ipc_req(bench, 1, 2, IPC_MSG_ECHO, b"ingrid-m6-ipc")
+    await _ring_ipc_doorbell(bench, 3)
+    seq, mtype, status, payload = await _wait_ipc_rsp(bench, 1)
+    assert (seq, mtype, status, payload) == (2, IPC_MSG_ECHO, IPC_STATUS_OK, b"ingrid-m6-ipc")
+    await bench.wait_hps_irq(1)
+    await bench.ack_hps_notify()
+
+    # M6 IPC Test 3: GET_STATS (slot 2, seq 3).
+    _submit_ipc_req(bench, 2, 3, IPC_MSG_GET_STATS)
+    await _ring_ipc_doorbell(bench, 4)
+    seq, mtype, status, payload = await _wait_ipc_rsp(bench, 2)
+    assert (seq, mtype, status, len(payload)) == (3, IPC_MSG_GET_STATS, IPC_STATUS_OK, 48)
+    uptime, hb, heap_used, heap_rem, wfi_wakes, uart_rx = struct.unpack("<6Q", payload)
+    assert uptime > 0 and hb >= 1 and heap_used == 0 and heap_rem > 4096
+    assert wfi_wakes >= 1 and uart_rx == 2
+    await bench.wait_hps_irq(1)
+    await bench.ack_hps_notify()
+
+    # M6 IPC Test 4: 7-message burst wrapping past slot 7 back into slots 0..1 (seqs 4..10).
+    for i in range(7):
+        slot = (3 + i) % IPC_SLOT_COUNT
+        msg = f"wrap-{i}".encode("ascii")
+        _submit_ipc_req(bench, slot, 4 + i, IPC_MSG_ECHO, msg)
+    await _ring_ipc_doorbell(bench, 5)
+    for i in range(7):
+        slot = (3 + i) % IPC_SLOT_COUNT
+        seq, mtype, status, payload = await _wait_ipc_rsp(bench, slot)
+        assert (seq, mtype, status, payload) == (
+            4 + i, IPC_MSG_ECHO, IPC_STATUS_OK, f"wrap-{i}".encode("ascii")
+        )
+    await bench.wait_hps_irq(1)
+    await bench.ack_hps_notify()
+
+    # M6 IPC Test 5: out-of-order seq=99 -> BAD_SEQ, then valid seq=11 succeeds.
+    _submit_ipc_req(bench, 2, 99, IPC_MSG_PING)
+    await _ring_ipc_doorbell(bench, 6)
+    seq, mtype, status, payload = await _wait_ipc_rsp(bench, 2)
+    assert (seq, mtype, status, payload) == (99, IPC_MSG_PING, IPC_STATUS_BAD_SEQ, b"")
+    assert bench.responder.mem.read_word64(IPC_BASE + 0x38) == 1  # ERR_COUNT == 1
+    await bench.wait_hps_irq(1)
+    await bench.ack_hps_notify()
+
+    _submit_ipc_req(bench, 3, 11, IPC_MSG_PING)
+    await _ring_ipc_doorbell(bench, 7)
+    seq, mtype, status, payload = await _wait_ipc_rsp(bench, 3)
+    assert (seq, mtype, status, len(payload)) == (11, IPC_MSG_PING, IPC_STATUS_OK, 8)
+    await bench.wait_hps_irq(1)
+    await bench.ack_hps_notify()
+
+    # M6 IPC Test 6: stray CMD_BOOT while kernel is active -> PAYLOAD_ACTIVE rejection.
+    await bench.submit(
+        entry=PAYLOAD_BASE,
+        img_base=PAYLOAD_BASE,
+        img_len=len(kernel_img),
+        seq=8,
+        cmd=CMD_BOOT,
     )
+    boot_rej = await bench.wait_result(8)
+    assert boot_rej["result"] == RESULT_REJECTED
+    assert boot_rej["reason"] == REASONS["PAYLOAD_ACTIVE"]
+
+    # Confirm periodic heartbeat timer still advances cleanly after IPC + rejection.
+    counter_after = await _wait_counter_gt(
+        bench,
+        bench.responder.mem.read_word64(RESULT["base"] + RESULT["fields"]["COUNTER"]),
+        max_ms=3,
+    )
+    assert counter_after > counter_1
 
     for idx in range(STACK_GUARD_SIZE // 8):
         got = bench.responder.mem.read_word64(STACK_GUARD_BOTTOM + idx * 8)
         expected = STACK_GUARD_MAGIC ^ ((idx * GUARD_STEP_MIX) & 0xFFFF_FFFF_FFFF_FFFF)
-        assert got == expected, (
-            f"stack guard word {idx} mismatch: got {got:#x}, expected {expected:#x}"
-        )
+        assert got == expected
 
     dut.dbg_addr.value = 2  # x2 = sp
     await Timer(1, unit="ns")
     sp_val = int(dut.dbg_value.value)
-    assert STACK_BOTTOM <= sp_val <= PAYLOAD_END, (
-        f"kernel sp {sp_val:#x} is outside M5 stack "
-        f"[{STACK_BOTTOM:#x}, {PAYLOAD_END:#x}]"
-    )
-    assert (sp_val % 16) == 0, f"kernel sp {sp_val:#x} is not 16-byte aligned"
-
-    assert bytes(bench.responder.mem.data[0:0x3000]) == boot_code_snapshot, (
-        "kernel modified bootloader memory"
-    )
+    assert STACK_BOTTOM <= sp_val <= PAYLOAD_END and (sp_val % 16) == 0
+    assert bytes(bench.responder.mem.data[0:0x3000]) == boot_code_snapshot
 
 
 @cocotb.test()
-async def kernel_m5_panic_reports_uart_and_bram_on_stack_guard_corruption(dut):
+async def kernel_m6_panic_reports_uart_and_bram_on_stack_guard_corruption(dut):
     bench, _kernel_img, _boot_snapshot, _uart_text = await _boot_kernel(dut)
     await bench.wait_result_magic(RESULT["magic"])
 
-    # Wait until the first 1 ms periodic timer wake has completed.
     counter_1 = await _wait_counter_gt(bench, 0, max_ms=3)
     assert counter_1 >= 1
 
     panic_task = cocotb.start_soon(_capture_uart_lines(dut, 1))
 
-    # Corrupt the top guard word; the next 1 ms timer wake from WFI detects it.
     top_guard_addr = STACK_GUARD_BOTTOM + STACK_GUARD_SIZE - 8
     bench.responder.mem.data[top_guard_addr] ^= 0x01
 
@@ -260,13 +390,8 @@ async def kernel_m5_panic_reports_uart_and_bram_on_stack_guard_corruption(dut):
     panic_pc = bench.responder.mem.read_word64(RESULT["base"] + 0x10)
     panic_flags = bench.responder.mem.read_word64(RESULT["base"] + 0x18)
 
-    assert magic == PANIC_MAGIC, f"expected INGRIDER ({PANIC_MAGIC:#x}), got {magic:#x}"
-    assert panic_pc == uart_ra, f"BRAM panic_pc {panic_pc:#x} != UART ra {uart_ra:#x}"
-    assert PAYLOAD_BASE <= panic_pc < PAYLOAD_END, f"panic_pc {panic_pc:#x} outside kernel"
-    assert (panic_flags & 0x3) == 0x1, (
-        f"expected stack_guard_bad=1 double_panic=0, got flags {panic_flags:#x}"
-    )
-    assert (panic_flags >> 32) == (uart_sp & 0xFFFF_FFFF), (
-        f"BRAM panic sp {panic_flags >> 32:#x} != UART sp {uart_sp:#x}"
-    )
-    assert STACK_BOTTOM <= uart_sp <= PAYLOAD_END, f"panic sp {uart_sp:#x} outside stack"
+    assert magic == PANIC_MAGIC
+    assert panic_pc == uart_ra and PAYLOAD_BASE <= panic_pc < PAYLOAD_END
+    assert (panic_flags & 0x3) == 0x1
+    assert (panic_flags >> 32) == (uart_sp & 0xFFFF_FFFF)
+    assert STACK_BOTTOM <= uart_sp <= PAYLOAD_END

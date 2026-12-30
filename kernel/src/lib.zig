@@ -15,6 +15,8 @@ pub const log = @import("log.zig");
 pub const panic = @import("panic.zig");
 pub const trap = @import("trap.zig");
 pub const timer = @import("timer.zig");
+pub const mailbox = @import("mailbox.zig");
+pub const ipc = @import("ipc.zig");
 
 test {
     _ = clint;
@@ -25,4 +27,5 @@ test {
     _ = panic;
     _ = trap;
     _ = timer;
+    _ = ipc;
 }

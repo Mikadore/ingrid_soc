@@ -1,7 +1,8 @@
-//! Ingrid RV64IM Zig kernel — Milestone 5 entry point
-//! (minimal kernel baseline: verified boot, explicit memory ownership,
+//! Ingrid RV64IM Zig kernel — Milestone 6 entry point
+//! (complete minimal kernel baseline: verified boot, explicit BRAM ownership,
 //! structured `std.log` + root panic, full 31-GPR `TrapFrame` + interrupt
-//! dispatch, tickless CLINT timer queue, and race-free `WFI` idle loop).
+//! dispatch, tickless CLINT timer queue + race-free `WFI` idle, and ordered
+//! ownership-based HPS<->kernel mailbox IPC).
 //!
 //! Bootloader handoff contract (docs/19 §6.4):
 //!   pc = INGRID_PAYLOAD_BASE (0x8000)
@@ -18,6 +19,8 @@ const std = @import("std");
 const kernel = @import("kernel");
 const arch = kernel.arch;
 const clint = kernel.clint;
+const ipc = kernel.ipc;
+const mailbox = kernel.mailbox;
 const mem = kernel.mem;
 const platform = kernel.platform;
 const timer = kernel.timer;
@@ -35,6 +38,7 @@ const boot_log = std.log.scoped(.boot);
 const mem_log = std.log.scoped(.mem);
 const trap_log = std.log.scoped(.trap);
 const timer_log = std.log.scoped(.timer);
+const ipc_log = std.log.scoped(.ipc);
 const irq_log = std.log.scoped(.irq);
 
 // BSS-backed liveness counter driven by the 1 ms periodic CLINT timer so
@@ -42,10 +46,11 @@ const irq_log = std.log.scoped(.irq);
 export var heartbeat_counter: u64 align(8) = 0;
 const heartbeat_ptr: *volatile u64 = @ptrCast(&heartbeat_counter);
 
-// M4/M5 runtime state: trap counters, timer queue, WFI stats, UART RX SPSC ring.
+// Runtime state: trap counters, timer queue, WFI stats, IPC wake flag, UART RX ring.
 var ecall_count: u64 = 0;
 var msi_count: u64 = 0;
 var timer_irq_due: bool = false;
+var ipc_rx_due: bool = false;
 var oneshot_fired: bool = false;
 var wfi_wake_count: u64 = 0;
 var timer_queue: timer.DefaultQueue = timer.DefaultQueue.init();
@@ -59,6 +64,7 @@ var uart_rx_total: u64 = 0;
 const ecall_count_ptr: *volatile u64 = @ptrCast(&ecall_count);
 const msi_count_ptr: *volatile u64 = @ptrCast(&msi_count);
 const timer_irq_due_ptr: *volatile bool = @ptrCast(&timer_irq_due);
+const ipc_rx_due_ptr: *volatile bool = @ptrCast(&ipc_rx_due);
 const oneshot_fired_ptr: *volatile bool = @ptrCast(&oneshot_fired);
 const wfi_wake_count_ptr: *volatile u64 = @ptrCast(&wfi_wake_count);
 const uart_rx_head_ptr: *volatile usize = @ptrCast(&uart_rx_head);
@@ -95,8 +101,6 @@ fn onSoftware(_: *trap.TrapFrame) void {
 }
 
 fn onTimer(_: *trap.TrapFrame) void {
-    // Disarm MTIMECMP immediately so the level-triggered MTI line drops before
-    // mret; callbacks execute in normal kernel context inside processDueTimers.
     clint.disarmTimer();
     timer_irq_due_ptr.* = true;
 }
@@ -116,6 +120,21 @@ fn onUart(_: *trap.TrapFrame) void {
     );
 }
 
+fn onMailbox(_: *trap.TrapFrame) void {
+    const raw_irq = mailbox.readIrqStatus();
+    if (!mailbox.isPending(raw_irq)) return;
+    const seq = mailbox.pendingSeq(raw_irq);
+    const cmd = mailbox.reqCmd(mailbox.readReqMeta());
+    if (cmd == mailbox.cmd_ipc) {
+        mailbox.ack(seq);
+        ipc_rx_due_ptr.* = true;
+    } else if (cmd == mailbox.cmd_boot) {
+        mailbox.rejectPayloadActive(seq);
+    } else {
+        mailbox.ack(seq);
+    }
+}
+
 fn popUartRxByte() ?u8 {
     const tail = uart_rx_tail_ptr.*;
     if (tail == uart_rx_head_ptr.*) return null;
@@ -125,7 +144,7 @@ fn popUartRxByte() ?u8 {
 }
 
 inline fn hasPendingWork() bool {
-    return timer_irq_due_ptr.* or (uart_rx_tail_ptr.* != uart_rx_head_ptr.*);
+    return timer_irq_due_ptr.* or ipc_rx_due_ptr.* or (uart_rx_tail_ptr.* != uart_rx_head_ptr.*);
 }
 
 /// Race-free WFI sleep: mask `mstatus.MIE` before checking pending work so an
@@ -168,7 +187,7 @@ noinline fn invokeSelfTestEcall(a: u64, b: u64) u64 {
     );
 }
 
-fn verifyHeapAndIpc(heap: *mem.KernelHeap, ipc: mem.SharedRegion) bool {
+fn verifyHeap(heap: *mem.KernelHeap) bool {
     const alloc = heap.allocator();
     const scratch = alloc.alloc(u64, 4) catch return false;
     for (scratch, 0..) |*slot, i| {
@@ -180,13 +199,6 @@ fn verifyHeapAndIpc(heap: *mem.KernelHeap, ipc: mem.SharedRegion) bool {
     }
     heap.reset();
     if (heap.used() != 0) ok = false;
-
-    const probe_val: u64 = 0x494E_4752_4950_4335; // "INGRIPC5"
-    ipc.writeU64(0, probe_val) catch return false;
-    const readback = ipc.readU64(0) catch return false;
-    ipc.writeU64(0, 0) catch return false;
-    if (readback != probe_val) ok = false;
-
     return ok;
 }
 
@@ -206,11 +218,11 @@ export fn kernelMain(handoff_base: u64, mbox_base: u64) callconv(.c) noreturn {
     const rec = handles.handoff.readValidated() catch @panic("invalid handoff record");
 
     boot_log.info(
-        "INGRID KERNEL M5 seq={d} entry=0x{x} len={d} clk={d}",
+        "INGRID KERNEL M6 seq={d} entry=0x{x} len={d} clk={d}",
         .{ rec.seq, rec.entry_pc, rec.img_len, platform.core_clock_hz },
     );
 
-    const self_test_ok = verifyHeapAndIpc(&handles.heap, handles.ipc);
+    const heap_ok = verifyHeap(&handles.heap);
     const guard_ok = handles.stack_guard.isIntact();
 
     mem_log.info(
@@ -227,13 +239,17 @@ export fn kernelMain(handoff_base: u64, mbox_base: u64) callconv(.c) noreturn {
     );
 
     if (!guard_ok) @panic("stack guard corrupted");
-    if (!self_test_ok) @panic("memory self-test failed");
+    if (!heap_ok) @panic("heap self-test failed");
 
-    // Install Direct-mode M-mode trap vector and register M4/M5 handlers.
+    // Initialize ordered dual-ring IPC channel by carving handles.ipc exclusively.
+    var ipc_channel = ipc.Channel.init(&handles.ipc) catch @panic("ipc init failed");
+
+    // Install Direct-mode M-mode trap vector and register all handlers.
     trap.setHandlers(.{
         .on_timer = &onTimer,
         .on_software = &onSoftware,
         .on_uart = &onUart,
+        .on_mailbox = &onMailbox,
         .on_ecall = &onEcall,
     });
     const mtvec = trap.install();
@@ -276,7 +292,17 @@ export fn kernelMain(handoff_base: u64, mbox_base: u64) callconv(.c) noreturn {
         .{wfi_wake_count_ptr.*},
     );
 
-    // Enable UART RX external interrupts (MEI) after draining any stale bytes.
+    ipc_log.info(
+        "magic=INGRIPC1 slots={d} slot_bytes={d} req=0x{x} rsp=0x{x}",
+        .{
+            ipc.slot_count,
+            ipc.slot_size,
+            ipc_channel.req_ring.base(),
+            ipc_channel.rsp_ring.base(),
+        },
+    );
+
+    // Enable UART RX + mailbox external interrupts (MEI).
     while (uart.readByteIfReady() != null) {}
     uart.clearIrqErrors(
         platform.uart.irq_clear_rx_overrun_mask | platform.uart.irq_clear_frame_error_mask,
@@ -298,6 +324,20 @@ export fn kernelMain(handoff_base: u64, mbox_base: u64) callconv(.c) noreturn {
             @panic("stack guard corrupted");
         }
         processDueTimers();
+        if (ipc_rx_due_ptr.*) {
+            ipc_rx_due_ptr.* = false;
+            const posted = ipc_channel.pollAll(.{
+                .uptime_ticks = clint.readMtime(),
+                .heartbeat_count = heartbeat_ptr.*,
+                .heap_used = handles.heap.used(),
+                .heap_remaining = handles.heap.remaining(),
+                .wfi_wakes = wfi_wake_count_ptr.*,
+                .uart_rx_total = uart_rx_total_ptr.*,
+            }) catch @panic("ipc channel fault");
+            if (posted > 0) {
+                mailbox.notifyHps();
+            }
+        }
         while (popUartRxByte()) |byte| {
             logged_rx +%= 1;
             irq_log.info("uart rx=0x{x} count={d}", .{ byte, logged_rx });

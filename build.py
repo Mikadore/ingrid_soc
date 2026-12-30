@@ -772,6 +772,8 @@ def project(root: Path) -> ProjectConfig:
                 "kernel/src/panic.zig",
                 "kernel/src/trap.zig",
                 "kernel/src/timer.zig",
+                "kernel/src/mailbox.zig",
+                "kernel/src/ipc.zig",
             )
         ),
         build_dir=_P("build/kernel"),
