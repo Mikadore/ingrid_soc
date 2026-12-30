@@ -38,7 +38,8 @@ CLK_NS = CONTRACT["clock_period_ns"]
 BIT_NS = bit_period_ns()
 
 
-async def _bench(dut):
+async def _bench(dut, divisor: int = DIVISOR):
+    dut.baud_divisor.value = divisor
     dut.rx.value = CONTRACT["idle_tx"]
     dut.clk.value = 0
     m = AvmmMaster(
@@ -365,3 +366,30 @@ async def interrupt_enable_pending_and_clear(dut):
     assert await lane0_read(m, IRQ_ENABLE) == 0
     assert await lane0_read(m, IRQ_PENDING) == 0
     assert await lane0_read(m, STATUS) == CONTRACT["status_reset"]
+
+
+@cocotb.test(skip=not UART_RTL_AVAILABLE)
+async def parameterized_baud_divisor(dut):
+    """UART adapts TX/RX framing to the ``baud_divisor`` input and clamps 0 -> 1."""
+    alt_divisor = 10
+    m = await _bench(dut, divisor=alt_divisor)
+    tx = _pin(dut, CONTRACT["tx_pin"])
+    rx = _pin(dut, CONTRACT["rx_pin"])
+
+    # Verify TX and RX at the alternate divisor.
+    tx_task = cocotb.start_soon(sample_tx_byte(dut, tx, 0x3C, alt_divisor))
+    await lane0_write(m, DATA, 0x3C)
+    await tx_task
+    await _wait_tx_idle(m)
+
+    await drive_rx_byte(dut, rx, 0x96, alt_divisor)
+    assert await lane0_read(m, DATA) == 0x96
+
+    # Defensive clamp: divisor 0 behaves as divisor 1 rather than wedging.
+    dut.baud_divisor.value = 0
+    await m.assert_reset()
+    tx_task = cocotb.start_soon(sample_tx_byte(dut, tx, 0xA1, 1))
+    await lane0_write(m, DATA, 0xA1)
+    await tx_task
+    await _wait_tx_idle(m)
+

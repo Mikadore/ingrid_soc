@@ -6,8 +6,9 @@ Platform Designer system (`platform/ghrd/soc_system.qsys`).
 
 ## 1. Register map and software contract
 
-The UART is an Avalon-MM slave on the 40 MHz core clock/reset with 64-bit
-data and 8 byte enables, byte-addressed on an 8-byte-aligned grid. All
+The UART is an Avalon-MM slave on the `core_pll.outclk0` core clock/reset
+(50 MHz default, configured via `PlatformMapConfig.core_clock_hz` in `build.py`)
+with 64-bit data and 8 byte enables, byte-addressed on an 8-byte-aligned grid. All
 registers use byte lane 0; wider accesses complete normally, other lanes
 read zero, and writes with lane 0 disabled are ignored.
 
@@ -36,9 +37,13 @@ by reset. Pending bits are:
 | 2 | sticky frame error (`STATUS.FRAME_ERROR`) | Write `IRQ_CLEAR[2] = 1` |
 
 Serial format is fixed 8N1, LSB first, idle high, with no 16550/DLAB
-registers and no software baud divisor. The fixed divisor is 22 with 16× RX
-oversampling: 352 clocks per bit at 40 MHz, i.e. 40,000,000 / 352 ≈ 113636
-baud (115200 nominal within clock tolerance).
+registers and no software baud divisor. The `ingrid_uart` Spade entity takes a
+`baud_divisor: uint<16>` input port (16× RX oversampling; `0` clamped to `1`),
+which `ingrid_uart_wrapper` binds directly to
+`ingrid_uart_map_pkg::INGRID_UART_BAUD_DIVISOR` generated from
+`PlatformMapConfig.core_clock_hz` and `uart_target_baud` (115200 nominal). At
+the default 50 MHz core clock, the derived divisor is `27` (432 clocks per bit,
+50,000,000 / 432 ≈ 115,741 baud, +0.47% error).
 
 ### Avalon-MM handshake
 
@@ -69,22 +74,23 @@ The single source of truth is `build.py`'s `PlatformMapConfig`:
 - `platform/ghrd/ip/ingrid_uart/` provides the QSys component
   (`ingrid_uart_hw.tcl` + `ingrid_uart_wrapper.sv`) around the Swim-generated
   `ingrid_uart` entity supplied by `build/spade.quartus.sv`.
-  - `clk`/`reset`: `core_pll.outclk0` (40 MHz) and
+  - `clk`/`reset`: `core_pll.outclk0` (50 MHz default, staged from `build.py`) and
     `core_reset_controller.reset_out`.
   - `s0`: 64-bit byte-addressed Avalon slave with an 8-bit local byte
     address (256-byte span, `explicitAddressSpan 256`), read latency 0,
     mapped at `0x00020100` on `ingrid_spade_core.avm`; the wrapper
-    zero-extends the local address into the generated `ingrid_uart` entity.
+    zero-extends the local address into the generated `ingrid_uart` entity
+    and ties `baud_divisor` to `ingrid_uart_map_pkg::INGRID_UART_BAUD_DIVISOR`.
   - `serial` conduit exported from QSys as top-level `uart_tx`/`uart_rx`.
-  - `irq_sender`: active-high level interrupt sender in the 40 MHz domain.
+  - `irq_sender`: active-high level interrupt sender in the `core_pll` domain.
 - `ingrid_mailbox.irq` is an Avalon interrupt sender in the 50 MHz `clk_0`
   domain.
 - `ingrid_spade_core` exposes a 2-bit interrupt receiver
   `irq_external`, fed in QSys by:
-  - bit 1: `ingrid_uart.irq_sender` (already 40 MHz);
+  - bit 1: `ingrid_uart.irq_sender` (native `core_pll` domain);
   - bit 0: `mailbox_irq_crosser.sender`, where `mailbox_irq_crosser`
     (`altera_irq_clock_crosser`, `IRQ_WIDTH=1`) receives
-    `ingrid_mailbox.irq` on clk_0 and outputs into the 40 MHz core clock.
+    `ingrid_mailbox.irq` on `clk_0` and outputs into `core_pll.outclk0`.
 - The mailbox clock crosser is the **single CDC owner** for the mailbox
   external IRQ. The wrapper does not also synchronize the external vector;
   it reduces `irq_external[1:0]` to the core's scalar `irq_external` input.

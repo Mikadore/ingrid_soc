@@ -49,13 +49,13 @@ def _base_config(**overrides) -> dict:
         handoff_magic=0x100000000,
         result_magic=0x100000001,
         reasons=(ReasonCode("NONE", 0),),
+        core_clock_hz=50_000_000,
         uart_core_base=0x20100,
         uart_core_span=0x100,
         uart_regs=(UartRegister("DATA", 0x00), UartRegister("STATUS", 0x08, "ro")),
         uart_bitfields=(UartBitfield("STATUS", "RX_READY", 0),),
         clint_core_base=0x20200,
         clint_core_span=0x100,
-        clint_tick_hz=40_000_000,
         clint_regs=(
             ClintRegister("MSIP", 0x00, "rw"),
             ClintRegister("MTIME", 0x08, "rw"),
@@ -145,7 +145,23 @@ class TestPlatformMapValidation:
         with pytest.raises(ValueError):
             PlatformMapConfig(**_base_config(clint_core_span=0x30))
         with pytest.raises(ValueError):
-            PlatformMapConfig(**_base_config(clint_tick_hz=0))
+            PlatformMapConfig(**_base_config(core_clock_hz=0))
+        with pytest.raises(ValueError):
+            PlatformMapConfig(**_base_config(uart_target_baud=0))
+        with pytest.raises(ValueError):
+            PlatformMapConfig(**_base_config(uart_oversample=0))
+        # Baud error exceeds 3% tolerance at 2 MHz / 115200 baud (divisor 1 -> 125000 baud, 8.5% error).
+        with pytest.raises(ValueError, match="exceeds tolerance"):
+            PlatformMapConfig(**_base_config(core_clock_hz=2_000_000))
+        # Verify derived clock/divisor values at both 40 MHz and 50 MHz.
+        pm40 = PlatformMapConfig(**_base_config(core_clock_hz=40_000_000))
+        assert pm40.clint_tick_hz == 40_000_000
+        assert pm40.core_pll_mhz_str == "40.0"
+        assert pm40.uart_baud_divisor == 22
+        pm50 = PlatformMapConfig(**_base_config(core_clock_hz=50_000_000))
+        assert pm50.clint_tick_hz == 50_000_000
+        assert pm50.core_pll_mhz_str == "50.0"
+        assert pm50.uart_baud_divisor == 27
         with pytest.raises(ValueError):
             PlatformMapConfig(
                 **_base_config(clint_regs=(ClintRegister("MSIP", 0x04),))
@@ -285,6 +301,7 @@ class TestRealProjectMap:
 
         pm = project.platform_map
         header = render_platform_header(pm)
+        assert f"#define INGRID_CORE_CLOCK_HZ {pm.core_clock_hz}ULL" in header
         assert f"#define INGRID_MAILBOX_BASE 0x{pm.mailbox_core_base:08X}" in header
         assert (
             f"#define INGRID_MAILBOX_HPS_PHYS_BASE 0x{pm.mailbox_hps_phys_base:08X}"
@@ -294,6 +311,8 @@ class TestRealProjectMap:
         assert "#define INGRID_BOOT_REASON_PAYLOAD_ACTIVE 6" in header
         assert "#define INGRID_UART_BASE 0x00020100" in header
         assert "#define INGRID_UART_CORE_SPAN 0x00000100" in header
+        assert f"#define INGRID_UART_TARGET_BAUD {pm.uart_target_baud}U" in header
+        assert f"#define INGRID_UART_BAUD_DIVISOR {pm.uart_baud_divisor}U" in header
         assert "#define INGRID_UART_STATUS 0x00000008" in header
         assert "#define INGRID_UART_IRQ_CLEAR 0x00000020" in header
         assert "#define INGRID_UART_STATUS_FRAME_ERROR_MASK 0x00000010" in header
@@ -305,6 +324,7 @@ class TestRealProjectMap:
         assert "INGRID_UART_BASE = 0x00020100;" in ld
 
         rust = render_platform_rust(pm)
+        assert f"pub const CORE_CLOCK_HZ: u64 = {pm.core_clock_hz};" in rust
         assert "pub const BOOT_STACK_TOP: u64 = 0x4000;" in rust
         assert "pub const PAYLOAD_BASE: u64 = 0x8000;" in rust
         assert "pub const RESULT_MAGIC: u64 = 0x494e475249444f4b;" in rust
@@ -315,26 +335,30 @@ class TestRealProjectMap:
         assert "pub const BOOT_REASON_PAYLOAD_ACTIVE: u64 = 6;" in rust
         assert "pub const UART_BASE: u64 = 0x20100;" in rust
         assert "pub const UART_CORE_SPAN: u64 = 0x100;" in rust
+        assert f"pub const UART_TARGET_BAUD: u32 = {pm.uart_target_baud};" in rust
+        assert f"pub const UART_BAUD_DIVISOR: u16 = {pm.uart_baud_divisor};" in rust
         assert "pub const UART_STATUS: u64 = 0x8;" in rust
         assert "pub const UART_IRQ_CLEAR: u64 = 0x20;" in rust
         assert "pub const UART_STATUS_FRAME_ERROR_MASK: u64 = 0x10;" in rust
         assert "pub const UART_IRQ_PENDING_RX_OVERRUN_BIT: u32 = 1;" in rust
         assert "pub const CLINT_BASE: u64 = 0x20200;" in rust
         assert "pub const CLINT_CORE_SPAN: u64 = 0x100;" in rust
-        assert "pub const CLINT_TICK_HZ: u64 = 40000000;" in rust
+        assert f"pub const CLINT_TICK_HZ: u64 = {pm.core_clock_hz};" in rust
         assert "pub const CLINT_MSIP: u64 = 0x0;" in rust
         assert "pub const CLINT_MTIME: u64 = 0x8;" in rust
         assert "pub const CLINT_MTIMECMP: u64 = 0x10;" in rust
         assert "pub const CLINT_MSIP_PENDING_MASK: u64 = 0x1;" in rust
 
         zig = render_platform_zig(pm)
+        assert f"pub const core_clock_hz: u64 = {pm.core_clock_hz};" in zig
         assert "pub const base: u64 = 0x20000;" in zig
         assert "pub const bad_command: u32 = 1;" in zig
         assert "pub const payload_active: u32 = 6;" in zig
         assert "pub const magic_offset: u64 = 0x0;" in zig
         assert "pub const base: u64 = 0x20100;" in zig
+        assert f"pub const baud_divisor: u16 = {pm.uart_baud_divisor};" in zig
         assert "pub const base: u64 = 0x20200;" in zig
-        assert "pub const tick_hz: u64 = 40000000;" in zig
+        assert f"pub const tick_hz: u64 = {pm.core_clock_hz};" in zig
         assert "pub const mtimecmp: u64 = 0x10;" in zig
         assert "pub const msip_pending_mask: u64 = 0x1;" in zig
         assert "pub const status_rx_ready_bit: u6 = 0;" in zig
@@ -347,6 +371,8 @@ class TestRealProjectMap:
         uart_pkg = render_uart_pkg(pm)
         assert "package ingrid_uart_map_pkg;" in uart_pkg
         assert "INGRID_UART_BASE = 32'h00020100;" in uart_pkg
+        assert f"INGRID_UART_CLOCK_HZ = {pm.core_clock_hz};" in uart_pkg
+        assert f"INGRID_UART_BAUD_DIVISOR = 16'd{pm.uart_baud_divisor};" in uart_pkg
         assert "INGRID_UART_IRQ_CLEAR_OFFSET = 8'h20;" in uart_pkg
         assert "INGRID_UART_STATUS_FRAME_ERROR_BIT = 6'd4;" in uart_pkg
         assert "INGRID_UART_STATUS_FRAME_ERROR_MASK = 64'h0000000000000010;" in uart_pkg
@@ -354,22 +380,26 @@ class TestRealProjectMap:
         clint_pkg = render_clint_pkg(pm)
         assert "package ingrid_clint_map_pkg;" in clint_pkg
         assert "INGRID_CLINT_BASE = 32'h00020200;" in clint_pkg
-        assert "INGRID_CLINT_TICK_HZ = 40000000;" in clint_pkg
+        assert f"INGRID_CLINT_TICK_HZ = {pm.core_clock_hz};" in clint_pkg
         assert "INGRID_CLINT_MSIP_OFFSET = 8'h00;" in clint_pkg
         assert "INGRID_CLINT_MTIME_OFFSET = 8'h08;" in clint_pkg
         assert "INGRID_CLINT_MTIMECMP_OFFSET = 8'h10;" in clint_pkg
         assert "INGRID_CLINT_MSIP_PENDING_BIT = 6'd0;" in clint_pkg
 
         data = json.loads(render_platform_json(pm))
+        assert data["core_clock_hz"] == pm.core_clock_hz == 50_000_000
+        assert data["core_pll_mhz"] == pm.core_pll_mhz_str == "50.0"
         assert data["mailbox"]["core_base"] == pm.mailbox_core_base
         assert data["handoff"]["magic"] == pm.handoff_magic
         assert data["payload"]["base"] == pm.payload.base
         assert data["uart"]["core_base"] == pm.uart_core_base
+        assert data["uart"]["baud_divisor"] == pm.uart_baud_divisor == 27
+        assert data["uart"]["oversample"] == pm.uart_oversample == 16
         assert data["uart"]["registers"]["DATA"] == 0x00
         assert data["uart"]["access"]["IRQ_CLEAR"] == "w1c"
         assert data["uart"]["bitfields"]["IRQ_PENDING"]["FRAME_ERROR"] == 2
         assert data["clint"]["core_base"] == pm.clint_core_base
-        assert data["clint"]["tick_hz"] == 40_000_000
+        assert data["clint"]["tick_hz"] == pm.core_clock_hz == 50_000_000
         assert data["clint"]["registers"] == {
             "MSIP": 0x00, "MTIME": 0x08, "MTIMECMP": 0x10,
         }

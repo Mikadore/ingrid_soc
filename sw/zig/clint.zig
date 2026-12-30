@@ -2,14 +2,14 @@
 //
 // Register offsets and bitfield masks come from the generated platform module
 // (build/generated/ingrid_platform.zig). All registers are 64-bit volatile
-// accesses in the 40 MHz core clock domain (docs/29-clint-mtime-msip.md).
+// accesses in the core clock domain (docs/features/clint.md).
 
 const mmio = @import("mmio.zig");
 const platform = @import("platform");
 
 const clint_base: u64 = @as(u64, platform.clint.base);
 
-/// Counter frequency in Hz (40 MHz raw core clock).
+/// Counter frequency in Hz (raw core clock, configured in build.py).
 pub const tick_hz: u64 = platform.clint.tick_hz;
 
 pub inline fn readMsip() u64 {

@@ -28,12 +28,12 @@ from sim.test.test_ingrid_boot_slice import (
     RESULT_ACCEPTED,
     RESULT_REJECTED,
     REASONS,
+    UART_BIT_PERIOD_PS,
     _decode_reason,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 EXPECTED_UART_BANNER = b"INGRID\r\n"
-BIT_PERIOD_NS = 16 * 22 * 25  # fixed UART divisor 22 at 40 MHz
 
 
 async def _capture_uart_bytes(dut, count: int) -> bytes:
@@ -43,12 +43,12 @@ async def _capture_uart_bytes(dut, count: int) -> bytes:
     for _ in range(count):
         await FallingEdge(tx)
         # First data bit center is 1.5 bit periods after the start transition.
-        await Timer((3 * BIT_PERIOD_NS) // 2, unit="ns")
+        await Timer((3 * UART_BIT_PERIOD_PS) // 2, unit="ps")
         value = 0
         for bit in range(8):
             if int(tx.value):
                 value |= 1 << bit
-            await Timer(BIT_PERIOD_NS, unit="ns")
+            await Timer(UART_BIT_PERIOD_PS, unit="ps")
         # Now at stop-bit center.
         assert int(tx.value) == 1, "UART TX stop bit was not high"
         received.append(value)
@@ -60,15 +60,15 @@ def _uart_payload_bytes() -> bytes:
 
 
 async def _drive_uart_rx(dut, byte: int) -> None:
-    """Drive one 8N1 frame into the fabric UART RX pin (divisor 22 @ 40 MHz)."""
+    """Drive one 8N1 frame into the fabric UART RX pin at the configured baud."""
     await FallingEdge(dut.clk40)
     dut.uart_rx.value = 0
-    await Timer(BIT_PERIOD_NS, unit="ns")
+    await Timer(UART_BIT_PERIOD_PS, unit="ps")
     for bit in range(8):
         dut.uart_rx.value = (byte >> bit) & 1
-        await Timer(BIT_PERIOD_NS, unit="ns")
+        await Timer(UART_BIT_PERIOD_PS, unit="ps")
     dut.uart_rx.value = 1
-    await Timer(BIT_PERIOD_NS, unit="ns")
+    await Timer(UART_BIT_PERIOD_PS, unit="ps")
 
 
 async def _uart_boot_slice(dut) -> tuple[BootSliceBench, bytes]:

@@ -17,8 +17,8 @@ typed **Python + Ninja** build system.
 
 | Area | Implemented & Verified | Details |
 |---|---|---|
-| **Spade RV64IM core** (`src/`) | RV64I + RV64M (all 13 mul/div ops), Zicsr, M-mode traps & interrupts, genuine `WFI`, single Avalon-MM master, 40 MHz core clock | [Ingrid Core Overview](core-overview/index.md), [M-mode traps](subsystems/spade-core/m-mode-traps.md), [RV64M](subsystems/spade-core/rv64m-extension.md) |
-| **Platform Designer / GHRD** (`platform/ghrd/`) | Dual-port 128 KiB `onchip_memory2_0`, `ingrid_spade_core`, `ingrid_bringup`, `ingrid_mailbox`, `ingrid_uart`, `ingrid_clint`, 50→40 MHz IRQ CDC | [GHRD Baseline](subsystems/platform-designer/ghrd-baseline.md), [Memory & IRQ Map](architecture/memory-and-irq-map.md) |
+| **Spade RV64IM core** (`src/`) | RV64I + RV64M (all 13 mul/div ops), Zicsr, M-mode traps & interrupts, genuine `WFI`, single Avalon-MM master, configurable `core_pll` clock (50 MHz default) | [Ingrid Core Overview](core-overview/index.md), [M-mode traps](subsystems/spade-core/m-mode-traps.md), [RV64M](subsystems/spade-core/rv64m-extension.md) |
+| **Platform Designer / GHRD** (`platform/ghrd/`) | Dual-port 128 KiB `onchip_memory2_0`, `ingrid_spade_core`, `ingrid_bringup`, `ingrid_mailbox`, `ingrid_uart`, `ingrid_clint`, `clk_0`→`core_pll` IRQ CDC | [GHRD Baseline](subsystems/platform-designer/ghrd-baseline.md), [Memory & IRQ Map](architecture/memory-and-irq-map.md) |
 | **HPS boot handoff & UART** | Quartus-initialized Zig bootloader, shadow-latching doorbell mailbox, Rust `ingrid-hps` UIO library/CLI, fabric UART on Arduino D0/D1 | [HPS Boot Handoff](features/hps-boot-handoff.md), [Fabric UART](features/fabric-uart.md), [2026-12-26 Board Evidence](history/bringup-log/28-hps-uart-board-evidence.md) |
 | **CLINT timer & software IRQ** | Core-domain Avalon-MM `MSIP`/`MTIME`/`MTIMECMP` at `0x20200` wired to `irq_software` / `irq_timer` | [CLINT Contract](features/clint.md) |
 | **Build & verification** | `uv` + `ingrid` CLI (`pybuild/` + `build.py`) → Ninja, Bender HDL source sets, Swim Spade builds, Verilator/Questa cocotb, Sphinx docs | [Build System](getting-started/build-system.md) |
@@ -44,7 +44,7 @@ typed **Python + Ninja** build system.
 
 ### Cross-Cutting Features
 - [HPS Boot Handoff](features/hps-boot-handoff.md) — BRAM layout, `ingrid_mailbox` doorbell, `WFI`, bootloader handoff, and HPS Rust API.
-- [Fabric UART & Combined IRQ](features/fabric-uart.md) — Non-16550 Avalon-MM UART, 50→40 MHz IRQ CDC, and DE10-Nano header wiring.
+- [Fabric UART & Combined IRQ](features/fabric-uart.md) — Non-16550 Avalon-MM UART, `clk_0`→`core_pll` IRQ CDC, and DE10-Nano header wiring.
 - [CLINT (`mtime` / `mtimecmp` / `msip`)](features/clint.md) — Machine timer and software interrupts.
 
 ### History & Evolution

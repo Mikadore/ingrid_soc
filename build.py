@@ -485,6 +485,12 @@ def project(root: Path) -> ProjectConfig:
             MboxRegister("MAGIC", 0x00),
             MboxRegister("COUNTER", 0x08),
         ),
+        # Single source of truth for the core clock domain (`core_pll.outclk0`).
+        # Drives the staged QSys PLL frequency, CLINT tick rate, and UART baud
+        # divisor; keep `core_pll` in place so changing this value reconfigures
+        # the whole build.
+        core_clock_hz=50_000_000,
+        uart_target_baud=115_200,
         # Avalon-MM UART at the next free 8-byte aligned core address after
         # the 256-byte mailbox window (0x20000..0x20100).
         uart_core_base=0x20100,
@@ -515,7 +521,6 @@ def project(root: Path) -> ProjectConfig:
         # aligned core address after the 256-byte UART window (0x20100..0x20200).
         clint_core_base=0x20200,
         clint_core_span=0x100,
-        clint_tick_hz=40_000_000,
         clint_regs=(
             ClintRegister("MSIP", 0x00, "rw"),
             ClintRegister("MTIME", 0x08, "rw"),
@@ -757,6 +762,9 @@ def project(root: Path) -> ProjectConfig:
             )),
             ("test_ingrid_uart_irq", (
                 _P("build/sw/bootloader/bootloader.bin"),
+                _P("build/generated/ingrid_platform.json"),
+            )),
+            ("test_uart_avmm", (
                 _P("build/generated/ingrid_platform.json"),
             )),
             ("test_spade_clint", (

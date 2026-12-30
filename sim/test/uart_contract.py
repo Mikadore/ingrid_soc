@@ -23,13 +23,41 @@ with 16x RX oversampling (352 clocks per bit at 40 MHz, ~113636 baud).
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 from cocotb.triggers import FallingEdge, RisingEdge, Timer
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _load_uart_timing() -> tuple[int, int, int]:
+    """Return ``(core_clock_hz, uart_divisor, uart_oversample)`` from platform map."""
+    path = REPO_ROOT / "build/generated/ingrid_platform.json"
+    if path.is_file():
+        data = json.loads(path.read_text())
+        return (
+            int(data["core_clock_hz"]),
+            int(data["uart"]["baud_divisor"]),
+            int(data["uart"]["oversample"]),
+        )
+    from pybuild.config.project import load_project
+
+    pm = load_project(REPO_ROOT).platform_map
+    return (pm.core_clock_hz, pm.uart_baud_divisor, pm.uart_oversample)
+
+
+_CORE_CLOCK_HZ, _UART_DIVISOR, _UART_OVERSAMPLE = _load_uart_timing()
+_CLOCK_PERIOD_NS = 1_000_000_000 / _CORE_CLOCK_HZ
+_CLOCK_PERIOD_PS = round(1_000_000_000_000 / _CORE_CLOCK_HZ)
 
 
 CONTRACT = {
     "top": "ingrid_uart",
-    "clock_mhz": 40,
-    "clock_period_ns": 25,
+    "clock_hz": _CORE_CLOCK_HZ,
+    "clock_mhz": _CORE_CLOCK_HZ / 1_000_000,
+    "clock_period_ns": _CLOCK_PERIOD_NS,
+    "clock_period_ps": _CLOCK_PERIOD_PS,
     "reset": "rst",
     "reset_active_high": True,
     "avmm_prefix": "s",
@@ -56,8 +84,8 @@ CONTRACT = {
         "FRAME_ERROR": 0x04,
     },
     "status_reset": 0x06,
-    "divisor": 22,
-    "oversample": 16,
+    "divisor": _UART_DIVISOR,
+    "oversample": _UART_OVERSAMPLE,
     "fifo_depth": 8,
     "format": "8n1",
     "bit_order": "lsb-first",
@@ -90,8 +118,9 @@ ASSUMPTIONS = {
         "s_readdatavalid; data is valid for that edge"
     ),
     "baud_formula": (
-        "16x RX oversampling; bit period = 16 * 22 = 352 clocks at 40 MHz "
-        "(~113636 baud); divisor is fixed and has no software register"
+        "16x RX oversampling; bit period = oversample * baud_divisor clocks; "
+        "divisor is derived from PlatformMapConfig.core_clock_hz and bound at "
+        "ingrid_uart_wrapper via ingrid_uart_map_pkg::INGRID_UART_BAUD_DIVISOR"
     ),
     "fifo_depth": 8,
     "tx_backpressure": "DATA writes waitrequest-stall only when the TX FIFO is full",
@@ -106,11 +135,19 @@ ASSUMPTIONS = {
 UART_RTL_AVAILABLE = True
 
 
+def bit_period_ps(
+    divisor: int = CONTRACT["divisor"],
+    clock_period_ps: int = CONTRACT["clock_period_ps"],
+) -> int:
+    """One 8N1 bit period in picoseconds from the 16x oversampling formula."""
+    return CONTRACT["oversample"] * int(divisor) * int(clock_period_ps)
+
+
 def bit_period_ns(
     divisor: int = CONTRACT["divisor"],
     clock_period_ns: float = CONTRACT["clock_period_ns"],
 ) -> float:
-    """One 8N1 bit period from the fixed 16x oversampling formula."""
+    """One 8N1 bit period from the 16x oversampling formula."""
     return CONTRACT["oversample"] * int(divisor) * float(clock_period_ns)
 
 
@@ -127,7 +164,7 @@ async def sample_tx_byte(
     samples the eight LSB-first data bits and the stop bit at bit centers.
     Returns nothing; raises AssertionError on a framing error.
     """
-    period_ns = int(round(bit_period_ns(divisor)))
+    period_ps = bit_period_ps(divisor)
     for _ in range(timeout_cycles):
         await RisingEdge(dut.clk)
         if int(tx.value) == CONTRACT["start_bit"]:
@@ -137,10 +174,10 @@ async def sample_tx_byte(
 
     # The detection edge lies within one clock of the start-bit transition;
     # the first data bit center is 1.5 bit periods after that transition.
-    await Timer((3 * period_ns) // 2, unit="ns")
+    await Timer((3 * period_ps) // 2, unit="ps")
     samples = [int(tx.value)]
     for _ in range(8):
-        await Timer(period_ns, unit="ns")
+        await Timer(period_ps, unit="ps")
         samples.append(int(tx.value))
     expected = [(byte >> i) & 1 for i in range(8)] + [CONTRACT["stop_bit"]]
     assert samples == expected, (
@@ -157,28 +194,27 @@ async def drive_rx_byte(
     stop_bit: int = CONTRACT["stop_bit"],
     malformed_stop: bool = False,
 ) -> None:
-    """Drive one 8N1 frame on RX at the fixed baud rate.
+    """Drive one 8N1 frame on RX at the configured baud rate.
 
     ``malformed_stop=True`` drives a low stop bit just past the receiver's
     stop-bit sample point and then returns the line high before the next bit
     boundary, so a frame error is recorded without forging a new start bit.
     """
-    period = bit_period_ns(divisor)
+    period_ps = bit_period_ps(divisor)
     data_bits = [(byte >> i) & 1 for i in range(8)]
     await FallingEdge(dut.clk)
     await Timer(1, unit="ns")
     rx.value = CONTRACT["start_bit"]
-    await Timer(period, unit="ns")
+    await Timer(period_ps, unit="ps")
     for bit in data_bits:
         rx.value = bit
-        await Timer(period, unit="ns")
+        await Timer(period_ps, unit="ps")
     rx.value = stop_bit
-    period_ns = int(round(period))
     if malformed_stop:
         # Stop sample is at the bit middle; release shortly after it.
-        await Timer((3 * period_ns) // 4, unit="ns")
+        await Timer((3 * period_ps) // 4, unit="ps")
         rx.value = CONTRACT["idle_tx"]
-        await Timer(period_ns // 4, unit="ns")
+        await Timer(period_ps // 4, unit="ps")
     else:
-        await Timer(period_ns, unit="ns")
+        await Timer(period_ps, unit="ps")
         rx.value = CONTRACT["idle_tx"] if stop_bit == CONTRACT["stop_bit"] else stop_bit

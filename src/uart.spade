@@ -1,6 +1,6 @@
-// Avalon-MM UART peripheral (docs/uart contract).
+// Avalon-MM UART peripheral (docs/features/fabric-uart.md).
 //
-// Single 40 MHz fabric clock, synchronous active-high reset.  The register
+// Single core-domain fabric clock, synchronous active-high reset.  The register
 // window is byte-addressed on an 8-byte aligned grid and all registers use
 // byte lane 0; wider reads/writes complete normally and ignored lanes read
 // zero.  See platform/ghrd/ip/ingrid_uart/ingrid_uart_hw.tcl and the UART
@@ -22,9 +22,10 @@
 //
 // irq_uart is the active-high level |(IRQ_ENABLE & IRQ_PENDING).
 //
-// Serial format is fixed 8N1, LSB first, idle high.  The fixed divisor is 22
-// with 16x RX oversampling: bit period = 16 * 22 = 352 clocks of 40 MHz,
-// i.e. 40_000_000 / 352 = 113636.36 baud.
+// Serial format is fixed 8N1, LSB first, idle high, with 16x RX oversampling.
+// The clocks-per-oversample-tick divisor is supplied on the ``baud_divisor``
+// input port (bound by ``ingrid_uart_wrapper`` from the build-generated
+// ``ingrid_uart_map_pkg::INGRID_UART_BAUD_DIVISOR``); 0 is clamped to 1.
 use ingrid_spade::util::sync_fifo;
 
 enum RxState { RxIdle, RxStart, RxData, RxStop }
@@ -43,14 +44,15 @@ entity ingrid_uart(
     s_waitrequest: inv bool,
     s_readdata: inv uint<64>,
     s_readdatavalid: inv bool,
-    // Serial pins and interrupt.
+    // Serial pins, baud configuration, and interrupt.
+    baud_divisor: uint<16>,
     tx: inv bool,
     rx: bool,
     irq_uart: inv bool,
 ) {
-    // Fixed baud divisor: 16x oversampling at 40 MHz gives ~113636 baud.
-    reg(clk) divisor: uint<16> reset(rst: 22u16) = 22u16;
-    let divisor_wide: uint<32> = zext(divisor);
+    // Clocks per 16x oversample tick; clamp 0 to 1 for defensive safety.
+    let effective_divisor: uint<16> = if baud_divisor == 0u16 { 1u16 } else { baud_divisor };
+    let divisor_wide: uint<32> = zext(effective_divisor);
     let clocks_per_bit: uint<32> = trunc(divisor_wide * 16u32);
     let rx_divisor: uint<32> = divisor_wide;
 
