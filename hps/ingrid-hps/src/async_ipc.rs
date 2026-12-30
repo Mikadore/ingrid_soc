@@ -683,11 +683,13 @@ impl<W: AsyncIrqWaiter> Driver<W> {
         }
     }
 
-    fn poll_responses(&mut self, progressed: &mut bool) -> Result<(), IpcError> {
+    fn poll_responses(&mut self, progressed: &mut bool) -> Result<bool, IpcError> {
+        let mut freed_rsp = false;
         for _ in 0..crate::protocol::ipc::SLOT_COUNT {
             match self.transport.try_pop_f2h_rsp() {
                 Ok(Some(message)) => {
                     *progressed = true;
+                    freed_rsp = true;
                     if let Some(entry) = self.pending.remove(&message.corr_id) {
                         if let Some(reply) = entry.reply {
                             let _ = reply.send(Ok(IpcResponse {
@@ -709,11 +711,12 @@ impl<W: AsyncIrqWaiter> Driver<W> {
                 Err(err @ (IpcError::SequenceMismatch { .. } | IpcError::InvalidSlot(_))) => {
                     tracing::warn!(error = %err, "discarding malformed IPC response slot");
                     *progressed = true;
+                    freed_rsp = true;
                 }
                 Err(err) => return Err(err),
             }
         }
-        Ok(())
+        Ok(freed_rsp)
     }
 
     fn poll_requests(&mut self, progressed: &mut bool) -> Result<(), IpcError> {
@@ -843,14 +846,20 @@ impl<W: AsyncIrqWaiter> Driver<W> {
 
     fn tick(&mut self) -> Result<bool, IpcError> {
         let mut progressed = false;
-        self.poll_responses(&mut progressed)?;
+        // W1C HPS_NOTIFY *before* polling the shared-BRAM rings so any core
+        // publication arriving concurrently or afterward either appears in the
+        // polls below or leaves HPS_NOTIFY.PENDING asserted for UIO re-arm.
+        self.acknowledge_notify(&mut progressed)?;
+        let freed_rsp = self.poll_responses(&mut progressed)?;
         self.poll_requests(&mut progressed)?;
         let pushed_to_core = self.flush_outgoing(&mut progressed)?;
         self.expire_deadlines(&mut progressed);
-        self.acknowledge_notify(&mut progressed)?;
-        if pushed_to_core {
+        let has_sent_pending = self.pending.values().any(|entry| entry.sent);
+        if pushed_to_core || (freed_rsp && has_sent_pending) {
             // Coalesce wakes: `wake_core_if_idle` reads IRQ_STATUS.PENDING and
-            // only stages/rings CMD_IPC when the mailbox is idle.
+            // only stages/rings CMD_IPC when the mailbox is idle. Also wake
+            // after freeing f2h_rsp slots if sent requests remain in flight so
+            // a core stalled on f2h_rsp backpressure drains promptly.
             let _ = self.transport.wake_core_if_idle()?;
         }
         Ok(progressed)
@@ -901,7 +910,7 @@ impl<W: AsyncIrqWaiter> Driver<W> {
                 Ok(false) => {}
                 Err(err) => {
                     tracing::error!(error = %err, "IPC driver stopped on transport error");
-                    self.fail_all_pending();
+                    self.finish();
                     return;
                 }
             }

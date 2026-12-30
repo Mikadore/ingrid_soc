@@ -247,7 +247,7 @@ export fn kernelMain(handoff_base: u64, mbox_base: u64) callconv(.c) noreturn {
     if (!guard_ok) @panic("stack guard corrupted");
     if (!heap_ok) @panic("heap self-test failed");
 
-    // Initialize ordered dual-ring IPC channel by carving handles.ipc exclusively.
+    // Initialize bidirectional 4-ring IPC v2 channel by carving handles.ipc exclusively.
     var ipc_channel = ipc.Channel.init(&handles.ipc) catch @panic("ipc init failed");
 
     // Install Direct-mode M-mode trap vector and register all handlers.
@@ -340,14 +340,16 @@ export fn kernelMain(handoff_base: u64, mbox_base: u64) callconv(.c) noreturn {
             @panic("stack guard corrupted");
         }
         processDueTimers();
+        var heartbeat_ticked = false;
         if (heartbeat_evt_due_ptr.*) {
             heartbeat_evt_due_ptr.* = false;
+            heartbeat_ticked = true;
             var hb_evt: [16]u8 = undefined;
             std.mem.writeInt(u64, hb_evt[0..8], clint.readMtime(), .little);
             std.mem.writeInt(u64, hb_evt[8..16], heartbeat_ptr.*, .little);
             _ = ipc_channel.sendEvent(ipc.op_evt_heartbeat, &hb_evt) catch @panic("ipc hb event fault");
         }
-        if (ipc_rx_due_ptr.*) {
+        if (ipc_rx_due_ptr.* or (heartbeat_ticked and ipc_channel.isBackpressureStalled())) {
             ipc_rx_due_ptr.* = false;
             const now = clint.readMtime();
             const notify_from_poll = ipc_channel.poll(

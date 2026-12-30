@@ -326,7 +326,7 @@ pub struct IpcTransport {
     f2h_req_expected_seq: u32,
     h2f_rsp_tail: usize,
     h2f_rsp_next_seq: u32,
-    doorbell_seq: u64,
+    doorbell_seq: u32,
 }
 
 impl IpcTransport {
@@ -505,7 +505,7 @@ impl IpcTransport {
         if status.pending {
             return Ok(false);
         }
-        let seq = self.doorbell_seq;
+        let seq = u64::from(self.doorbell_seq);
         self.doorbell_seq = self.doorbell_seq.wrapping_add(1);
         if self.doorbell_seq == 0 {
             self.doorbell_seq = 1;

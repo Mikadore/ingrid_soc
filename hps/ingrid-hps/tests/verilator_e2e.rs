@@ -602,16 +602,11 @@ fn e2e_async_ipc_v2_kernel_flows_or_detects_legacy_v1() {
         }
     }
     let version = version.expect("kernel never published the INGRIPC1 header");
-    match version {
-        KernelIpcVersion::V1 => {
-            eprintln!(
-                "verilator_e2e: kernel.bin uses legacy IPC v1 (header version 1); \
-                 skipping IPC v2 async assertions (requires the IPC v2 kernel build)"
-            );
-            return;
-        }
-        KernelIpcVersion::V2 => {}
-    }
+    assert_eq!(
+        version,
+        KernelIpcVersion::V2,
+        "expected build/kernel/kernel.bin to publish IPC v2 header, got {version:?}"
+    );
     transport
         .validate_header()
         .expect("kernel published an invalid IPC v2 header");
