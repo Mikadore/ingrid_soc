@@ -7,6 +7,8 @@
 // `ingrid_uart_map_pkg` so `src/uart.spade` stays frequency-agnostic.
 `default_nettype none
 
+import ingrid_uart_map_pkg::*;
+
 module ingrid_uart_wrapper (
     input  wire logic        clk,
     input  wire logic        reset,
@@ -41,7 +43,7 @@ module ingrid_uart_wrapper (
         .s_waitrequest   (s_waitrequest),
         .s_readdata      (s_readdata),
         .s_readdatavalid (s_readdatavalid),
-        .baud_divisor    (ingrid_uart_map_pkg::INGRID_UART_BAUD_DIVISOR),
+        .baud_divisor    (INGRID_UART_BAUD_DIVISOR),
         .tx              (tx),
         .rx              (rx),
         .irq_uart        (irq)
