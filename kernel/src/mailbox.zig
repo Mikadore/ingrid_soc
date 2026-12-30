@@ -11,7 +11,7 @@ const platform = @import("platform");
 const base: u64 = platform.mbox.base;
 
 pub const cmd_boot: u64 = platform.mbox.cmd_boot; // 1
-pub const cmd_ipc: u64 = 2;
+pub const cmd_ipc: u64 = platform.mbox.cmd_ipc; // 2
 
 pub inline fn readIrqStatus() u64 {
     return mmio.read64(base + platform.mbox.irq_status);

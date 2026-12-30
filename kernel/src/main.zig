@@ -19,7 +19,7 @@ const std = @import("std");
 const kernel = @import("kernel");
 const arch = kernel.arch;
 const clint = kernel.clint;
-const ipc = kernel.ipc;
+const ipc = kernel.ipc_v2;
 const mailbox = kernel.mailbox;
 const mem = kernel.mem;
 const platform = kernel.platform;
@@ -51,6 +51,7 @@ var ecall_count: u64 = 0;
 var msi_count: u64 = 0;
 var timer_irq_due: bool = false;
 var ipc_rx_due: bool = false;
+var heartbeat_evt_due: bool = false;
 var oneshot_fired: bool = false;
 var wfi_wake_count: u64 = 0;
 var timer_queue: timer.DefaultQueue = timer.DefaultQueue.init();
@@ -65,6 +66,7 @@ const ecall_count_ptr: *volatile u64 = @ptrCast(&ecall_count);
 const msi_count_ptr: *volatile u64 = @ptrCast(&msi_count);
 const timer_irq_due_ptr: *volatile bool = @ptrCast(&timer_irq_due);
 const ipc_rx_due_ptr: *volatile bool = @ptrCast(&ipc_rx_due);
+const heartbeat_evt_due_ptr: *volatile bool = @ptrCast(&heartbeat_evt_due);
 const oneshot_fired_ptr: *volatile bool = @ptrCast(&oneshot_fired);
 const wfi_wake_count_ptr: *volatile u64 = @ptrCast(&wfi_wake_count);
 const uart_rx_head_ptr: *volatile usize = @ptrCast(&uart_rx_head);
@@ -144,7 +146,10 @@ fn popUartRxByte() ?u8 {
 }
 
 inline fn hasPendingWork() bool {
-    return timer_irq_due_ptr.* or ipc_rx_due_ptr.* or (uart_rx_tail_ptr.* != uart_rx_head_ptr.*);
+    return timer_irq_due_ptr.* or
+        ipc_rx_due_ptr.* or
+        heartbeat_evt_due_ptr.* or
+        (uart_rx_tail_ptr.* != uart_rx_head_ptr.*);
 }
 
 /// Race-free WFI sleep: mask `mstatus.MIE` before checking pending work so an
@@ -176,6 +181,7 @@ fn onHeartbeatTimer(_: u64, _: usize) void {
     if (result_writer) |writer| {
         writer.writeCounter(next);
     }
+    heartbeat_evt_due_ptr.* = true;
 }
 
 noinline fn invokeSelfTestEcall(a: u64, b: u64) u64 {
@@ -293,12 +299,15 @@ export fn kernelMain(handoff_base: u64, mbox_base: u64) callconv(.c) noreturn {
     );
 
     ipc_log.info(
-        "magic=INGRIPC1 slots={d} slot_bytes={d} req=0x{x} rsp=0x{x}",
+        "magic=INGRIPC1 ver={d} slots={d} slot_bytes={d} h2f_req=0x{x} f2h_rsp=0x{x} f2h_req=0x{x} h2f_rsp=0x{x}",
         .{
+            ipc.version,
             ipc.slot_count,
             ipc.slot_size,
-            ipc_channel.req_ring.base(),
-            ipc_channel.rsp_ring.base(),
+            ipc_channel.h2f_req.base(),
+            ipc_channel.f2h_rsp.base(),
+            ipc_channel.f2h_req.base(),
+            ipc_channel.h2f_rsp.base(),
         },
     );
 
@@ -318,25 +327,49 @@ export fn kernelMain(handoff_base: u64, mbox_base: u64) callconv(.c) noreturn {
     timer.syncHardware(&timer_queue);
 
     handles.result.writeOk();
+    var boot_evt: [8]u8 = undefined;
+    std.mem.writeInt(u64, &boot_evt, clint.readMtime(), .little);
+    _ = ipc_channel.sendEvent(ipc.op_evt_boot_ready, &boot_evt) catch @panic("ipc boot event fault");
+    if (ipc_channel.takeNotifyPending()) {
+        mailbox.notifyHps();
+    }
+
     var logged_rx: u64 = 0;
     while (true) {
         if (!handles.stack_guard.isIntact()) {
             @panic("stack guard corrupted");
         }
         processDueTimers();
+        if (heartbeat_evt_due_ptr.*) {
+            heartbeat_evt_due_ptr.* = false;
+            var hb_evt: [16]u8 = undefined;
+            std.mem.writeInt(u64, hb_evt[0..8], clint.readMtime(), .little);
+            std.mem.writeInt(u64, hb_evt[8..16], heartbeat_ptr.*, .little);
+            _ = ipc_channel.sendEvent(ipc.op_evt_heartbeat, &hb_evt) catch @panic("ipc hb event fault");
+        }
         if (ipc_rx_due_ptr.*) {
             ipc_rx_due_ptr.* = false;
-            const posted = ipc_channel.pollAll(.{
-                .uptime_ticks = clint.readMtime(),
-                .heartbeat_count = heartbeat_ptr.*,
-                .heap_used = handles.heap.used(),
-                .heap_remaining = handles.heap.remaining(),
-                .wfi_wakes = wfi_wake_count_ptr.*,
-                .uart_rx_total = uart_rx_total_ptr.*,
-            }) catch @panic("ipc channel fault");
-            if (posted > 0) {
+            const now = clint.readMtime();
+            const notify_from_poll = ipc_channel.poll(
+                now,
+                platform.clint.tick_hz,
+                .{
+                    .uptime_ticks = now,
+                    .heartbeat_count = heartbeat_ptr.*,
+                    .heap_used = handles.heap.used(),
+                    .heap_remaining = handles.heap.remaining(),
+                    .wfi_wakes = wfi_wake_count_ptr.*,
+                    .uart_rx_total = uart_rx_total_ptr.*,
+                },
+                &timer_queue,
+            ) catch @panic("ipc channel fault");
+            timer.syncHardware(&timer_queue);
+            if (notify_from_poll) {
                 mailbox.notifyHps();
             }
+        }
+        if (ipc_channel.takeNotifyPending()) {
+            mailbox.notifyHps();
         }
         while (popUartRxByte()) |byte| {
             logged_rx +%= 1;
