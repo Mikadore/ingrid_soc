@@ -770,6 +770,7 @@ def project(root: Path) -> ProjectConfig:
                 "kernel/src/fmt.zig",
                 "kernel/src/log.zig",
                 "kernel/src/panic.zig",
+                "kernel/src/trap.zig",
             )
         ),
         build_dir=_P("build/kernel"),

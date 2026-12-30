@@ -17,6 +17,29 @@ pub inline fn readMtime() u64 {
     return mmio.read64(platform.clint.base + platform.clint.mtime);
 }
 
+pub inline fn readMsip() bool {
+    return (mmio.read64(platform.clint.base + platform.clint.msip) & platform.clint.msip_pending_mask) != 0;
+}
+
+pub inline fn writeMsip(pending: bool) void {
+    mmio.write64(
+        platform.clint.base + platform.clint.msip,
+        if (pending) platform.clint.msip_pending_mask else 0,
+    );
+}
+
+pub inline fn readMtimecmp() u64 {
+    return mmio.read64(platform.clint.base + platform.clint.mtimecmp);
+}
+
+pub inline fn writeMtimecmp(deadline: u64) void {
+    mmio.write64(platform.clint.base + platform.clint.mtimecmp, deadline);
+}
+
+pub inline fn disarmTimer() void {
+    writeMtimecmp(std.math.maxInt(u64));
+}
+
 /// Convert raw CLINT `MTIME` ticks into whole seconds and milliseconds
 /// (`0..999`) without intermediate `u64` overflow for any realistic `tick_hz`.
 pub fn ticksToSecMillis(ticks: u64, tick_hz: u64) SecMillis {

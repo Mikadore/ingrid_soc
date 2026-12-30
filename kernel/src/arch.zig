@@ -2,6 +2,15 @@
 
 const builtin = @import("builtin");
 
+pub const mstatus_mie_mask: u64 = 1 << 3;
+pub const mstatus_mpie_mask: u64 = 1 << 7;
+pub const mstatus_mpp_shift: u6 = 11;
+pub const mstatus_mpp_mask: u64 = 0x3 << mstatus_mpp_shift;
+
+pub const mie_msie_mask: u64 = 1 << 3;
+pub const mie_mtie_mask: u64 = 1 << 7;
+pub const mie_meie_mask: u64 = 1 << 11;
+
 /// Clear global `mstatus.MIE` (bit 3) and mask all local `mie` sources so
 /// stale bootloader interrupt enable state cannot fire before the kernel
 /// installs its own trap vector.
@@ -11,6 +20,85 @@ pub inline fn disableInterrupts() void {
             \\csrci mstatus, 8
             \\csrw mie, zero
             ::: .{ .memory = true }
+        );
+    }
+}
+
+pub inline fn enableGlobalInterrupts() void {
+    if (builtin.cpu.arch == .riscv64) {
+        asm volatile ("csrsi mstatus, 8" ::: .{ .memory = true });
+    }
+}
+
+pub inline fn disableGlobalInterrupts() void {
+    if (builtin.cpu.arch == .riscv64) {
+        asm volatile ("csrci mstatus, 8" ::: .{ .memory = true });
+    }
+}
+
+pub inline fn writeMtvec(addr: u64) void {
+    if (builtin.cpu.arch == .riscv64) {
+        asm volatile ("csrw mtvec, %[val]"
+            :
+            : [val] "r" (addr),
+            : .{ .memory = true }
+        );
+    }
+}
+
+pub inline fn readMtvec() u64 {
+    if (builtin.cpu.arch == .riscv64) {
+        return asm volatile ("csrr %[out], mtvec"
+            : [out] "=r" (-> u64),
+        );
+    }
+    return 0;
+}
+
+pub inline fn readMstatus() u64 {
+    if (builtin.cpu.arch == .riscv64) {
+        return asm volatile ("csrr %[out], mstatus"
+            : [out] "=r" (-> u64),
+        );
+    }
+    return 0;
+}
+
+pub inline fn readMie() u64 {
+    if (builtin.cpu.arch == .riscv64) {
+        return asm volatile ("csrr %[out], mie"
+            : [out] "=r" (-> u64),
+        );
+    }
+    return 0;
+}
+
+pub inline fn writeMie(mask: u64) void {
+    if (builtin.cpu.arch == .riscv64) {
+        asm volatile ("csrw mie, %[val]"
+            :
+            : [val] "r" (mask),
+            : .{ .memory = true }
+        );
+    }
+}
+
+pub inline fn setMieBits(mask: u64) void {
+    if (builtin.cpu.arch == .riscv64) {
+        asm volatile ("csrs mie, %[val]"
+            :
+            : [val] "r" (mask),
+            : .{ .memory = true }
+        );
+    }
+}
+
+pub inline fn clearMieBits(mask: u64) void {
+    if (builtin.cpu.arch == .riscv64) {
+        asm volatile ("csrc mie, %[val]"
+            :
+            : [val] "r" (mask),
+            : .{ .memory = true }
         );
     }
 }
