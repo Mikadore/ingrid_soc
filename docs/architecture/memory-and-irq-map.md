@@ -17,7 +17,7 @@ All addresses below are 32-bit byte addresses seen by the RV64IM core on its
 single 64-bit Avalon-MM master. `ingrid_spade_core_wrapper` routes the valid
 low windows (`0x0000_0000..0x0000_7FFF` and `0x0002_0000..0x0002_03FF`) onto
 `avm` (`mm_interconnect_0`), routes the 64 MiB DDR3 alias
-(`0x8000_0000..0x83FF_FFFF`) through `ingrid_cache_seam` onto direct 256-bit
+(`0x8000_0000..0x83FF_FFFF`) through `ingrid_cache_l1_v0` onto direct 256-bit
 `avm_ddr` (`hps_0.f2h_sdram0_data`), and intercepts any other 32-bit address
 locally (read returns `0`, write dropped, sticky `CACHE_CTRL.STATUS.ERR_UNMAPPED`,
 zero transactions emitted on `avm` or `avm_ddr`). Nonzero upper-32-bit
@@ -33,8 +33,8 @@ The core clock frequency is declared once in `build.py`
 | `0x0002_0000` | `0x0002_0100` | 256 B | `ingrid_mailbox.s0` (core slave) | 50 MHz `clk_0` (QSys clock crossing) | [HPS Boot Handoff](../features/hps-boot-handoff.md) |
 | `0x0002_0100` | `0x0002_0200` | 256 B | `ingrid_uart.s0` (64-bit lane 0 registers) | `core_pll` (50 MHz default) | [Fabric UART](../features/fabric-uart.md) |
 | `0x0002_0200` | `0x0002_0300` | 256 B | `ingrid_clint.s0` (`MSIP`, `MTIME`, `MTIMECMP`) | `core_pll` (50 MHz default) | [CLINT](../features/clint.md) |
-| `0x0002_0300` | `0x0002_0400` | 256 B | `ingrid_cache_ctrl.s0` (DDR/cache control & status) | `core_pll` (50 MHz default) | [DDR3 & Cache Seam](../features/ddr3-and-cache-seam.md) |
-| `0x8000_0000` | `0x8400_0000` | 64 MiB | `ingrid_cache_seam` → `avm_ddr` → `hps_0.f2h_sdram0_data` (HPS phys `0x3000_0000..0x33FF_FFFF`) | `core_pll` (direct 1:1 256-bit WORDS) | [DDR3 & Cache Seam](../features/ddr3-and-cache-seam.md) |
+| `0x0002_0300` | `0x0002_0400` | 256 B | `ingrid_cache_ctrl.s0` (DDR/cache control & status) | `core_pll` (50 MHz default) | [DDR3 & L1 Cache](../features/ddr3-and-l1-cache.md) |
+| `0x8000_0000` | `0x8400_0000` | 64 MiB | `ingrid_cache_l1_v0` → `avm_ddr` → `hps_0.f2h_sdram0_data` (HPS phys `0x3000_0000..0x33FF_FFFF`) | `core_pll` (direct 1:1 256-bit WORDS) | [DDR3 & L1 Cache](../features/ddr3-and-l1-cache.md) |
 
 ### Shared 32 KiB BRAM Partitioning (Uncached)
 

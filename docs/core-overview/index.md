@@ -2,7 +2,7 @@
 
 The **Ingrid Spade Core** (`ingrid_spade_core`) is a sequential, single-hart, in-order **RV64IMAC + `Zbb` + `Zicsr` + `Zicntr`** processor with **M/S/U privilege modes (`satp=Bare`, no MMU)** and an **8-entry PMP**, written in [Spade](https://spade-lang.org/) under `src/` and integrated into the DE10-Nano Cyclone V (`5CSEBA6U23I7`) SoC fabric via Platform Designer.
 
-It executes one instruction at a time with no pipeline, no speculation, and no caches (`ingrid_cache_seam` is an honest pass-through seam for future L1 storage). Architectural registers, the program counter, immediates, and ALU/`Zbb`/MDU datapaths are 64 bits wide (`XLEN = 64`), instructions use variable-length 16-bit (`RV64C`/`Zca`, IALIGN=16) and 32-bit encodings, and physical bus addresses are 32 bits wide (`ADDR_WIDTH = 32`) behind a single 64-bit **Avalon-MM** master interface.
+It executes one instruction at a time with no pipeline and no speculation, backed on the 64 MiB DDR3 window by a 16 KiB direct-mapped write-through unified L1 cache (`ingrid_cache_l1_v0`, leaving the 32 KiB shared BRAM uncached). Architectural registers, the program counter, immediates, and ALU/`Zbb`/MDU datapaths are 64 bits wide (`XLEN = 64`), instructions use variable-length 16-bit (`RV64C`/`Zca`, IALIGN=16) and 32-bit encodings, and physical bus addresses are 32 bits wide (`ADDR_WIDTH = 32`) behind a single 64-bit **Avalon-MM** master interface.
 
 > [!NOTE]
 > All signal names, port widths, FSM states, register offsets, and address maps in this guide reflect the current repository RTL under `src/` and `platform/ghrd/` and the single-source platform map in `build.py`.
@@ -14,7 +14,7 @@ It executes one instruction at a time with no pipeline, no speculation, and no c
 Inside the DE10-Nano Platform Designer system (`platform/ghrd/soc_system.qsys`), the SoC is split across two fabric clock domains:
 
 - **50 MHz `clk_0` domain (`FPGA_CLK1_50`):** hosts the HPS lightweight bridge (`hps_0.h2f_lw_axi_master` → `mm_bridge_0`), the bring-up register block (`ingrid_bringup`), the HPS↔core doorbell mailbox (`ingrid_mailbox`), the HPS side (`s1`) of `ingrid_cache_ctrl`, and the 32 KiB dual-port M10K on-chip RAM (`onchip_memory2_0`, configured with `singleClockOperation = true` on `clk_0.clk`).
-- **Core PLL domain (`core_pll.outclk0`, 50 MHz default):** hosts `ingrid_spade_core`, the pass-through unified cache seam (`ingrid_cache_seam`, driving direct 256-bit `avm_ddr` into `hps_0.f2h_sdram0_data` for the 64 MiB DDR3 carveout), the fabric UART (`ingrid_uart`), the core-local interruptor (`ingrid_clint`), and the core side (`s0`) of `ingrid_cache_ctrl`, released by `core_reset_controller` once `clk_0.clk_reset` clears and `core_pll.locked` asserts. The target frequency is configured once via `PlatformMapConfig.core_clock_hz` in `build.py` (which patches `core_pll` during QSys staging, sets CLINT's tick rate, and derives the UART baud divisor); `core_pll` and the CDC boundaries stay in place so the core clock remains easily reconfigurable.
+- **Core PLL domain (`core_pll.outclk0`, 50 MHz default):** hosts `ingrid_spade_core`, the 16 KiB direct-mapped unified L1 cache (`ingrid_cache_l1_v0`, driving direct 256-bit `avm_ddr` into `hps_0.f2h_sdram0_data` for the 64 MiB DDR3 carveout), the fabric UART (`ingrid_uart`), the core-local interruptor (`ingrid_clint`), and the core side (`s0`) of `ingrid_cache_ctrl`, released by `core_reset_controller` once `clk_0.clk_reset` clears and `core_pll.locked` asserts. The target frequency is configured once via `PlatformMapConfig.core_clock_hz` in `build.py` (which patches `core_pll` during QSys staging, sets CLINT's tick rate, and derives the UART baud divisor); `core_pll` and the CDC boundaries stay in place so the core clock remains easily reconfigurable.
 
 ```mermaid
 flowchart TB
@@ -41,7 +41,7 @@ flowchart TB
 
     subgraph CLKCORE["Core PLL Domain (core_pll)"]
         direction LR
-        CORE["ingrid_spade_core_wrapper<br/>(ingrid_spade_core + ingrid_cache_seam)"]
+        CORE["ingrid_spade_core_wrapper<br/>(ingrid_spade_core + ingrid_cache_l1_v0)"]
         UART["ingrid_uart<br/>0x20100 · 64-bit · 8N1"]
         CLINT["ingrid_clint<br/>0x20200 · 64-bit · core_pll"]
         CCTRL["ingrid_cache_ctrl<br/>s0: 0x20300 · s1: LW 0x9000"]
@@ -72,7 +72,7 @@ flowchart TB
 
 | Boundary | Direction | Mechanism | Notes |
 |---|---|---|---|
-| Core Avalon master → BRAM `s2` / Mailbox `s0` | `core_pll` ↔ `clk_0` | QSys `altera_avalon_st_handshake_clock_crosser` | Single outstanding command; core stalls on `avm_waitrequest`. During warm core restart, `mm_interconnect_0` stays out of reset while the wrapper quiesces `avm` and issues 5 sequential write-commit barrier reads (BRAM, Mailbox, UART, CLINT, Cache Ctrl) + DDR drain + `seam.inval` before resetting the core, peripherals, and mailbox. |
+| Core Avalon master → BRAM `s2` / Mailbox `s0` | `core_pll` ↔ `clk_0` | QSys `altera_avalon_st_handshake_clock_crosser` | Single outstanding command; core stalls on `avm_waitrequest`. During warm core restart, `mm_interconnect_0` stays out of reset while the wrapper quiesces `avm` and issues 5 sequential write-commit barrier reads (BRAM, Mailbox, UART, CLINT, Cache Ctrl) + DDR drain + `cache.inval` before resetting the core, peripherals, and mailbox. |
 | Core DDR master → `hps_0.f2h_sdram0_data` | `core_pll` → SDRAM hard controller | Direct 1:1 256-bit WORDS connection (`f2h_sdram0_clock = core_pll`) | Hardwired prefix `6'b001100` (`0x3000_0000..0x33FF_FFFF`); Cyclone V inter-bank ordering enforced by wrapper `dirty_bank_mask[7:0]` readbacks. |
 | Cache control HPS view (`ingrid_cache_ctrl.s1`) | `clk_0` ↔ `core_pll` | Internal 4-phase toggle CDC + atomic 64-bit `STATUS` snapshot | Keeps `mm_bridge_0` single-clock `clk_0` with zero QSys clock crossers. |
 | Mailbox doorbell IRQ (`ingrid_mailbox.irq`) | `clk_0` → `core_pll` | `mailbox_irq_crosser` (`altera_irq_clock_crosser`) | Single CDC owner for HPS→core mailbox IRQ. Feeds `irq_external[0]`; wrapper adds no second synchronizer. |
@@ -247,8 +247,8 @@ All base addresses, spans, and register offsets are declared once in `build.py` 
 | `0x0002_0000`–`0x0002_00FF` | 256 B | `ingrid_mailbox.s0` | 50 MHz (CDC) | **Doorbell Mailbox** (64-bit, 32 words: `ID`, `CAPS`, shadow staging regs, `IRQ_STATUS`, `ACK`, `CORE_STATUS`, `DOORBELL_COUNT`, `HPS_NOTIFY`). |
 | `0x0002_0100`–`0x0002_01FF` | 256 B | `ingrid_uart.s0` | `core_pll` (native) | **Fabric UART** (`DATA`, `STATUS`, `IRQ_ENABLE`, `IRQ_PENDING`, `IRQ_CLEAR`; lane 0, 8N1 115200 nominal via generated baud divisor). |
 | `0x0002_0200`–`0x0002_02FF` | 256 B | `ingrid_clint.s0` | `core_pll` (native) | **CLINT** (`0x00 MSIP`, `0x08 MTIME`, `0x10 MTIMECMP`; `core_clock_hz` tick). |
-| `0x0002_0300`–`0x0002_03FF` | 256 B | `ingrid_cache_ctrl.s0` | `core_pll` (native) | **Cache & DDR Control** (`ID`, `CAPS`, `CMD`, `STATUS`, `ERR_CLEAR`, `DDR_*`; [DDR3 & Cache Seam](../features/ddr3-and-cache-seam.md)). |
-| `0x8000_0000`–`0x83FF_FFFF` | 64 MiB | `ingrid_cache_seam` → `avm_ddr` → `hps_0.f2h_sdram0_data` | `core_pll` (direct 1:1) | **DDR3 / PAYLOAD region** — HPS-staged soft-core executables, kernel image, heap, and stack (phys `0x3000_0000`–`0x33FF_FFFF`). |
+| `0x0002_0300`–`0x0002_03FF` | 256 B | `ingrid_cache_ctrl.s0` | `core_pll` (native) | **Cache & DDR Control** (`ID`, `CAPS`, `CMD`, `STATUS`, `ERR_CLEAR`, `DDR_*`; [DDR3 & L1 Cache](../features/ddr3-and-l1-cache.md)). |
+| `0x8000_0000`–`0x83FF_FFFF` | 64 MiB | `ingrid_cache_l1_v0` → `avm_ddr` → `hps_0.f2h_sdram0_data` | `core_pll` (direct 1:1) | **DDR3 / PAYLOAD region** — HPS-staged soft-core executables, kernel image, heap, and stack (phys `0x3000_0000`–`0x33FF_FFFF`). |
 
 ### HPS Address Map (Lightweight Bridge `0xFF20_0000` + DDR3 Carveout)
 
@@ -290,7 +290,7 @@ All base addresses, spans, and register offsets are declared once in `build.py` 
 ### B. Accessing Shared BRAM, DDR3 Main Memory, and MMIO Peripherals
 
 - **Shared BRAM (`0x0000_0000`–`0x0000_7FFF`, 32 KiB):** Both `onchip_memory2_0.s2` (core) and `onchip_memory2_0.s1` (HPS) access the same uncached M10K cells for bootloader/M-monitor storage, handoff/result records, `m2s_events`, and IPC v2 rings.
-- **DDR3 Main Memory (`0x8000_0000`–`0x83FF_FFFF`, 64 MiB):** Routed inside `ingrid_spade_core_wrapper` through `ingrid_cache_seam` (pass-through 64↔256-bit adapter) onto direct 256-bit `avm_ddr` (`hps_0.f2h_sdram0_data`, physical `0x3000_0000`–`0x33FF_FFFF`). HPS stages payloads into `ingrid-ddr`, reads them back, stages mailbox metadata, and rings the doorbell; the bootloader issues `CACHE_CTRL.CMD.INVAL_ALL` before jumping. Core writes to HPS-visible BRAM/mailbox automatically trigger Cyclone V `dirty_bank_mask[7:0]` DDR drain barriers first.
+- **DDR3 Main Memory (`0x8000_0000`–`0x83FF_FFFF`, 64 MiB):** Routed inside `ingrid_spade_core_wrapper` through `ingrid_cache_l1_v0` (16 KiB direct-mapped write-through unified L1 cache and 64↔256-bit adapter) onto direct 256-bit `avm_ddr` (`hps_0.f2h_sdram0_data`, physical `0x3000_0000`–`0x33FF_FFFF`). HPS stages payloads into `ingrid-ddr`, reads them back, stages mailbox metadata, and rings the doorbell; the bootloader issues `CACHE_CTRL.CMD.INVAL_ALL` before jumping. Core writes to HPS-visible BRAM/mailbox automatically trigger Cyclone V `dirty_bank_mask[7:0]` DDR drain barriers first.
 - **MMIO Peripherals (`0x0002_0000`–`0x0002_03FF`):** All four core peripherals sit on 8-byte-aligned register offsets inside 256-byte windows. `ingrid_uart`, `ingrid_clint`, and `ingrid_cache_ctrl.s0` respond in 0 cycles (`readdatavalid` on the acceptance edge) in the `core_pll` domain, while `ingrid_mailbox.s0` crosses to 50 MHz `clk_0` with 1-cycle slave latency and `avm_waitrequest` handshaking.
 
 ### C. Taking a Trap or Interrupt and Returning via `MRET` / `SRET`
@@ -328,6 +328,6 @@ All base addresses, spans, and register offsets are declared once in `build.py` 
 - [RV64M Multiply and Divide Extension](../subsystems/spade-core/rv64m-extension.md)
 - [Spade Workspace and Simulation Path](../subsystems/spade-core/workspace-and-sim.md)
 - [HPS-Controlled Boot and Mailbox Handoff](../features/hps-boot-handoff.md)
-- [DDR3 Main Memory & Spade Cache Seam](../features/ddr3-and-cache-seam.md)
+- [DDR3 Main Memory & Unified L1 Cache](../features/ddr3-and-l1-cache.md)
 - [Fabric Avalon-MM UART and DE10-Nano Wiring](../features/fabric-uart.md)
 - [Core-Local Interruptor (CLINT)](../features/clint.md)

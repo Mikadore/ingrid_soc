@@ -10,7 +10,7 @@
 > `0x9000`), UIO `ingrid-ddr`/`ingrid-cache`, and `&fpga_bridge3` — see
 > [Reviewed GHRD Baseline](ghrd-baseline.md),
 > [Memory & IRQ Map](../../architecture/memory-and-irq-map.md), and
-> [DDR3 Main Memory & Cache Seam](../../features/ddr3-and-cache-seam.md).
+> [DDR3 Main Memory & Unified L1 Cache](../../features/ddr3-and-l1-cache.md).
 
 **Serial-console update:** the later bring-up diagnostic image restores the
 HPS UART0 Linux console and serial login. Historical SSH-only statements

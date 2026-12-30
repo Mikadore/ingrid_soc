@@ -248,6 +248,34 @@ records**. For current behavior, always consult the living docs under
   `0.136955 CM/MHz` M-mode)
   ([33-board-performance-baseline](experiments/33-board-performance-baseline.md)).
 
+### Phase 11 — Unified 16 KiB Direct-Mapped L1 Cache v0 (`ingrid_cache_l1_v0`) (2026-12-30)
+- **Spade unified L1 cache implementation & rename (`src/cache_l1_v0.spade`):**
+  Replaced the pass-through `ingrid_cache_seam` internals with a **16 KiB
+  direct-mapped, synchronous write-through, no-write-allocate unified L1 cache**
+  (`512 sets × 32-byte lines`, zero posted write buffer) using portable
+  `std::mem::simple_dual_port_ram` arrays (`1× 512×12` tag RAM + `4× 512×64`
+  lane data RAMs) and a 512-bit valid FF bitmask for 1-cycle reset/invalidation,
+  preserving the exact `#[no_mangle(all)]` entity boundary and Cyclone V
+  `dirty_bank_mask[7:0]` ordering. Updated `PlatformMapConfig` in `build.py`
+  (`HAS_CACHE_STORAGE = 1`, `SIZE_KIB = 16`, `WAYS = 1`, `HAS_WRITEBACK = 0`,
+  `CAPS = 0x1A01_0010_050F_0001`), expanded the standalone cocotb suite to
+  `10/10` tests (`sim/test/test_spade_cache_l1_v0.py`), renamed the module and
+  entity from `cache_seam` / `ingrid_cache_seam` → `cache_l1_v0` /
+  `ingrid_cache_l1_v0`, and updated living documentation
+  ([DDR3 & L1 Cache](../features/ddr3-and-l1-cache.md)).
+- **Cyclone V synthesis, live DE10-Nano acceptance & performance (`5d2c689`, 2026-12-30):**
+  Closed 4-corner 50 MHz Quartus timing (`52.16 MHz` Slow 100 °C Fmax,
+  `+0.827 ns` setup slack, `0.000` TNS, ASM checksum `0x03A48C63`, `12,742 ALMs`
+  `30%`, `54 M10Ks` `10%` — exact `+17` M10Ks inferred as `altsyncram` Simple
+  Dual Port, `0` MLABs). Deployed to live DE10-Nano (`boot.scr` zero-JTAG boot),
+  verified `CAPS = 0x1a010010050f0001`, 11-stage `ddr-proof.bin`, S-mode
+  `kernel.bin` + `ipc smoke`, and repeated `core reboot`, and measured
+  **`16.1110 CoreMark`** (`2.372×` / `+137.2%` S-mode) and **`16.2724 CoreMark`**
+  (`2.376×` / `+137.6%` M-mode, `0`-cycle spread across 3 reps), `7.00 CPI` on
+  aligned ALU/Zbb loops (`2.33×`), `16.85 MiB/s` 16 KiB DDR3 read (`2.44×`),
+  and `2.21×` end-to-end 32×256 B pipeline speedup
+  ([34-l1-cache-v0-board-results](experiments/34-l1-cache-v0-board-results.md)).
+
 ---
 
 ## Legacy Document ID Lookup (`docs/01`–`docs/29`)

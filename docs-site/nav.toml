@@ -80,7 +80,7 @@ caption = "Features"
 pages = [
     "features/hps-boot-handoff.md",
     "features/s-mode-and-monitor.md",
-    "features/ddr3-and-cache-seam.md",
+    "features/ddr3-and-l1-cache.md",
     "features/frame-allocator-exercise.md",
     "features/fabric-uart.md",
     "features/clint.md",
@@ -149,6 +149,7 @@ pages = [
     "history/experiments/17-registered-alu-inputs.md",
     "history/experiments/24-m-mode-fmax.md",
     "history/experiments/33-board-performance-baseline.md",
+    "history/experiments/34-l1-cache-v0-board-results.md",
 ]
 
 [[sections]]

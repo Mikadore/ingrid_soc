@@ -19,9 +19,8 @@ any page-aligned physical region.
 
 The frame allocator is intentionally pure, deterministic, and standalone:
 
-- **Cache-independent:** makes no assumptions about whether `ingrid_cache_seam`
-  is pass-through (`HAS_CACHE_STORAGE = 0`) or backed by a future on-chip L1
-  cache.
+- **Cache-independent:** makes no assumptions about the L1 cache geometry or
+  policy behind `ingrid_cache_l1_v0` (`HAS_CACHE_STORAGE = 1`, 16 KiB DM WT).
 - **MMU-independent:** manages flat physical addresses (`PhysAddr = u64`) under
   both today's `satp=Bare` S-mode kernel and future Sv39 page-table allocation
   (including `alignment_pages = 512` for 2 MiB megapages).

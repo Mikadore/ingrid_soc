@@ -5,7 +5,7 @@ All soft-core firmware runs on the RV64IM Spade core (plus the RV32I QEMU
 generated Python/Ninja build graph without Cargo. The split **32 KiB BRAM /
 64 MiB DDR3** memory contract lives in `build.py`'s `PlatformMapConfig`,
 [HPS Boot Handoff](../../features/hps-boot-handoff.md), and
-[DDR3 Main Memory & Cache Seam](../../features/ddr3-and-cache-seam.md).
+[DDR3 Main Memory & Unified L1 Cache](../../features/ddr3-and-l1-cache.md).
 
 ## 1. Tree and ownership
 
