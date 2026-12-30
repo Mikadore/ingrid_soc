@@ -2,9 +2,10 @@
 //! Mailbox coupling is intentionally absent: this module owns only BRAM
 //! image staging, readback verification, handoff records and result evidence.
 
-use std::thread;
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
+use crate::backend::{RealWaitClock, WaitClock};
 use crate::config::BoundaryConfig;
 use crate::error::{AccessError, BramError, HandoffWaitError, UioError};
 use crate::ghrd::{GHRD_BRAM_ADDR, GHRD_BRAM_SIZE, GHRD_BRAM_UIO_NAME};
@@ -64,6 +65,7 @@ pub struct Bram {
     pub plan: Option<MapPlan>,
     pub device_name: String,
     pub map_name: String,
+    clock: Arc<dyn WaitClock>,
 }
 
 impl Bram {
@@ -99,10 +101,15 @@ impl Bram {
             plan: Some(plan),
             device_name: device_name.to_string(),
             map_name,
+            clock: RealWaitClock::shared(),
         })
     }
 
     pub fn from_mmio(mmio: Mmio) -> Self {
+        Self::from_mmio_with_clock(mmio, RealWaitClock::shared())
+    }
+
+    pub fn from_mmio_with_clock(mmio: Mmio, clock: Arc<dyn WaitClock>) -> Self {
         Self {
             _mapped: None,
             mmio,
@@ -110,6 +117,26 @@ impl Bram {
             plan: None,
             device_name: DEVICE_NAME.to_string(),
             map_name: String::new(),
+            clock,
+        }
+    }
+
+    pub(crate) fn from_backend_parts(
+        mmio: Mmio,
+        index: usize,
+        plan: Option<MapPlan>,
+        device_name: String,
+        map_name: String,
+        clock: Arc<dyn WaitClock>,
+    ) -> Self {
+        Self {
+            _mapped: None,
+            mmio,
+            index,
+            plan,
+            device_name,
+            map_name,
+            clock,
         }
     }
 
@@ -229,18 +256,19 @@ impl Bram {
         seq: u64,
         timeout_ms: u64,
     ) -> Result<Handoff, HandoffWaitError> {
-        let deadline = Instant::now()
-            .checked_add(Duration::from_millis(timeout_ms))
-            .ok_or(HandoffWaitError::Timeout)?;
+        let start_ns = self.clock.now_ns();
+        let budget_ns = self.clock.scale_timeout_ns(Duration::from_millis(timeout_ms));
+        let deadline_ns = start_ns.saturating_add(budget_ns);
         loop {
             let record = self.handoff().map_err(HandoffWaitError::Access)?;
             if record.magic == platform::HANDOFF_MAGIC && record.seq == seq {
                 return Ok(record);
             }
-            if Instant::now() >= deadline {
+            if self.clock.now_ns() >= deadline_ns {
                 return Err(HandoffWaitError::Timeout);
             }
-            thread::sleep(Duration::from_millis(PAYLOAD_VERIFY_INTERVAL_MS));
+            self.clock
+                .sleep_poll(Duration::from_millis(PAYLOAD_VERIFY_INTERVAL_MS));
         }
     }
 

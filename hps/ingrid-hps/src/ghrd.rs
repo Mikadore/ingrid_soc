@@ -6,9 +6,10 @@
 //! parameters. The Linux `/dev/mem` adapter is private; callers use these
 //! primitives through the library API.
 
-use std::thread;
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
+use crate::backend::{RealWaitClock, WaitClock};
 use crate::error::GhrdError;
 use crate::linux::dev_mem::DevMem;
 use crate::mapping::MapPlan;
@@ -296,23 +297,38 @@ impl BringupBus for Mmio {
     }
 }
 
+impl BringupBus for Box<dyn BringupBus> {
+    fn read_reg(&self, offset: u64) -> Result<u32, GhrdError> {
+        (**self).read_reg(offset)
+    }
+
+    fn write_reg(&self, offset: u64, value: u32) -> Result<(), GhrdError> {
+        (**self).write_reg(offset, value)
+    }
+}
+
 /// Reusable `ingrid_bringup` protocol controller over any [`BringupBus`].
 #[derive(Debug)]
 pub struct BringupControl<B> {
     bus: B,
+    clock: Arc<dyn WaitClock>,
 }
 
 impl BringupControl<Mmio> {
     /// Wraps an MMIO window covering `platform::BRINGUP_HPS_SPAN` bytes
     /// (for tests and future UIO-backed bring-up nodes).
     pub fn from_mmio(mmio: Mmio) -> Self {
-        Self { bus: mmio }
+        Self::new(mmio)
     }
 }
 
 impl<B: BringupBus> BringupControl<B> {
     pub fn new(bus: B) -> Self {
-        Self { bus }
+        Self::with_clock(bus, RealWaitClock::shared())
+    }
+
+    pub fn with_clock(bus: B, clock: Arc<dyn WaitClock>) -> Self {
+        Self { bus, clock }
     }
 
     pub fn core_status(&self) -> Result<CoreControlState, GhrdError> {
@@ -443,6 +459,7 @@ impl<B: BringupBus> BringupControl<B> {
         if !core_release_requested(control_before) {
             self.bus
                 .write_reg(platform::BRINGUP_CONTROL, core_release_write_value())?;
+            let _ = self.clock.settle_after_core_release();
         }
         if restart_capable {
             let rs_after = self.restart_status()?;
@@ -485,13 +502,11 @@ impl<B: BringupBus> BringupControl<B> {
         let epoch_before = before.epoch;
         self.request_restart(options.auto_resume)?;
 
-        let deadline = Instant::now()
-            .checked_add(Duration::from_millis(options.poll_timeout_ms))
-            .ok_or(GhrdError::RestartPollTimeout {
-                busy: true,
-                stall_active: false,
-                live_stage: 0,
-            })?;
+        let start_ns = self.clock.now_ns();
+        let budget_ns = self
+            .clock
+            .scale_timeout_ns(Duration::from_millis(options.poll_timeout_ms));
+        let deadline_ns = start_ns.saturating_add(budget_ns);
         loop {
             let st = self.restart_status()?;
             if st.err_timeout {
@@ -507,21 +522,28 @@ impl<B: BringupBus> BringupControl<B> {
                 if st.epoch == epoch_before {
                     return Err(GhrdError::RestartEpochUnchanged { epoch: st.epoch });
                 }
+                let final_status = if options.auto_resume && self.clock.settle_after_core_release()
+                {
+                    self.restart_status()?
+                } else {
+                    st
+                };
                 return Ok(CoreRestartOutcome {
                     epoch_before,
-                    epoch_after: st.epoch,
+                    epoch_after: final_status.epoch,
                     auto_resume: options.auto_resume,
-                    status: st,
+                    status: final_status,
                 });
             }
-            if Instant::now() >= deadline {
+            if self.clock.now_ns() >= deadline_ns {
                 return Err(GhrdError::RestartPollTimeout {
                     busy: st.busy,
                     stall_active: st.stall_active,
                     live_stage: st.live_stage.code(),
                 });
             }
-            thread::sleep(Duration::from_millis(RESTART_POLL_INTERVAL_MS));
+            self.clock
+                .sleep_poll(Duration::from_millis(RESTART_POLL_INTERVAL_MS));
         }
     }
 }
@@ -773,6 +795,16 @@ impl GhrdHardware {
     /// Configures `RESTART_TIMEOUT` in `clk_0` cycles and returns readback.
     pub fn core_restart_set_timeout(&self, cycles: u32) -> Result<u32, GhrdError> {
         self.bringup_control().set_restart_timeout_cycles(cycles)
+    }
+}
+
+impl BringupBus for GhrdHardware {
+    fn read_reg(&self, offset: u64) -> Result<u32, GhrdError> {
+        (&self).read_reg(offset)
+    }
+
+    fn write_reg(&self, offset: u64, value: u32) -> Result<(), GhrdError> {
+        (&self).write_reg(offset, value)
     }
 }
 

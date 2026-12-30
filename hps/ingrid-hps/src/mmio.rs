@@ -153,12 +153,46 @@ impl AccessLog {
 #[cfg(test)]
 pub(crate) type WriteHook = Arc<dyn Fn(*mut u8, usize, usize, u64) -> bool + Send + Sync>;
 
-/// Explicit MMIO window over a mapped device region.
+/// Custom register/memory transport backing an [`Mmio`] window (for example,
+/// the Verilator IPC simulation backend or unit-test stand-ins).
 ///
-/// Accessors issue volatile loads/stores directly at the requested offset;
-/// they never use ordinary slice copies for device access. Bounds are checked
-/// against the caller-declared resource length and every access must satisfy
-/// its natural alignment relative to the mapped device base.
+/// [`Mmio`] performs bounds checks, natural alignment checks, `io_barrier()`,
+/// and non-atomic two-32-bit `read64`/`write64` splitting before invoking
+/// these 8/16/32-bit primitives.
+pub trait MmioBackend: fmt::Debug + Send + Sync {
+    /// Declared region length in bytes.
+    fn len(&self) -> usize;
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn read8(&self, offset: usize) -> Result<u8, AccessError>;
+    fn read16(&self, offset: usize) -> Result<u16, AccessError>;
+    fn read32(&self, offset: usize) -> Result<u32, AccessError>;
+    fn write8(&self, offset: usize, value: u8) -> Result<(), AccessError>;
+    fn write16(&self, offset: usize, value: u16) -> Result<(), AccessError>;
+    fn write32(&self, offset: usize, value: u32) -> Result<(), AccessError>;
+}
+
+#[derive(Clone)]
+enum MmioInner {
+    Mapped {
+        base: *mut u8,
+        len: usize,
+        backing: Option<Arc<MappingBacking>>,
+    },
+    Custom(Arc<dyn MmioBackend + Send + Sync>),
+}
+
+/// Explicit MMIO window over a mapped device region or custom [`MmioBackend`].
+///
+/// Mapped views issue volatile loads/stores directly at the requested offset;
+/// they never use ordinary slice copies for device access. Custom backends
+/// (such as the Verilator IPC simulator) receive the exact validated 8/16/32-bit
+/// bus transactions through the same frontend. Bounds are checked against the
+/// declared resource length and every access must satisfy its natural alignment
+/// relative to the device base.
 ///
 /// Views created by the library's UIO mapping path carry shared ownership of
 /// the live mapping, so cloning an `Mmio` view (including moving it out of a
@@ -172,9 +206,7 @@ pub(crate) type WriteHook = Arc<dyn Fn(*mut u8, usize, usize, u64) -> bool + Sen
 /// Do not use them as a lock-free primitive.
 #[derive(Clone)]
 pub struct Mmio {
-    base: *mut u8,
-    len: usize,
-    backing: Option<Arc<MappingBacking>>,
+    inner: MmioInner,
     #[cfg(test)]
     access_log: Option<AccessLog>,
     #[cfg(test)]
@@ -183,11 +215,23 @@ pub struct Mmio {
 
 impl fmt::Debug for Mmio {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Mmio")
-            .field("base", &self.base)
-            .field("len", &self.len)
-            .field("mapped", &self.backing.is_some())
-            .finish()
+        match &self.inner {
+            MmioInner::Mapped {
+                base,
+                len,
+                backing,
+            } => f
+                .debug_struct("Mmio::Mapped")
+                .field("base", base)
+                .field("len", len)
+                .field("mapped", &backing.is_some())
+                .finish(),
+            MmioInner::Custom(backend) => f
+                .debug_struct("Mmio::Custom")
+                .field("len", &backend.len())
+                .field("backend", backend)
+                .finish(),
+        }
     }
 }
 
@@ -204,9 +248,11 @@ impl Mmio {
     /// `MappedMap`, which keep the mapping alive automatically.
     pub unsafe fn from_raw(base: *mut u8, len: usize) -> Self {
         Self {
-            base,
-            len,
-            backing: None,
+            inner: MmioInner::Mapped {
+                base,
+                len,
+                backing: None,
+            },
             #[cfg(test)]
             access_log: None,
             #[cfg(test)]
@@ -226,9 +272,23 @@ impl Mmio {
         backing: Arc<MappingBacking>,
     ) -> Self {
         Self {
-            base,
-            len,
-            backing: Some(backing),
+            inner: MmioInner::Mapped {
+                base,
+                len,
+                backing: Some(backing),
+            },
+            #[cfg(test)]
+            access_log: None,
+            #[cfg(test)]
+            write_hook: None,
+        }
+    }
+
+    /// Constructs an MMIO view backed by a custom [`MmioBackend`] (such as the
+    /// Verilator IPC simulator or an in-memory behavioral mock).
+    pub fn from_backend(backend: Arc<dyn MmioBackend + Send + Sync>) -> Self {
+        Self {
+            inner: MmioInner::Custom(backend),
             #[cfg(test)]
             access_log: None,
             #[cfg(test)]
@@ -244,17 +304,26 @@ impl Mmio {
     }
 
     #[cfg(test)]
+    pub(crate) fn with_access_log(mut self, access_log: AccessLog) -> Self {
+        self.access_log = Some(access_log);
+        self
+    }
+
+    #[cfg(test)]
     pub(crate) fn with_write_hook(mut self, hook: WriteHook) -> Self {
         self.write_hook = Some(hook);
         self
     }
 
     pub fn len(&self) -> usize {
-        self.len
+        match &self.inner {
+            MmioInner::Mapped { len, .. } => *len,
+            MmioInner::Custom(backend) => backend.len(),
+        }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.len() == 0
     }
 
     /// Checks complete range and starting alignment without touching memory.
@@ -267,18 +336,21 @@ impl Mmio {
         if alignment == 0 {
             return Err(AccessError::AccessMisaligned);
         }
+        let len = self.len();
         let end = offset
             .checked_add(length)
             .ok_or(AccessError::AccessOutOfBounds)?;
-        if offset > self.len || end > self.len {
+        if offset > len || end > len {
             return Err(AccessError::AccessOutOfBounds);
         }
         if offset % alignment != 0 {
             return Err(AccessError::AccessMisaligned);
         }
-        let address = self.base as usize;
-        if address % alignment != 0 {
-            return Err(AccessError::AccessMisaligned);
+        if let MmioInner::Mapped { base, .. } = &self.inner {
+            let address = *base as usize;
+            if address % alignment != 0 {
+                return Err(AccessError::AccessMisaligned);
+            }
         }
         Ok(())
     }
@@ -293,10 +365,18 @@ impl Mmio {
     }
 
     #[cfg(test)]
+    fn log_base(&self) -> usize {
+        match &self.inner {
+            MmioInner::Mapped { base, .. } => *base as usize,
+            MmioInner::Custom(_) => 0,
+        }
+    }
+
+    #[cfg(test)]
     fn record(&self, write: bool, offset: usize, width: usize, value: u64) {
         if let Some(log) = &self.access_log {
             log.push(AccessEvent {
-                base: self.base as usize,
+                base: self.log_base(),
                 write,
                 offset,
                 width,
@@ -309,94 +389,122 @@ impl Mmio {
     #[inline(always)]
     fn record(&self, _write: bool, _offset: usize, _width: usize, _value: u64) {}
 
-    fn read8_raw(&self, offset: usize) -> u8 {
-        let value = unsafe { ptr::read_volatile(self.base.add(offset)) };
+    fn read8_raw(&self, offset: usize) -> Result<u8, AccessError> {
+        let value = match &self.inner {
+            MmioInner::Mapped { base, .. } => unsafe { ptr::read_volatile(base.add(offset)) },
+            MmioInner::Custom(backend) => backend.read8(offset)?,
+        };
         io_barrier();
         self.record(false, offset, 1, u64::from(value));
-        value
+        Ok(value)
     }
 
-    fn read16_raw(&self, offset: usize) -> u16 {
-        let value = unsafe { ptr::read_volatile(self.base.add(offset).cast::<u16>()) };
+    fn read16_raw(&self, offset: usize) -> Result<u16, AccessError> {
+        let value = match &self.inner {
+            MmioInner::Mapped { base, .. } => unsafe {
+                ptr::read_volatile(base.add(offset).cast::<u16>())
+            },
+            MmioInner::Custom(backend) => backend.read16(offset)?,
+        };
         io_barrier();
         self.record(false, offset, 2, u64::from(value));
-        value
+        Ok(value)
     }
 
-    fn read32_raw(&self, offset: usize) -> u32 {
-        let value = unsafe { ptr::read_volatile(self.base.add(offset).cast::<u32>()) };
+    fn read32_raw(&self, offset: usize) -> Result<u32, AccessError> {
+        let value = match &self.inner {
+            MmioInner::Mapped { base, .. } => unsafe {
+                ptr::read_volatile(base.add(offset).cast::<u32>())
+            },
+            MmioInner::Custom(backend) => backend.read32(offset)?,
+        };
         io_barrier();
         self.record(false, offset, 4, u64::from(value));
-        value
+        Ok(value)
     }
 
-    fn write8_raw(&self, offset: usize, value: u8) {
-        unsafe { ptr::write_volatile(self.base.add(offset).cast::<u8>(), value) };
+    fn write8_raw(&self, offset: usize, value: u8) -> Result<(), AccessError> {
+        match &self.inner {
+            MmioInner::Mapped { base, .. } => unsafe {
+                ptr::write_volatile(base.add(offset).cast::<u8>(), value);
+            },
+            MmioInner::Custom(backend) => backend.write8(offset, value)?,
+        }
         io_barrier();
         self.record(true, offset, 1, u64::from(value));
+        Ok(())
     }
 
-    fn write16_raw(&self, offset: usize, value: u16) {
-        unsafe { ptr::write_volatile(self.base.add(offset).cast::<u16>(), value) };
+    fn write16_raw(&self, offset: usize, value: u16) -> Result<(), AccessError> {
+        match &self.inner {
+            MmioInner::Mapped { base, .. } => unsafe {
+                ptr::write_volatile(base.add(offset).cast::<u16>(), value);
+            },
+            MmioInner::Custom(backend) => backend.write16(offset, value)?,
+        }
         io_barrier();
         self.record(true, offset, 2, u64::from(value));
+        Ok(())
     }
 
-    fn write32_raw(&self, offset: usize, value: u32) {
-        #[cfg(test)]
-        let handled = self
-            .write_hook
-            .as_ref()
-            .is_some_and(|hook| hook(self.base, offset, 4, u64::from(value)));
-        #[cfg(not(test))]
-        let handled = false;
-        if !handled {
-            unsafe { ptr::write_volatile(self.base.add(offset).cast::<u32>(), value) };
+    fn write32_raw(&self, offset: usize, value: u32) -> Result<(), AccessError> {
+        match &self.inner {
+            MmioInner::Mapped { base, .. } => {
+                #[cfg(test)]
+                let handled = self
+                    .write_hook
+                    .as_ref()
+                    .is_some_and(|hook| hook(*base, offset, 4, u64::from(value)));
+                #[cfg(not(test))]
+                let handled = false;
+                if !handled {
+                    unsafe { ptr::write_volatile(base.add(offset).cast::<u32>(), value) };
+                }
+            }
+            MmioInner::Custom(backend) => backend.write32(offset, value)?,
         }
         io_barrier();
         self.record(true, offset, 4, u64::from(value));
+        Ok(())
     }
 
     pub fn read8(&self, offset: usize) -> Result<u8, AccessError> {
         self.check_access(offset, 1, 1)?;
-        Ok(self.read8_raw(offset))
+        self.read8_raw(offset)
     }
 
     pub fn read16(&self, offset: usize) -> Result<u16, AccessError> {
         self.check_access(offset, 2, 2)?;
-        Ok(self.read16_raw(offset))
+        self.read16_raw(offset)
     }
 
     pub fn read32(&self, offset: usize) -> Result<u32, AccessError> {
         self.check_access(offset, 4, 4)?;
-        Ok(self.read32_raw(offset))
+        self.read32_raw(offset)
     }
 
     pub fn read64(&self, offset: usize) -> Result<u64, AccessError> {
         // Two ordered 32-bit transactions: the lightweight HPS bridge is
         // 32-bit and a 64-bit register is not guaranteed atomic.
         self.check_access(offset, 8, 4)?;
-        let lo = self.read32_raw(offset);
-        let hi = self.read32_raw(offset + 4);
+        let lo = self.read32_raw(offset)?;
+        let hi = self.read32_raw(offset + 4)?;
         Ok((lo as u64) | ((hi as u64) << 32))
     }
 
     pub fn write8(&self, offset: usize, value: u8) -> Result<(), AccessError> {
         self.check_access(offset, 1, 1)?;
-        self.write8_raw(offset, value);
-        Ok(())
+        self.write8_raw(offset, value)
     }
 
     pub fn write16(&self, offset: usize, value: u16) -> Result<(), AccessError> {
         self.check_access(offset, 2, 2)?;
-        self.write16_raw(offset, value);
-        Ok(())
+        self.write16_raw(offset, value)
     }
 
     pub fn write32(&self, offset: usize, value: u32) -> Result<(), AccessError> {
         self.check_access(offset, 4, 4)?;
-        self.write32_raw(offset, value);
-        Ok(())
+        self.write32_raw(offset, value)
     }
 
     pub fn write64(&self, offset: usize, value: u64) -> Result<(), AccessError> {
@@ -404,9 +512,8 @@ impl Mmio {
         self.check_access(offset, 8, 4)?;
         let lo = value as u32;
         let hi = (value >> 32) as u32;
-        self.write32_raw(offset, lo);
-        self.write32_raw(offset + 4, hi);
-        Ok(())
+        self.write32_raw(offset, lo)?;
+        self.write32_raw(offset + 4, hi)
     }
 
     pub fn read(&self, offset: usize, width: AccessWidth) -> Result<u64, AccessError> {

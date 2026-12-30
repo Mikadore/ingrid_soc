@@ -10,10 +10,20 @@ Files:
 
 - `hps/ingrid-hps/` — reusable library crate `ingrid-hps`.
   - `src/lib.rs` — one coherent public API: generated `platform` constants,
-    hardware primitives (`Mmio`, map planning), composable protocols
-    (`Mailbox`, `Bram`, `boot::execute`), and the `IngridHps` facade.
-  - `src/hps.rs` — high-level `IngridHps` facade. Linux mechanisms stay
-    behind typed operations; CLI prints returned data.
+    hardware primitives (`Mmio`, `MmioBackend`, map planning), HAL traits
+    (`HardwareBackend`, `WaitClock`, `LinuxBackend`), pure-Rust Verilator IPC
+    backend (`sim`), composable protocols (`Mailbox`, `Bram`, `boot::execute`),
+    and the `IngridHps` facade.
+  - `src/backend.rs` — `HardwareBackend` + `WaitClock` HAL traits and
+    `LinuxBackend` / `RealWaitClock` production implementations.
+  - `src/sim/` — pure-Rust Verilator simulation backend (`SimBackend`,
+    `SimClient`, `SimControl`, `SimClockConfig`, `SimWaitClock`, `SimIrqWaiter`)
+    speaking the shared binary IPC protocol over `AF_UNIX` `SOCK_STREAM` with
+    zero additional Cargo crate dependencies.
+  - `src/hps.rs` — high-level `IngridHps` facade injecting `HardwareBackend`
+    (`IngridHps::new` defaults to `LinuxBackend`; `IngridHps::connect_sim` /
+    `with_sim_backend` / `with_backend` select `SimBackend` or custom backends).
+    Linux mechanisms stay behind typed operations; CLI prints returned data.
   - `src/protocol/mailbox.rs` — modular mailbox protocol (docs/19 §4).
     Behaviour preserved: shadow-latched staging, seq-checked ACK, sticky
     diagnostics, bounded sequence-checked result wait (`WaitMode::{Auto, Irq,
@@ -34,8 +44,15 @@ Files:
     `/dev/mem` GHRD bridge/reset primitives, and read-only FPGA manager/configfs
     overlay detection. They are not exposed directly to CLI callers.
   - `src/irq.rs` — `IrqWaiter` event-source trait and typed UIO IRQ results.
+  - `tests/verilator_e2e.rs` — library end-to-end tests spawning
+    `INGRID_SIM_BIN` (cleanly skipped when unset).
 - `hps/cli/src/main.rs` — thin `ingrid-hps` client using `clap` for arguments
-  and `tracing` for diagnostics.
+  and `tracing` for diagnostics, supporting `--sim-socket <PATH>` /
+  `INGRID_SIM_SOCKET` to run unmodified CLI commands against the Verilator
+  fabric simulator.
+- `hps/cli/tests/verilator_cli_e2e.rs` — subprocess CLI end-to-end tests
+  driving sequential `ingrid-hps` invocations against one persistent simulator
+  (cleanly skipped when `INGRID_SIM_BIN` is unset).
 - Built executable: `build/hps/ingrid-hps` (ARM Cortex-A9, static ARM EABI5).
 
 ## Public API shape
@@ -70,7 +87,7 @@ it parses options, calls the library and prints typed results.
 ## CLI commands
 
 ```text
-ingrid-hps [--sysfs-root PATH] [--dev-root PATH] uio list
+ingrid-hps [--sysfs-root PATH] [--dev-root PATH] [--sim-socket PATH] uio list
 ingrid-hps ... uio show --device NAME
 ingrid-hps ... uio plan --device NAME --map INDEX
 ingrid-hps ... uio irq-info --device NAME
@@ -100,8 +117,11 @@ ingrid-hps core restart-timeout [--cycles N]
 ```
 
 `--sysfs-root` / `INGRID_SYSFS_ROOT` and `--dev-root` / `INGRID_DEV_ROOT`
-select fixture roots for host checks. `INGRID_DEV_MEM` selects the physical
-memory node for the temporary `ghrd`/`core` commands (default `/dev/mem`).
+select fixture roots for host checks. `--sim-socket <PATH>` /
+`INGRID_SIM_SOCKET` connects the CLI to a running Verilator fabric simulator
+(`build/sim/verilator-hps/ingrid_fabric_sim`) through `SimBackend` instead of
+Linux UIO/`/dev/mem`. `INGRID_DEV_MEM` selects the physical memory node for the
+temporary `ghrd`/`core` commands (default `/dev/mem`).
 UIO devices are discovered by sysfs name (`ghrd-bram`, `ingrid-mbox`) and
 never guessed by `/dev/uioN` index. `bram` defaults to `ghrd-bram` map 0;
 `mbox` defaults to `ingrid-mbox`. BRAM commands verify the reviewed GHRD
@@ -135,9 +155,10 @@ contract privately in `src/linux/uio.rs`:
 - `IngridHps::uio_irq_info(device)` reports optional sysfs metadata
   (`/sys/class/uio/uioN/event`, and whether `device/of_node` declares
   `interrupts`), never failing on IRQ-less devices.
-- `IngridHps::open_uio_irq(device)` returns an opaque `UioIrq` handle
-  implementing the `IrqWaiter` trait; `UioIrq::from_file(File)` wraps any
-  stream for tests/composition. No raw file descriptor leaves the library.
+- `IngridHps::open_uio_irq(device)` returns a boxed [`IrqWaiter`] handle
+  (`UioIrq` on Linux, `SimIrqWaiter` on `SimBackend`); `UioIrq::from_file(File)`
+  wraps any stream for tests/composition. No raw file descriptor leaves the
+  library.
 
 Typed errors: `UioError::IrqTimeout` (CLI exit code 2), `IrqNotAvailable`
 (kernel `EIO`: node has `UIO_IRQ_NONE`), `IrqControlUnsupported` (`ENOSYS`),
@@ -192,9 +213,54 @@ Install Rust + ARM Cortex-A9 musl target once:
 toolchain/install-rust.sh   # rustup + armv7-unknown-linux-musleabihf target
 uv run ingrid build hps     # Cargo cross-build -> build/hps/ingrid-hps
 uv run ingrid test hps      # cargo check --all-targets + cargo test (test-hps-rust)
+uv run ingrid build hps-sim # Verilator C++ fabric simulator -> build/sim/verilator-hps/ingrid_fabric_sim
+uv run ingrid test hps-sim  # End-to-end Rust HAL + CLI tests against Verilator RTL
 cargo check --workspace --locked   # native clean-checkout check (no pre-build)
-cargo test --workspace --locked    # native library behavioral tests
+cargo test --workspace --locked    # native library behavioral tests (skips verilator_e2e when INGRID_SIM_BIN unset)
 ```
+
+## Shared HAL and Verilator simulation backend (`--sim-socket`)
+
+`IngridHps` delegates hardware transport to a `HardwareBackend` trait (`LinuxBackend`
+by default; `SimBackend` via `IngridHps::connect_sim`, `IngridHps::with_sim_backend`,
+or `ingrid-hps --sim-socket <PATH>` / `INGRID_SIM_SOCKET`). `Mmio` stays the single
+frontend for both backends, performing bounds/alignment checks, `io_barrier()`, and
+non-atomic two-32-bit `read64`/`write64` splits before dispatching to either a mapped
+pointer or an `MmioBackend`. Protocol polling and boot evidence sampling run against a
+`WaitClock` trait (`RealWaitClock` on Linux; deterministic `SimWaitClock` stepping
+simulated time via `OP_STEP_NS` and `SimClockConfig` timeout scaling on `SimBackend`).
+
+Interactive CLI example against a live simulator:
+
+```bash
+build/sim/verilator-hps/ingrid_fabric_sim \
+  --socket /tmp/ingrid.sock \
+  --bootloader build/sw/bootloader/bootloader.bin &
+
+export INGRID_SIM_SOCKET=/tmp/ingrid.sock
+cargo run --locked --bin ingrid-hps -- core status
+cargo run --locked --bin ingrid-hps -- core release
+cargo run --locked --bin ingrid-hps -- mbox status
+cargo run --locked --bin ingrid-hps -- boot run --payload build/sw/payload/payload.bin --wait-mode irq
+cargo run --locked --bin ingrid-hps -- core restart --auto-resume
+cargo run --locked --bin ingrid-hps -- boot run --payload build/sw/uart-payload/uart-payload.bin --wait-mode irq
+```
+
+Hardware validation boundary:
+- **Verified by `SimBackend` + `verilator_e2e` / `verilator_cli_e2e`:** the real
+  Rust HAL, `Mmio`, `Bram`, `Mailbox`, `BringupControl`, `boot::execute_with_mode`,
+  and `ingrid-hps` CLI talking to real RTL (Spade RV64IM core, `ingrid_bringup`,
+  `ingrid_mailbox`, `ingrid_uart`, `ingrid_clint`, dual-port shared BRAM) and real
+  linked Zig firmware (`bootloader.bin`, `payload.bin`, `uart-payload.bin`),
+  including `uio_pdrv_genirq` level-IRQ / `UIO_IRQ_NONE` fallback semantics, reject
+  recovery, warm restart (`--hold` & `--auto-resume`), and UART TX serial output.
+- **Not verified by simulation (DE10-Nano hardware required):** hard ARM Cortex-A9
+  HPS peripherals, SoCFPGA lightweight bridge / L3 remap / SYSID / LED PIO
+  (`ghrd *`), Linux `fpga_manager` / configfs overlays, real kernel `uio_pdrv_genirq`
+  / GIC SPI 43 / DTB bindings, Quartus QSys interconnect timing closure, and board
+  I/O pins. `SimBackend` explicitly rejects `ghrd *`, `fpga_managers`, and
+  `overlay_endpoint_available` with `BackendError::HardwareRequired` instead of
+  faking SoCFPGA bridge registers.
 
 `toolchain/install-zig.sh` remains the Zig firmware toolchain. Cargo build
 outputs stay under `build/` (`.cargo/config.toml`; the Ninja HPS edge writes
