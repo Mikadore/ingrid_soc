@@ -38,7 +38,7 @@ flowchart TB
 
     subgraph CLKCORE["Core PLL Domain (core_pll)"]
         direction LR
-        CORE["ingrid_spade_core_wrapper<br/>RV64IM + M/U + PMP + ingrid_cache_seam"]
+        CORE["ingrid_spade_core_wrapper<br/>RV64IM + M/U + PMP + ingrid_cache_l1_v0"]
         UART["ingrid_uart<br/>0x20100"]
         CLINT["ingrid_clint<br/>0x20200"]
         CCTRL["ingrid_cache_ctrl<br/>Core 0x20300 · HPS LW 0x9000"]
@@ -71,16 +71,16 @@ continue to the [Ingrid Core Overview](../core-overview/index.md).
 | `INSTR_WIDTH` | 16 / 32 bits | Variable-length RV64C (`Zca`, IALIGN=16) + 32-bit base/M/A/Zbb/Zicsr encodings (separate from `XLEN`) |
 | `ADDR_WIDTH` | 32 bits | External byte-address interface width (separate from `XLEN`) |
 | Implemented ISA | RV64IMAC + `Zbb` + `Zicsr` + `Zicntr` + M/S/U (`satp=Bare`) + 8-entry PMP + `MRET`/`SRET`/`WFI`/`FENCE` | `misa = 0x8000_0000_0014_1105`; single-hart RAM-only `Zaamo`+`Zalrsc` (`amo_allowed`); S-mode `satp=Bare` only (no MMU, `SFENCE.VMA` illegal); `FENCE.I` illegal; see [S-Mode & M-Monitor](../features/s-mode-and-monitor.md) and [CSR & Traps](../core-overview/csr-and-traps.md) |
-| Core Bus | Single 64-bit Avalon-MM master, split in wrapper | Low valid windows (`0x0..0x7FFF`, `0x20000..0x203FF`) → `avm`; DDR (`0x8000_0000..0x83FF_FFFF`) → `ingrid_cache_seam` → 256-bit `avm_ddr`; unmapped 32-bit addresses intercepted locally (`ERR_UNMAPPED`) |
+| Core Bus | Single 64-bit Avalon-MM master, split in wrapper | Low valid windows (`0x0..0x7FFF`, `0x20000..0x203FF`) → `avm`; DDR (`0x8000_0000..0x83FF_FFFF`) → `ingrid_cache_l1_v0` → 256-bit `avm_ddr`; unmapped 32-bit addresses intercepted locally (`ERR_UNMAPPED`) |
 | Shared BRAM | 32 KiB true dual-port `onchip_memory2_0` | Port `s1` on HPS LW bridge (`0xFF22_0000..0xFF22_7FFF`, UIO `ghrd-bram`); port `s2` on core `avm` (`0x0..0x7FFF`); holds Zig bootloader (16 KiB) + handoff/result/IPC v2 (16 KiB), uncached |
-| Main Memory (DDR3) | 64 MiB HPS SDRAM carveout (`f2h_sdram0`) | Core alias `0x8000_0000..0x83FF_FFFF` ↔ HPS physical `0x3000_0000..0x33FF_FFFF` (DT `/reserved-memory` `no-map` + UIO `ingrid-ddr`); accessed via pass-through `ingrid_cache_seam` and hardware-bounded 256-bit `avm_ddr` with Cyclone V `dirty_bank_mask[7:0]` ordering ([DDR3 & Cache Seam](../features/ddr3-and-cache-seam.md)) |
+| Main Memory (DDR3) | 64 MiB HPS SDRAM carveout (`f2h_sdram0`) | Core alias `0x8000_0000..0x83FF_FFFF` ↔ HPS physical `0x3000_0000..0x33FF_FFFF` (DT `/reserved-memory` `no-map` + UIO `ingrid-ddr`); accessed via 16 KiB direct-mapped write-through `ingrid_cache_l1_v0` and hardware-bounded 256-bit `avm_ddr` with Cyclone V `dirty_bank_mask[7:0]` ordering ([DDR3 & L1 Cache](../features/ddr3-and-l1-cache.md)) |
 | Core Clock | 50 MHz default (`core_pll.outclk0`) | Configured in one place via `PlatformMapConfig.core_clock_hz` in `build.py` (drives staged `soc_system.qsys` PLL, CLINT tick rate, and UART baud divisor); `core_pll` and CDC crossings remain in place for easy reconfiguration; reset release controlled by `ingrid_bringup` |
 
 ## Subsystem Ownership Boundaries
 
 | Layer | Location | Language / Tooling | Role |
 |---|---|---|---|
-| **Spade core & core peripherals** | `src/` | Spade (`swim.toml` → `build/spade.sv`) | `ingrid_spade_core`, `ingrid_cache_seam`, `ingrid_uart`, `ingrid_clint`, ALU/mul/div/CSR/PMP/memory units |
+| **Spade core & core peripherals** | `src/` | Spade (`swim.toml` → `build/spade.sv`) | `ingrid_spade_core`, `ingrid_cache_l1_v0`, `ingrid_uart`, `ingrid_clint`, ALU/mul/div/CSR/PMP/memory units |
 | **Reusable & reference RTL** | `rtl/` | SystemVerilog (ordered via `Bender.yml`) | Portable `ingrid_dpram`, Avalon fixtures, AXI/blinky smoke RTL, archived comparisons |
 | **Platform Designer / IP** | `platform/ghrd/` | QSys Tcl + Quartus Prime Lite 25.1std | Reviewed DE10-Nano GHRD system, custom QSys wrappers (`ingrid_spade_core`, `ingrid_bringup`, `ingrid_mailbox`, `ingrid_uart`, `ingrid_clint`, `ingrid_cache_ctrl`), pin/SDC constraints |
 | **Soft-core firmware & kernel** | `sw/`, `kernel/` | Freestanding Zig 0.17.1 (outside Cargo) | Shared `sw/zig/` library, BRAM bootloader (`sw/bootloader/`), DDR3 `-mcmodel=medium` payloads (`sw/payload/`, `sw/uart-payload/`, `sw/umode-payload/`, `sw/uart-rx-probe/`, `sw/ddr-proof/`), standalone RV64IM kernel (`kernel/`), ISA & sign-extension audit (`sw/tools/`) |
@@ -100,7 +100,7 @@ continue to the [Ingrid Core Overview](../core-overview/index.md).
   (`ingrid_restart_qsys_sim`), and the GHRD on-chip RAM IP.
 - **Standalone Verilator ↔ Rust HPS E2E simulation (`ingrid build hps-sim`,
   `ingrid test hps-sim`, `ingrid-hps --sim-socket`):** Compiles the real Spade
-  core + `ingrid_cache_seam`, `ingrid_spade_core_wrapper`, `ingrid_bringup`,
+  core + `ingrid_cache_l1_v0`, `ingrid_spade_core_wrapper`, `ingrid_bringup`,
   `ingrid_mailbox`, `ingrid_uart`, `ingrid_clint`, `ingrid_cache_ctrl`, a
   portable 32 KiB dual-port BRAM, and a 2-clock CDC bridge
   (`sim/verilator/ingrid_fabric_sim_top.sv`) into a standalone C++20 Verilator
@@ -144,8 +144,8 @@ verification contracts are agreed:
 - Virtual memory (`Sv39`/`Sv48`), page-table walker, `SFENCE.VMA`, S/U memory
   isolation, and RISC-V Linux execution on the soft core (S-mode is currently
   `satp=Bare` only; see [S-Mode & M-Monitor](../features/s-mode-and-monitor.md)).
-- Real L1 cache storage (`HAS_CACHE_STORAGE = 1`) behind `src/cache_seam.spade`
-  (currently pass-through; see [DDR3 & Cache Seam](../features/ddr3-and-cache-seam.md))
+- Set-associative / write-back L1 cache (`HAS_WRITEBACK = 1`) beyond `src/cache_l1_v0.spade`
+  (currently 16 KiB direct-mapped write-through; see [DDR3 & L1 Cache](../features/ddr3-and-l1-cache.md))
   and `FENCE.I` (`Zifencei`).
 - Floating-point (`F`, `D`, `C.FLD*`/`C.FSD*`), vector (`V`), `Zabha`, `Zacas`,
   and `Zihpm` (`mhpmcounter3..31`).

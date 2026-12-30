@@ -1,0 +1,419 @@
+{
+  "corners": {
+    "Slow 1100mV 100C Model": {
+      "Fmax Summary": [
+        [
+          "48.02 MHz",
+          "48.02 MHz",
+          "altera_reserved_tck",
+          ""
+        ],
+        [
+          "52.16 MHz",
+          "52.16 MHz",
+          "u0|core_pll|altera_pll_i|general[0].gpll~PLL_OUTPUT_COUNTER|divclk",
+          ""
+        ],
+        [
+          "87.6 MHz",
+          "87.6 MHz",
+          "FPGA_CLK1_50",
+          ""
+        ],
+        [
+          "980.39 MHz",
+          "650.2 MHz",
+          "soc_system:u0|soc_system_hps_0:hps_0|soc_system_hps_0_hps_io:hps_io|soc_system_hps_0_hps_io_border:border|hps_sdram:hps_sdram_inst|hps_sdram_pll:pll|afi_clk_write_clk",
+          "limit due to minimum period restriction (tmin)"
+        ]
+      ],
+      "Setup Summary": [
+        [
+          "u0|core_pll|altera_pll_i|general[0].gpll~PLL_OUTPUT_COUNTER|divclk",
+          "0.827",
+          "0.000"
+        ],
+        [
+          "soc_system:u0|soc_system_hps_0:hps_0|soc_system_hps_0_hps_io:hps_io|soc_system_hps_0_hps_io_border:border|hps_sdram:hps_sdram_inst|hps_sdram_pll:pll|afi_clk_write_clk",
+          "1.574",
+          "0.000"
+        ],
+        [
+          "FPGA_CLK1_50",
+          "8.584",
+          "0.000"
+        ],
+        [
+          "altera_reserved_tck",
+          "9.588",
+          "0.000"
+        ]
+      ],
+      "Hold Summary": [
+        [
+          "soc_system:u0|soc_system_hps_0:hps_0|soc_system_hps_0_hps_io:hps_io|soc_system_hps_0_hps_io_border:border|hps_sdram:hps_sdram_inst|hps_sdram_pll:pll|afi_clk_write_clk",
+          "0.164",
+          "0.000"
+        ],
+        [
+          "FPGA_CLK1_50",
+          "0.269",
+          "0.000"
+        ],
+        [
+          "u0|core_pll|altera_pll_i|general[0].gpll~PLL_OUTPUT_COUNTER|divclk",
+          "0.313",
+          "0.000"
+        ],
+        [
+          "altera_reserved_tck",
+          "0.379",
+          "0.000"
+        ]
+      ],
+      "Recovery Summary": [
+        [
+          "soc_system:u0|soc_system_hps_0:hps_0|soc_system_hps_0_hps_io:hps_io|soc_system_hps_0_hps_io_border:border|hps_sdram:hps_sdram_inst|hps_sdram_pll:pll|afi_clk_write_clk",
+          "3.040",
+          "0.000"
+        ],
+        [
+          "FPGA_CLK1_50",
+          "13.349",
+          "0.000"
+        ],
+        [
+          "u0|core_pll|altera_pll_i|general[0].gpll~PLL_OUTPUT_COUNTER|divclk",
+          "16.145",
+          "0.000"
+        ],
+        [
+          "altera_reserved_tck",
+          "18.227",
+          "0.000"
+        ]
+      ],
+      "Removal Summary": [
+        [
+          "soc_system:u0|soc_system_hps_0:hps_0|soc_system_hps_0_hps_io:hps_io|soc_system_hps_0_hps_io_border:border|hps_sdram:hps_sdram_inst|hps_sdram_pll:pll|afi_clk_write_clk",
+          "0.562",
+          "0.000"
+        ],
+        [
+          "FPGA_CLK1_50",
+          "0.694",
+          "0.000"
+        ],
+        [
+          "altera_reserved_tck",
+          "0.940",
+          "0.000"
+        ],
+        [
+          "u0|core_pll|altera_pll_i|general[0].gpll~PLL_OUTPUT_COUNTER|divclk",
+          "1.131",
+          "0.000"
+        ]
+      ]
+    },
+    "Slow 1100mV -40C Model": {
+      "Fmax Summary": [
+        [
+          "48.64 MHz",
+          "48.64 MHz",
+          "altera_reserved_tck",
+          ""
+        ],
+        [
+          "52.42 MHz",
+          "52.42 MHz",
+          "u0|core_pll|altera_pll_i|general[0].gpll~PLL_OUTPUT_COUNTER|divclk",
+          ""
+        ],
+        [
+          "87.56 MHz",
+          "87.56 MHz",
+          "FPGA_CLK1_50",
+          ""
+        ],
+        [
+          "1007.05 MHz",
+          "650.2 MHz",
+          "soc_system:u0|soc_system_hps_0:hps_0|soc_system_hps_0_hps_io:hps_io|soc_system_hps_0_hps_io_border:border|hps_sdram:hps_sdram_inst|hps_sdram_pll:pll|afi_clk_write_clk",
+          "limit due to minimum period restriction (tmin)"
+        ]
+      ],
+      "Setup Summary": [
+        [
+          "u0|core_pll|altera_pll_i|general[0].gpll~PLL_OUTPUT_COUNTER|divclk",
+          "0.922",
+          "0.000"
+        ],
+        [
+          "soc_system:u0|soc_system_hps_0:hps_0|soc_system_hps_0_hps_io:hps_io|soc_system_hps_0_hps_io_border:border|hps_sdram:hps_sdram_inst|hps_sdram_pll:pll|afi_clk_write_clk",
+          "1.573",
+          "0.000"
+        ],
+        [
+          "FPGA_CLK1_50",
+          "8.579",
+          "0.000"
+        ],
+        [
+          "altera_reserved_tck",
+          "9.721",
+          "0.000"
+        ]
+      ],
+      "Hold Summary": [
+        [
+          "soc_system:u0|soc_system_hps_0:hps_0|soc_system_hps_0_hps_io:hps_io|soc_system_hps_0_hps_io_border:border|hps_sdram:hps_sdram_inst|hps_sdram_pll:pll|afi_clk_write_clk",
+          "0.216",
+          "0.000"
+        ],
+        [
+          "FPGA_CLK1_50",
+          "0.250",
+          "0.000"
+        ],
+        [
+          "u0|core_pll|altera_pll_i|general[0].gpll~PLL_OUTPUT_COUNTER|divclk",
+          "0.265",
+          "0.000"
+        ],
+        [
+          "altera_reserved_tck",
+          "0.412",
+          "0.000"
+        ]
+      ],
+      "Recovery Summary": [
+        [
+          "soc_system:u0|soc_system_hps_0:hps_0|soc_system_hps_0_hps_io:hps_io|soc_system_hps_0_hps_io_border:border|hps_sdram:hps_sdram_inst|hps_sdram_pll:pll|afi_clk_write_clk",
+          "3.130",
+          "0.000"
+        ],
+        [
+          "FPGA_CLK1_50",
+          "13.746",
+          "0.000"
+        ],
+        [
+          "u0|core_pll|altera_pll_i|general[0].gpll~PLL_OUTPUT_COUNTER|divclk",
+          "16.403",
+          "0.000"
+        ],
+        [
+          "altera_reserved_tck",
+          "18.428",
+          "0.000"
+        ]
+      ],
+      "Removal Summary": [
+        [
+          "soc_system:u0|soc_system_hps_0:hps_0|soc_system_hps_0_hps_io:hps_io|soc_system_hps_0_hps_io_border:border|hps_sdram:hps_sdram_inst|hps_sdram_pll:pll|afi_clk_write_clk",
+          "0.590",
+          "0.000"
+        ],
+        [
+          "FPGA_CLK1_50",
+          "0.648",
+          "0.000"
+        ],
+        [
+          "altera_reserved_tck",
+          "0.884",
+          "0.000"
+        ],
+        [
+          "u0|core_pll|altera_pll_i|general[0].gpll~PLL_OUTPUT_COUNTER|divclk",
+          "1.071",
+          "0.000"
+        ]
+      ]
+    },
+    "Fast 1100mV 100C Model": {
+      "Setup Summary": [
+        [
+          "soc_system:u0|soc_system_hps_0:hps_0|soc_system_hps_0_hps_io:hps_io|soc_system_hps_0_hps_io_border:border|hps_sdram:hps_sdram_inst|hps_sdram_pll:pll|afi_clk_write_clk",
+          "2.113",
+          "0.000"
+        ],
+        [
+          "u0|core_pll|altera_pll_i|general[0].gpll~PLL_OUTPUT_COUNTER|divclk",
+          "9.454",
+          "0.000"
+        ],
+        [
+          "altera_reserved_tck",
+          "12.295",
+          "0.000"
+        ],
+        [
+          "FPGA_CLK1_50",
+          "13.925",
+          "0.000"
+        ]
+      ],
+      "Hold Summary": [
+        [
+          "soc_system:u0|soc_system_hps_0:hps_0|soc_system_hps_0_hps_io:hps_io|soc_system_hps_0_hps_io_border:border|hps_sdram:hps_sdram_inst|hps_sdram_pll:pll|afi_clk_write_clk",
+          "0.083",
+          "0.000"
+        ],
+        [
+          "altera_reserved_tck",
+          "0.091",
+          "0.000"
+        ],
+        [
+          "FPGA_CLK1_50",
+          "0.136",
+          "0.000"
+        ],
+        [
+          "u0|core_pll|altera_pll_i|general[0].gpll~PLL_OUTPUT_COUNTER|divclk",
+          "0.178",
+          "0.000"
+        ]
+      ],
+      "Recovery Summary": [
+        [
+          "soc_system:u0|soc_system_hps_0:hps_0|soc_system_hps_0_hps_io:hps_io|soc_system_hps_0_hps_io_border:border|hps_sdram:hps_sdram_inst|hps_sdram_pll:pll|afi_clk_write_clk",
+          "3.731",
+          "0.000"
+        ],
+        [
+          "FPGA_CLK1_50",
+          "15.686",
+          "0.000"
+        ],
+        [
+          "u0|core_pll|altera_pll_i|general[0].gpll~PLL_OUTPUT_COUNTER|divclk",
+          "17.730",
+          "0.000"
+        ],
+        [
+          "altera_reserved_tck",
+          "19.712",
+          "0.000"
+        ]
+      ],
+      "Removal Summary": [
+        [
+          "FPGA_CLK1_50",
+          "0.306",
+          "0.000"
+        ],
+        [
+          "altera_reserved_tck",
+          "0.334",
+          "0.000"
+        ],
+        [
+          "soc_system:u0|soc_system_hps_0:hps_0|soc_system_hps_0_hps_io:hps_io|soc_system_hps_0_hps_io_border:border|hps_sdram:hps_sdram_inst|hps_sdram_pll:pll|afi_clk_write_clk",
+          "0.497",
+          "0.000"
+        ],
+        [
+          "u0|core_pll|altera_pll_i|general[0].gpll~PLL_OUTPUT_COUNTER|divclk",
+          "0.563",
+          "0.000"
+        ]
+      ]
+    },
+    "Fast 1100mV -40C Model": {
+      "Setup Summary": [
+        [
+          "soc_system:u0|soc_system_hps_0:hps_0|soc_system_hps_0_hps_io:hps_io|soc_system_hps_0_hps_io_border:border|hps_sdram:hps_sdram_inst|hps_sdram_pll:pll|afi_clk_write_clk",
+          "2.113",
+          "0.000"
+        ],
+        [
+          "u0|core_pll|altera_pll_i|general[0].gpll~PLL_OUTPUT_COUNTER|divclk",
+          "11.184",
+          "0.000"
+        ],
+        [
+          "altera_reserved_tck",
+          "12.676",
+          "0.000"
+        ],
+        [
+          "FPGA_CLK1_50",
+          "14.788",
+          "0.000"
+        ]
+      ],
+      "Hold Summary": [
+        [
+          "FPGA_CLK1_50",
+          "0.074",
+          "0.000"
+        ],
+        [
+          "soc_system:u0|soc_system_hps_0:hps_0|soc_system_hps_0_hps_io:hps_io|soc_system_hps_0_hps_io_border:border|hps_sdram:hps_sdram_inst|hps_sdram_pll:pll|afi_clk_write_clk",
+          "0.076",
+          "0.000"
+        ],
+        [
+          "altera_reserved_tck",
+          "0.092",
+          "0.000"
+        ],
+        [
+          "u0|core_pll|altera_pll_i|general[0].gpll~PLL_OUTPUT_COUNTER|divclk",
+          "0.155",
+          "0.000"
+        ]
+      ],
+      "Recovery Summary": [
+        [
+          "soc_system:u0|soc_system_hps_0:hps_0|soc_system_hps_0_hps_io:hps_io|soc_system_hps_0_hps_io_border:border|hps_sdram:hps_sdram_inst|hps_sdram_pll:pll|afi_clk_write_clk",
+          "3.843",
+          "0.000"
+        ],
+        [
+          "FPGA_CLK1_50",
+          "16.520",
+          "0.000"
+        ],
+        [
+          "u0|core_pll|altera_pll_i|general[0].gpll~PLL_OUTPUT_COUNTER|divclk",
+          "18.130",
+          "0.000"
+        ],
+        [
+          "altera_reserved_tck",
+          "19.856",
+          "0.000"
+        ]
+      ],
+      "Removal Summary": [
+        [
+          "FPGA_CLK1_50",
+          "0.268",
+          "0.000"
+        ],
+        [
+          "altera_reserved_tck",
+          "0.270",
+          "0.000"
+        ],
+        [
+          "u0|core_pll|altera_pll_i|general[0].gpll~PLL_OUTPUT_COUNTER|divclk",
+          "0.456",
+          "0.000"
+        ],
+        [
+          "soc_system:u0|soc_system_hps_0:hps_0|soc_system_hps_0_hps_io:hps_io|soc_system_hps_0_hps_io_border:border|hps_sdram:hps_sdram_inst|hps_sdram_pll:pll|afi_clk_write_clk",
+          "0.463",
+          "0.000"
+        ]
+      ]
+    }
+  },
+  "fit_summary": "Fitter Status : Successful - Wed Dec 30 20:43:04 2026\nQuartus Prime Version : 25.1std.0 Build 1129 10/21/2025 SC Lite Edition\nRevision Name : DE10_NANO_SoC_GHRD\nTop-level Entity Name : DE10_NANO_SoC_GHRD\nFamily : Cyclone V\nDevice : 5CSEBA6U23I7\nTiming Models : Final\nLogic utilization (in ALMs) : 12,742 / 41,910 ( 30 % )\nTotal registers : 12550\nTotal pins : 174 / 314 ( 55 % )\nTotal virtual pins : 0\nTotal block memory bits : 401,664 / 5,662,720 ( 7 % )\nTotal RAM Blocks : 54 / 553 ( 10 % )\nTotal DSP Blocks : 9 / 112 ( 8 % )\nTotal HSSI RX PCSs : 0\nTotal HSSI PMA RX Deserializers : 0\nTotal HSSI TX PCSs : 0\nTotal HSSI PMA TX Serializers : 0\nTotal PLLs : 1 / 6 ( 17 % )\nTotal DLLs : 1 / 4 ( 25 % )",
+  "map_summary": "Analysis & Synthesis Status : Successful - Wed Dec 30 20:37:24 2026\nQuartus Prime Version : 25.1std.0 Build 1129 10/21/2025 SC Lite Edition\nRevision Name : DE10_NANO_SoC_GHRD\nTop-level Entity Name : DE10_NANO_SoC_GHRD\nFamily : Cyclone V\nLogic utilization (in ALMs) : N/A\nTotal registers : 11429\nTotal pins : 174\nTotal virtual pins : 0\nTotal block memory bits : 401,664\nTotal DSP Blocks : 9\nTotal HSSI RX PCSs : 0\nTotal HSSI PMA RX Deserializers : 0\nTotal HSSI TX PCSs : 0\nTotal HSSI PMA TX Serializers : 0\nTotal PLLs : 1\nTotal DLLs : 1",
+  "asm_checksum": "0x03A48C63"
+}

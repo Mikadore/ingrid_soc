@@ -43,9 +43,11 @@ In scope: first HPS-controlled boot milestone.
    warm core restarts.
 6. Payload and result conventions that make execution observable from HPS.
 
-Out of scope (must stay explicit): real L1 cache storage (`HAS_CACHE_STORAGE=0`
-pass-through seam today; see [DDR3 & Cache Seam](ddr3-and-cache-seam.md)),
-`FENCE.I`, S-mode / virtual memory, DMA / hardware copy engines, SD-card or
+Out of scope (must stay explicit): write-back / set-associative caches
+(`ingrid_cache_l1_v0` is a 16 KiB direct-mapped write-through unified L1 cache
+with `HAS_CACHE_STORAGE = 1`, `HAS_WRITEBACK = 0`; see
+[DDR3 & L1 Cache](ddr3-and-l1-cache.md)),
+`FENCE.I`, virtual memory / MMU, DMA / hardware copy engines, SD-card or
 board programming as a build side effect, and Rust-controlled FPGA programming
 (live board runs configure the FPGA explicitly over JTAG or U-Boot `boot.scr`;
 warm core restart resets only the soft-core subsystem inside an
@@ -415,18 +417,19 @@ disabled.
 
 ### 6.5 Visibility/ordering contract (DDR3 + uncached BRAM, no `FENCE.I`)
 
-- The core does not implement `FENCE.I` (`Zifencei`) and `ingrid_cache_seam` is
-  currently an honest pass-through (`HAS_CACHE_STORAGE = 0`).
+- The core does not implement `FENCE.I` (`Zifencei`); `ingrid_cache_l1_v0` is a
+  16 KiB direct-mapped write-through unified L1 cache (`HAS_CACHE_STORAGE = 1`,
+  `HAS_WRITEBACK = 0`).
 - **HPS → Core staging visibility:** HPS writes the payload into the 64 MiB
   DDR3 carveout (`ingrid-ddr`, `UIO_MEM_PHYS` noncached mapping + `dmb sy`),
   reads it back to verify SDRAM commitment, writes the mailbox staging fields
   and reads them back, and rings the doorbell. Before jumping to `ENTRY_PC`,
-  the bootloader issues `CACHE_CTRL.CMD.INVAL_ALL` so future write-through
-  cache implementations start coherent on every boot.
+  the bootloader issues `CACHE_CTRL.CMD.INVAL_ALL` so `ingrid_cache_l1_v0`
+  clears all valid bits and starts coherent on every boot.
 - **Core → HPS DDR visibility:** Because Cyclone V's SDRAM controller can
   reorder writes across SDRAM banks (`REORDEREN=1`), `ingrid_spade_core_wrapper`
   tracks every DDR write by bank (`dirty_bank_mask[7:0]` on `offset[14:12]`)
-  and automatically runs `seam.drain` + per-dirty-bank 256-bit readbacks before
+  and automatically runs `cache.drain` + per-dirty-bank 256-bit readbacks before
   forwarding any core write to HPS-visible BRAM (`0x0..0x7FFF`) or
   `ingrid_mailbox` (`0x20000..0x200FF`). HPS reading `HANDOFF`, `RESULT`, or
   IPC v2 in BRAM after `HPS_NOTIFY` therefore observes all preceding core DDR
@@ -666,10 +669,10 @@ is not changed until the contract is updated.
   IRQ-less DTBs ([31-hps-uio-irq-and-warm-restart-bringup.md](../history/bringup-log/31-hps-uio-irq-and-warm-restart-bringup.md)).
 - **Repeatable warm core restart (verified in RTL/QSys/Rust/bootloader and on live DE10-Nano hardware):**
   `ingrid_bringup` coordinates the cross-clock quiesce + 5-slave low-bus
-  barrier-read + DDR dirty-bank drain + cache-seam invalidation protocol with
+  barrier-read + DDR dirty-bank drain + L1 cache invalidation protocol with
   `ingrid_spade_core_wrapper`, resetting the core, `ingrid_uart`,
   `ingrid_clint`, `ingrid_mailbox`, and `ingrid_cache_ctrl` (`soft_reset`)
-  while keeping `mm_interconnect_0`, `onchip_memory2_0`, `ingrid_cache_seam`,
+  while keeping `mm_interconnect_0`, `onchip_memory2_0`, `ingrid_cache_l1_v0`,
   and `f2h_sdram0` intact — distinct from FPGA reconfiguration. See
   [Platform Designer Integration, CDC, and SoC Peripherals](../core-overview/platform-wrapper-and-bus.md)
   and [31-hps-uio-irq-and-warm-restart-bringup.md](../history/bringup-log/31-hps-uio-irq-and-warm-restart-bringup.md).

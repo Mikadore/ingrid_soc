@@ -17,12 +17,12 @@ on a live **Terasic DE10-Nano** (`5CSEBA6U23I7`).
 ## 1. Prerequisites & Verified Build Artifacts
 
 Verify all host-built deployment artifacts exist and match the verified 50 MHz
-timing-closed build (Quartus ASM checksum `0x03407E9C`):
+timing-closed `cache-l1-v0` build (Quartus ASM checksum `0x03A48C63`):
 
 | Artifact | Size | SHA-256 | Purpose / Board Path |
 |---|---:|---|---|
-| `build/ghrd/DE10_NANO_SoC_GHRD.rbf` | `2,511,276 B` | `faed6db4466aed441f5ef558a1f19198437fe124997982815872950b78f8e6f0` | Compressed FPGA bitstream (`MSEL=0x0A`, `bitstream_compression=on`) -> `/boot/soc_system.rbf` |
-| `build/ghrd/output_files/DE10_NANO_SoC_GHRD.sof` | `7,463,175 B` | `8c1801e87895a4d5b3fef00281a0e4c3ada22717ca7faebd02da4b0c7553159a` | JTAG FPGA programming file (host-side `quartus_pgm`) |
+| `build/ghrd/DE10_NANO_SoC_GHRD.rbf` | `2,594,160 B` | `bedda900f27b97de93a40f09714441d77e7093077e234767618cab4f9c20166c` | Compressed FPGA bitstream (`MSEL=0x0A`, `bitstream_compression=on`, 16 KiB unified L1) -> `/boot/soc_system.rbf` |
+| `build/ghrd/output_files/DE10_NANO_SoC_GHRD.sof` | `7,463,176 B` | `d06be35e72e5035ebb8defa7993b785659ee3d6e874615ed6d3fa2b417eb86f2` | JTAG FPGA programming file (host-side `quartus_pgm`) |
 | `build/linux/arch/arm/boot/dts/intel/socfpga/socfpga_cyclone5_de10nano.dtb` | `19,684 B` | `b9656573bac083a4068c5c89fa98ca30e9a75e5c1fb78ca2913f790271e874ec` | DTB with `/reserved-memory` `0x3000_0000..0x33FF_FFFF` (`no-map`), UIO `ingrid-ddr`, `ingrid-cache`, `ingrid-mbox` (SPI 43), 32 KiB `ghrd-bram` -> `/boot/socfpga_cyclone5_de10nano.dtb` |
 | `build/image/bootfiles/boot.scr` | `1,195 B` | `16c604c1c1711581135cd912b66541febc2c0e8eb3039fcac2152b13b315eabc` | U-Boot script (`fpga load 0 0x02200000`, `bridge enable 2`, JTAG warm-reboot guard) -> `/boot/boot.scr` |
 | `build/hps/ingrid-hps` | `2,613,140 B` | `1e7a5e9bcebd6db8f62ee5a0f2f2b95ea961c6796ffd4f00cb9203f12f2730fc` | Static ARM Cortex-A9 musl CLI (`armv7-unknown-linux-musleabihf`) -> `/tmp/ingrid-hps` |
@@ -44,35 +44,33 @@ required).
 > [!TIP]
 > **Timing Gate CLOSED (`0.000 ns` TNS across all 4 PVT corners):**
 > Verified from `build/ghrd/output_files/DE10_NANO_SoC_GHRD.sta.rpt` and
-> `DE10_NANO_SoC_GHRD.fit.summary` (Quartus ASM checksum `0x03407E9C`, 0 errors).
-> Worst-case `core_pll.outclk0` (`divclk`) achieves **`53.50 MHz`** with
-> **`+1.308 ns`** setup slack at Slow 1100 mV 100 C.
+> `DE10_NANO_SoC_GHRD.fit.summary` (Quartus ASM checksum `0x03A48C63`, 0 errors;
+> see [34-l1-cache-v0-board-results.md](../history/experiments/34-l1-cache-v0-board-results.md)).
+> Worst-case `core_pll.outclk0` (`divclk`) achieves **`52.16 MHz`** with
+> **`+0.827 ns`** setup slack at Slow 1100 mV 100 C.
 
 ### 4-Corner PVT Timing Closure (`TNS = 0.000` Everywhere)
 
 | Corner | `core_pll.outclk0` (`divclk`, 50.0 MHz / 20.0 ns) | `FPGA_CLK1_50` (50.0 MHz / 20.0 ns) | `hps_sdram` (`afi_clk_write_clk`) | Verdict |
 |---|---|---|---|---|
-| **Slow 1100mV 100C** | Fmax **`53.50 MHz`**, Setup **`+1.308 ns`**, Hold `+0.338 ns`, Rec `+14.034 ns`, Rem `+1.482 ns` | Fmax **`88.94 MHz`**, Setup `+8.757 ns`, Hold `+0.274 ns`, Rec `+14.870 ns`, Rem `+0.697 ns` | Setup `+1.574 ns`, Hold `+0.164 ns`, Rec `+3.040 ns`, Rem `+0.562 ns` | **PASS** |
-| **Slow 1100mV -40C** | Fmax **`53.54 MHz`**, Setup **`+1.323 ns`**, Hold `+0.272 ns`, Rec `+14.412 ns`, Rem `+1.391 ns` | Fmax **`90.96 MHz`**, Setup `+9.006 ns`, Hold `+0.262 ns`, Rec `+15.072 ns`, Rem `+0.643 ns` | Setup `+1.573 ns`, Hold `+0.216 ns`, Rec `+3.130 ns`, Rem `+0.590 ns` | **PASS** |
-| **Fast 1100mV 100C** | Setup **`+9.073 ns`**, Hold **`+0.175 ns`**, Rec `+16.310 ns`, Rem `+0.780 ns` | Setup `+13.424 ns`, Hold `+0.146 ns`, Rec `+16.857 ns`, Rem `+0.300 ns` | Setup `+2.113 ns`, Hold `+0.083 ns`, Rec `+3.731 ns`, Rem `+0.497 ns` | **PASS** |
-| **Fast 1100mV -40C** | Setup **`+10.993 ns`**, Hold **`+0.159 ns`**, Rec `+17.015 ns`, Rem `+0.621 ns` | Setup `+14.474 ns`, Hold `+0.082 ns`, Rec `+17.401 ns`, Rem `+0.255 ns` | Setup `+2.113 ns`, Hold `+0.076 ns`, Rec `+3.843 ns`, Rem `+0.463 ns` | **PASS** |
+| **Slow 1100mV 100C** | Fmax **`52.16 MHz`**, Setup **`+0.827 ns`**, Hold `+0.313 ns`, Rec `+16.145 ns`, Rem `+1.131 ns` | Fmax **`87.60 MHz`**, Setup `+8.584 ns`, Hold `+0.269 ns`, Rec `+13.349 ns`, Rem `+0.694 ns` | Setup `+1.574 ns`, Hold `+0.164 ns`, Rec `+3.040 ns`, Rem `+0.562 ns` | **PASS** |
+| **Slow 1100mV -40C** | Fmax **`52.42 MHz`**, Setup **`+0.922 ns`**, Hold `+0.265 ns`, Rec `+16.403 ns`, Rem `+1.071 ns` | Fmax **`87.56 MHz`**, Setup `+8.579 ns`, Hold `+0.250 ns`, Rec `+13.746 ns`, Rem `+0.648 ns` | Setup `+1.573 ns`, Hold `+0.216 ns`, Rec `+3.130 ns`, Rem `+0.590 ns` | **PASS** |
+| **Fast 1100mV 100C** | Setup **`+9.454 ns`**, Hold **`+0.178 ns`**, Rec `+17.730 ns`, Rem `+0.563 ns` | Setup `+13.925 ns`, Hold `+0.136 ns`, Rec `+15.686 ns`, Rem `+0.306 ns` | Setup `+2.113 ns`, Hold `+0.083 ns`, Rec `+3.731 ns`, Rem `+0.497 ns` | **PASS** |
+| **Fast 1100mV -40C** | Setup **`+11.184 ns`**, Hold **`+0.155 ns`**, Rec `+18.130 ns`, Rem `+0.456 ns` | Setup `+14.788 ns`, Hold `+0.074 ns`, Rec `+16.520 ns`, Rem `+0.268 ns` | Setup `+2.113 ns`, Hold `+0.076 ns`, Rec `+3.843 ns`, Rem `+0.463 ns` | **PASS** |
 
-### Slow 100C Critical & Subsystem Margins
+### Slow 100C Critical & L1 Cache Margins
 
-- **Worst `divclk` path**: `core|state[2]~DUPLICATE -> core|regfile_0|regs[261]` (`+1.308 ns`, data delay `18.101 ns`, `13` logic levels)
-- **`ingrid_cache_seam`**: `+7.403 ns` (from) / `+8.022 ns` (to)
-- **`ingrid_cache_ctrl`**: `+9.954 ns` (from) / `+5.828 ns` (to)
-- **`ingrid_clint` (`mtime_reg`)**: `+4.722 ns`
-- **`mm_interconnect_0`**: `+8.135 ns`
-- **CDC (`divclk <-> FPGA_CLK1_50`)**: Setup `+10.481 ns` (`drain_stage_gray`) & `+18.739 ns` (`hps_cmd_bits_h`), Hold `+95.184 ns` / `+103.179 ns`
+- **Worst `divclk` setup (Slow 100 C)**: `u_ingrid_spade_core|state[4]~DUPLICATE -> pmp_access_allowed_precomp -> regfile_0|regs[1976]` (`+0.827 ns`, data delay `18.607 ns`)
+- **L1 cache (`ingrid_cache_l1_v0`) Slow 100 C setup**: **`+6.744 ns`** (from: `req_index[1]~DUPLICATE -> saved_rdata[44]`, `13.036 ns`) / **`+6.025 ns`** (to: `ingrid_spade_memory_0|pending[101] -> req_wdata[26]`, `13.433 ns`)
+- **Worst `divclk` hold (Fast -40 C)**: `hps_0|f2sdram~FF_1785 -> simple_dual_port_ram_1|ram_block1a5~porta_datain_reg2` (`+0.155 ns`, data delay `0.623 ns`)
 
 ### Cyclone V (`5CSEBA6U23I7`) Resource Utilization
 
 | Resource | Used / Available | Utilization | Notes |
 |---|---:|---:|---|
-| **ALMs** | `12,104 / 41,910` | `29%` | `ingrid_spade_core` `8,146.2` (incl. `pmp_access_allowed_precomp_0` `1,515.1`), `wrapper` `465.0`, `ingrid_mailbox` `379.9`, `ingrid_cache_ctrl` `179.6`, `ingrid_uart` `173.3`, `ingrid_clint` `131.7`, `ingrid_bringup` `123.9`, `ingrid_cache_seam` `123.5` |
-| **Registers** | `11,985` | — | Includes `TrapEntry`, `CsrCommit`, registered `pc_plus_2_r`, and pre-registered PMP masks |
-| **Block Memory / M10Ks** | `264,448 / 5,662,720 bits` (`37 / 553 M10Ks`) | `5%` (`7%`) | **97 M10K blocks freed** compared to the `134 M10K` (`24%`) 128 KiB BRAM baseline (`9a0de72`) |
+| **ALMs** | `12,742 / 41,910` | `30%` | `ingrid_spade_core` `8,085.8`, `wrapper` self `465.6`, `ingrid_cache_l1_v0` `801.5`, `ingrid_mailbox` `375.9`, `ingrid_cache_ctrl` `184.6`, `ingrid_uart` `172.2`, `ingrid_clint` `128.4`, `ingrid_bringup` `125.5` |
+| **Registers** | `12,550` | — | Includes `681` dedicated L1 cache registers (`512`-bit valid mask + request/output FFs), `TrapEntry`, `CsrCommit`, registered `pc_plus_2_r`, and pre-registered PMP masks |
+| **Block Memory / M10Ks** | `401,664 / 5,662,720 bits` (`54 / 553 M10Ks`) | `7%` (`10%`) | `32` M10Ks shared BRAM + `17` M10Ks L1 cache (`1` tag RAM + `4×4` data lane RAMs, all `ALTSYNCRAM` Simple Dual Port) + `5` M10Ks HPS/GHRD (`499` free) |
 | **DSP Blocks** | `9 / 112` | `8%` | RV64M multiplier |
 | **PLLs** | `1 / 6` | `17%` | `core_pll` (`50.0 MHz` single-source clock) |
 
@@ -197,7 +195,8 @@ ssh de10nano '
 - `ingrid-hps ghrd status`: `fpgaportrst = 0x1ff`, `brgmodrst = 0x5`
   (`lwh2f` released, `h2f`/`f2h` held in reset per `bridge enable 2`)
 - `ingrid-hps cache status`: `ID = 0x494e475243414348` (`INGRCACH`),
-  `CAPS = 0x1a000000050e0001` (`HAS_CACHE_STORAGE = 0`, `DDR_WINDOW_LOG2 = 26`),
+  `CAPS = 0x1a010010050f0001` (`HAS_CACHE_STORAGE = 1`, `SIZE_KIB = 16`,
+  `WAYS = 1`, `DDR_WINDOW_LOG2 = 26`),
   `has_errors = false`
 
 ---
@@ -231,7 +230,7 @@ ssh de10nano '
 - **PASS:**
   - `BRAM 0x4040` (`MAGIC`) == `0x494e475249444f4b` (`INGRIDOK`)
   - `BRAM 0x4048` (`COUNTER`) advances monotonically across consecutive reads
-  - `BRAM 0x4050` (`low_pc`) in `0x8000_0000..0x8000_1fff`, `0x4058` (`high_pc`) == `0x8002_2000`, `0x4060` (`live_sp`) in `0x8002_b000..0x8002_d000`, `0x4070` (`span_bytes`) > `131072`, `0x4078` (`cache_caps`) == `0x1a000000050e0001`
+  - `BRAM 0x4050` (`low_pc`) in `0x8000_0000..0x8000_1fff`, `0x4058` (`high_pc`) == `0x8002_2000`, `0x4060` (`live_sp`) in `0x8002_b000..0x8002_d000`, `0x4070` (`span_bytes`) > `131072`, `0x4078` (`cache_caps`) == `0x1a010010050f0001`
   - Fabric UART (`PIN_AG13`, 115200 8N1) outputs `DDR_PROOF PASS`
   - `ingrid-hps cache status` reports `ERR_UNMAPPED = 0`, `ERR_PROTOCOL = 0`, `MAINT_EPOCH >= 1`
 - **FAIL (`BRAM 0x4040 == 0x5252454452474e49`, `"INGRDERR"`):**
@@ -293,7 +292,7 @@ Linux HPS without JTAG programming or board power-cycling.
 | `ingrid_mailbox` (`mbox_soft_rst`) | **Reset** | Clears pending doorbells, `overrun`, `ack_error`, `core_status`, `doorbell_count`, `hps_notify`, IRQ, and 3-FF IRQ sync pipe |
 | BRAM control headers (`0x4000`, `0x4040`, `0x4800`, `0x5000`) | **Cleared by bootloader** | `bootloader.zig::bootMain` zeroes `HANDOFF`, `RESULT`, `m2s_events.hdr_magic`, and `IPC_BASE` (`0x5000` `"INGRIPC1"`) before asserting `CORE_READY` |
 | BRAM bootloader (`0x0000..0x3FFF`) | **Preserved** | Resident image survives warm reset; `.bss` is zeroed by `_start` |
-| **Hard HPS DDR3 controller, `f2h_sdram0`, `ingrid_cache_seam`** | **Untouched (NOT reset)** | Linux and SSH stay continuously responsive; no F2SDRAM recovery needed after clean drain |
+| **Hard HPS DDR3 controller, `f2h_sdram0`, `ingrid_cache_l1_v0`** | **Untouched (NOT reset)** | Linux and SSH stay continuously responsive; no F2SDRAM recovery needed after clean drain |
 | **64 MiB DDR3 carveout (`0x3000_0000..0x33FF_FFFF`)** | **Preserved** | Staged reboot overwrites *only* `[base, base + len)` while `CORE_HELD=1`; `--no-stage` reboot performs **zero DDR writes** |
 
 ### Repeatable Staged & In-Place (`--no-stage`) Reboot Checks
@@ -361,8 +360,8 @@ bounds every warm reset and latches the exact 4-bit `FAULT_STAGE`
 | `1` | `QUIESCE_CMD` | Waiting for an active low-bus or DDR Avalon-MM command to be accepted |
 | `2` | `WAIT_CORE_RD` | Waiting for an in-flight core read response |
 | `3`..`7` | `BARRIER_BRAM` / `MBOX` / `UART` / `CLINT` / `CACHE_CTRL` | Low-bus readback barrier on `0x0000`, `0x20000`, `0x20108`, `0x20200`, or `0x20300` |
-| `8` | `DRAIN_DDR` | `ingrid_cache_seam` drain and per-dirty-bank `avm_ddr` readback barriers |
-| `9` | `INVAL_CACHE` | `ingrid_cache_seam` cache invalidation handshake |
+| `8` | `DRAIN_DDR` | `ingrid_cache_l1_v0` drain and per-dirty-bank `avm_ddr` readback barriers |
+| `9` | `INVAL_CACHE` | `ingrid_cache_l1_v0` cache invalidation handshake |
 | `10` | `HOLD_RESET` | Holding core in reset / closing reset handshake |
 
 | Observed `core status` State | Meaning | Operator Recovery Action |

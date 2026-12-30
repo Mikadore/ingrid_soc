@@ -120,7 +120,7 @@ is dated — any modern kernel works with the options above.
   exposes `ingrid_cache_ctrl` at lightweight offset `0x9000` (HPS physical
   `0xFF20_9000`, 4 KiB page, no interrupt) as `uio_pdrv_genirq` node
   `ingrid-cache` (register map in [Cache Control IP](../platform-designer/cache-ctrl-ip.md)
-  and [DDR3 & Cache Seam](../../features/ddr3-and-cache-seam.md)).
+  and [DDR3 & L1 Cache](../../features/ddr3-and-l1-cache.md)).
 - **Shared 64 MiB DDR3 main memory (`ingrid-ddr`) & F2SDRAM bridge:**
   `image/kernel-de10-nano-ddr-cache.patch` carves out HPS physical
   `0x3000_0000–0x33FF_FFFF` (64 MiB at the start of ARMv7 HighMem, preserving
@@ -285,7 +285,7 @@ Unix domain socket connection to `build/sim/verilator-hps/ingrid_fabric_sim`).
 Passing `--sim-socket PATH` (or setting `INGRID_SIM_SOCKET=PATH`) runs the real
 `ingrid-hps` CLI commands (`core`, `bram`, `mbox`, `boot`, `uio`) directly
 against the Verilator fabric simulator carrying the Spade core,
-`ingrid_cache_seam`, `ingrid_bringup`, `ingrid_mailbox`, `ingrid_uart`,
+`ingrid_cache_l1_v0`, `ingrid_bringup`, `ingrid_mailbox`, `ingrid_uart`,
 `ingrid_clint`, `ingrid_cache_ctrl`, a portable 32 KiB dual-port BRAM, a
 shared 64 MiB behavioral DDR3 model (with configurable latency/wait states),
 and a `uio_pdrv_genirq`-style level IRQ model.

@@ -6,7 +6,7 @@
 > 4096-word linked Zig bootloader HEX at LW `0x20000..0x27FFF` / HPS
 > `0xFF22_0000..0xFF22_7FFF`), the `core_pll` RV64IM `ingrid_spade_core`
 > (50 MHz default, staged from `PlatformMapConfig.core_clock_hz` in `build.py`)
-> with its embedded Spade `ingrid_cache_seam` and direct 256-bit `avm_ddr`
+> with its embedded Spade `ingrid_cache_l1_v0` (16 KiB unified L1) and direct 256-bit `avm_ddr`
 > master wired 1:1 to `hps_0.f2h_sdram0_data` on `core_pll` (replacing the
 > unused `f2sdram_only_master`, giving core `0x8000_0000..0x83FF_FFFF` ↔ HPS
 > physical `0x3000_0000..0x33FF_FFFF`, 64 MiB), the 64-byte `ingrid_bringup`
@@ -21,12 +21,12 @@
 > Synchronous soft-reset conduits (`mbox_soft_rst`, `uart_soft_rst`,
 > `clint_soft_rst`, `cache_ctrl_soft_rst`) allow repeatable HPS-requested warm
 > core restart (with 5 low-bus barriers + DDR bank-reordering drain +
-> cache-seam invalidation) without resetting `mm_interconnect_0`,
+> L1 cache invalidation) without resetting `mm_interconnect_0`,
 > `onchip_memory2_0`, or `f2h_sdram0`. `ghrd-rbf` emits a compressed `.rbf`
 > (`-o bitstream_compression=on`) matching DE10-Nano `MSEL=0x0A`. Mailbox and
 > UART external interrupts feed the core's 2-bit `irq_external` vector
 > (mailbox via the single `clk_0`→`core_pll` `altera_irq_clock_crosser`). See
-> [DDR3 Main Memory & Cache Seam](../../features/ddr3-and-cache-seam.md),
+> [DDR3 Main Memory & Unified L1 Cache](../../features/ddr3-and-l1-cache.md),
 > [HPS Boot Handoff](../../features/hps-boot-handoff.md),
 > [Fabric UART](../../features/fabric-uart.md),
 > [CLINT](../../features/clint.md),

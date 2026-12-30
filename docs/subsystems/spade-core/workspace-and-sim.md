@@ -5,11 +5,11 @@ RV64IM M/U-mode core connecting fetch, decoder, register file, registered ALU,
 RV64M multiplier/divider (`src/multiplier.spade`, `src/divider.spade`),
 machine/PMP CSR block (`src/csr.spade`, `src/pmp.spade`), and the Avalon memory
 adapter (`src/memory_unit.spade`), alongside core-domain peripherals
-`src/uart.spade`, `src/clint.spade`, and the DDR3 cache seam
-`src/cache_seam.spade`. The shared Avalon-MM signal bundles and helpers for
+`src/uart.spade`, `src/clint.spade`, and the 16 KiB DDR3 unified L1 cache
+`src/cache_l1_v0.spade`. The shared Avalon-MM signal bundles and helpers for
 Ingrid's current single-beat, byte-enabled, explicit-`readdatavalid`,
 `waitrequestAllowance = 0` traffic subset live in `src/avalon_mm.spade`; the
-memory adapter, core, UART, CLINT, cache seam, and adapter test top all use it
+memory adapter, core, UART, CLINT, L1 cache, and adapter test top all use it
 without changing their exported flat HDL ports. It implements the unprivileged
 RV64I base integer set, all 13 RV64M multiply/divide instructions
 ([RV64M](rv64m-extension.md)), genuine `WFI`
@@ -19,8 +19,9 @@ privilege modes with 8-entry PMP (`pmpcfg0`/`pmpaddr0..7`), and 23 M-mode CSRs
 `csr[11:10] == 2'b11` read-only write-trap enforcement, plus PMP CSRs), the six
 Zicsr operations, `MRET`, the documented synchronous trap causes, and the three
 level-sensitive interrupt inputs (`irq_external`, `irq_software`, `irq_timer`).
-It does not implement S-mode, delegation, virtual memory, caches (pass-through
-seam only), Linux, A/F/D/C extensions, or `FENCE.I`. After reset the core
+It does not implement virtual memory / MMU, F/D extensions, Linux, or `FENCE.I`
+(DDR3 is backed by the 16 KiB direct-mapped write-through `ingrid_cache_l1_v0`;
+see [DDR3 & L1 Cache](../../features/ddr3-and-l1-cache.md)). After reset the core
 begins in M-mode fetching at byte address zero. For a visual guided walkthrough
 of the core and its modules, see
 [Ingrid Core Overview](../../core-overview/index.md).
@@ -127,7 +128,7 @@ remain separate endpoint/interconnect contracts.
 ### GHRD integration
 
 The DE10-Nano GHRD baseline instantiates the shell and its embedded Spade
-cache seam (`src/cache_seam.spade`, `ingrid_cache_seam`) through a Platform
+unified L1 cache (`src/cache_l1_v0.spade`, `ingrid_cache_l1_v0`) through a Platform
 Designer wrapper (`platform/ghrd/ip/ingrid_spade_core/`). The component
 metadata exposes `clk`, active-high `reset`, the `avm` 64-bit low-bus Avalon-MM
 master, the `avm_ddr` 256-bit WORDS DDR3 Avalon-MM master, the `status` conduit
@@ -150,11 +151,11 @@ saved system:
 - `avm_ddr` connects directly 1:1 to `hps_0.f2h_sdram0_data` (256-bit WORDS,
   `f2h_sdram0_clock = core_pll.outclk0`, `avm_ddr_burstcount = 1`), mapping
   core `0x8000_0000..0x83FF_FFFF` to HPS physical `0x3000_0000..0x33FF_FFFF`
-  (64 MiB) via `{6'b001100, seam_ddr_address[25:5]}`.
+  (64 MiB) via `{6'b001100, cache_ddr_address[25:5]}`.
 - Any other 32-bit address is intercepted locally inside the wrapper before
   reaching either bus (`ERR_UNMAPPED`, reads return `0`, writes ignored).
 
-The shell, `ingrid_cache_seam`, UART, CLINT, and `ingrid_cache_ctrl.s0` run on
+The shell, `ingrid_cache_l1_v0`, UART, CLINT, and `ingrid_cache_ctrl.s0` run on
 `core_pll.outclk0` (50 MHz default from `PlatformMapConfig.core_clock_hz` in
 `build.py`), while the mailbox, shared BRAM, and `ingrid_cache_ctrl.s1` run on
 50 MHz `clk_0`; Platform Designer generates handshake Avalon clock crossings
@@ -163,7 +164,7 @@ for the core's command and response paths to BRAM and mailbox, and a single
 `ingrid_mailbox.irq_hps` connects directly to `hps_0.f2h_irq0[3]` (GIC SPI
 `43`, active-high level `4`). Firmware identifies external IRQ sources from the
 mailbox and UART registers and services all pending sources; see
-[DDR3 Main Memory & Cache Seam](../../features/ddr3-and-cache-seam.md),
+[DDR3 Main Memory & Unified L1 Cache](../../features/ddr3-and-l1-cache.md),
 [docs/23-uart.md](../../features/fabric-uart.md), and
 [Platform Wrapper and Bus](../../core-overview/platform-wrapper-and-bus.md).
 
@@ -214,7 +215,7 @@ simulation/toolchain compatibility update has not been re-run on the board.
   (`sim/test/test_ghrd_clock_crosser_reset.py`) proved that resetting only one
   side corrupts toggle parity (re-presenting a pending token or injecting a
   phantom zero token). For repeatable **HPS-requested warm core restart**,
-  `mm_interconnect_0`, `onchip_memory2_0`, `ingrid_cache_seam`, and
+  `mm_interconnect_0`, `onchip_memory2_0`, `ingrid_cache_l1_v0`, and
   `f2h_sdram0` are therefore **never** soft-reset. Instead, `ingrid_bringup`
   drives a synchronized quiesce handshake: the wrapper stops forwarding new
   core commands while preserving Avalon command stability (`waitrequest`),
@@ -222,14 +223,14 @@ simulation/toolchain compatibility update has not been re-run on the board.
   side-effect-free low-bus barrier reads** (`BRAM 0x0`, `MBOX ID 0x20000`,
   `UART STATUS 0x20108`, `CLINT MSIP 0x20200`, `CACHE_CTRL ID 0x20300`) to
   guarantee all prior posted writes have committed across the clock crossings,
-  drains any dirty DDR3 banks via `dirty_bank_mask[7:0]` + `seam.drain`, and
-  runs `seam.inval` before synchronously resetting the core, `ingrid_uart`,
+  drains any dirty DDR3 banks via `dirty_bank_mask[7:0]` + `cache.drain`, and
+  runs `cache.inval` before synchronously resetting the core, `ingrid_uart`,
   `ingrid_clint`, `ingrid_mailbox`, and `ingrid_cache_ctrl` (`soft_reset`).
   Only after reset completes does `ingrid_bringup` either park the core in
   reset (`AUTO_RESUME=0`) or release it to restart from PC `0x0000`
   (`AUTO_RESUME=1`). See
   [Platform Wrapper and Bus](../../core-overview/platform-wrapper-and-bus.md)
-  and [DDR3 Main Memory & Cache Seam](../../features/ddr3-and-cache-seam.md)
+  and [DDR3 Main Memory & Unified L1 Cache](../../features/ddr3-and-l1-cache.md)
   for the full FSM, watchdog, and timeout-recovery contract. (Live DE10-Nano
   hardware verification of repeatable warm core restart — distinct from JTAG
   FPGA reconfiguration — is recorded in
@@ -284,7 +285,7 @@ src/regfile.spade     generic synchronous-write, triple-read register file
                       (third port is the debug observation interface)
 src/decode.spade      RV64 decoder (reference-backed Cocotb suite)
 src/memory_unit.spade Avalon-MM adapter (fetch/data serialization)
-src/cache_seam.spade  64b<->256b DDR3 pass-through / future Spade cache seam
+src/cache_l1_v0.spade 16 KiB direct-mapped write-through unified L1 DDR3 cache
 src/uart.spade        core-domain Avalon-MM UART
 src/clint.spade       core-domain Avalon-MM CLINT (MSIP, MTIME, MTIMECMP)
 src/common.spade      shared bit/endianness/addressing helpers

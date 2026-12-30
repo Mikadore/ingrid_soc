@@ -1,29 +1,31 @@
-# DDR3 Main Memory & Spade Cache Seam Developer Guide
+# DDR3 Main Memory & Unified L1 Cache (`ingrid_cache_l1_v0`)
 
-**Sources:** `src/cache_seam.spade`, `platform/ghrd/ip/ingrid_spade_core/ingrid_spade_core_wrapper.sv`, `platform/ghrd/ip/ingrid_cache_ctrl/ingrid_cache_ctrl.sv`, `sim/test/test_spade_cache_seam.py`, `build.py`
+**Sources:** `src/cache_l1_v0.spade`, `platform/ghrd/ip/ingrid_spade_core/ingrid_spade_core_wrapper.sv`, `platform/ghrd/ip/ingrid_cache_ctrl/ingrid_cache_ctrl.sv`, `sim/test/test_spade_cache_l1_v0.py`, `build.py`
 
 This guide documents Ingrid's **64 MiB DDR3 main-memory path** and the
-**platform-agnostic Spade cache seam (`ingrid_cache_seam`)** designed so a
-future unified L1 cache can be dropped into `src/cache_seam.spade` without
-changing the RV64IM core, platform wrapper address translation, QSys wiring,
-Cyclone V SDRAM bank ordering, or HPS/core maintenance registers.
+**platform-agnostic Spade unified L1 cache (`ingrid_cache_l1_v0`)** sitting
+behind the stable core/DDR boundary so cache microarchitecture upgrades never
+require changes to the RV64IM core, platform wrapper address translation, QSys
+wiring, Cyclone V SDRAM bank ordering, or HPS/core maintenance registers.
 
 > [!NOTE]
-> **Current implementation status:** `src/cache_seam.spade` is an **honest
-> pass-through + 64-bit ↔ 256-bit little-endian lane adapter** with **zero
-> cache storage, zero tag array, and zero hidden posted write buffer**.
-> `ingrid_cache_ctrl.CAPS` explicitly reports `HAS_CACHE_STORAGE = 0`,
-> `SIZE_KIB = 0`, `WAYS = 0`, and `HAS_WRITEBACK = 0` (`0x1A00_0000_050E_0001`).
-> This document defines the interface contract and verification workflow for
-> building a real cache behind the seam — it intentionally does not include a
-> cache implementation.
+> **Current implementation (`ingrid_cache_l1_v0`):** `src/cache_l1_v0.spade`
+> implements a **16 KiB direct-mapped, write-through, no-write-allocate unified
+> L1 cache** (`512 sets × 32-byte lines`) using portable Spade simple dual-port
+> BRAMs (`std::mem::simple_dual_port_ram` → 17 Cyclone V M10Ks: 1× `512×12` tag
+> RAM + 4× `512×64` data lane RAMs) and a 512-bit valid FF bitmask for 1-cycle
+> reset/invalidation, with **zero posted write buffer**.
+> `ingrid_cache_ctrl.CAPS` explicitly reports `HAS_CACHE_STORAGE = 1`,
+> `UNIFIED_I_D = 1`, `HAS_DRAIN = 1`, `HAS_INVAL_ALL = 1`, `HAS_WRITEBACK = 0`,
+> `LINE_LOG2 = 5` (32 B), `SIZE_KIB = 16`, `WAYS = 1`, and
+> `DDR_WINDOW_LOG2 = 26` (`0x1A01_0010_050F_0001`).
 
 ---
 
 ## 1. Split Memory Architecture & Path to DDR3
 
-Ingrid separates **uncached shared BRAM** (32 KiB) from **DDR3 main memory**
-(64 MiB carved out of Cyclone V HPS SDRAM):
+Ingrid separates **uncached shared BRAM** (32 KiB) from **cached DDR3 main
+memory** (64 MiB carved out of Cyclone V HPS SDRAM):
 
 ```mermaid
 flowchart LR
@@ -31,7 +33,7 @@ flowchart LR
     SPLIT["ingrid_spade_core_wrapper<br/>Address Router & Isolation"]
     LOW["avm (64-bit)<br/>mm_interconnect_0<br/>BRAM 0x0..0x7FFF · MMIO 0x20000..0x203FF"]
     TRAP["Local Unmapped Sink<br/>read=0 · write drop · ERR_UNMAPPED"]
-    SEAM["ingrid_cache_seam (Spade)<br/>64b <-> 256b · 26b DDR offset"]
+    L1["ingrid_cache_l1_v0 (Spade)<br/>16 KiB DM WT/NWA · 64b <-> 256b"]
     ORDER["Wrapper DDR Master<br/>{6'b001100, addr[25:5]} · burst=1<br/>dirty_bank_mask[7:0] drain"]
     SDRAM["hps_0.f2h_sdram0_data<br/>256-bit WORDS · core_pll<br/>Phys 0x3000_0000..0x33FF_FFFF"]
     CTRL["ingrid_cache_ctrl<br/>Core 0x20300 · HPS LW 0x9000"]
@@ -39,21 +41,22 @@ flowchart LR
     CORE --> SPLIT
     SPLIT -->|"0x0000_0000..0x0000_7FFF<br/>0x0002_0000..0x0002_03FF"| LOW
     SPLIT -->|"other 32-bit addr"| TRAP
-    SPLIT -->|"0x8000_0000..0x83FF_FFFF"| SEAM
-    SEAM --> ORDER
+    SPLIT -->|"0x8000_0000..0x83FF_FFFF"| L1
+    L1 --> ORDER
     ORDER --> SDRAM
     CTRL <-->|"maint conduit (clk_core)"| ORDER
-    SEAM -. "drain_req/ack · inval_req/ack<br/>busy · err_protocol" .- ORDER
+    L1 -. "drain_req/ack · inval_req/ack<br/>busy · err_protocol" .- ORDER
 ```
 
 - **Shared BRAM (`0x0000_0000..0x0000_7FFF`, 32 KiB):** Resident bootloader
-  (`0x0000..0x3FFF`), handoff/result records (`0x4000..0x407F`), and
-  bidirectional IPC v2 rings (`0x5000..0x7FFF`). Stays **uncached** and bypasses
-  `ingrid_cache_seam` completely.
+  (`0x0000..0x3FFF`), handoff/result records (`0x4000..0x407F`), `m2s_events`
+  (`0x4800..0x4FFF`), and bidirectional IPC v2 rings (`0x5000..0x7FFF`). Stays
+  **uncached** and bypasses `ingrid_cache_l1_v0` completely.
 - **DDR3 main memory (core `0x8000_0000..0x83FF_FFFF` ↔ HPS physical
   `0x3000_0000..0x33FF_FFFF`, 64 MiB):** Carries staged payloads, the Zig
-  RV64IM kernel image, ~63.9 MiB kernel heap, stack guard, and stack.
-  All DDR accesses pass through `ingrid_cache_seam`.
+  RV64IMAC+`Zbb` S-mode kernel image, ~63.9 MiB kernel heap, stack guard, and
+  stack. All DDR instruction fetches and data accesses pass through
+  `ingrid_cache_l1_v0`.
 - **Out-of-window isolation:**
   - Physical addresses with nonzero upper 32 bits (`addr >> 32 != 0`) trap
     inside `src/main.spade` before reaching `avm`.
@@ -66,13 +69,13 @@ flowchart LR
 
 ---
 
-## 2. Exact `ingrid_cache_seam` Entity Contract (`src/cache_seam.spade`)
+## 2. Exact `ingrid_cache_l1_v0` Entity Contract (`src/cache_l1_v0.spade`)
 
 The entity is exported with `#[no_mangle(all)]` in the `core_pll` clock domain:
 
 ```spade
 #[no_mangle(all)]
-entity ingrid_cache_seam(
+entity ingrid_cache_l1_v0(
     clk: clock,
     rst: bool,
     // Core-facing Avalon-MM slave (64-bit, 26-bit byte offset in 64 MiB DDR).
@@ -103,58 +106,69 @@ entity ingrid_cache_seam(
 )
 ```
 
+### Geometry & Storage Organization
+
+| Property | Value | Details |
+|---|---|---|
+| Total capacity | **16 KiB** | Unified instruction + data cache covering core DDR `0x8000_0000..0x83FF_FFFF` |
+| Geometry | **Direct-mapped** (`WAYS = 1`), **512 sets**, **32-byte lines** | Matches the 256-bit `hps_0.f2h_sdram0_data` single-beat width 1:1 |
+| Address split (`core_address[25:0]`) | `[25:14]` 12-bit tag \| `[13:5]` 9-bit set index \| `[4:3]` 64-bit lane \| `[2:0]` ignored | Sub-64-bit lane selection comes from `core_byteenable[7:0]` |
+| Write policy | **Synchronous write-through, no-write-allocate** | Write hits byte-merge into the matching lane RAM during `Lookup` and then write through to DDR; write misses bypass cache allocation. Zero posted write buffer (`core_waitrequest` only drops in `WriteAck` after DDR accepts) |
+| Data & Tag storage | `4 × [uint<64>; 512]` lane RAMs + `1 × [uint<12>; 512]` tag RAM | Portable `std::mem::simple_dual_port_ram` (1-cycle synchronous read, no byte enables → clean Cyclone V M10K `altsyncram` inference: `17` M10Ks total) |
+| Valid tracking | `512`-bit FF bitmask (`valid: uint<512>`) | Hard `rst` and `InvalAck` clear all 512 sets in **1 cycle** with zero DDR traffic |
+
 ### Signal Specification
 
 | Group | Signal | Dir | Width | Contract |
 |---|---|---|---:|---|
 | Clock / Reset | `clk` | In | 1 | `core_pll.outclk0` (50 MHz default via `build.py`). |
 | Clock / Reset | `rst` | In | 1 | Synchronous active-high **hard** reset only (`core_reset_controller.reset_out`). **Never** pulsed during warm core restart so in-flight DDR transactions cannot violate Avalon-MM stability. |
-| Core Slave (`AvalonSlaveMM<64, 26>`) | `core_address` | In | 26 | Byte offset inside 64 MiB DDR (`0x000_0000..0x3FF_FFFF`). `[25:5]` = 32-byte line index; `[4:3]` = little-endian 64-bit lane (`0..3`); `[2:0]` ignored (sub-word bytes come from `core_byteenable`). |
+| Core Slave (`AvalonSlaveMM<64, 26>`) | `core_address` | In | 26 | Byte offset inside 64 MiB DDR (`0x000_0000..0x3FF_FFFF`). `[25:14]` = tag; `[13:5]` = set index; `[4:3]` = little-endian 64-bit lane (`0..3`); `[2:0]` ignored. |
 | Core Slave | `core_read`, `core_write` | In | 1 | Single-beat read/write command (`waitrequestAllowance = 0`). Simultaneous `core_read && core_write` is illegal: rejected locally, no DDR op issued, pulses `err_protocol`. |
-| Core Slave | `core_writedata`, `core_byteenable` | In | 64 / 8 | Little-endian 64-bit payload and byte enables. A write with `core_byteenable == 0` completes locally with zero DDR write. |
+| Core Slave | `core_writedata`, `core_byteenable` | In | 64 / 8 | Little-endian 64-bit payload and byte enables. A write with `core_byteenable == 0` completes locally (`WriteAck`) with zero DDR write. |
 | Core Slave | `core_waitrequest` | Out | 1 | High while idle, busy, or in maintenance; deasserts for one registered cycle (`WriteAck` or `ReadAckRespond`) so there is **no combinational path** from `ddr_waitrequest` to `core_waitrequest`. |
-| Core Slave | `core_readdata`, `core_readdatavalid` | Out | 64 / 1 | Driven synchronously during `ReadAckRespond` on the same cycle `core_waitrequest == 0` (latency-0 read response matching `ingrid_spade_memory`). |
+| Core Slave | `core_readdata`, `core_readdatavalid` | Out | 64 / 1 | Driven synchronously from `saved_rdata` during `ReadAckRespond` on the same cycle `core_waitrequest == 0` (latency-0 read response matching `ingrid_spade_memory`, zero combinational path from M10K or `ddr_readdata`). |
 | DDR Master (`AvalonMasterMM<256, 26>`) | `ddr_address` | Out | 26 | Always 32-byte aligned (`ddr_address[4:0] == 5'b0`). Driven strictly from FFs (gated by `!rst`). |
 | DDR Master | `ddr_read`, `ddr_write` | Out | 1 | Single-beat commands (`waitrequestAllowance = 0`). Held bit-stable across arbitrary `ddr_waitrequest` stalls. |
 | DDR Master | `ddr_writedata`, `ddr_byteenable` | Out | 256 / 32 | Writes place `core_writedata` at `[lane*64 +: 64]` and `core_byteenable` at `[lane*8 +: 8]` (zeros elsewhere). Reads always drive `ddr_byteenable = 32'hFFFF_FFFF`. |
 | DDR Master | `ddr_waitrequest`, `ddr_readdata`, `ddr_readdatavalid` | In | 1 / 256 / 1 | Accepts same-edge (latency 0) or delayed (latency ≥ 1) `ddr_readdatavalid`. Unexpected `ddr_readdatavalid` pulses `err_protocol`. |
 | Maintenance | `drain_req` / `drain_ack` | In / Out | 1 | Level-sensitive 4-phase handshake. Completes any in-flight DDR op (and flushes any future dirty lines) before raising `drain_ack`. Higher priority than `inval_req`. |
-| Maintenance | `inval_req` / `inval_ack` | In / Out | 1 | Level-sensitive 4-phase handshake. Completes any in-flight DDR op and invalidates all tag entries before raising `inval_ack`. |
+| Maintenance | `inval_req` / `inval_ack` | In / Out | 1 | Level-sensitive 4-phase handshake. Completes any in-flight DDR op and clears all 512 valid bits in `InvalAck` before raising `inval_ack`. |
 | Status | `busy`, `err_protocol` | Out | 1 | `busy = !rst && (state != Idle)`; `err_protocol` pulses on simultaneous `core_read && core_write` or spurious `ddr_readdatavalid`. |
 
 ---
 
-## 3. Platform Wrapper Responsibilities (Outside the Seam)
+## 3. Platform Wrapper Responsibilities (Outside the Cache)
 
 `ingrid_spade_core_wrapper.sv` deliberately owns all **Cyclone V-specific**
-translation and ordering so `src/cache_seam.spade` stays portable:
+translation and ordering so `src/cache_l1_v0.spade` stays portable:
 
 1. **Direct 1:1 `f2h_sdram0` WORDS translation:**
    `avm_ddr` connects directly to `hps_0.f2h_sdram0_data` (256-bit, `WORDS`
    addressing, `core_pll` clock, `avm_ddr_burstcount = 8'd1`). The wrapper
    hardwires the upper 6 address bits from `ingrid_cache_ctrl_map_pkg`:
    ```systemverilog
-   avm_ddr_address[26:0] = { INGRID_DDR_F2SDRAM_WORD_PREFIX[5:0], seam_ddr_address[25:5] };
+   avm_ddr_address[26:0] = { INGRID_DDR_F2SDRAM_WORD_PREFIX[5:0], cache_ddr_address[25:5] };
    // INGRID_DDR_F2SDRAM_WORD_PREFIX = 6'b001100 (0x0C)
    // Word range: 27'h180_0000 .. 27'h19F_FFFF -> Physical bytes 0x3000_0000 .. 0x33FF_FFFF
    ```
-   Hardware makes it impossible for the core or cache seam to address HPS SDRAM
+   Hardware makes it impossible for the core or L1 cache to address HPS SDRAM
    outside the 64 MiB carveout.
 2. **Cyclone V `dirty_bank_mask[7:0]` inter-bank ordering:**
    On live DE10-Nano hardware, Cyclone V's SDRAM controller runs with
    `ADDRORDER = 0` (`CHIP-ROW-BANK-COL`) and `REORDEREN = 1`, which allows
    writes to different SDRAM banks (`ddr_offset[14:12]`, 4 KiB bank stride) to
    commit out of order relative to lightweight-bridge writes (`mm_bridge_0`).
-   The wrapper therefore tracks every accepted `seam_ddr_write` in
-   `dirty_bank_mask_q[seam_ddr_address[14:12]] <= 1'b1`.
+   The wrapper therefore tracks every accepted `cache_ddr_write` in
+   `dirty_bank_mask_q[cache_ddr_address[14:12]] <= 1'b1`.
    A **Platform DDR Drain** runs:
-   1. 4-phase `seam.drain_req` → `seam.drain_ack`, then
+   1. 4-phase `cache.drain_req` → `cache.drain_ack`, then
    2. One 256-bit readback barrier per dirty bank `b` (or all 8 banks on
       `CMD.DRAIN_FORCE`) at `{6'b001100, 11'b0, b[2:0], 7'b0}` (physical
       `0x3000_0000 + (b << 12)`), clearing bit `b` on `avm_ddr_readdatavalid`.
       During wrapper-owned bank readbacks (`ddr_wrapper_own_q == 1`), the
-      wrapper drives `seam_ddr_waitrequest_in = 1` and
-      `seam_ddr_readdatavalid_in = 0` so `seam.err_protocol` never triggers.
+      wrapper drives `cache_ddr_waitrequest_in = 1` and
+      `cache_ddr_readdatavalid_in = 0` so `cache_err_protocol` never triggers.
 3. **Automatic ordering triggers:**
    - **ISA ordering:** `FENCE` and both sides of every atomic request a full
      platform barrier. The wrapper completes the five low-bus readbacks and
@@ -168,7 +182,7 @@ translation and ordering so `src/cache_seam.spade` stays portable:
    - **Warm core restart (`ingrid_bringup`):** after quiescing the core and
      running the 5 low-bus barrier reads (`BRAM`, `MBOX`, `UART`, `CLINT`,
      `CACHE_CTRL`), the wrapper runs Platform DDR Drain (`DRAIN_DDR = 8`) and
-     `seam.inval` (`INVAL_CACHE = 9`) before asserting `core_soft_rst`
+     `cache.inval` (`INVAL_CACHE = 9`) before asserting `core_soft_rst`
      (`HOLD_RESET = 10`).
    - **Explicit maintenance (`ingrid_cache_ctrl`):** services `CMD.DRAIN`,
      `CMD.DRAIN_FORCE`, and `CMD.INVAL_ALL` from either core `s0` (`0x20300`)
@@ -178,52 +192,60 @@ translation and ordering so `src/cache_seam.spade` stays portable:
 
 ## 4. Transaction Timelines
 
-### A. Core Read (Latency-0 and Latency-N) with `ddr_waitrequest` Backpressure
+### A. Core Read (Hit, Delayed Miss Refill, and Latency-0 Miss Refill)
 
 ```mermaid
 sequenceDiagram
     participant Core as Core Wrapper (64-bit)
-    participant Seam as ingrid_cache_seam
+    participant L1 as ingrid_cache_l1_v0
     participant DDR as avm_ddr (256-bit)
 
-    Note over Core,DDR: 1. Delayed Read (ddr_waitrequest stall + latency >= 1)
-    Core->>Seam: core_read=1, core_address=0x000_0048 (line 0x40, lane 1)
-    Note right of Seam: Idle -> IssueRead (core_waitrequest=1)
-    Seam->>DDR: ddr_read=1, ddr_address=0x000_0040, ddr_byteenable=32'hFFFF_FFFF
-    DDR-->>Seam: ddr_waitrequest=1 (stall, Seam holds ddr_* bit-stable)
-    DDR-->>Seam: ddr_waitrequest=0, ddr_readdatavalid=0 (IssueRead -> WaitRead)
-    Seam->>DDR: ddr_read=0
-    DDR-->>Seam: ddr_readdatavalid=1, ddr_readdata=line256 (WaitRead -> ReadAckRespond)
-    Seam-->>Core: core_waitrequest=0, core_readdatavalid=1, core_readdata=line256[127:64]
+    Note over Core,DDR: 1. Read Hit (zero DDR traffic, 2 cycles from Idle)
+    Core->>L1: core_read=1, core_address=0x000_0048 (line 0x40, lane 1)
+    Note right of L1: Idle -> Lookup (reads tag + 4 lane M10Ks synchronously)
+    Note right of L1: Lookup -> ReadAckRespond (valid & tag match, latches lookup_word)
+    L1-->>Core: core_waitrequest=0, core_readdatavalid=1, core_readdata=lane1
 
-    Note over Core,DDR: 2. Same-Cycle Latency-0 Read
-    Core->>Seam: core_read=1, core_address=0x000_0058 (line 0x40, lane 3)
-    Seam->>DDR: ddr_read=1, ddr_address=0x000_0040, ddr_byteenable=32'hFFFF_FFFF
-    DDR-->>Seam: ddr_waitrequest=0, ddr_readdatavalid=1 (IssueRead -> ReadAckRespond)
-    Seam-->>Core: core_waitrequest=0, core_readdatavalid=1, core_readdata=line256[255:192]
+    Note over Core,DDR: 2. Delayed Read Miss + Full-Line Refill
+    Core->>L1: core_read=1, core_address=0x000_0048 (line 0x40, lane 1)
+    Note right of L1: Idle -> Lookup (tag miss) -> IssueRead (core_waitrequest=1)
+    L1->>DDR: ddr_read=1, ddr_address=0x000_0040, ddr_byteenable=32'hFFFF_FFFF
+    DDR-->>L1: ddr_waitrequest=1 (stall, L1 holds ddr_* bit-stable)
+    DDR-->>L1: ddr_waitrequest=0, ddr_readdatavalid=0 (IssueRead -> WaitRead)
+    L1->>DDR: ddr_read=0
+    DDR-->>L1: ddr_readdatavalid=1, ddr_readdata=line256 (fills tag + 4 lanes + valid[idx])
+    L1-->>Core: core_waitrequest=0, core_readdatavalid=1, core_readdata=line256[127:64]
+
+    Note over Core,DDR: 3. Same-Cycle Latency-0 Read Miss
+    Core->>L1: core_read=1, core_address=0x000_0058 (line 0x40, lane 3)
+    Note right of L1: Idle -> Lookup (miss) -> IssueRead
+    L1->>DDR: ddr_read=1, ddr_address=0x000_0040, ddr_byteenable=32'hFFFF_FFFF
+    DDR-->>L1: ddr_waitrequest=0, ddr_readdatavalid=1 (IssueRead -> ReadAckRespond)
+    L1-->>Core: core_waitrequest=0, core_readdatavalid=1, core_readdata=line256[255:192]
 ```
 
-### B. Core Write (Lane/BE Mapping & `core_byteenable == 0` No-Op)
+### B. Core Write (Write-Through Hit Merge, Write-Miss NWA, & Zero-BE No-Op)
 
 ```mermaid
 sequenceDiagram
     participant Core as Core Wrapper (64-bit)
-    participant Seam as ingrid_cache_seam
+    participant L1 as ingrid_cache_l1_v0
     participant DDR as avm_ddr (256-bit)
 
-    Note over Core,DDR: 1. Normal Write (lane 2, partial BE = 8'h0F -> DDR BE = 32'h000F_0000)
-    Core->>Seam: core_write=1, core_address=0x000_0110, core_byteenable=8'h0F
-    Note right of Seam: Idle -> IssueWrite (core_waitrequest=1, zero posted buffer)
-    Seam->>DDR: ddr_write=1, ddr_address=0x000_0100, ddr_byteenable=32'h000F_0000
-    DDR-->>Seam: ddr_waitrequest=1 (Seam holds ddr_* stable, core_waitrequest=1)
-    DDR-->>Seam: ddr_waitrequest=0 (accepted -> WriteAck on next edge)
-    Seam->>DDR: ddr_write=0
-    Seam-->>Core: core_waitrequest=0 (1 registered cycle, WriteAck -> Idle)
+    Note over Core,DDR: 1. Write Hit or Miss (lane 2, partial BE = 8'h0F -> DDR BE = 32'h000F_0000)
+    Core->>L1: core_write=1, core_address=0x000_0110, core_byteenable=8'h0F
+    Note right of L1: Idle -> Lookup (hit: byte-merge lane 2 into M10K, miss: no-write-allocate)
+    Note right of L1: Lookup -> IssueWrite (core_waitrequest=1, zero posted buffer)
+    L1->>DDR: ddr_write=1, ddr_address=0x000_0100, ddr_byteenable=32'h000F_0000
+    DDR-->>L1: ddr_waitrequest=1 (L1 holds ddr_* stable, core_waitrequest=1)
+    DDR-->>L1: ddr_waitrequest=0 (accepted -> WriteAck on next edge)
+    L1->>DDR: ddr_write=0
+    L1-->>Core: core_waitrequest=0 (1 registered cycle, WriteAck -> Idle)
 
     Note over Core,DDR: 2. Zero-Byte-Enable Write (local no-op, zero DDR traffic)
-    Core->>Seam: core_write=1, core_byteenable=8'h00
-    Note right of Seam: Idle -> WriteAck directly (ddr_write stays 0)
-    Seam-->>Core: core_waitrequest=0 (1 cycle)
+    Core->>L1: core_write=1, core_byteenable=8'h00
+    Note right of L1: Idle -> WriteAck directly (ddr_write stays 0)
+    L1-->>Core: core_waitrequest=0 (1 cycle)
 ```
 
 ### C. 4-Phase Maintenance (`drain_req/ack` & `inval_req/ack`) Idle and Mid-Transaction
@@ -232,95 +254,96 @@ sequenceDiagram
 sequenceDiagram
     participant Wrap as Core Wrapper
     participant Core as Core Slave Port
-    participant Seam as ingrid_cache_seam
+    participant L1 as ingrid_cache_l1_v0
     participant DDR as avm_ddr
 
     Note over Wrap,DDR: 1. Idle (simultaneous drain_req + inval_req -> drain wins first)
-    Wrap->>Seam: drain_req=1, inval_req=1
-    Seam-->>Wrap: drain_ack=1, inval_ack=0, busy=1 (core_waitrequest=1)
-    Wrap->>Seam: drain_req=0 (inval_req still 1)
-    Seam-->>Wrap: drain_ack=0 (1-cycle Idle gap), then inval_ack=1
-    Wrap->>Seam: inval_req=0
-    Seam-->>Wrap: inval_ack=0, busy=0
+    Wrap->>L1: drain_req=1, inval_req=1
+    L1-->>Wrap: drain_ack=1, inval_ack=0, busy=1 (core_waitrequest=1)
+    Wrap->>L1: drain_req=0 (inval_req still 1)
+    L1-->>Wrap: drain_ack=0 (1-cycle Idle gap), then inval_ack=1 (clears valid[511:0])
+    Wrap->>L1: inval_req=0
+    L1-->>Wrap: inval_ack=0, busy=0
 
     Note over Wrap,DDR: 2. Mid-Flight Write (active DDR op retires before ack rises)
-    Core->>Seam: core_write=1 (IssueWrite, stalled on ddr_waitrequest=1)
-    Wrap->>Seam: drain_req=1
-    Note right of Seam: drain_ack stays 0, ddr_write stays stable!
-    DDR-->>Seam: ddr_waitrequest=0 (accepted -> WriteAck)
-    Seam-->>Core: core_waitrequest=0 (write retires to core)
-    Note right of Seam: WriteAck -> DrainAck (blocks any new core cmd!)
-    Seam-->>Wrap: drain_ack=1 (core_waitrequest=1, ddr_read/write=0)
-    Wrap->>Seam: drain_req=0
-    Seam-->>Wrap: drain_ack=0 (DrainAck -> Idle, waiting core cmd proceeds)
+    Core->>L1: core_write=1 (IssueWrite, stalled on ddr_waitrequest=1)
+    Wrap->>L1: drain_req=1
+    Note right of L1: drain_ack stays 0, ddr_write stays stable!
+    DDR-->>L1: ddr_waitrequest=0 (accepted -> WriteAck)
+    L1-->>Core: core_waitrequest=0 (write retires to core)
+    Note right of L1: WriteAck -> DrainAck (blocks any new core cmd!)
+    L1-->>Wrap: drain_ack=1 (core_waitrequest=1, ddr_read/write=0)
+    Wrap->>L1: drain_req=0
+    L1-->>Wrap: drain_ack=0 (DrainAck -> Idle, waiting core cmd proceeds)
 ```
 
 ---
 
-## 5. Rules for Implementing a Future Spade L1 Cache Behind This Seam
+## 5. Coherence Rules & Evolution Path (Future Cache Iterations)
 
-When replacing the pass-through internals of `src/cache_seam.spade` with a real
-unified L1 cache (recommended first step: **direct-mapped or 2-way
-write-through, no-write-allocate** using M10K line RAM + tag/valid RAM):
+`ingrid_cache_l1_v0` establishes the baseline contract that any future cache
+revision (`v1`: e.g., 2-way set-associative, split I$/D$, write-back, or
+non-blocking refill) must preserve:
 
-1. **Preserve the exact entity signature & timing guarantees:**
-   - Keep `#[no_mangle(all)] entity ingrid_cache_seam(...)` ports unchanged.
+1. **Preserve the exact entity port contract & timing guarantees:**
+   - Keep the exact `#[no_mangle(all)]` port list (`core_*`, `ddr_*`,
+     `drain_*`, `inval_*`, `busy`, `err_protocol`).
    - Never introduce a combinational path from `ddr_waitrequest` to
      `core_waitrequest` or drop an asserted `ddr_read`/`ddr_write` while
      `ddr_waitrequest == 1`.
    - Never depend on warm restart pulsing `rst`; only hard `rst` resets the
-     seam, while warm restart uses `drain_req` followed by `inval_req`.
-2. **Write-through & visibility/ordering policy:**
-   - **Write-through without an escaping posted write buffer** is the intended
-     first cache policy: every core write updates any matching cached line AND
+     cache, while warm restart uses `drain_req` followed by `inval_req`.
+2. **Write-through vs. future write-back ordering policy:**
+   - `ingrid_cache_l1_v0` uses **synchronous write-through with zero posted
+     write buffer**: every core write updates any matching cached line AND
      completes on `ddr_write` before `core_waitrequest` deasserts (`WriteAck`).
      That keeps `dirty_bank_mask[7:0]` in the wrapper completely accurate with
      zero wrapper changes.
-   - If you later add a write-back cache (`HAS_WRITEBACK = 1`), `drain_req`
-     **must** write back every dirty line over `ddr_write` (wait for every
+   - If a future revision adds write-back (`HAS_WRITEBACK = 1`), `drain_req`
+     **must** write back every dirty line over `ddr_write` (waiting for every
      `ddr_waitrequest == 0`) before raising `drain_ack`, so the wrapper's
      subsequent bank readbacks observe all evicted lines.
 3. **Instruction synchronization & explicit ISA limitations:**
-   - `FENCE` waits for the platform barrier; **`FENCE.I` (`Zifencei`) is NOT implemented**
-     and traps as Illegal Instruction (`cause 2`). Do not claim `FENCE.I` or
-     self-modifying code support without separately adding core decode and a
-     dedicated `inval_req` hook.
+   - `FENCE` waits for the platform barrier; **`FENCE.I` (`Zifencei`) is NOT
+     implemented** and traps as Illegal Instruction (`cause 2`). Do not claim
+     `FENCE.I` or self-modifying code support without separately adding core
+     decode and a dedicated `inval_req` hook.
    - **DMA / HPS staging coherence protocol:** HPS stages new DDR binaries only
      while the core is idle/held (enforced by the HPS ownership guard and warm
      restart). Before jumping to a newly staged DDR payload, the resident
      bootloader (`sw/bootloader/bootloader.zig`) issues
      `CACHE_CTRL.CMD.INVAL_ALL` (`0x0002_0310`) and polls `STATUS.BUSY == 0`
-     (`0x0002_0318`). Warm restart also issues `seam.drain` + dirty-bank
-     readbacks + `seam.inval` automatically before resetting the core.
+     (`0x0002_0318`). Warm restart also issues `cache.drain` + dirty-bank
+     readbacks + `cache.inval` automatically before resetting the core.
 4. **Honest `ingrid_cache_ctrl.CAPS` reporting:**
-   - Today `PlatformMapConfig` in `build.py` sets `cache_ctrl_has_cache_storage
-     = False`, `cache_ctrl_size_kib = 0`, `cache_ctrl_ways = 0`, and
+   - `PlatformMapConfig` in `build.py` sets `cache_ctrl_has_cache_storage = True`,
+     `cache_ctrl_size_kib = 16`, `cache_ctrl_ways = 1`, and
      `cache_ctrl_has_writeback = False` (enforced by `validate_platform_map` in
-     `pybuild/config/platform_map.py`).
-   - Only flip `cache_ctrl_has_cache_storage = True` (and set actual
-     `cache_ctrl_size_kib` / `cache_ctrl_ways`) in `build.py` once real cache
-     storage is implemented and verified; `pybuild.mapgen` will automatically
-     update `INGRID_CACHE_CTRL_CAPS_VALUE` across RTL, Rust, Zig, C, and docs.
+     `pybuild/config/platform_map.py`), generating
+     `INGRID_CACHE_CTRL_CAPS_VALUE = 0x1A01_0010_050F_0001` across RTL, Rust,
+     Zig, C, and docs.
+   - Keep `PlatformMapConfig` synchronized with the instantiated cache module
+     whenever geometry or write policy changes.
 
 ---
 
-## 6. Running the Seam Contract Tests
+## 6. Running the L1 Cache Contract & Storage Tests
 
-The standalone cocotb suite `sim/test/test_spade_cache_seam.py` tests
-`ingrid_cache_seam` directly against a strict 256-bit Avalon-MM slave BFM
+The standalone cocotb suite `sim/test/test_spade_cache_l1_v0.py` tests
+`ingrid_cache_l1_v0` directly against a strict 256-bit Avalon-MM slave BFM
 (`Ddr256SlaveBfm`) with live stability, alignment, and protocol monitors:
 
 ```bash
-# Build generated Spade HDL and run the standalone seam suite (Verilator)
+# Build generated Spade HDL and run the standalone L1 cache suite (Verilator)
 uv run python -m pybuild.sim.runner --root . --sim verilator \
-    --dut ingrid_cache_seam --test-module test_spade_cache_seam
+    --dut ingrid_cache_l1_v0 --test-module test_spade_cache_l1_v0
 
 # Same suite under licensed Questa
 uv run python -m pybuild.sim.runner --root . --sim questa \
-    --dut ingrid_cache_seam --test-module test_spade_cache_seam
+    --dut ingrid_cache_l1_v0 --test-module test_spade_cache_l1_v0
 ```
 
-### Contract Tests Included Today (Pass for Pass-Through AND Any Future Cache)
+### Verified Test Suite (`10/10` Tests)
 
 1. `test_reset_defaults_and_reset_recovery` — reset defaults with hostile inputs + mid-stall synchronous reset recovery.
 2. `test_all_lanes_byteenables_boundaries_and_zero_be` — all 4 64-bit lanes, RV64 `SB`/`SH`/`SW`/`SD`, 64 MiB boundaries (`0x000_0000`..`0x3FF_FFE0`), `addr[2:0]` masking, and `core_byteenable == 0` local no-op.
@@ -329,20 +352,9 @@ uv run python -m pybuild.sim.runner --root . --sim questa \
 5. `test_drain_and_inval_idle_priority_and_mid_transaction` — idle 4-phase handshakes, `drain` priority over `inval`, and mid-write/mid-read maintenance blocking back-to-back commands.
 6. `test_protocol_error_detection` — `err_protocol` on `core_read && core_write` and spurious `ddr_readdatavalid` across Idle/IssueWrite/IssueRead/DrainAck.
 7. `test_randomized_scoreboard_with_backpressure_and_maintenance` — 250 randomized back-to-back ops with variable stalls, latencies, and concurrent maintenance against a reference DDR model.
-
-### Future Cache-Storage-Only Tests (Gated Until `HAS_CACHE_STORAGE == 1`)
-
-The following tests are intentionally deferred while the seam is pass-through
-(`HAS_CACHE_STORAGE == 0`) and should be enabled once real cache storage is
-added:
-- **Read hit without DDR traffic:** second read to any lane in a previously
-  fetched 32-byte line completes without incrementing `bfm.read_count`.
-- **Invalidate-all forces refill:** asserting `inval_req`→`inval_ack` after a
-  cached read causes the next read to miss and observe externally modified DDR
-  contents (simulating HPS staging).
-- **Write-through hit update / write-back eviction on drain:** verifies line
-  coherence on partial-BE write hits and (if `HAS_WRITEBACK == 1`) dirty
-  eviction during `drain_req`→`drain_ack`.
+8. `test_cache_read_hit_avoids_ddr_traffic` — verifies all 4 lanes of a filled 32-byte line hit with zero DDR reads, and verifies direct-mapped same-index conflict eviction refills properly.
+9. `test_cache_invalidate_forces_refill` — verifies `inval_req`→`inval_ack` clears valid bits and observes externally updated DDR (simulating HPS staging), including mid-refill invalidation.
+10. `test_cache_write_through_coherence` — verifies partial-BE write hits update only the targeted lane/bytes in cache + write through to DDR, and verifies write misses do not allocate.
 
 ---
 
@@ -352,7 +364,7 @@ The core implements **single-hart RV64A** (`LR.W/D`, `SC.W/D`, and all 18
 `AMOSWAP`/`ADD`/`XOR`/`AND`/`OR`/`MIN`/`MAX`/`MINU`/`MAXU.{W,D}` operations;
 no `Zabha`/`Zacas`/`Zawrs`/`Zalasr`) **strictly inside `ingrid_spade_core`**
 over the existing 64-bit Avalon-MM master, with **zero changes to
-`ingrid_cache_seam` or `avm_ddr`**.
+`ingrid_cache_l1_v0` or `avm_ddr`**.
 
 ### Single-Hart Semantics & Core-Local Reservation Policy
 
@@ -401,4 +413,4 @@ side effects.
 > **Future Multi-Hart Path:** Supporting multiple FPGA soft-core harts sharing
 > BRAM/DDR will require an FPGA-side coherent interconnect or atomic arbiter
 > providing reservation snooping/invalidation across harts and serialized AMO
-> RMW execution in front of `ingrid_cache_seam` / `onchip_memory2_0`.
+> RMW execution in front of `ingrid_cache_l1_v0` / `onchip_memory2_0`.
