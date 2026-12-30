@@ -85,21 +85,6 @@ records**. For current behavior, always consult the living docs under
   `MSIP`, `MTIME`, and `MTIMECMP` wired to `irq_software` and `irq_timer`
   ([clint](../features/clint.md)).
 
-### Phase 7 — Bidirectional IPC v2, Rust HPS Tokio Driver & Verilator E2E (2026-12-30)
-- Defined the bidirectional IPC v2 shared-BRAM contract (128-byte `INGRIPC1`
-  v2 header, four 8 × 256-byte rings, 32-bit `owner` handoff, 32-byte slot
-  headers, Option A error recovery) and emitted `MBOX_CMD_IPC = 2` through
-  `PlatformMapConfig`/`pybuild.mapgen`.
-- Added the Rust HPS side: `protocol/ipc.rs` (`IpcTransport` header
-  validation/v1 detection, ring push/pop, coalesced `CMD_IPC` doorbell) and
-  `async_ipc.rs` (Tokio single-owner driver with request correlation/timeouts,
-  bounded event channel, host request handlers, Linux `/dev/uioN` AsyncFd,
-  and bounded-chunk Verilator `SimBackend` adapter).
-- Added host unit tests for transport wire/order/backpressure/Option A
-  recovery and mock-backed async driver flows, plus opt-in Verilator E2E
-  coverage for the v2 kernel flows (with explicit legacy-v1 detection) and
-  wired `build/kernel/kernel.bin` into the `test-hps-sim` inputs.
-
 ### Phase 6 — Pure-GFM Docs Reorg & Single-Source 50 MHz Core Clock (2026-12-29 – 2026-12-30)
 - Reorganized documentation into living docs vs. immutable history, added the
   7-page Ingrid Core Overview, and wired the standalone Sphinx RTD site build
@@ -181,6 +166,27 @@ records**. For current behavior, always consult the living docs under
   keeping synthesis and UART contract suites at `27`) and added HDL
   source/parameter fingerprint caching + parallel `-O2` builds in
   `pybuild/sim/runner.py`.
+
+### Phase 9 — Bidirectional IPC v2 (Zig Kernel + Rust Tokio Async Driver & Full Verilator E2E) (2026-12-30)
+- **Bidirectional IPC v2 contract & generated constants:** Defined the 128 B
+  `INGRIPC1` v2 header + four `8 × 256 B` SPSC rings (`h2f_req`, `f2h_rsp`,
+  `f2h_req`, `h2f_rsp`) with atomic 32-bit `owner` handoff, strict per-ring
+  `ring_seq` + `corr_id` correlation, Option A recoverable error handling,
+  2-slot `f2h_req` request reservation, and declarative `MBOX_CMD_IPC = 2`
+  in `PlatformMapConfig` / `pybuild.mapgen`.
+- **Zig RV64IM kernel IPC v2 (`kernel/src/ipc_v2.zig`, `main.zig`):** Added
+  32-bit volatile MMIO/SharedRegion accessors, implemented all three flows
+  (`PING`/`ECHO`/`GET_STATS`/`TEST_CALL_HPS`, unsolicited `EVT_BOOT_READY` /
+  `EVT_HEARTBEAT` / `EVT_HOST_CALL_DONE`, and 4-slot static multi-flight
+  `HOST_ECHO`/`HOST_GET_TIME` with CLINT `TimerQueue` timeouts and late-reply
+  discarding), and verified in Zig host tests (`32/32`) and Verilator
+  `test_ingrid_kernel_boot` (`2/2`).
+- **Rust HPS async Tokio driver (`hps/ingrid-hps/src/protocol/ipc.rs`,
+  `async_ipc.rs`):** Added non-blocking `IpcTransport` with coalesced
+  `CMD_IPC` wakeup, single-owner Tokio driver with `AsyncFd` Linux UIO and
+  bounded-chunk Verilator `SimBackend` IRQ adapters, ARM Cortex-A9 release
+  cross-build verification, host unit tests (`72/72`), and full Rust Tokio ↔
+  Zig kernel Verilator `ingrid_fabric_sim` E2E verification (`6/6` + `1/1`).
 
 ---
 
