@@ -389,3 +389,83 @@ class TestBootloaderWarmRestartAudit:
         )
         with pytest.raises(ValueError, match="writable PROGBITS"):
             audit_elf(elf_path, self._PLATFORM, kind="bootloader")
+
+
+class TestStandaloneZigKernel:
+    @pytest.mark.parametrize(
+        ("word", "mnemonic"),
+        [
+            ((1 << 25) | (1 << 7) | (2 << 15) | (3 << 20) | 0x33, "mul"),
+            ((1 << 25) | (5 << 12) | (1 << 7) | (2 << 15) | (3 << 20) | 0x33, "divu"),
+            ((1 << 25) | (7 << 12) | (1 << 7) | (2 << 15) | (3 << 20) | 0x33, "remu"),
+            ((1 << 25) | (0 << 12) | (1 << 7) | (2 << 15) | (3 << 20) | 0x3B, "mulw"),
+            ((1 << 25) | (4 << 12) | (1 << 7) | (2 << 15) | (3 << 20) | 0x3B, "divw"),
+            ((1 << 25) | (7 << 12) | (1 << 7) | (2 << 15) | (3 << 20) | 0x3B, "remuw"),
+        ],
+    )
+    def test_rv64im_profile_accepts_m_extension(
+        self, word: int, mnemonic: str
+    ) -> None:
+        assert decode_instruction(word, allow_m=True) == mnemonic
+        with pytest.raises(UnsupportedInstruction):
+            decode_instruction(word, allow_m=False)
+
+    def test_rv64im_profile_still_rejects_a_c_f_d_and_fence_i(self) -> None:
+        for word in (0x00000001, 0x0000002F, 0x00000053, 0x0000100F):
+            with pytest.raises(UnsupportedInstruction):
+                decode_instruction(word, allow_m=True)
+
+    def test_kernel_config_and_sources_exist(self) -> None:
+        project = load_project(REPO_ROOT)
+        assert project.kernel is not None
+        kcfg = project.kernel
+        assert kcfg.isa == "rv64im"
+        assert kcfg.region_name == "payload"
+        for path in (kcfg.build_zig, kcfg.build_zon, kcfg.linker_script, *kcfg.sources):
+            assert (REPO_ROOT / str(path)).is_file(), path
+        assert "test_ingrid_kernel_boot" in {
+            name for name, _ in project.sim.spade_tests
+        }
+        assert (REPO_ROOT / "sim/test/test_ingrid_kernel_boot.py").is_file()
+
+    def test_kernel_ninja_edges_and_aliases(self, fake_repo: Path, tool_env) -> None:
+        from pybuild.ninja import graph as graph_gen
+        from pybuild.tools.resolve import ToolInventory
+
+        project = load_project(fake_repo)
+        inv = ToolInventory(root=fake_repo, env=dict(tool_env))
+        result = graph_gen.generate(project, inv)
+        content = result.content
+        assert "build build/kernel/kernel.elf: ZIG_KERNEL" in content
+        assert "build build/kernel/kernel.bin: ZIG_OBJCOPY build/kernel/kernel.elf" in content
+        assert "--kind kernel --isa rv64im" in content
+        assert "build ingrid-kernel: phony" in content
+        assert "build test-kernel-host: phony" in content
+        assert result.targets["ingrid-kernel"].ready
+        assert result.targets["test-kernel-host"].ready
+        fw_line = next(
+            ln for ln in content.splitlines() if ln.startswith("build firmware: phony")
+        )
+        assert "build/kernel/kernel.bin" in fw_line
+        assert "build/kernel/kernel.audit.txt" in fw_line
+
+    def test_built_kernel_passes_rv64im_audit_if_present(self) -> None:
+        project = load_project(REPO_ROOT)
+        assert project.kernel is not None
+        elf = REPO_ROOT / str(project.kernel.elf)
+        if not elf.is_file():
+            pytest.skip("run `uv run ingrid build firmware` first")
+        platform = json.loads(
+            (REPO_ROOT / "build/generated/ingrid_platform.json").read_text()
+        )
+        report = audit_elf(
+            elf,
+            platform,
+            REPO_ROOT / str(project.kernel.bin),
+            kind="kernel",
+            isa="rv64im",
+        )
+        assert "ISA audit: PASS" in report
+        assert "RV64IM" in report
+        assert "_kernel_stack_bottom:" in report
+        assert "_kernel_stack_top:" in report

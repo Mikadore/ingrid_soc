@@ -264,6 +264,65 @@ class ZigImageConfig:
 
 
 @dataclass(frozen=True)
+class ZigKernelConfig:
+    """Standalone Zig kernel project (``kernel/build.zig``) wrapped by Ninja."""
+
+    name: str
+    artifact: str
+    project_dir: PurePosixPath
+    build_zig: PurePosixPath
+    build_zon: PurePosixPath
+    linker_script: PurePosixPath
+    sources: tuple[PurePosixPath, ...]
+    build_dir: PurePosixPath
+    test_stamp: PurePosixPath
+    target: str
+    cpu: str
+    optimize: str
+    isa: str
+    generated_inputs: tuple[PurePosixPath, ...]
+    region_name: str
+    region_base: int
+    region_size: int
+
+    @property
+    def zig_cache_dir(self) -> PurePosixPath:
+        return self.build_dir / "zig-cache"
+
+    @property
+    def zig_global_cache_dir(self) -> PurePosixPath:
+        return self.build_dir / "zig-global-cache"
+
+    @property
+    def zig_test_cache_dir(self) -> PurePosixPath:
+        return self.build_dir / "zig-test-cache"
+
+    @property
+    def zig_prefix_dir(self) -> PurePosixPath:
+        return self.build_dir / "zig-out"
+
+    @property
+    def elf(self) -> PurePosixPath:
+        return self.build_dir / f"{self.artifact}.elf"
+
+    @property
+    def dis(self) -> PurePosixPath:
+        return self.build_dir / f"{self.artifact}.dis"
+
+    @property
+    def bin(self) -> PurePosixPath:
+        return self.build_dir / f"{self.artifact}.bin"
+
+    @property
+    def map(self) -> PurePosixPath:
+        return self.build_dir / f"{self.artifact}.map"
+
+    @property
+    def audit(self) -> PurePosixPath:
+        return self.build_dir / f"{self.artifact}.audit.txt"
+
+
+@dataclass(frozen=True)
 class HpsToolConfig:
     """Rust HPS workspace library/CLI and its cross-build outputs."""
 
@@ -431,6 +490,9 @@ class ProjectConfig:
     platform_archive_sv: PlatformDesignerConfig | None = None
     #: Optional standalone Verilator fabric simulator + Rust HPS E2E test flow.
     hps_sim: HpsSimConfig | None = None
+    #: Optional standalone Zig kernel project (kernel/build.zig) staged via the
+    #: bootloader payload flow.
+    kernel: ZigKernelConfig | None = None
     #: build-system policy records (pybuild.config.decisions); build.py
     #: passes them explicitly so the description dependency is visible.
     decisions: tuple[Decision, ...] = ALL_DECISIONS

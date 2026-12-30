@@ -69,6 +69,7 @@ from pybuild.config.project import (
     SpadeConfig,
     SdImageConfig,
     ZigImageConfig,
+    ZigKernelConfig,
 )
 from pybuild.config.sources import SourceCheckout, commit_ref
 
@@ -734,6 +735,37 @@ def project(root: Path) -> ProjectConfig:
         region_size=platform_map.payload.size,
         emit_hex=False,
     )
+    # Standalone Zig RV64IM kernel project (`kernel/build.zig`), staged into
+    # the 96 KiB payload region via the existing bootloader + HPS boot flow.
+    ingrid_kernel = ZigKernelConfig(
+        name="ingrid-kernel",
+        artifact="kernel",
+        project_dir=_P("kernel"),
+        build_zig=_P("kernel/build.zig"),
+        build_zon=_P("kernel/build.zig.zon"),
+        linker_script=_P("kernel/link.ld"),
+        sources=tuple(
+            _P(path) for path in (
+                "kernel/src/main.zig",
+                "kernel/src/lib.zig",
+                "kernel/src/arch.zig",
+                "kernel/src/mmio.zig",
+                "kernel/src/uart.zig",
+                "kernel/src/handoff.zig",
+                "kernel/src/fmt.zig",
+            )
+        ),
+        build_dir=_P("build/kernel"),
+        test_stamp=_P("build/test/kernel-host.stamp"),
+        target="riscv64-freestanding",
+        cpu="baseline_rv64+m+zicsr-c-a-f-d-zaamo-zalrsc-zca",
+        optimize="small",
+        isa="rv64im",
+        generated_inputs=zig_generated,
+        region_name="payload",
+        region_base=platform_map.payload.base,
+        region_size=platform_map.payload.size,
+    )
 
     # --------------------------------------------------------------------
     # Quartus smoke flow + (blocked) Platform Designer generation.
@@ -840,6 +872,7 @@ def project(root: Path) -> ProjectConfig:
             ("test_ingrid_boot_slice_umode", "ingrid_boot_slice_sim"),
             ("test_ingrid_uart_irq", "ingrid_boot_slice_sim"),
             ("test_ingrid_clint_irq", "ingrid_boot_slice_sim"),
+            ("test_ingrid_kernel_boot", "ingrid_boot_slice_sim"),
         ),
         # ARCHIVED hand-written SystemVerilog twin suites
         # (rtl/archive/spade_sv/): explicit opt-in comparison only, never part
@@ -894,6 +927,11 @@ def project(root: Path) -> ProjectConfig:
             )),
             ("test_ingrid_clint_irq", (
                 _P("build/sw/bootloader/bootloader.bin"),
+                _P("build/generated/ingrid_platform.json"),
+            )),
+            ("test_ingrid_kernel_boot", (
+                _P("build/sw/bootloader/bootloader.bin"),
+                _P("build/kernel/kernel.bin"),
                 _P("build/generated/ingrid_platform.json"),
             )),
         ),
@@ -1387,6 +1425,7 @@ def project(root: Path) -> ProjectConfig:
         quartus=quartus,
         platform=platform,
         platform_archive_sv=platform_archive_sv,
+        kernel=ingrid_kernel,
         sim=sim,
         hello=hello,
         rv64_bringup=rv64_bringup,

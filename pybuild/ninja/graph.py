@@ -65,10 +65,12 @@ ALIAS_BOOTLOADER = "bootloader"
 ALIAS_PAYLOAD = "payload"
 ALIAS_UART_PAYLOAD = "uart-payload"
 ALIAS_UMODE_PAYLOAD = "umode-payload"
+ALIAS_INGRID_KERNEL = "ingrid-kernel"
 ALIAS_HPS = "hps"
 ALIAS_HPS_SIM = "hps-sim"
 ALIAS_TEST_HPS = "test-hps-rust"
 ALIAS_TEST_HPS_SIM = "test-hps-sim"
+ALIAS_TEST_KERNEL_HOST = "test-kernel-host"
 ALIAS_TEST_SMOKE_VERILATOR = "test-smoke-verilator"
 ALIAS_TEST_SMOKE_QUESTA = "test-smoke-questa"
 ALIAS_TEST_SW = "test-sw"
@@ -362,6 +364,131 @@ def _firmware(
         ALIAS_UMODE_PAYLOAD,
         "Zig U-mode + PMP smoke payload (ELF/dis/binary/map/audit)",
     )
+
+    if project.kernel is not None:
+        kcfg = project.kernel
+        k_outputs = (
+            str(kcfg.elf),
+            str(kcfg.dis),
+            str(kcfg.bin),
+            str(kcfg.map),
+            str(kcfg.audit),
+        )
+        if not zig_ready:
+            results.append(
+                TargetResult(
+                    name=ALIAS_INGRID_KERNEL,
+                    group=TargetId.FIRMWARE,
+                    description=(
+                        "Standalone RV64IM Zig kernel project "
+                        "(ELF/dis/binary/map/audit)"
+                    ),
+                    ready=False,
+                    outputs=k_outputs,
+                    blockers=(blocker,) if blocker is not None else (),
+                )
+            )
+        else:
+            kernel_inputs = tuple(dict.fromkeys((
+                kcfg.build_zig,
+                kcfg.build_zon,
+                kcfg.linker_script,
+                *kcfg.sources,
+                *kcfg.generated_inputs,
+            )))
+            zig_build_cmd = shjoin([
+                str(zig.path),
+                "build",
+                "--cache-dir", str(_P("..") / kcfg.zig_cache_dir),
+                "--prefix", str(_P("..") / kcfg.zig_prefix_dir),
+                f"-Doptimize={kcfg.optimize}",
+                "-Dplatform_zig=../build/generated/ingrid_platform.zig",
+            ])
+            edges.append(
+                NinjaEdge(
+                    rule="ZIG_KERNEL",
+                    outputs=(kcfg.elf,),
+                    inputs=kernel_inputs,
+                    command=(
+                        f"mkdir -p {shq(str(kcfg.build_dir))} && "
+                        f"(cd {shq(str(kcfg.project_dir))} && {zig_build_cmd}) && "
+                        f"cp {shq(str(kcfg.zig_prefix_dir / 'bin' / f'{kcfg.artifact}.elf'))} "
+                        f"{shq(str(kcfg.elf))}"
+                    ),
+                    description=(
+                        f"zig build {kcfg.name} ({kcfg.target}, {kcfg.isa}, "
+                        f"{kcfg.optimize}) -> {kcfg.elf}"
+                    ),
+                )
+            )
+            edges.append(
+                NinjaEdge(
+                    rule="ELF_VIEWS",
+                    outputs=(kcfg.dis, kcfg.map),
+                    inputs=(kcfg.elf,),
+                    implicit=(views_script, check_script),
+                    command=shjoin([
+                        py, str(views_script),
+                        "--elf", str(kcfg.elf),
+                        "--dis", str(kcfg.dis),
+                        "--map", str(kcfg.map),
+                        "--region-name", kcfg.region_name,
+                        "--region-base", hex(kcfg.region_base),
+                        "--region-size", hex(kcfg.region_size),
+                        "--end-symbol", "_kernel_end",
+                        "--isa", kcfg.isa,
+                    ]),
+                    description=f"ELF dis/map views + region check for {kcfg.name}",
+                )
+            )
+            edges.append(
+                NinjaEdge(
+                    rule="ZIG_OBJCOPY",
+                    outputs=(kcfg.bin,),
+                    inputs=(kcfg.elf,),
+                    command=shjoin([
+                        str(zig.path), "objcopy", "-O", "binary",
+                        str(kcfg.elf), str(kcfg.bin),
+                    ]),
+                    description=f"zig objcopy binary image {kcfg.bin}",
+                )
+            )
+            audit_tmp = str(kcfg.audit) + ".tmp"
+            edges.append(
+                NinjaEdge(
+                    rule="RV64_AUDIT",
+                    outputs=(kcfg.audit,),
+                    inputs=(kcfg.elf, kcfg.bin, platform_json),
+                    implicit=(check_script,),
+                    command=(
+                        f"rm -f {shq(str(kcfg.audit))} {shq(audit_tmp)} && "
+                        + shjoin([
+                            py, str(check_script),
+                            "--elf", str(kcfg.elf),
+                            "--bin", str(kcfg.bin),
+                            "--platform-json", str(platform_json),
+                            "--kind", "kernel",
+                            "--isa", kcfg.isa,
+                        ])
+                        + f" > {shq(audit_tmp)} && mv {shq(audit_tmp)} {shq(str(kcfg.audit))}"
+                    ),
+                    description=f"ISA audit ({kcfg.isa}) {kcfg.audit}",
+                )
+            )
+            aliases.append(NinjaAlias(ALIAS_INGRID_KERNEL, k_outputs))
+            results.append(
+                TargetResult(
+                    name=ALIAS_INGRID_KERNEL,
+                    group=TargetId.FIRMWARE,
+                    description=(
+                        "Standalone RV64IM Zig kernel project "
+                        "(ELF/dis/binary/map/audit)"
+                    ),
+                    ready=True,
+                    outputs=k_outputs,
+                    ninja_target=ALIAS_INGRID_KERNEL,
+                )
+            )
     return edges, aliases, results
 
 
@@ -1333,6 +1460,63 @@ def _tests(
                     blockers=(blocker,),
                 )
             )
+
+    if project.kernel is not None:
+        kcfg = project.kernel
+        zig = inv.resolve(ToolId.ZIG)
+        if zig.found:
+            test_inputs = tuple(dict.fromkeys((
+                kcfg.build_zig,
+                kcfg.build_zon,
+                *kcfg.sources,
+                *kcfg.generated_inputs,
+            )))
+            zig_test_cmd = shjoin([
+                str(zig.path),
+                "build",
+                "test",
+                "--cache-dir", str(_P("..") / kcfg.zig_test_cache_dir),
+                "-Dplatform_zig=../build/generated/ingrid_platform.zig",
+            ])
+            edges.append(
+                NinjaEdge(
+                    rule="ZIG_KERNEL_TEST",
+                    outputs=(kcfg.test_stamp,),
+                    inputs=test_inputs,
+                    command=(
+                        f"mkdir -p build/test {shq(str(kcfg.build_dir))} && "
+                        f"(cd {shq(str(kcfg.project_dir))} && {zig_test_cmd}) && "
+                        f"touch {shq(str(kcfg.test_stamp))}"
+                    ),
+                    description="zig build test for standalone kernel host tests",
+                )
+            )
+            aliases.append(NinjaAlias(ALIAS_TEST_KERNEL_HOST, (str(kcfg.test_stamp),)))
+            results.append(
+                TargetResult(
+                    name=ALIAS_TEST_KERNEL_HOST,
+                    group=None,
+                    description="host-native unit tests for the standalone Zig kernel",
+                    ready=True,
+                    outputs=(str(kcfg.test_stamp),),
+                    ninja_target=ALIAS_TEST_KERNEL_HOST,
+                )
+            )
+        else:
+            zig_blocker = _missing_tool_blocker(
+                inv, ToolId.ZIG, "required to run standalone Zig kernel host tests"
+            )
+            if zig_blocker is not None:
+                results.append(
+                    TargetResult(
+                        name=ALIAS_TEST_KERNEL_HOST,
+                        group=None,
+                        description="host-native unit tests for the standalone Zig kernel",
+                        ready=False,
+                        outputs=(str(kcfg.test_stamp),),
+                        blockers=(zig_blocker,),
+                    )
+                )
 
     flist_by_dut: dict[str, PurePosixPath] = {}
     if bender.found:
@@ -3007,6 +3191,8 @@ _RULES: tuple[NinjaRule, ...] = (
     NinjaRule("BENDER_FLIST", "bender source list $out"),
     NinjaRule("MAP_GENERATE", "generate declarative register map"),
     NinjaRule("ZIG_IMAGE", "zig build/link freestanding firmware $out"),
+    NinjaRule("ZIG_KERNEL", "zig build freestanding RV64IM kernel $out"),
+    NinjaRule("ZIG_KERNEL_TEST", "zig build test kernel host tests $out"),
     NinjaRule("ELF_VIEWS", "ELF dis/map views + region check $out"),
     NinjaRule("ZIG_OBJCOPY", "zig objcopy raw firmware image $out"),
     NinjaRule("RV64_AUDIT", "ISA + ELF/raw image audit $out"),

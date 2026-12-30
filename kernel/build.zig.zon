@@ -1,0 +1,12 @@
+.{
+    .name = .ingrid_kernel,
+    .version = "0.1.0",
+    .fingerprint = 0x51cec4d4fd27eae4,
+    .minimum_zig_version = "0.17.1",
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "link.ld",
+        "src",
+    },
+}
