@@ -320,11 +320,55 @@ pub entity ingrid_spade_mmu(
         MmuState::Respond     => (false, false, false, false, false, true),
     };
 
-    // TODO(Step 1): Latch request context + Bare/M-mode bypass + canonical check + Respond.
+    let req_accept = is_idle && !rst && !sfence_valid && req_valid;
+    let eff_priv = if priv == 3u2 && mstatus_mprv && !is_fetch(req_access) {
+        mstatus_mpp
+    } else {
+        priv
+    };
+    let eff_is_m = eff_priv == 3u2;
+    let satp_mode: uint<4> = trunc(satp >> 60);
+    let do_bare = eff_is_m || (satp_mode != 8u4);
+    let bare_hi_nonzero = trunc(req_vaddr >> 32) != 0u32;
+    let do_respond_now = do_bare || !is_canonical_sv39(req_vaddr);
+
+    // Keep the accepted request independent of changing core inputs while the
+    // page-table walk is in flight.
+    reg(clk) req_vaddr_r: uint<64> reset(rst: 0u64) = if req_accept { req_vaddr } else { req_vaddr_r };
+    reg(clk) req_access_r: MmuAccess reset(rst: MmuAccess::Fetch) = if req_accept { req_access } else { req_access_r };
+    reg(clk) req_eff_priv_r: uint<2> reset(rst: 0u2) = if req_accept { eff_priv } else { req_eff_priv_r };
+    reg(clk) req_mxr_r: bool reset(rst: false) = if req_accept { mstatus_mxr } else { req_mxr_r };
+    reg(clk) req_sum_r: bool reset(rst: false) = if req_accept { mstatus_sum } else { req_sum_r };
+    reg(clk) req_satp_ppn_r: uint<44> reset(rst: 0u44) = if req_accept { trunc(satp) } else { req_satp_ppn_r };
+
+    reg(clk) rsp_paddr_r: uint<32> reset(rst: 0u32) = if req_accept {
+        if do_bare && !bare_hi_nonzero { trunc(req_vaddr) } else { 0u32 }
+    } else { rsp_paddr_r };
+
+    reg(clk) rsp_fault_r: MmuFault reset(rst: MmuFault::None) = if req_accept {
+        if do_bare && bare_hi_nonzero {
+                MmuFault::AccessFault
+        } else if !do_bare && !is_canonical_sv39(req_vaddr) {
+            MmuFault::PageFault
+        } else {
+            MmuFault::None
+        }
+    } else { rsp_fault_r };
+
+    reg(clk) rsp_eff_is_m_r reset(rst: false) = if req_accept { eff_is_m } else { rsp_eff_is_m_r };
+
     // TODO(Step 2): Wire PtwPmpCheck -> PtwIssueReq -> PtwWaitRsp -> PtwDecode -> Respond.
+    let satp_ppn_hi: uint<24> = trunc(satp >> 20);
+    
+    reg(clk) walk_level_r: uint<2> reset(rst: 2u2) = 0;
+
+    reg(clk) walk_g_r: bool reset(rst: false) 
+
     // TODO(Step 3): Add 16-entry unified FF TLB + TlbLookup + SFENCE.VMA invalidation.
     let next_state = match state {
-        MmuState::Idle => MmuState::Idle,
+        MmuState::Idle => if req_accept {
+            if do_respond_now { MmuState::Respond } else { MmuState::PtwPmpCheck }
+        } else { MmuState::Idle },
         MmuState::PtwPmpCheck => MmuState::Idle,
         MmuState::PtwIssueReq => MmuState::Idle,
         MmuState::PtwWaitRsp => MmuState::Idle,
@@ -335,9 +379,9 @@ pub entity ingrid_spade_mmu(
     MmuResult {
         req_ready: !rst && is_idle && !sfence_valid,
         rsp_valid: !rst && is_respond,
-        rsp_paddr: 0u32,
-        rsp_fault: MmuFault::None,
-        rsp_eff_is_m_mode: false,
+        rsp_paddr: rsp_paddr_r,
+        rsp_fault: rsp_fault_r,
+        rsp_eff_is_m_mode: rsp_eff_is_m_r,
         sfence_ready: !rst && is_idle,
         ptw_pmp_valid: !rst && is_ptw_pmp,
         ptw_pmp_addr: 0u32,
