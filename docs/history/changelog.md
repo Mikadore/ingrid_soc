@@ -145,7 +145,7 @@ records**. For current behavior, always consult the living docs under
   `WEAK_PULL_UP_RESISTOR ON`, added the minimal polled `sw/uart-rx-probe`, and
   verified empty-header idle (`fe=0`), physical `IO0 ↔ IO2` loopback (4/4
   `"U5RX"`), and bidirectional 115200 8N1 Pi Zero 2 W TX+RX (`ovr=0, fe=0`).
-- **Standalone Zig RV64IM minimal kernel baseline (`kernel/`, M1–M5):** Added
+- **Standalone Zig RV64IM minimal kernel baseline (`kernel/`, M1–M6):** Added
   the standalone Zig `0.17.1` kernel project (`ingrid-kernel` /
   `test-kernel-host` in Ninja) with bootloader handoff validation, declarative
   12 KiB shared IPC window (`0x5000..0x7FFF`) in `PlatformMapConfig`, 8 KiB
@@ -154,8 +154,12 @@ records**. For current behavior, always consult the living docs under
   CLINT-timestamped `std.log` + `std.debug.FullPanic` (`RESULT` BRAM `INGRIDER`
   crash record + UART report), full 288 B 31-GPR `TrapFrame` + Direct-mode
   `trapEntry` + static `MTI`/`MSI`/`MEI`/`ecall` dispatch (`kernel/src/trap.zig`),
-  and a 16-slot tickless CLINT `TimerQueue` + race-free `WFI` idle loop
-  (`kernel/src/timer.zig`).
+  a 16-slot tickless CLINT `TimerQueue` + race-free `WFI` idle loop
+  (`kernel/src/timer.zig`), and an ordered, ownership-based dual-ring
+  (`8 × 256 B`) `INGRIPC1` HPS↔kernel mailbox protocol (`kernel/src/mailbox.zig`,
+  `kernel/src/ipc.zig`) supporting `PING`, `ECHO`, `GET_STATS`, backpressure,
+  `HPS_NOTIFY` (SPI 43), and `PAYLOAD_ACTIVE` protection for stray `CMD_BOOT`
+  doorbells.
 - **Verilator simulation speedups:** Parameterized `ingrid_uart_wrapper`
   (`BAUD_DIVISOR`) and `ingrid_boot_slice_sim` (`UART_BAUD_DIVISOR`, overridden
   to `1` for `test_ingrid_kernel_boot` via `SimConfig.test_params` while
