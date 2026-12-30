@@ -43,6 +43,8 @@ compatible.
 | `Zicntr` URO (`cycle`/`time`/`instret`) | Legal | Legal iff `mcounteren[bit] == 1` | Legal iff `mcounteren[bit] && scounteren[bit]` |
 | `Zihpm` MRW (`mhpmevent3..31`, `mhpmcounter3..31`) | Hardwired `0` (RAZ/WI) | Illegal Instruction (cause 2) | Illegal Instruction (cause 2) |
 | `Zihpm` URO (`hpmcounter3..31`) | Reads `0`; writes trap (cause 2) | Illegal Instruction (cause 2; `mcounteren[31:3]==0`) | Illegal Instruction (cause 2; `mcounteren[31:3]==0`) |
+| `Zicbom` (`cbo.{inval,clean,flush}`) | Always permitted (PMP + RAM-only enforced) | Gated by `menvcfg.{CBIE,CBCFE}` (`CBIE=01` runs `inval` as flush) | Gated by `menvcfg` + `senvcfg` (`01` overrides `11` to flush) |
+| `Zifencei` (`FENCE.I`), `Zihintntl`, `Zicbop`, `Zihintpause` (`PAUSE`) | Legal | Legal | Legal |
 | `Zimop` (`MOP.R.0..31`, `MOP.RR.0..7`) & `Zcmop` (`C.MOP.{1..15}`) | Legal (`rd = 0` / NOP) | Legal (`rd = 0` / NOP) | Legal (`rd = 0` / NOP) |
 
 ### Hardware Delegation Masks & Resident Monitor Configuration

@@ -36,6 +36,8 @@ from cocotb.triggers import FallingEdge, RisingEdge, Timer, with_timeout
 
 from sim.test.test_ingrid_boot_slice import (
     BootSliceBench,
+    CACHE_CTRL,
+    CACHE_CTRL_REGS,
     CMD_BOOT,
     CORE_CLOCK_PERIOD_PS,
     MBOX,
@@ -50,6 +52,10 @@ from sim.test.test_ingrid_boot_slice import (
     UART_OVERSAMPLE,
     _decode_reason,
 )
+
+CMD_INVAL_ALL = 1 << CACHE_CTRL["bitfields"]["CMD"]["INVAL_ALL"]
+ST_BUSY = 1 << CACHE_CTRL["bitfields"]["STATUS"]["BUSY"]
+ST_INVAL_DONE = 1 << CACHE_CTRL["bitfields"]["STATUS"]["INVAL_DONE"]
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SIM_UART_BAUD_DIVISOR = int(
@@ -588,6 +594,18 @@ async def kernel_m6_panic_reports_uart_and_bram_on_stack_guard_corruption(dut):
 
     top_guard_addr = STACK_GUARD_BOTTOM + STACK_GUARD_SIZE - 8
     bench.ddr.xor_byte(top_guard_addr, 0x01)
+    # Invalidate ingrid_cache_l1_v0 after mutating backing DDR directly from
+    # the HPS side so the next heartbeat stack-guard check observes the
+    # injected corruption instead of hitting the cached clean L1 line.
+    await bench.cache_ctrl.write32(CACHE_CTRL_REGS["CMD"], CMD_INVAL_ALL)
+    st = 0
+    for _ in range(200):
+        st = await bench.cache_ctrl.read64(CACHE_CTRL_REGS["STATUS"])
+        if (st & ST_BUSY) == 0:
+            break
+    assert (st & ST_INVAL_DONE) == ST_INVAL_DONE, (
+        f"CACHE_CTRL.CMD.INVAL_ALL did not complete cleanly: status={st:#x}"
+    )
 
     panic_line = (await with_timeout(panic_task, 15_000_000, "ns")).decode("ascii")
     match = re.fullmatch(
