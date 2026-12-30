@@ -42,8 +42,8 @@ Files:
     noncached mmap) and explicit `/dev/mem` (`O_SYNC` multi-page mmap + ARM
     `dmb sy`) fallback.
   - `src/protocol/cache_ctrl.rs` — `ingrid_cache_ctrl` (`0xFF20_9000`, UIO
-    `ingrid-cache`) identity/capabilities (`HAS_CACHE_STORAGE=0` on the bypass
-    seam), live status/dirty-bank observation, `DRAIN`/`DRAIN_FORCE`/`INVAL_ALL`
+    `ingrid-cache`) identity/capabilities (`HAS_CACHE_STORAGE=1`, 16 KiB
+    direct-mapped write-through L1), live status/dirty-bank observation, `DRAIN`/`DRAIN_FORCE`/`INVAL_ALL`
     maintenance commands, and sticky `ERR_CLEAR` recovery.
   - `src/protocol/boot.rs` — docs/19 §6.5 ordering + DDR3 active-payload
     ownership guard (`execute`, `execute_with_mode`, `check_staging_ownership`,
@@ -309,7 +309,7 @@ Hardware validation boundary:
 - **Verified by `SimBackend` + `verilator_e2e` / `verilator_cli_e2e`:** the real
   Rust HAL, `Mmio`, `Bram`, `Ddr`, `CacheCtrl`, `Mailbox`, `BringupControl`,
   `boot::execute_with_mode`, Tokio `AsyncIpc`, and `ingrid-hps` CLI talking to
-  real RTL (Spade RV64IM core + `ingrid_cache_seam`, `ingrid_spade_core_wrapper`,
+  real RTL (Spade RV64IM core + `ingrid_cache_l1_v0`, `ingrid_spade_core_wrapper`,
   `ingrid_bringup` 4-bit `drain_stage`, `ingrid_cache_ctrl`, `ingrid_mailbox`,
   `ingrid_uart`, `ingrid_clint`, 32 KiB dual-port shared BRAM) plus the shared
   64 MiB behavioral `DdrMemoryModel` and real linked Zig firmware
@@ -390,9 +390,9 @@ before reading/writing the seven-bit PIO.
   performs an HPS-requested warm core restart: quiesces the core's Avalon-MM
   master (including any stalled/delayed DDR transaction), executes the 5-slave
   low-bus write-commit barrier (`BRAM`, `MBOX`, `UART`, `CLINT`, `CACHE_CTRL`),
-  runs platform DDR drain (`DRAIN_DDR`) and `ingrid_cache_seam` invalidation
+  runs platform DDR drain (`DRAIN_DDR`) and `ingrid_cache_l1_v0` invalidation
   (`INVAL_CACHE`) without resetting `mm_interconnect_0`, `onchip_memory2_0`,
-  `ingrid_cache_seam`, or DDR3, synchronously soft-resets the core, UART,
+  `ingrid_cache_l1_v0`, or DDR3, synchronously soft-resets the core, UART,
   CLINT, `ingrid_cache_ctrl`, and mailbox, and either holds the core in reset
   (`--hold`, `AUTO_RESUME=0`) or resumes from PC `0x0000` (`--auto-resume`,
   `AUTO_RESUME=1`, default). It verifies `RESTART_EPOCH` increments and the

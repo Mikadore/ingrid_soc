@@ -347,9 +347,9 @@ def project(root: Path) -> ProjectConfig:
             (_P("build/spade.sv"),),
             "ingrid_spade_core",
         ),
-        "ingrid_cache_seam": FileSet(
-            "ingrid_cache_seam",
-            "generated Spade 64-bit<->256-bit DDR3 cache seam Cocotb top",
+        "ingrid_cache_l1_v0": FileSet(
+            "ingrid_cache_l1_v0",
+            "generated Spade 16 KiB unified L1 cache Cocotb top",
             (_P("build/spade.sv"),),
             "ingrid_spade_core",
         ),
@@ -623,13 +623,13 @@ def project(root: Path) -> ProjectConfig:
         cache_ctrl_id=0x494E475243414348,  # "INGRCACH"
         cache_ctrl_version=1,
         cache_ctrl_line_log2=5,  # 32-byte line (256-bit f2h_sdram0 beat)
-        cache_ctrl_has_cache_storage=False,
+        cache_ctrl_has_cache_storage=True,
         cache_ctrl_unified_i_d=True,
         cache_ctrl_has_drain=True,
         cache_ctrl_has_inval_all=True,
         cache_ctrl_has_writeback=False,
-        cache_ctrl_size_kib=0,
-        cache_ctrl_ways=0,
+        cache_ctrl_size_kib=16,
+        cache_ctrl_ways=1,
         cache_ctrl_regs=(
             CacheCtrlRegister("ID", 0x00, "ro"),
             CacheCtrlRegister("CAPS", 0x08, "ro"),
@@ -1037,7 +1037,7 @@ def project(root: Path) -> ProjectConfig:
             ("test_ingrid_clint_irq", "ingrid_boot_slice_sim"),
             ("test_ingrid_kernel_boot", "ingrid_boot_slice_sim"),
             ("test_ingrid_uart_rx_probe", "ingrid_boot_slice_sim"),
-            ("test_spade_cache_seam", "ingrid_cache_seam"),
+            ("test_spade_cache_l1_v0", "ingrid_cache_l1_v0"),
             ("test_ingrid_ddr_wrapper", "ingrid_boot_slice_sim"),
         ),
         # ARCHIVED hand-written SystemVerilog twin suites
@@ -1282,7 +1282,7 @@ def project(root: Path) -> ProjectConfig:
             _P("src/alu.spade"),
             _P("src/avalon_mm.spade"),
             _P("src/bitmanip.spade"),
-            _P("src/cache_seam.spade"),
+            _P("src/cache_l1_v0.spade"),
             _P("src/clint.spade"),
             _P("src/common.spade"),
             _P("src/csr.spade"),

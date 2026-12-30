@@ -1,6 +1,6 @@
 // Platform Designer wrapper for the sequential RV64IM Spade core with:
 //   1. Hardware-enforced core address routing & isolation pre-interconnect:
-//        - 0x8000_0000..0x83FF_FFFF (64 MiB DDR) -> Spade `ingrid_cache_seam`
+//        - 0x8000_0000..0x83FF_FFFF (64 MiB DDR) -> Spade `ingrid_cache_l1_v0`
 //          -> direct 256-bit `avm_ddr` (`hps_0.f2h_sdram0_data`, WORDS),
 //          hardwired to `27'h180_0000..27'h19F_FFFF` (phys `0x3000_0000..0x33FF_FFFF`).
 //        - Valid low-bus windows (BRAM 0x0..0x7FFF, mailbox 0x20000..0x200FF,
@@ -12,7 +12,7 @@
 //   2. Cyclone V multi-bank DDR ordering (`dirty_bank_mask[7:0]` on
 //      `ddr_offset[14:12]`):
 //        - Tracks every accepted 256-bit DDR write by Cyclone V SDRAM bank.
-//        - Platform DDR drain executes `seam.drain_req -> drain_ack` followed
+//        - Platform DDR drain executes `cache.drain_req -> drain_ack` followed
 //          by a 1-beat 256-bit readback barrier to each dirty bank (or all 8
 //          banks on `maint_drain_force`), proving SDRAM commit across banks
 //          even with `sdr.ctrlcfg.REORDEREN=1` (`INTER_BANK`).
@@ -27,9 +27,9 @@
 //        - Quiesces any in-flight low-bus or DDR command (preserving Avalon
 //          command stability), runs 5 low-bus write-commit barrier reads
 //          (BRAM, mailbox, UART, CLINT, cache_ctrl), runs platform DDR drain
-//          (`seam.drain` + dirty-bank readbacks) and `seam.inval`, then asserts
+//          (`cache.drain` + dirty-bank readbacks) and `cache.inval`, then asserts
 //          `core_soft_rst` and `periph_soft_rst` (`uart`/`clint`/`cache_ctrl`).
-//        - `ingrid_cache_seam` receives ONLY hard `rst` — never pulsed during
+//        - `ingrid_cache_l1_v0` receives ONLY hard `rst` — never pulsed during
 //          warm restart.
 
 import ingrid_bringup_map_pkg::*;
@@ -138,11 +138,11 @@ module ingrid_spade_core_wrapper (
         C_WAIT_CORE_RD      = 4'd3,
         C_BARRIER_ISSUE     = 4'd4,
         C_BARRIER_WAIT      = 4'd5,
-        C_DDR_DRAIN_SEAM    = 4'd6,
+        C_DDR_DRAIN_CACHE    = 4'd6,
         C_DDR_DRAIN_DROP    = 4'd7,
         C_DDR_BANK_ISSUE    = 4'd8,
         C_DDR_BANK_WAIT     = 4'd9,
-        C_INVAL_SEAM        = 4'd10,
+        C_INVAL_CACHE        = 4'd10,
         C_INVAL_DROP        = 4'd11,
         C_MAINT_ACK         = 4'd12,
         C_HOLD_RESET        = 4'd13,
@@ -180,9 +180,9 @@ module ingrid_spade_core_wrapper (
     logic [2:0]  drain_bank_idx_q;
     logic        ddr_wrapper_own_q;
 
-    // Seam maintenance handshake & ingrid_cache_ctrl ack outputs.
-    logic        seam_drain_req_q;
-    logic        seam_inval_req_q;
+    // Cache maintenance handshake & ingrid_cache_ctrl ack outputs.
+    logic        cache_drain_req_q;
+    logic        cache_inval_req_q;
     logic        maint_ack_q;
 
     logic        status_halt_q;
@@ -207,19 +207,19 @@ module ingrid_spade_core_wrapper (
     logic        core_order_req;
     wire         core_order_ack = (shim_state == C_CORE_ORDER_ACK);
 
-    // Spade `ingrid_cache_seam` internal connections.
-    logic        seam_core_waitrequest;
-    logic [63:0] seam_core_readdata;
-    logic        seam_core_readdatavalid;
-    logic [25:0] seam_ddr_address;
-    logic        seam_ddr_read;
-    logic        seam_ddr_write;
-    logic [255:0] seam_ddr_writedata;
-    logic [31:0] seam_ddr_byteenable;
-    logic        seam_drain_ack;
-    logic        seam_inval_ack;
-    logic        seam_busy;
-    logic        seam_err_protocol;
+    // Spade `ingrid_cache_l1_v0` internal connections.
+    logic        cache_core_waitrequest;
+    logic [63:0] cache_core_readdata;
+    logic        cache_core_readdatavalid;
+    logic [25:0] cache_ddr_address;
+    logic        cache_ddr_read;
+    logic        cache_ddr_write;
+    logic [255:0] cache_ddr_writedata;
+    logic [31:0] cache_ddr_byteenable;
+    logic        cache_drain_ack;
+    logic        cache_inval_ack;
+    logic        cache_busy;
+    logic        cache_err_protocol;
 
     wire core_rst = rst | core_soft_rst;
 
@@ -276,11 +276,11 @@ module ingrid_spade_core_wrapper (
                     default: return INGRID_BRINGUP_DRAIN_STAGE_BARRIER_CACHE_CTRL;
                 endcase
             end
-            C_DDR_DRAIN_SEAM,
+            C_DDR_DRAIN_CACHE,
             C_DDR_DRAIN_DROP,
             C_DDR_BANK_ISSUE,
             C_DDR_BANK_WAIT: return INGRID_BRINGUP_DRAIN_STAGE_DRAIN_DDR;
-            C_INVAL_SEAM,
+            C_INVAL_CACHE,
             C_INVAL_DROP:    return INGRID_BRINGUP_DRAIN_STAGE_INVAL_CACHE;
             C_HOLD_RESET,
             C_WAIT_COMPLETE: return INGRID_BRINGUP_DRAIN_STAGE_HOLD_RESET;
@@ -339,7 +339,7 @@ module ingrid_spade_core_wrapper (
         : (outstanding_low_read && !avm_readdatavalid);
 
     wire any_cmd_stalled = (low_cmd_active && avm_waitrequest) ||
-                           (ddr_cmd_active && seam_core_waitrequest);
+                           (ddr_cmd_active && cache_core_waitrequest);
 
     // ------------------------------------------------------------------
     // Low-bus Avalon-MM master (`avm` -> `mm_interconnect_0`).
@@ -359,9 +359,9 @@ module ingrid_spade_core_wrapper (
     // Prefix bits [26:21] are hardwired to INGRID_DDR_F2SDRAM_WORD_PREFIX
     // (6'h0C -> 0x3000_0000..0x33FF_FFFF, 64 MiB).
     // ------------------------------------------------------------------
-    wire [26:0] seam_f2sdram_word_addr = {
+    wire [26:0] cache_f2sdram_word_addr = {
         INGRID_DDR_F2SDRAM_WORD_PREFIX[5:0],
-        seam_ddr_address[25:5]
+        cache_ddr_address[25:5]
     };
     wire [26:0] barrier_f2sdram_word_addr = {
         INGRID_DDR_F2SDRAM_WORD_PREFIX[5:0],
@@ -371,22 +371,22 @@ module ingrid_spade_core_wrapper (
     };
     wire ddr_bank_read_en = ddr_wrapper_own_q && (shim_state == C_DDR_BANK_ISSUE);
 
-    assign avm_ddr_address    = ddr_wrapper_own_q ? barrier_f2sdram_word_addr : seam_f2sdram_word_addr;
+    assign avm_ddr_address    = ddr_wrapper_own_q ? barrier_f2sdram_word_addr : cache_f2sdram_word_addr;
     assign avm_ddr_burstcount = 8'd1;
-    assign avm_ddr_read       = ddr_wrapper_own_q ? ddr_bank_read_en : seam_ddr_read;
-    assign avm_ddr_write      = ddr_wrapper_own_q ? 1'b0             : seam_ddr_write;
-    assign avm_ddr_writedata  = ddr_wrapper_own_q ? 256'b0           : seam_ddr_writedata;
-    assign avm_ddr_byteenable = ddr_wrapper_own_q ? 32'hFFFF_FFFF    : seam_ddr_byteenable;
+    assign avm_ddr_read       = ddr_wrapper_own_q ? ddr_bank_read_en : cache_ddr_read;
+    assign avm_ddr_write      = ddr_wrapper_own_q ? 1'b0             : cache_ddr_write;
+    assign avm_ddr_writedata  = ddr_wrapper_own_q ? 256'b0           : cache_ddr_writedata;
+    assign avm_ddr_byteenable = ddr_wrapper_own_q ? 32'hFFFF_FFFF    : cache_ddr_byteenable;
 
-    // Suppress DDR responses toward `ingrid_cache_seam` during wrapper-owned
-    // bank readbacks so `seam.err_protocol` never triggers.
-    wire        seam_ddr_waitrequest_in   = ddr_wrapper_own_q ? 1'b1 : avm_ddr_waitrequest;
-    wire        seam_ddr_readdatavalid_in = ddr_wrapper_own_q ? 1'b0 : avm_ddr_readdatavalid;
-    wire [255:0] seam_ddr_readdata_in     = avm_ddr_readdata;
+    // Suppress DDR responses toward `ingrid_cache_l1_v0` during wrapper-owned
+    // bank readbacks so `cache_err_protocol` never triggers.
+    wire        cache_ddr_waitrequest_in   = ddr_wrapper_own_q ? 1'b1 : avm_ddr_waitrequest;
+    wire        cache_ddr_readdatavalid_in = ddr_wrapper_own_q ? 1'b0 : avm_ddr_readdatavalid;
+    wire [255:0] cache_ddr_readdata_in     = avm_ddr_readdata;
 
     // Track accepted DDR writes by Cyclone V bank (offset[14:12]).
-    wire ddr_write_accepted = !rst && !ddr_wrapper_own_q && seam_ddr_write && !avm_ddr_waitrequest;
-    wire [2:0] ddr_write_bank = seam_ddr_address[14:12];
+    wire ddr_write_accepted = !rst && !ddr_wrapper_own_q && cache_ddr_write && !avm_ddr_waitrequest;
+    wire [2:0] ddr_write_bank = cache_ddr_address[14:12];
 
     // Bank-drain completion helpers.
     wire [7:0] bank_clear_mask = 8'h01 << drain_bank_idx_q;
@@ -403,16 +403,16 @@ module ingrid_spade_core_wrapper (
 
     assign core_avm_waitrequest = bus_gated         ? 1'b1 :
                                   auto_drain_needed ? 1'b1 :
-                                  is_ddr            ? seam_core_waitrequest :
+                                  is_ddr            ? cache_core_waitrequest :
                                   is_low_valid      ? avm_waitrequest :
                                                       1'b0;
 
     wire low_rdv_to_core      = core_bus_rsp_window && avm_readdatavalid;
-    wire seam_rdv_to_core     = core_bus_rsp_window && seam_core_readdatavalid;
+    wire cache_rdv_to_core     = core_bus_rsp_window && cache_core_readdatavalid;
     wire unmapped_rdv_to_core = unmapped_cmd_accept && core_avm_read;
 
-    assign core_avm_readdatavalid = low_rdv_to_core || seam_rdv_to_core || unmapped_rdv_to_core;
-    assign core_avm_readdata      = seam_rdv_to_core     ? seam_core_readdata :
+    assign core_avm_readdatavalid = low_rdv_to_core || cache_rdv_to_core || unmapped_rdv_to_core;
+    assign core_avm_readdata      = cache_rdv_to_core     ? cache_core_readdata :
                                     unmapped_rdv_to_core ? 64'b0 :
                                                            avm_readdata;
 
@@ -449,8 +449,8 @@ module ingrid_spade_core_wrapper (
             bank_todo_q        <= 8'h00;
             drain_bank_idx_q   <= 3'd0;
             ddr_wrapper_own_q  <= 1'b0;
-            seam_drain_req_q   <= 1'b0;
-            seam_inval_req_q   <= 1'b0;
+            cache_drain_req_q   <= 1'b0;
+            cache_inval_req_q   <= 1'b0;
             maint_ack_q        <= 1'b0;
 
             status_halt_q      <= 1'b0;
@@ -494,8 +494,8 @@ module ingrid_spade_core_wrapper (
                     drain_ack_q          <= 1'b0;
                     reset_ack_q          <= 1'b0;
                     ddr_wrapper_own_q    <= 1'b0;
-                    seam_drain_req_q     <= 1'b0;
-                    seam_inval_req_q     <= 1'b0;
+                    cache_drain_req_q     <= 1'b0;
+                    cache_inval_req_q     <= 1'b0;
                     maint_ack_q          <= 1'b0;
                     op_owner             <= OWNER_NONE;
 
@@ -508,14 +508,14 @@ module ingrid_spade_core_wrapper (
                         maint_from_held  <= 1'b1;
                         maint_is_inval   <= 1'b0;
                         drain_force_q    <= maint_drain_force;
-                        seam_drain_req_q <= 1'b1;
-                        shim_state       <= C_DDR_DRAIN_SEAM;
+                        cache_drain_req_q <= 1'b1;
+                        shim_state       <= C_DDR_DRAIN_CACHE;
                     end else if (maint_inval_req) begin
                         op_owner         <= OWNER_MAINT;
                         maint_from_held  <= 1'b1;
                         maint_is_inval   <= 1'b1;
-                        seam_inval_req_q <= 1'b1;
-                        shim_state       <= C_INVAL_SEAM;
+                        cache_inval_req_q <= 1'b1;
+                        shim_state       <= C_INVAL_CACHE;
                     end else if (release_sync) begin
                         core_soft_rst <= 1'b0;
                         bus_gated     <= 1'b0;
@@ -526,8 +526,8 @@ module ingrid_spade_core_wrapper (
                 C_RUN: begin
                     op_owner             <= OWNER_NONE;
                     ddr_wrapper_own_q    <= 1'b0;
-                    seam_drain_req_q     <= 1'b0;
-                    seam_inval_req_q     <= 1'b0;
+                    cache_drain_req_q     <= 1'b0;
+                    cache_inval_req_q     <= 1'b0;
                     maint_ack_q          <= 1'b0;
                     outstanding_low_read <= next_outstanding_low_read;
 
@@ -558,11 +558,11 @@ module ingrid_spade_core_wrapper (
                             if (next_outstanding_low_read) begin
                                 shim_state <= C_WAIT_CORE_RD;
                             end else if (maint_drain_req) begin
-                                seam_drain_req_q <= 1'b1;
-                                shim_state       <= C_DDR_DRAIN_SEAM;
+                                cache_drain_req_q <= 1'b1;
+                                shim_state       <= C_DDR_DRAIN_CACHE;
                             end else begin
-                                seam_inval_req_q <= 1'b1;
-                                shim_state       <= C_INVAL_SEAM;
+                                cache_inval_req_q <= 1'b1;
+                                shim_state       <= C_INVAL_CACHE;
                             end
                         end
                     end else if (core_order_req) begin
@@ -579,8 +579,8 @@ module ingrid_spade_core_wrapper (
                         op_owner         <= OWNER_AUTO;
                         drain_force_q    <= 1'b0;
                         bus_gated        <= 1'b1;
-                        seam_drain_req_q <= 1'b1;
-                        shim_state       <= C_DDR_DRAIN_SEAM;
+                        cache_drain_req_q <= 1'b1;
+                        shim_state       <= C_DDR_DRAIN_CACHE;
                     end
                 end
 
@@ -599,11 +599,11 @@ module ingrid_spade_core_wrapper (
                             barrier_idx <= 3'd0;
                             shim_state  <= C_BARRIER_ISSUE;
                         end else if (maint_is_inval) begin
-                            seam_inval_req_q <= 1'b1;
-                            shim_state       <= C_INVAL_SEAM;
+                            cache_inval_req_q <= 1'b1;
+                            shim_state       <= C_INVAL_CACHE;
                         end else begin
-                            seam_drain_req_q <= 1'b1;
-                            shim_state       <= C_DDR_DRAIN_SEAM;
+                            cache_drain_req_q <= 1'b1;
+                            shim_state       <= C_DDR_DRAIN_CACHE;
                         end
                     end
                 end
@@ -619,11 +619,11 @@ module ingrid_spade_core_wrapper (
                             barrier_idx <= 3'd0;
                             shim_state  <= C_BARRIER_ISSUE;
                         end else if (maint_is_inval) begin
-                            seam_inval_req_q <= 1'b1;
-                            shim_state       <= C_INVAL_SEAM;
+                            cache_inval_req_q <= 1'b1;
+                            shim_state       <= C_INVAL_CACHE;
                         end else begin
-                            seam_drain_req_q <= 1'b1;
-                            shim_state       <= C_DDR_DRAIN_SEAM;
+                            cache_drain_req_q <= 1'b1;
+                            shim_state       <= C_DDR_DRAIN_CACHE;
                         end
                     end
                 end
@@ -634,8 +634,8 @@ module ingrid_spade_core_wrapper (
                         if (avm_readdatavalid) begin
                             if (barrier_idx == 3'd4) begin
                                 drain_force_q    <= 1'b0;
-                                seam_drain_req_q <= 1'b1;
-                                shim_state       <= C_DDR_DRAIN_SEAM;
+                                cache_drain_req_q <= 1'b1;
+                                shim_state       <= C_DDR_DRAIN_CACHE;
                             end else begin
                                 barrier_idx <= barrier_idx + 3'd1;
                                 shim_state  <= C_BARRIER_ISSUE;
@@ -650,8 +650,8 @@ module ingrid_spade_core_wrapper (
                     if (avm_readdatavalid) begin
                         if (barrier_idx == 3'd4) begin
                             drain_force_q    <= 1'b0;
-                            seam_drain_req_q <= 1'b1;
-                            shim_state       <= C_DDR_DRAIN_SEAM;
+                            cache_drain_req_q <= 1'b1;
+                            shim_state       <= C_DDR_DRAIN_CACHE;
                         end else begin
                             barrier_idx <= barrier_idx + 3'd1;
                             shim_state  <= C_BARRIER_ISSUE;
@@ -659,19 +659,19 @@ module ingrid_spade_core_wrapper (
                     end
                 end
 
-                // Shared Platform DDR Drain: (1) 4-phase seam.drain, (2) per-dirty-bank readbacks.
-                C_DDR_DRAIN_SEAM: begin
-                    seam_drain_req_q <= 1'b1;
-                    if (seam_drain_ack) begin
-                        seam_drain_req_q <= 1'b0;
+                // Shared Platform DDR Drain: (1) 4-phase cache.drain, (2) per-dirty-bank readbacks.
+                C_DDR_DRAIN_CACHE: begin
+                    cache_drain_req_q <= 1'b1;
+                    if (cache_drain_ack) begin
+                        cache_drain_req_q <= 1'b0;
                         bank_todo_q      <= drain_force_q ? 8'hFF : dirty_bank_mask_q;
                         shim_state       <= C_DDR_DRAIN_DROP;
                     end
                 end
 
                 C_DDR_DRAIN_DROP: begin
-                    seam_drain_req_q <= 1'b0;
-                    if (!seam_drain_ack) begin
+                    cache_drain_req_q <= 1'b0;
+                    if (!cache_drain_ack) begin
                         if (bank_todo_q != 8'h00) begin
                             drain_bank_idx_q  <= first_set_bank(bank_todo_q);
                             ddr_wrapper_own_q <= 1'b1;
@@ -680,8 +680,8 @@ module ingrid_spade_core_wrapper (
                             ddr_wrapper_own_q <= 1'b0;
                             case (op_owner)
                                 OWNER_RESTART: begin
-                                    seam_inval_req_q <= 1'b1;
-                                    shim_state       <= C_INVAL_SEAM;
+                                    cache_inval_req_q <= 1'b1;
+                                    shim_state       <= C_INVAL_CACHE;
                                 end
                                 OWNER_MAINT: begin
                                     maint_ack_q <= 1'b1;
@@ -716,8 +716,8 @@ module ingrid_spade_core_wrapper (
                                 ddr_wrapper_own_q <= 1'b0;
                                 case (op_owner)
                                     OWNER_RESTART: begin
-                                        seam_inval_req_q <= 1'b1;
-                                        shim_state       <= C_INVAL_SEAM;
+                                        cache_inval_req_q <= 1'b1;
+                                        shim_state       <= C_INVAL_CACHE;
                                     end
                                     OWNER_MAINT: begin
                                         maint_ack_q <= 1'b1;
@@ -754,8 +754,8 @@ module ingrid_spade_core_wrapper (
                             ddr_wrapper_own_q <= 1'b0;
                             case (op_owner)
                                 OWNER_RESTART: begin
-                                    seam_inval_req_q <= 1'b1;
-                                    shim_state       <= C_INVAL_SEAM;
+                                    cache_inval_req_q <= 1'b1;
+                                    shim_state       <= C_INVAL_CACHE;
                                 end
                                 OWNER_MAINT: begin
                                     maint_ack_q <= 1'b1;
@@ -788,18 +788,18 @@ module ingrid_spade_core_wrapper (
                     end
                 end
 
-                // Shared 4-phase cache-seam invalidate-all handshake.
-                C_INVAL_SEAM: begin
-                    seam_inval_req_q <= 1'b1;
-                    if (seam_inval_ack) begin
-                        seam_inval_req_q <= 1'b0;
+                // Shared 4-phase L1 cache invalidate-all handshake.
+                C_INVAL_CACHE: begin
+                    cache_inval_req_q <= 1'b1;
+                    if (cache_inval_ack) begin
+                        cache_inval_req_q <= 1'b0;
                         shim_state       <= C_INVAL_DROP;
                     end
                 end
 
                 C_INVAL_DROP: begin
-                    seam_inval_req_q <= 1'b0;
-                    if (!seam_inval_ack) begin
+                    cache_inval_req_q <= 1'b0;
+                    if (!cache_inval_ack) begin
                         if (op_owner == OWNER_RESTART) begin
                             core_soft_rst   <= 1'b1;
                             periph_soft_rst <= 1'b1;
@@ -899,12 +899,12 @@ module ingrid_spade_core_wrapper (
     assign maint_err_timeout   = 1'b0;
     assign ddr_dirty           = |dirty_bank_mask_q;
     assign dirty_bank_mask     = dirty_bank_mask_q;
-    assign err_protocol_pulse  = seam_err_protocol;
+    assign err_protocol_pulse  = cache_err_protocol;
     assign err_unmapped_pulse  = unmapped_cmd_accept;
 
     // ------------------------------------------------------------------
-    // Spade RV64IM core + Spade unified cache seam (`src/cache_seam.spade`).
-    // `ingrid_cache_seam` receives ONLY hard `rst` — never warm-restart reset.
+    // Spade RV64IM core + Spade unified L1 cache (`src/cache_l1_v0.spade`).
+    // `ingrid_cache_l1_v0` receives ONLY hard `rst` — never warm-restart reset.
     // ------------------------------------------------------------------
     ingrid_spade_core u_ingrid_spade_core (
         .clk               (clk),
@@ -932,7 +932,7 @@ module ingrid_spade_core_wrapper (
         .dbg_value         (dbg_value)
     );
 
-    ingrid_cache_seam u_ingrid_cache_seam (
+    ingrid_cache_l1_v0 u_ingrid_cache_l1_v0 (
         .clk                (clk),
         .rst                (rst),
         .core_address       (core_avm_address[25:0]),
@@ -940,23 +940,23 @@ module ingrid_spade_core_wrapper (
         .core_write         (!bus_gated && is_ddr && core_avm_write),
         .core_writedata     (core_avm_writedata),
         .core_byteenable    (core_avm_byteenable),
-        .core_waitrequest   (seam_core_waitrequest),
-        .core_readdata      (seam_core_readdata),
-        .core_readdatavalid (seam_core_readdatavalid),
-        .ddr_waitrequest    (seam_ddr_waitrequest_in),
-        .ddr_readdata       (seam_ddr_readdata_in),
-        .ddr_readdatavalid  (seam_ddr_readdatavalid_in),
-        .ddr_address        (seam_ddr_address),
-        .ddr_read           (seam_ddr_read),
-        .ddr_write          (seam_ddr_write),
-        .ddr_writedata      (seam_ddr_writedata),
-        .ddr_byteenable     (seam_ddr_byteenable),
-        .drain_req          (seam_drain_req_q),
-        .drain_ack          (seam_drain_ack),
-        .inval_req          (seam_inval_req_q),
-        .inval_ack          (seam_inval_ack),
-        .busy               (seam_busy),
-        .err_protocol       (seam_err_protocol)
+        .core_waitrequest   (cache_core_waitrequest),
+        .core_readdata      (cache_core_readdata),
+        .core_readdatavalid (cache_core_readdatavalid),
+        .ddr_waitrequest    (cache_ddr_waitrequest_in),
+        .ddr_readdata       (cache_ddr_readdata_in),
+        .ddr_readdatavalid  (cache_ddr_readdatavalid_in),
+        .ddr_address        (cache_ddr_address),
+        .ddr_read           (cache_ddr_read),
+        .ddr_write          (cache_ddr_write),
+        .ddr_writedata      (cache_ddr_writedata),
+        .ddr_byteenable     (cache_ddr_byteenable),
+        .drain_req          (cache_drain_req_q),
+        .drain_ack          (cache_drain_ack),
+        .inval_req          (cache_inval_req_q),
+        .inval_ack          (cache_inval_ack),
+        .busy               (cache_busy),
+        .err_protocol       (cache_err_protocol)
     );
 endmodule
 

@@ -1447,7 +1447,7 @@ impl IngridHps {
     ///    and verifies mailbox identity & IRQ capabilities *before* touching any
     ///    reset or memory register (zero side effects on bad arguments).
     /// 2. Executes a DDR-safe warm core reset into `--hold` (`AUTO_RESUME=0`),
-    ///    draining low-bus slaves + Cyclone V DDR banks + `ingrid_cache_seam`,
+    ///    draining low-bus slaves + Cyclone V DDR banks + `ingrid_cache_l1_v0`,
     ///    soft-resetting core/UART/CLINT/`cache_ctrl`/mailbox, and surfacing
     ///    typed [`crate::DrainStage`] timeouts while leaving the core safely
     ///    held/parked on error.

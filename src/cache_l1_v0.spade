@@ -1,11 +1,11 @@
-// Unified cache seam for the RV64IM core's 64 MiB DDR window.
+// v0 16 KiB direct-mapped unified L1 cache for the RV64IM core's 64 MiB DDR window.
 //
-// This entity defines the stable hardware boundary between the 64-bit
+// This entity sits at the stable hardware boundary between the 64-bit
 // core-facing DDR Avalon-MM path and the 256-bit (32-byte line) SDRAM-facing
 // Avalon-MM path (`hps_0.f2h_sdram0`, bridged through the platform wrapper).
 //
-// Current implementation: 16 KiB direct-mapped unified L1 cache (512 sets x
-// 32-byte lines) behind the stable seam boundary:
+// Architecture (`ingrid_cache_l1_v0`): 16 KiB direct-mapped unified L1 cache
+// (512 sets x 32-byte lines):
 //   * Address split (`core_address[25:0]`):
 //       [25:14] 12-bit tag | [13:5] 9-bit set index | [4:3] 64-bit lane | [2:0] ignored
 //   * Policy: synchronous write-through, no-write-allocate, zero posted write
@@ -57,20 +57,20 @@
 //       retires to the core first; no new core command is accepted until the
 //       maintenance handshake finishes.
 //     - `drain_req` has priority over `inval_req` when both are asserted.
-//     - `busy` is high whenever `!rst` and the seam is not in `Idle`.
+//     - `busy` is high whenever `!rst` and the cache FSM is not in `Idle`.
 //     - `err_protocol` pulses high (when `!rst`) on illegal simultaneous
 //       `core_read && core_write` or unexpected `ddr_readdatavalid` when no DDR
 //       read response can legally arrive.
 //
 // Platform-specific Cyclone V SDRAM bank-reordering barriers are owned outside
-// this entity (in the platform wrapper), keeping this seam platform-agnostic.
+// this entity (in the platform wrapper), keeping this cache platform-agnostic.
 
 use ingrid_spade::avalon_mm::{
     AvalonMasterMM, AvalonSlaveMM, read_accepted, write_accepted,
     require_avalon_width,
 };
 
-enum SeamState {
+enum CacheState {
     Idle,
     Lookup,
     IssueWrite,
@@ -189,7 +189,7 @@ fn merge_u64(old: uint<64>, new: uint<64>, be: uint<8>) -> uint<64> {
 }
 
 #[no_mangle(all)]
-entity ingrid_cache_seam(
+entity ingrid_cache_l1_v0(
     clk: clock,
     rst: bool,
     // Core-facing Avalon-MM slave (64-bit, 26-bit byte offset in 64 MiB DDR).
@@ -251,7 +251,7 @@ entity ingrid_cache_seam(
     let (d3_rd, d3_wr)   = inst std::mem::simple_dual_port_ram::<uint<64>, 512>(clk, clk);
 
     decl next_state;
-    reg(clk) state: SeamState reset(rst: SeamState::Idle) = next_state;
+    reg(clk) state: CacheState reset(rst: CacheState::Idle) = next_state;
 
     let (
         is_idle,
@@ -264,15 +264,15 @@ entity ingrid_cache_seam(
         is_drain_ack,
         is_inval_ack,
     ) = match state {
-        SeamState::Idle           => (true,  false, false, false, false, false, false, false, false),
-        SeamState::Lookup         => (false, true,  false, false, false, false, false, false, false),
-        SeamState::IssueWrite     => (false, false, true,  false, false, false, false, false, false),
-        SeamState::WriteAck       => (false, false, false, true,  false, false, false, false, false),
-        SeamState::IssueRead      => (false, false, false, false, true,  false, false, false, false),
-        SeamState::WaitRead       => (false, false, false, false, false, true,  false, false, false),
-        SeamState::ReadAckRespond => (false, false, false, false, false, false, true,  false, false),
-        SeamState::DrainAck       => (false, false, false, false, false, false, false, true,  false),
-        SeamState::InvalAck       => (false, false, false, false, false, false, false, false, true),
+        CacheState::Idle           => (true,  false, false, false, false, false, false, false, false),
+        CacheState::Lookup         => (false, true,  false, false, false, false, false, false, false),
+        CacheState::IssueWrite     => (false, false, true,  false, false, false, false, false, false),
+        CacheState::WriteAck       => (false, false, false, true,  false, false, false, false, false),
+        CacheState::IssueRead      => (false, false, false, false, true,  false, false, false, false),
+        CacheState::WaitRead       => (false, false, false, false, false, true,  false, false, false),
+        CacheState::ReadAckRespond => (false, false, false, false, false, false, true,  false, false),
+        CacheState::DrainAck       => (false, false, false, false, false, false, false, true,  false),
+        CacheState::InvalAck       => (false, false, false, false, false, false, false, false, true),
     };
 
     let core_both_rw = core_bus.read && core_bus.write;
@@ -334,89 +334,89 @@ entity ingrid_cache_seam(
     let do_read_hit = !rst && is_lookup && !req_is_write && cache_hit;
     let do_write_hit = !rst && is_lookup && req_is_write && cache_hit;
     let next_state = match state {
-        SeamState::Idle => {
+        CacheState::Idle => {
             if drain_req {
-                SeamState::DrainAck
+                CacheState::DrainAck
             } else if inval_req {
-                SeamState::InvalAck
+                CacheState::InvalAck
             } else if core_both_rw {
-                SeamState::Idle
+                CacheState::Idle
             } else if core_bus.write {
                 if core_bus.byteenable == 0u8 {
-                    SeamState::WriteAck
+                    CacheState::WriteAck
                 } else {
-                    SeamState::Lookup
+                    CacheState::Lookup
                 }
             } else if core_bus.read {
-                SeamState::Lookup
+                CacheState::Lookup
             } else {
-                SeamState::Idle
+                CacheState::Idle
             }
         },
-        SeamState::Lookup => {
+        CacheState::Lookup => {
             if req_is_write {
-                SeamState::IssueWrite
+                CacheState::IssueWrite
             } else if cache_hit {
-                SeamState::ReadAckRespond
+                CacheState::ReadAckRespond
             } else {
-                SeamState::IssueRead
+                CacheState::IssueRead
             }
         },
-        SeamState::IssueWrite => {
+        CacheState::IssueWrite => {
             if ddr_write_done {
-                SeamState::WriteAck
+                CacheState::WriteAck
             } else {
-                SeamState::IssueWrite
+                CacheState::IssueWrite
             }
         },
-        SeamState::WriteAck => {
+        CacheState::WriteAck => {
             if drain_req {
-                SeamState::DrainAck
+                CacheState::DrainAck
             } else if inval_req {
-                SeamState::InvalAck
+                CacheState::InvalAck
             } else {
-                SeamState::Idle
+                CacheState::Idle
             }
         },
-        SeamState::IssueRead => {
+        CacheState::IssueRead => {
             if ddr_read_done {
                 if ddr_bus.readdatavalid {
-                    SeamState::ReadAckRespond
+                    CacheState::ReadAckRespond
                 } else {
-                    SeamState::WaitRead
+                    CacheState::WaitRead
                 }
             } else {
-                SeamState::IssueRead
+                CacheState::IssueRead
             }
         },
-        SeamState::WaitRead => {
+        CacheState::WaitRead => {
             if ddr_bus.readdatavalid {
-                SeamState::ReadAckRespond
+                CacheState::ReadAckRespond
             } else {
-                SeamState::WaitRead
+                CacheState::WaitRead
             }
         },
-        SeamState::ReadAckRespond => {
+        CacheState::ReadAckRespond => {
             if drain_req {
-                SeamState::DrainAck
+                CacheState::DrainAck
             } else if inval_req {
-                SeamState::InvalAck
+                CacheState::InvalAck
             } else {
-                SeamState::Idle
+                CacheState::Idle
             }
         },
-        SeamState::DrainAck => {
+        CacheState::DrainAck => {
             if drain_req {
-                SeamState::DrainAck
+                CacheState::DrainAck
             } else {
-                SeamState::Idle
+                CacheState::Idle
             }
         },
-        SeamState::InvalAck => {
+        CacheState::InvalAck => {
             if inval_req {
-                SeamState::InvalAck
+                CacheState::InvalAck
             } else {
-                SeamState::Idle
+                CacheState::Idle
             }
         },
     };

@@ -8,7 +8,7 @@ lightweight bridge (`clk_0`) without introducing QSys clock crossers onto
 Authoritative register offsets, `ID`, `CAPS`, bitfields, multi-bit fields, and
 DDR window constants are declared once in `build.py` (`PlatformMapConfig`) and
 rendered by `pybuild.mapgen` into `build/generated/ingrid_cache_ctrl_map_pkg.sv`
-(see also `docs/features/ddr3-and-cache-seam.md` and the generated Platform Map
+(see also `docs/features/ddr3-and-l1-cache.md` and the generated Platform Map
 Reference).
 
 ## Files
@@ -53,10 +53,10 @@ Reference).
 Authoritative offsets and values come from `ingrid_cache_ctrl_map_pkg`:
 
 - `0x00 ID` (RO): `0x494E4752_43414348` (`"INGRCACH"`)
-- `0x08 CAPS` (RO): version `1`, `HAS_CACHE_STORAGE = 0`, `UNIFIED_I_D = 1`,
+- `0x08 CAPS` (RO): version `1`, `HAS_CACHE_STORAGE = 1`, `UNIFIED_I_D = 1`,
   `HAS_DRAIN = 1`, `HAS_INVAL_ALL = 1`, `HAS_WRITEBACK = 0`, `LINE_LOG2 = 5`
-  (32 B), `SIZE_KIB = 0`, `WAYS = 0`, `DDR_WINDOW_LOG2 = 26` (64 MiB) →
-  `0x1A00_0000_050E_0001`
+  (32 B), `SIZE_KIB = 16`, `WAYS = 1`, `DDR_WINDOW_LOG2 = 26` (64 MiB) →
+  `0x1A01_0010_050F_0001`
 - `0x10 CMD` (WO, reads 0): `[0] DRAIN`, `[1] INVAL_ALL`, `[2] DRAIN_FORCE`
 - `0x18 STATUS` (RO): `[0] BUSY`, `[1] DRAIN_DONE`, `[2] INVAL_DONE`,
   `[3] DDR_DIRTY`, `[4] ERR_OVERLAP`, `[5] ERR_TIMEOUT`, `[6] ERR_PROTOCOL`,

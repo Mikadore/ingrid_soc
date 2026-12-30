@@ -183,7 +183,7 @@ fn cli_e2e_sequential_commands_against_persistent_verilator_simulator() {
 
     // 3. Cache control info, status, drain, invalidate through CLI.
     let cache_info = assert_ok("cache info", &sim.run_cli_flag(&["cache", "info"]));
-    assert!(cache_info.contains("HAS_CACHE_STORAGE: no"), "{cache_info}");
+    assert!(cache_info.contains("HAS_CACHE_STORAGE: yes"), "{cache_info}");
     assert!(cache_info.contains("DDR_WINDOW:        64 MiB"), "{cache_info}");
     let cache_drain = assert_ok(
         "cache drain --force",

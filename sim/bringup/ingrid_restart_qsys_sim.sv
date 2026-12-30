@@ -6,7 +6,7 @@
 // `ingrid_mailbox` and `onchip_memory2_0.s2`, plus core-domain `ingrid_uart`,
 // `ingrid_clint`, and `ingrid_cache_ctrl`) and the real
 // `altera_irq_clock_crosser` (depth 3), alongside `ingrid_spade_core_wrapper`
-// (including Spade `ingrid_cache_seam`), `ingrid_bringup`, `ingrid_mailbox`,
+// (including Spade `ingrid_cache_l1_v0`), `ingrid_bringup`, `ingrid_mailbox`,
 // `ingrid_uart_wrapper`, `ingrid_clint_wrapper`, `ingrid_cache_ctrl`, and a
 // 32 KiB dual-port BRAM model matching `onchip_memory2_0` (4096 x 64-bit s2
 // core side + 32-bit s1 HPS side, both on `clk_hps`).

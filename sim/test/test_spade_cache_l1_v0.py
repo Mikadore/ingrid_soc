@@ -1,7 +1,7 @@
-"""Standalone Cocotb bench for the Spade unified cache seam (`ingrid_cache_seam`).
+"""Standalone Cocotb bench for the Spade unified L1 cache (`ingrid_cache_l1_v0`).
 
-Verifies the pass-through + 64-bit <-> 256-bit little-endian lane adapter
-contract (`src/cache_seam.spade`), including:
+Verifies the 16 KiB direct-mapped write-through, no-write-allocate unified L1
+cache (`ingrid_cache_l1_v0`, `src/cache_l1_v0.spade`), including:
   - synchronous reset defaults and mid-transaction reset recovery;
   - all 4 64-bit lanes, RV64 byte enables (SB/SH/SW/SD + zero-BE no-op), and
     64 MiB boundary addresses (`0x000_0000` .. `0x3FF_FFF8`);
@@ -14,13 +14,10 @@ contract (`src/cache_seam.spade`), including:
   - `err_protocol` detection for simultaneous `core_read && core_write` and
     unexpected `ddr_readdatavalid`;
   - randomized scoreboard stress against a 256-bit byte-addressable reference
-    DDR model.
-
-All functional contract tests here remain valid if a future write-through
-unified cache replaces the pass-through internals behind `ingrid_cache_seam`.
-Cache-storage-specific tests (hit-without-DDR-read, post-invalidate refill,
-dirty write-back on drain) are intentionally deferred until cache storage
-exists and `CAPS.HAS_CACHE_STORAGE == 1`.
+    DDR model;
+  - cache-storage behavior: read hits without DDR traffic (and conflict
+    eviction), `inval_req/ack` forcing refill (including mid-refill invalidate),
+    and partial-BE write-through hit coherence + write-miss no-write-allocate.
 """
 
 from __future__ import annotations
@@ -365,7 +362,10 @@ async def test_reset_defaults_and_reset_recovery(dut):
     dut.core_writedata.value = 0x1122334455667788
     dut.core_byteenable.value = 0xFF
     dut.ddr_waitrequest.value = 1
-    await step(dut, 1)  # Idle -> IssueWrite
+    await step(dut, 1)  # Idle -> Lookup
+    assert int(dut.ddr_write.value) == 0
+    assert int(dut.busy.value) == 1
+    await step(dut, 1)  # Lookup -> IssueWrite
     assert int(dut.ddr_write.value) == 1
     assert int(dut.busy.value) == 1
 
@@ -505,7 +505,11 @@ async def test_backpressure_and_zero_posted_write_buffer(dut):
     dut.core_byteenable.value = 0x5A
     dut.ddr_waitrequest.value = 1
 
-    await step(dut, 1)  # Idle -> IssueWrite
+    await step(dut, 1)  # Idle -> Lookup
+    assert int(dut.ddr_write.value) == 0
+    assert int(dut.core_waitrequest.value) == 1
+    assert int(dut.busy.value) == 1
+    await step(dut, 1)  # Lookup -> IssueWrite
     expected_wdata = 0xCAFEBABE_12345678 << 64
     expected_be = 0x5A << 8
 
@@ -584,7 +588,7 @@ async def test_drain_and_inval_idle_priority_and_mid_transaction(dut):
     dut.core_writedata.value = 0x1111_2222_3333_4444
     dut.core_byteenable.value = 0xFF
     dut.ddr_waitrequest.value = 1
-    await step(dut, 1)  # Idle -> IssueWrite
+    await step(dut, 2)  # Idle -> Lookup -> IssueWrite
     assert int(dut.ddr_write.value) == 1
 
     dut.drain_req.value = 1
@@ -615,7 +619,7 @@ async def test_drain_and_inval_idle_priority_and_mid_transaction(dut):
     dut.drain_req.value = 0
     await step(dut, 1)  # DrainAck -> Idle
     assert int(dut.drain_ack.value) == 0
-    await step(dut, 1)  # Idle -> IssueWrite (for 0x218, lane 3)
+    await step(dut, 2)  # Idle -> Lookup -> IssueWrite (for 0x218, lane 3)
     assert int(dut.ddr_write.value) == 1
     assert int(dut.ddr_address.value) == 0x000200
     assert int(dut.ddr_byteenable.value) == (0xFF << 24)
@@ -630,7 +634,7 @@ async def test_drain_and_inval_idle_priority_and_mid_transaction(dut):
     dut.core_byteenable.value = 0xFF
     dut.ddr_waitrequest.value = 0
     dut.ddr_readdatavalid.value = 0
-    await step(dut, 1)  # Idle -> IssueRead
+    await step(dut, 2)  # Idle -> Lookup -> IssueRead
     assert int(dut.ddr_read.value) == 1
     await step(dut, 1)  # IssueRead -> WaitRead
     assert int(dut.ddr_read.value) == 0
@@ -699,7 +703,8 @@ async def test_protocol_error_detection(dut):
     dut.core_writedata.value = 0x1234
     dut.core_byteenable.value = 0xFF
     dut.ddr_waitrequest.value = 1
-    await step(dut, 1)  # Idle -> IssueWrite
+    await step(dut, 2)  # Idle -> Lookup -> IssueWrite
+    assert int(dut.ddr_write.value) == 1
     dut.ddr_readdatavalid.value = 1
     await settle()
     assert int(dut.err_protocol.value) == 1
@@ -714,11 +719,13 @@ async def test_protocol_error_detection(dut):
 
     # 4. Spurious ddr_readdatavalid during stalled IssueRead (ddr_waitrequest=1)
     # must pulse err_protocol and NOT prematurely exit IssueRead or latch bad data.
+    # (0x000020 was a write miss above -> no-write-allocate -> this read misses.)
     dut.core_address.value = 0x000020
     dut.core_read.value = 1
     dut.core_byteenable.value = 0xFF
     dut.ddr_waitrequest.value = 1
-    await step(dut, 1)  # Idle -> IssueRead
+    await step(dut, 2)  # Idle -> Lookup -> IssueRead
+    assert int(dut.ddr_read.value) == 1
     dut.ddr_readdata.value = 0xBAD0_BAD0_BAD0_BAD0
     dut.ddr_readdatavalid.value = 1
     await settle()
@@ -891,33 +898,225 @@ async def test_randomized_scoreboard_with_backpressure_and_maintenance(dut):
 
 
 # ===========================================================================
-# Future cache-storage contract tests (intentionally skipped while the seam
-# is an honest pass-through with `CAPS.HAS_CACHE_STORAGE == 0`).
-#
-# When a real write-through unified cache replaces the internals of
-# `src/cache_seam.spade` and sets `CAPS.HAS_CACHE_STORAGE = 1`, enable these
-# tests alongside the 7 pass-through/interface contract tests above.
+# Cache-storage contract tests (16 KiB direct-mapped, 512 sets x 32 B,
+# synchronous write-through, no-write-allocate).
 # ===========================================================================
-@cocotb.test(skip=True)
-async def test_future_cache_read_hit_avoids_ddr_traffic(dut):
-    """FUTURE (requires HAS_CACHE_STORAGE=1): second read to a cached 32B line
-    must hit locally with zero additional DDR reads (`bfm.read_count` unchanged)
-    and serve all 4 64-bit lanes of the fetched line."""
-    raise NotImplementedError("Enable once cache storage is implemented")
+async def run_inval_handshake(dut) -> None:
+    """Execute one complete 4-phase inval_req -> inval_ack handshake."""
+    dut.inval_req.value = 1
+    for _ in range(32):
+        await Timer(2, unit="ns")
+        if int(dut.inval_ack.value) == 1:
+            break
+        await RisingEdge(dut.clk)
+    else:
+        raise AssertionError("inval_ack timed out")
+    await RisingEdge(dut.clk)
+    dut.inval_req.value = 0
+    for _ in range(10):
+        await Timer(2, unit="ns")
+        if int(dut.inval_ack.value) == 0:
+            await RisingEdge(dut.clk)
+            return
+        await RisingEdge(dut.clk)
+    raise AssertionError("inval_ack failed to deassert")
 
 
-@cocotb.test(skip=True)
-async def test_future_cache_invalidate_forces_refill(dut):
-    """FUTURE (requires HAS_CACHE_STORAGE=1): after `inval_req/ack`, a
-    subsequent read to a previously cached line must miss and observe updated
-    backing DDR data (e.g. written by HPS)."""
-    raise NotImplementedError("Enable once cache storage is implemented")
+@cocotb.test()
+async def test_cache_read_hit_avoids_ddr_traffic(dut):
+    """Read hits serve all 4 lanes with zero DDR reads; same-index different-tag evicts."""
+    await reset_dut(dut)
+    bfm = Ddr256SlaveBfm(dut, wait_fn=lambda *_: 1, latency_fn=lambda *_: 3)
+    bfm.start()
+    try:
+        # 16 KiB direct-mapped stride = 512 * 32 = 0x4000.
+        # line_a and line_b alias to the same set index (0x15) with distinct tags (0 vs 1).
+        line_a = 0x000_02A0
+        line_b = 0x000_42A0
+        # Boundary tags: tag 0x000 (set 0) and tag 0xFFF (set 511, top of 64 MiB).
+        line_lo = 0x000_0000
+        line_hi = 0x3FF_FFE0
+
+        for tag_seed, base in ((1, line_a), (2, line_b), (3, line_lo), (4, line_hi)):
+            for lane in range(4):
+                bfm.seed_u64(base + lane * 8, (tag_seed << 56) | (base << 8) | lane)
+
+        # Cold miss on lane 0 of line_a -> 1 DDR read fills all 4 lanes.
+        got, miss_cycles = await core_read(dut, line_a)
+        assert got == bfm.read_u64(line_a)
+        assert bfm.read_count == 1
+
+        # Subsequent reads to all 4 lanes (including non-zero addr[2:0]) must hit locally.
+        for lane in range(4):
+            got, hit_cycles = await core_read(dut, line_a + lane * 8 + lane)
+            assert got == bfm.read_u64(line_a + lane * 8)
+            assert bfm.read_count == 1, f"unexpected DDR read on lane {lane} hit"
+            assert hit_cycles == 3, f"expected 3-cycle read hit (Idle->Lookup->Ack), got {hit_cycles}"
+            assert hit_cycles < miss_cycles
+
+        # Reading line_b (same set index, different tag) causes a conflict miss & eviction.
+        got, _ = await core_read(dut, line_b + 16)
+        assert got == bfm.read_u64(line_b + 16)
+        assert bfm.read_count == 2
+        for lane in range(4):
+            got, _ = await core_read(dut, line_b + lane * 8)
+            assert got == bfm.read_u64(line_b + lane * 8)
+            assert bfm.read_count == 2
+
+        # line_a was evicted by line_b, so reading line_a again must miss and refill.
+        got, _ = await core_read(dut, line_a + 24)
+        assert got == bfm.read_u64(line_a + 24)
+        assert bfm.read_count == 3
+
+        # Boundary tag/index extremes (0x000_0000 and 0x3FF_FFE0) both cache independently.
+        for base in (line_lo, line_hi):
+            reads_before = bfm.read_count
+            got, _ = await core_read(dut, base)
+            assert got == bfm.read_u64(base)
+            assert bfm.read_count == reads_before + 1
+            for lane in range(4):
+                got, _ = await core_read(dut, base + lane * 8)
+                assert got == bfm.read_u64(base + lane * 8)
+                assert bfm.read_count == reads_before + 1
+    finally:
+        bfm.stop()
 
 
-@cocotb.test(skip=True)
-async def test_future_cache_write_through_coherence(dut):
-    """FUTURE (requires HAS_CACHE_STORAGE=1): a write to a cached line must
-    propagate to DDR before `core_waitrequest` deasserts (no hidden posted write
-    buffer) AND update or invalidate the cached copy so subsequent reads see the
-    merged bytes without stale data."""
-    raise NotImplementedError("Enable once cache storage is implemented")
+@cocotb.test()
+async def test_cache_invalidate_forces_refill(dut):
+    """inval_req/ack clears all 512 valid bits (incl. set 511 and mid-refill lines)."""
+    await reset_dut(dut)
+    bfm = Ddr256SlaveBfm(dut, wait_fn=lambda *_: 0, latency_fn=lambda *_: 2)
+    bfm.start()
+    try:
+        # Exercise both a low set (index 8) and the highest set (index 511 -> bit 511).
+        lines = (0x000_0100, 0x000_3FE0)
+        for base in lines:
+            for lane in range(4):
+                bfm.seed_u64(base + lane * 8, 0x1111_0000_0000_0000 | base | lane)
+
+        # Warm both lines in cache.
+        for base in lines:
+            got, _ = await core_read(dut, base)
+            assert got == bfm.read_u64(base)
+        assert bfm.read_count == 2
+
+        # Mutate backing DDR directly (simulating HPS staging) without notifying cache.
+        for base in lines:
+            for lane in range(4):
+                bfm.seed_u64(base + lane * 8, 0x2222_0000_0000_0000 | base | lane)
+
+        # Before invalidate, cache still returns old data with zero DDR reads.
+        for base in lines:
+            got, _ = await core_read(dut, base + 8)
+            assert got == (0x1111_0000_0000_0000 | base | 1)
+        assert bfm.read_count == 2
+
+        # Full 4-phase invalidate clears all 512 valid bits.
+        await run_inval_handshake(dut)
+
+        # After invalidate, both lines must miss and observe the new backing DDR contents.
+        for base in lines:
+            reads_before = bfm.read_count
+            for lane in range(4):
+                got, _ = await core_read(dut, base + lane * 8)
+                assert got == (0x2222_0000_0000_0000 | base | lane)
+            assert bfm.read_count == reads_before + 1
+
+        # Mid-refill invalidation: assert inval_req while a miss read is in flight;
+        # the in-flight read returns old data, then InvalAck wipes even that new line.
+        mid_line = 0x000_0800
+        bfm.seed_u64(mid_line, 0xAAAA_BBBB_CCCC_DDDD)
+
+        async def trigger_mid_inval():
+            await step(dut, 3)  # During WaitRead of the miss refill
+            await run_inval_handshake(dut)
+
+        inval_task = cocotb.start_soon(trigger_mid_inval())
+        got, _ = await core_read(dut, mid_line)
+        assert got == 0xAAAA_BBBB_CCCC_DDDD
+        await inval_task
+
+        bfm.seed_u64(mid_line, 0x5555_6666_7777_8888)
+        reads_before = bfm.read_count
+        got, _ = await core_read(dut, mid_line)
+        assert got == 0x5555_6666_7777_8888
+        assert bfm.read_count == reads_before + 1
+    finally:
+        bfm.stop()
+
+
+@cocotb.test()
+async def test_cache_write_through_coherence(dut):
+    """Partial-BE write hits merge cleanly + write through; write misses are no-write-allocate."""
+    await reset_dut(dut)
+    bfm = Ddr256SlaveBfm(dut, wait_fn=lambda *_: 1, latency_fn=lambda *_: 2)
+    bfm.start()
+    try:
+        # line_a and line_b share set index 0x28 with distinct tags (0 vs 1).
+        line_a = 0x000_0500
+        line_b = 0x000_4500
+        expected_a = [
+            0x0102_0304_0506_0708,
+            0x1112_1314_1516_1718,
+            0x2122_2324_2526_2728,
+            0x3132_3334_3536_3738,
+        ]
+        for lane in range(4):
+            bfm.seed_u64(line_a + lane * 8, expected_a[lane])
+            bfm.seed_u64(line_b + lane * 8, 0x9000_0000_0000_0000 | lane)
+
+        # Warm line_a in cache (1 DDR read).
+        got, _ = await core_read(dut, line_a)
+        assert got == expected_a[0]
+        assert bfm.read_count == 1
+
+        # Partial-BE and full-BE write hits across all 4 lanes + BE=0 local no-op.
+        writes = [
+            (0, 0x01, 0x0000_0000_0000_00AA),  # SB byte 0
+            (0, 0x80, 0xBB00_0000_0000_0000),  # SB byte 7
+            (1, 0x0C, 0x0000_0000_CCDD_0000),  # SH bytes 2..3
+            (2, 0xF0, 0xEEFF_1234_0000_0000),  # SW upper word
+            (3, 0x5A, 0xFE_DC_BA_98_76_54_32_10),  # non-contiguous BE
+            (1, 0xFF, 0xCAFE_BABE_DEAD_BEEF),  # full SD
+            (2, 0x00, 0xFFFF_FFFF_FFFF_FFFF),  # zero-BE local no-op
+        ]
+        for lane, be, wdata in writes:
+            writes_before = bfm.write_count
+            await core_write(dut, line_a + lane * 8, wdata, be)
+            if be == 0:
+                assert bfm.write_count == writes_before
+            else:
+                assert bfm.write_count == writes_before + 1
+                expected_a[lane] = ref_merge_u64(expected_a[lane], wdata, be)
+            # Immediate backing DDR visibility (zero posted write buffer).
+            assert bfm.read_u64(line_a + lane * 8) == expected_a[lane]
+
+            # Every lane of line_a must still HIT in cache with exact merged bytes!
+            for check_lane in range(4):
+                got, _ = await core_read(dut, line_a + check_lane * 8)
+                assert got == expected_a[check_lane], (
+                    f"lane {check_lane} mismatch after write (lane={lane}, be={be:#x}): "
+                    f"got={got:#x} exp={expected_a[check_lane]:#x}"
+                )
+            assert bfm.read_count == 1, "write hit caused unexpected DDR read"
+
+        # No-write-allocate: writing line_b (same set index, different tag) writes DDR
+        # without evicting or corrupting cached line_a, and without allocating line_b.
+        writes_before = bfm.write_count
+        await core_write(dut, line_b + 8, 0xABCD_1234_5678_EF01, 0xFF)
+        assert bfm.write_count == writes_before + 1
+        assert bfm.read_u64(line_b + 8) == 0xABCD_1234_5678_EF01
+
+        # line_a must still hit in cache with all 4 lanes intact!
+        for lane in range(4):
+            got, _ = await core_read(dut, line_a + lane * 8)
+            assert got == expected_a[lane]
+        assert bfm.read_count == 1, "write miss evicted cached line (violated no-write-allocate)"
+
+        # Reading line_b must miss in cache and observe the written-through value from DDR.
+        got, _ = await core_read(dut, line_b + 8)
+        assert got == 0xABCD_1234_5678_EF01
+        assert bfm.read_count == 2
+    finally:
+        bfm.stop()
