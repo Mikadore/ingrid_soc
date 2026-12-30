@@ -29,6 +29,10 @@ source = "rtl/ingrid/README.md"
 dest = "subsystems/rtl/reference-components.md"
 
 [[external_pages]]
+source = "rtl/sv_core/README.md"
+dest = "subsystems/rtl/sv-core-readme.md"
+
+[[external_pages]]
 source = "platform/ghrd/ip/ingrid_mailbox/README.md"
 dest = "subsystems/platform-designer/mailbox-ip.md"
 
@@ -80,6 +84,14 @@ pages = [
     "subsystems/spade-core/workspace-and-sim.md",
     "subsystems/spade-core/m-mode-traps.md",
     "subsystems/spade-core/rv64m-extension.md",
+]
+
+[[sections]]
+caption = "Subsystems — Opt-In SV Core"
+pages = [
+    "subsystems/rtl/sv-core-readme.md",
+    "30-sv-core-interface.md",
+    "31-sv-core-integration-and-comparison.md",
 ]
 
 [[sections]]

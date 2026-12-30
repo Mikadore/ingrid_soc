@@ -15,6 +15,7 @@ also be built into a standalone Read the Docs-themed Sphinx HTML site
 - **Architecture:** [System Overview](docs/architecture/system-overview.md) · [Memory & IRQ Map](docs/architecture/memory-and-irq-map.md)
 - **Subsystems:**
   - Spade Core: [Workspace & Sim](docs/subsystems/spade-core/workspace-and-sim.md) · [M-mode Traps](docs/subsystems/spade-core/m-mode-traps.md) · [RV64M](docs/subsystems/spade-core/rv64m-extension.md)
+  - Opt-In SV Core: [Overview](rtl/sv_core/README.md) · [Interface & Implementation](docs/30-sv-core-interface.md) · [GHRD Integration & Comparison](docs/31-sv-core-integration-and-comparison.md)
   - RTL: [Dual-Port RAM (`ingrid_dpram`)](docs/subsystems/rtl/dpram.md) · [Avalon Verification](docs/subsystems/rtl/avalon-verification.md) · [Reference RTL](rtl/ingrid/README.md)
   - Platform Designer / IP: [GHRD Baseline](docs/subsystems/platform-designer/ghrd-baseline.md) · [HPS Platform Baseline](docs/subsystems/platform-designer/hps-platform-baseline.md) · [Mailbox IP](platform/ghrd/ip/ingrid_mailbox/README.md)
   - HPS (ARM Cortex-A9): [HPS Linux & SD Image](docs/subsystems/hps/linux-and-sd-image.md) · [Rust `ingrid-hps` Library/CLI](hps/README.md)
@@ -35,6 +36,7 @@ uv run ingrid doctor                   # tool/dependency report (required vs opt
 uv run ingrid test                     # lint + cocotb + QEMU + HPS CLI tests
 uv run ingrid build spade              # Swim -> generated SystemVerilog under build/spade.sv
 uv run ingrid test spade --sim verilator  # Cocotb against the generated Spade core & units
+uv run ingrid test sv-core --sim verilator  # opt-in from-scratch SV core unit/system/differential suites
 uv run ingrid test smoke --sim questa  # cocotb tests under Questa (license-gated)
 uv run ingrid test hps                 # Rust HPS workspace check + behavioral tests
 uv run ingrid build firmware           # Zig soft-core firmware images
@@ -76,7 +78,8 @@ product/version/URL, then:
 source toolchain/env-quartus.sh    # QUARTUS_ROOTDIR/QUESTA_HOME + SALT license env
 uv run ingrid build soc            # headless Quartus compile -> SOF -> RBF (via ninja)
 uv run ingrid graph soc            # QSys/HPS platform target + its blockers
-ninja -f build/build.ninja ghrd-bitstream  # opt-in reviewed GHRD baseline
+ninja -f build/build.ninja ghrd-bitstream          # opt-in reviewed GHRD baseline (Spade core)
+ninja -f build/build.ninja ghrd-bitstream-sv-core  # opt-in SV-core GHRD variant (build/ghrd-sv-core/)
 ```
 
 Programming the fabric over JTAG stays an explicit manual step

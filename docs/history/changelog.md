@@ -85,6 +85,19 @@ records**. For current behavior, always consult the living docs under
   `MSIP`, `MTIME`, and `MTIMECMP` wired to `irq_software` and `irq_timer`
   ([clint](../features/clint.md)).
 
+### Phase 6 — Opt-In From-Scratch SystemVerilog Core Reimplementation (2026-12-30)
+- Implemented an opt-in, from-scratch SystemVerilog RV64IM + Zicsr M-mode core
+  (`ingrid_svc_core` under `rtl/sv_core/`) matching the exact `ingrid_spade_core`
+  boundary while leaving `src/*.spade`, `platform/ghrd/`, and default flows
+  unchanged
+  ([SV core interface & implementation](../30-sv-core-interface.md),
+  [GHRD integration & Spade/SV comparison](../31-sv-core-integration-and-comparison.md)).
+- Generalized GHRD core variants into a tuple, added the deterministic bundle
+  producer (`pybuild/sv_core_bundle.py`) that renames only `ingrid_spade_core`
+  while keeping generated `ingrid_uart`/`ingrid_clint`, wired opt-in
+  `ingrid test sv-core` (Verilator & Questa) and `ghrd-bitstream-sv-core`, and
+  recorded differential CPI plus fresh DE10-Nano GHRD post-fit comparisons.
+
 ---
 
 ## Legacy Document ID Lookup (`docs/01`–`docs/29`)

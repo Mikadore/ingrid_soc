@@ -11,6 +11,7 @@ pybuild/                 the reusable build-system implementation (see build-sys
                            project (dataclasses; values come from build.py)
   mapgen.py                generated SV/C/Zig/Rust/ld/JSON/Markdown views of the platform map
   docs_stage.py            pure-Markdown -> Sphinx staging helper (invoked by Ninja)
+  sv_core_bundle.py        deterministic opt-in SV-core bundle producer (renames core only, keeps UART/CLINT)
   tools/                   tool specs + resolution order + version probing
   ninja/                   manifest model, emitter, graph generator
   sim/runner.py            cocotb runner
@@ -23,6 +24,8 @@ hps/                     Rust library + thin CLI for the Ingrid HPS boundary (Ca
 rtl/                     project SystemVerilog
   ingrid/                  historical RV64 reference components and tests
                            (see rtl/ingrid/README.md); not the active core
+  sv_core/                 opt-in from-scratch SV RV64IM core (`ingrid_svc_core`;
+                           see rtl/sv_core/README.md, docs/30, docs/31)
   archive/spade_sv/        archived SV twin for opt-in historical Fmax comparison
   reference/               nonsynthesizable RV32 reference model
   smoke_blinky.sv          counter/LED (Verilator+cocotb sanity)
@@ -30,7 +33,9 @@ rtl/                     project SystemVerilog
   smoke_axi_mem.sv         AXI4 slave RAM with W-backpressure + variable R latency
   de10_nano_blinky.sv      board-facing top matching the ported pin constraints
 sim/                     cocotb benches + runners
-  test/                    unit and single-DUT cocotb benches (sim.test.*)
+  test/                    unit and single-DUT cocotb benches (sim.test.*, sim.test.sv_core.*)
+  sv_core/                 thin unit DUT wrappers and probe top for opt-in SV core
+  diff/                    Spade-vs-SV differential simulation top (`sv_core_diff_top.sv`)
   ip/                      verification IP + nonsynthesizable helpers
   run_tests.py             thin wrapper (preserved CLI)
   run_soc.py               reserved whole-chip/stack entry point (not implemented)
@@ -62,6 +67,8 @@ toolchain/install-rust.sh        # Rust + ARM Cortex-A9 musl target for HPS libr
 uv run ingrid doctor             # per-target dependency report (versions, paths, blockers)
 uv run ingrid test               # lint + cocotb + QEMU + HPS check/tests
 uv run ingrid test spade         # Cocotb suites for the generated Spade core & peripherals
+uv run ingrid test sv-core --sim verilator  # opt-in SV core unit/black-box/system/differential suites
+uv run ingrid test sv-core --sim questa     # same opt-in SV core suites under licensed Questa
 uv run ingrid test smoke --sim questa   # cocotb tests under licensed Questa-Altera Starter
 uv run ingrid build firmware     # Zig soft-core firmware build
 uv run ingrid build hps          # Rust HPS library/CLI ARM Cortex-A9 cross-build
@@ -87,7 +94,14 @@ Once Quartus is installed and `QUARTUS_ROOTDIR` is set:
 ```bash
 uv run ingrid build soc           # headless compile of de10_nano_blinky -> SOF -> RBF
 uv run ingrid graph soc           # shows the QSys/HPS platform target and its blockers
+ninja -f build/build.ninja ghrd-bitstream          # opt-in reviewed GHRD baseline (build/ghrd/)
+ninja -f build/build.ninja ghrd-bitstream-sv-core  # opt-in SV-core GHRD variant (build/ghrd-sv-core/)
 ```
+
+For the opt-in SystemVerilog core reimplementation, see
+[rtl/sv_core/README.md](../../rtl/sv_core/README.md),
+[docs/30-sv-core-interface.md](../30-sv-core-interface.md), and
+[docs/31-sv-core-integration-and-comparison.md](../31-sv-core-integration-and-comparison.md).
 
 ## cocotb/Verilator flow notes (hard-won API details)
 

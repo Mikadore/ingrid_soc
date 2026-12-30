@@ -37,6 +37,7 @@ typed **Python + Ninja** build system.
 
 ### Subsystems
 - **Spade Core:** [Workspace & Simulation](subsystems/spade-core/workspace-and-sim.md) · [M-mode Traps & Interrupts](subsystems/spade-core/m-mode-traps.md) · [RV64M Extension](subsystems/spade-core/rv64m-extension.md)
+- **Opt-In SV Core (`rtl/sv_core/`):** [Overview & Commands](../rtl/sv_core/README.md) · [Interface & Implementation](30-sv-core-interface.md) · [GHRD Integration & Comparison](31-sv-core-integration-and-comparison.md)
 - **RTL & Verification:** [Dual-Port RAM (`ingrid_dpram`)](subsystems/rtl/dpram.md) · [Portable Avalon-MM Verification](subsystems/rtl/avalon-verification.md)
 - **Platform Designer & IP:** [GHRD Baseline](subsystems/platform-designer/ghrd-baseline.md) · [HPS Platform Baseline](subsystems/platform-designer/hps-platform-baseline.md)
 - **HPS (ARM Cortex-A9):** [HPS Linux & SD Image Notes](subsystems/hps/linux-and-sd-image.md) (and `hps/README.md`)
