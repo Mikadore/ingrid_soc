@@ -330,7 +330,6 @@ pub entity ingrid_spade_mmu(
     let satp_mode: uint<4> = trunc(satp >> 60);
     let do_bare = eff_is_m || (satp_mode != 8u4);
     let bare_hi_nonzero = trunc(req_vaddr >> 32) != 0u32;
-    let do_respond_now = do_bare || !is_canonical_sv39(req_vaddr);
 
     // Keep the accepted request independent of changing core inputs while the
     // page-table walk is in flight.
@@ -359,10 +358,46 @@ pub entity ingrid_spade_mmu(
 
     // TODO(Step 2): Wire PtwPmpCheck -> PtwIssueReq -> PtwWaitRsp -> PtwDecode -> Respond.
     let satp_ppn_hi: uint<24> = trunc(satp >> 20);
-    
-    reg(clk) walk_level_r: uint<2> reset(rst: 2u2) = 0;
+    let satp_ppn_hi_nonzero = satp_ppn_hi != 0u24;
+    let do_respond_now = do_bare || !is_canonical_sv39(req_vaddr) || satp_ppn_hi_nonzero;  
 
-    reg(clk) walk_g_r: bool reset(rst: false) 
+    let ptw_req_accepted = is_ptw_issue && ptw_req_ready;
+    let ptw_rsp_arrived = !rst && ptw_rsp_valid && (is_ptw_wait || ptw_req_accepted);
+    
+    reg(clk) pte_r: uint<64> reset(rst: 0u64) = if ptw_rsp_arrived && !ptw_rsp_fault {
+        ptw_rsp_rdata
+    } else { pte_r };
+    let pte = decode_pte(pte_r);
+
+    decl ptw_descend;
+    decl next_level;
+
+    reg(clk) walk_level_r: uint<2> reset(rst: 2u2) = 
+        if req_accept {
+            2u2
+        } else if ptw_descend {
+            next_level
+        } else {
+            walk_level_r
+        };
+
+    reg(clk) walk_g_r: bool reset(rst: false) = 
+        if req_accept {
+            false
+        } else if ptw_descend {
+            walk_g_r || pte.g
+        } else {
+            walk_g_r
+        };
+
+    reg(clk) ptw_addr_r: uint<32> reset(rst: 0) =
+        if req_accept {
+            make_pte_addr(trunc(satp), vpn_at_level(trunc(req_vaddr), 2u2))
+        } else if ptw_descend {
+            make_pte_addr(pte.ppn20, vpn_at_level(trunc(req_vaddr_r), next_level))
+        } else {
+            ptw_addr_r
+        };
 
     // TODO(Step 3): Add 16-entry unified FF TLB + TlbLookup + SFENCE.VMA invalidation.
     let next_state = match state {
