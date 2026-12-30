@@ -57,12 +57,14 @@ from sim.ref.reference import (
     CSR_MCOUNTEREN,
     CSR_MCOUNTINHIBIT,
     CSR_MCYCLE,
+    CSR_MENVCFG,
     CSR_MINSTRET,
     CSR_MTVEC,
     CSR_MVENDORID,
     CSR_SATP,
     CSR_SCAUSE,
     CSR_SCOUNTEREN,
+    CSR_SENVCFG,
     CSR_SEPC,
     CSR_SIE,
     CSR_SIP,
@@ -74,6 +76,7 @@ from sim.ref.reference import (
     CSR_NAMES,
     CSR_RESETS,
     DELEG_CSRS,
+    ENVCFG_CSRS,
     MACHINE_INFO_CSRS,
     ZICNTR_CSRS,
     MARCHID_VALUE,
@@ -345,6 +348,8 @@ def assert_dut_matches_model(dut, model: MachineCsrModel, *, trap_cause: int = 0
     assert int(dut.mideleg.value) == model.mideleg
     assert int(dut.mcounteren.value) == model.mcounteren
     assert int(dut.scounteren.value) == model.scounteren
+    assert int(dut.menvcfg.value) == model.menvcfg
+    assert int(dut.senvcfg.value) == model.senvcfg
     assert int(dut.mcountinhibit.value) == model.mcountinhibit
     assert int(dut.mcycle.value) == model.mcycle
     assert int(dut.minstret.value) == model.minstret
@@ -1380,6 +1385,69 @@ async def zicntr_counters_gating_inhibit_and_write_priority(dut):
 
 
 @cocotb.test()
+async def menvcfg_and_senvcfg_warl_reset_and_privilege_gating(dut):
+    """Verify menvcfg (0x30A, MRW) and senvcfg (0x10A, SRW) reset, WARL (CBIE/CBCFE), and M/S/U access."""
+    bench = CsrBench(dut)
+    await bench.reset()
+
+    assert int(dut.menvcfg.value) == 0
+    assert int(dut.senvcfg.value) == 0
+    assert await bench.query(CSRRS, CSR_MENVCFG, rd=1, source=0) == (0, False)
+    assert await bench.query(CSRRS, CSR_SENVCFG, rd=1, source=0) == (0, False)
+
+    # WARL table: CBIE[5:4] in {00, 01, 11}, reserved 10 -> 00; CBCFE[6] RW;
+    # CBZE[7] and all other bits hardwired 0.
+    warl_cases = [
+        (0x00, 0x00),
+        (0x10, 0x10),  # CBIE=01 (flush), CBCFE=0
+        (0x20, 0x00),  # CBIE=10 (reserved) -> 00!
+        (0x30, 0x30),  # CBIE=11 (inval), CBCFE=0
+        (0x40, 0x40),  # CBIE=00, CBCFE=1
+        (0x50, 0x50),  # CBIE=01, CBCFE=1
+        (0x60, 0x40),  # CBIE=10 (reserved -> 00), CBCFE=1!
+        (0x70, 0x70),  # CBIE=11, CBCFE=1
+        (0x80, 0x00),  # CBZE=1 hardwired 0 (no Zicboz)
+        (0xFF, 0x70),  # FIOM/WPRI/CBZE masked 0, CBIE=11 & CBCFE=1 kept
+        (MASK64, 0x70),
+        (MASK64 ^ 0x10, 0x40),  # bits[5:4]=10 -> 00, bit 6=1 -> 0x40
+    ]
+    for csr_addr, out_name in ((CSR_MENVCFG, "menvcfg"), (CSR_SENVCFG, "senvcfg")):
+        for raw_val, expected in warl_cases:
+            await bench.commit(CSRRW, csr_addr, source=raw_val)
+            assert int(getattr(dut, out_name).value) == expected, (
+                f"{out_name} write {raw_val:#x} -> {int(getattr(dut, out_name).value):#x} != {expected:#x}"
+            )
+            got, illegal = await bench.query(CSRRS, csr_addr, rd=2, source=0)
+            assert (got, illegal) == (expected, False)
+
+    # S-mode: menvcfg (0x30A) traps Illegal; senvcfg (0x10A) is RW with same WARL.
+    await bench.commit(CSRRW, CSR_MENVCFG, source=0x50)
+    await bench.commit(CSRRW, CSR_MSTATUS, source=0x0800)  # MPP=S
+    await bench.mret()
+    assert int(dut.privilege.value) == 1
+    assert await bench.query(CSRRS, CSR_MENVCFG, rd=1, source=0) == (0, True)
+    assert await bench.query(CSRRW, CSR_MENVCFG, rd=0, source=0x70) == (0, True)
+    await bench.commit(CSRRW, CSR_SENVCFG, source=0x60)  # CBIE=10->00, CBCFE=1
+    assert int(dut.senvcfg.value) == 0x40
+    await bench.commit(CSRRW, CSR_SENVCFG, source=0x70)
+    assert int(dut.senvcfg.value) == 0x70
+    assert int(dut.menvcfg.value) == 0x50  # untouched by S-mode
+
+    # U-mode: BOTH menvcfg and senvcfg trap Illegal!
+    await bench.commit(CSRRW, CSR_SSTATUS, source=0)  # SPP=0 (U)
+    await bench.sret()
+    assert int(dut.privilege.value) == 0
+    assert await bench.query(CSRRS, CSR_MENVCFG, rd=1, source=0) == (0, True)
+    assert await bench.query(CSRRS, CSR_SENVCFG, rd=1, source=0) == (0, True)
+    assert await bench.query(CSRRW, CSR_SENVCFG, rd=0, source=0) == (0, True)
+
+    # Reset zeroes both menvcfg and senvcfg.
+    await bench.reset()
+    assert int(dut.menvcfg.value) == 0
+    assert int(dut.senvcfg.value) == 0
+
+
+@cocotb.test()
 async def model_cross_check_random_sequences(dut):
     bench = CsrBench(dut)
     await bench.reset()
@@ -1389,6 +1457,7 @@ async def model_cross_check_random_sequences(dut):
         ALL_CSRS
         + SUPERVISOR_CSRS
         + DELEG_CSRS
+        + ENVCFG_CSRS
         + ZICNTR_CSRS
         + (CSR_MISA,)
         + MACHINE_INFO_CSRS

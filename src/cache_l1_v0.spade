@@ -49,14 +49,22 @@
 //     - Writes map `core_writedata[63:0]` and `core_byteenable[7:0]` into the
 //       selected 64-bit lane of the 256-bit line (bytes `[lane*8 +: 8]`),
 //       driving zero on all other lanes.
-//   * Maintenance & status (`drain_*`, `inval_*`, `busy`, `err_protocol`):
-//     - `drain_req` / `drain_ack` and `inval_req` / `inval_ack` are
-//       level-sensitive 4-phase handshakes (`req` held high until `ack` rises,
-//       then lowered until `ack` drops).
+//   * Maintenance & status (`drain_*`, `inval_*`, `inval_line_*`, `busy`,
+//     `err_protocol`):
+//     - `drain_req` / `drain_ack`, `inval_req` / `inval_ack` (global
+//       invalidate-all), and `inval_line_req` / `inval_line_addr` /
+//       `inval_line_ack` (targeted 32-byte single-line invalidate for Zicbom
+//       `cbo.inval` / `cbo.flush`) are level-sensitive 4-phase handshakes
+//       (`req` held high until `ack` rises, then lowered until `ack` drops).
+//     - Targeted line invalidation performs a 1-cycle synchronous tag-RAM read
+//       at `inval_line_addr[13:5]` and clears `valid[index]` ONLY when
+//       `tag_ram[index] == inval_line_addr[25:14]` (zero DDR traffic;
+//       unrelated tags mapped to the same set stay valid).
 //     - If asserted mid-transaction, the active DDR read/write completes and
 //       retires to the core first; no new core command is accepted until the
 //       maintenance handshake finishes.
-//     - `drain_req` has priority over `inval_req` when both are asserted.
+//     - Priority when asserted simultaneously: `drain_req` > `inval_req` >
+//       `inval_line_req` > core bus commands.
 //     - `busy` is high whenever `!rst` and the cache FSM is not in `Idle`.
 //     - `err_protocol` pulses high (when `!rst`) on illegal simultaneous
 //       `core_read && core_write` or unexpected `ddr_readdatavalid` when no DDR
@@ -80,6 +88,15 @@ enum CacheState {
     ReadAckRespond,
     DrainAck,
     InvalAck,
+    InvalLineLookup,
+    InvalLineAck,
+}
+
+fn pack_all_ones_512() -> uint<512> {
+    let w64: uint<64> = 0xFFFFFFFFFFFFFFFFu64;
+    let w128: uint<128> = concat(w64, w64);
+    let w256: uint<256> = concat(w128, w128);
+    concat(w256, w256)
 }
 
 fn pack_line(w3: uint<64>, w2: uint<64>, w1: uint<64>, w0: uint<64>) -> uint<256> {
@@ -215,6 +232,9 @@ entity ingrid_cache_l1_v0(
     drain_ack: inv bool,
     inval_req: bool,
     inval_ack: inv bool,
+    inval_line_req: bool,
+    inval_line_addr: uint<26>,
+    inval_line_ack: inv bool,
     busy: inv bool,
     err_protocol: inv bool,
 ) {
@@ -263,16 +283,20 @@ entity ingrid_cache_l1_v0(
         is_read_ack_respond,
         is_drain_ack,
         is_inval_ack,
+        is_inval_line_lookup,
+        is_inval_line_ack,
     ) = match state {
-        CacheState::Idle           => (true,  false, false, false, false, false, false, false, false),
-        CacheState::Lookup         => (false, true,  false, false, false, false, false, false, false),
-        CacheState::IssueWrite     => (false, false, true,  false, false, false, false, false, false),
-        CacheState::WriteAck       => (false, false, false, true,  false, false, false, false, false),
-        CacheState::IssueRead      => (false, false, false, false, true,  false, false, false, false),
-        CacheState::WaitRead       => (false, false, false, false, false, true,  false, false, false),
-        CacheState::ReadAckRespond => (false, false, false, false, false, false, true,  false, false),
-        CacheState::DrainAck       => (false, false, false, false, false, false, false, true,  false),
-        CacheState::InvalAck       => (false, false, false, false, false, false, false, false, true),
+        CacheState::Idle            => (true,  false, false, false, false, false, false, false, false, false, false),
+        CacheState::Lookup          => (false, true,  false, false, false, false, false, false, false, false, false),
+        CacheState::IssueWrite      => (false, false, true,  false, false, false, false, false, false, false, false),
+        CacheState::WriteAck        => (false, false, false, true,  false, false, false, false, false, false, false),
+        CacheState::IssueRead       => (false, false, false, false, true,  false, false, false, false, false, false),
+        CacheState::WaitRead        => (false, false, false, false, false, true,  false, false, false, false, false),
+        CacheState::ReadAckRespond  => (false, false, false, false, false, false, true,  false, false, false, false),
+        CacheState::DrainAck        => (false, false, false, false, false, false, false, true,  false, false, false),
+        CacheState::InvalAck        => (false, false, false, false, false, false, false, false, true,  false, false),
+        CacheState::InvalLineLookup => (false, false, false, false, false, false, false, false, false, true,  false),
+        CacheState::InvalLineAck    => (false, false, false, false, false, false, false, false, false, false, true),
     };
 
     let core_both_rw = core_bus.read && core_bus.write;
@@ -284,17 +308,38 @@ entity ingrid_cache_l1_v0(
 
     // Capture incoming core request in Idle only when no maintenance handshake
     // is pending and the request is well-formed (and non-zero-BE for writes).
-    let capture_req = is_idle && !rst && !drain_req && !inval_req && !core_both_rw
+    let capture_req = is_idle && !rst && !drain_req && !inval_req && !inval_line_req
+        && !core_both_rw
         && ((core_bus.write && (core_bus.byteenable != 0u8)) || core_bus.read);
+
+    // Capture targeted single-line invalidate from Idle, WriteAck, or
+    // ReadAckRespond (tag_wr is always None in all three states -> zero BRAM
+    // mixed-port hazard). Priority: drain_req > inval_req > inval_line_req.
+    let capture_inval_line = !rst && !drain_req && !inval_req && inval_line_req
+        && (is_idle || is_write_ack || is_read_ack_respond);
 
     let req_tag_in: uint<12> = addr_tag(core_bus.address);
     let req_index_in: uint<9> = addr_index(core_bus.address);
     let req_lane_in: uint<2> = addr_lane(core_bus.address);
+    let inval_tag_in: uint<12> = addr_tag(inval_line_addr);
+    let inval_index_in: uint<9> = addr_index(inval_line_addr);
 
     reg(clk) req_tag: uint<12> reset(rst: 0u12) =
-        if capture_req { req_tag_in } else { req_tag };
+        if capture_req {
+            req_tag_in
+        } else if capture_inval_line {
+            inval_tag_in
+        } else {
+            req_tag
+        };
     reg(clk) req_index: uint<9> reset(rst: 0u9) =
-        if capture_req { req_index_in } else { req_index };
+        if capture_req {
+            req_index_in
+        } else if capture_inval_line {
+            inval_index_in
+        } else {
+            req_index
+        };
     reg(clk) req_is_write: bool reset(rst: false) =
         if capture_req { core_bus.write } else { req_is_write };
     reg(clk) req_lane: uint<2> reset(rst: 0u2) =
@@ -304,32 +349,44 @@ entity ingrid_cache_l1_v0(
     reg(clk) req_be: uint<8> reset(rst: 0u8) =
         if capture_req { core_bus.byteenable } else { req_be };
 
-    // 512-bit valid bitmask in plain FFs so hard `rst` and `InvalAck` clear
-    // every set in 1 cycle; refills set bit `req_index` on `ddr_read_arrived`.
-    let req_index_mask: uint<512> = 1u512 << zext(req_index);
-    reg(clk) valid: uint<512> reset(rst: 0u512) =
-        if is_inval_ack {
-            0u512
-        } else if ddr_read_arrived {
-            valid | req_index_mask
-        } else {
-            valid
-        };
-
-    // Present incoming `req_index_in` during `Idle` (`capture_req`) so the
-    // 1-cycle synchronous M10K reads are valid on the following `Lookup` cycle.
+    // Present incoming index during Idle (`capture_req`) or targeted line-inval
+    // capture (`capture_inval_line`) so the 1-cycle synchronous M10K reads are
+    // valid on the following `Lookup` / `InvalLineLookup` cycle.
     // Pass `Option::Some(rd_idx)` unconditionally (`None` drives `'bx`).
-    // Refill/write-hit writes are separated from the next `Idle` lookup by
-    // `ReadAckRespond` / `WriteAck`, avoiding same-cycle mixed-port hazards.
-    let rd_idx: uint<9> = if capture_req { req_index_in } else { req_index };
+    let rd_idx: uint<9> = if capture_req {
+        req_index_in
+    } else if capture_inval_line {
+        inval_index_in
+    } else {
+        req_index
+    };
     let tag_rdata = tag_rd.inst(1) read(clk, Option::Some(rd_idx)).unwrap_or_undef();
     let d0_rdata  = d0_rd.inst(1)  read(clk, Option::Some(rd_idx)).unwrap_or_undef();
     let d1_rdata  = d1_rd.inst(1)  read(clk, Option::Some(rd_idx)).unwrap_or_undef();
     let d2_rdata  = d2_rd.inst(1)  read(clk, Option::Some(rd_idx)).unwrap_or_undef();
     let d3_rdata  = d3_rd.inst(1)  read(clk, Option::Some(rd_idx)).unwrap_or_undef();
 
+    // 512-bit valid bitmask in plain FFs so hard `rst` and `InvalAck` clear
+    // every set in 1 cycle; refills set bit `req_index` on `ddr_read_arrived`;
+    // targeted `InvalLineLookup` clears bit `req_index` only on `tag_match`
+    // (checking `tag_rdata == req_tag` directly avoids feeding the 512:1 `valid`
+    // mux back into `valid` FFs, while preserving exact semantics since clearing
+    // an already-0 valid bit is a no-op).
+    let req_index_mask: uint<512> = 1u512 << zext(req_index);
+    let tag_match: bool = tag_rdata == req_tag;
+    reg(clk) valid: uint<512> reset(rst: 0u512) =
+        if is_inval_ack {
+            0u512
+        } else if is_inval_line_lookup && tag_match {
+            valid & (req_index_mask ^ pack_all_ones_512())
+        } else if ddr_read_arrived {
+            valid | req_index_mask
+        } else {
+            valid
+        };
+
     let set_valid: bool = (valid & req_index_mask) != 0u512;
-    let cache_hit: bool = set_valid && (tag_rdata == req_tag);
+    let cache_hit: bool = set_valid && tag_match;
     let lookup_word: uint<64> = select_lane(d0_rdata, d1_rdata, d2_rdata, d3_rdata, req_lane);
     let do_read_hit = !rst && is_lookup && !req_is_write && cache_hit;
     let do_write_hit = !rst && is_lookup && req_is_write && cache_hit;
@@ -339,6 +396,8 @@ entity ingrid_cache_l1_v0(
                 CacheState::DrainAck
             } else if inval_req {
                 CacheState::InvalAck
+            } else if inval_line_req {
+                CacheState::InvalLineLookup
             } else if core_both_rw {
                 CacheState::Idle
             } else if core_bus.write {
@@ -374,6 +433,8 @@ entity ingrid_cache_l1_v0(
                 CacheState::DrainAck
             } else if inval_req {
                 CacheState::InvalAck
+            } else if inval_line_req {
+                CacheState::InvalLineLookup
             } else {
                 CacheState::Idle
             }
@@ -401,6 +462,8 @@ entity ingrid_cache_l1_v0(
                 CacheState::DrainAck
             } else if inval_req {
                 CacheState::InvalAck
+            } else if inval_line_req {
+                CacheState::InvalLineLookup
             } else {
                 CacheState::Idle
             }
@@ -415,6 +478,14 @@ entity ingrid_cache_l1_v0(
         CacheState::InvalAck => {
             if inval_req {
                 CacheState::InvalAck
+            } else {
+                CacheState::Idle
+            }
+        },
+        CacheState::InvalLineLookup => CacheState::InvalLineAck,
+        CacheState::InvalLineAck => {
+            if inval_line_req {
+                CacheState::InvalLineAck
             } else {
                 CacheState::Idle
             }
@@ -510,6 +581,7 @@ entity ingrid_cache_l1_v0(
     // Maintenance handshakes and status.
     set drain_ack = !rst && is_drain_ack;
     set inval_ack = !rst && is_inval_ack;
+    set inval_line_ack = !rst && is_inval_line_ack;
     set busy = !rst && !is_idle;
     set err_protocol = !rst && (unexpected_ddr_rdv || core_both_rw);
 }

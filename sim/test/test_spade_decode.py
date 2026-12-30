@@ -76,6 +76,7 @@ def _ports(dut) -> dict[str, int]:
         "csr_address": int(dut.csr_address.value),
         "bitmanip_op": int(dut.bitmanip_op.value) if hasattr(dut, "bitmanip_op") else 0,
         "atomic_op": int(dut.atomic_op.value) if hasattr(dut, "atomic_op") else 0,
+        "cbo_op": int(dut.cbo_op.value) if hasattr(dut, "cbo_op") else 0,
     }
 
 
@@ -517,9 +518,11 @@ async def unsupported_extensions_and_reserved_encodings_are_illegal(dut):
                          (funct7 << 25) | (6 << 15) | (7 << 20) | (1 << 7)
                          | (funct3 << 12) | 0b0111011, neutral)
 
-    # FENCE with funct3 != 0 (FENCE.I is a separate extension; the decoder
-    # only accepts funct3=0 of this opcode)
-    for funct3 in range(1, 8):
+    # MISC-MEM (0001111) with unsupported funct3 values (FENCE is funct3=000;
+    # Zicbom CBO uses funct3=010 on the active Spade decoder, tested explicitly
+    # below; FENCE.I funct3=001 and funct3 in 3..7 stay Illegal).
+    illegal_misc_mem_f3 = (1, 3, 4, 5, 6, 7) if hasattr(dut, "cbo_op") else range(1, 8)
+    for funct3 in illegal_misc_mem_f3:
         await _check(dut, f"fence-op f3={funct3}",
                      0b000000000000_00000_000_00000_0001111 | (funct3 << 12),
                      neutral)
@@ -639,3 +642,52 @@ async def zbb_and_rv64a_decode_and_reject_reserved(dut):
         ("amo f3=100", (0b00000 << 27) | (7 << 20) | (6 << 15) | (0b100 << 12) | (5 << 7) | 0b0101111),
     ):
         await _check(dut, label, bad_raw, neutral)
+
+
+@cocotb.test()
+async def zicbom_decode_and_reject_reserved_and_cbo_zero(dut):
+    """Verify Zicbom v1.0 cbo.{inval,clean,flush} decode and Illegal rejection of cbo.zero / rd!=0 / reserved imm."""
+    if not hasattr(dut, "cbo_op"):
+        return  # archive_spade_sv_decode_dut predates Zicbom
+    neutral = _illegal_expected() | {"bitmanip_op": 0, "atomic_op": 0, "cbo_op": 0}
+
+    for name, imm12, op_name in (
+        ("cbo.inval", 0x000, "Inval"),
+        ("cbo.clean", 0x001, "Clean"),
+        ("cbo.flush", 0x002, "Flush"),
+    ):
+        for rs1 in (0, 1, 5, 17, 31):
+            raw = (imm12 << 20) | (rs1 << 15) | (0b010 << 12) | (0 << 7) | 0b0001111
+            await _check(dut, f"{name} (x{rs1})", raw, {
+                "kind": ref.KIND["Cbo"],
+                "cbo_op": ref.CBO_OP[op_name],
+                "bitmanip_op": 0,
+                "atomic_op": 0,
+                "rs1": rs1,
+                "rd": 0,
+                "uses_rs1": 1,
+                "uses_rs2": 0,
+                "writes_rd": 0,
+                "immediate": 0,
+                "alu_op": ref.ALU_OP["ADD"],
+                "alu_a": ref.ALU_A["RS1"],
+                "alu_b": ref.ALU_B["IMM"],
+                "memory_op": ref.MEMORY_OP["None"],
+                "branch_op": ref.BRANCH_OP["None"],
+                "system_op": ref.SYSTEM_OP["None"],
+                "mul_op": ref.MUL_OP["None"],
+                "div_op": ref.DIV_OP["None"],
+                "csr_address": 0,
+            })
+
+    # Rejected encodings in MISC-MEM funct3=010:
+    #   - cbo.zero (imm12=0x004, Zicboz not implemented)
+    #   - reserved imm12 values (0x003, 0x005, 0x010, 0xFFF)
+    #   - rd != 0 for cbo.inval/clean/flush
+    for bad_imm in (0x003, 0x004, 0x005, 0x008, 0x100, 0xFFF):
+        raw = (bad_imm << 20) | (5 << 15) | (0b010 << 12) | (0 << 7) | 0b0001111
+        await _check(dut, f"cbo bad imm12={bad_imm:#x}", raw, neutral)
+    for imm12 in (0x000, 0x001, 0x002):
+        for rd in (1, 2, 15, 31):
+            raw = (imm12 << 20) | (5 << 15) | (0b010 << 12) | (rd << 7) | 0b0001111
+            await _check(dut, f"cbo imm12={imm12:#x} rd={rd}", raw, neutral)

@@ -1,5 +1,5 @@
 use ingrid_spade::common::{
-    AluOp, AluASource, AluBSource, MulOp, DivOp, BitManipOp, AtomicOp,
+    AluOp, AluASource, AluBSource, MulOp, DivOp, BitManipOp, AtomicOp, CboOp,
     MemoryOp, BranchOp, SystemOp,
 };
 
@@ -19,6 +19,7 @@ pub enum InstructionKind {
     Divide,
     BitManip,
     Atomic,
+    Cbo,
 }
 
 pub struct DecodedInstruction {
@@ -46,6 +47,7 @@ pub struct DecodedInstruction {
     div_op:         DivOp,
     bitmanip_op:    BitManipOp,
     atomic_op:      AtomicOp,
+    cbo_op:         CboOp,
 
     // CSR immediate forms put the zero-extended zimm in `immediate`.
     // CSRRW[I] skips the CSR read when rd is zero; CSRRS/CSRRC[I] skip
@@ -272,10 +274,24 @@ impl DecodedInstruction {
             AtomicOp::None
         };
 
+        // Zicbom (v1.0): MISC-MEM (0001111), funct3=010, rd=0, imm12 in {0,1,2}.
+        // cbo.zero (imm12=0x004, Zicboz), any other imm12, and rd!=0 stay Illegal.
+        let cbo_op = if opcode == 0b0001111 && funct3 == 0b010 && raw.rd_addr() == 0u5 {
+            match imm12_raw {
+                0x000 => CboOp::Inval,
+                0x001 => CboOp::Clean,
+                0x002 => CboOp::Flush,
+                _ => CboOp::None,
+            }
+        } else {
+            CboOp::None
+        };
+
         let is_mul_op = match mul_op { MulOp::None => false, _ => true };
         let is_div_op = match div_op { DivOp::None => false, _ => true };
         let is_bitmanip_op = match bitmanip_op { BitManipOp::None => false, _ => true };
         let is_atomic_op = match atomic_op { AtomicOp::None => false, _ => true };
+        let is_cbo_op = match cbo_op { CboOp::None => false, _ => true };
         let is_zexth_op = match bitmanip_op { BitManipOp::ZEXTH => true, _ => false };
         let is_lr_op = match atomic_op { AtomicOp::LrW => true, AtomicOp::LrD => true, _ => false };
         let is_rori_op = match bitmanip_op { BitManipOp::RORI => true, _ => false };
@@ -409,9 +425,12 @@ impl DecodedInstruction {
             },
             0b0110111 => (InstructionKind::Alu, AluOp::ADD, MemoryOp::None, BranchOp::None, SystemOp::None),
             0b0010111 => (InstructionKind::Alu, AluOp::ADD, MemoryOp::None, BranchOp::None, SystemOp::None),
-            // FENCE.I and unsupported encodings are not implemented.
+            // MISC-MEM: FENCE (funct3=000) and Zicbom cbo.{inval,clean,flush}
+            // (funct3=010, rd=0, imm12 in {0..2}). FENCE.I and cbo.zero stay Illegal.
             0b0001111 => if funct3 == 0b000 {
                 (InstructionKind::Fence, AluOp::ADD, MemoryOp::None, BranchOp::None, SystemOp::None)
+            } else if is_cbo_op {
+                (InstructionKind::Cbo, AluOp::ADD, MemoryOp::None, BranchOp::None, SystemOp::None)
             } else {
                 (InstructionKind::Illegal, AluOp::ADD, MemoryOp::None, BranchOp::None, SystemOp::None)
             },
@@ -450,6 +469,7 @@ impl DecodedInstruction {
             0b0110011 => true, 0b0111011 => true, 0b0010011 => true, 0b0011011 => true,
             0b0000011 => true, 0b0100011 => true, 0b0101111 => true,
             0b1100011 => true, 0b1100111 => true,
+            0b0001111 => is_cbo_op,
             0b1110011 => is_csr && !csr_immediate,
             _ => false,
         };
@@ -494,7 +514,7 @@ impl DecodedInstruction {
         } else { AluASource::RS1 };
         let alu_b = if valid && (opcode == 0b0010011 || opcode == 0b0011011 || opcode == 0b0000011 ||
             opcode == 0b0100011 || opcode == 0b0101111 || opcode == 0b1100011 || opcode == 0b1101111 ||
-            opcode == 0b1100111 || opcode == 0b0110111 || opcode == 0b0010111) {
+            opcode == 0b1100111 || opcode == 0b0110111 || opcode == 0b0010111 || is_cbo_op) {
             AluBSource::IMM
         } else { AluBSource::RS2 };
         let csr_address: uint<12> = if valid && is_csr { trunc(raw >> 20) } else { 0 };
@@ -502,7 +522,7 @@ impl DecodedInstruction {
             kind, rs1: if valid && opcode == 0b0110111 { 0 } else { raw.rs1_addr() },
             rs2: raw.rs2_addr(), rd: raw.rd_addr(),
             uses_rs1, uses_rs2, writes_rd, immediate, alu_op, alu_a, alu_b,
-            memory_op, branch_op, system_op, mul_op, div_op, bitmanip_op, atomic_op,
+            memory_op, branch_op, system_op, mul_op, div_op, bitmanip_op, atomic_op, cbo_op,
             csr_address,
         }
     }
@@ -538,6 +558,7 @@ entity ingrid_spade_decode_dut(
     csr_address: inv uint<12>,
     bitmanip_op: inv BitManipOp,
     atomic_op: inv AtomicOp,
+    cbo_op: inv CboOp,
 ) {
     let d = DecodedInstruction::decode(instr);
     set kind = d.kind;
@@ -559,4 +580,5 @@ entity ingrid_spade_decode_dut(
     set csr_address = d.csr_address;
     set bitmanip_op = d.bitmanip_op;
     set atomic_op = d.atomic_op;
+    set cbo_op = d.cbo_op;
 }

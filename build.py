@@ -1018,6 +1018,7 @@ def project(root: Path) -> ProjectConfig:
             ("test_ingrid_spade_zicntr", "ingrid_spade_core"),
             ("test_ingrid_spade_czbb", "ingrid_spade_core"),
             ("test_ingrid_spade_atomics", "ingrid_spade_core"),
+            ("test_ingrid_spade_zicbom", "ingrid_spade_core"),
             ("test_spade_core_reference", "ingrid_spade_core"),
             ("test_spade_csr", "ingrid_spade_csr_dut"),
             ("test_spade_pmp", "ingrid_spade_pmp_dut"),

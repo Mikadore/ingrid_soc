@@ -45,7 +45,7 @@ use ingrid_spade::alu::ingrid_alu;
 use ingrid_spade::avalon_mm::{AvalonMasterMM, require_avalon_width};
 use ingrid_spade::bitmanip::ingrid_bitmanip;
 use ingrid_spade::common::{
-    AluOp, AluASource, AluBSource, MulOp, DivOp, BitManipOp, AtomicOp,
+    AluOp, AluASource, AluBSource, MulOp, DivOp, BitManipOp, AtomicOp, CboOp,
     BranchOp, HaltReason, SystemOp, MemoryOp,
 };
 use ingrid_spade::csr::ingrid_machine_csr;
@@ -144,8 +144,8 @@ fn amo_compute(op: AtomicOp, old: uint<64>, rs2: uint<64>) -> uint<64> {
     }
 }
 
-// Existing variant indices 0..13 are kept stable; TrapEntry (14) and
-// CsrCommit (15) are appended for 50 MHz timing closure.
+// Existing variant indices 0..17 are kept stable; CboCheck (18) and
+// CboExecute (19) are appended for Zicbom v1.0 (still fits in 5 bits).
 enum CoreState {
     FetchRequest,
     FetchResponse,
@@ -165,6 +165,8 @@ enum CoreState {
     CsrCommit,
     AtomicOrderBefore,
     AtomicOrderAfter,
+    CboCheck,
+    CboExecute,
 }
 
 struct PreparedExec {
@@ -189,6 +191,8 @@ struct PreparedExec {
     is_amo: bool,
     atomic_op: AtomicOp,
     atomic_is_d: bool,
+    is_cbo: bool,
+    cbo_op: CboOp,
     is_branch: bool,
     is_jump_or_jalr: bool,
     is_jalr: bool,
@@ -212,11 +216,14 @@ entity ingrid_spade_core(
     mtime_value: uint<64>,
     amo_allowed: bool,
     order_ack: bool,
+    cbo_ack: bool,
     dbg_addr: uint<5>,
     avm_address: inv uint<32>, avm_read: inv bool, avm_write: inv bool,
     avm_writedata: inv uint<64>, avm_byteenable: inv uint<8>,
     amo_addr: inv uint<32>,
     order_req: inv bool,
+    cbo_req: inv bool,
+    cbo_op: inv uint<2>,
     halt: inv bool, halt_reason: inv HaltReason, halt_pc: inv uint<64>,
     dbg_value: inv uint<64>,
 ) {
@@ -233,6 +240,8 @@ entity ingrid_spade_core(
     decl next_res_is_d;
     decl next_amo_old;
     decl next_atomic_order_ready;
+    decl next_cbo_chunk;
+    decl next_cbo_eff_op;
     decl next_trap_cause;
     decl next_trap_tval;
     decl next_trap_epc;
@@ -271,6 +280,7 @@ entity ingrid_spade_core(
         is_load: false, is_store: false, memory_op: MemoryOp::None,
         is_atomic: false, is_lr: false, is_sc: false, is_amo: false,
         atomic_op: AtomicOp::None, atomic_is_d: false,
+        is_cbo: false, cbo_op: CboOp::None,
         is_branch: false, is_jump_or_jalr: false, is_jalr: false, is_fence: false,
         branch_taken: false,
         is_csr: false, is_mret: false, is_sret: false,
@@ -282,6 +292,10 @@ entity ingrid_spade_core(
     reg(clk) res_is_d_r: bool reset(rst: false) = next_res_is_d;
     reg(clk) amo_old_r: uint<64> reset(rst: 0u64) = next_amo_old;
     reg(clk) atomic_order_ready: bool reset(rst: false) = next_atomic_order_ready;
+    // Zicbom 32-byte block PMP scan counter (4 x 8-byte chunks = 8 x 4-byte
+    // PMP granules) and resolved effective op (1=Inval, 2=Clean, 3=Flush).
+    reg(clk) cbo_chunk_r: uint<2> reset(rst: 0u2) = next_cbo_chunk;
+    reg(clk) cbo_eff_op_r: uint<2> reset(rst: 0u2) = next_cbo_eff_op;
     // Latched trap descriptor applied in TrapEntry (1-cycle decoupling of
     // PMP/ALU/IRQ from CSR delegation and 64-bit mtvec/stvec adder).
     reg(clk) trap_cause_r: uint<64> reset(rst: 0u64) = next_trap_cause;
@@ -310,6 +324,8 @@ entity ingrid_spade_core(
     let committing_csr = match state { CoreState::CsrCommit => true, _ => false };
     let atomic_order_before = match state { CoreState::AtomicOrderBefore => true, _ => false };
     let atomic_order_after = match state { CoreState::AtomicOrderAfter => true, _ => false };
+    let checking_cbo = match state { CoreState::CboCheck => true, _ => false };
+    let executing_cbo = match state { CoreState::CboExecute => true, _ => false };
 
     // Drive regfile read addresses directly from fetched_r FF bits so regfile
     // reads run IN PARALLEL with DecodedInstruction::decode (never in series!).
@@ -350,12 +366,14 @@ entity ingrid_spade_core(
         InstructionKind::Divide => (false, false, false, false, false, false, false, false),
         InstructionKind::BitManip => (false, false, false, false, false, false, false, false),
         InstructionKind::Atomic => (false, false, false, false, false, false, false, false),
+        InstructionKind::Cbo => (false, false, false, false, false, false, false, false),
         _ => (true, false, false, false, false, false, false, false),
     };
     let is_multiply = match decoded.kind { InstructionKind::Multiply => true, _ => false };
     let is_divide = match decoded.kind { InstructionKind::Divide => true, _ => false };
     let is_bitmanip = match decoded.kind { InstructionKind::BitManip => true, _ => false };
     let is_atomic = match decoded.kind { InstructionKind::Atomic => true, _ => false };
+    let is_cbo = match decoded.kind { InstructionKind::Cbo => true, _ => false };
     let is_jump_or_jalr = is_jump || is_jalr;
     let is_csr_op = match decoded.system_op {
         SystemOp::CsrReadWrite => true,
@@ -465,7 +483,12 @@ entity ingrid_spade_core(
     // --- Single Shared 30-bit Precomputed PMP Checker ---
     // ALL address inputs are PURE FFs (`pc`, `pc_plus_2_r`, `data_addr_r`), and
     // NAPOT masks `csr.pmp_hm0..7` are pre-registered FFs!
-    let data_size = if prepared.is_atomic {
+    // For Zicbom (`CboCheck`), `data_size = 8u4` and `PmpAccess::Load` (which
+    // checks R == R||W since PMP WARL forbids R=0,W=1) scan all 4 x 8-byte
+    // aligned chunks across the 32-byte block [rs1 & ~31, (rs1 & ~31) + 32).
+    let data_size = if prepared.is_cbo {
+        8u4
+    } else if prepared.is_atomic {
         atomic_access_size(prepared.atomic_op)
     } else {
         memory_access_size(prepared.memory_op)
@@ -484,7 +507,7 @@ entity ingrid_spade_core(
     };
     let pmp_check_access = if fetching || awaiting_fetch {
         PmpAccess::Fetch
-    } else if prepared.is_load || prepared.is_lr {
+    } else if prepared.is_load || prepared.is_lr || prepared.is_cbo {
         PmpAccess::Load
     } else {
         PmpAccess::Store
@@ -512,6 +535,12 @@ entity ingrid_spade_core(
         || (prepared.is_atomic && !amo_allowed);
     let atomic_misaligned_fault = prepared.is_atomic && !data_access_fault && !atomic_aligned;
     let data_request_trap = requesting_data && !rst && (data_access_fault || atomic_misaligned_fault);
+
+    // Zicbom CboCheck pre-bus fault detection (registered data_addr_r):
+    // high-64b address, PMP denial on any of the 8 x 4-byte granules in the
+    // 32-byte block, or non-RAM PMA (!amo_allowed) -> Store/AMO Access Fault (7).
+    let cbo_access_fault = !data_in_range || !data_pmp_ok || !amo_allowed;
+    let cbo_check_trap = checking_cbo && !rst && cbo_access_fault;
 
     let data_addr32: uint<32> = trunc(data_addr_r);
     let res_match = res_valid_r && (res_addr_r == data_addr32) && (res_is_d_r == prepared.atomic_is_d);
@@ -630,7 +659,44 @@ entity ingrid_spade_core(
         0u64
     };
 
-    // Compute traps: taken target, sequential next-PC, CSR illegal/seq, MRET/SRET priv/target.
+    // Zicbom M/S/U privilege gating via registered menvcfg/senvcfg (Compute).
+    let menv_cbie: uint<2> = trunc(csr.menvcfg >> 4);
+    let menv_cbcfe: bool = (csr.menvcfg & 0x40u64) != 0u64;
+    let senv_cbie: uint<2> = trunc(csr.senvcfg >> 4);
+    let senv_cbcfe: bool = (csr.senvcfg & 0x40u64) != 0u64;
+    let cbo_is_inval = match prepared.cbo_op { CboOp::Inval => true, _ => false };
+    let cbo_is_clean = match prepared.cbo_op { CboOp::Clean => true, _ => false };
+    let cbo_inval_illegal = if csr.is_m_mode {
+        false
+    } else if csr.is_s_mode {
+        menv_cbie == 0u2
+    } else {
+        (menv_cbie == 0u2) || (senv_cbie == 0u2)
+    };
+    let cbo_inval_as_flush = if csr.is_m_mode {
+        false
+    } else if csr.is_s_mode {
+        menv_cbie == 1u2
+    } else {
+        (menv_cbie == 1u2) || (senv_cbie == 1u2)
+    };
+    let cbo_cf_illegal = if csr.is_m_mode {
+        false
+    } else if csr.is_s_mode {
+        !menv_cbcfe
+    } else {
+        !(menv_cbcfe && senv_cbcfe)
+    };
+    let cbo_priv_illegal = if cbo_is_inval { cbo_inval_illegal } else { cbo_cf_illegal };
+    let cbo_eff_op_comb: uint<2> = if cbo_is_inval {
+        if cbo_inval_as_flush { 3u2 } else { 1u2 }
+    } else if cbo_is_clean {
+        2u2
+    } else {
+        3u2
+    };
+
+    // Compute traps: taken target, sequential next-PC, CSR illegal/seq, MRET/SRET priv/target, CBO priv/seq.
     let compute_taken_target = (prepared.is_branch && prepared.branch_taken) || prepared.is_jump_or_jalr;
     let needs_seq_next = prepared.is_alu || prepared.is_bitmanip || prepared.is_fence
         || prepared.is_load || prepared.is_store || prepared.is_atomic
@@ -642,10 +708,11 @@ entity ingrid_spade_core(
     let compute_sret_priv_trap = computing && !rst && prepared.is_sret && csr.is_user_mode;
     let compute_sret_target_trap = computing && !rst && prepared.is_sret && !csr.is_user_mode && !sret_target_ok;
     let compute_csr_trap = computing && !rst && prepared.is_csr && (csr.csr_illegal || !seq_ok);
+    let compute_cbo_trap = computing && !rst && prepared.is_cbo && (cbo_priv_illegal || !seq_ok);
     let compute_trap = compute_target_trap || compute_seq_trap
         || compute_mret_priv_trap || compute_mret_target_trap
         || compute_sret_priv_trap || compute_sret_target_trap
-        || compute_csr_trap;
+        || compute_csr_trap || compute_cbo_trap;
     let compute_cause: uint<64> = if compute_taken_target {
         if !target_aligned { 0u64 } else { 1u64 }
     } else if prepared.is_mret {
@@ -654,12 +721,16 @@ entity ingrid_spade_core(
         if csr.is_user_mode { 2u64 } else if !sret_target_aligned { 0u64 } else { 1u64 }
     } else if prepared.is_csr {
         if csr.csr_illegal { 2u64 } else { 1u64 }
+    } else if prepared.is_cbo {
+        if cbo_priv_illegal { 2u64 } else { 1u64 }
     } else {
         1u64
     };
     let compute_tval: uint<64> = if compute_taken_target {
         target
-    } else if compute_mret_priv_trap || compute_sret_priv_trap || (prepared.is_csr && csr.csr_illegal) {
+    } else if compute_mret_priv_trap || compute_sret_priv_trap
+        || (prepared.is_csr && csr.csr_illegal)
+        || (prepared.is_cbo && cbo_priv_illegal) {
         illegal_tval
     } else if prepared.is_mret {
         mret_target
@@ -678,8 +749,8 @@ entity ingrid_spade_core(
 
     // Any trap raises `enter_trap`, latching (cause, tval, epc) into TrapEntry!
     let enter_trap = fetch_request_trap || fetch_response_trap || execute_trap
-        || compute_trap || mdu_request_trap || data_request_trap || data_response_trap
-        || amo_response_trap || wait_wake_trap;
+        || compute_trap || mdu_request_trap || data_request_trap || cbo_check_trap
+        || data_response_trap || amo_response_trap || wait_wake_trap;
     let pending_trap_cause: uint<64> = if fetch_request_trap {
         fetch_request_cause
     } else if fetch_response_trap {
@@ -696,6 +767,8 @@ entity ingrid_spade_core(
         } else {
             if prepared.is_lr { 4u64 } else { 6u64 }
         }
+    } else if cbo_check_trap {
+        7u64
     } else if data_response_trap {
         if prepared.is_load || prepared.is_lr { 4u64 } else { 6u64 }
     } else if amo_response_trap {
@@ -715,6 +788,8 @@ entity ingrid_spade_core(
         compute_tval
     } else if mdu_request_trap {
         pc_plus_len
+    } else if cbo_check_trap {
+        prepared.a
     } else if data_request_trap || data_response_trap || amo_response_trap {
         data_addr_r
     } else {
@@ -741,11 +816,12 @@ entity ingrid_spade_core(
     let sc_success_commit = awaiting_data && !rst && data_done && !data_fault && prepared.is_sc;
     let store_commit = awaiting_data && !rst && data_done && !data_fault && prepared.is_store;
     let amo_commit = awaiting_amo_write && !rst && data_done && !data_fault;
+    let cbo_commit = executing_cbo && !rst && cbo_ack;
 
     // Single precise architectural retirement pulse (0 in TrapEntry, 1 per
     // committed instruction; completed WFI retires once on wait_wake).
     let instret_retire = csr_commit_done || mret_valid || sret_valid || wait_wake
-        || alu_commit || bitmanip_commit || fence_commit
+        || alu_commit || bitmanip_commit || fence_commit || cbo_commit
         || branch_taken_commit || branch_untaken_commit || jump_commit
         || mdu_commit || load_commit || lr_commit || sc_success_commit
         || sc_fail_commit || store_commit || amo_commit;
@@ -773,7 +849,7 @@ entity ingrid_spade_core(
 
     let next_prepared = if executing
         && (is_alu || is_bitmanip || is_multiply || is_divide || is_load
-            || is_store || is_atomic || is_branch || is_jump || is_jalr || is_fence
+            || is_store || is_atomic || is_cbo || is_branch || is_jump || is_jalr || is_fence
             || is_csr_op || is_mret_op || is_sret_op) {
         PreparedExec {
             alu_op: decoded.alu_op,
@@ -794,6 +870,8 @@ entity ingrid_spade_core(
             is_amo: atomic_is_amo(decoded.atomic_op),
             atomic_op: decoded.atomic_op,
             atomic_is_d: atomic_is_d(decoded.atomic_op),
+            is_cbo,
+            cbo_op: decoded.cbo_op,
             is_branch, is_jump_or_jalr, is_jalr, is_fence,
             branch_taken,
             is_csr: is_csr_op,
@@ -805,17 +883,41 @@ entity ingrid_spade_core(
         }
     } else { prepared };
 
-    // Local enable only (!compute_seq_trap, zero dependency on PMP or global trap!).
+    // Local enables only (ZERO dependency on PMP or global trap!).
+    let cbo_block_base: uint<64> = prepared.a & 0xffffffffffffffe0u64;
+    let cbo_next_chunk: uint<2> = trunc(cbo_chunk_r + 1u2);
+    let cbo_next_chunk_addr: uint<64> =
+        (data_addr_r & 0xffffffffffffffe0u64) | (zext(cbo_next_chunk) << 3);
     let next_data_addr = if computing && !compute_seq_trap
         && (prepared.is_load || prepared.is_store || prepared.is_atomic) {
         alu.result
+    } else if computing && !compute_cbo_trap && prepared.is_cbo {
+        cbo_block_base
+    } else if checking_cbo {
+        if cbo_chunk_r == 3u2 {
+            data_addr_r & 0xffffffffffffffe0u64
+        } else {
+            cbo_next_chunk_addr
+        }
     } else {
         data_addr_r
     };
+    let next_cbo_chunk = if computing && prepared.is_cbo {
+        0u2
+    } else if checking_cbo && cbo_chunk_r != 3u2 {
+        cbo_next_chunk
+    } else {
+        cbo_chunk_r
+    };
+    let next_cbo_eff_op = if computing && prepared.is_cbo {
+        cbo_eff_op_comb
+    } else {
+        cbo_eff_op_r
+    };
 
-    // Reservation cleared in TrapEntry (any trap/IRQ), MRET/SRET, SC, store, AMO, reset.
+    // Reservation cleared in TrapEntry (any trap/IRQ), MRET/SRET, SC, store, AMO, CBO, reset.
     let clear_reservation = trap_commit || mret_valid || sret_valid
-        || sc_fail_commit || sc_success_commit || store_commit || amo_commit;
+        || sc_fail_commit || sc_success_commit || store_commit || amo_commit || cbo_commit;
     let next_res_valid = if clear_reservation {
         false
     } else if lr_commit {
@@ -848,7 +950,7 @@ entity ingrid_spade_core(
     // never polluted by PMP or fetch traps!
     let seq_advance = csr_commit_done
         || (wait_wake && !wait_wake_trap)
-        || alu_commit || bitmanip_commit || fence_commit || branch_untaken_commit
+        || alu_commit || bitmanip_commit || fence_commit || cbo_commit || branch_untaken_commit
         || mdu_commit || sc_fail_commit
         || load_commit || lr_commit || sc_success_commit || store_commit || amo_commit;
     let next_pc = if trap_commit { csr.trap_target }
@@ -905,6 +1007,7 @@ entity ingrid_spade_core(
             else { CoreState::Compute },
         CoreState::Compute => if compute_trap { CoreState::TrapEntry }
             else if prepared.is_csr { CoreState::CsrCommit }
+            else if prepared.is_cbo { CoreState::CboCheck }
             else if prepared.is_load || prepared.is_store || prepared.is_atomic { CoreState::DataRequest }
             else if prepared.is_fence && !order_ack { CoreState::Compute }
             else { CoreState::FetchRequest },
@@ -941,12 +1044,19 @@ entity ingrid_spade_core(
             else { CoreState::AtomicOrderBefore },
         CoreState::AtomicOrderAfter => if order_ack { CoreState::FetchRequest }
             else { CoreState::AtomicOrderAfter },
+        CoreState::CboCheck => if cbo_check_trap { CoreState::TrapEntry }
+            else if cbo_chunk_r == 3u2 { CoreState::CboExecute }
+            else { CoreState::CboCheck },
+        CoreState::CboExecute => if cbo_ack { CoreState::FetchRequest }
+            else { CoreState::CboExecute },
     };
 
     // Conservative full ordering around every atomic covers both aq and rl;
     // FENCE waits for the same platform barrier before it retires.
     set order_req = !rst && ((computing && prepared.is_fence && !compute_seq_trap)
         || atomic_order_before || atomic_order_after);
+    set cbo_req = !rst && executing_cbo;
+    set cbo_op = if executing_cbo { cbo_eff_op_r } else { 0u2 };
     set amo_addr = data_addr32;
     set halt = false;
     set halt_reason = HaltReason::None;

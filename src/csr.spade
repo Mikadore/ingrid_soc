@@ -42,12 +42,14 @@ pub struct MachineCsrResult {
     mideleg: uint<64>,
     mcounteren: uint<64>,
     mcountinhibit: uint<64>,
+    menvcfg: uint<64>,
     mcycle: uint<64>,
     minstret: uint<64>,
     sstatus: uint<64>,
     sie: uint<64>,
     stvec: uint<64>,
     scounteren: uint<64>,
+    senvcfg: uint<64>,
     sscratch: uint<64>,
     sepc: uint<64>,
     scause: uint<64>,
@@ -112,10 +114,12 @@ pub entity ingrid_machine_csr(
     decl next_mideleg;
     decl next_mcounteren;
     decl next_mcountinhibit;
+    decl next_menvcfg;
     decl next_mcycle;
     decl next_minstret;
     decl next_stvec;
     decl next_scounteren;
+    decl next_senvcfg;
     decl next_sscratch;
     decl next_sepc;
     decl next_scause;
@@ -157,10 +161,12 @@ pub entity ingrid_machine_csr(
     reg(clk) mideleg_r: uint<64> reset(rst: 0u64) = next_mideleg;
     reg(clk) mcounteren_r: uint<64> reset(rst: 0u64) = next_mcounteren;
     reg(clk) mcountinhibit_r: uint<64> reset(rst: 0u64) = next_mcountinhibit;
+    reg(clk) menvcfg_r: uint<64> reset(rst: 0u64) = next_menvcfg;
     reg(clk) mcycle_r: uint<64> reset(rst: 0u64) = next_mcycle;
     reg(clk) minstret_r: uint<64> reset(rst: 0u64) = next_minstret;
     reg(clk) stvec_r: uint<64> reset(rst: 0u64) = next_stvec;
     reg(clk) scounteren_r: uint<64> reset(rst: 0u64) = next_scounteren;
+    reg(clk) senvcfg_r: uint<64> reset(rst: 0u64) = next_senvcfg;
     reg(clk) sscratch_r: uint<64> reset(rst: 0u64) = next_sscratch;
     reg(clk) sepc_r: uint<64> reset(rst: 0u64) = next_sepc;
     reg(clk) scause_r: uint<64> reset(rst: 0u64) = next_scause;
@@ -237,6 +243,7 @@ pub entity ingrid_machine_csr(
         || csr_address == 0x104u12
         || csr_address == 0x105u12
         || csr_address == 0x106u12
+        || csr_address == 0x10Au12
         || csr_address == 0x140u12
         || csr_address == 0x141u12
         || csr_address == 0x142u12
@@ -250,6 +257,7 @@ pub entity ingrid_machine_csr(
         || csr_address == 0x304u12
         || csr_address == 0x305u12
         || csr_address == 0x306u12
+        || csr_address == 0x30Au12
         || csr_address == 0x320u12
         || csr_address == 0x340u12
         || csr_address == 0x341u12
@@ -281,6 +289,7 @@ pub entity ingrid_machine_csr(
         0x104 => sie_value,
         0x105 => stvec_r,
         0x106 => scounteren_r,
+        0x10A => senvcfg_r,
         0x140 => sscratch_r,
         0x141 => sepc_r,
         0x142 => scause_r,
@@ -294,6 +303,7 @@ pub entity ingrid_machine_csr(
         0x304 => mie_r,
         0x305 => mtvec_r,
         0x306 => mcounteren_r,
+        0x30A => menvcfg_r,
         0x320 => mcountinhibit_r,
         0x340 => mscratch_r,
         0x341 => mepc_r,
@@ -398,6 +408,7 @@ pub entity ingrid_machine_csr(
     let commit_sie = commit_allowed && csr_address == 0x104u12;
     let commit_stvec = commit_allowed && csr_address == 0x105u12;
     let commit_scounteren = commit_allowed && csr_address == 0x106u12;
+    let commit_senvcfg = commit_allowed && csr_address == 0x10Au12;
     let commit_sscratch = commit_allowed && csr_address == 0x140u12;
     let commit_sepc = commit_allowed && csr_address == 0x141u12;
     let commit_scause = commit_allowed && csr_address == 0x142u12;
@@ -409,6 +420,7 @@ pub entity ingrid_machine_csr(
     let commit_mie = commit_allowed && csr_address == 0x304u12;
     let commit_mtvec = commit_allowed && csr_address == 0x305u12;
     let commit_mcounteren = commit_allowed && csr_address == 0x306u12;
+    let commit_menvcfg = commit_allowed && csr_address == 0x30Au12;
     let commit_mcountinhibit = commit_allowed && csr_address == 0x320u12;
     let commit_mscratch = commit_allowed && csr_address == 0x340u12;
     let commit_mepc = commit_allowed && csr_address == 0x341u12;
@@ -455,6 +467,11 @@ pub entity ingrid_machine_csr(
     let mcounteren_write_value: uint<64> = commit_value & 0x7u64;
     let scounteren_write_value: uint<64> = commit_value & 0x7u64;
     let mcountinhibit_write_value: uint<64> = commit_value & 0x5u64;
+    // Zicbom menvcfg/senvcfg WARL: CBIE[5:4] in {00, 01, 11} (reserved 10 -> 00),
+    // CBCFE[6] RW, CBZE[7]=0 (no Zicboz), all other unsupported bits hardwired 0.
+    let envcfg_cbie_raw: uint<64> = commit_value & 0x30u64;
+    let envcfg_cbie: uint<64> = if envcfg_cbie_raw == 0x20u64 { 0u64 } else { envcfg_cbie_raw };
+    let envcfg_write_value: uint<64> = envcfg_cbie | (commit_value & 0x40u64);
 
     // Trap delegation.
     let is_interrupt_cause = (trap_cause & 0x8000000000000000u64) != 0u64;
@@ -551,6 +568,7 @@ pub entity ingrid_machine_csr(
     let next_mideleg: uint<64> = if commit_mideleg { mideleg_write_value } else { mideleg_r };
     let next_mcounteren: uint<64> = if commit_mcounteren { mcounteren_write_value } else { mcounteren_r };
     let next_mcountinhibit: uint<64> = if commit_mcountinhibit { mcountinhibit_write_value } else { mcountinhibit_r };
+    let next_menvcfg: uint<64> = if commit_menvcfg { envcfg_write_value } else { menvcfg_r };
     let cy_inhibit = (mcountinhibit_r & 0x1u64) != 0u64;
     let ir_inhibit = (mcountinhibit_r & 0x4u64) != 0u64;
     let next_mcycle: uint<64> = if commit_mcycle {
@@ -569,6 +587,7 @@ pub entity ingrid_machine_csr(
     };
     let next_stvec: uint<64> = if commit_stvec { stvec_write_value } else { stvec_r };
     let next_scounteren: uint<64> = if commit_scounteren { scounteren_write_value } else { scounteren_r };
+    let next_senvcfg: uint<64> = if commit_senvcfg { envcfg_write_value } else { senvcfg_r };
     let next_sscratch: uint<64> = if commit_sscratch { commit_value } else { sscratch_r };
     let next_sepc: uint<64> = if trap_valid && trap_to_s_internal {
         trap_pc & 0xfffffffffffffffeu64
@@ -752,12 +771,14 @@ pub entity ingrid_machine_csr(
         mideleg: mideleg_r,
         mcounteren: mcounteren_r,
         mcountinhibit: mcountinhibit_r,
+        menvcfg: menvcfg_r,
         mcycle: mcycle_r,
         minstret: minstret_r,
         sstatus: sstatus_value,
         sie: sie_value,
         stvec: stvec_r,
         scounteren: scounteren_r,
+        senvcfg: senvcfg_r,
         sscratch: sscratch_r,
         sepc: sepc_r,
         scause: scause_r,
@@ -831,12 +852,14 @@ entity ingrid_spade_csr_dut(
     mideleg: inv uint<64>,
     mcounteren: inv uint<64>,
     mcountinhibit: inv uint<64>,
+    menvcfg: inv uint<64>,
     mcycle: inv uint<64>,
     minstret: inv uint<64>,
     sstatus: inv uint<64>,
     sie: inv uint<64>,
     stvec: inv uint<64>,
     scounteren: inv uint<64>,
+    senvcfg: inv uint<64>,
     sscratch: inv uint<64>,
     sepc: inv uint<64>,
     scause: inv uint<64>,
@@ -893,12 +916,14 @@ entity ingrid_spade_csr_dut(
     set mideleg = result.mideleg;
     set mcounteren = result.mcounteren;
     set mcountinhibit = result.mcountinhibit;
+    set menvcfg = result.menvcfg;
     set mcycle = result.mcycle;
     set minstret = result.minstret;
     set sstatus = result.sstatus;
     set sie = result.sie;
     set stvec = result.stvec;
     set scounteren = result.scounteren;
+    set senvcfg = result.senvcfg;
     set sscratch = result.sscratch;
     set sepc = result.sepc;
     set scause = result.scause;

@@ -216,6 +216,22 @@ def fence_i() -> int:
     return i_type(0, 0, 1, 0, 0x0F)
 
 
+def cbo_inval(rs1: int) -> int:
+    return i_type(0x000, rs1, 2, 0, 0x0F)
+
+
+def cbo_clean(rs1: int) -> int:
+    return i_type(0x001, rs1, 2, 0, 0x0F)
+
+
+def cbo_flush(rs1: int) -> int:
+    return i_type(0x002, rs1, 2, 0, 0x0F)
+
+
+def cbo_zero(rs1: int) -> int:
+    return i_type(0x004, rs1, 2, 0, 0x0F)
+
+
 def nop() -> int:
     return addi(0, 0, 0)
 
@@ -515,6 +531,8 @@ class CoreBench:
             d.amo_allowed.value = 1
         if hasattr(d, "order_ack"):
             d.order_ack.value = 1
+        if hasattr(d, "cbo_ack"):
+            d.cbo_ack.value = 1
         d.dbg_addr.value = 0
 
     def set_irqs(

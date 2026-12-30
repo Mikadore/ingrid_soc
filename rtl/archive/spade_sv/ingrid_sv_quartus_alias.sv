@@ -21,6 +21,7 @@ module ingrid_spade_core (
     input  logic [63:0] mtime_value,
     input  logic        amo_allowed,
     input  logic        order_ack,
+    input  logic        cbo_ack,
     input  logic [4:0]  dbg_addr,
     output logic [31:0] avm_address,
     output logic        avm_read,
@@ -29,16 +30,20 @@ module ingrid_spade_core (
     output logic [7:0]  avm_byteenable,
     output logic [31:0] amo_addr,
     output logic        order_req,
+    output logic        cbo_req,
+    output logic [1:0]  cbo_op,
     output logic        halt,
     output logic [2:0]  halt_reason,
     output logic [63:0] halt_pc,
     output logic [63:0] dbg_value
 );
     logic _unused_step2;
-    assign _unused_step2 = (&mtime_value) ^ amo_allowed ^ order_ack;
+    assign _unused_step2 = (&mtime_value) ^ amo_allowed ^ order_ack ^ cbo_ack;
     assign amo_addr = 32'd0;
-    // The archived reference predates the platform ordering handshake.
+    // The archived reference predates the platform ordering & Zicbom handshakes.
     assign order_req = 1'b0;
+    assign cbo_req = 1'b0;
+    assign cbo_op = 2'd0;
     archive_spade_sv_core u_archive_spade_sv_core (
         .clk               (clk),
         .rst               (rst),
