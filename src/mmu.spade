@@ -92,54 +92,94 @@
 //      - Synchronous `rst` returns to `Idle`, clears `rsp_valid` / `ptw_req_valid`
 //        / `ptw_pmp_valid` / `busy`, and invalidates all TLB entries.
 
+/// Memory access type for an MMU translation request.
 pub enum MmuAccess {
+    /// Instruction fetch (never affected by `mstatus.MPRV`; requires `X` and, in S-mode, `!U`).
     Fetch,
+    /// Data load (requires `R`, or `X` when `mstatus.MXR == 1`).
     Load,
+    /// Data store / AMO write (requires `W` and, under Svade, `D == 1`).
     Store,
 }
 
+/// Fault classification returned with a completed MMU translation response.
 pub enum MmuFault {
+    /// Translation succeeded; `rsp_paddr` holds the 32-bit physical address.
     None,
+    /// Architectural page fault (non-canonical VA, invalid/misaligned PTE, permission, or Svade A/D).
     PageFault,
+    /// Physical access fault (PA >= 4 GiB, PMP-denied PTW read, or PTW memory bus fault).
     AccessFault,
 }
 
+/// Output bundle driven by `ingrid_spade_mmu`.
 pub struct MmuResult {
+    // High when the MMU can accept a new translation request (`Idle && !rst && !sfence_valid`).
     req_ready: bool,
+    // High when a registered translation result is held on `rsp_*` awaiting `rsp_ready`.
     rsp_valid: bool,
+    // Translated 32-bit physical address (valid when `rsp_valid && rsp_fault == None`).
     rsp_paddr: uint<32>,
+    // Translation fault status (held stable while `rsp_valid`).
     rsp_fault: MmuFault,
+    // Effective M-mode indicator (`eff_priv == 3`) for the core's final-PA PMP check.
     rsp_eff_is_m_mode: bool,
+    // High when the MMU can accept an `SFENCE.VMA` invalidation (`Idle && !rst`, priority over `req_valid`).
     sfence_ready: bool,
+    // High during `PtwPmpCheck` to query the core's shared PMP checker for `ptw_pmp_addr`.
     ptw_pmp_valid: bool,
+    // Registered 8-byte-aligned 32-bit PTE physical address checked against PMP.
     ptw_pmp_addr: uint<32>,
+    // High during `PtwIssueReq` to issue a 64-bit physical PTE read at `ptw_req_addr`.
     ptw_req_valid: bool,
+    // Registered 8-byte-aligned 32-bit PTE physical address for the memory read (held across stalls).
     ptw_req_addr: uint<32>,
+    // High when the MMU is ready to accept a PTW read response on `ptw_rsp_*` (supports latency >= 0).
     ptw_rsp_ready: bool,
+    // High whenever `!rst` and the MMU FSM is not in `Idle`.
     busy: bool,
 }
 
+/// Internal FSM states for the Bare + Sv39 page-table walker.
 enum MmuState {
+    /// Waiting for an `SFENCE.VMA` or translation request.
     Idle,
     // Milestone 2 inserts `TlbLookup` here.
+    /// Querying the shared PMP checker on registered `ptw_addr_r` before issuing a bus read.
     PtwPmpCheck,
+    /// Driving a 64-bit physical read on `ptw_req_*` until `ptw_req_ready` (also accepts latency-0 response).
     PtwIssueReq,
+    /// Waiting for a delayed (`latency >= 1`) 64-bit PTE read response on `ptw_rsp_*`.
     PtwWaitRsp,
+    /// Decoding registered `pte_r` to either descend a level or produce the final response.
     PtwDecode,
+    /// Holding registered `rsp_*` outputs stable until `rsp_ready` is asserted.
     Respond,
 }
 
+/// Decoded fields of a 64-bit Sv39 Page Table Entry (`RSW` bits `[9:8]` ignored).
 struct DecodedPte {
+    // Valid bit (`pte[0]`); `false` raises `PageFault`.
     v: bool,
+    // Readable leaf permission (`pte[1]`).
     r: bool,
+    // Writable leaf permission (`pte[2]`); `w && !r` is reserved and raises `PageFault`.
     w: bool,
+    // Executable leaf permission (`pte[3]`); `!r && !x` denotes a non-leaf pointer PTE.
     x: bool,
+    // User-mode accessible bit (`pte[4]`); must be `false` on non-leaf PTEs.
     u: bool,
+    // Global mapping bit (`pte[5]`); legal on non-leaf PTEs and propagated down the walk.
     g: bool,
+    // Accessed bit (`pte[6]`); must be `false` on non-leaf PTEs and `true` on leaves (Svade).
     a: bool,
+    // Dirty bit (`pte[7]`); must be `false` on non-leaf PTEs and `true` on leaf stores (Svade).
     d: bool,
+    // Lower 20 bits of the PTE PPN (`pte[29:10]`), covering the 32-bit physical address space.
     ppn20: uint<20>,
+    // True if upper PPN bits `pte[53:30]` are non-zero (physical address >= 4 GiB -> `AccessFault`).
     ppn_hi_nonzero: bool,
+    // True if Sv39 reserved bits `pte[63:54]` are non-zero (`PageFault`).
     res_hi_nonzero: bool,
 }
 
@@ -340,20 +380,6 @@ pub entity ingrid_spade_mmu(
     reg(clk) req_sum_r: bool reset(rst: false) = if req_accept { mstatus_sum } else { req_sum_r };
     reg(clk) req_satp_ppn_r: uint<44> reset(rst: 0u44) = if req_accept { trunc(satp) } else { req_satp_ppn_r };
 
-    reg(clk) rsp_paddr_r: uint<32> reset(rst: 0u32) = if req_accept {
-        if do_bare && !bare_hi_nonzero { trunc(req_vaddr) } else { 0u32 }
-    } else { rsp_paddr_r };
-
-    reg(clk) rsp_fault_r: MmuFault reset(rst: MmuFault::None) = if req_accept {
-        if do_bare && bare_hi_nonzero {
-                MmuFault::AccessFault
-        } else if !do_bare && !is_canonical_sv39(req_vaddr) {
-            MmuFault::PageFault
-        } else {
-            MmuFault::None
-        }
-    } else { rsp_fault_r };
-
     reg(clk) rsp_eff_is_m_r reset(rst: false) = if req_accept { eff_is_m } else { rsp_eff_is_m_r };
 
     // TODO(Step 2): Wire PtwPmpCheck -> PtwIssueReq -> PtwWaitRsp -> PtwDecode -> Respond.
@@ -399,15 +425,110 @@ pub entity ingrid_spade_mmu(
             ptw_addr_r
         };
 
+    let next_level: uint<2> = match walk_level_r {
+        2u2 => 1u2,
+        _ => 0u2,
+    };
+    let pte_basic_ok = pte.v && !(!pte.r && pte.w) && !pte.res_hi_nonzero;
+    let pte_is_leaf = pte.r || pte.x;
+    let pte_nonleaf_ok = pte_basic_ok && !pte_is_leaf
+        && walk_level_r != 0u2 && !pte.d && !pte.a && !pte.u;
+    let ptw_descend = is_ptw_decode && pte_nonleaf_ok && !pte.ppn_hi_nonzero;
+    let leaf_valid_and_perm_ok = pte_basic_ok && pte_is_leaf
+        && is_superpage_aligned(pte.ppn20, walk_level_r)
+        && check_leaf_perms(
+            pte.r,
+            pte.w,
+            pte.x,
+            pte.u,
+            pte.a,
+            pte.d,
+            req_access_r,
+            req_eff_priv_r == 0u2,
+            req_mxr_r,
+            req_sum_r,
+        );
+    let ptw_decode_ok = leaf_valid_and_perm_ok && !pte.ppn_hi_nonzero;
+    let ptw_decode_access_fault = (pte_nonleaf_ok || leaf_valid_and_perm_ok) && pte.ppn_hi_nonzero;
+    let leaf_paddr = assemble_pa(pte.ppn20, trunc(req_vaddr_r), walk_level_r);
+    let ptw_access_fault = (is_ptw_pmp && !ptw_pmp_ok) || (ptw_rsp_arrived && ptw_rsp_fault);
+
+    reg(clk) rsp_paddr_r: uint<32> reset(rst: 0u32) =
+        if req_accept {
+            if do_bare && !bare_hi_nonzero { trunc(req_vaddr) } else { 0u32 }
+        } else if ptw_access_fault {
+            0u32
+        } else if is_ptw_decode && !ptw_descend {
+            if ptw_decode_ok { leaf_paddr } else { 0u32 }
+        } else {
+            rsp_paddr_r
+        };
+
+    reg(clk) rsp_fault_r: MmuFault reset(rst: MmuFault::None) =
+        if req_accept {
+            if do_bare {
+                if bare_hi_nonzero { MmuFault::AccessFault } else { MmuFault::None }
+            } else if !is_canonical_sv39(req_vaddr) {
+                MmuFault::PageFault
+            } else if satp_ppn_hi_nonzero {
+                MmuFault::AccessFault
+            } else {
+                MmuFault::None
+            }
+        } else if ptw_access_fault {
+            MmuFault::AccessFault
+        } else if is_ptw_decode && !ptw_descend {
+            if ptw_decode_ok {
+                MmuFault::None
+            } else if ptw_decode_access_fault {
+                MmuFault::AccessFault
+            } else {
+                MmuFault::PageFault
+            }
+        } else {
+            rsp_fault_r
+        };
+
+
     // TODO(Step 3): Add 16-entry unified FF TLB + TlbLookup + SFENCE.VMA invalidation.
     let next_state = match state {
         MmuState::Idle => if req_accept {
             if do_respond_now { MmuState::Respond } else { MmuState::PtwPmpCheck }
         } else { MmuState::Idle },
-        MmuState::PtwPmpCheck => MmuState::Idle,
-        MmuState::PtwIssueReq => MmuState::Idle,
-        MmuState::PtwWaitRsp => MmuState::Idle,
-        MmuState::PtwDecode => MmuState::Idle,
+        MmuState::PtwPmpCheck => {
+            if ptw_pmp_ok {
+                MmuState::PtwIssueReq
+            } else {
+                MmuState::Respond
+            }
+        },
+        MmuState::PtwIssueReq => {
+            if !ptw_req_ready {
+                MmuState::PtwIssueReq
+            } else if !ptw_rsp_valid {
+                MmuState::PtwWaitRsp
+            } else if ptw_rsp_fault {
+                MmuState::Respond
+            } else {
+                MmuState::PtwDecode
+            }
+        },
+        MmuState::PtwWaitRsp => {
+            if !ptw_rsp_valid {
+                MmuState::PtwWaitRsp
+            } else if ptw_rsp_fault {
+                MmuState::Respond
+            } else {
+                MmuState::PtwDecode
+            }
+        },
+        MmuState::PtwDecode => {
+            if ptw_descend {
+                MmuState::PtwPmpCheck
+            } else {
+                MmuState::Respond
+            }
+        },
         MmuState::Respond => if rsp_ready { MmuState::Idle } else { MmuState::Respond },
     };
 
@@ -419,9 +540,9 @@ pub entity ingrid_spade_mmu(
         rsp_eff_is_m_mode: rsp_eff_is_m_r,
         sfence_ready: !rst && is_idle,
         ptw_pmp_valid: !rst && is_ptw_pmp,
-        ptw_pmp_addr: 0u32,
+        ptw_pmp_addr: if !rst && is_ptw_pmp { ptw_addr_r } else { 0u32 },
         ptw_req_valid: !rst && is_ptw_issue,
-        ptw_req_addr: 0u32,
+        ptw_req_addr: if !rst && is_ptw_issue { ptw_addr_r } else { 0u32 },
         ptw_rsp_ready: !rst && (is_ptw_issue || is_ptw_wait),
         busy: !rst && !is_idle,
     }
