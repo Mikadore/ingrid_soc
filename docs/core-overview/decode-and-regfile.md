@@ -90,6 +90,7 @@ The core implements **RV64IMACSU + `Zicsr` + `Zicntr` + `Zihpm` (0-mapped) + `Zi
 | `000` | `0x10200073` (`000100000010_00000_000_00000_1110011`) | `SRET` | `System` | `SystemOp::Sret` |
 | `000` | `0x30200073` (`001100000010_00000_000_00000_1110011`) | `MRET` | `System` | `SystemOp::Mret` |
 | `000` | `0x10500073` (`000100000101_00000_000_00000_1110011`) | `WFI` | `System` | `SystemOp::Wfi` |
+| `000` | `funct7 = 0001001`, `rd = 00000`, `rs1`, `rs2` | `SFENCE.VMA` | `System` | `SystemOp::SfenceVma` |
 | `001` | `csr = instr[31:20]`, `rs1`, `rd` | `CSRRW` | `System` | `SystemOp::CsrReadWrite` |
 | `010` | `csr = instr[31:20]`, `rs1`, `rd` | `CSRRS` | `System` | `SystemOp::CsrReadSet` |
 | `011` | `csr = instr[31:20]`, `rs1`, `rd` | `CSRRC` | `System` | `SystemOp::CsrReadClear` |
@@ -157,7 +158,7 @@ An instruction decodes to `InstructionKind::Illegal` whenever:
 - **`JALR` with `funct3 != 000`** or **`BRANCH` with `funct3 = 010`/`011`** or **`LOAD` with `funct3 = 111`** or **`STORE` with `funct3 >= 100`**.
 - **Reserved `OP-32` M encodings:** `opcode = 0b0111011`, `funct7 = 0000001`, and `funct3` in `{001, 010, 011}` are explicitly rejected.
 - **Invalid shift / bitmanip / AMO encodings:** `ZEXT.H` with `rs2 != 0`, RV32 `REV8`/`ZEXT.H`, non-matching `Zba`/`Zbs` `funct7`/`funct6`/`funct3` neighbors, `LR` with `rs2 != 0`, AMO with `funct3` not in `{010, 011}`, or invalid shift `funct6`/`funct7`.
-- **Strict `SYSTEM` `funct3 = 000` matching:** only the exact 32-bit encodings of `ECALL`, `EBREAK`, `MRET`, `SRET`, and `WFI` are accepted; non-zero `rs1`/`rd` fields, `SFENCE.VMA`, `URET`, and system hints are illegal.
+- **Strict `SYSTEM` `funct3 = 000` matching:** only the exact 32-bit encodings of `ECALL`, `EBREAK`, `MRET`, `SRET`, `WFI`, and `SFENCE.VMA` (`funct7 = 0001001, rd = 0`) are accepted; non-zero `rs1`/`rd` fields on fixed encodings, `URET`, and other system encodings are illegal.
 - **`SYSTEM` with `funct3 = 100` outside `Zimop`:** any `SYSTEM` `funct3 = 100` encoding outside `MOP.R.0..31` (`(imm12 & 0xB3C) == 0x81C`) and `MOP.RR.0..7` (`(funct7 & 0x59) == 0x41`) stays illegal.
 - **Illegal CSR accesses:** `decode.spade` identifies the six Zicsr operations structurally and forwards `csr_address = instr[31:20]`; `ingrid_machine_csr` (`src/csr.spade`) validates whether the 12-bit address is implemented (44 base M/S/PMP/`Zicntr`/envcfg/MRO CSRs + 87 hardwired-zero `Zihpm` CSRs `mhpmevent3..31`/`mhpmcounter3..31`/`hpmcounter3..31` = 131 total; adjacent gaps `0x321`/`0x322`/`0xB01`/`0xB20`/`0xC20` and RV32 `*h` remain illegal), checks privilege (`priv < csr[9:8]` plus `mcounteren`/`scounteren` for URO counters) and read-only write legality (`csr[11:10] == 2'b11 && write_enabled`), and raises `csr_illegal` (cause 2) if illegal.
 

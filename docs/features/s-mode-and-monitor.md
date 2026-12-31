@@ -43,8 +43,8 @@ compatible.
 |---|---|---|---|
 | `ECALL` cause | `11` (always M) | `9` (M when `medeleg[9]==0`) | `8` (S when `medeleg[8]==1`) |
 | `MRET` | Restores `MPP`, `MPIE -> MIE`, `MPP <- U` | Illegal Instruction (cause 2) | Illegal Instruction (cause 2) |
-| `SRET` | Restores `SPP`, `SPIE -> SIE`, `SPP <- U` | Restores `SPP`, `SPIE -> SIE`, `SPP <- U` | Illegal Instruction (cause 2) |
-| `WFI` | Legal (`CoreState::Wait`) | Legal (`CoreState::Wait`, `mstatus.TW == 0`) | Illegal Instruction (cause 2) |
+| `SRET` | Restores `SPP`, `SPIE -> SIE`, `SPP <- U` | Restores `SPP`, `SPIE -> SIE`, `SPP <- U` iff `mstatus.TSR == 0` (else cause 2) | Illegal Instruction (cause 2) |
+| `WFI` | Legal (`CoreState::Wait`) | Legal (`CoreState::Wait`) iff `mstatus.TW == 0` (else cause 2) | Illegal Instruction (cause 2) |
 | `SFENCE.VMA` | Legal (1-cycle TLB inval) | Legal iff `mstatus.TVM == 0` (else cause 2) | Illegal Instruction (cause 2) |
 | M-mode CSRs (`csr[9:8] == 2'b11`) | Legal (RO write traps) | Illegal Instruction (cause 2) | Illegal Instruction (cause 2) |
 | S-mode CSRs (`csr[9:8] == 2'b01`) | Legal | Legal | Illegal Instruction (cause 2) |
@@ -229,7 +229,7 @@ on `f2h_req`: `[0..4] event_seq (u32)`, `[4..8] mbox_seq (u32)`,
 ## Related Pages
 
 - [Unified Memory Model, PMAs, Ordering & Coherence](../architecture/memory-model-and-coherence.md)
-- [Sv39 Memory Management Unit (Standalone Unit)](../core-overview/mmu-sv39.md)
+- [Sv39 Memory Management Unit](../core-overview/mmu-sv39.md)
 - [Machine/Supervisor/User CSRs, Exceptions, PMP & Interrupts](../core-overview/csr-and-traps.md)
 - [Memory & Interrupt Map](../architecture/memory-and-irq-map.md)
 - [HPS Boot Handoff](./hps-boot-handoff.md)

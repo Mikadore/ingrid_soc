@@ -185,7 +185,7 @@ Each 64-bit Sv39 PTE is decoded by `decode_pte` (`RSW = pte[9:8]` ignored):
 |---|---|---|---|
 | `MmuAccess` | `pub enum` | `Fetch`, `Load`, `Store` | `req_access: uint<2>`: `0` = `Fetch`, `1` = `Load`, `2` (or `3`) = `Store` |
 | `MmuFault` | `pub enum` | `None`, `PageFault`, `AccessFault` | `rsp_fault: inv uint<2>`: `0` = `None`, `1` = `PageFault`, `2` = `AccessFault` |
-| `MmuResult` | `pub struct` | 12 output signals driven by `ingrid_spade_mmu` (table below) | Expanded 1:1 to `inv` ports on `ingrid_spade_mmu_dut` (`#[no_mangle(all)]`) |
+| `MmuResult` | `pub struct` | 13 output signals driven by `ingrid_spade_mmu` (table below, including ungated `ptw_addr_raw` for Experiment 39 PMP pre-registration) | Expanded 1:1 to `inv` ports on `ingrid_spade_mmu_dut` (`#[no_mangle(all)]`; `ptw_addr_raw` internal to core) |
 
 ### `ingrid_spade_mmu` Input Ports
 
@@ -225,6 +225,7 @@ Each 64-bit Sv39 PTE is decoded by `decode_pte` (`RSW = pte[9:8]` ignored):
 | **SFENCE.VMA** | `sfence_ready` | `bool` | 1 | `!rst && is_idle`. Strictly takes priority over `req_valid` when both assert in `Idle`. |
 | **Shared PMP** | `ptw_pmp_valid` | `bool` | 1 | `!rst && is_ptw_pmp`. Active for 1 cycle before every PTW bus read. |
 | **Shared PMP** | `ptw_pmp_addr` | `uint<32>` | 32 | Driven directly from registered `ptw_addr_r` during `PtwPmpCheck` (`0` otherwise); always 8-byte aligned (`[2:0] == 0`). |
+| **Shared PMP** | `ptw_addr_raw` | `uint<32>` | 32 | Ungated `ptw_addr_r` FF output allowing `ingrid_spade_core` to mux PTW addresses into `pmp_access_allowed_pa32` behind a single 1-LUT `in_mmu_translate_r` mux. |
 | **PTW Memory** | `ptw_req_valid` | `bool` | 1 | `!rst && is_ptw_issue`. Driven solely from FF state; never asserted if `ptw_pmp_ok == 0`. |
 | **PTW Memory** | `ptw_req_addr` | `uint<32>` | 32 | Driven directly from registered `ptw_addr_r` during `PtwIssueReq` (`0` otherwise); always 8-byte aligned and held bit-stable across arbitrary `ptw_req_ready == 0` stalls. |
 | **PTW Memory** | `ptw_rsp_ready` | `bool` | 1 | `!rst && (is_ptw_issue || is_ptw_wait)`. Accepts latency-0 (`PtwIssueReq && ptw_req_ready && ptw_rsp_valid`) and latency ≥ 1 (`PtwWaitRsp && ptw_rsp_valid`) responses. |
@@ -438,10 +439,10 @@ Quartus 4-corner 50 MHz STA, and live DE10-Nano hardware
      Fault (cause 12)**, **Load Page Fault (cause 13)**, and **Store/AMO Page
      Fault (cause 15)**.
 2. **Core FSM, shared PMP, and Avalon PTW arbitration (`src/main.spade`):**
-   - Mux the single shared precomputed PMP checker (`pmp_access_allowed_precomp`)
-     to serve `ptw_pmp_valid` / `ptw_pmp_addr` as an 8-byte non-M `Load` while
-     the MMU is active, then apply the final-PA PMP check using `rsp_paddr` and
-     `rsp_eff_is_m_mode`.
+   - Mux the single shared precomputed 29-bit PMP checker (`pmp_access_allowed_pa32`)
+     behind a 1-LUT `in_mmu_translate_r` mux against `mmu.ptw_addr_raw` to serve
+     PTW PTE loads as an 8-byte non-M `Load` while the MMU is active, then apply
+     the final-PA PMP check using `rsp_paddr` and `rsp_eff_is_m_mode`.
    - Route `ptw_req_*` / `ptw_rsp_*` through `ingrid_spade_memory` (64-bit
      physical reads), preserving non-speculative ordering and avoiding
      combinational loops into `avm_*`.
@@ -457,10 +458,13 @@ Quartus 4-corner 50 MHz STA, and live DE10-Nano hardware
      PTW reads through `ingrid_cache_l1_v0`, so core-written PTEs are visible
      to PTW reads without extra DDR drains; HPS-written PTEs still follow the
      explicit cache-invalidation protocol).
-3. **End-to-end verification:**
-   - Core + QEMU/reference differential tests in Sv39 mode, Quartus 4-corner
-     50 MHz timing closure on Cyclone V (`5CSEBA6U23I7`), and live DE10-Nano
-     hardware bring-up before claiming hardware-verified Sv39 execution.
+3. **End-to-end verification (completed):**
+   - Verified via Verilator cocotb (`sim/test/test_ingrid_spade_sv39.py`,
+     `test_spade_mmu.py`, and QEMU differential tests), Verilator ↔ Rust
+     `hps-sim` E2E (`OpenSBI v1.6 -> Sv39 Zig kernel`), 4-corner 50 MHz Cyclone
+     V STA (`>60 MHz` Slow corners in Experiment 39), and live DE10-Nano silicon
+     bring-up running OpenSBI v1.6 → Sv39 Zig kernel (Bring-Up Log 37) and
+     Buildroot Linux 6.12 LTS to interactive BusyBox `/bin/sh` (Bring-Up Log 38).
 
 ---
 

@@ -141,27 +141,28 @@ The single source of truth is `build.py`'s `PlatformMapConfig`:
   - `irq_sender`: active-high level interrupt sender in the `core_pll` domain.
 - `ingrid_mailbox.irq` is an Avalon interrupt sender in the 50 MHz `clk_0`
   domain.
-- `ingrid_spade_core` exposes a 2-bit interrupt receiver
-  `irq_external`, fed in QSys by:
-  - bit 1: `ingrid_uart.irq_sender` (native `core_pll` domain);
-  - bit 0: `mailbox_irq_crosser.sender`, where `mailbox_irq_crosser`
-    (`altera_irq_clock_crosser`, `IRQ_WIDTH=1`) receives
-    `ingrid_mailbox.irq` on `clk_0` and outputs into `core_pll.outclk0`.
+- `ingrid_plic` (`0x0C00_0000`, `sifive,plic-1.0.0`, native `core_pll` domain)
+  aggregates external interrupt sources:
+  - Source 1 (`irq_sources[0]`): `mailbox_irq_crosser.sender`, where
+    `mailbox_irq_crosser` (`altera_irq_clock_crosser`, `IRQ_WIDTH=1`) receives
+    `ingrid_mailbox.irq` on `clk_0` and outputs into `core_pll.outclk0`;
+  - Source 2 (`irq_sources[1]`): `ingrid_uart.irq_sender` (native `core_pll`
+    domain).
 - The mailbox clock crosser is the **single CDC owner** for the mailbox
-  external IRQ. The wrapper does not also synchronize the external vector;
-  it reduces `irq_external[1:0]` to the core's scalar `irq_external` input.
-  The SDC false-paths clk_0 to `*mailbox_irq_crosser*` and has no stale
-  wrapper `irq_meta` constraint.
-- The machine timer remains a separate `irq_timer` path (no PLIC, no
-  combined timer vector); its wrapper synchronizer and `irq_timer` conduit
-  are unchanged and currently unconnected in the GHRD.
-- Firmware identifies external sources from mailbox `IRQ_STATUS.PENDING` and
-  UART `IRQ_PENDING & IRQ_ENABLE`. The bootloader services valid boot
-  requests. After the UART demo payload replaces `mtvec`, its handler drains UART RX,
-  clears sticky errors, and rejects any later mailbox request with
-  `PAYLOAD_ACTIVE`, publishing the handoff and `CORE_STATUS` before ACK.
-  This keeps the combined level IRQ from retriggering while making the
-  rejected request visible to the HPS.
+  external IRQ. `ingrid_plic` drives `irq_m_external` (Context 0 → `mip.MEIP`)
+  and `irq_s_external` (Context 1 → `mip.SEIP`) directly into
+  `ingrid_spade_core_wrapper` (see [PLIC](./plic.md)). The SDC false-paths
+  `clk_0` to `*mailbox_irq_crosser*` and has no stale wrapper `irq_meta`
+  constraint.
+- CLINT timer and software interrupts remain separate `irq_timer` /
+  `irq_software` conduits from `ingrid_clint` directly into
+  `ingrid_spade_core_wrapper`.
+- Firmware claims and completes external IRQ sources through `ingrid_plic`
+  (and checks mailbox `IRQ_STATUS.PENDING` / UART `IRQ_PENDING & IRQ_ENABLE`).
+  The bootloader services valid boot requests. After the UART demo payload
+  replaces `mtvec`, its handler drains UART RX, clears sticky errors, and
+  rejects any later mailbox request with `PAYLOAD_ACTIVE`, publishing the
+  handoff and `CORE_STATUS` before ACK.
 - Existing HPS IRQ assignments (`dipsw_pio=0`, `button_pio=1`,
   `jtag_uart=2` on `f2h_irq0`/`ILC.irq`) are unchanged; the new UART/core
   external vector is core-only and does not add an HPS IRQ.

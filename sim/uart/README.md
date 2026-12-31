@@ -1,13 +1,13 @@
 # Fabric UART verification
 
-The final UART contract is in [docs/23-uart.md](../../docs/23-uart.md);
+The final UART contract is in [docs/features/fabric-uart.md](../../docs/features/fabric-uart.md);
 `src/uart.spade` is the implementation and `ingrid_uart` is the generated
 Spade entity. This directory documents the original test-side work; the
 active test files live in `sim/test/`:
 
 - `sim/test/uart_contract.py` — authoritative register/bitfield constants,
-  fixed divisor 22 / 16× oversampling timing, TX frame sampler and RX frame
-  driver.
+  generated `INGRID_UART_BAUD_DIVISOR` (27 @ 50 MHz default) / 16× oversampling
+  timing, TX frame sampler and RX frame driver.
 - `sim/test/uart_avmm_bfm.py` — generic single-beat Avalon-MM master BFM
   (request-bundle holding, waitrequest, readdatavalid 0..N latency).
 - `sim/test/test_uart_avmm.py` — UART cocotb suite wired through

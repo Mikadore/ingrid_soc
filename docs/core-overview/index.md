@@ -45,13 +45,16 @@ flowchart TB
         UART["ingrid_uart<br/>0x20100 · 64-bit · 8N1"]
         CLINT["ingrid_clint<br/>0x20200 · 64-bit · core_pll"]
         CCTRL["ingrid_cache_ctrl<br/>s0: 0x20300 · s1: LW 0x9000"]
+        PLIC["ingrid_plic<br/>0x0C00_0000 · 4 srcs · 2 ctx"]
         DDR["hps_0.f2h_sdram0_data<br/>256-bit WORDS · 64 MiB DDR3<br/>Phys 0x3000_0000..0x33FF_FFFF"]
         CORE -->|"avm 0x20100"| UART
         CORE -->|"avm 0x20200"| CLINT
         CORE -->|"avm 0x20300"| CCTRL
+        CORE -->|"avm 0x0C00_0000"| PLIC
         CORE -->|"avm_ddr (direct 1:1)"| DDR
         CCTRL <-->|"maint conduit"| CORE
-        UART -->|"irq_external bit 1"| CORE
+        UART -->|"src 2"| PLIC
+        PLIC -->|"irq_m_external / irq_s_external"| CORE
         CLINT -->|"irq_software conduit"| CORE
         CLINT -->|"irq_timer conduit"| CORE
     end
@@ -62,7 +65,7 @@ flowchart TB
     CORE -->|"status / drain_ack / reset_ack / stage_gray[3:0]"| STAT_CDC
     STAT_CDC --> BRINGUP
     MBOX -->|"irq (PENDING level)"| IRQ_CDC
-    IRQ_CDC -->|"irq_external bit 0"| CORE
+    IRQ_CDC -->|"src 1"| PLIC
     CORE -->|"avm 0x00000 / 0x20000"| AVM_CDC
     AVM_CDC -->|"s2 (0x00000)"| BRAM
     AVM_CDC -->|"s0 (0x20000)"| MBOX
@@ -72,47 +75,51 @@ flowchart TB
 
 | Boundary | Direction | Mechanism | Notes |
 |---|---|---|---|
-| Core Avalon master → BRAM `s2` / Mailbox `s0` | `core_pll` ↔ `clk_0` | QSys `altera_avalon_st_handshake_clock_crosser` | Single outstanding command; core stalls on `avm_waitrequest`. During warm core restart, `mm_interconnect_0` stays out of reset while the wrapper quiesces `avm` and issues 5 sequential write-commit barrier reads (BRAM, Mailbox, UART, CLINT, Cache Ctrl) + DDR drain + `cache.inval` before resetting the core, peripherals, and mailbox. |
+| Core Avalon master → BRAM `s2` / Mailbox `s0` | `core_pll` ↔ `clk_0` | QSys `altera_avalon_st_handshake_clock_crosser` | Single outstanding command; core stalls on `avm_waitrequest`. During warm core restart, `mm_interconnect_0` stays out of reset while the wrapper quiesces `avm` and issues 6 sequential write-commit barrier reads (BRAM, Mailbox, UART, CLINT, Cache Ctrl, PLIC) + DDR drain + `cache.inval` before resetting the core, peripherals, and mailbox. |
 | Core DDR master → `hps_0.f2h_sdram0_data` | `core_pll` → SDRAM hard controller | Direct 1:1 256-bit WORDS connection (`f2h_sdram0_clock = core_pll`) | Hardwired prefix `6'b001100` (`0x3000_0000..0x33FF_FFFF`); Cyclone V inter-bank ordering enforced by wrapper `dirty_bank_mask[7:0]` readbacks. |
 | Cache control HPS view (`ingrid_cache_ctrl.s1`) | `clk_0` ↔ `core_pll` | Internal 4-phase toggle CDC + atomic 64-bit `STATUS` snapshot | Keeps `mm_bridge_0` single-clock `clk_0` with zero QSys clock crossers. |
-| Mailbox doorbell IRQ (`ingrid_mailbox.irq`) | `clk_0` → `core_pll` | `mailbox_irq_crosser` (`altera_irq_clock_crosser`) | Single CDC owner for HPS→core mailbox IRQ. Feeds `irq_external[0]`; wrapper adds no second synchronizer. |
+| Mailbox doorbell IRQ (`ingrid_mailbox.irq`) | `clk_0` → `core_pll` | `mailbox_irq_crosser` (`altera_irq_clock_crosser`) | Single CDC owner for HPS→core mailbox IRQ. Feeds PLIC Source 1 (`irq_sources[0]`); wrapper adds no second synchronizer. |
 | Mailbox HPS notify IRQ (`ingrid_mailbox.irq_hps`) | `clk_0` → HPS GIC | Direct glitch-free FF (`hps_pending`) into `hps_0.f2h_irq0[3]` | Active-high level (GIC SPI 43 / GIC ID 75); synchronized inside Cyclone V HPS hard macro. |
 | Core release & warm-restart control (`core_release`, `restart_req`, `reset_phase_go`) | `clk_0` → `core_pll` | 2-FF / 3-FF synchronizers in `ingrid_spade_core_wrapper` | Controls initial release (`CONTROL[0]`) and repeatable warm restart (`RESTART_CTRL`, `AUTO_RESUME=0/1`). |
-| Core status & restart acks (`halt`, `core_released`, `drain_ack`, `reset_ack`, `drain_stage_gray[3:0]`) | `core_pll` → `clk_0` | 2-FF synchronizers + 4-bit Gray-coded stage in `ingrid_bringup` | Reports live/fault drain stage (`0..10`), handshake acks, and synchronized `CORE_RELEASED` / `CORE_HELD`. |
+| Core status & restart acks (`halt`, `core_released`, `drain_ack`, `reset_ack`, `drain_stage_gray[3:0]`) | `core_pll` → `clk_0` | 2-FF synchronizers + 4-bit Gray-coded stage in `ingrid_bringup` | Reports live/fault drain stage (`0..11`, incl. `BARRIER_PLIC`), handshake acks, and synchronized `CORE_RELEASED` / `CORE_HELD`. |
 | Mailbox staging → shadow handoff | Single 50 MHz domain | Atomic doorbell latch inside `ingrid_mailbox` | Not a clock crossing: isolates HPS speculative staging (`s1`) from the core's read-only shadow (`s0`). |
 
 ---
 
 ## 2. Core Microarchitecture and Execution Lifecycle
 
-The top-level entity `ingrid_spade_core` (`src/main.spade`) connects six sub-blocks around a registered execution context (`PreparedExec`):
+The top-level entity `ingrid_spade_core` (`src/main.spade`) connects seven sub-blocks around a registered execution context (`PreparedExec`):
 
 ```mermaid
 flowchart TD
     PC["pc (64-bit) + instruction (32-bit)"]
     DEC["DecodedInstruction::decode<br/>src/decode.spade"]
-    RF["regfile<br/>src/regfile.spade · 32x64 · async dbg"]
+    RF["regfile_sync<br/>src/regfile.spade · 2x 32x64 M10K · async dbg"]
     PREP["prepared: PreparedExec<br/>registered in Execute"]
-    ALU["ingrid_alu<br/>src/alu.spade · combinational"]
+    ALU["ingrid_alu + ingrid_bitmanip<br/>src/alu.spade · src/bitmanip.spade"]
     MUL["ingrid_multiplier<br/>src/multiplier.spade · 1-cycle"]
     DIV["ingrid_divider<br/>src/divider.spade · 64-step restoring"]
     CSR["ingrid_machine_csr<br/>src/csr.spade · 131 M/S/PMP/Zicntr/Zihpm/envcfg CSRs"]
+    MMU["ingrid_spade_mmu<br/>src/mmu.spade · Bare/Sv39 · 16-entry TLB"]
     MEM["ingrid_spade_memory<br/>src/memory_unit.spade + avalon_mm.spade · Avalon-MM"]
-    FSM["CoreState FSM<br/>20 states · precise retirement"]
+    FSM["CoreState FSM<br/>27 states · precise retirement"]
 
     PC --> DEC
+    PC --> MMU
     DEC --> RF
-    DEC --> CSR
     DEC --> PREP
     RF -->|"rs1, rs2"| PREP
-    RF -->|"rs1"| CSR
     PREP -->|"alu_op, a, b"| ALU
     PREP -->|"mul_op, a, b"| MUL
     PREP -->|"div_op, a, b"| DIV
+    PREP -->|"csr_addr, rs1"| CSR
     ALU -->|"result / eff_addr / target"| FSM
     MUL -->|"response_result"| FSM
     DIV -->|"response_result"| FSM
-    CSR -->|"csr_read_value, trap_target, mret_target, irq"| FSM
+    CSR -->|"csr_read_value, satp, trap_target, irq"| FSM
+    CSR -->|"satp, priv, mstatus"| MMU
+    MMU -->|"translated PA / PTW / fault"| FSM
+    MMU -->|"PTW PTE loads"| MEM
     ALU -->|"eff_addr"| MEM
     PREP -->|"write_data (rs2)"| MEM
     PC -->|"fetch addr"| MEM
@@ -268,6 +275,7 @@ All base addresses, spans, and register offsets are declared once in `build.py` 
 | `0x0002_0100`–`0x0002_01FF` | 256 B | `ingrid_uart.s0` | `core_pll` (native) | **Fabric UART** (`DATA`, `STATUS`, `IRQ_ENABLE`, `IRQ_PENDING`, `IRQ_CLEAR`; lane 0, 8N1 115200 nominal via generated baud divisor). |
 | `0x0002_0200`–`0x0002_02FF` | 256 B | `ingrid_clint.s0` | `core_pll` (native) | **CLINT** (`0x00 MSIP`, `0x08 MTIME`, `0x10 MTIMECMP`; `core_clock_hz` tick). |
 | `0x0002_0300`–`0x0002_03FF` | 256 B | `ingrid_cache_ctrl.s0` | `core_pll` (native) | **Cache & DDR Control** (`ID`, `CAPS`, `CMD`, `STATUS`, `ERR_CLEAR`, `DDR_*`; [DDR3 & L1 Cache](../features/ddr3-and-l1-cache.md)). |
+| `0x0C00_0000`–`0x0C3F_FFFF` | 4 MiB | `ingrid_plic.s0` | `core_pll` (native) | **SiFive PLIC** (`sifive,plic-1.0.0`, 4 sources, 2 contexts M/S; [PLIC](../features/plic.md)). |
 | `0x8000_0000`–`0x83FF_FFFF` | 64 MiB | `ingrid_cache_l1_v0` → `avm_ddr` → `hps_0.f2h_sdram0_data` | `core_pll` (direct 1:1) | **DDR3 / PAYLOAD region** — HPS-staged soft-core executables, kernel image, heap, and stack (phys `0x3000_0000`–`0x33FF_FFFF`). |
 
 ### HPS Address Map (Lightweight Bridge `0xFF20_0000` + DDR3 Carveout)
@@ -288,11 +296,12 @@ All base addresses, spans, and register offsets are declared once in `build.py` 
 
 ### Interrupt Routing Summary
 
-| Core Input | QSys Source(s) | CDC | `mip` / `mie` Bit | `mcause` | Priority |
+| Core Input | QSys Source(s) | CDC | `mip` / `mie` Bit | `mcause` / `scause` | Priority |
 |---|---|---|---|---|---:|
-| `irq_external` | `ingrid_spade_core_wrapper` OR-reduces `irq_external[1:0]`: bit `0` = `mailbox_irq_crosser.sender` (`ingrid_mailbox.irq`), bit `1` = `ingrid_uart.irq_sender` | Bit 0: `altera_irq_clock_crosser` (`clk_0`→`core_pll`). Bit 1: native `core_pll` | Bit 11 (`MEIP`/`MEIE`) | `0x8000_0000_0000_000B` (11) | **1 (highest)** |
-| `irq_software` | `ingrid_clint.irq_software` (`MSIP[0] && !rst`) | Native `core_pll` conduit | Bit 3 (`MSIP`/`MSIE`) | `0x8000_0000_0000_0003` (3) | **2** |
-| `irq_timer` | `ingrid_clint.irq_timer` (`(MTIME >= MTIMECMP) && !rst`) | Native `core_pll` conduit | Bit 7 (`MTIP`/`MTIE`) | `0x8000_0000_0000_0007` (7) | **3 (lowest)** |
+| `irq_m_external` | `ingrid_plic.irq_m_external` (Context 0: Source 1 = `mailbox_irq_crosser.sender`, Source 2 = `ingrid_uart.irq_sender`, Sources 3–4 spare) | Source 1: `altera_irq_clock_crosser` (`clk_0`→`core_pll`). Source 2 & PLIC: native `core_pll` | Bit 11 (`MEIP`/`MEIE`) | `0x8000_0000_0000_000B` (11) | **1 (highest M)** |
+| `irq_software` | `ingrid_clint.irq_software` (`MSIP[0] && !rst`) | Native `core_pll` conduit | Bit 3 (`MSIP`/`MSIE`) | `0x8000_0000_0000_0003` (3) | **2 (M)** |
+| `irq_timer` | `ingrid_clint.irq_timer` (`(MTIME >= MTIMECMP) && !rst`) | Native `core_pll` conduit | Bit 7 (`MTIP`/`MTIE`) | `0x8000_0000_0000_0007` (7) | **3 (M)** |
+| `irq_s_external` | `ingrid_plic.irq_s_external` (Context 1, ORed into `mip.SEIP` read view) | Native `core_pll` conduit | Bit 9 (`SEIP`/`SEIE`) | `0x8000_0000_0000_0009` (9, delegated via `mideleg[9]`) | **1 (highest S)** |
 
 ---
 
@@ -311,7 +320,7 @@ All base addresses, spans, and register offsets are declared once in `build.py` 
 
 - **Shared BRAM (`0x0000_0000`–`0x0000_7FFF`, 32 KiB):** Both `onchip_memory2_0.s2` (core) and `onchip_memory2_0.s1` (HPS) access the same uncached M10K cells for bootloader/M-monitor storage, handoff/result records, `m2s_events`, and IPC v2 rings.
 - **DDR3 Main Memory (`0x8000_0000`–`0x83FF_FFFF`, 64 MiB):** Routed inside `ingrid_spade_core_wrapper` through `ingrid_cache_l1_v0` (16 KiB direct-mapped write-through unified L1 cache and 64↔256-bit adapter) onto direct 256-bit `avm_ddr` (`hps_0.f2h_sdram0_data`, physical `0x3000_0000`–`0x33FF_FFFF`). HPS stages payloads into `ingrid-ddr`, reads them back, stages mailbox metadata, and rings the doorbell; the bootloader issues `CACHE_CTRL.CMD.INVAL_ALL` before jumping. Core writes to HPS-visible BRAM/mailbox automatically trigger Cyclone V `dirty_bank_mask[7:0]` DDR drain barriers first.
-- **MMIO Peripherals (`0x0002_0000`–`0x0002_03FF`):** All four core peripherals sit on 8-byte-aligned register offsets inside 256-byte windows. `ingrid_uart`, `ingrid_clint`, and `ingrid_cache_ctrl.s0` respond in 0 cycles (`readdatavalid` on the acceptance edge) in the `core_pll` domain, while `ingrid_mailbox.s0` crosses to 50 MHz `clk_0` with 1-cycle slave latency and `avm_waitrequest` handshaking.
+- **MMIO Peripherals (`0x0002_0000`–`0x0002_03FF` & `0x0C00_0000`–`0x0C3F_FFFF`):** The four low-address peripherals sit on 8-byte-aligned register offsets inside 256-byte windows, and `ingrid_plic` occupies the 4 MiB window at `0x0C00_0000`. `ingrid_uart`, `ingrid_clint`, `ingrid_cache_ctrl.s0`, and `ingrid_plic` respond in 0 cycles (`readdatavalid` on the acceptance edge) in the `core_pll` domain, while `ingrid_mailbox.s0` crosses to 50 MHz `clk_0` with 1-cycle slave latency and `avm_waitrequest` handshaking.
 
 ### C. Taking a Trap or Interrupt and Returning via `MRET` / `SRET`
 
@@ -335,13 +344,13 @@ All base addresses, spans, and register offsets are declared once in `build.py` 
 
 | Page | Source Files Covered | Summary |
 |---|---|---|
-| [Control Unit and Top-Level FSM](./control-and-fsm.md) | `src/main.spade`, `src/common.spade` | Port list, 26-state FSM, `PreparedExec`, precise retirement, reset, `WFI`, `Zifencei`, `Zicbom`, `Zicboz`, Sv39 states, legacy ports |
-| [Decoder and Register File](./decode-and-regfile.md) | `src/decode.spade`, `src/decompress.spade`, `src/regfile.spade` | RV64IMACSU+Zba/Zbb/Zbs+Zcb+Zifencei+Zicbom+Zicbop+Zicboz+Zicond+Zihintntl+Zihintpause+Zimop+Zcmop+Zicsr ISA matrix, immediates, illegal detection, triple-read regfile |
+| [Control Unit and Top-Level FSM](./control-and-fsm.md) | `src/main.spade`, `src/common.spade` | Port list, 27-state FSM, `PreparedExec`, precise retirement, reset, `WFI`, `Zifencei`, `Zicbom`, `Zicboz`, Sv39 states, `DataMisalignPmp`, legacy ports |
+| [Decoder and Register File](./decode-and-regfile.md) | `src/decode.spade`, `src/decompress.spade`, `src/regfile.spade` | RV64IMACSU+Zba/Zbb/Zbs+Zcb+Zifencei+Zicbom+Zicbop+Zicboz+Zicond+Zihintntl+Zihintpause+Zimop+Zcmop+Zicsr ISA matrix, immediates, illegal detection, 2-bank M10K `regfile_sync` |
 | [ALU and RV64M Multiply/Divide](./alu-and-rv64m.md) | `src/alu.spade`, `src/multiplier.spade`, `src/divider.spade` | Registered ALU boundary, 1-cycle multiplier, 64-step restoring divider, corner cases |
 | [Machine/Supervisor/User CSRs, Traps & HPM](./csr-and-traps.md) | `src/csr.spade`, `src/pmp.spade`, `src/main.spade` | 131 CSRs (44 M/S/PMP/`Zicntr`/envcfg + 87 hardwired-zero `Zihpm`), WARL masks, exception priority, `MRET`/`SRET`, future live-HPM roadmap |
 | [Avalon-MM Memory Unit](./avalon-memory-unit.md) | `src/avalon_mm.spade`, `src/memory_unit.spade` | Shared bundle subset/helpers, single-master arbitration, byte-enable/lane steering, load extension, fault split |
-| [Sv39 Memory Management Unit (Standalone Unit)](./mmu-sv39.md) | `src/mmu.spade`, `sim/test/test_spade_mmu.py` | Standalone verified Bare/Sv39 PTW, Svade A/D policy, 16-entry unified FF TLB, `SFENCE.VMA` contract (not yet integrated into `ingrid_spade_core`) |
-| [Platform Wrapper, CDC, and Peripherals](./platform-wrapper-and-bus.md) | `platform/ghrd/ip/ingrid_*`, `soc_system.qsys`, `build.py` | QSys wrapper, clock/reset domains, shared BRAM, bringup/mailbox/UART/CLINT/cache_ctrl |
+| [Sv39 Memory Management Unit](./mmu-sv39.md) | `src/mmu.spade`, `sim/test/test_spade_mmu.py`, `sim/test/test_ingrid_spade_sv39.py` | Integrated Bare/Sv39 PTW, Svade A/D policy, 16-entry unified FF TLB, `SFENCE.VMA` contract |
+| [Platform Wrapper, CDC, and Peripherals](./platform-wrapper-and-bus.md) | `platform/ghrd/ip/ingrid_*`, `soc_system.qsys`, `build.py` | QSys wrapper, clock/reset domains, shared BRAM, bringup/mailbox/UART/CLINT/cache_ctrl/PLIC |
 
 ### Normative Feature and Subsystem Specs
 

@@ -36,9 +36,9 @@ space partitions into five distinct PMA classes enforced jointly by
 
 | Physical Region | Core Address Range | Cacheability | Write Policy | Read Latency & Clock Domain | `amo_allowed` (RV64A) | `Zicbom` (`cbo.*`) | Alignment Contract | Out-of-Bounds / Error Behavior |
 |---|---|---|---|---|---|---|---|---|
-| **Shared BRAM** (`onchip_memory2_0.s2`) | `0x0000_0000`–`0x0000_7FFF` (32 KiB) | **Uncached** (bypasses L1) | Direct to `avm`; auto-drains dirty DDR banks first | `readLatency = 1` + QSys `core_pll`↔`clk_0` (50 MHz) handshake crosser | **Allowed** (`is_bram = 1`, single-hart core-local) | `cbo.inval`: L1 no-op; `cbo.clean`/`flush`: 5 low-bus readbacks + DDR drain | Fetch: 2 B (`IALIGN=16`); Data/Atomic: natural 1/2/4/8 B; CBO: any byte in 32 B block | Natural-alignment, PMP, or `>32b` trap pre-bus |
+| **Shared BRAM** (`onchip_memory2_0.s2`) | `0x0000_0000`–`0x0000_7FFF` (32 KiB) | **Uncached** (bypasses L1) | Direct to `avm`; auto-drains dirty DDR banks first | `readLatency = 1` + QSys `core_pll`↔`clk_0` (50 MHz) handshake crosser | **Allowed** (`is_bram = 1`, single-hart core-local) | `cbo.inval`: L1 no-op; `cbo.clean`/`flush`: 6 low-bus readbacks + DDR drain; `cbo.zero`: 4×64b `SD 0` | Fetch: 2 B (`IALIGN=16`); Data/Atomic: natural 1/2/4/8 B; CBO: any byte in 32 B block | Natural-alignment, PMP, or `>32b` trap pre-bus |
 | **Core MMIO — Mailbox** (`ingrid_mailbox.s0`) | `0x0002_0000`–`0x0002_00FF` (256 B) | **Uncached**, side-effecting | Direct to `avm`; auto-drains dirty DDR banks first | `readLatency = 1` + QSys `core_pll`↔`clk_0` (50 MHz) handshake crosser | **Denied** (`amo_allowed = 0`, pre-bus cause 5/7) | **Denied** (`!amo_allowed`, pre-bus cause 7, `tval = rs1`) | 8 B register grid; natural 1/2/4/8 B Avalon lane steering | Pre-bus trap for atomics/CBO; PMP enforced pre-bus |
-| **Core MMIO — Native Peripherals** (`ingrid_uart`, `ingrid_clint`, `ingrid_cache_ctrl.s0`) | `0x0002_0100`–`0x0002_03FF` (3 × 256 B) | **Uncached**, side-effecting | Direct to `avm` (no auto-drain; not HPS-visible BRAM/mailbox) | **Latency 0** (same-edge `readdatavalid`), native `core_pll` (50 MHz default) | **Denied** (`amo_allowed = 0`, pre-bus cause 5/7) | **Denied** (`!amo_allowed`, pre-bus cause 7, `tval = rs1`) | 8 B register grid; UART lane 0, CLINT byte-enabled 64 B, `cache_ctrl` 64 B | Pre-bus trap for atomics/CBO; PMP enforced pre-bus |
+| **Core MMIO — Native Peripherals** (`ingrid_uart`, `ingrid_clint`, `ingrid_cache_ctrl.s0`, `ingrid_plic.s0`) | `0x0002_0100`–`0x0002_03FF` (3 × 256 B) & `0x0C00_0000`–`0x0C3F_FFFF` (4 MiB PLIC) | **Uncached**, side-effecting | Direct to `avm` (no auto-drain; not HPS-visible BRAM/mailbox) | **Latency 0** (same-edge `readdatavalid`), native `core_pll` (50 MHz default) | **Denied** (`amo_allowed = 0`, pre-bus cause 5/7) | **Denied** (`!amo_allowed`, pre-bus cause 7, `tval = rs1`) | 8 B register grid (32-bit aligned words inside 64-bit lanes for PLIC); UART lane 0, CLINT/`cache_ctrl` 64 B | Pre-bus trap for atomics/CBO; PMP enforced pre-bus |
 | **DDR3 Main Memory** (`ingrid_cache_l1_v0` → `hps_0.f2h_sdram0_data`) | `0x8000_0000`–`0x83FF_FFFF` (64 MiB ↔ HPS phys `0x3000_0000`–`0x33FF_FFFF`) | **Cached** in unified 16 KiB DM L1 (32 B lines) | **Synchronous write-through, no-write-allocate**, zero posted write buffer; sets `dirty_bank_mask[addr[14:12]]` | Hit: 3 `core_pll` cycles (`Idle -> Lookup -> ReadAckRespond`); Miss: 256-bit `f2h_sdram0` latency (hard SDRAM CDC, `core_pll`) | **Allowed** (`is_ddr = 1`, single-hart core-local) | `cbo.inval`: targeted L1 line inval (zero DDR); `cbo.clean`: DDR bank drain (keeps L1 hit); `cbo.flush`: DDR bank drain + targeted L1 line inval | Fetch: 2 B (`IALIGN=16`); Data/Atomic: natural 1/2/4/8 B; CBO: any byte in 32 B block | Hardwired `avm_ddr` prefix `6'b001100` prevents access outside 64 MiB carveout |
 | **Unmapped 32-bit Addresses** | Any other `0x0000_0000`–`0xFFFF_FFFF` | **Intercepted locally** in wrapper (never reaches `avm` or `avm_ddr`) | Dropped locally with zero bus traffic | Latency 0 local read (`64'd0` immediately) | **Denied** (`amo_allowed = 0`, pre-bus cause 5/7) | **Denied** (`!amo_allowed`, pre-bus cause 7, `tval = rs1`) | Fetch/Load/Store still checked for PMP & alignment first | **No core trap** on plain fetch/load/store (Avalon-MM lacks `response` port); latches sticky `CACHE_CTRL.STATUS.ERR_UNMAPPED` (`[7]`) |
 | **Upper-64-bit Addresses (`addr[63:32] != 0`)** | `0x0000_0001_0000_0000`–`0xFFFF_FFFF_FFFF_FFFF` | Never reaches bus or wrapper | Never emitted | Never emitted | **Denied** (`!data_in_range`, pre-bus cause 5/7) | **Denied** (`!data_in_range`, pre-bus cause 7, `tval = rs1`) | Checked before alignment (`!data_in_range` > alignment) | **Synchronous Access Fault** pre-bus: cause `1` (fetch), `5` (load/`LR`), `7` (store/`SC`/`AMO`/`cbo.*`), `tval = full 64-bit addr` |
@@ -60,10 +60,10 @@ instruction can emit a bus transaction or cause an MMIO/memory side effect**.
 
 ```mermaid
 flowchart TD
-    S1["1. Decode, Privilege & CSR Gating (Execute/Compute: illegal, SFENCE.VMA, cbo.zero, menvcfg/senvcfg)"]
+    S1["1. Decode, Privilege & CSR Gating (Execute/Compute: illegal, TVM/TSR/TW, menvcfg/senvcfg)"]
     S2["2. Canonical VA & Sv39 Translation (src/mmu.spade: Bare bypass or Sv39 PTW + 16-entry TLB)"]
     S3["3. Physical 32-Bit Range Check (addr[63:32] == 0: pc_in_range, pc_plus_2_in_range_r, data_in_range)"]
-    S4["4. Shared 30-Bit PMP Granule Span (FetchRequest 2B / FetchResponse pc+2 2B / DataRequest 1..8B / CboCheck 4x8B)"]
+    S4["4. Shared 29-Bit PMP Granule Span (FetchRequest 2B / FetchResponse pc+2 2B / DataRequest + DataMisalignPmp / CboCheck 4x8B)"]
     S5["5. RAM-Only PMA Check (amo_allowed = is_bram || is_ddr on registered data_addr_r for RV64A & Zicbom)"]
     S6["6. Natural Alignment Check (Fetch pc[0]==0 in FetchRequest; RV64A in DataRequest; Load/Store in ingrid_spade_memory)"]
     S7["7. Bus / Maintenance Emission (avm_read, avm_write, order_req, cbo_req — guaranteed fault-free)"]
@@ -143,23 +143,26 @@ flowchart TD
         (`order_req`), then return to `DataRequest` (`atomic_order_ready = true`)
         to either latch `sc_failed_r` and enter `AtomicOrderAfter` (failed `SC`)
         or issue the memory operation.
-4. **`Zicbom` Cache-Block Management (`cbo.inval`, `cbo.clean`, `cbo.flush`):**
-   - `Execute` rejects `cbo.zero` (`imm12 = 0x004`), reserved `imm12`, and
-     `rd != 0` with Illegal Instruction (cause `2`, `tval = raw_instruction`).
-   - `Compute` checks privilege gating (`menvcfg`/`senvcfg` `CBIE`/`CBCFE`)
-     first → Illegal Instruction (cause `2`, `tval = raw_instruction`, taking
-     priority over address/PMP/PMA faults), then `!seq_ok` → cause `1`.
-     Permitted CBOs latch `data_addr_r <= rs1 & ~31`, `cbo_chunk_r <= 0`, and
-     `cbo_eff_op_r`, entering `CboCheck`.
+4. **`Zicbom` & `Zicboz` Cache-Block Operations (`cbo.inval`, `cbo.clean`, `cbo.flush`, `cbo.zero`):**
+   - `Execute` rejects reserved `imm12` values outside `{0x000, 0x001, 0x002,
+     0x004}` and any `cbo.*` with `rd != 0` with Illegal Instruction (cause
+     `2`, `tval = raw_instruction`).
+   - `Compute` checks privilege gating (`menvcfg`/`senvcfg` `CBZE`/`CBIE`/
+     `CBCFE`) first → Illegal Instruction (cause `2`, `tval = raw_instruction`,
+     taking priority over address/PMP/PMA faults), then `!seq_ok` → cause `1`.
+     Permitted CBOs translate through Sv39 (`CboTranslate`, checking Store
+     `W+A+D` for `cbo.zero` and Load `R+A` for `cbo.{inval,clean,flush}`) when
+     paging is enabled, then enter `CboCheck`.
    - `CboCheck` runs 4 cycles (`cbo_chunk_r = 0..3`), scanning all **4 × 8-byte
-     chunks = all 8 × 4-byte PMP granules** covering `[rs1 & ~31, (rs1 & ~31) + 32)`
-     through the shared 30-bit PMP checker (`PmpAccess::Load`, checking
-     `R == R || W` per CMO v1.0 §2.5.2 since `R = 0, W = 1` is forbidden)
+     chunks = all 8 × 4-byte PMP granules** covering `[pa & ~31, (pa & ~31) + 32)`
+     through the shared 29-bit PMP checker (`PmpAccess::Store` for `cbo.zero`,
+     `PmpAccess::Load`, i.e., `R == R || W`, for `Zicbom` per CMO v1.0 §2.5.2)
      alongside `data_in_range` and `amo_allowed`. Any failure on any granule
      traps Store/AMO Access Fault (cause `7`) with **exact unmasked `rs1`**
      (`prepared.a`) in `mtval`/`stval` and zero `cbo_req` or bus traffic.
-   - Only after all 4 chunks pass does `CboCheck` restore
-     `data_addr_r <= rs1 & ~31` and enter `CboExecute`.
+   - Only after all 4 chunks pass does `CboCheck` enter `CboExecute` (`Zicbom`)
+     or `CboZeroRequest`/`CboZeroResponse` (`cbo.zero`: 4 aligned 64-bit `SD 0`
+     stores).
 
 ### Proof of Pre-Bus Zero Side Effects
 
@@ -203,12 +206,12 @@ DDR master (`AvalonMasterMM<256, 26>` → `hps_0.f2h_sdram0_data`).
 
 | Extension / Instruction | Encoding | Privilege / CSR Gate | Bus / Wrapper Action | L1 Cache Action | Clears `Zalrsc` Reservation? | Traps / Notes |
 |---|---|---|---|---|---|---|
-| **`FENCE`** (non-`PAUSE`) | `MISC-MEM` (`0x0F`), `funct3=000`, `raw != 0x0100000F` | M, S, U (always legal) | Asserts `order_req` in `Compute`: **5 low-bus barrier reads** (BRAM, MBOX, UART, CLINT, `cache_ctrl`) + **Platform DDR Drain** (all dirty banks) | `cache.drain_req/ack` (no invalidation) | No | `!seq_ok` → cause `1` |
+| **`FENCE`** (non-`PAUSE`) | `MISC-MEM` (`0x0F`), `funct3=000`, `raw != 0x0100000F` | M, S, U (always legal) | Asserts `order_req` in `Compute`: **6 low-bus barrier reads** (BRAM, MBOX, UART, CLINT, `cache_ctrl`, PLIC) + **Platform DDR Drain** (all dirty banks) | `cache.drain_req/ack` (no invalidation) | No | `!seq_ok` → cause `1` |
 | **`PAUSE`** (`Zihintpause`) | Exact `0x0100000F` | M, S, U (always legal) | **None** — decodes as non-ordering ALU NOP (`AluOp::ADD`, `rd = x0`); does **not** assert `order_req` | None (`dirty_bank_mask` untouched) | No | Spinlocks never stall on DDR bank barriers |
-| **`FENCE.I`** (`Zifencei` v2.0) | `MISC-MEM` (`0x0F`), `funct3=001` (`imm12`/`rs1`/`rd` ignored) | M, S, U (always legal) | Asserts `order_req` + `fence_i_req`: 5 low-bus barrier reads + Platform DDR Drain + global L1 inval | **1-cycle `inval_req/ack`** (clears all 512 valid bits) | **Yes** (`fence_i_commit`) | Coherent SMC in both BRAM & DDR3 (incl. external DDR patch) |
-| **`cbo.inval (rs1)`** (`Zicbom` v1.0) | `MISC-MEM`, `funct3=010`, `rd=0`, `imm12=0x000` | M: always; S: `menvcfg.CBIE != 00`; U: `menvcfg.CBIE != 00 && senvcfg.CBIE != 00` | DDR (`CBIE=11`/M): targeted L1 inval only (zero DDR); DDR (`CBIE=01`): upgraded to `cbo.flush`; BRAM (`CBIE=11`/M): no-op; BRAM (`CBIE=01`): 5 low-bus + DDR drain | Targeted `inval_line_req` on DDR (tag-checked, zero DDR traffic) | **Yes** (`cbo_commit`) | Disallowed S/U → cause `2`; `>32b`/PMP/MMIO → cause `7` (`tval = rs1`) |
-| **`cbo.clean (rs1)`** (`Zicbom` v1.0) | `MISC-MEM`, `funct3=010`, `rd=0`, `imm12=0x001` | M: always; S: `menvcfg.CBCFE=1`; U: `menvcfg.CBCFE && senvcfg.CBCFE` | DDR: Platform DDR Drain; BRAM: 5 low-bus barrier reads + Platform DDR Drain | `cache.drain_req/ack` only (**keeps L1 line valid / hit**) | **Yes** (`cbo_commit`) | Same fault & unmasked `rs1` `tval` rules |
-| **`cbo.flush (rs1)`** (`Zicbom` v1.0) | `MISC-MEM`, `funct3=010`, `rd=0`, `imm12=0x002` | Same as `cbo.clean` (`CBCFE`) | DDR: Platform DDR Drain + targeted L1 line inval; BRAM: 5 low-bus barrier reads + Platform DDR Drain | `cache.drain_req/ack` + targeted `inval_line_req` on DDR | **Yes** (`cbo_commit`) | Same fault & unmasked `rs1` `tval` rules |
+| **`FENCE.I`** (`Zifencei` v2.0) | `MISC-MEM` (`0x0F`), `funct3=001` (`imm12`/`rs1`/`rd` ignored) | M, S, U (always legal) | Asserts `order_req` + `fence_i_req`: 6 low-bus barrier reads + Platform DDR Drain + global L1 inval | **1-cycle `inval_req/ack`** (clears all 512 valid bits) | **Yes** (`fence_i_commit`) | Coherent SMC in both BRAM & DDR3 (incl. external DDR patch) |
+| **`cbo.inval (rs1)`** (`Zicbom` v1.0) | `MISC-MEM`, `funct3=010`, `rd=0`, `imm12=0x000` | M: always; S: `menvcfg.CBIE != 00`; U: `menvcfg.CBIE != 00 && senvcfg.CBIE != 00` | DDR (`CBIE=11`/M): targeted L1 inval only (zero DDR); DDR (`CBIE=01`): upgraded to `cbo.flush`; BRAM (`CBIE=11`/M): no-op; BRAM (`CBIE=01`): 6 low-bus + DDR drain | Targeted `inval_line_req` on DDR (tag-checked, zero DDR traffic) | **Yes** (`cbo_commit`) | Disallowed S/U → cause `2`; `>32b`/PMP/MMIO → cause `7` (`tval = rs1`) |
+| **`cbo.clean (rs1)`** (`Zicbom` v1.0) | `MISC-MEM`, `funct3=010`, `rd=0`, `imm12=0x001` | M: always; S: `menvcfg.CBCFE=1`; U: `menvcfg.CBCFE && senvcfg.CBCFE` | DDR: Platform DDR Drain; BRAM: 6 low-bus barrier reads + Platform DDR Drain | `cache.drain_req/ack` only (**keeps L1 line valid / hit**) | **Yes** (`cbo_commit`) | Same fault & unmasked `rs1` `tval` rules |
+| **`cbo.flush (rs1)`** (`Zicbom` v1.0) | `MISC-MEM`, `funct3=010`, `rd=0`, `imm12=0x002` | Same as `cbo.clean` (`CBCFE`) | DDR: Platform DDR Drain + targeted L1 line inval; BRAM: 6 low-bus barrier reads + Platform DDR Drain | `cache.drain_req/ack` + targeted `inval_line_req` on DDR | **Yes** (`cbo_commit`) | Same fault & unmasked `rs1` `tval` rules |
 | **`cbo.zero (rs1)`** (`Zicboz` v1.0) | `MISC-MEM`, `funct3=010`, `rd=0`, `imm12=0x004` | M: always; S: `menvcfg.CBZE=1`; U: `menvcfg.CBZE && senvcfg.CBZE` | Pre-bus Sv39 Store (`W+A+D`) + 8 × 4 B PMP `W` scan + `amo_allowed` RAM check, then 4 sequential 64-bit aligned `SD 0` (`byteenable = 0xFF`) writes to `[pa & ~31, (pa & ~31) + 32)` (BRAM auto-drains dirty DDR banks; DDR marks `dirty_bank_mask`) | Write-through on DDR: updates all 4 L1 lanes on hit, no-write-allocate on miss (preserves conflicting set tags) | **Yes** (`cbo_zero_commit`) | Disallowed S/U → cause `2`; Sv39 R-only/`D=0`/U-violation/non-canonical → cause `15`; `>32b`/PMP-W/MMIO → cause `7` (`tval = exact unmasked rs1`, zero bytes modified) |
 | **`Zihintntl`** (`ntl.*`, `c.ntl.*`) | `ADD x0, x0, x2..x5` / `C.ADD x0, x2..x5` | M, S, U (always legal) | **None** (pure ALU NOP, zero bus traffic) | None | No | Non-faulting |
 | **`Zicbop`** (`prefetch.{i,r,w}`) | `ORI x0, rs1, (off[11:5] << 5) \| {0,1,3}` | M, S, U (always legal) | **None** (pure ALU NOP, zero bus traffic) | None | No | Never faults even on `>32b`, unmapped, MMIO, or PMP-denied `rs1` |
@@ -341,11 +344,11 @@ sequenceDiagram
 
     HPS->>Wrap: restart_req = 1 (S_DRAIN, watchdog armed)
     Wrap->>Bus: C_QUIESCE_CMD / C_WAIT_CORE_RD (finish active core cmd, hold Avalon stability)
-    Wrap->>Bus: C_BARRIER_ISSUE/WAIT (5 low-bus reads: BRAM, MBOX, UART, CLINT, CACHE_CTRL)
+    Wrap->>Bus: C_BARRIER_ISSUE/WAIT (6 low-bus reads: BRAM, MBOX, UART, CLINT, CACHE_CTRL, PLIC)
     Wrap->>L1: C_DDR_DRAIN_CACHE (cache.drain_req -> drain_ack)
     Wrap->>Bus: C_DDR_BANK_ISSUE/WAIT (256-bit readback per dirty bank -> DRAIN_DDR)
     Wrap->>L1: C_INVAL_CACHE (1-cycle valid[511:0] clear -> INVAL_CACHE)
-    Note over Wrap: C_HOLD_RESET: core_soft_rst <= 1, periph_soft_rst <= 1 (core, UART, CLINT, cache_ctrl)
+    Note over Wrap: C_HOLD_RESET: core_soft_rst <= 1, periph_soft_rst <= 1 (core, UART, CLINT, cache_ctrl, PLIC)
     Wrap-->>HPS: drain_ack = 1
     Note over HPS: S_MBOX_RESET: mbox_soft_rst <= 1 (>= 2 clk_0 cycles), RESTART_EPOCH++
     HPS->>Wrap: reset_phase_go = 1 (S_CORE_FLUSH, 3-FF sync + 2-cycle IRQ-crosser flush)
@@ -367,7 +370,7 @@ sequenceDiagram
 >    stability and corrupt downstream SDRAM controller state.
 > 3. Keeping `onchip_memory2_0` and `f2h_sdram0` out of reset preserves BRAM
 >    bootloader/data and DDR contents across restarts while the wrapper's
->    quiesce + 5-slave barriers + Platform DDR Drain + `cache.inval` establish a
+>    quiesce + 6-slave barriers + Platform DDR Drain + `cache.inval` establish a
 >    clean architectural boundary before asserting `core_soft_rst`,
 >    `periph_soft_rst`, and `mbox_soft_rst`.
 
@@ -379,8 +382,8 @@ sequenceDiagram
    - `ingrid_spade_mmu` (`src/mmu.spade`) is integrated into `ingrid_spade_core`:
      PTW PTE reads arbitrate over the 64-bit `ingrid_spade_memory` path
      (benefiting transparently from `ingrid_cache_l1_v0` when page tables
-     reside in DDR3) and share the core's single 30-bit PMP checker
-     (`ptw_pmp_valid/addr/ok`, always an 8-byte non-M `Load`).
+     reside in DDR3) and share the core's single 29-bit PMP checker
+     (`pmp_access_allowed_pa32`, always an 8-byte non-M `Load`).
    - `SFENCE.VMA` invalidates the 16-entry FF TLB in 1 cycle without requiring
      L1 cache invalidation or altering the `avm`/`avm_ddr` coherence contract.
      Full details live in [Sv39 MMU](../core-overview/mmu-sv39.md) and

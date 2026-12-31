@@ -271,7 +271,7 @@ translation and ordering so `src/cache_l1_v0.spade` stays portable:
 3. **Automatic ordering triggers:**
    - **ISA ordering (`FENCE`, `FENCE.I`, atomics) & `Zicbom` v1.0:** `FENCE`
      and both sides of every atomic request a full platform barrier
-     (`order_req`): five low-bus readbacks + dirty-bank DDR drains (atomics are
+     (`order_req`): six low-bus readbacks + dirty-bank DDR drains (atomics are
      conservatively ordered even when `aq`/`rl` are clear). `FENCE.I`
      (`Zifencei`, asserting both `order_req` and `fence_i_req`) additionally
      runs 1-cycle `ingrid_cache_l1_v0` `inval_req`/`inval_ack` before raising
@@ -291,8 +291,8 @@ translation and ordering so `src/cache_l1_v0.spade` stays portable:
      forwards the low-bus write so HPS always sees committed DDR data once the
      BRAM flag or `HPS_NOTIFY` IRQ arrives.
    - **Warm core restart (`ingrid_bringup`):** after quiescing the core and
-     running the 5 low-bus barrier reads (`BRAM`, `MBOX`, `UART`, `CLINT`,
-     `CACHE_CTRL`), the wrapper runs Platform DDR Drain (`DRAIN_DDR = 8`) and
+     running the 6 low-bus barrier reads (`BRAM`, `MBOX`, `UART`, `CLINT`,
+     `CACHE_CTRL`, `PLIC`), the wrapper runs Platform DDR Drain (`DRAIN_DDR = 8`) and
      `cache.inval` (`INVAL_CACHE = 9`) before asserting `core_soft_rst`
      (`HOLD_RESET = 10`).
    - **Explicit maintenance (`ingrid_cache_ctrl`):** services `CMD.DRAIN`,
@@ -418,7 +418,7 @@ non-blocking refill) must preserve:
    - **`FENCE.I` (`Zifencei` v2.0):** legal in M, S, and U modes with no CSR
      gating (`imm12`/`rs1`/`rd` ignored). In `Compute`, `ingrid_spade_core`
      asserts `order_req` + `fence_i_req` until `ingrid_spade_core_wrapper`
-     completes all five low-bus write-commit barrier reads, Platform DDR Drain
+     completes all six low-bus write-commit barrier reads, Platform DDR Drain
      (`cache.drain` + per-dirty-bank readbacks), and 1-cycle unified L1
      invalidation (`cache.inval_req/ack`). On `order_ack`, the core clears any
      `Zalrsc` reservation, advances `pc += 4`, and retires `minstret += 1`,
@@ -591,6 +591,6 @@ in `ingrid.dts` via `riscv,cbom-block-size = <32>` and
 - [Memory & Interrupt Map](../architecture/memory-and-irq-map.md)
 - [Control Unit and Top-Level FSM](../core-overview/control-and-fsm.md)
 - [Platform Wrapper, CDC, and Peripherals](../core-overview/platform-wrapper-and-bus.md)
-- [Sv39 Memory Management Unit (Standalone Unit)](../core-overview/mmu-sv39.md)
+- [Sv39 Memory Management Unit](../core-overview/mmu-sv39.md)
 - [Experiment 34: L1 Cache v0 Board Results](../history/experiments/34-l1-cache-v0-board-results.md)
 - [Experiment 36: Memory, Cache & 50 MHz Timing Lessons](../history/experiments/36-memory-cache-and-50mhz-timing-lessons.md)

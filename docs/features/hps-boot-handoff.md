@@ -417,7 +417,7 @@ disabled.
 
 ### 6.5 Visibility/ordering contract (DDR3 + uncached BRAM + `FENCE.I`)
 
-- The core implements `Zifencei` (`FENCE.I`, executing the 5 low-bus barriers,
+- The core implements `Zifencei` (`FENCE.I`, executing the 6 low-bus barriers,
   DDR dirty-bank drain, and 1-cycle `ingrid_cache_l1_v0` invalidation);
   `ingrid_cache_l1_v0` is a 16 KiB direct-mapped write-through unified L1 cache
   (`HAS_CACHE_STORAGE = 1`, `HAS_WRITEBACK = 0`).

@@ -238,7 +238,7 @@ are strictly allowed transfers. PMP constrains only this core Avalon-MM master
 and [Machine/Supervisor/User CSR Unit, Exceptions, PMP, and Interrupts](./csr-and-traps.md).
 
 > [!WARNING]
-> **No Avalon bus-error detection inside the core:** `AvalonMasterMM` does not include an Avalon `response` (error/decode-error) input, so accessing an unmapped 32-bit physical address (outside BRAM `0x0..0x7FFF`, core MMIO `0x20000..0x203FF`, and DDR `0x8000_0000..0x83FF_FFFF`) does not raise a RISC-V synchronous trap. Instead, `ingrid_spade_core_wrapper` intercepts every unmapped 32-bit access locally before `mm_interconnect_0` and `avm_ddr`: reads return `0`, writes are dropped with zero bus traffic, and sticky `CACHE_CTRL.STATUS.ERR_UNMAPPED` is latched. Nonzero upper-32-bit addresses (`addr >> 32 != 0`) trap pre-bus inside `src/main.spade` (causes 1/5/7).
+> **No Avalon bus-error detection inside the core:** `AvalonMasterMM` does not include an Avalon `response` (error/decode-error) input, so accessing an unmapped 32-bit physical address (outside BRAM `0x0..0x7FFF`, low MMIO `0x20000..0x203FF`, PLIC `0x0C00_0000..0x0C3F_FFFF`, and DDR `0x8000_0000..0x83FF_FFFF`) does not raise a RISC-V synchronous trap. Instead, `ingrid_spade_core_wrapper` intercepts every unmapped 32-bit access locally before `mm_interconnect_0` and `avm_ddr`: reads return `0`, writes are dropped with zero bus traffic, and sticky `CACHE_CTRL.STATUS.ERR_UNMAPPED` is latched. Nonzero upper-32-bit addresses (`addr >> 32 != 0`) trap pre-bus inside `src/main.spade` (causes 1/5/7).
 
 ---
 
@@ -261,6 +261,6 @@ and [Machine/Supervisor/User CSR Unit, Exceptions, PMP, and Interrupts](./csr-an
 - [Ingrid Core Overview](./index.md)
 - [Unified Memory Model, PMAs, Ordering & Coherence](../architecture/memory-model-and-coherence.md)
 - [Control Unit and Top-Level FSM](./control-and-fsm.md)
-- [Sv39 Memory Management Unit (Standalone Unit)](./mmu-sv39.md)
+- [Sv39 Memory Management Unit](./mmu-sv39.md)
 - [Platform Wrapper, CDC, and Peripherals](./platform-wrapper-and-bus.md)
 - [Avalon-MM Verification](../subsystems/rtl/avalon-verification.md)

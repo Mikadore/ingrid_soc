@@ -152,12 +152,14 @@ HPS↔core coherence contract, see
 
 The following items remain out of scope until their architecture and
 verification contracts are agreed:
-- Higher-half kernel virtual mappings, Sv39-isolated U-mode user processes,
-  preemptive multitasking, and booting RISC-V Linux on the soft core (the
-  hardware Sv39 MMU, SiFive PLIC, and OpenSBI v1.6 boot chain are integrated
-  and silicon-verified; see [Sv39 MMU](../core-overview/mmu-sv39.md),
-  [PLIC](../features/plic.md), and
-  [Bring-Up Log 37](../history/bringup-log/37-sv39-plic-opensbi-board-bringup.md)).
+- Zig S-mode kernel higher-half virtual mappings, Sv39-isolated U-mode user
+  processes, and preemptive multitasking (the hardware Sv39 MMU, SiFive PLIC,
+  OpenSBI v1.6 boot chain, and Buildroot RV64IMAC Linux 6.12 LTS interactive
+  BusyBox shell are integrated and silicon-verified; see
+  [Sv39 MMU](../core-overview/mmu-sv39.md),
+  [PLIC](../features/plic.md),
+  [Bring-Up Log 37](../history/bringup-log/37-sv39-plic-opensbi-board-bringup.md),
+  and [Bring-Up Log 38](../history/bringup-log/38-buildroot-linux-rv64-board-bringup.md)).
 - Set-associative / write-back L1 cache (`HAS_WRITEBACK = 1`) beyond `src/cache_l1_v0.spade`
   (currently 16 KiB direct-mapped write-through; see [DDR3 & L1 Cache](../features/ddr3-and-l1-cache.md)).
 - Floating-point (`F`, `D`, `C.FLD*`/`C.FSD*`), vector (`V`), `Zabha`, `Zacas`,
@@ -168,7 +170,5 @@ verification contracts are agreed:
   [Future Real Performance Counters Roadmap](../core-overview/csr-and-traps.md#7-future-real-performance-counters-roadmap)).
 - Multi-hart FPGA-side coherent interconnect / atomic arbiter (current `RV64A`
   is single-hart core-local).
-- PLIC (current external interrupts use a 2-bit wired vector reduced into
-  `mip.MEIP`).
 - Automated board flashing or SD-card writing (both remain explicit manual
   steps).
