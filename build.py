@@ -1066,6 +1066,10 @@ def project(root: Path) -> ProjectConfig:
              _P("ip/ingrid_spade_core/ingrid_cache_ctrl_map_pkg.sv")),
             (_P("build/generated/ingrid_hdmi_map_pkg.sv"),
              _P("ip/ingrid_hdmi/ingrid_hdmi_map_pkg.sv")),
+            (_P("build/generated/ingrid_hdmi_font.mif"),
+             _P("ip/ingrid_hdmi/ingrid_hdmi_font.mif")),
+            (_P("build/generated/ingrid_hdmi_font.mif"),
+             _P("ingrid_hdmi_font.mif")),
         ),
     )
 
@@ -1342,7 +1346,17 @@ def project(root: Path) -> ProjectConfig:
                     _P(f"{platform.baseline_build_dir}/{platform.baseline_system}"
                        "/synthesis/submodules/altera_avalon_st_handshake_clock_crosser.v"),
                     _P(f"{platform.baseline_build_dir}/{platform.baseline_system}"
+                       "/synthesis/submodules/altera_merlin_address_alignment.sv"),
+                    _P(f"{platform.baseline_build_dir}/{platform.baseline_system}"
                        "/synthesis/submodules/altera_merlin_arbitrator.sv"),
+                    _P(f"{platform.baseline_build_dir}/{platform.baseline_system}"
+                       "/synthesis/submodules/altera_merlin_burst_adapter_13_1.sv"),
+                    _P(f"{platform.baseline_build_dir}/{platform.baseline_system}"
+                       "/synthesis/submodules/altera_merlin_burst_adapter_new.sv"),
+                    _P(f"{platform.baseline_build_dir}/{platform.baseline_system}"
+                       "/synthesis/submodules/altera_merlin_burst_adapter_uncmpr.sv"),
+                    _P(f"{platform.baseline_build_dir}/{platform.baseline_system}"
+                       "/synthesis/submodules/altera_merlin_burst_adapter.sv"),
                     _P(f"{platform.baseline_build_dir}/{platform.baseline_system}"
                        "/synthesis/submodules/altera_merlin_burst_uncompressor.sv"),
                     _P(f"{platform.baseline_build_dir}/{platform.baseline_system}"
@@ -1354,9 +1368,15 @@ def project(root: Path) -> ProjectConfig:
                     _P(f"{platform.baseline_build_dir}/{platform.baseline_system}"
                        "/synthesis/submodules/altera_merlin_slave_translator.sv"),
                     _P(f"{platform.baseline_build_dir}/{platform.baseline_system}"
+                       "/synthesis/submodules/altera_merlin_width_adapter.sv"),
+                    _P(f"{platform.baseline_build_dir}/{platform.baseline_system}"
                        "/synthesis/submodules/soc_system_mm_interconnect_0_avalon_st_adapter_error_adapter_0.sv"),
                     _P(f"{platform.baseline_build_dir}/{platform.baseline_system}"
                        "/synthesis/submodules/soc_system_mm_interconnect_0_avalon_st_adapter.v"),
+                    _P(f"{platform.baseline_build_dir}/{platform.baseline_system}"
+                       "/synthesis/submodules/soc_system_mm_interconnect_0_avalon_st_adapter_006_error_adapter_0.sv"),
+                    _P(f"{platform.baseline_build_dir}/{platform.baseline_system}"
+                       "/synthesis/submodules/soc_system_mm_interconnect_0_avalon_st_adapter_006.v"),
                     _P(f"{platform.baseline_build_dir}/{platform.baseline_system}"
                        "/synthesis/submodules/soc_system_mm_interconnect_0_cmd_demux.sv"),
                     _P(f"{platform.baseline_build_dir}/{platform.baseline_system}"
@@ -1365,6 +1385,8 @@ def project(root: Path) -> ProjectConfig:
                        "/synthesis/submodules/soc_system_mm_interconnect_0_router.sv"),
                     _P(f"{platform.baseline_build_dir}/{platform.baseline_system}"
                        "/synthesis/submodules/soc_system_mm_interconnect_0_router_001.sv"),
+                    _P(f"{platform.baseline_build_dir}/{platform.baseline_system}"
+                       "/synthesis/submodules/soc_system_mm_interconnect_0_router_007.sv"),
                     _P(f"{platform.baseline_build_dir}/{platform.baseline_system}"
                        "/synthesis/submodules/soc_system_mm_interconnect_0_rsp_demux.sv"),
                     _P(f"{platform.baseline_build_dir}/{platform.baseline_system}"

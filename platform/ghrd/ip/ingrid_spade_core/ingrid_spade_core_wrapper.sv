@@ -333,10 +333,14 @@ module ingrid_spade_core_wrapper (
                    (core_avm_address <  INGRID_CORE_PLIC_END);
     wire is_hdmi_ctrl = (core_avm_address >= INGRID_CORE_HDMI_CTRL_BASE) &&
                         (core_avm_address <  INGRID_CORE_HDMI_CTRL_END);
+    wire is_hdmi_pll = (core_avm_address >= INGRID_CORE_HDMI_PLL_BASE) &&
+                       (core_avm_address <  INGRID_CORE_HDMI_PLL_END);
+    wire is_hdmi_font = (core_avm_address >= INGRID_CORE_HDMI_FONT_BASE) &&
+                        (core_avm_address <  INGRID_CORE_HDMI_FONT_END);
     wire is_hdmi_fb = (core_avm_address >= INGRID_CORE_HDMI_FB_BASE) &&
                       (core_avm_address <  INGRID_CORE_HDMI_FB_END);
 
-    wire is_low_valid       = is_bram || is_mbox || is_uart || is_clint || is_cache_ctrl || is_plic || is_hdmi_ctrl || is_hdmi_fb;
+    wire is_low_valid       = is_bram || is_mbox || is_uart || is_clint || is_cache_ctrl || is_plic || is_hdmi_ctrl || is_hdmi_pll || is_hdmi_font || is_hdmi_fb;
     wire is_hps_visible_low = is_bram || is_mbox;
     wire is_unmapped        = !is_ddr && !is_low_valid;
 

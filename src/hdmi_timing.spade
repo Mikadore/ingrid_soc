@@ -1,26 +1,33 @@
-// CEA-861 VIC 4 (1280x720 @ 60 Hz, 74.25 MHz pixel clock) HDMI timing generator.
+// Programmable HDMI video timing generator supporting standard CEA-861 & VESA
+// DMT modes (480p60, SVGA, XGA, 720p60, 1080p60) and arbitrary custom timings
+// up to 4095 x 2047 total pixels/lines with configurable HSYNC/VSYNC polarity.
 //
-// Horizontal timing (1650 pixels total):
-//   Active      :    0 .. 1279  (1280 px)
-//   Front porch : 1280 .. 1389  ( 110 px)
-//   Sync pulse  : 1390 .. 1429  (  40 px, active high)
-//   Back porch  : 1430 .. 1649  ( 220 px)
-//
-// Vertical timing (750 lines total):
-//   Active      :    0 ..  719  ( 720 lines)
-//   Front porch :  720 ..  724  (   5 lines)
-//   Sync pulse  :  725 ..  729  (   5 lines, active high)
-//   Back porch  :  730 ..  749  (  20 lines)
-//
-// Exact frame rate at 74.25 MHz: 74,250,000 / (1650 * 750) = 60.000 Hz.
+// Default power-on timing supplied by `ingrid_hdmi_wrapper` is CEA-861 VIC 4
+// (1280x720 @ 60 Hz, 74.25 MHz pixel clock):
+//   H: active 1280, sync 1390..1430 (+), total 1650
+//   V: active  720, sync  725.. 730 (+), total  750
 
 #[no_mangle(all)]
 entity ingrid_hdmi_timing(
     clk: clock,
     rst: bool,
     enable: bool,
-    x: inv uint<11>,
-    y: inv uint<10>,
+    // Programmable horizontal timing (pixels, latched in pixel domain).
+    h_active: uint<12>,
+    h_sync_start: uint<12>,
+    h_sync_end: uint<12>,
+    h_total: uint<12>,
+    // Programmable vertical timing (lines, latched in pixel domain).
+    v_active: uint<11>,
+    v_sync_start: uint<11>,
+    v_sync_end: uint<11>,
+    v_total: uint<11>,
+    // Sync polarity: false = active-high (+), true = active-low (-).
+    hsync_neg: bool,
+    vsync_neg: bool,
+    // Video timing outputs.
+    x: inv uint<12>,
+    y: inv uint<11>,
     de: inv bool,
     hs: inv bool,
     vs: inv bool,
@@ -28,44 +35,46 @@ entity ingrid_hdmi_timing(
     frame_start: inv bool,
     vsync_rise: inv bool,
 ) {
-    let h_total_last: uint<11> = 1649u11;
-    let v_total_last: uint<10> = 749u10;
+    let h_total_last: uint<12> = if h_total > 0u12 { trunc(h_total - 1u12) } else { 0u12 };
+    let v_total_last: uint<11> = if v_total > 0u11 { trunc(v_total - 1u11) } else { 0u11 };
 
     decl h_cnt;
     decl v_cnt;
 
-    let h_last = h_cnt == h_total_last;
-    let v_last = v_cnt == v_total_last;
+    // Use `>=` so dynamically shrinking h_total / v_total wraps cleanly on the
+    // very next cycle without ever running past the new total.
+    let h_last = h_cnt >= h_total_last;
+    let v_last = v_cnt >= v_total_last;
 
-    reg(clk) h_cnt: uint<11> reset(rst: 0u11) =
+    reg(clk) h_cnt: uint<12> reset(rst: 0u12) =
         if !enable {
-            0u11
+            0u12
         } else if h_last {
-            0u11
+            0u12
         } else {
-            trunc(h_cnt + 1u11)
+            trunc(h_cnt + 1u12)
         };
 
-    reg(clk) v_cnt: uint<10> reset(rst: 0u10) =
+    reg(clk) v_cnt: uint<11> reset(rst: 0u11) =
         if !enable {
-            0u10
+            0u11
         } else if h_last {
-            if v_last { 0u10 } else { trunc(v_cnt + 1u10) }
+            if v_last { 0u11 } else { trunc(v_cnt + 1u11) }
         } else {
             v_cnt
         };
 
-    let active_h = h_cnt < 1280u11;
-    let active_v = v_cnt < 720u10;
-    let hsync_now = (h_cnt >= 1390u11) && (h_cnt < 1430u11);
-    let vsync_now = (v_cnt >= 725u10) && (v_cnt < 730u10);
+    let active_h = h_cnt < h_active;
+    let active_v = v_cnt < v_active;
+    let hsync_active = (h_cnt >= h_sync_start) && (h_cnt < h_sync_end);
+    let vsync_active = (v_cnt >= v_sync_start) && (v_cnt < v_sync_end);
 
     set x = h_cnt;
     set y = v_cnt;
     set de = enable && active_h && active_v;
-    set hs = enable && hsync_now;
-    set vs = enable && vsync_now;
+    set hs = if enable { hsync_active ^^ hsync_neg } else { false };
+    set vs = if enable { vsync_active ^^ vsync_neg } else { false };
     set vblank = !enable || !active_v;
-    set frame_start = enable && (h_cnt == 0u11) && (v_cnt == 0u10);
-    set vsync_rise = enable && (h_cnt == 0u11) && (v_cnt == 725u10);
+    set frame_start = enable && (h_cnt == 0u12) && (v_cnt == 0u11);
+    set vsync_rise = enable && (h_cnt == 0u12) && (v_cnt == v_sync_start);
 }

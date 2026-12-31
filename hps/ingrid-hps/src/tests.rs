@@ -395,8 +395,11 @@ fn platform_constants_match_the_docs19_contract() {
     assert_eq!(DrainStage::BarrierHdmi.code(), 12);
     assert_eq!(DrainStage::BarrierHdmi.name(), "barrier_hdmi");
     assert_eq!(platform::HDMI_CTRL_BASE, 0x20400);
+    assert_eq!(platform::HDMI_FONT_BASE, 0x24000);
+    assert_eq!(platform::HDMI_FONT_SPAN, 0x1000);
     assert_eq!(platform::HDMI_FB_BASE, 0x28000);
     assert_eq!(platform::HDMI_ID_VALUE, 0x494e475248444d49);
+    assert_ne!(platform::HDMI_CAPS_VALUE & (1 << 20), 0);
     assert_eq!(platform::PLIC_IRQ_HDMI, 3);
 }
 

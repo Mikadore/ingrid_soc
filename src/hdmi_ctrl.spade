@@ -1,37 +1,54 @@
-// Core-domain Avalon-MM CSR controller for the Ingrid 720p60 HDMI framebuffer
-// shell (`0x0002_0400..0x0002_04FF`, 64-bit, 8-byte aligned, readLatency=0).
+// Core-domain Avalon-MM CSR controller for the Ingrid variable-mode HDMI
+// framebuffer shell (`0x0002_0400..0x0002_05FF`, 512 B, 64-bit, 8-byte aligned,
+// readLatency=0).
 //
 // Reset policy:
-//   - `hard_rst` resets all CSRs to power-on defaults (ENABLE=1, AUTO_COMMIT=1,
-//     TEST_PATTERN=1, DVI mode for HDMI-to-VGA compatibility, standard 16-color
-//     VGA palette) and arms an initial CDC config snapshot so the monitor
-//     displays the 720p60 test pattern immediately out of FPGA configuration.
+//   - `hard_rst` resets all CSRs to power-on defaults (720p60 preset 0,
+//     ENABLE=1, AUTO_COMMIT=1, TEST_PATTERN=1, DVI mode for HDMI-to-VGA
+//     compatibility, standard 16-color VGA palette) and arms an initial CDC
+//     config snapshot so the monitor displays 720p60 immediately out of FPGA
+//     configuration.
 //   - `soft_rst` (warm core restart from `ingrid_bringup`) clears ONLY
 //     `IRQ_ENABLE` and `IRQ_PENDING` and gates Avalon-MM acceptance while
-//     preserving display configuration so the monitor never blanks on reboot.
+//     preserving display mode, timing, and palette registers so the monitor
+//     never blanks on reboot.
+//   - Dynamic PLL reconfiguration (`hdmi_pll_reconfig` at `0x0002_0600`)
+//     briefly drops `hdmi_pll.locked`, which resets pixel-domain shadow flops.
+//     Detecting `pll_locked_sync` rising edge automatically re-arms a shadow
+//     snapshot so the pixel domain immediately re-latches all live mode/timing
+//     and display registers as soon as the PLL relocks.
 //
 // Register map (declared authoritatively in build.py -> ingrid_hdmi_map_pkg):
-//   0x00 ID             RO   0x494E475248444D49 ("INGRHDMI")
-//   0x08 CAPS           RO   0x00000000000D0001 (v1, CELL_RAM, I2C_FSM, PAL_RW)
-//   0x10 GEOMETRY       RO   0x00400100002D00A0 (cols=160, rows=45, stride=256, ring=64)
-//   0x18 CTRL           RW   [0]ENABLE [1]BLANK [2]AUTO_COMMIT [3]TEST_PATTERN
-//                            [4]BLINK_EN [5]HDMI_MODE (0=DVI, 1=HDMI) [7:6]MODE
-//   0x20 SCROLL_ROW     RW   [5:0] top ring row (0..63)
-//   0x28 CURSOR_POS     RW   [7:0] COL (0..159), [15:8] ROW (0..44)
-//   0x30 CURSOR_SHAPE   RW   [3:0] START, [11:8] END, [16] EN, [17] BLINK
-//   0x38 BORDER_RGB     RW   [23:0] {R, G, B}
-//   0x40 COMMIT         WO   [0] LATCH (arm VSYNC shadow commit)
-//                            [1] I2C_REINIT (toggle ADV7513 I2C re-init)
-//   0x48 STATUS         RO   [0]VBLANK [1]COMMIT_PENDING [2]I2C_DONE
-//                            [3]HPD_DETECTED [4]I2C_NACK_ERR [5]PLL_LOCKED
-//                            [31:16] I2C_INIT_COUNT
-//   0x50 FRAME_COUNT    RO   64-bit VSYNC counter
-//   0x58 IRQ_ENABLE     RW   [0]VSYNC [1]COMMIT_DONE [2]HPD_CHANGE
-//   0x60 IRQ_PENDING    RO   [0]VSYNC [1]COMMIT_DONE [2]HPD_CHANGE
-//   0x68 IRQ_CLEAR      W1C  [2:0]
-//   0x70 FB_NEXT_BASE   RO   Reserved (Phase 2 DDR framebuffer; RAZ/WI)
-//   0x78 FB_ACTIVE_BASE RO   Reserved (Phase 2 DDR framebuffer; RAZ)
-//   0x80..0xF8 PALETTE[0..15] RW [23:0] {R, G, B} VGA 16-color palette
+//   0x000 ID             RO   0x494E475248444D49 ("INGRHDMI")
+//   0x008 CAPS           RO   0x00000000007D0001 (v1, CELL_RAM, I2C_FSM, PAL_RW,
+//                             FONT_RAM, VAR_MODES, PLL_RECONFIG)
+//   0x010 GEOMETRY       RO   Dynamic {RING_ROWS=64, STRIDE=256, ROWS, COLS}
+//                             (reset 720p60 = 0x00400100002D00A0: 160x45)
+//   0x018 CTRL           RW   [0]ENABLE [1]BLANK [2]AUTO_COMMIT [3]TEST_PATTERN
+//                             [4]BLINK_EN [5]HDMI_MODE (0=DVI, 1=HDMI) [7:6]MODE
+//   0x020 SCROLL_ROW     RW   [5:0] top ring row (0..63)
+//   0x028 CURSOR_POS     RW   [7:0] COL, [15:8] ROW
+//   0x030 CURSOR_SHAPE   RW   [3:0] START, [11:8] END, [16] EN, [17] BLINK
+//   0x038 BORDER_RGB     RW   [23:0] {R, G, B}
+//   0x040 COMMIT         WO   [0] LATCH (arm VSYNC shadow commit)
+//                             [1] I2C_REINIT (re-run ADV7513 I2C init table)
+//   0x048 STATUS         RO   [0]VBLANK [1]COMMIT_PENDING [2]I2C_DONE
+//                             [3]HPD_DETECTED [4]I2C_NACK_ERR [5]PLL_LOCKED
+//                             [31:16] I2C_INIT_COUNT
+//   0x050 FRAME_COUNT    RO   64-bit VSYNC counter
+//   0x058 IRQ_ENABLE     RW   [0]VSYNC [1]COMMIT_DONE [2]HPD_CHANGE
+//   0x060 IRQ_PENDING    RO   [0]VSYNC [1]COMMIT_DONE [2]HPD_CHANGE
+//   0x068 IRQ_CLEAR      W1C  [2:0]
+//   0x070 FB_NEXT_BASE   RO   Reserved (Phase 2 DDR framebuffer; RAZ/WI)
+//   0x078 FB_ACTIVE_BASE RO   Reserved (Phase 2 DDR framebuffer; RAZ)
+//   0x080..0x0F8 PALETTE[0..15] RW [23:0] {R, G, B} VGA 16-color palette
+//   0x100 MODE_TIMING_H  RW   [11:0]H_ACT [27:16]H_SS [43:32]H_SE [59:48]H_TOT
+//   0x108 MODE_TIMING_V  RW   [10:0]V_ACT [26:16]V_SS [42:32]V_SE [58:48]V_TOT
+//   0x110 MODE_CONFIG    RW   [0]HSYNC_NEG [1]VSYNC_NEG [2]ASPECT_16_9
+//                             [14:8]AVI_VIC [18:16]PRESET_ID (RO tag; 7=custom)
+//   0x118 MODE_PRESET    RW   Write [2:0]=0..4 loads timing+config atomically:
+//                             0=720p60, 1=480p60, 2=SVGA, 3=XGA, 4=1080p60;
+//                             read returns current PRESET_ID (0..4 or 7).
 
 use ingrid_spade::avalon_mm::{
     AvalonMasterMM, AvalonSlaveMM, read_accepted, write_accepted,
@@ -79,12 +96,29 @@ fn pack_palette(p: [uint<24>; 16]) -> uint<384> {
         `concat` p[3] `concat` p[2] `concat` p[1] `concat` p[0]
 }
 
+// Standard mode presets: returns (timing_h, timing_v, mode_config).
+// Must match `PlatformMapConfig.hdmi_mode_presets` in `pybuild/config/platform_map.py`.
+fn mode_preset_values(preset: uint<3>) -> (uint<64>, uint<64>, uint<19>) {
+    match preset {
+        // 0: 1280x720@60 (CEA-861 VIC 4, +H/+V, 16:9, 74.250 MHz, 160x45)
+        0u3 => (0x06720596056E0500u64, 0x02EE02DA02D502D0u64, 0x00404u19),
+        // 1: 640x480@60  (CEA-861 VIC 1, -H/-V, 4:3,  25.175 MHz, 80x30)
+        1u3 => (0x032002F002900280u64, 0x020D01EC01EA01E0u64, 0x10103u19),
+        // 2: 800x600@60  (VESA DMT,      +H/+V, 4:3,  40.000 MHz, 100x37)
+        2u3 => (0x042003C803480320u64, 0x0274025D02590258u64, 0x20000u19),
+        // 3: 1024x768@60 (VESA DMT,      -H/-V, 4:3,  65.000 MHz, 128x48)
+        3u3 => (0x054004A004180400u64, 0x0326030903030300u64, 0x30003u19),
+        // 4: 1920x1080@60 (CEA-861 VIC 16, +H/+V, 16:9, 148.500 MHz, 240x64)
+        _   => (0x0898080407D80780u64, 0x04650441043C0438u64, 0x41004u19),
+    }
+}
+
 #[no_mangle(all)]
 entity ingrid_hdmi_ctrl(
     clk: clock,
     hard_rst: bool,
     soft_rst: bool,
-    // Core-side Avalon-MM slave (256-byte window, 64-bit, latency 0).
+    // Core-side Avalon-MM slave (512-byte window, 64-bit, latency 0).
     s_address: uint<32>,
     s_read: bool,
     s_write: bool,
@@ -110,8 +144,15 @@ entity ingrid_hdmi_ctrl(
     snap_cursor_shape: inv uint<18>,
     snap_border_rgb: inv uint<24>,
     snap_palette_flat: inv uint<384>,
-    // Control signals to clk_0 ADV7513 I2C FSM.
+    snap_timing_h: inv uint<64>,
+    snap_timing_v: inv uint<64>,
+    snap_mode_cfg: inv uint<15>,
+    // Control & mode signals to clk_0 ADV7513 I2C FSM.
     hdmi_mode_out: inv bool,
+    i2c_hsync_neg_out: inv bool,
+    i2c_vsync_neg_out: inv bool,
+    i2c_aspect_16_9_out: inv bool,
+    i2c_avi_vic_out: inv uint<7>,
     i2c_reinit_tog: inv bool,
     // Active-high level IRQ to ingrid_plic Source 3.
     irq_hdmi: inv bool,
@@ -137,23 +178,31 @@ entity ingrid_hdmi_ctrl(
     let lane0_en = (bus.byteenable & 0x01u8) != 0u8;
     let any_be = bus.byteenable != 0u8;
 
-    let is_id          = word_offset == 0x00u32;
-    let is_caps        = word_offset == 0x08u32;
-    let is_geometry    = word_offset == 0x10u32;
-    let is_ctrl        = word_offset == 0x18u32;
-    let is_scroll_row  = word_offset == 0x20u32;
-    let is_cursor_pos  = word_offset == 0x28u32;
-    let is_cursor_shp  = word_offset == 0x30u32;
-    let is_border_rgb  = word_offset == 0x38u32;
-    let is_commit      = word_offset == 0x40u32;
-    let is_status      = word_offset == 0x48u32;
-    let is_frame_cnt   = word_offset == 0x50u32;
-    let is_irq_enable  = word_offset == 0x58u32;
-    let is_irq_pending = word_offset == 0x60u32;
-    let is_irq_clear   = word_offset == 0x68u32;
-    let is_palette     = (word_offset >= 0x80u32) && (word_offset < 0x100u32);
-    let pal_off: uint<32> = trunc(word_offset - 0x80u32);
+    let is_id            = word_offset == 0x000u32;
+    let is_caps          = word_offset == 0x008u32;
+    let is_geometry      = word_offset == 0x010u32;
+    let is_ctrl          = word_offset == 0x018u32;
+    let is_scroll_row    = word_offset == 0x020u32;
+    let is_cursor_pos    = word_offset == 0x028u32;
+    let is_cursor_shp    = word_offset == 0x030u32;
+    let is_border_rgb    = word_offset == 0x038u32;
+    let is_commit        = word_offset == 0x040u32;
+    let is_status        = word_offset == 0x048u32;
+    let is_frame_cnt     = word_offset == 0x050u32;
+    let is_irq_enable    = word_offset == 0x058u32;
+    let is_irq_pending   = word_offset == 0x060u32;
+    let is_irq_clear     = word_offset == 0x068u32;
+    let is_palette       = (word_offset >= 0x080u32) && (word_offset < 0x100u32);
+    let pal_off: uint<32> = trunc(word_offset - 0x080u32);
     let pal_idx: uint<4> = trunc(pal_off >> 3u32);
+    let is_mode_timing_h = word_offset == 0x100u32;
+    let is_mode_timing_v = word_offset == 0x108u32;
+    let is_mode_config   = word_offset == 0x110u32;
+    let is_mode_preset   = word_offset == 0x118u32;
+
+    let preset_req_idx: uint<3> = trunc(bus.writedata & 0x07u64);
+    let preset_write_valid = write_valid && is_mode_preset && lane0_en && (preset_req_idx <= 4u3);
+    let (preset_h, preset_v, preset_cfg) = mode_preset_values(preset_req_idx);
 
     // --- Live CSRs (preserved across warm soft_rst) --------------------
     // Reset CTRL = 0x0D: ENABLE=1, BLANK=0, AUTO_COMMIT=1, TEST_PATTERN=1,
@@ -218,6 +267,40 @@ entity ingrid_hdmi_ctrl(
         ]
     };
 
+    // Programmable video timing & mode config (reset = 720p60 preset 0).
+    let manual_timing_write = write_valid && any_be && (is_mode_timing_h || is_mode_timing_v);
+    let manual_config_write = write_valid && any_be && is_mode_config;
+
+    reg(clk) mode_timing_h_reg: uint<64> reset(hard_rst: 0x06720596056E0500u64) =
+        if preset_write_valid {
+            preset_h
+        } else if write_valid && is_mode_timing_h && any_be {
+            merge_u64(mode_timing_h_reg, bus.writedata, bus.byteenable) & 0x0FFF0FFF0FFF0FFFu64
+        } else {
+            mode_timing_h_reg
+        };
+
+    reg(clk) mode_timing_v_reg: uint<64> reset(hard_rst: 0x02EE02DA02D502D0u64) =
+        if preset_write_valid {
+            preset_v
+        } else if write_valid && is_mode_timing_v && any_be {
+            merge_u64(mode_timing_v_reg, bus.writedata, bus.byteenable) & 0x07FF07FF07FF07FFu64
+        } else {
+            mode_timing_v_reg
+        };
+
+    reg(clk) mode_config_reg: uint<19> reset(hard_rst: 0x00404u19) =
+        if preset_write_valid {
+            preset_cfg
+        } else if manual_config_write {
+            let merged: uint<64> = merge_u64(zext(mode_config_reg), bus.writedata, bus.byteenable);
+            trunc((merged & 0x00007F07u64) | 0x00070000u64) // PRESET_ID = 7 (custom)
+        } else if manual_timing_write {
+            (mode_config_reg & 0x07F07u19) | 0x70000u19 // PRESET_ID = 7 (custom)
+        } else {
+            mode_config_reg
+        };
+
     // --- Toggle-handshake shadow CDC to pixel domain -------------------
     let auto_commit_en = (ctrl_reg & 0x04u8) != 0u8;
     let explicit_commit = write_valid && is_commit && lane0_en && ((bus.writedata & 1u64) != 0u64);
@@ -229,6 +312,10 @@ entity ingrid_hdmi_ctrl(
         || (is_cursor_shp && any_be)
         || (is_border_rgb && any_be)
         || (is_palette && any_be)
+        || (is_mode_timing_h && any_be)
+        || (is_mode_timing_v && any_be)
+        || (is_mode_config && any_be)
+        || preset_write_valid
     );
     // Notice: if CTRL itself is written, use the NEW auto_commit bit too.
     let next_auto_commit_en = if write_valid && is_ctrl && lane0_en {
@@ -236,23 +323,28 @@ entity ingrid_hdmi_ctrl(
     } else {
         auto_commit_en
     };
+
+    // While `hdmi_pll` is unlocked (`!pll_locked_sync`, meaning `pix_reset` is
+    // asserted in the pixel domain and `cfg_ack_tog_p` is held at 0), hold
+    // `cfg_req_tog_r = false` and keep `rearm_commit_r = true` so the instant
+    // the PLL relocks, `ingrid_hdmi_ctrl` captures all live CSRs and toggles
+    // `cfg_req_tog_r` 0 -> 1 for immediate pixel-domain latching.
     let want_commit_now = explicit_commit || (shadow_reg_written && next_auto_commit_en);
 
     decl cfg_req_tog_r;
     decl rearm_commit_r;
-    let commit_in_flight = cfg_req_tog_r != cfg_ack_tog_sync;
+    let commit_in_flight = pll_locked_sync && (cfg_req_tog_r != cfg_ack_tog_sync);
 
     reg(clk) prev_in_flight_r: bool reset(hard_rst: false) = commit_in_flight;
-    let commit_completed_now = prev_in_flight_r && !commit_in_flight;
+    let commit_completed_now = prev_in_flight_r && !commit_in_flight && pll_locked_sync;
 
-    // Launch a new snapshot whenever idle and either `want_commit_now` or a
-    // queued `rearm_commit_r` is waiting. Note: when `want_commit_now` fires
-    // on the same cycle a CSR is written, capture the NEW values by deferring
-    // 1 cycle via `rearm_commit_r` (simplest, zero muxing, 1 core cycle = 20 ns!).
-    let launch_snapshot = !commit_in_flight && rearm_commit_r;
+    // Launch a new snapshot whenever PLL is locked, idle, and `rearm_commit_r` is pending.
+    let launch_snapshot = pll_locked_sync && !commit_in_flight && rearm_commit_r;
 
     reg(clk) rearm_commit_r: bool reset(hard_rst: true) =
-        if want_commit_now {
+        if !pll_locked_sync {
+            true
+        } else if want_commit_now {
             true
         } else if launch_snapshot {
             false
@@ -261,7 +353,13 @@ entity ingrid_hdmi_ctrl(
         };
 
     reg(clk) cfg_req_tog_r: bool reset(hard_rst: false) =
-        if launch_snapshot { !cfg_req_tog_r } else { cfg_req_tog_r };
+        if !pll_locked_sync {
+            false
+        } else if launch_snapshot {
+            !cfg_req_tog_r
+        } else {
+            cfg_req_tog_r
+        };
 
     reg(clk) snap_ctrl_r: uint<8> reset(hard_rst: 0x0Du8) =
         if launch_snapshot { ctrl_reg } else { snap_ctrl_r };
@@ -275,6 +373,12 @@ entity ingrid_hdmi_ctrl(
         if launch_snapshot { border_rgb_reg } else { snap_border_r };
     reg(clk) snap_pal_r: [uint<24>; 16] reset(hard_rst: default_vga_palette()) =
         if launch_snapshot { palette_reg } else { snap_pal_r };
+    reg(clk) snap_timing_h_r: uint<64> reset(hard_rst: 0x06720596056E0500u64) =
+        if launch_snapshot { mode_timing_h_reg } else { snap_timing_h_r };
+    reg(clk) snap_timing_v_r: uint<64> reset(hard_rst: 0x02EE02DA02D502D0u64) =
+        if launch_snapshot { mode_timing_v_reg } else { snap_timing_v_r };
+    reg(clk) snap_mode_cfg_r: uint<15> reset(hard_rst: 0x0404u15) =
+        if launch_snapshot { trunc(mode_config_reg & 0x7F07u19) } else { snap_mode_cfg_r };
 
     reg(clk) i2c_reinit_tog_r: bool reset(hard_rst: false) =
         if i2c_reinit_pulse { !i2c_reinit_tog_r } else { i2c_reinit_tog_r };
@@ -307,7 +411,16 @@ entity ingrid_hdmi_ctrl(
     reg(clk) irq_pending_r: uint<3> reset(any_rst: 0u3) =
         (irq_pending_r & (clear_mask ^ 0x07u3)) | set_mask;
 
-    // --- Readback mux --------------------------------------------------
+    // --- Dynamic GEOMETRY & Readback mux -------------------------------
+    let h_act_cur: uint<12> = trunc(mode_timing_h_reg & 0xFFFu64);
+    let v_act_cur: uint<11> = trunc(mode_timing_v_reg & 0x7FFu64);
+    let raw_cols: uint<9> = trunc(h_act_cur >> 3u12);
+    let vis_cols: uint<9> = if raw_cols > 256u9 { 256u9 } else { raw_cols };
+    let raw_rows: uint<7> = trunc(v_act_cur >> 4u11);
+    let vis_rows: uint<7> = if raw_rows > 64u7 { 64u7 } else { raw_rows };
+    let geometry_val: uint<64> =
+        (64u64 << 48u64) | (256u64 << 32u64) | (zext(vis_rows) << 16u64) | zext(vis_cols);
+
     let commit_pending_vis = commit_in_flight || rearm_commit_r;
     let status_val: uint<64> =
         (if vblank_sync { 0x01u64 } else { 0u64 })
@@ -318,12 +431,14 @@ entity ingrid_hdmi_ctrl(
         | (if pll_locked_sync { 0x20u64 } else { 0u64 })
         | (zext(i2c_init_count_sync) << 16u64);
 
+    let preset_id_cur: uint<3> = trunc(mode_config_reg >> 16u19);
+
     let read_value: uint<64> = if is_id {
         0x494E475248444D49u64 // "INGRHDMI"
     } else if is_caps {
-        0x00000000000D0001u64 // v1, CELL_RAM | I2C_FSM | PALETTE_RW
+        0x00000000007D0001u64 // v1, CELL_RAM | I2C_FSM | PALETTE_RW | FONT_RAM | VAR_MODES | PLL_RECONFIG
     } else if is_geometry {
-        0x00400100002D00A0u64 // ring=64, stride=256, rows=45, cols=160
+        geometry_val
     } else if is_ctrl {
         zext(ctrl_reg)
     } else if is_scroll_row {
@@ -344,6 +459,14 @@ entity ingrid_hdmi_ctrl(
         zext(irq_pending_r)
     } else if is_palette {
         zext(palette_reg[pal_idx])
+    } else if is_mode_timing_h {
+        mode_timing_h_reg
+    } else if is_mode_timing_v {
+        mode_timing_v_reg
+    } else if is_mode_config {
+        zext(mode_config_reg)
+    } else if is_mode_preset {
+        zext(preset_id_cur)
     } else {
         0u64
     };
@@ -358,7 +481,14 @@ entity ingrid_hdmi_ctrl(
     set snap_cursor_shape = snap_cshp_r;
     set snap_border_rgb = snap_border_r;
     set snap_palette_flat = pack_palette(snap_pal_r);
+    set snap_timing_h = snap_timing_h_r;
+    set snap_timing_v = snap_timing_v_r;
+    set snap_mode_cfg = snap_mode_cfg_r;
     set hdmi_mode_out = (ctrl_reg & 0x20u8) != 0u8;
+    set i2c_hsync_neg_out = (mode_config_reg & 0x00001u19) != 0u19;
+    set i2c_vsync_neg_out = (mode_config_reg & 0x00002u19) != 0u19;
+    set i2c_aspect_16_9_out = (mode_config_reg & 0x00004u19) != 0u19;
+    set i2c_avi_vic_out = trunc((mode_config_reg >> 8u19) & 0x7Fu19);
     set i2c_reinit_tog = i2c_reinit_tog_r;
     set irq_hdmi = !any_rst && ((irq_enable_r & irq_pending_r) != 0u3);
 }

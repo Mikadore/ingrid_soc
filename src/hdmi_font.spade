@@ -1,153 +1,24 @@
-// Hardcoded 8x8 printable ASCII (0x20..0x7E) bitmap font for `ingrid_hdmi_pixel_gen`.
+// Native 8x16 Video Font RAM helpers for `ingrid_hdmi_pixel_gen`.
 //
-// Encoding:
-//   - Stored as a 128-entry constant array indexed directly by `ch[6:0]`
-//     (avoiding a deep priority-encoded `match` chain in synthesized Verilog).
-//   - Each entry is a 64-bit big-endian bitmap:
-//       bits [63:56] = row 0 (top) ... bits [7:0] = row 7 (bottom).
-//   - Within each 8-bit row, bit 7 (0x80) is leftmost pixel (`gx = 0`) and
-//     bit 0 (0x01) is rightmost pixel (`gx = 7`, kept 0 on normal glyphs for
-//     1-pixel inter-character spacing).
-//   - Row 7 is 0x00 on standard uppercase/digits/punctuation so the default
-//     underline cursor (`glyph_y = 14..15`) sits cleanly beneath the baseline;
-//     only descenders (`g`, `j`, `p`, `q`, `y`, `,`, `;`, `Q`, `_`) use row 7.
-//   - Non-printable codes (< 0x20 or >= 0x7F) render blank (0x00).
+// The 4 KiB glyph bitmap table (256 glyphs x 16 scanlines x 8 pixels) lives
+// in a dual-clock M10K RAM (`u_font_ram`) inside `ingrid_hdmi_wrapper.sv`:
+//   - Power-on pre-initialized with a crisp native 8x16 printable ASCII
+//     (0x20..0x7E) + CP437 box-drawing/block (0xB0..0xDF) font generated from
+//     `pybuild/hdmi_font.py` via `ingrid_hdmi_font.mif` / `ingrid_hdmi_map_pkg`.
+//   - Runtime-writable by software via the 4 KiB Avalon-MM `s_font` window
+//     (`0x0002_4000..0x0002_4FFF`, 64-bit with 8 byte enables, preserved
+//     across warm `hdmi_soft_rst`).
+//
+// Byte/bit layout (standard VGA / Linux PSF 8x16 bitmap order):
+//   - Byte address = { ch[7:0], gy[3:0] } = ch * 16 + gy  (0x000..0xFFF)
+//   - Within each 8-bit scanline byte, bit 7 (0x80) is leftmost pixel
+//     (`gx = 0`) and bit 0 (0x01) is rightmost pixel (`gx = 7`).
 
-pub fn font_glyph_8x8(ch: uint<8>) -> uint<64> {
-    let table: [uint<64>; 128] = [
-        // 0x00..0x1F: non-printable control codes (blank)
-        0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
-        0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
-        0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
-        0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
-        // 0x20..0x2F
-        0x0000_0000_0000_0000u64, // 0x20 ' '
-        0x183C_3C18_1800_1800u64, // 0x21 '!'
-        0x6666_2400_0000_0000u64, // 0x22 '"'
-        0x6C6C_FE6C_FE6C_6C00u64, // 0x23 '#'
-        0x187E_C07C_06FC_1800u64, // 0x24 '$'
-        0x00C6_CC18_3066_C600u64, // 0x25 '%'
-        0x386C_3876_DCCC_7600u64, // 0x26 '&'
-        0x1818_3000_0000_0000u64, // 0x27 '\''
-        0x0C18_3030_3018_0C00u64, // 0x28 '('
-        0x3018_0C0C_0C18_3000u64, // 0x29 ')'
-        0x0066_3CFF_3C66_0000u64, // 0x2A '*'
-        0x0018_187E_1818_0000u64, // 0x2B '+'
-        0x0000_0000_0018_1830u64, // 0x2C ','
-        0x0000_007E_0000_0000u64, // 0x2D '-'
-        0x0000_0000_0018_1800u64, // 0x2E '.'
-        0x060C_1830_60C0_8000u64, // 0x2F '/'
-        // 0x30..0x3F
-        0x7CC6_CEDE_F6E6_7C00u64, // 0x30 '0'
-        0x1838_1818_1818_7E00u64, // 0x31 '1'
-        0x7CC6_061C_3066_FE00u64, // 0x32 '2'
-        0x7CC6_063C_06C6_7C00u64, // 0x33 '3'
-        0x1C3C_6CCC_FE0C_1E00u64, // 0x34 '4'
-        0xFEC0_FC06_06C6_7C00u64, // 0x35 '5'
-        0x3860_C0FC_C6C6_7C00u64, // 0x36 '6'
-        0xFEC6_0C18_3030_3000u64, // 0x37 '7'
-        0x7CC6_C67C_C6C6_7C00u64, // 0x38 '8'
-        0x7CC6_C67E_060C_7800u64, // 0x39 '9'
-        0x0018_1800_0018_1800u64, // 0x3A ':'
-        0x0018_1800_0018_1830u64, // 0x3B ';'
-        0x0C18_3060_3018_0C00u64, // 0x3C '<'
-        0x0000_7E00_007E_0000u64, // 0x3D '='
-        0x6030_180C_1830_6000u64, // 0x3E '>'
-        0x7CC6_0C18_1800_1800u64, // 0x3F '?'
-        // 0x40..0x4F
-        0x7CC6_DEDE_DEC0_7800u64, // 0x40 '@'
-        0x386C_C6C6_FEC6_C600u64, // 0x41 'A'
-        0xFC66_667C_6666_FC00u64, // 0x42 'B'
-        0x3C66_C0C0_C066_3C00u64, // 0x43 'C'
-        0xF86C_6666_666C_F800u64, // 0x44 'D'
-        0xFE62_6878_6862_FE00u64, // 0x45 'E'
-        0xFE62_6878_6860_F000u64, // 0x46 'F'
-        0x3C66_C0C0_CE66_3E00u64, // 0x47 'G'
-        0xC6C6_C6FE_C6C6_C600u64, // 0x48 'H'
-        0x3C18_1818_1818_3C00u64, // 0x49 'I'
-        0x1E0C_0C0C_CCCC_7800u64, // 0x4A 'J'
-        0xE666_6C78_6C66_E600u64, // 0x4B 'K'
-        0xF060_6060_6266_FE00u64, // 0x4C 'L'
-        0xC6EE_FEFE_D6C6_C600u64, // 0x4D 'M'
-        0xC6E6_F6DE_CEC6_C600u64, // 0x4E 'N'
-        0x7CC6_C6C6_C6C6_7C00u64, // 0x4F 'O'
-        // 0x50..0x5F
-        0xFC66_667C_6060_F000u64, // 0x50 'P'
-        0x7CC6_C6C6_D6DE_7C0Eu64, // 0x51 'Q'
-        0xFC66_667C_6C66_E600u64, // 0x52 'R'
-        0x7CC6_6038_0CC6_7C00u64, // 0x53 'S'
-        0x7E5A_1818_1818_3C00u64, // 0x54 'T'
-        0xC6C6_C6C6_C6C6_7C00u64, // 0x55 'U'
-        0xC6C6_C6C6_C66C_3800u64, // 0x56 'V'
-        0xC6C6_C6D6_FEEE_C600u64, // 0x57 'W'
-        0xC6C6_6C38_6CC6_C600u64, // 0x58 'X'
-        0x6666_663C_1818_3C00u64, // 0x59 'Y'
-        0xFEC6_8C18_3266_FE00u64, // 0x5A 'Z'
-        0x3C30_3030_3030_3C00u64, // 0x5B '['
-        0xC060_3018_0C06_0200u64, // 0x5C '\'
-        0x3C0C_0C0C_0C0C_3C00u64, // 0x5D ']'
-        0x1038_6CC6_0000_0000u64, // 0x5E '^'
-        0x0000_0000_0000_00FEu64, // 0x5F '_'
-        // 0x60..0x6F
-        0x3018_0C00_0000_0000u64, // 0x60 '`'
-        0x0000_780C_7CCC_7600u64, // 0x61 'a'
-        0xE060_7C66_6666_DC00u64, // 0x62 'b'
-        0x0000_7CC6_C0C6_7C00u64, // 0x63 'c'
-        0x1C0C_7CCC_CCCC_7600u64, // 0x64 'd'
-        0x0000_7CC6_FEC0_7C00u64, // 0x65 'e'
-        0x386C_60F0_6060_F000u64, // 0x66 'f'
-        0x0000_76CC_CC7C_0C78u64, // 0x67 'g'
-        0xE060_6C76_6666_E600u64, // 0x68 'h'
-        0x1800_3818_1818_3C00u64, // 0x69 'i'
-        0x0C00_1C0C_0CCC_CC78u64, // 0x6A 'j'
-        0xE060_666C_786C_E600u64, // 0x6B 'k'
-        0x3818_1818_1818_3C00u64, // 0x6C 'l'
-        0x0000_CCFE_FED6_C600u64, // 0x6D 'm'
-        0x0000_DC66_6666_6600u64, // 0x6E 'n'
-        0x0000_7CC6_C6C6_7C00u64, // 0x6F 'o'
-        // 0x70..0x7F
-        0x0000_DC66_667C_60F0u64, // 0x70 'p'
-        0x0000_76CC_CC7C_0C1Eu64, // 0x71 'q'
-        0x0000_DC76_6060_F000u64, // 0x72 'r'
-        0x0000_7CC0_7C06_FC00u64, // 0x73 's'
-        0x3030_FC30_3036_1C00u64, // 0x74 't'
-        0x0000_CCCC_CCCC_7600u64, // 0x75 'u'
-        0x0000_C6C6_C66C_3800u64, // 0x76 'v'
-        0x0000_C6D6_FEFE_6C00u64, // 0x77 'w'
-        0x0000_C66C_386C_C600u64, // 0x78 'x'
-        0x0000_C6C6_C67E_0C78u64, // 0x79 'y'
-        0x0000_FE8C_1862_FE00u64, // 0x7A 'z'
-        0x1C30_30E0_3030_1C00u64, // 0x7B '{'
-        0x1818_1800_1818_1800u64, // 0x7C '|'
-        0x7018_180E_1818_7000u64, // 0x7D '}'
-        0x76DC_0000_0000_0000u64, // 0x7E '~'
-        0x0000_0000_0000_0000u64, // 0x7F DEL (blank)
-    ];
-    let idx: uint<7> = trunc(ch & 0x7Fu8);
-    if (ch & 0x80u8) == 0u8 {
-        table[idx]
-    } else {
-        0u64
-    }
+pub fn font_ram_addr(ch: uint<8>, gy: uint<4>) -> uint<12> {
+    ch `concat` gy
 }
 
-pub fn font_row_8x8(ch: uint<8>, gy: uint<3>) -> uint<8> {
-    let bitmap = font_glyph_8x8(ch);
-    let rows: [uint<8>; 8] = [
-        trunc(bitmap >> 56u64),
-        trunc(bitmap >> 48u64),
-        trunc(bitmap >> 40u64),
-        trunc(bitmap >> 32u64),
-        trunc(bitmap >> 24u64),
-        trunc(bitmap >> 16u64),
-        trunc(bitmap >> 8u64),
-        trunc(bitmap),
-    ];
-    rows[gy]
-}
-
-pub fn font_pixel_8x8(ch: uint<8>, gx: uint<3>, gy: uint<3>) -> bool {
-    let row = font_row_8x8(ch, gy);
+pub fn font_row_pixel(row: uint<8>, gx: uint<3>) -> bool {
     let bits: [bool; 8] = [
         (row & 0x80u8) != 0u8,
         (row & 0x40u8) != 0u8,

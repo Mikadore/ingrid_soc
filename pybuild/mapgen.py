@@ -17,7 +17,8 @@ Rendered views (all under ``build/generated/``):
 * ``ingrid_uart_map_pkg.sv`` -- UART register/bitfield constants for the RTL;
 * ``ingrid_clint_map_pkg.sv`` -- CLINT register/bitfield constants for the RTL;
 * ``ingrid_cache_ctrl_map_pkg.sv`` -- cache/DDR control and address-window constants for the RTL;
-* ``ingrid_hdmi_map_pkg.sv`` -- HDMI 720p60 framebuffer shell register/geometry constants for the RTL;
+* ``ingrid_hdmi_map_pkg.sv`` -- HDMI 720p60 framebuffer shell register/geometry/font constants for the RTL;
+* ``ingrid_hdmi_font.mif`` -- default native 8x16 VGA/CP437 font RAM MIF for Quartus ``altsyncram``;
 * ``ingrid_platform.json`` -- machine-readable view for host tests;
 * ``ingrid.dts`` -- Ingrid SoC Device Tree Source (compiled to ``ingrid.dtb`` by ``dtc``).
 """
@@ -31,6 +32,7 @@ from pathlib import Path
 
 from pybuild.config.platform_map import PlatformMapConfig
 from pybuild.config.project import ProjectConfig, find_project_root, load_project
+from pybuild.hdmi_font import render_font_mif, render_font_sv_init
 
 GENERATED_DIR = "build/generated"
 
@@ -220,6 +222,12 @@ def render_platform_header(cfg: PlatformMapConfig) -> str:
         f"#define INGRID_BARRIER_ADDR_HDMI {_h(cfg.barrier_addr_hdmi)}",
         f"#define INGRID_HDMI_CTRL_BASE {_h(cfg.hdmi_ctrl_core_base)}",
         f"#define INGRID_HDMI_CTRL_SPAN {_h(cfg.hdmi_ctrl_core_span)}",
+        f"#define INGRID_HDMI_PLL_BASE {_h(cfg.hdmi_pll_core_base)}",
+        f"#define INGRID_HDMI_PLL_SPAN {_h(cfg.hdmi_pll_core_span)}",
+        f"#define INGRID_HDMI_FONT_BASE {_h(cfg.hdmi_font_core_base)}",
+        f"#define INGRID_HDMI_FONT_SPAN {_h(cfg.hdmi_font_core_span)}",
+        f"#define INGRID_HDMI_FONT_GLYPHS {cfg.hdmi_font_glyphs}U",
+        f"#define INGRID_HDMI_FONT_HEIGHT {cfg.hdmi_font_height}U",
         f"#define INGRID_HDMI_FB_BASE {_h(cfg.hdmi_fb_core_base)}",
         f"#define INGRID_HDMI_FB_SPAN {_h(cfg.hdmi_fb_core_span)}",
         f"#define INGRID_HDMI_PIXEL_CLOCK_HZ {cfg.hdmi_pixel_clock_hz}ULL",
@@ -227,6 +235,19 @@ def render_platform_header(cfg: PlatformMapConfig) -> str:
         f"#define INGRID_HDMI_CAPS_VALUE 0x{cfg.hdmi_caps:016x}ULL",
         f"#define INGRID_HDMI_GEOMETRY_VALUE 0x{cfg.hdmi_geometry:016x}ULL",
         f"#define INGRID_PLIC_IRQ_HDMI {cfg.plic_irq_hdmi}U",
+        *[f"#define INGRID_HDMI_{r.name} {_h(r.offset, 3)}" for r in cfg.hdmi_regs],
+        *[f"#define INGRID_HDMI_PLL_{r.name} {_h(r.offset, 2)}" for r in cfg.hdmi_pll_regs],
+        *[
+            f"#define INGRID_HDMI_MODE_{p.name}_ID {p.preset_id}U\n"
+            f"#define INGRID_HDMI_MODE_{p.name}_TIMING_H 0x{p.timing_h_word:016X}ULL\n"
+            f"#define INGRID_HDMI_MODE_{p.name}_TIMING_V 0x{p.timing_v_word:016X}ULL\n"
+            f"#define INGRID_HDMI_MODE_{p.name}_CONFIG 0x{p.mode_config_word:08X}U\n"
+            f"#define INGRID_HDMI_MODE_{p.name}_PLL_N 0x{p.pll_n_reg:08X}U\n"
+            f"#define INGRID_HDMI_MODE_{p.name}_PLL_M 0x{p.pll_m_reg:08X}U\n"
+            f"#define INGRID_HDMI_MODE_{p.name}_PLL_C 0x{p.pll_c_reg:08X}U\n"
+            f"#define INGRID_HDMI_MODE_{p.name}_PLL_K 0x{p.pll_dsm_k:08X}U"
+            for p in cfg.hdmi_mode_presets
+        ],
     ]
     for register in cfg.bringup_regs:
         lines.append(f"#define INGRID_BRINGUP_{register.name} {_h(register.offset)}")
@@ -381,6 +402,10 @@ def render_linker_fragment(cfg: PlatformMapConfig) -> str:
         f"INGRID_CACHE_CTRL_CORE_SPAN = {_h(cfg.cache_ctrl_core_span)};",
         f"INGRID_HDMI_CTRL_BASE = {_h(cfg.hdmi_ctrl_core_base)};",
         f"INGRID_HDMI_CTRL_CORE_SPAN = {_h(cfg.hdmi_ctrl_core_span)};",
+        f"INGRID_HDMI_PLL_BASE = {_h(cfg.hdmi_pll_core_base)};",
+        f"INGRID_HDMI_PLL_CORE_SPAN = {_h(cfg.hdmi_pll_core_span)};",
+        f"INGRID_HDMI_FONT_BASE = {_h(cfg.hdmi_font_core_base)};",
+        f"INGRID_HDMI_FONT_CORE_SPAN = {_h(cfg.hdmi_font_core_span)};",
         f"INGRID_HDMI_FB_BASE = {_h(cfg.hdmi_fb_core_base)};",
         f"INGRID_HDMI_FB_CORE_SPAN = {_h(cfg.hdmi_fb_core_span)};",
         "",
@@ -658,6 +683,12 @@ def render_platform_zig(cfg: PlatformMapConfig) -> str:
         "pub const hdmi = struct {",
         f"    pub const ctrl_base: u64 = {u64(cfg.hdmi_ctrl_core_base)};",
         f"    pub const ctrl_span: u64 = {u64(cfg.hdmi_ctrl_core_span)};",
+        f"    pub const pll_base: u64 = {u64(cfg.hdmi_pll_core_base)};",
+        f"    pub const pll_span: u64 = {u64(cfg.hdmi_pll_core_span)};",
+        f"    pub const font_base: u64 = {u64(cfg.hdmi_font_core_base)};",
+        f"    pub const font_span: u64 = {u64(cfg.hdmi_font_core_span)};",
+        f"    pub const font_glyphs: u32 = {cfg.hdmi_font_glyphs};",
+        f"    pub const font_height: u32 = {cfg.hdmi_font_height};",
         f"    pub const fb_base: u64 = {u64(cfg.hdmi_fb_core_base)};",
         f"    pub const fb_span: u64 = {u64(cfg.hdmi_fb_core_span)};",
         f"    pub const pixel_clock_hz: u64 = {cfg.hdmi_pixel_clock_hz};",
@@ -672,6 +703,7 @@ def render_platform_zig(cfg: PlatformMapConfig) -> str:
         f"    pub const geometry_value: u64 = 0x{cfg.hdmi_geometry:016x};",
         f"    pub const irq_source: u32 = {cfg.plic_irq_hdmi};",
         *[f"    pub const {r.name.lower()}: u64 = 0x{r.offset:x};" for r in cfg.hdmi_regs],
+        *[f"    pub const pll_{r.name.lower()}: u64 = 0x{r.offset:x};" for r in cfg.hdmi_pll_regs],
         *[
             f"    pub const {f.register.lower()}_{f.name.lower()}_bit: u6 = {f.bit};"
             for f in cfg.hdmi_bitfields
@@ -679,6 +711,14 @@ def render_platform_zig(cfg: PlatformMapConfig) -> str:
         *[
             f"    pub const {f.register.lower()}_{f.name.lower()}_mask: u64 = 0x{1 << f.bit:x};"
             for f in cfg.hdmi_bitfields
+        ],
+        *[
+            f"    pub const mode_{p.name.lower()}_id: u64 = {p.preset_id};\n"
+            f"    pub const mode_{p.name.lower()}_pll_n: u32 = 0x{p.pll_n_reg:08x};\n"
+            f"    pub const mode_{p.name.lower()}_pll_m: u32 = 0x{p.pll_m_reg:08x};\n"
+            f"    pub const mode_{p.name.lower()}_pll_c: u32 = 0x{p.pll_c_reg:08x};\n"
+            f"    pub const mode_{p.name.lower()}_pll_k: u32 = 0x{p.pll_dsm_k:08x};"
+            for p in cfg.hdmi_mode_presets
         ],
         "};",
         "",
@@ -911,12 +951,28 @@ def render_platform_rust(cfg: PlatformMapConfig) -> str:
         f"pub const BARRIER_ADDR_HDMI: u32 = 0x{cfg.barrier_addr_hdmi:x};",
         f"pub const HDMI_CTRL_BASE: u64 = {u64(cfg.hdmi_ctrl_core_base)};",
         f"pub const HDMI_CTRL_SPAN: u64 = {u64(cfg.hdmi_ctrl_core_span)};",
+        f"pub const HDMI_PLL_BASE: u64 = {u64(cfg.hdmi_pll_core_base)};",
+        f"pub const HDMI_PLL_SPAN: u64 = {u64(cfg.hdmi_pll_core_span)};",
+        f"pub const HDMI_FONT_BASE: u64 = {u64(cfg.hdmi_font_core_base)};",
+        f"pub const HDMI_FONT_SPAN: u64 = {u64(cfg.hdmi_font_core_span)};",
+        f"pub const HDMI_FONT_GLYPHS: u32 = {cfg.hdmi_font_glyphs};",
+        f"pub const HDMI_FONT_HEIGHT: u32 = {cfg.hdmi_font_height};",
         f"pub const HDMI_FB_BASE: u64 = {u64(cfg.hdmi_fb_core_base)};",
         f"pub const HDMI_FB_SPAN: u64 = {u64(cfg.hdmi_fb_core_span)};",
         f"pub const HDMI_ID_VALUE: u64 = 0x{cfg.hdmi_id:016x};",
         f"pub const HDMI_CAPS_VALUE: u64 = 0x{cfg.hdmi_caps:016x};",
         f"pub const HDMI_GEOMETRY_VALUE: u64 = 0x{cfg.hdmi_geometry:016x};",
         f"pub const PLIC_IRQ_HDMI: u32 = {cfg.plic_irq_hdmi};",
+        *[f"pub const HDMI_{r.name.upper()}: u64 = 0x{r.offset:x};" for r in cfg.hdmi_regs],
+        *[f"pub const HDMI_PLL_{r.name.upper()}: u64 = 0x{r.offset:x};" for r in cfg.hdmi_pll_regs],
+        *[
+            f"pub const HDMI_MODE_{p.name.upper()}_ID: u64 = {p.preset_id};\n"
+            f"pub const HDMI_MODE_{p.name.upper()}_PLL_N: u32 = 0x{p.pll_n_reg:08x};\n"
+            f"pub const HDMI_MODE_{p.name.upper()}_PLL_M: u32 = 0x{p.pll_m_reg:08x};\n"
+            f"pub const HDMI_MODE_{p.name.upper()}_PLL_C: u32 = 0x{p.pll_c_reg:08x};\n"
+            f"pub const HDMI_MODE_{p.name.upper()}_PLL_K: u32 = 0x{p.pll_dsm_k:08x};"
+            for p in cfg.hdmi_mode_presets
+        ],
     ]
     for register in cfg.bringup_regs:
         lines.append(f"pub const BRINGUP_{register.name.upper()}: u64 = 0x{register.offset:x};")
@@ -1077,6 +1133,10 @@ def render_cache_ctrl_pkg(cfg: PlatformMapConfig) -> str:
         f"    localparam logic [31:0] INGRID_CORE_PLIC_END = 32'h{cfg.plic_end:08x};",
         f"    localparam logic [31:0] INGRID_CORE_HDMI_CTRL_BASE = 32'h{cfg.hdmi_ctrl_core_base:08x};",
         f"    localparam logic [31:0] INGRID_CORE_HDMI_CTRL_END = 32'h{cfg.hdmi_ctrl_end:08x};",
+        f"    localparam logic [31:0] INGRID_CORE_HDMI_PLL_BASE = 32'h{cfg.hdmi_pll_core_base:08x};",
+        f"    localparam logic [31:0] INGRID_CORE_HDMI_PLL_END = 32'h{cfg.hdmi_pll_end:08x};",
+        f"    localparam logic [31:0] INGRID_CORE_HDMI_FONT_BASE = 32'h{cfg.hdmi_font_core_base:08x};",
+        f"    localparam logic [31:0] INGRID_CORE_HDMI_FONT_END = 32'h{cfg.hdmi_font_end:08x};",
         f"    localparam logic [31:0] INGRID_CORE_HDMI_FB_BASE = 32'h{cfg.hdmi_fb_core_base:08x};",
         f"    localparam logic [31:0] INGRID_CORE_HDMI_FB_END = 32'h{cfg.hdmi_fb_end:08x};",
         f"    localparam logic [31:0] INGRID_CACHE_CTRL_HPS_PHYS_BASE = 32'h{cfg.cache_ctrl_hps_phys_base:08x};",
@@ -1116,12 +1176,18 @@ def render_cache_ctrl_pkg(cfg: PlatformMapConfig) -> str:
 
 
 def render_hdmi_pkg(cfg: PlatformMapConfig) -> str:
-    """HDMI 720p60 framebuffer shell register/geometry constants for the RTL."""
+    """HDMI variable-mode framebuffer shell register/geometry/font/PLL constants for the RTL."""
     lines = [
         "// Generated by pybuild.mapgen from build.py. Do not edit.",
         "package ingrid_hdmi_map_pkg;",
         f"    localparam logic [31:0] INGRID_HDMI_CTRL_BASE = 32'h{cfg.hdmi_ctrl_core_base:08x};",
         f"    localparam logic [31:0] INGRID_HDMI_CTRL_SPAN = 32'h{cfg.hdmi_ctrl_core_span:08x};",
+        f"    localparam logic [31:0] INGRID_HDMI_PLL_BASE = 32'h{cfg.hdmi_pll_core_base:08x};",
+        f"    localparam logic [31:0] INGRID_HDMI_PLL_SPAN = 32'h{cfg.hdmi_pll_core_span:08x};",
+        f"    localparam logic [31:0] INGRID_HDMI_FONT_BASE = 32'h{cfg.hdmi_font_core_base:08x};",
+        f"    localparam logic [31:0] INGRID_HDMI_FONT_SPAN = 32'h{cfg.hdmi_font_core_span:08x};",
+        f"    localparam int unsigned INGRID_HDMI_FONT_GLYPHS = {cfg.hdmi_font_glyphs};",
+        f"    localparam int unsigned INGRID_HDMI_FONT_HEIGHT = {cfg.hdmi_font_height};",
         f"    localparam logic [31:0] INGRID_HDMI_FB_BASE = 32'h{cfg.hdmi_fb_core_base:08x};",
         f"    localparam logic [31:0] INGRID_HDMI_FB_SPAN = 32'h{cfg.hdmi_fb_core_span:08x};",
         f"    localparam int unsigned INGRID_HDMI_PIXEL_CLOCK_HZ = {cfg.hdmi_pixel_clock_hz};",
@@ -1137,8 +1203,13 @@ def render_hdmi_pkg(cfg: PlatformMapConfig) -> str:
     ]
     for register in cfg.hdmi_regs:
         lines.append(
-            f"    localparam logic [7:0] INGRID_HDMI_{register.name.upper()}_OFFSET = "
-            f"8'h{register.offset:02x};"
+            f"    localparam logic [8:0] INGRID_HDMI_{register.name.upper()}_OFFSET = "
+            f"9'h{register.offset:03x};"
+        )
+    for reg in cfg.hdmi_pll_regs:
+        lines.append(
+            f"    localparam logic [7:0] INGRID_HDMI_PLL_{reg.name.upper()}_OFFSET = "
+            f"8'h{reg.offset:02x};"
         )
     for field in cfg.hdmi_bitfields:
         prefix = f"INGRID_HDMI_{field.register.upper()}_{field.name.upper()}"
@@ -1146,6 +1217,7 @@ def render_hdmi_pkg(cfg: PlatformMapConfig) -> str:
         lines.append(
             f"    localparam logic [63:0] {prefix}_MASK = 64'h{1 << field.bit:016x};"
         )
+    lines.extend(render_font_sv_init())
     lines.extend(("endpackage", ""))
     return "\n".join(lines)
 
@@ -1365,6 +1437,14 @@ def render_platform_json(cfg: PlatformMapConfig) -> str:
             "ctrl_base": cfg.hdmi_ctrl_core_base,
             "ctrl_span": cfg.hdmi_ctrl_core_span,
             "ctrl_end": cfg.hdmi_ctrl_end,
+            "pll_base": cfg.hdmi_pll_core_base,
+            "pll_span": cfg.hdmi_pll_core_span,
+            "pll_end": cfg.hdmi_pll_end,
+            "font_base": cfg.hdmi_font_core_base,
+            "font_span": cfg.hdmi_font_core_span,
+            "font_end": cfg.hdmi_font_end,
+            "font_glyphs": cfg.hdmi_font_glyphs,
+            "font_height": cfg.hdmi_font_height,
             "fb_base": cfg.hdmi_fb_core_base,
             "fb_span": cfg.hdmi_fb_core_span,
             "fb_end": cfg.hdmi_fb_end,
@@ -1379,6 +1459,36 @@ def render_platform_json(cfg: PlatformMapConfig) -> str:
             "id": cfg.hdmi_id,
             "caps": cfg.hdmi_caps,
             "geometry": cfg.hdmi_geometry,
+            "registers": {r.name: r.offset for r in cfg.hdmi_regs},
+            "pll_registers": {r.name: r.offset for r in cfg.hdmi_pll_regs},
+            "presets": {
+                p.name: {
+                    "id": p.preset_id,
+                    "pixel_clock_hz": p.pixel_clock_hz,
+                    "h_active": p.h_active,
+                    "h_sync_start": p.h_sync_start,
+                    "h_sync_end": p.h_sync_end,
+                    "h_total": p.h_total,
+                    "v_active": p.v_active,
+                    "v_sync_start": p.v_sync_start,
+                    "v_sync_end": p.v_sync_end,
+                    "v_total": p.v_total,
+                    "cols": p.cols,
+                    "rows": p.rows,
+                    "hsync_neg": p.hsync_neg,
+                    "vsync_neg": p.vsync_neg,
+                    "aspect_16_9": p.aspect_16_9,
+                    "avi_vic": p.avi_vic,
+                    "timing_h": p.timing_h_word,
+                    "timing_v": p.timing_v_word,
+                    "mode_config": p.mode_config_word,
+                    "pll_n": p.pll_n_reg,
+                    "pll_m": p.pll_m_reg,
+                    "pll_c": p.pll_c_reg,
+                    "pll_k": p.pll_dsm_k,
+                }
+                for p in cfg.hdmi_mode_presets
+            },
         },
         "opensbi": {
             "fw_text_start": cfg.opensbi_fw_text_start,
@@ -1588,6 +1698,8 @@ def render_platform_markdown(cfg: PlatformMapConfig) -> str:
         "## HDMI 720p60 Framebuffer Shell (`ingrid_hdmi`)",
         "",
         f"- Control CSR Avalon-MM base: `{_h(cfg.hdmi_ctrl_core_base)}` (span `{_h(cfg.hdmi_ctrl_core_span, 3)}`)",
+        f"- PLL Reconfig (`altera_pll_reconfig`) Avalon-MM base: `{_h(cfg.hdmi_pll_core_base)}` (span `{_h(cfg.hdmi_pll_core_span, 3)}`)",
+        f"- Video Font RAM Avalon-MM base: `{_h(cfg.hdmi_font_core_base)}` (span `{_h(cfg.hdmi_font_core_span, 4)}`, `{cfg.hdmi_font_glyphs}` glyphs × `8×{cfg.hdmi_font_height}`)",
         f"- Cell Framebuffer RAM Avalon-MM base: `{_h(cfg.hdmi_fb_core_base)}` (span `{_h(cfg.hdmi_fb_core_span, 4)}`)",
         f"- Pixel clock: `{cfg.hdmi_pixel_clock_hz:,}` Hz (`{cfg.hdmi_pixel_pll_mhz_str}` MHz, `{cfg.hdmi_h_active}×{cfg.hdmi_v_active}` @ 60 Hz)",
         f"- Grid geometry: `{cfg.hdmi_cols}×{cfg.hdmi_rows}` visible cells, stride `{cfg.hdmi_row_stride}`, ring rows `{cfg.hdmi_ring_rows}`",
@@ -1716,8 +1828,10 @@ def render_platform_dts(cfg: PlatformMapConfig) -> str:
         f"\t\thdmi_text0: display-console@{cfg.hdmi_ctrl_core_base:x} {{",
         '\t\t\tcompatible = "ingrid,hdmi-text-v1";',
         f"\t\t\treg = {_reg64(cfg.hdmi_ctrl_core_base, cfg.hdmi_ctrl_core_span)},",
-        f"\t\t\t      {_reg64(cfg.hdmi_fb_core_base, cfg.hdmi_fb_core_span)};",
-        '\t\t\treg-names = "ctrl", "cells";',
+        f"\t\t\t      {_reg64(cfg.hdmi_fb_core_base, cfg.hdmi_fb_core_span)},",
+        f"\t\t\t      {_reg64(cfg.hdmi_font_core_base, cfg.hdmi_font_core_span)},",
+        f"\t\t\t      {_reg64(cfg.hdmi_pll_core_base, cfg.hdmi_pll_core_span)};",
+        '\t\t\treg-names = "ctrl", "cells", "font", "pll";',
         "\t\t\tinterrupt-parent = <&plic>;",
         f"\t\t\tinterrupts = <{cfg.plic_irq_hdmi}>;",
         f"\t\t\tingrid,cols = <{cfg.hdmi_cols}>;",
@@ -1745,6 +1859,7 @@ def write_views(project: ProjectConfig) -> tuple[Path, ...]:
     clint_pkg = project.abs(f"{GENERATED_DIR}/ingrid_clint_map_pkg.sv")
     cache_ctrl_pkg = project.abs(f"{GENERATED_DIR}/ingrid_cache_ctrl_map_pkg.sv")
     hdmi_pkg = project.abs(f"{GENERATED_DIR}/ingrid_hdmi_map_pkg.sv")
+    hdmi_font_mif = project.abs(f"{GENERATED_DIR}/ingrid_hdmi_font.mif")
     platform_json = project.abs(f"{GENERATED_DIR}/ingrid_platform.json")
     platform_dts = project.abs(f"{GENERATED_DIR}/ingrid.dts")
     cfg = project.platform_map
@@ -1761,6 +1876,7 @@ def write_views(project: ProjectConfig) -> tuple[Path, ...]:
         (clint_pkg, render_clint_pkg(cfg)),
         (cache_ctrl_pkg, render_cache_ctrl_pkg(cfg)),
         (hdmi_pkg, render_hdmi_pkg(cfg)),
+        (hdmi_font_mif, render_font_mif()),
         (platform_json, render_platform_json(cfg)),
         (platform_dts, render_platform_dts(cfg)),
     ):
@@ -1769,7 +1885,7 @@ def write_views(project: ProjectConfig) -> tuple[Path, ...]:
     return (
         sv_path, h_path, platform_h, platform_ld, platform_rs,
         platform_zig, mbox_pkg, bringup_pkg, uart_pkg, clint_pkg,
-        cache_ctrl_pkg, hdmi_pkg, platform_json, platform_dts,
+        cache_ctrl_pkg, hdmi_pkg, hdmi_font_mif, platform_json, platform_dts,
     )
 
 

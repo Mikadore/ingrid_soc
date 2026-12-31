@@ -52,7 +52,6 @@ class Adv7513SlaveModel:
                     shift = ((shift << 1) | master_sda) & 0xFF
                     bit_cnt += 1
                 elif state == "READ_ACK":
-                    # Master NACK ends read.
                     state = "IDLE"
             # Falling edge of SCL: drive ACK or next read data bit.
             elif prev_scl == 1 and scl == 0:
@@ -116,6 +115,10 @@ async def test_autonomous_init_and_hotplug_reinit(dut) -> None:
     dut.boot_wait_cycles.value = 8
     dut.poll_wait_cycles.value = 20
     dut.hdmi_mode.value = 0  # DVI default
+    dut.hsync_neg.value = 0
+    dut.vsync_neg.value = 0
+    dut.aspect_16_9.value = 1
+    dut.avi_vic.value = 4    # 720p60 VIC 4
     dut.reinit_req_tog.value = 0
     dut.hdmi_tx_int_n.value = 1
     dut.sda_in.value = 1
@@ -123,7 +126,7 @@ async def test_autonomous_init_and_hotplug_reinit(dut) -> None:
         await RisingEdge(dut.clk)
     dut.rst.value = 0
 
-    # Wait for initial 21-register DVI init pass to complete.
+    # Wait for initial 21-register DVI 720p60 init pass to complete.
     for _ in range(10000):
         await RisingEdge(dut.clk)
         if int(dut.i2c_done.value) == 1:
@@ -135,6 +138,8 @@ async def test_autonomous_init_and_hotplug_reinit(dut) -> None:
     assert slave.writes[0] == (0xD6, 0xC0)   # Soft HPD override
     assert slave.writes[1] == (0x41, 0x10)   # Power up
     assert slave.regs[0x98] == 0x03          # Fixed reg
+    assert slave.regs[0x17] == 0x02          # 16:9, +HS/+VS
+    assert slave.regs[0x56] == 0x28          # AVI 16:9
     assert slave.regs[0x3C] == 0x04          # VIC 4 (720p60)
     assert slave.regs[0xAF] == 0x04          # DVI mode
 
@@ -147,14 +152,37 @@ async def test_autonomous_init_and_hotplug_reinit(dut) -> None:
     assert int(dut.hpd_detected.value) == 1
     assert int(dut.init_count.value) == 2
 
-    # Switch to HDMI mode and trigger software reinit toggle.
+    # Switch to HDMI 480p60 (-HS/-VS, 4:3, VIC 1) and trigger software reinit toggle.
     dut.hdmi_mode.value = 1
+    dut.hsync_neg.value = 1
+    dut.vsync_neg.value = 1
+    dut.aspect_16_9.value = 0
+    dut.avi_vic.value = 1
     dut.reinit_req_tog.value = 1
     for _ in range(12000):
         await RisingEdge(dut.clk)
         if int(dut.init_count.value) == 3:
             break
     assert int(dut.init_count.value) == 3
+    assert slave.regs[0x17] == 0x60          # 4:3, -HS/-VS
+    assert slave.regs[0x56] == 0x18          # AVI 4:3
+    assert slave.regs[0x3C] == 0x01          # VIC 1 (480p60)
+    assert slave.regs[0xAF] == 0x06          # HDMI mode
+
+    # Switch to HDMI 1080p60 (+HS/+VS, 16:9, VIC 16) and reinit.
+    dut.hsync_neg.value = 0
+    dut.vsync_neg.value = 0
+    dut.aspect_16_9.value = 1
+    dut.avi_vic.value = 16
+    dut.reinit_req_tog.value = 0
+    for _ in range(12000):
+        await RisingEdge(dut.clk)
+        if int(dut.init_count.value) == 4:
+            break
+    assert int(dut.init_count.value) == 4
+    assert slave.regs[0x17] == 0x02          # 16:9, +HS/+VS
+    assert slave.regs[0x56] == 0x28          # AVI 16:9
+    assert slave.regs[0x3C] == 0x10          # VIC 16 (1080p60)
     assert slave.regs[0xAF] == 0x06          # HDMI mode
 
 
@@ -170,6 +198,10 @@ async def test_mid_pass_reinit_triggers_fresh_pass(dut) -> None:
     dut.boot_wait_cycles.value = 4
     dut.poll_wait_cycles.value = 1000
     dut.hdmi_mode.value = 0  # Start in DVI mode
+    dut.hsync_neg.value = 0
+    dut.vsync_neg.value = 0
+    dut.aspect_16_9.value = 1
+    dut.avi_vic.value = 4
     dut.reinit_req_tog.value = 0
     dut.hdmi_tx_int_n.value = 1
     dut.sda_in.value = 1
@@ -177,27 +209,22 @@ async def test_mid_pass_reinit_triggers_fresh_pass(dut) -> None:
         await RisingEdge(dut.clk)
     dut.rst.value = 0
 
-    # Wait until the first pass has already written 0xAF (entry 18 = 19th write)
-    # and is still finishing entry 19 (0x96) or 20 (0x94).
     for _ in range(10000):
         await RisingEdge(dut.clk)
         if len(slave.writes) == 19:
             break
     assert len(slave.writes) == 19
-    assert slave.regs[0xAF] == 0x04  # DVI written during pass 1
+    assert slave.regs[0xAF] == 0x04
 
-    # Switch to HDMI mode and toggle reinit BEFORE pass 1 finishes.
     dut.hdmi_mode.value = 1
     dut.reinit_req_tog.value = 1
 
-    # Must complete pass 1 (init_count=1) AND immediately launch pass 2 (init_count=2)
-    # writing 0xAF = 0x06 without waiting for poll_wait_cycles or dropping the trigger.
     for _ in range(12000):
         await RisingEdge(dut.clk)
         if int(dut.init_count.value) == 2:
             break
     assert int(dut.init_count.value) == 2
-    assert slave.regs[0xAF] == 0x06  # HDMI mode applied in fresh pass 2
+    assert slave.regs[0xAF] == 0x06
 
 
 @cocotb.test()
@@ -208,9 +235,13 @@ async def test_nack_error_reported(dut) -> None:
     dut.boot_wait_cycles.value = 4
     dut.poll_wait_cycles.value = 50
     dut.hdmi_mode.value = 0
+    dut.hsync_neg.value = 0
+    dut.vsync_neg.value = 0
+    dut.aspect_16_9.value = 1
+    dut.avi_vic.value = 4
     dut.reinit_req_tog.value = 0
     dut.hdmi_tx_int_n.value = 1
-    dut.sda_in.value = 1  # No slave pulling SDA low -> NACK
+    dut.sda_in.value = 1
     for _ in range(3):
         await RisingEdge(dut.clk)
     dut.rst.value = 0

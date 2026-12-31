@@ -15,8 +15,8 @@ generated Markdown reference table included in the Sphinx build.
 
 All addresses below are 32-bit byte addresses seen by the RV64IMACSU core on
 its single 64-bit Avalon-MM master. `ingrid_spade_core_wrapper` routes the
-valid low-bus windows (`0x0000_0000..0x0000_7FFF`, `0x0002_0000..0x0002_04FF`,
-`0x0002_8000..0x0002_FFFF`, and PLIC `0x0C00_0000..0x0C3F_FFFF`) onto `avm`
+valid low-bus windows (`0x0000_0000..0x0000_7FFF`, `0x0002_0000..0x0002_06FF`,
+`0x0002_4000..0x0002_4FFF`, `0x0002_8000..0x0002_FFFF`, and PLIC `0x0C00_0000..0x0C3F_FFFF`) onto `avm`
 (`mm_interconnect_0`), routes the 64 MiB DDR3 alias (`0x8000_0000..0x83FF_FFFF`)
 through `ingrid_cache_l1_v0` onto direct 256-bit `avm_ddr`
 (`hps_0.f2h_sdram0_data`), and intercepts any other 32-bit address locally
@@ -35,8 +35,10 @@ The core clock frequency is declared once in `build.py`
 | `0x0002_0100` | `0x0002_0200` | 256 B | `ingrid_uart.s0` (64-bit lane 0 registers) | `core_pll` (50 MHz default) | [Fabric UART](../features/fabric-uart.md) |
 | `0x0002_0200` | `0x0002_0300` | 256 B | `ingrid_clint.s0` (`MSIP`, `MTIME`, `MTIMECMP`) | `core_pll` (50 MHz default) | [CLINT](../features/clint.md) |
 | `0x0002_0300` | `0x0002_0400` | 256 B | `ingrid_cache_ctrl.s0` (DDR/cache control & status) | `core_pll` (50 MHz default) | [DDR3 & L1 Cache](../features/ddr3-and-l1-cache.md) |
-| `0x0002_0400` | `0x0002_0500` | 256 B | `ingrid_hdmi.s_ctrl` (720p60 HDMI CSRs, shadow CDC, palette, VSYNC IRQ → PLIC Source 3) | `core_pll` (50 MHz default) | [720p60 HDMI Framebuffer Shell](../features/hdmi-text-console.md) |
-| `0x0002_8000` | `0x0003_0000` | 32 KiB | `ingrid_hdmi.s_fb` (dual-clock `64 × 256 × 16b` Cell Framebuffer RAM) | `core_pll` / `hdmi_pll` (74.25 MHz) | [720p60 HDMI Framebuffer Shell](../features/hdmi-text-console.md) |
+| `0x0002_0400` | `0x0002_0600` | 512 B | `ingrid_hdmi.s_ctrl` (variable-mode HDMI CSRs, timing/preset regs, shadow CDC, palette, VSYNC IRQ → PLIC Source 3) | `core_pll` (50 MHz default) | [Variable-Mode HDMI Framebuffer Shell](../features/hdmi-text-console.md) |
+| `0x0002_0600` | `0x0002_0700` | 256 B | `hdmi_pll_reconfig.mgmt_avalon_slave` (`altera_pll_reconfig` AN 661, dynamic Fractional-N `hdmi_pll` reconfiguration) | 50 MHz `clk_0` (QSys clock crossing) | [Variable-Mode HDMI Framebuffer Shell](../features/hdmi-text-console.md) |
+| `0x0002_4000` | `0x0002_5000` | 4 KiB | `ingrid_hdmi.s_font` (dual-clock `256 × 16 × 8b` runtime-loadable Video Font RAM, MIF pre-initialized) | `core_pll` / `hdmi_pll` (dynamic `25.175..148.5 MHz`) | [Variable-Mode HDMI Framebuffer Shell](../features/hdmi-text-console.md) |
+| `0x0002_8000` | `0x0003_0000` | 32 KiB | `ingrid_hdmi.s_fb` (dual-clock `64 × 256 × 16b` Cell Framebuffer RAM) | `core_pll` / `hdmi_pll` (dynamic `25.175..148.5 MHz`) | [Variable-Mode HDMI Framebuffer Shell](../features/hdmi-text-console.md) |
 | `0x0C00_0000` | `0x0C40_0000` | 4 MiB | `ingrid_plic.s0` (`sifive,plic-1.0.0`, 4 sources, 2 contexts M/S) | `core_pll` (50 MHz default) | [PLIC](../features/plic.md) |
 | `0x8000_0000` | `0x8400_0000` | 64 MiB | `ingrid_cache_l1_v0` → `avm_ddr` → `hps_0.f2h_sdram0_data` (HPS phys `0x3000_0000..0x33FF_FFFF`) | `core_pll` (direct 1:1 256-bit WORDS) | [DDR3 & L1 Cache](../features/ddr3-and-l1-cache.md) |
 

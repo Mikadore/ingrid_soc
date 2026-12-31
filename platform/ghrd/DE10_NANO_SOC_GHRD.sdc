@@ -145,9 +145,11 @@ set_false_path -from $ingrid_clk50 -to [get_registers {*mailbox_irq_crosser*}]
 # in ingrid_clint on the same 40 MHz core clock domain (no CDC path).
 
 #**************************************************************
-# Ingrid 720p60 HDMI Framebuffer Shell CDC & ADV7513 Constraints
+# Ingrid Variable-Mode HDMI Framebuffer Shell, PLL Reconfig & ADV7513 Constraints
 #**************************************************************
-# Pixel clock domain: hdmi_pll.outclk0 (74.25 MHz, asynchronous to clk_0 & core_pll).
+# Pixel clock domain: hdmi_pll.outclk0 (74.25 MHz boot default via derive_pll_clocks;
+# dynamically reconfigurable across 25.175 / 40.0 / 65.0 / 74.25 / 148.5 MHz via
+# `hdmi_pll_reconfig` on clk_0). Asynchronous to clk_0 & core_pll.
 set ingrid_clk_pix [get_clocks {*hdmi_pll*PLL_OUTPUT_COUNTER*divclk}]
 
 # 2-FF synchronizers between core_pll, hdmi_pll, and clk_0 inside ingrid_hdmi_wrapper.
@@ -160,13 +162,22 @@ set_false_path -from $ingrid_clk50   -to [get_registers {*ingrid_hdmi*|hpd_meta_
 set_false_path -from $ingrid_clk50   -to [get_registers {*ingrid_hdmi*|i2c_nack_meta_c}]
 set_false_path -from $ingrid_clk40   -to [get_registers {*ingrid_hdmi*|cfg_req_meta_p}]
 set_false_path -from $ingrid_clk40   -to [get_registers {*ingrid_hdmi*|hdmi_mode_meta_i}]
+set_false_path -from $ingrid_clk40   -to [get_registers {*ingrid_hdmi*|hsync_neg_meta_i}]
+set_false_path -from $ingrid_clk40   -to [get_registers {*ingrid_hdmi*|vsync_neg_meta_i}]
+set_false_path -from $ingrid_clk40   -to [get_registers {*ingrid_hdmi*|aspect_16_9_meta_i}]
 set_false_path -from $ingrid_clk40   -to [get_registers {*ingrid_hdmi*|reinit_tog_meta_i}]
 
-# Handshake-gated static shadow bundles: bound skew well within one destination cycle.
+# Handshake-gated static shadow bundles: bound skew to 6.0 ns (< 1 pix_clk even at 148.5 MHz).
 set ingrid_hdmi_snap [get_registers {*ingrid_hdmi*|u_hdmi_ctrl|snap_*_r*}]
 set ingrid_hdmi_latch [get_registers {*ingrid_hdmi*|latched_*_p*}]
-set_max_delay -from $ingrid_hdmi_snap -to $ingrid_hdmi_latch 12.000
+set_max_delay -from $ingrid_hdmi_snap -to $ingrid_hdmi_latch 6.000
 set_false_path -hold -from $ingrid_hdmi_snap -to $ingrid_hdmi_latch
+
+# Handshake-gated static AVI VIC payload (core_pll -> clk_0 on reinit_tog).
+set ingrid_hdmi_vic_src [get_registers {*ingrid_hdmi*|u_hdmi_ctrl|mode_config_reg*}]
+set ingrid_hdmi_vic_cap [get_registers {*ingrid_hdmi*|avi_vic_capture_i*}]
+set_max_delay -from $ingrid_hdmi_vic_src -to $ingrid_hdmi_vic_cap 18.000
+set_false_path -hold -from $ingrid_hdmi_vic_src -to $ingrid_hdmi_vic_cap
 
 set ingrid_hdmi_i2c_cnt [get_registers {*ingrid_hdmi*|u_adv7513_i2c|init_count_r*}]
 set ingrid_hdmi_i2c_cap [get_registers {*ingrid_hdmi*|i2c_init_cnt_capture_c*}]
@@ -178,6 +189,12 @@ set_false_path -hold -from $ingrid_hdmi_i2c_cnt -to $ingrid_hdmi_i2c_cap
 # same-clock Port A and Port B paths timed.
 set_false_path -from $ingrid_clk40   -through [get_cells -compatibility_mode {*ingrid_hdmi*|u_cell_ram|*}] -to $ingrid_clk_pix
 set_false_path -from $ingrid_clk_pix -through [get_cells -compatibility_mode {*ingrid_hdmi*|u_cell_ram|*}] -to $ingrid_clk40
+
+# Dual-clock Video Font RAM (altsyncram): only the cross-clock Port A
+# (core_pll) <-> Port B (hdmi_pll) font array path is asynchronous; keep
+# same-clock Port A and Port B paths timed.
+set_false_path -from $ingrid_clk40   -through [get_cells -compatibility_mode {*ingrid_hdmi*|u_font_ram|*}] -to $ingrid_clk_pix
+set_false_path -from $ingrid_clk_pix -through [get_cells -compatibility_mode {*ingrid_hdmi*|u_font_ram|*}] -to $ingrid_clk40
 
 # Asynchronous board-level I2C & ADV7513 interrupt pins (50 kHz open-drain / debounced).
 set_false_path -from [get_ports {HDMI_TX_INT HDMI_I2C_SDA}]

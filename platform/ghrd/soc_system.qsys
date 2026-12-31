@@ -1290,7 +1290,7 @@
   <parameter name="gui_en_adv_params" value="false" />
   <parameter name="gui_en_dps_ports" value="false" />
   <parameter name="gui_en_phout_ports" value="false" />
-  <parameter name="gui_en_reconf" value="false" />
+  <parameter name="gui_en_reconf" value="true" />
   <parameter name="gui_enable_cascade_in" value="false" />
   <parameter name="gui_enable_cascade_out" value="false" />
   <parameter name="gui_enable_mif_dps" value="false" />
@@ -1308,7 +1308,7 @@
   <parameter name="gui_pll_auto_reset" value="Off" />
   <parameter name="gui_pll_bandwidth_preset" value="Auto" />
   <parameter name="gui_pll_cascading_mode">Create an adjpllin signal to connect with an upstream PLL</parameter>
-  <parameter name="gui_pll_mode" value="Integer-N PLL" />
+  <parameter name="gui_pll_mode" value="Fractional-N PLL" />
   <parameter name="gui_ps_units0" value="ps" />
   <parameter name="gui_refclk1_frequency" value="100.0" />
   <parameter name="gui_refclk_switch" value="false" />
@@ -1316,6 +1316,15 @@
   <parameter name="gui_switchover_delay" value="0" />
   <parameter name="gui_switchover_mode">Automatic Switchover</parameter>
   <parameter name="gui_use_locked" value="true" />
+ </module>
+ <module
+   name="hdmi_pll_reconfig"
+   kind="altera_pll_reconfig"
+   version="25.1"
+   enabled="1">
+  <parameter name="ENABLE_BYTEENABLE" value="true" />
+  <parameter name="ENABLE_MIF" value="false" />
+  <parameter name="MIF_FILE_NAME" value="" />
  </module>
  <module
    name="hdmi_pll_reset_from_locked_signal"
@@ -1490,6 +1499,24 @@
    end="ingrid_hdmi.s_ctrl">
   <parameter name="arbitrationPriority" value="1" />
   <parameter name="baseAddress" value="0x00020400" />
+  <parameter name="defaultConnection" value="false" />
+ </connection>
+ <connection
+   kind="avalon"
+   version="25.1"
+   start="ingrid_spade_core.avm"
+   end="hdmi_pll_reconfig.mgmt_avalon_slave">
+  <parameter name="arbitrationPriority" value="1" />
+  <parameter name="baseAddress" value="0x00020600" />
+  <parameter name="defaultConnection" value="false" />
+ </connection>
+ <connection
+   kind="avalon"
+   version="25.1"
+   start="ingrid_spade_core.avm"
+   end="ingrid_hdmi.s_font">
+  <parameter name="arbitrationPriority" value="1" />
+  <parameter name="baseAddress" value="0x00024000" />
   <parameter name="defaultConnection" value="false" />
  </connection>
  <connection
@@ -1736,6 +1763,11 @@
    end="mailbox_irq_crosser.receiver_clk" />
  <connection kind="clock" version="25.1" start="clk_0.clk" end="core_pll.refclk" />
  <connection kind="clock" version="25.1" start="clk_0.clk" end="hdmi_pll.refclk" />
+ <connection
+   kind="clock"
+   version="25.1"
+   start="clk_0.clk"
+   end="hdmi_pll_reconfig.mgmt_clk" />
  <connection kind="clock" version="25.1" start="clk_0.clk" end="ingrid_hdmi.i2c_clk" />
  <connection
    kind="clock"
@@ -1863,6 +1895,28 @@
    version="25.1"
    start="hdmi_pll.locked"
    end="hdmi_pll_reset_from_locked_signal.locked">
+  <parameter name="endPort" value="" />
+  <parameter name="endPortLSB" value="0" />
+  <parameter name="startPort" value="" />
+  <parameter name="startPortLSB" value="0" />
+  <parameter name="width" value="0" />
+ </connection>
+ <connection
+   kind="conduit"
+   version="25.1"
+   start="hdmi_pll_reconfig.reconfig_to_pll"
+   end="hdmi_pll.reconfig_to_pll">
+  <parameter name="endPort" value="" />
+  <parameter name="endPortLSB" value="0" />
+  <parameter name="startPort" value="" />
+  <parameter name="startPortLSB" value="0" />
+  <parameter name="width" value="0" />
+ </connection>
+ <connection
+   kind="conduit"
+   version="25.1"
+   start="hdmi_pll_reconfig.reconfig_from_pll"
+   end="hdmi_pll.reconfig_from_pll">
   <parameter name="endPort" value="" />
   <parameter name="endPortLSB" value="0" />
   <parameter name="startPort" value="" />
@@ -2088,6 +2142,11 @@
    version="25.1"
    start="clk_0.clk_reset"
    end="hdmi_pll.reset" />
+ <connection
+   kind="reset"
+   version="25.1"
+   start="clk_0.clk_reset"
+   end="hdmi_pll_reconfig.mgmt_reset" />
  <connection
    kind="reset"
    version="25.1"
