@@ -126,19 +126,26 @@ _SRET_INSN = Instruction(
 _SFENCE_VMA_INSN = Instruction(
     "sfence.vma",
     ("rs1", "rs2"),
-    ((31, 25, 9), (14, 12, 0), (6, 2, 0x1C), (1, 0, 3)),
+    ((31, 25, 9), (14, 12, 0), (11, 7, 0), (6, 2, 0x1C), (1, 0, 3)),
     "rv_s",
+)
+_SINVAL_VMA_INSN = Instruction(
+    "sinval.vma",
+    ("rs1", "rs2"),
+    ((31, 25, 11), (14, 12, 0), (11, 7, 0), (6, 2, 0x1C), (1, 0, 3)),
+    "rv_svinval",
 )
 
 SUPPORTED: dict[str, Instruction] = {
     **_RV_I, **_RV64_I, **_RV_M, **_RV64_M, **_RV_ZICSR, **_RV_ZIFENCEI,
     "mret": _RV_SYSTEM["mret"], "sret": _SRET_INSN, "wfi": _RV_SYSTEM["wfi"],
+    "sfence.vma": _SFENCE_VMA_INSN,
 }
 
 #: Reference-backed instructions the decoder deliberately does not support
 #: (project policy: whitelist decode; these are ISA-valid but unimplemented).
 UNSUPPORTED: dict[str, Instruction] = {
-    "sfence.vma": _SFENCE_VMA_INSN,
+    "sinval.vma": _SINVAL_VMA_INSN,
 }
 
 # --- No-op hint extensions (Zihintntl, Zicbop, Zihintpause) -----------------
@@ -290,7 +297,7 @@ SYSTEM_OP = {
     "None": 0, "Ecall": 1, "Ebreak": 2, "Mret": 3, "CsrReadWrite": 4,
     "CsrReadSet": 5, "CsrReadClear": 6, "CsrReadWriteImmediate": 7,
     "CsrReadSetImmediate": 8, "CsrReadClearImmediate": 9, "Wfi": 10,
-    "Sret": 11,
+    "Sret": 11, "SfenceVma": 12,
 }
 
 # --- immediate formats (per the unprivileged spec) --------------------------
@@ -579,6 +586,9 @@ EXPECTED_CONTROL: dict[str, Expected] = {
     # wakes on a locally enabled pending interrupt.
     "wfi":    E("System", u1=False, u2=False, wr=False, imm=zero_immediate,
                 sys="Wfi"),
+    # SFENCE.VMA (Sv39): rs1=vaddr, rs2=asid/global selector, rd=0.
+    "sfence.vma": E("System", u1=True, u2=True, wr=False, imm=zero_immediate,
+                    sys="SfenceVma"),
     # CSR register forms: the flags describe the encoding (an rs1 operand is
     # present and a destination is written even when the field is x0); the
     # struct comment's x0 read/write suppression happens downstream.
@@ -864,13 +874,27 @@ MSTATUS_MIE_BIT = 1 << 3
 MSTATUS_SPIE_BIT = 1 << 5
 MSTATUS_MPIE_BIT = 1 << 7
 MSTATUS_SPP_BIT = 1 << 8
-SSTATUS_RW_MASK = MSTATUS_SPP_BIT | MSTATUS_SPIE_BIT | MSTATUS_SIE_BIT  # 0x122
+MSTATUS_MPRV_BIT = 1 << 17
+MSTATUS_SUM_BIT = 1 << 18
+MSTATUS_MXR_BIT = 1 << 19
+MSTATUS_TVM_BIT = 1 << 20
+MSTATUS_TW_BIT = 1 << 21
+MSTATUS_TSR_BIT = 1 << 22
+SSTATUS_RW_MASK = (
+    MSTATUS_MXR_BIT | MSTATUS_SUM_BIT | MSTATUS_SPP_BIT | MSTATUS_SPIE_BIT | MSTATUS_SIE_BIT
+)  # 0x000C_0122
 MSTATUS_RW_MASK = (
-    MSTATUS_SPP_BIT | MSTATUS_MPIE_BIT | MSTATUS_SPIE_BIT | MSTATUS_MIE_BIT | MSTATUS_SIE_BIT
-)  # 0x1AA
-MEDELEG_MASK = 0x03FF
+    MSTATUS_TSR_BIT | MSTATUS_TW_BIT | MSTATUS_TVM_BIT
+    | MSTATUS_MXR_BIT | MSTATUS_SUM_BIT | MSTATUS_MPRV_BIT
+    | MSTATUS_SPP_BIT | MSTATUS_MPIE_BIT | MSTATUS_SPIE_BIT | MSTATUS_MIE_BIT | MSTATUS_SIE_BIT
+)  # 0x007E_01AA
+MEDELEG_MASK = 0xB3FF
 MIDELEG_MASK = 0x0222
 MIE_MASK = 0x0AAA
+SATP_MODE_BARE = 0
+SATP_MODE_SV39 = 8
+SATP_PPN_MASK = (1 << 44) - 1
+SATP_WARL_MASK = (0xF << 60) | SATP_PPN_MASK
 PRV_U = 0
 PRV_S = 1
 PRV_M = 3
@@ -893,6 +917,9 @@ CAUSE_STORE_ACCESS = 7
 CAUSE_ECALL_U = 8
 CAUSE_ECALL_S = 9
 CAUSE_ECALL = 11
+CAUSE_INSN_PAGE_FAULT = 12
+CAUSE_LOAD_PAGE_FAULT = 13
+CAUSE_STORE_PAGE_FAULT = 15
 
 IRQ_CODE_S_SOFTWARE = 1
 IRQ_CODE_SOFTWARE = 3
@@ -919,9 +946,21 @@ def csr_mstatus_read(
     sie: bool = False,
     spie: bool = False,
     spp: int = 0,
+    mprv: bool = False,
+    sum_bit: bool = False,
+    mxr: bool = False,
+    tvm: bool = False,
+    tw: bool = False,
+    tsr: bool = False,
 ) -> int:
     return (
         MSTATUS_XL_FIXED
+        | (MSTATUS_TSR_BIT if tsr else 0)
+        | (MSTATUS_TW_BIT if tw else 0)
+        | (MSTATUS_TVM_BIT if tvm else 0)
+        | (MSTATUS_MXR_BIT if mxr else 0)
+        | (MSTATUS_SUM_BIT if sum_bit else 0)
+        | (MSTATUS_MPRV_BIT if mprv else 0)
         | (mpp << 11)
         | (MSTATUS_SPP_BIT if spp else 0)
         | (MSTATUS_MPIE_BIT if mpie else 0)
@@ -931,13 +970,29 @@ def csr_mstatus_read(
     )
 
 
-def csr_sstatus_read(sie: bool, spie: bool, spp: int) -> int:
+def csr_sstatus_read(
+    sie: bool,
+    spie: bool,
+    spp: int,
+    *,
+    sum_bit: bool = False,
+    mxr: bool = False,
+) -> int:
     return (
         SSTATUS_UXL_FIXED
+        | (MSTATUS_MXR_BIT if mxr else 0)
+        | (MSTATUS_SUM_BIT if sum_bit else 0)
         | (MSTATUS_SPP_BIT if spp else 0)
         | (MSTATUS_SPIE_BIT if spie else 0)
         | (MSTATUS_SIE_BIT if sie else 0)
     )
+
+
+def csr_satp_warl(old: int, value: int) -> int:
+    mode = (value >> 60) & 0xF
+    if mode in (SATP_MODE_BARE, SATP_MODE_SV39):
+        return value & SATP_WARL_MASK
+    return old
 
 
 def csr_mstatus_mpp_warl(value: int) -> int:
@@ -1208,7 +1263,14 @@ class MachineCsrModel:
         self._sie_enabled = False
         self._spie = False
         self._spp = 0
+        self._mprv = False
+        self._sum = False
+        self._mxr = False
+        self._tvm = False
+        self._tw = False
+        self._tsr = False
         self.privilege = PRV_M
+        self._satp = 0
         self.mie = 0
         self.mtvec = 0
         self.mscratch = 0
@@ -1246,11 +1308,23 @@ class MachineCsrModel:
             sie=self._sie_enabled,
             spie=self._spie,
             spp=self._spp,
+            mprv=self._mprv,
+            sum_bit=self._sum,
+            mxr=self._mxr,
+            tvm=self._tvm,
+            tw=self._tw,
+            tsr=self._tsr,
         )
 
     @property
     def sstatus(self) -> int:
-        return csr_sstatus_read(self._sie_enabled, self._spie, self._spp)
+        return csr_sstatus_read(
+            self._sie_enabled,
+            self._spie,
+            self._spp,
+            sum_bit=self._sum,
+            mxr=self._mxr,
+        )
 
     @property
     def is_m_mode(self) -> bool:
@@ -1285,7 +1359,7 @@ class MachineCsrModel:
 
     @property
     def satp(self) -> int:
-        return 0
+        return self._satp
 
     @property
     def interrupt_pending(self) -> bool:
@@ -1315,7 +1389,7 @@ class MachineCsrModel:
         code = cause & ~IRQ_CAUSE_BIT
         if is_irq:
             return code in (1, 5, 9) and bool(self.mideleg & (1 << code))
-        return code < 10 and bool(self.medeleg & (1 << code))
+        return (code < 10 or code in (12, 13, 15)) and bool(self.medeleg & (1 << code))
 
     def trap_target(self, cause: int) -> int:
         vec = self.stvec if self.trap_to_s(cause) else self.mtvec
@@ -1343,7 +1417,7 @@ class MachineCsrModel:
         if address == CSR_SIP:
             return self.sip, False
         if address == CSR_SATP:
-            return 0, False
+            return self._satp, False
         if address == CSR_MSTATUS:
             return self.mstatus, False
         if address == CSR_MISA:
@@ -1455,6 +1529,8 @@ class MachineCsrModel:
             return 0, True
         if not self._uro_counter_allowed(address):
             return 0, True
+        if self.privilege == PRV_S and self._tvm and address == CSR_SATP:
+            return 0, True
         old, illegal = self.read_csr(address)
         assert not illegal
         if op in (CSRRW, CSRRWI) and rd == 0:
@@ -1482,6 +1558,7 @@ class MachineCsrModel:
             and self.privilege >= ((address >> 8) & 0x3)
             and not (((address >> 10) & 0x3) == 0x3 and self._write_enabled(op, source_field))
             and self._uro_counter_allowed(address)
+            and not (self.privilege == PRV_S and self._tvm and address == CSR_SATP)
             and self._write_enabled(op, source_field)
         ):
             old, _ = self.read_csr(address)
@@ -1499,10 +1576,18 @@ class MachineCsrModel:
                 self._mpie = bool(new & MSTATUS_MPIE_BIT)
                 self._spp = 1 if (new & MSTATUS_SPP_BIT) else 0
                 self._mpp = csr_mstatus_mpp_warl(new)
+                self._mprv = bool(new & MSTATUS_MPRV_BIT)
+                self._sum = bool(new & MSTATUS_SUM_BIT)
+                self._mxr = bool(new & MSTATUS_MXR_BIT)
+                self._tvm = bool(new & MSTATUS_TVM_BIT)
+                self._tw = bool(new & MSTATUS_TW_BIT)
+                self._tsr = bool(new & MSTATUS_TSR_BIT)
             elif address == CSR_SSTATUS:
                 self._sie_enabled = bool(new & MSTATUS_SIE_BIT)
                 self._spie = bool(new & MSTATUS_SPIE_BIT)
                 self._spp = 1 if (new & MSTATUS_SPP_BIT) else 0
+                self._sum = bool(new & MSTATUS_SUM_BIT)
+                self._mxr = bool(new & MSTATUS_MXR_BIT)
             elif address == CSR_MISA:
                 pass
             elif address == CSR_MEDELEG:
@@ -1557,7 +1642,7 @@ class MachineCsrModel:
                 if self.mideleg & MIE_SSIE:
                     self.ssip = bool(new & MIE_SSIE)
             elif address == CSR_SATP:
-                pass
+                self._satp = csr_satp_warl(self._satp, new)
             elif address == CSR_PMPCFG0:
                 self.pmpcfg0 = pmp_cfg_apply_write(self.pmpcfg0, new)
             elif CSR_PMPADDR0 <= address <= CSR_PMPADDR7:
@@ -1599,8 +1684,10 @@ class MachineCsrModel:
             self.privilege = PRV_M
         elif self._mpp == MSTATUS_MPP_S:
             self.privilege = PRV_S
+            self._mprv = False
         else:
             self.privilege = PRV_U
+            self._mprv = False
         self._mpp = MSTATUS_MPP_U
         self._mie_enabled = old_mpie
         self._mpie = True
@@ -1608,6 +1695,7 @@ class MachineCsrModel:
     def sret(self) -> None:
         old_spie = self._spie
         self.privilege = PRV_S if self._spp else PRV_U
+        self._mprv = False
         self._spp = 0
         self._sie_enabled = old_spie
         self._spie = True

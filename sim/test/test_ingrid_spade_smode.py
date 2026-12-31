@@ -127,6 +127,7 @@ S_DATA = 0x900               # 0x900..0x97F
 M_PROT = 0x980               # 0x980..0x9FF
 
 SFENCE_VMA = 0x12000073
+SFENCE_VMA_BAD_RD = 0x120000F3
 
 OFF, TOR, NA4, NAPOT = 0, 1, 2, 3
 LOAD, STORE = 0x03, 0x23
@@ -229,42 +230,43 @@ def assert_no_bus_at(result: CoreResult, word_addrs: set[int], note: str = "") -
 
 @cocotb.test()
 async def smode_misa_mstatus_sstatus_deleg_and_satp_bare(dut):
-    """Verify misa (RV64IMSU), mstatus/sstatus masking, medeleg/mideleg, satp=Bare, and SFENCE.VMA."""
+    """Verify misa (RV64IMACSU), mstatus/sstatus masking, medeleg/mideleg, satp Sv39/Bare WARL, and SFENCE.VMA."""
     seed: dict[int, int] = {}
     seed_word(seed, 0x200, MASK64)
-    seed_word(seed, 0x208, 0x8000_0000_0000_1234)  # Sv39 attempt
-    seed_word(seed, 0x210, 0x9000_0000_000F_FFFF)  # Sv48 attempt
-    seed_word(seed, 0x218, 0xA000_0000_0000_0001)  # Sv57 attempt
+    seed_word(seed, 0x208, 0x8FFF_F000_0000_1234)  # Sv39 with ASID[59:44]=0xFFFF (RAZ/WI)
+    seed_word(seed, 0x210, 0x9000_0000_000F_FFFF)  # Sv48 unsupported -> ignored
+    seed_word(seed, 0x218, 0xA000_0000_0000_0001)  # Sv57 unsupported -> ignored
     seed_word(seed, 0x220, 0x1122_3344_5566_7788)
 
     prog = mtvec_setup_words(M_HANDLER) + pmp_allow_all_for_non_m() + [
         i_type(0x200, 0, 3, 20, LOAD),    # x20 = MASK64
-        # 1. misa == 0x8000_0000_0014_1100 and writes are legally ignored.
+        # 1. misa == 0x8000_0000_0014_1105 and writes are legally ignored.
         csrrs(1, CSR_MISA, 0),
         csrrw(0, CSR_MISA, 0),
         csrrs(2, CSR_MISA, 0),
-        # 2. medeleg == 0x03FF (bit 11 M-ECALL & page faults 12/13/15 hardwired 0).
+        # 2. medeleg == 0xB3FF (0..9 + page faults 12/13/15; bit 11 M-ECALL hardwired 0).
         csrrw(0, CSR_MEDELEG, 20),
         csrrs(3, CSR_MEDELEG, 0),
         # 3. mideleg == 0x0222 (SSIP/STIP/SEIP only; M bits 3/7/11 hardwired 0).
         csrrw(0, CSR_MIDELEG, 20),
         csrrs(4, CSR_MIDELEG, 0),
-        # 4. mstatus MPP WARL: 2'b10 -> U(0), 2'b01 -> S(1); sstatus restricted view.
+        # 4. mstatus MPP WARL + Sv39/OpenSBI control bits; sstatus restricted view.
         csrrw(0, CSR_MSTATUS, 20),
-        csrrs(5, CSR_MSTATUS, 0),         # SXL|UXL | 0x19AA
-        csrrw(0, CSR_SSTATUS, 0),         # clear S bits only; M bits 0x1888 intact
-        csrrs(6, CSR_MSTATUS, 0),         # SXL|UXL | 0x1888
+        csrrs(5, CSR_MSTATUS, 0),         # SXL|UXL | 0x007E_19AA
+        csrrw(0, CSR_SSTATUS, 0),         # clear S bits (MXR|SUM|SPP|SPIE|SIE) only
+        csrrs(6, CSR_MSTATUS, 0),         # SXL|UXL | 0x0072_1888
         csrrs(7, CSR_SSTATUS, 0),         # UXL only (0x2_0000_0000)
-        # 5. satp Bare-only in M-mode: non-Bare MODE writes ignored, zero translation.
+        # 5. satp in M-mode: Sv39 stores 44-bit PPN with ASID=0; restore Bare=0 before S-mode.
         i_type(0x208, 0, 3, 21, LOAD),
         csrrw(0, CSR_SATP, 21),
-        csrrs(8, CSR_SATP, 0),
-        # Verify physical load still works verbatim after non-Bare satp write.
+        csrrs(8, CSR_SATP, 0),            # 0x8000_0000_0000_1234
+        csrrw(0, CSR_SATP, 0),            # back to Bare for Bare S-mode checks
+        # Verify physical load works verbatim in M-mode.
         i_type(0x220, 0, 3, 9, LOAD),
     ] + enter_smode_words(S_CODE)
 
     s_prog = [
-        # 6. satp Bare-only in S-mode: Sv48/Sv57/MASK64 writes all ignored; reads 0.
+        # 6. satp in S-mode (Bare): Sv48/Sv57 writes ignored; reads 0.
         i_type(0x210, 0, 3, 22, LOAD),
         csrrw(0, CSR_SATP, 22),
         csrrs(10, CSR_SATP, 0),
@@ -272,11 +274,12 @@ async def smode_misa_mstatus_sstatus_deleg_and_satp_bare(dut):
         csrrw(0, CSR_SATP, 23),
         csrrs(11, CSR_SATP, 0),
         i_type(0x220, 0, 3, 12, LOAD),    # physical memory untouched / untranslated
-        # 7. sstatus write in S-mode sets SPP/SPIE/SIE; UXL remains 2.
+        # 7. sstatus write in S-mode sets MXR/SUM/SPP/SPIE/SIE; UXL remains 2.
         csrrw(0, CSR_SSTATUS, 20),
         csrrs(13, CSR_SSTATUS, 0),
-        # 8. SFENCE.VMA in S-mode traps Illegal Instruction (cause 2 -> S_HANDLER since medeleg=0x3FF).
+        # 8. Legal SFENCE.VMA in S-mode (TVM=0) retires cleanly, then illegal rd!=0 traps cause 2.
         SFENCE_VMA,
+        SFENCE_VMA_BAD_RD,
         addi(99, 0, 14),
     ]
     prog = (
@@ -298,22 +301,22 @@ async def smode_misa_mstatus_sstatus_deleg_and_satp_bare(dut):
     result.assert_completed()
     assert result.reg(1) == MISA_VALUE == 0x8000_0000_0014_1105
     assert result.reg(2) == MISA_VALUE
-    assert result.reg(3) == 0x03FF
+    assert result.reg(3) == 0xB3FF
     assert result.reg(4) == 0x0222
-    assert result.reg(5) == (MSTATUS_XL_FIXED | 0x19AA)
-    assert result.reg(6) == (MSTATUS_XL_FIXED | 0x1888)
+    assert result.reg(5) == (MSTATUS_XL_FIXED | 0x007E_19AA)
+    assert result.reg(6) == (MSTATUS_XL_FIXED | 0x0072_1888)
     assert result.reg(7) == SSTATUS_UXL_FIXED
-    assert result.reg(8) == 0
+    assert result.reg(8) == 0x8000_0000_0000_1234
     assert result.reg(9) == 0x1122_3344_5566_7788
     assert result.reg(10) == 0
     assert result.reg(11) == 0
     assert result.reg(12) == 0x1122_3344_5566_7788
-    assert result.reg(13) == (SSTATUS_UXL_FIXED | 0x122)
-    assert result.reg(14) == 0, "SFENCE.VMA in S-mode must trap before next instruction"
+    assert result.reg(13) == (SSTATUS_UXL_FIXED | 0x000C_0122)
+    assert result.reg(14) == 0, "illegal SFENCE.VMA (rd!=0) in S-mode must trap before next instruction"
     slog = read_s_log(result)
     assert slog["hit"] == 1
     assert slog["scause"] == CAUSE_ILLEGAL
-    assert slog["stval"] == SFENCE_VMA
+    assert slog["stval"] == SFENCE_VMA_BAD_RD
     assert (slog["sstatus"] & MSTATUS_SPP_BIT) != 0, "trap from S-mode sets SPP=1"
     assert read_trap_log(result, M_LOG)["handler_pc"] == 0
 
@@ -495,12 +498,12 @@ async def smode_exception_delegation_and_m_mode_no_delegation(dut):
     assert (mlog["mstatus"] >> 11) & 3 == MSTATUS_MPP_S
     assert read_s_log(res_s)["hit"] == 0
 
-    # 3. Traps raised in M-mode NEVER delegate even when medeleg == 0x03FF!
+    # 3. Traps raised in M-mode NEVER delegate even when medeleg == 0xB3FF!
     m_never_deleg = (
         mtvec_setup_words(M_HANDLER)
-        + csr_write(CSR_MEDELEG, 0x03FF)
+        + csr_write(CSR_MEDELEG, 0xB3FF)
         + csr_write(CSR_STVEC, S_HANDLER)
-        + [SFENCE_VMA]            # cause 2 in M-mode, medeleg[2]==1 -> MUST stay in M!
+        + [SFENCE_VMA_BAD_RD]     # cause 2 in M-mode, medeleg[2]==1 -> MUST stay in M!
     )
     res_m = await run_core(
         dut,
@@ -513,7 +516,7 @@ async def smode_exception_delegation_and_m_mode_no_delegation(dut):
     res_m.assert_completed()
     mlog = read_trap_log(res_m, M_LOG)
     assert mlog["mcause"] == CAUSE_ILLEGAL
-    assert mlog["mtval"] == SFENCE_VMA
+    assert mlog["mtval"] == SFENCE_VMA_BAD_RD
     assert (mlog["mstatus"] >> 11) & 3 == MSTATUS_MPP_M
     assert read_s_log(res_m)["hit"] == 0, "M-mode trap must NEVER delegate to S-mode"
 
