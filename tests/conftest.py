@@ -108,6 +108,7 @@ def fake_repo(tmp_path: Path) -> Path:
         "test_spade_mmu",
         "test_ingrid_uart_irq",
         "test_spade_clint",
+        "test_spade_plic",
         "test_ingrid_clint_irq",
         "test_ingrid_kernel_boot",
         "test_ingrid_uart_rx_probe",
@@ -213,6 +214,7 @@ def fake_repo(tmp_path: Path) -> Path:
         "platform/ghrd/ip/ingrid_mailbox/ingrid_mailbox.sv",
         "platform/ghrd/ip/ingrid_uart/ingrid_uart_wrapper.sv",
         "platform/ghrd/ip/ingrid_clint/ingrid_clint_wrapper.sv",
+        "platform/ghrd/ip/ingrid_plic/ingrid_plic_wrapper.sv",
         "sim/verilator/ingrid_fabric_sim_top.sv",
         "sim/verilator/ingrid_fabric_sim.cpp",
         "sim/verilator/sim_protocol.hpp",
@@ -239,7 +241,7 @@ def fake_repo(tmp_path: Path) -> Path:
     for name in (
         "main", "alu", "avalon_mm", "bitmanip", "cache_l1_v0", "clint", "common",
         "csr", "decode", "decompress", "divider", "memory_unit", "mmu", "multiplier",
-        "pmp", "regfile", "timer", "uart", "util",
+        "plic", "pmp", "regfile", "timer", "uart", "util",
     ):
         _touch(root / "src" / f"{name}.spade", "// fixture\n")
     _touch(root / "pyproject.toml", '[project]\nname = "ingrid-soc"\n')

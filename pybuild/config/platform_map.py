@@ -71,6 +71,15 @@ class ClintBitfield:
 
 
 @dataclass(frozen=True)
+class PlicRegister:
+    """One 32-bit PLIC register, addressed by its 4-byte aligned offset."""
+
+    name: str
+    offset: int
+    access: str = "rw"
+
+
+@dataclass(frozen=True)
 class CacheCtrlRegister:
     """One 64-bit ingrid_cache_ctrl register, addressed by its 8-byte aligned offset."""
 
@@ -240,6 +249,24 @@ class PlatformMapConfig:
     #: Verified Cyclone V HPS f2h_irq0 assignment for ingrid_mailbox.irq_hps.
     mailbox_hps_f2h_irq0_slot: int = 3
     mailbox_hps_irq_trigger: int = 4  # IRQ_TYPE_LEVEL_HIGH
+    #: Standard RISC-V / SiFive PLIC (`sifive,plic-1.0.0` / `riscv,plic0`).
+    plic_core_base: int = 0x0C00_0000
+    plic_core_span: int = 0x0040_0000
+    plic_num_sources: int = 4
+    plic_num_contexts: int = 2
+    plic_max_priority: int = 7
+    plic_irq_mailbox: int = 1
+    plic_irq_uart: int = 2
+    plic_regs: tuple[PlicRegister, ...] = (
+        PlicRegister("PRIORITY_BASE", 0x00_0000, "rw"),
+        PlicRegister("PENDING", 0x00_1000, "ro"),
+        PlicRegister("ENABLE_M", 0x00_2000, "rw"),
+        PlicRegister("ENABLE_S", 0x00_2080, "rw"),
+        PlicRegister("THRESHOLD_M", 0x20_0000, "rw"),
+        PlicRegister("CLAIM_M", 0x20_0004, "rw"),
+        PlicRegister("THRESHOLD_S", 0x20_1000, "rw"),
+        PlicRegister("CLAIM_S", 0x20_1004, "rw"),
+    )
     #: HPS-facing ingrid_bringup register block (core release + warm restart).
     bringup_hps_page: int = 0x7000
     bringup_hps_span: int = 0x40
@@ -442,6 +469,10 @@ class PlatformMapConfig:
         return self.clint_core_base + self.clint_core_span
 
     @property
+    def plic_end(self) -> int:
+        return self.plic_core_base + self.plic_core_span
+
+    @property
     def cache_ctrl_end(self) -> int:
         return self.cache_ctrl_core_base + self.cache_ctrl_core_span
 
@@ -509,6 +540,11 @@ class PlatformMapConfig:
         return self.cache_ctrl_core_base + self.cache_ctrl_register("ID").offset
 
     @property
+    def barrier_addr_plic(self) -> int:
+        """32-bit core address used as the PLIC write-commit barrier read."""
+        return self.plic_core_base + self.plic_register("PENDING").offset
+
+    @property
     def mailbox_caps(self) -> int:
         """CAPS read value: version plus the implemented feature bits."""
         return (
@@ -535,6 +571,12 @@ class PlatformMapConfig:
 
     def clint_register(self, name: str) -> ClintRegister:
         for register in self.clint_regs:
+            if register.name == name:
+                return register
+        raise KeyError(name)
+
+    def plic_register(self, name: str) -> PlicRegister:
+        for register in self.plic_regs:
             if register.name == name:
                 return register
         raise KeyError(name)
@@ -673,6 +715,13 @@ def validate_platform_map(cfg: PlatformMapConfig) -> None:
     if cfg.cache_ctrl_core_base < 0 or cfg.cache_ctrl_end > u32_limit:
         raise ValueError("cache_ctrl core view must fit in 32-bit physical space")
 
+    if not _is_power_of_two(cfg.plic_core_span):
+        raise ValueError("PLIC core span must be a positive power of two")
+    if not _aligned(cfg.plic_core_base, cfg.plic_core_span):
+        raise ValueError("PLIC core base must be naturally aligned to PLIC span (NAPOT)")
+    if cfg.plic_core_base < 0 or cfg.plic_end > u32_limit:
+        raise ValueError("PLIC core view must fit in 32-bit physical space")
+
     core_windows = (
         ("BRAM", bram.base, bram.size),
         ("DDR", ddr_core.base, ddr_core.size),
@@ -680,6 +729,7 @@ def validate_platform_map(cfg: PlatformMapConfig) -> None:
         ("UART", cfg.uart_core_base, cfg.uart_core_span),
         ("CLINT", cfg.clint_core_base, cfg.clint_core_span),
         ("cache_ctrl", cfg.cache_ctrl_core_base, cfg.cache_ctrl_core_span),
+        ("PLIC", cfg.plic_core_base, cfg.plic_core_span),
     )
     for idx, (name_a, base_a, span_a) in enumerate(core_windows):
         for name_b, base_b, span_b in core_windows[idx + 1:]:
@@ -968,6 +1018,39 @@ def validate_platform_map(cfg: PlatformMapConfig) -> None:
         seen_enum_names.add(name_key)
         seen_enum_values.add(val_key)
 
+    # --- PLIC registers & interrupt source assignments -------------------
+    if not 2 <= cfg.plic_num_sources <= 31:
+        raise ValueError("PLIC num_sources must be in 2..31")
+    if cfg.plic_num_contexts < 2:
+        raise ValueError("PLIC num_contexts must be at least 2 (M-mode and S-mode)")
+    if not 1 <= cfg.plic_max_priority <= 7:
+        raise ValueError("PLIC max_priority must be in 1..7 (3-bit priority)")
+    if not 1 <= cfg.plic_irq_mailbox <= cfg.plic_num_sources:
+        raise ValueError("PLIC mailbox IRQ source ID out of range 1..plic_num_sources")
+    if not 1 <= cfg.plic_irq_uart <= cfg.plic_num_sources:
+        raise ValueError("PLIC UART IRQ source ID out of range 1..plic_num_sources")
+    if cfg.plic_irq_mailbox == cfg.plic_irq_uart:
+        raise ValueError("PLIC mailbox and UART IRQ source IDs must be distinct")
+
+    plic_reg_names = [register.name for register in cfg.plic_regs]
+    plic_reg_offsets = [register.offset for register in cfg.plic_regs]
+    if len(set(plic_reg_names)) != len(plic_reg_names):
+        raise ValueError("PLIC register names must be unique")
+    if len(set(plic_reg_offsets)) != len(plic_reg_offsets):
+        raise ValueError("PLIC register offsets must be unique")
+    if not cfg.plic_regs:
+        raise ValueError("PLIC register map must be non-empty")
+    for register in cfg.plic_regs:
+        if not _aligned(register.offset, 4):
+            raise ValueError(f"PLIC register {register.name} must be 4-byte aligned")
+        if register.offset + 4 > cfg.plic_core_span:
+            raise ValueError(f"PLIC register {register.name} exceeds the core span")
+        if register.access not in {"ro", "rw", "wo"}:
+            raise ValueError(
+                f"PLIC register {register.name} has unsupported access {register.access!r}"
+            )
+    plic_reg_by_name = {register.name: register for register in cfg.plic_regs}
+
     # --- Barrier target existence checks ---------------------------------
     for reg_name in ("ID",):
         if reg_name not in names:
@@ -978,6 +1061,8 @@ def validate_platform_map(cfg: PlatformMapConfig) -> None:
         raise ValueError("CLINT register map must define MSIP for barrier reads")
     if "ID" not in cache_reg_by_name:
         raise ValueError("cache_ctrl register map must define ID for barrier reads")
+    if "PENDING" not in plic_reg_by_name:
+        raise ValueError("PLIC register map must define PENDING for barrier reads")
 
     # --- Protocol identities & reason codes ------------------------------
     if not 1 <= cfg.mailbox_version <= 0xFFFF:
