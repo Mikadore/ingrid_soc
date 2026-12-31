@@ -33,7 +33,7 @@ pub fn fnv1a_64(bytes: &[u8]) -> u64 {
 /// Validates a `(buf_offset, len)` pair against `M2S_USB_TX_BUF_SIZE` (896 B)
 /// using overflow-safe arithmetic (`1 <= len <= 896 && buf_offset <= 896 - len`).
 pub fn validate_usb_tx_bounds(buf_offset: u64, len: u64) -> bool {
-    len >= 1 && len <= platform::M2S_USB_TX_BUF_SIZE && buf_offset <= platform::M2S_USB_TX_BUF_SIZE - len
+    (1..=platform::M2S_USB_TX_BUF_SIZE).contains(&len) && buf_offset <= platform::M2S_USB_TX_BUF_SIZE - len
 }
 
 /// Human-readable name for a typed `m2s_events` event ID.

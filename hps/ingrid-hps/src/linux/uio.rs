@@ -423,10 +423,10 @@ impl UioIrq {
                 if let Some(count) = self.read_count()? {
                     return Ok(count);
                 }
-                if let Some(deadline) = deadline {
-                    if Instant::now() >= deadline {
-                        return Err(UioError::IrqTimeout);
-                    }
+                if let Some(deadline) = deadline
+                    && Instant::now() >= deadline
+                {
+                    return Err(UioError::IrqTimeout);
                 }
                 continue;
             }
@@ -444,10 +444,10 @@ impl UioIrq {
                 return Err(UioError::IrqPollEvent { revents });
             }
             // Spurious wakeup without a relevant event: re-check the deadline.
-            if let Some(deadline) = deadline {
-                if Instant::now() >= deadline {
-                    return Err(UioError::IrqTimeout);
-                }
+            if let Some(deadline) = deadline
+                && Instant::now() >= deadline
+            {
+                return Err(UioError::IrqTimeout);
             }
         }
     }

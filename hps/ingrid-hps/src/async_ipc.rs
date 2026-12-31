@@ -691,20 +691,20 @@ async fn wait_for_wake<W: AsyncIrqWaiter>(
         if let std::task::Poll::Ready(command) = command_fut.as_mut().poll(cx) {
             return std::task::Poll::Ready(Wake::Command(command));
         }
-        if let Some(future) = irq_fut.as_mut() {
-            if let std::task::Poll::Ready(result) = future.as_mut().poll(cx) {
-                return std::task::Poll::Ready(Wake::Irq(result));
-            }
+        if let Some(future) = irq_fut.as_mut()
+            && let std::task::Poll::Ready(result) = future.as_mut().poll(cx)
+        {
+            return std::task::Poll::Ready(Wake::Irq(result));
         }
-        if let Some(future) = deadline_fut.as_mut() {
-            if let std::task::Poll::Ready(()) = future.as_mut().poll(cx) {
-                return std::task::Poll::Ready(Wake::Deadline);
-            }
+        if let Some(future) = deadline_fut.as_mut()
+            && let std::task::Poll::Ready(()) = future.as_mut().poll(cx)
+        {
+            return std::task::Poll::Ready(Wake::Deadline);
         }
-        if let Some(future) = poll_fut.as_mut() {
-            if let std::task::Poll::Ready(()) = future.as_mut().poll(cx) {
-                return std::task::Poll::Ready(Wake::PollTick);
-            }
+        if let Some(future) = poll_fut.as_mut()
+            && let std::task::Poll::Ready(()) = future.as_mut().poll(cx)
+        {
+            return std::task::Poll::Ready(Wake::PollTick);
         }
         std::task::Poll::Pending
     })

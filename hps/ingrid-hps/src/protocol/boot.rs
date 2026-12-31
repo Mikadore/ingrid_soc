@@ -66,10 +66,7 @@ impl BootMode {
     /// Encodes `REQ_META[31:8]` flags for `BootMode::OpenSbi` with an optional
     /// non-default 4 KiB-aligned DTB physical address inside DDR3.
     pub fn opensbi_flags_for_dtb(dtb_addr: u64) -> Result<u32, BootError> {
-        if (dtb_addr >> 32) != 0
-            || dtb_addr < platform::PAYLOAD_BASE
-            || dtb_addr >= platform::PAYLOAD_END
-        {
+        if (dtb_addr >> 32) != 0 || !(platform::PAYLOAD_BASE..platform::PAYLOAD_END).contains(&dtb_addr) {
             return Err(BootError::InvalidBootRange {
                 base: dtb_addr,
                 entry: dtb_addr,
@@ -258,7 +255,7 @@ pub fn validate_boot_range(base: u64, entry: u64, img_len: u64) -> Result<(), Bo
             reason: "payload image length must be non-zero",
         });
     }
-    if (base >> 32) != 0 || base < platform::PAYLOAD_BASE || base >= platform::PAYLOAD_END {
+    if (base >> 32) != 0 || !(platform::PAYLOAD_BASE..platform::PAYLOAD_END).contains(&base) {
         return Err(BootError::InvalidBootRange {
             base,
             entry,

@@ -69,7 +69,7 @@ pub fn plan_map(map: &UioMap, page_size: u64) -> Result<MapPlan, UioError> {
     if map.size == 0 {
         return Err(UioError::InvalidMapSize);
     }
-    if map.addr % page_size != 0 {
+    if !map.addr.is_multiple_of(page_size) {
         return Err(UioError::MapAddrUnaligned);
     }
     if map.offset >= page_size {

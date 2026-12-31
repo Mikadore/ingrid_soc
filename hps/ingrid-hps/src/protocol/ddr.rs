@@ -237,8 +237,7 @@ impl Ddr {
     /// a zero-based DDR byte offset (`0 <= offset < DDR_SIZE`).
     pub fn core_to_offset(core_addr: u64, len: u64) -> Result<u64, DdrError> {
         if len == 0
-            || core_addr < platform::DDR_CORE_BASE
-            || core_addr > platform::DDR_CORE_END
+            || !(platform::DDR_CORE_BASE..=platform::DDR_CORE_END).contains(&core_addr)
             || len > platform::DDR_CORE_END - core_addr
         {
             return Err(DdrError::AddressOutOfRange {
@@ -260,8 +259,7 @@ impl Ddr {
     /// into the corresponding core DDR address (`0x8000_0000..0x83FF_FFFF`).
     pub fn hps_phys_to_core(hps_phys: u64, len: u64) -> Result<u64, DdrError> {
         if len == 0
-            || hps_phys < platform::DDR_HPS_PHYS_BASE
-            || hps_phys > platform::DDR_HPS_PHYS_END
+            || !(platform::DDR_HPS_PHYS_BASE..=platform::DDR_HPS_PHYS_END).contains(&hps_phys)
             || len > platform::DDR_HPS_PHYS_END - hps_phys
         {
             return Err(DdrError::AddressOutOfRange {
@@ -279,7 +277,7 @@ impl Ddr {
         if len == 0 {
             return Err(DdrError::ImageEmpty);
         }
-        if base < platform::PAYLOAD_BASE || base > platform::PAYLOAD_END {
+        if !(platform::PAYLOAD_BASE..=platform::PAYLOAD_END).contains(&base) {
             return Err(DdrError::ImageOutOfPayloadRegion);
         }
         let available = platform::PAYLOAD_END - base;

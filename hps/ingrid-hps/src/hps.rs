@@ -1118,6 +1118,7 @@ impl IngridHps {
     /// Statelessly sends a typed `MBOX_CMD_EVENT` doorbell (waits for idle so
     /// independent CLI invocations never trigger `OVERRUN`, and optionally
     /// waits for M-mode monitor acknowledgement).
+    #[allow(clippy::too_many_arguments)]
     pub fn mbox_send_event(
         &self,
         device: &str,
@@ -1153,6 +1154,7 @@ impl IngridHps {
     /// Stages `data` into uncached BRAM `USB_TX_BUF` at `buf_offset` (verified
     /// byte-for-byte), then rings `MBOX_CMD_EVENT(M2S_EVENT_USB_TX_DATA)` and
     /// waits for M-mode monitor acknowledgement.
+    #[allow(clippy::too_many_arguments)]
     pub fn mbox_send_usb_tx_data(
         &self,
         mbox_device: &str,
@@ -1292,10 +1294,11 @@ impl IngridHps {
                     let Some(evt) = ipc.next_event().await else {
                         return Err(IpcError::DriverStopped);
                     };
-                    if let Some(done) = evt.usb_tx_done() {
-                        if done.mbox_seq == receipt.mbox_seq && done.transfer_cookie == cookie {
-                            return Ok(done);
-                        }
+                    if let Some(done) = evt.usb_tx_done()
+                        && done.mbox_seq == receipt.mbox_seq
+                        && done.transfer_cookie == cookie
+                    {
+                        return Ok(done);
                     }
                 }
             })
@@ -1378,10 +1381,10 @@ impl IngridHps {
                     let Some(evt) = ipc.next_event().await else {
                         return Err(IpcError::DriverStopped);
                     };
-                    if let Some(done) = evt.host_call_done() {
-                        if done.corr_id == corr {
-                            return Ok(done);
-                        }
+                    if let Some(done) = evt.host_call_done()
+                        && done.corr_id == corr
+                    {
+                        return Ok(done);
                     }
                 }
             })
@@ -1404,10 +1407,11 @@ impl IngridHps {
                         let Some(evt) = ipc.next_event().await else {
                             return Err(IpcError::DriverStopped);
                         };
-                        if let Some(done) = evt.usb_tx_done() {
-                            if done.mbox_seq == receipt.mbox_seq && done.transfer_cookie == cookie {
-                                return Ok(done);
-                            }
+                        if let Some(done) = evt.usb_tx_done()
+                            && done.mbox_seq == receipt.mbox_seq
+                            && done.transfer_cookie == cookie
+                        {
+                            return Ok(done);
                         }
                     }
                 })

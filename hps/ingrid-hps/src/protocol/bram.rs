@@ -143,7 +143,7 @@ impl Bram {
     }
 
     fn bram_offset(address: u64) -> Result<usize, AccessError> {
-        if address < platform::BRAM_BASE || address > platform::BRAM_END {
+        if address >= platform::BRAM_END {
             return Err(AccessError::AccessOutOfBounds);
         }
         usize::try_from(address - platform::BRAM_BASE)
