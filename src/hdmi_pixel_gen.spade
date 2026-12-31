@@ -1,38 +1,37 @@
 // ===========================================================================
-// USER CHARACTER-RENDERING HOOK (`ingrid_hdmi_pixel_gen`)
+// CHARACTER-RENDERING PIXEL GENERATOR (`ingrid_hdmi_pixel_gen`)
 // ===========================================================================
 // Pixel-domain (74.25 MHz, 1280x720 @ 60 Hz) renderer hooked between:
 //   - `ingrid_hdmi_timing` (CEA-861 720p60 timing: x, y, de, hs, vs)
-//   - Port B of the 32 KiB dual-clock Cell Framebuffer RAM (8192+ -> 16384 x 16b)
+//   - Port B of the 32 KiB dual-clock Cell Framebuffer RAM (16384 x 16b)
 //     addressed by `cell_addr[13:0] = { ring_row[5:0], col[7:0] }` with
 //     1-cycle synchronous read latency returning `cell_rdata[15:0]`:
-//       [7:0]   CHAR (ASCII / CP437 glyph code)
+//       [7:0]   CHAR (ASCII glyph code; printable 0x20..0x7E rendered)
 //       [11:8]  FG   (foreground palette index 0..15)
 //       [15:12] BG   (background palette index 0..15)
 //   - The 16-color palette mux in `ingrid_hdmi_wrapper` (`pal_idx -> pal_rgb`)
 //
-// CURRENT BEHAVIOR (placeholder until you implement character/font graphics):
+// MODES:
 //   1. `test_pattern == true` (power-on default out of FPGA reset):
-//      Outputs a crisp 1280x720 test pattern so you can verify HDMI-to-VGA
-//      monitor lock, overscan, color bit order, and 60 Hz refresh immediately:
+//      Outputs a crisp 1280x720 test pattern so you can verify HDMI /
+//      HDMI-to-VGA monitor lock, overscan, color bit order, and 60 Hz refresh:
 //        - 2 px white frame border around exact 1280x720 active edges
 //        - y =   0..543 : 8 vertical 160 px SMPTE/RGB color bars
 //        - y = 544..559 : 8x16 cell-pitch checker strip (160 cells wide)
 //        - y = 560..719 : R, G, B, Grayscale 0..255 ramps + 60 Hz moving tick
 //   2. `test_pattern == false`:
 //      Reads the 32 KiB dual-clock Cell RAM (`160 x 45` grid of 8x16 cells)
-//      and renders each cell as a placeholder solid block (BG outer 1 px frame,
-//      FG inner fill when CHAR != 0, pure BG when CHAR == 0, inverted on cursor)
-//      to prove end-to-end core -> Cell RAM -> CDC -> HDMI plumbing before you
-//      drop in your Font ROM and glyph bitmap renderer!
+//      and renders printable ASCII (`0x20..0x7E`) using the hardcoded 8x8
+//      bitmap font in `src/hdmi_font.spade` vertically doubled 2x (`glyph_y >> 1`)
+//      with VGA FG/BG palette lookup, blink attribute, and hardware cursor.
 //
-// HOW TO PLUG IN YOUR CHARACTER RENDERER:
-//   - Keep the entity port list identical (or add a font ROM inside this file).
-//   - Stage 0 already computes `cell_addr` from `(x, y, scroll_row)`.
-//   - Stage 1 receives `cell_rdata` (1 cycle after `cell_addr`).
-//   - If your font ROM adds 1 cycle of synchronous M10K read latency, add one
-//     more pipeline register stage for `(de, hs, vs, fg, bg, glyph_x, cursor_hit)`
-//     so `vid_de`, `vid_hs`, and `vid_vs` stay cycle-aligned with `vid_r/g/b`.
+// CUSTOMIZING LATER:
+//   - Keep the entity port list identical so `ingrid_hdmi_wrapper.sv` and
+//     `soc_system.qsys` require zero edits.
+//   - Replace `font_pixel_8x8` in `src/hdmi_font.spade` (or swap in a native
+//     8x16 synchronous M10K Font ROM + 1 extra pipeline stage) to upgrade glyphs.
+
+use ingrid_spade::hdmi_font::font_pixel_8x8;
 
 fn test_pattern_rgb(x: uint<11>, y: uint<10>, frame_cnt_lo: uint<8>) -> uint<24> {
     // 2 px bright white outer border to check monitor overscan / centering.
@@ -170,13 +169,12 @@ entity ingrid_hdmi_pixel_gen(
     let bg_raw_s1: uint<4> = trunc((cell_rdata >> 12u16) & 0x000Fu16);
     let bg_s1: uint<4> = if blink_en { bg_raw_s1 & 0x07u4 } else { bg_raw_s1 };
 
-    // TODO(user): Replace this placeholder block selector with your Font ROM
-    //             lookup (`glyph_bits[7 - glyph_x]`) and character renderer!
-    let in_inner_box = (glyph_x_s1 >= 1u3) && (glyph_x_s1 <= 6u3)
-                    && (glyph_y_s1 >= 1u4) && (glyph_y_s1 <= 14u4);
+    // Hardcoded 8x8 ASCII font vertically doubled 2x (`glyph_y_s1 >> 1`) into 8x16 cells.
+    let font_y_s1: uint<3> = trunc(glyph_y_s1 >> 1u4);
+    let glyph_px_s1 = font_pixel_8x8(ch_s1, glyph_x_s1, font_y_s1);
     let blink_phase = (frame_cnt_lo & 0x20u8) != 0u8;
     let char_blink_hide = blink_en && ((bg_raw_s1 & 0x08u4) != 0u4) && blink_phase;
-    let placeholder_fg = (ch_s1 != 0u8) && (ch_s1 != 0x20u8) && in_inner_box && !char_blink_hide;
+    let fg_pixel_s1 = glyph_px_s1 && !char_blink_hide;
 
     let cursor_visible = cursor_en && (!cursor_blink || !blink_phase);
     let cursor_hit = cursor_visible
@@ -185,7 +183,7 @@ entity ingrid_hdmi_pixel_gen(
         && (glyph_y_s1 >= cursor_start)
         && (glyph_y_s1 <= cursor_end);
 
-    let use_fg_s1 = placeholder_fg ^^ cursor_hit;
+    let use_fg_s1 = fg_pixel_s1 ^^ cursor_hit;
     let sel_pal_idx_s1: uint<4> = if use_fg_s1 { fg_s1 } else { bg_s1 };
 
     // Select final pixel color (Stage 1 -> registered into Stage 2 outputs).

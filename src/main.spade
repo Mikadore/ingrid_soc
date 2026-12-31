@@ -37,6 +37,7 @@ mod decode;
 mod decompress;
 mod divider;
 mod hdmi_ctrl;
+mod hdmi_font;
 mod hdmi_pixel_gen;
 mod hdmi_timing;
 mod memory_unit;

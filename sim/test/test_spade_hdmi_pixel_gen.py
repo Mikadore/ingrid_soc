@@ -1,4 +1,4 @@
-"""Cocotb contract tests for ``ingrid_hdmi_pixel_gen`` (test pattern + cell hook)."""
+"""Cocotb contract tests for ``ingrid_hdmi_pixel_gen`` (test pattern + 8x16 font)."""
 
 from __future__ import annotations
 
@@ -89,8 +89,34 @@ async def test_color_bars_border_and_ramps(dut) -> None:
     assert await _sample_pixel(dut, 80, 100, de=0) == 0x000000
 
 
+async def _sample_cell_pixel(
+    dut,
+    col: int,
+    row: int,
+    gx: int,
+    gy: int,
+    cell_word: int,
+) -> tuple[int, int]:
+    """Drive one pixel in cell (col, row) at (gx, gy); return (pal_idx, rgb)."""
+    dut.x.value = col * 8 + gx
+    dut.y.value = row * 16 + gy
+    dut.de.value = 1
+    dut.hs.value = 0
+    dut.vs.value = 0
+    await RisingEdge(dut.clk)
+    dut.cell_rdata.value = cell_word
+    await cocotb.triggers.Timer(1, unit="ns")
+    pal_idx = int(dut.pal_idx.value)
+    dut.pal_rgb.value = VGA_PALETTE[pal_idx]
+    await RisingEdge(dut.clk)
+    await ReadOnly()
+    rgb = (int(dut.vid_r.value) << 16) | (int(dut.vid_g.value) << 8) | int(dut.vid_b.value)
+    await RisingEdge(dut.clk)
+    return pal_idx, rgb
+
+
 @cocotb.test()
-async def test_cell_ram_addressing_and_placeholder_rendering(dut) -> None:
+async def test_cell_ram_addressing_and_font_rendering(dut) -> None:
     cocotb.start_soon(Clock(dut.clk, 13, unit="ns").start())
     await _reset(dut)
     dut.test_pattern.value = 0
@@ -103,34 +129,51 @@ async def test_cell_ram_addressing_and_placeholder_rendering(dut) -> None:
     dut.cursor_end.value = 15
 
     # Check Stage 0 cell address wrap: row=20, scroll=50 -> (20+50)&63 = 6; col=10.
-    dut.x.value = 10 * 8 + 3   # col=10, glyph_x=3 (inside inner box)
-    dut.y.value = 20 * 16 + 5  # row=20, glyph_y=5 (inside inner box, not cursor)
+    dut.x.value = 10 * 8 + 3
+    dut.y.value = 20 * 16 + 8
     dut.de.value = 1
     await ReadOnly()
     assert int(dut.cell_addr.value) == ((6 << 8) | 10)
-
-    # Cell = {BG=1 (Blue), FG=14 (Yellow), CHAR='A' (0x41)} -> inside inner box uses FG=14.
-    await RisingEdge(dut.clk)
-    dut.cell_rdata.value = (1 << 12) | (14 << 8) | ord("A")
-    await cocotb.triggers.Timer(1, unit="ns")
-    assert int(dut.pal_idx.value) == 14
-    dut.pal_rgb.value = VGA_PALETTE[14]
-    await RisingEdge(dut.clk)
-    await ReadOnly()
-    got = (int(dut.vid_r.value) << 16) | (int(dut.vid_g.value) << 8) | int(dut.vid_b.value)
-    assert got == VGA_PALETTE[14]
     await RisingEdge(dut.clk)
 
-    # Cursor underline at glyph_y = 14 inactivates inner box (inverts BG -> FG=14 even for space).
-    dut.x.value = 10 * 8 + 0
-    dut.y.value = 20 * 16 + 14
-    dut.de.value = 1
-    await RisingEdge(dut.clk)
-    dut.cell_rdata.value = (1 << 12) | (14 << 8) | 0x20  # space
-    await cocotb.triggers.Timer(1, unit="ns")
-    assert int(dut.pal_idx.value) == 14
-    dut.pal_rgb.value = VGA_PALETTE[14]
-    await RisingEdge(dut.clk)
-    await ReadOnly()
-    got = (int(dut.vid_r.value) << 16) | (int(dut.vid_g.value) << 8) | int(dut.vid_b.value)
-    assert got == VGA_PALETTE[14]
+    # 'A' = 0x386C_C6C6_FEC6_C600 (BG=1 Blue, FG=14 Yellow):
+    #   font row 0 (gy=0,1): 0x38 (..###...) -> gx=3 is FG, gx=0 is BG
+    #   font row 2 (gy=4,5): 0xC6 (##...##.) -> gx=0 is FG, gx=3 is BG (hollow center)
+    #   font row 4 (gy=8,9): 0xFE (#######.) -> gx=3 is FG (crossbar), gx=7 is BG (spacing)
+    #   font row 7 (gy=14,15): 0x00          -> all BG (clean underline cursor zone)
+    cell_a = (1 << 12) | (14 << 8) | ord("A")
+    samples = [
+        (3, 0, 14),  # apex FG (gy=0)
+        (3, 1, 14),  # apex FG doubled (gy=1)
+        (0, 0, 1),   # top-left BG
+        (0, 5, 14),  # left leg FG
+        (3, 5, 1),   # hollow interior BG
+        (3, 8, 14),  # crossbar FG
+        (7, 8, 1),   # right 1 px spacing column BG
+    ]
+    for gx, gy, exp_idx in samples:
+        idx, rgb = await _sample_cell_pixel(dut, 10, 20, gx, gy, cell_a)
+        assert idx == exp_idx, f"'A' ({gx},{gy}): expected pal {exp_idx}, got {idx}"
+        assert rgb == VGA_PALETTE[exp_idx]
+
+    # Space and non-printable control chars render pure BG outside cursor scanlines.
+    for ch in (0x20, 0x00, 0x1F, 0x7F):
+        cell_blank = (1 << 12) | (14 << 8) | ch
+        idx, rgb = await _sample_cell_pixel(dut, 10, 20, 3, 8, cell_blank)
+        assert idx == 1 and rgb == VGA_PALETTE[1]
+
+    # Cursor underline at gy=14 inverts BG -> FG=14 even on space.
+    cell_sp = (1 << 12) | (14 << 8) | 0x20
+    idx, rgb = await _sample_cell_pixel(dut, 10, 20, 0, 14, cell_sp)
+    assert idx == 14 and rgb == VGA_PALETTE[14]
+
+    # Blink attribute (blink_en=1, BG bit 3 set, frame_cnt_lo=0x20) hides glyph to BG & 7.
+    dut.blink_en.value = 1
+    dut.frame_cnt_lo.value = 0x20
+    cell_blink_a = ((8 | 2) << 12) | (14 << 8) | ord("A")
+    idx, rgb = await _sample_cell_pixel(dut, 10, 20, 3, 8, cell_blink_a)
+    assert idx == 2 and rgb == VGA_PALETTE[2]
+    # During visible phase (frame_cnt_lo=0x00), blinking glyph renders FG=14.
+    dut.frame_cnt_lo.value = 0x00
+    idx, rgb = await _sample_cell_pixel(dut, 10, 20, 3, 8, cell_blink_a)
+    assert idx == 14 and rgb == VGA_PALETTE[14]
