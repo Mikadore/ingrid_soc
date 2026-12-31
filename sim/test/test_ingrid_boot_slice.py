@@ -531,12 +531,15 @@ class BootResponder:
         offset = address - MAILBOX_BASE
         assert offset % 8 == 0, f"mailbox command at unaligned offset {offset:#x}"
         d.avm_waitrequest.value = 1
+        # Align mailbox s0 assertion to FallingEdge(clk50) so every core
+        # command spans strictly one RisingEdge(clk50) at any async clk40/clk50
+        # frequency ratio (e.g. 65 MHz vs 50 MHz).
+        await FallingEdge(d.clk50)
         d.mbox_s0_address.value = offset >> 3
         d.mbox_s0_writedata.value = writedata
         d.mbox_s0_byteenable.value = byteenable
         d.mbox_s0_read.value = bool(is_read)
         d.mbox_s0_write.value = bool(is_write)
-        await Timer(1, unit="ns")
         await RisingEdge(d.clk50)
         await Timer(1, unit="ns")
         data = int(d.mbox_s0_readdata.value) if is_read else 0
