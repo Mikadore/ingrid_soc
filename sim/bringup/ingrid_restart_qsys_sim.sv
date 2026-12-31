@@ -272,7 +272,7 @@ module ingrid_restart_qsys_sim (
     wire plic_write_gated     = fault_plic_waitreq ? 1'b0 : ic_plic_write;
     wire plic_waitrequest_eff = fault_plic_waitreq ? 1'b1 : plic_waitrequest_raw;
 
-    logic [7:0]  ic_hdmi_ctrl_address;
+    logic [8:0]  ic_hdmi_ctrl_address;
     logic        ic_hdmi_ctrl_write;
     logic        ic_hdmi_ctrl_read;
     logic [63:0] ic_hdmi_ctrl_writedata;
@@ -293,6 +293,15 @@ module ingrid_restart_qsys_sim (
     logic [63:0] hdmi_fb_readdata;
     logic        hdmi_fb_readdatavalid;
     logic        hdmi_fb_waitrequest;
+
+    logic [11:0] ic_hdmi_font_address;
+    logic        ic_hdmi_font_write;
+    logic        ic_hdmi_font_read;
+    logic [63:0] ic_hdmi_font_writedata;
+    logic [7:0]  ic_hdmi_font_byteenable;
+    logic [63:0] hdmi_font_readdata;
+    logic        hdmi_font_readdatavalid;
+    logic        hdmi_font_waitrequest;
 
     logic [4:0]  ic_mbox_s0_address;
     logic        ic_mbox_s0_write;
@@ -400,6 +409,14 @@ module ingrid_restart_qsys_sim (
         .ingrid_spade_core_avm_write                         (ic_avm_write),
         .ingrid_spade_core_avm_writedata                     (wrapper_avm_writedata),
 
+        .hdmi_pll_reconfig_mgmt_avalon_slave_address         (),
+        .hdmi_pll_reconfig_mgmt_avalon_slave_write           (),
+        .hdmi_pll_reconfig_mgmt_avalon_slave_read            (),
+        .hdmi_pll_reconfig_mgmt_avalon_slave_readdata        (32'd1),
+        .hdmi_pll_reconfig_mgmt_avalon_slave_writedata       (),
+        .hdmi_pll_reconfig_mgmt_avalon_slave_byteenable      (),
+        .hdmi_pll_reconfig_mgmt_avalon_slave_waitrequest     (1'b0),
+
         .ingrid_cache_ctrl_s0_address                        (ic_cache_ctrl_address),
         .ingrid_cache_ctrl_s0_write                          (ic_cache_ctrl_write),
         .ingrid_cache_ctrl_s0_read                           (ic_cache_ctrl_read),
@@ -435,6 +452,15 @@ module ingrid_restart_qsys_sim (
         .ingrid_hdmi_s_fb_byteenable                         (ic_hdmi_fb_byteenable),
         .ingrid_hdmi_s_fb_readdatavalid                      (hdmi_fb_readdatavalid),
         .ingrid_hdmi_s_fb_waitrequest                        (hdmi_fb_waitrequest),
+
+        .ingrid_hdmi_s_font_address                          (ic_hdmi_font_address),
+        .ingrid_hdmi_s_font_write                            (ic_hdmi_font_write),
+        .ingrid_hdmi_s_font_read                             (ic_hdmi_font_read),
+        .ingrid_hdmi_s_font_readdata                         (hdmi_font_readdata),
+        .ingrid_hdmi_s_font_writedata                        (ic_hdmi_font_writedata),
+        .ingrid_hdmi_s_font_byteenable                       (ic_hdmi_font_byteenable),
+        .ingrid_hdmi_s_font_readdatavalid                    (hdmi_font_readdatavalid),
+        .ingrid_hdmi_s_font_waitrequest                      (hdmi_font_waitrequest),
 
         .ingrid_mailbox_s0_address                           (ic_mbox_s0_address),
         .ingrid_mailbox_s0_write                             (ic_mbox_s0_write),
@@ -691,6 +717,14 @@ module ingrid_restart_qsys_sim (
         .s_fb_readdata        (hdmi_fb_readdata),
         .s_fb_waitrequest     (hdmi_fb_waitrequest),
         .s_fb_readdatavalid   (hdmi_fb_readdatavalid),
+        .s_font_address       (ic_hdmi_font_address),
+        .s_font_read          (ic_hdmi_font_read),
+        .s_font_write         (ic_hdmi_font_write),
+        .s_font_writedata     (ic_hdmi_font_writedata),
+        .s_font_byteenable    (ic_hdmi_font_byteenable),
+        .s_font_readdata      (hdmi_font_readdata),
+        .s_font_waitrequest   (hdmi_font_waitrequest),
+        .s_font_readdatavalid (hdmi_font_readdatavalid),
         .irq                  (hdmi_irq),
         .hdmi_tx_clk          (),
         .hdmi_tx_d            (),

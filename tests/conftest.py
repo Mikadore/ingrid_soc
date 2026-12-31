@@ -245,6 +245,7 @@ def fake_repo(tmp_path: Path) -> Path:
     # pybuild sources the map/render/C++ edges list as explicit inputs; the
     # fixture mirrors the layout so Ninja can resolve them.
     _touch(root / "pybuild" / "mapgen.py", "# fixture\n")
+    _touch(root / "pybuild" / "hdmi_font.py", "# fixture\n")
     _touch(root / "pybuild" / "cpp_ops.py", "# fixture\n")
     _touch(root / "pybuild" / "config" / "platform_map.py", "# fixture\n")
     _touch(root / "quartus" / "scripts" / "create_project.tcl")

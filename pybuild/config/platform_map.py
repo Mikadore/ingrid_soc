@@ -98,6 +98,137 @@ class HdmiBitfield:
 
 
 @dataclass(frozen=True)
+class HdmiPllRegister:
+    """One 32-bit altera_pll_reconfig register at a 4-byte aligned offset."""
+
+    name: str
+    offset: int
+    access: str = "rw"
+
+
+def encode_cyclonev_pll_counter(div: int, cnt_sel: int = 0) -> int:
+    """Encode an N, M, or C counter register word for Cyclone V ``altera_pll_reconfig``."""
+    if div < 1 or div > 512:
+        raise ValueError(f"Cyclone V PLL counter divider out of range 1..512: {div}")
+    if not 0 <= cnt_sel < 18:
+        raise ValueError(f"Cyclone V PLL counter select out of range 0..17: {cnt_sel}")
+    if div == 1:
+        val = (1 << 16) | (1 << 8) | 1  # bypass=1, hi=1, lo=1
+    else:
+        hi = (div + 1) // 2
+        lo = div // 2
+        odd = div & 1
+        val = (odd << 17) | (hi << 8) | lo
+    return val | (cnt_sel << 18)
+
+
+@dataclass(frozen=True)
+class HdmiModePreset:
+    """One standard HDMI output mode preset paired with Cyclone V Fractional-N PLL settings."""
+
+    preset_id: int
+    name: str
+    pixel_clock_hz: int
+    h_active: int
+    h_fp: int
+    h_sync: int
+    h_bp: int
+    v_active: int
+    v_fp: int
+    v_sync: int
+    v_bp: int
+    hsync_neg: bool
+    vsync_neg: bool
+    aspect_16_9: bool
+    avi_vic: int
+    pll_n_div: int
+    pll_m_div: int
+    pll_c_div: int
+    pll_dsm_k: int
+
+    @property
+    def h_sync_start(self) -> int:
+        return self.h_active + self.h_fp
+
+    @property
+    def h_sync_end(self) -> int:
+        return self.h_sync_start + self.h_sync
+
+    @property
+    def h_total(self) -> int:
+        return self.h_sync_end + self.h_bp
+
+    @property
+    def v_sync_start(self) -> int:
+        return self.v_active + self.v_fp
+
+    @property
+    def v_sync_end(self) -> int:
+        return self.v_sync_start + self.v_sync
+
+    @property
+    def v_total(self) -> int:
+        return self.v_sync_end + self.v_bp
+
+    @property
+    def cols(self) -> int:
+        return min(self.h_active // 8, 256)
+
+    @property
+    def rows(self) -> int:
+        return min(self.v_active // 16, 64)
+
+    @property
+    def timing_h_word(self) -> int:
+        return (
+            (self.h_active & 0xFFF)
+            | ((self.h_sync_start & 0xFFF) << 16)
+            | ((self.h_sync_end & 0xFFF) << 32)
+            | ((self.h_total & 0xFFF) << 48)
+        )
+
+    @property
+    def timing_v_word(self) -> int:
+        return (
+            (self.v_active & 0x7FF)
+            | ((self.v_sync_start & 0x7FF) << 16)
+            | ((self.v_sync_end & 0x7FF) << 32)
+            | ((self.v_total & 0x7FF) << 48)
+        )
+
+    @property
+    def mode_config_word(self) -> int:
+        return (
+            (1 if self.hsync_neg else 0)
+            | ((1 if self.vsync_neg else 0) << 1)
+            | ((1 if self.aspect_16_9 else 0) << 2)
+            | ((self.avi_vic & 0x7F) << 8)
+            | ((self.preset_id & 0x7) << 16)
+        )
+
+    @property
+    def pll_n_reg(self) -> int:
+        return encode_cyclonev_pll_counter(self.pll_n_div)
+
+    @property
+    def pll_m_reg(self) -> int:
+        return encode_cyclonev_pll_counter(self.pll_m_div)
+
+    @property
+    def pll_c_reg(self) -> int:
+        return encode_cyclonev_pll_counter(self.pll_c_div, cnt_sel=0)
+
+    def vco_hz(self, ref_hz: int = 50_000_000, vco_div: int = 2) -> float:
+        """Physical Cyclone V VCO frequency (Quartus configures hdmi_pll with pll_vco_div=2)."""
+        return vco_div * (ref_hz / self.pll_n_div) * (self.pll_m_div + self.pll_dsm_k / (1 << 32))
+
+    def actual_pixel_clock_hz(self, ref_hz: int = 50_000_000) -> float:
+        """Output pixel clock frequency (post-vco_div feedback clock divided by C0)."""
+        f_post = (ref_hz / self.pll_n_div) * (self.pll_m_div + self.pll_dsm_k / (1 << 32))
+        return f_post / self.pll_c_div
+
+
+@dataclass(frozen=True)
 class CacheCtrlRegister:
     """One 64-bit ingrid_cache_ctrl register, addressed by its 8-byte aligned offset."""
 
@@ -286,9 +417,15 @@ class PlatformMapConfig:
         PlicRegister("THRESHOLD_S", 0x20_1000, "rw"),
         PlicRegister("CLAIM_S", 0x20_1004, "rw"),
     )
-    #: Avalon-MM HDMI 720p60 framebuffer shell (control CSRs + dual-clock Cell RAM).
+    #: Avalon-MM HDMI variable-mode framebuffer shell (control CSRs + PLL reconfig + dual-clock Font & Cell RAM).
     hdmi_ctrl_core_base: int = 0x20400
-    hdmi_ctrl_core_span: int = 0x100
+    hdmi_ctrl_core_span: int = 0x200
+    hdmi_pll_core_base: int = 0x20600
+    hdmi_pll_core_span: int = 0x100
+    hdmi_font_core_base: int = 0x24000
+    hdmi_font_core_span: int = 0x1000
+    hdmi_font_glyphs: int = 256
+    hdmi_font_height: int = 16
     hdmi_fb_core_base: int = 0x28000
     hdmi_fb_core_span: int = 0x8000
     hdmi_pixel_clock_hz: int = 74_250_000
@@ -318,12 +455,19 @@ class PlatformMapConfig:
         HdmiRegister("FB_NEXT_BASE", 0x70, "ro"),
         HdmiRegister("FB_ACTIVE_BASE", 0x78, "ro"),
         HdmiRegister("PALETTE_BASE", 0x80, "rw"),
+        HdmiRegister("MODE_TIMING_H", 0x100, "rw"),
+        HdmiRegister("MODE_TIMING_V", 0x108, "rw"),
+        HdmiRegister("MODE_CONFIG", 0x110, "rw"),
+        HdmiRegister("MODE_PRESET", 0x118, "rw"),
     )
     hdmi_bitfields: tuple[HdmiBitfield, ...] = (
         HdmiBitfield("CAPS", "HAS_CELL_RAM", 16),
         HdmiBitfield("CAPS", "HAS_DDR_FB", 17),
         HdmiBitfield("CAPS", "HAS_I2C_FSM", 18),
         HdmiBitfield("CAPS", "HAS_PALETTE_RW", 19),
+        HdmiBitfield("CAPS", "HAS_FONT_RAM", 20),
+        HdmiBitfield("CAPS", "HAS_VAR_MODES", 21),
+        HdmiBitfield("CAPS", "HAS_PLL_RECONFIG", 22),
         HdmiBitfield("CTRL", "ENABLE", 0),
         HdmiBitfield("CTRL", "BLANK", 1),
         HdmiBitfield("CTRL", "AUTO_COMMIT", 2),
@@ -347,6 +491,67 @@ class PlatformMapConfig:
         HdmiBitfield("IRQ_CLEAR", "VSYNC", 0),
         HdmiBitfield("IRQ_CLEAR", "COMMIT_DONE", 1),
         HdmiBitfield("IRQ_CLEAR", "HPD_CHANGE", 2),
+        HdmiBitfield("MODE_CONFIG", "HSYNC_NEG", 0),
+        HdmiBitfield("MODE_CONFIG", "VSYNC_NEG", 1),
+        HdmiBitfield("MODE_CONFIG", "ASPECT_16_9", 2),
+    )
+    hdmi_pll_regs: tuple[HdmiPllRegister, ...] = (
+        HdmiPllRegister("MODE", 0x00, "rw"),
+        HdmiPllRegister("STATUS", 0x04, "ro"),
+        HdmiPllRegister("START", 0x08, "wo"),
+        HdmiPllRegister("N_COUNTER", 0x0C, "rw"),
+        HdmiPllRegister("M_COUNTER", 0x10, "rw"),
+        HdmiPllRegister("C_COUNTER", 0x14, "rw"),
+        HdmiPllRegister("DPS", 0x18, "wo"),
+        HdmiPllRegister("DSM_K", 0x1C, "rw"),
+        HdmiPllRegister("BWCTRL", 0x20, "rw"),
+        HdmiPllRegister("CP_CURRENT", 0x24, "rw"),
+        HdmiPllRegister("VCO_DIV", 0x70, "rw"),
+    )
+    hdmi_mode_presets: tuple[HdmiModePreset, ...] = (
+        # All 5 presets match Quartus 25.1std's `soc_system_hdmi_pll.v` physical config:
+        #   Cyclone V Fractional-N PLL, refclk=50 MHz, N=1 (bypass), pll_vco_div=2,
+        #   even C0 (50% duty cycle), VCO in 891..1188 MHz, K/2^32 in 0.063..0.910.
+        # Preset 0 (boot default): CEA-861 VIC 4 1280x720@60 (74.250 MHz, f_post=445.5 MHz, VCO=891.0 MHz, 160x45)
+        HdmiModePreset(
+            0, "720P60", 74_250_000,
+            1280, 110, 40, 220,
+            720, 5, 5, 20,
+            False, False, True, 4,
+            1, 8, 6, 0xE8F5C28F,
+        ),
+        # Preset 1: CEA-861 VIC 1 640x480@59.94 (25.175 MHz, f_post=453.15 MHz, VCO=906.3 MHz, 80x30)
+        HdmiModePreset(
+            1, "480P60", 25_175_000,
+            640, 16, 96, 48,
+            480, 10, 2, 33,
+            True, True, False, 1,
+            1, 9, 18, 0x1020C49C,
+        ),
+        # Preset 2: VESA DMT 800x600@60 (40.000 MHz, f_post=480.0 MHz, VCO=960.0 MHz, 100x37)
+        HdmiModePreset(
+            2, "SVGA60", 40_000_000,
+            800, 40, 128, 88,
+            600, 1, 4, 23,
+            False, False, False, 0,
+            1, 9, 12, 0x9999999A,
+        ),
+        # Preset 3: VESA DMT 1024x768@60 (65.000 MHz, f_post=520.0 MHz, VCO=1040.0 MHz, 128x48)
+        HdmiModePreset(
+            3, "XGA60", 65_000_000,
+            1024, 24, 136, 160,
+            768, 3, 6, 29,
+            True, True, False, 0,
+            1, 10, 8, 0x66666666,
+        ),
+        # Preset 4: CEA-861 VIC 16 1920x1080@60 (148.500 MHz, f_post=594.0 MHz, VCO=1188.0 MHz, 240x64)
+        HdmiModePreset(
+            4, "1080P60", 148_500_000,
+            1920, 88, 44, 148,
+            1080, 4, 5, 36,
+            False, False, True, 16,
+            1, 11, 4, 0xE147AE14,
+        ),
     )
     #: HPS-facing ingrid_bringup register block (core release + warm restart).
     bringup_hps_page: int = 0x7000
@@ -567,6 +772,14 @@ class PlatformMapConfig:
         return self.hdmi_ctrl_core_base + self.hdmi_ctrl_core_span
 
     @property
+    def hdmi_pll_end(self) -> int:
+        return self.hdmi_pll_core_base + self.hdmi_pll_core_span
+
+    @property
+    def hdmi_font_end(self) -> int:
+        return self.hdmi_font_core_base + self.hdmi_font_core_span
+
+    @property
     def hdmi_fb_end(self) -> int:
         return self.hdmi_fb_core_base + self.hdmi_fb_core_span
 
@@ -579,6 +792,9 @@ class PlatformMapConfig:
             | (0 << 17)  # HAS_DDR_FB (reserved for Phase 2)
             | (1 << 18)  # HAS_I2C_FSM
             | (1 << 19)  # HAS_PALETTE_RW
+            | (1 << 20)  # HAS_FONT_RAM
+            | (1 << 21)  # HAS_VAR_MODES
+            | (1 << 22)  # HAS_PLL_RECONFIG
         )
 
     @property
@@ -864,8 +1080,24 @@ def validate_platform_map(cfg: PlatformMapConfig) -> None:
         raise ValueError("HDMI ctrl core view must be 8-byte aligned")
     if not _is_power_of_two(cfg.hdmi_ctrl_core_span):
         raise ValueError("HDMI ctrl core span must be a positive power of two")
+    if not _aligned(cfg.hdmi_ctrl_core_base, cfg.hdmi_ctrl_core_span):
+        raise ValueError("HDMI ctrl core base must be naturally aligned to its span")
     if cfg.hdmi_ctrl_core_base < 0 or cfg.hdmi_ctrl_end > u32_limit:
         raise ValueError("HDMI ctrl core view must fit in 32-bit physical space")
+
+    if not _is_power_of_two(cfg.hdmi_pll_core_span):
+        raise ValueError("HDMI PLL reconfig span must be a positive power of two")
+    if not _aligned(cfg.hdmi_pll_core_base, cfg.hdmi_pll_core_span):
+        raise ValueError("HDMI PLL reconfig base must be naturally aligned to its span")
+    if cfg.hdmi_pll_core_base < 0 or cfg.hdmi_pll_end > u32_limit:
+        raise ValueError("HDMI PLL reconfig view must fit in 32-bit physical space")
+
+    if not _is_power_of_two(cfg.hdmi_font_core_span):
+        raise ValueError("HDMI font RAM span must be a positive power of two")
+    if not _aligned(cfg.hdmi_font_core_base, cfg.hdmi_font_core_span):
+        raise ValueError("HDMI font RAM base must be naturally aligned to its span")
+    if cfg.hdmi_font_core_base < 0 or cfg.hdmi_font_end > u32_limit:
+        raise ValueError("HDMI font RAM view must fit in 32-bit physical space")
 
     if not _is_power_of_two(cfg.hdmi_fb_core_span):
         raise ValueError("HDMI framebuffer span must be a positive power of two")
@@ -883,6 +1115,8 @@ def validate_platform_map(cfg: PlatformMapConfig) -> None:
         ("cache_ctrl", cfg.cache_ctrl_core_base, cfg.cache_ctrl_core_span),
         ("PLIC", cfg.plic_core_base, cfg.plic_core_span),
         ("HDMI_CTRL", cfg.hdmi_ctrl_core_base, cfg.hdmi_ctrl_core_span),
+        ("HDMI_PLL", cfg.hdmi_pll_core_base, cfg.hdmi_pll_core_span),
+        ("HDMI_FONT", cfg.hdmi_font_core_base, cfg.hdmi_font_core_span),
         ("HDMI_FB", cfg.hdmi_fb_core_base, cfg.hdmi_fb_core_span),
     )
     for idx, (name_a, base_a, span_a) in enumerate(core_windows):
@@ -1216,6 +1450,12 @@ def validate_platform_map(cfg: PlatformMapConfig) -> None:
         raise ValueError("HDMI ring rows must be a power of two >= hdmi_rows")
     if cfg.hdmi_row_stride * cfg.hdmi_ring_rows * 2 != cfg.hdmi_fb_core_span:
         raise ValueError("HDMI framebuffer span must equal ring_rows * row_stride * 2 bytes")
+    if cfg.hdmi_font_glyphs <= 0 or not _is_power_of_two(cfg.hdmi_font_glyphs):
+        raise ValueError("HDMI font glyphs must be a positive power of two")
+    if cfg.hdmi_font_height <= 0 or not _is_power_of_two(cfg.hdmi_font_height):
+        raise ValueError("HDMI font height must be a positive power of two")
+    if cfg.hdmi_font_glyphs * cfg.hdmi_font_height != cfg.hdmi_font_core_span:
+        raise ValueError("HDMI font RAM span must equal font_glyphs * font_height bytes")
     hdmi_reg_names = [register.name for register in cfg.hdmi_regs]
     hdmi_reg_offsets = [register.offset for register in cfg.hdmi_regs]
     if len(set(hdmi_reg_names)) != len(hdmi_reg_names):
@@ -1244,6 +1484,43 @@ def validate_platform_map(cfg: PlatformMapConfig) -> None:
         if key in seen_hdmi_bitfields:
             raise ValueError(f"duplicate HDMI bitfield {field.register}.{field.name}")
         seen_hdmi_bitfields.add(key)
+
+    pll_reg_names = [r.name for r in cfg.hdmi_pll_regs]
+    pll_reg_offsets = [r.offset for r in cfg.hdmi_pll_regs]
+    if len(set(pll_reg_names)) != len(pll_reg_names):
+        raise ValueError("HDMI PLL register names must be unique")
+    if len(set(pll_reg_offsets)) != len(pll_reg_offsets):
+        raise ValueError("HDMI PLL register offsets must be unique")
+    for reg in cfg.hdmi_pll_regs:
+        if not _aligned(reg.offset, 4):
+            raise ValueError(f"HDMI PLL register {reg.name} must be 4-byte aligned")
+        if reg.offset + 4 > cfg.hdmi_pll_core_span:
+            raise ValueError(f"HDMI PLL register {reg.name} exceeds HDMI PLL span")
+        if reg.access not in {"ro", "rw", "wo"}:
+            raise ValueError(f"HDMI PLL register {reg.name} has unsupported access {reg.access!r}")
+
+    seen_preset_ids: set[int] = set()
+    seen_preset_names: set[str] = set()
+    for preset in cfg.hdmi_mode_presets:
+        if preset.preset_id in seen_preset_ids:
+            raise ValueError(f"duplicate HDMI mode preset_id {preset.preset_id}")
+        if preset.name in seen_preset_names:
+            raise ValueError(f"duplicate HDMI mode preset name {preset.name}")
+        seen_preset_ids.add(preset.preset_id)
+        seen_preset_names.add(preset.name)
+        if not (0 < preset.h_active < preset.h_sync_start < preset.h_sync_end < preset.h_total <= 4095):
+            raise ValueError(f"HDMI preset {preset.name} has invalid horizontal timing")
+        if not (0 < preset.v_active < preset.v_sync_start < preset.v_sync_end < preset.v_total <= 2047):
+            raise ValueError(f"HDMI preset {preset.name} has invalid vertical timing")
+        if not (0 <= preset.avi_vic <= 127):
+            raise ValueError(f"HDMI preset {preset.name} AVI VIC out of range 0..127")
+        vco = preset.vco_hz(50_000_000)
+        if not (600_000_000.0 <= vco <= 1_300_000_000.0):
+            raise ValueError(f"HDMI preset {preset.name} VCO {vco / 1e6:.3f} MHz outside Cyclone V 600..1300 MHz")
+        actual = preset.actual_pixel_clock_hz(50_000_000)
+        err_ppm = abs(actual - preset.pixel_clock_hz) * 1e6 / preset.pixel_clock_hz
+        if err_ppm > 100.0:
+            raise ValueError(f"HDMI preset {preset.name} PLL error {err_ppm:.2f} ppm exceeds 100 ppm")
 
     # --- Barrier target existence checks ---------------------------------
     for reg_name in ("ID",):

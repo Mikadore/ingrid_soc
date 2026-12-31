@@ -4,15 +4,19 @@
 // Targets the DE10-Nano ADV7513 main register map at 7-bit address 0x39
 // (8-bit write opcode 0x72, read opcode 0x73; PD/AD is tied low on DE10-Nano).
 //
-// Key bring-up choices for DE10-Nano + HDMI-to-VGA monitors:
+// Key bring-up & variable-mode features:
 //   - Runs conservative open-drain I2C (default 50 kHz when quarter_cycles=250
 //     at 50 MHz) for reliable pull-up rise times.
 //   - Writes soft HPD override (`0xD6 = 0xC0`) and powers up (`0x41 = 0x10`)
 //     unconditionally after `boot_wait_cycles` so cheap HDMI-to-VGA dongles
 //     without active HPD pull-up still lock immediately.
-//   - Defaults to DVI mode (`0xAF = 0x04` when `hdmi_mode == false`, ideal for
-//     HDMI-to-VGA adapters) and supports runtime switch to HDMI+AVI mode
-//     (`0xAF = 0x06`, CEA VIC 4 = 720p60) via `reinit_req_tog`.
+//   - Programs mode-dependent ADV7513 registers dynamically on every init /
+//     `reinit_req_tog` pass:
+//       * `0x17`: VSYNC polarity [6], HSYNC polarity [5], aspect ratio [1] (4:3 / 16:9)
+//       * `0x56`: AVI InfoFrame aspect ratio (`0x28` = 16:9, `0x18` = 4:3)
+//       * `0x3C`: AVI InfoFrame VIC (`0x04`=720p60, `0x01`=480p60, `0x10`=1080p60, `0x00`=DMT)
+//       * `0xAF`: DVI (`0x04`) vs HDMI (`0x06`)
+//   - Snapshots mode settings at entry 0 so an in-progress pass stays consistent.
 //   - Polls ADV7513 `0x42` (HPD bit 6) periodically and re-runs the init table
 //     on HPD rising edge, `hdmi_tx_int_n` assertion, or software `reinit_req_tog`.
 
@@ -54,7 +58,22 @@ enum I2cState {
     StopC,
 }
 
-fn adv7513_init_entry(idx: uint<5>, hdmi_mode: bool) -> (uint<8>, uint<8>) {
+fn adv7513_init_entry(
+    idx: uint<5>,
+    hdmi_mode: bool,
+    hsync_neg: bool,
+    vsync_neg: bool,
+    aspect_16_9: bool,
+    avi_vic: uint<7>,
+) -> (uint<8>, uint<8>) {
+    let reg_17_val: uint<8> =
+        (if vsync_neg { 0x40u8 } else { 0u8 })
+        | (if hsync_neg { 0x20u8 } else { 0u8 })
+        | (if aspect_16_9 { 0x02u8 } else { 0u8 });
+    let reg_56_val: uint<8> = if aspect_16_9 { 0x28u8 } else { 0x18u8 };
+    let reg_3c_val: uint<8> = zext(avi_vic);
+    let reg_af_val: uint<8> = if hdmi_mode { 0x06u8 } else { 0x04u8 };
+
     match idx {
         // 0: Soft HPD override (forces ADV7513 active even on passive HDMI-to-VGA dongles)
         0u5  => (0xD6u8, 0xC0u8),
@@ -73,20 +92,20 @@ fn adv7513_init_entry(idx: uint<5>, hdmi_mode: bool) -> (uint<8>, uint<8>) {
         10u5 => (0x15u8, 0x00u8),
         // 11: Output 4:4:4, 8-bit color depth, style 1, rising edge
         11u5 => (0x16u8, 0x30u8),
-        // 12: Aspect ratio 16:9, positive HSYNC/VSYNC, external DE
-        12u5 => (0x17u8, 0x02u8),
+        // 12: Aspect ratio (16:9 / 4:3) + HSYNC/VSYNC polarity + external DE
+        12u5 => (0x17u8, reg_17_val),
         // 13: Disable CSC (RGB in -> RGB out)
         13u5 => (0x18u8, 0x46u8),
         // 14: AVI InfoFrame RGB full-range (used in HDMI mode)
         14u5 => (0x55u8, 0x00u8),
-        // 15: AVI InfoFrame 16:9 picture aspect, same as active
-        15u5 => (0x56u8, 0x28u8),
-        // 16: AVI InfoFrame VIC 4 (1280x720p60)
-        16u5 => (0x3Cu8, 0x04u8),
+        // 15: AVI InfoFrame picture aspect (16:9 = 0x28, 4:3 = 0x18), same as active
+        15u5 => (0x56u8, reg_56_val),
+        // 16: AVI InfoFrame VIC (0x04=720p60, 0x01=480p60, 0x10=1080p60, 0x00=DMT)
+        16u5 => (0x3Cu8, reg_3c_val),
         // 17: Input clock delay = 0 ns (HDMI_TX_CLK already centered via altddio_out)
         17u5 => (0xBAu8, 0x60u8),
         // 18: Operating mode: 0x04 = DVI (default), 0x06 = HDMI (no HDCP)
-        18u5 => (0xAFu8, if hdmi_mode { 0x06u8 } else { 0x04u8 }),
+        18u5 => (0xAFu8, reg_af_val),
         // 19: Clear all pending ADV7513 interrupts
         19u5 => (0x96u8, 0xFFu8),
         // 20: Enable HPD + Monitor Sense interrupts on HDMI_TX_INT
@@ -104,6 +123,10 @@ entity ingrid_adv7513_i2c(
     poll_wait_cycles: uint<24>,
     // Mode & trigger inputs (already synced to clk_0 in wrapper).
     hdmi_mode: bool,
+    hsync_neg: bool,
+    vsync_neg: bool,
+    aspect_16_9: bool,
+    avi_vic: uint<7>,
     reinit_req_tog: bool,
     hdmi_tx_int_n: bool,
     // Open-drain I2C pin interface.
@@ -338,6 +361,18 @@ entity ingrid_adv7513_i2c(
         _ => false,
     };
 
+    // Snapshot mode parameters at entry 0 so the 21-write sequence is coherent.
+    reg(clk) latched_hdmi_mode_r: bool reset(rst: false) =
+        if init_starting_now { hdmi_mode } else { latched_hdmi_mode_r };
+    reg(clk) latched_hsync_neg_r: bool reset(rst: false) =
+        if init_starting_now { hsync_neg } else { latched_hsync_neg_r };
+    reg(clk) latched_vsync_neg_r: bool reset(rst: false) =
+        if init_starting_now { vsync_neg } else { latched_vsync_neg_r };
+    reg(clk) latched_aspect_16_9_r: bool reset(rst: true) =
+        if init_starting_now { aspect_16_9 } else { latched_aspect_16_9_r };
+    reg(clk) latched_avi_vic_r: uint<7> reset(rst: 4u7) =
+        if init_starting_now { avi_vic } else { latched_avi_vic_r };
+
     // Clear `reinit_pending_r` only when a full init pass actually begins at
     // `init_idx == 0`, so a reinit/INT edge arriving mid-pass still triggers a
     // clean fresh pass from entry 0 instead of being dropped.
@@ -394,7 +429,14 @@ entity ingrid_adv7513_i2c(
         },
     };
 
-    let (entry_reg, entry_val) = adv7513_init_entry(init_idx, hdmi_mode);
+    let (entry_reg, entry_val) = adv7513_init_entry(
+        init_idx,
+        if init_starting_now { hdmi_mode } else { latched_hdmi_mode_r },
+        if init_starting_now { hsync_neg } else { latched_hsync_neg_r },
+        if init_starting_now { vsync_neg } else { latched_vsync_neg_r },
+        if init_starting_now { aspect_16_9 } else { latched_aspect_16_9_r },
+        if init_starting_now { avi_vic } else { latched_avi_vic_r },
+    );
 
     let i2c_start = match fsm_state {
         FsmState::InitLoad => true,

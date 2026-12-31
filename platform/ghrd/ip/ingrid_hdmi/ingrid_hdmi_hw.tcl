@@ -7,6 +7,7 @@
 #   - pix_clk / pix_reset   : hdmi_pll (74.25 MHz)
 #   - i2c_clk / i2c_reset   : clk_0 (50 MHz always-on)
 #   - s_ctrl                : 64-bit Avalon-MM CSR slave (256 B at 0x0002_0400)
+#   - s_font                : 64-bit Avalon-MM Font RAM slave (4 KiB at 0x0002_4000)
 #   - s_fb                  : 64-bit Avalon-MM Cell RAM slave (32 KiB at 0x0002_8000)
 #   - irq_sender            : active-high level IRQ to ingrid_plic Source 3
 #   - soft_reset            : synchronous core-domain warm-restart conduit
@@ -60,21 +61,21 @@ proc elaborate {} {
     set_interface_property i2c_reset ENABLED true
     add_interface_port i2c_reset i2c_reset reset Input 1
 
-    # Core-side 64-bit Avalon-MM CSR slave (256-byte span).
+    # Core-side 64-bit Avalon-MM CSR slave (512-byte span: 0x0002_0400..0x0002_05FF).
     add_interface s_ctrl avalon end
     set_interface_property s_ctrl addressUnits SYMBOLS
     set_interface_property s_ctrl associatedClock clk
     set_interface_property s_ctrl associatedReset reset
     set_interface_property s_ctrl bitsPerSymbol 8
     set_interface_property s_ctrl burstOnBurstBoundariesOnly false
-    set_interface_property s_ctrl explicitAddressSpan 256
+    set_interface_property s_ctrl explicitAddressSpan 512
     set_interface_property s_ctrl readLatency 0
     set_interface_property s_ctrl readWaitTime 0
     set_interface_property s_ctrl writeWaitTime 0
     set_interface_property s_ctrl maximumPendingReadTransactions 1
     set_interface_property s_ctrl maximumPendingWriteTransactions 0
     set_interface_property s_ctrl ENABLED true
-    add_interface_port s_ctrl s_ctrl_address address Input 8
+    add_interface_port s_ctrl s_ctrl_address address Input 9
     add_interface_port s_ctrl s_ctrl_read read Input 1
     add_interface_port s_ctrl s_ctrl_write write Input 1
     add_interface_port s_ctrl s_ctrl_writedata writedata Input 64
@@ -106,6 +107,29 @@ proc elaborate {} {
     add_interface_port s_fb s_fb_waitrequest waitrequest Output 1
     add_interface_port s_fb s_fb_readdatavalid readdatavalid Output 1
 
+    # Core-side 64-bit Avalon-MM Video Font RAM slave (4 KiB span).
+    add_interface s_font avalon end
+    set_interface_property s_font addressUnits SYMBOLS
+    set_interface_property s_font associatedClock clk
+    set_interface_property s_font associatedReset reset
+    set_interface_property s_font bitsPerSymbol 8
+    set_interface_property s_font burstOnBurstBoundariesOnly false
+    set_interface_property s_font explicitAddressSpan 4096
+    set_interface_property s_font readLatency 0
+    set_interface_property s_font readWaitTime 0
+    set_interface_property s_font writeWaitTime 0
+    set_interface_property s_font maximumPendingReadTransactions 1
+    set_interface_property s_font maximumPendingWriteTransactions 0
+    set_interface_property s_font ENABLED true
+    add_interface_port s_font s_font_address address Input 12
+    add_interface_port s_font s_font_read read Input 1
+    add_interface_port s_font s_font_write write Input 1
+    add_interface_port s_font s_font_writedata writedata Input 64
+    add_interface_port s_font s_font_byteenable byteenable Input 8
+    add_interface_port s_font s_font_readdata readdata Output 64
+    add_interface_port s_font s_font_waitrequest waitrequest Output 1
+    add_interface_port s_font s_font_readdatavalid readdatavalid Output 1
+
     # Active-high level interrupt sender (core_pll -> ingrid_plic Source 3).
     add_interface irq_sender interrupt end
     set_interface_property irq_sender associatedClock clk
@@ -136,10 +160,12 @@ proc elaborate {} {
 
 add_fileset QUARTUS_SYNTH QUARTUS_SYNTH "" ""
 set_fileset_property QUARTUS_SYNTH TOP_LEVEL ingrid_hdmi_wrapper
+add_fileset_file ingrid_hdmi_font.mif MIF PATH ingrid_hdmi_font.mif
 add_fileset_file ingrid_hdmi_map_pkg.sv SYSTEM_VERILOG PATH ingrid_hdmi_map_pkg.sv
 add_fileset_file ingrid_hdmi_wrapper.sv SYSTEM_VERILOG PATH ingrid_hdmi_wrapper.sv
 
 add_fileset SIM_VERILOG SIM_VERILOG "" ""
 set_fileset_property SIM_VERILOG TOP_LEVEL ingrid_hdmi_wrapper
+add_fileset_file ingrid_hdmi_font.mif MIF PATH ingrid_hdmi_font.mif
 add_fileset_file ingrid_hdmi_map_pkg.sv SYSTEM_VERILOG PATH ingrid_hdmi_map_pkg.sv
 add_fileset_file ingrid_hdmi_wrapper.sv SYSTEM_VERILOG PATH ingrid_hdmi_wrapper.sv

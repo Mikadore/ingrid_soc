@@ -1925,15 +1925,22 @@ fn e2e_hdmi_video_pattern_mmio_cell_ram_and_warm_restart_preservation() {
     const FB_WORD0_INIT: u64 = 0x4D44_3C43_2F42_1E41;
     const FB_WORD0_EXPECTED: u64 = 0x4D44_995A_2F42_7E41;
     const FB_WORD_TOP: u64 = 0xCAFE_BABE_1234_5678;
+    // Default power-on 'A' (0x41) rows 0..7 packed little-endian (`pybuild/hdmi_font.py`).
+    const FONT_A_DEFAULT_LO: u64 = 0xFE_C6_C6_6C_38_10_00_00;
+    const FONT_A_CUSTOM_LO_INIT: u64 = 0x3C_C3_0F_F0_55_AA_81_FF;
+    const FONT_A_CUSTOM_LO_PATCHED: u64 = 0x3C_C3_0F_F0_55_99_81_FF;
+    const FONT_A_OFFSET: i32 = 0x41 * 16;
 
     // Probe 1: inspect power-on HDMI CSR defaults (video pattern generator active),
-    // exercise 32 KiB Cell Framebuffer RAM byte enables (sd/sh/sb), reconfigure
-    // display CSRs + palette + IRQ_ENABLE, commit, and publish RESULT_MAGIC.
+    // exercise 32 KiB Cell Framebuffer RAM and 4 KiB Video Font RAM byte enables
+    // (sd/sh/sb), reconfigure display CSRs + palette + IRQ_ENABLE, commit, and
+    // publish RESULT_MAGIC.
     let mut p1: Vec<u32> = Vec::new();
     rv_li_u64(&mut p1, 10, platform::HDMI_CTRL_BASE); // x10 = 0x20400
     rv_li_u64(&mut p1, 11, platform::HDMI_FB_BASE); // x11 = 0x28000
     rv_li_u64(&mut p1, 12, OUT_BASE); // x12 = 0x4200
     rv_li_u64(&mut p1, 13, platform::RESULT_BASE); // x13 = 0x4040
+    rv_li_u64(&mut p1, 15, platform::HDMI_FONT_BASE); // x15 = 0x24000
 
     // Capture reset CSR state: ID, CAPS, GEOMETRY, CTRL, STATUS, PALETTE[0], PALETTE[15].
     for (idx, reg_off) in [0x00, 0x08, 0x10, 0x18, 0x48, 0x80, 0xF8]
@@ -1960,7 +1967,20 @@ fn e2e_hdmi_video_pattern_mmio_cell_ram_and_warm_restart_preservation() {
     p1.push(rv_ld(5, 14, 0));
     p1.push(rv_store(3, 5, 12, 8 * 8)); // OUT[8] = FB[0x7FF8]
 
-    // Reconfigure HDMI CSRs (clear TEST_PATTERN, set HDMI_MODE, scroll, cursor, border, palette[4], IRQ_ENABLE).
+    // Exercise 4 KiB Video Font RAM: read power-on default 'A', overwrite with custom bitmap
+    // via 64-bit `sd` + partial byte `sb`, and read back.
+    p1.push(rv_ld(5, 15, FONT_A_OFFSET));
+    p1.push(rv_store(3, 5, 12, 9 * 8)); // OUT[9] = default 'A' rows 0..7
+    rv_li_u64(&mut p1, 6, FONT_A_CUSTOM_LO_INIT);
+    p1.push(rv_store(3, 6, 15, FONT_A_OFFSET)); // sd custom 'A' @ 0x24410
+    rv_li_u64(&mut p1, 6, 0x99);
+    p1.push(rv_store(0, 6, 15, FONT_A_OFFSET + 2)); // sb row 2 patch @ 0x24412
+    p1.push(rv_ld(5, 15, FONT_A_OFFSET));
+    p1.push(rv_store(3, 5, 12, 10 * 8)); // OUT[10] = patched custom 'A' rows 0..7
+
+    // Reconfigure HDMI CSRs (clear TEST_PATTERN, set HDMI_MODE, scroll, cursor, border, palette[4], IRQ_ENABLE),
+    // switch output mode to 480p60 (preset 1 -> 80x30 dynamic GEOMETRY), and exercise the
+    // `hdmi_pll_reconfig` Avalon-MM slave (`0x20600`) with 480p60 Fractional-N PLL parameters.
     rv_li_u64(&mut p1, 6, 0x25); // ENABLE=1, AUTO_COMMIT=1, TEST_PATTERN=0, HDMI_MODE=1
     p1.push(rv_store(3, 6, 10, 0x18));
     rv_li_u64(&mut p1, 6, 13);
@@ -1973,8 +1993,39 @@ fn e2e_hdmi_video_pattern_mmio_cell_ram_and_warm_restart_preservation() {
     p1.push(rv_store(3, 6, 10, 0x80 + 4 * 8)); // PALETTE[4]
     rv_li_u64(&mut p1, 6, 0x07);
     p1.push(rv_store(3, 6, 10, 0x58)); // IRQ_ENABLE = all 3 bits
-    rv_li_u64(&mut p1, 6, 0x01);
-    p1.push(rv_store(3, 6, 10, 0x40)); // COMMIT.LATCH
+
+    // Switch to Preset 1 (480p60: 640x480, 80x30, -H/-V, 4:3, VIC 1) and record dynamic GEOMETRY.
+    rv_li_u64(&mut p1, 6, platform::HDMI_MODE_480P60_ID);
+    p1.push(rv_store(3, 6, 10, platform::HDMI_MODE_PRESET as i32));
+    p1.push(rv_ld(5, 10, 0x10));
+    p1.push(rv_store(3, 5, 12, 11 * 8)); // OUT[11] = 480p60 GEOMETRY
+
+    // Exercise `hdmi_pll_reconfig` (`0x20600`) with 32-bit stores/loads (`sw`/`lw`):
+    //   MODE=1 (polling), N, M, C, DSM_K, START=1, then spin until STATUS[0]==1.
+    rv_li_u64(&mut p1, 16, platform::HDMI_PLL_BASE);
+    rv_li_u64(&mut p1, 6, 1);
+    p1.push(rv_store(2, 6, 16, platform::HDMI_PLL_MODE as i32));
+    rv_li_u64(&mut p1, 6, platform::HDMI_MODE_480P60_PLL_N as u64);
+    p1.push(rv_store(2, 6, 16, platform::HDMI_PLL_N_COUNTER as i32));
+    rv_li_u64(&mut p1, 6, platform::HDMI_MODE_480P60_PLL_M as u64);
+    p1.push(rv_store(2, 6, 16, platform::HDMI_PLL_M_COUNTER as i32));
+    rv_li_u64(&mut p1, 6, platform::HDMI_MODE_480P60_PLL_C as u64);
+    p1.push(rv_store(2, 6, 16, platform::HDMI_PLL_C_COUNTER as i32));
+    rv_li_u64(&mut p1, 6, platform::HDMI_MODE_480P60_PLL_K as u64);
+    p1.push(rv_store(2, 6, 16, platform::HDMI_PLL_DSM_K as i32));
+    rv_li_u64(&mut p1, 6, 1);
+    p1.push(rv_store(2, 6, 16, platform::HDMI_PLL_START as i32));
+    // Poll `PLL_STATUS[0] == 1` (behavioral relock completes in 6 cycles).
+    // lwu x5, 0x04(x16); andi x5, x5, 1; beq x5, x0, -8
+    p1.push((0x04u32 << 20) | (16u32 << 15) | (6u32 << 12) | (5u32 << 7) | 0x03); // lwu x5, 4(x16)
+    p1.push((1u32 << 20) | (5u32 << 15) | (7u32 << 12) | (5u32 << 7) | 0x13); // andi x5, x5, 1
+    p1.push(0xFE02_8CE3); // beq x5, x0, -8
+    // Read back programmed PLL_K (`0x1C`) into OUT[12].
+    p1.push((0x1Cu32 << 20) | (16u32 << 15) | (6u32 << 12) | (5u32 << 7) | 0x03); // lwu x5, 0x1c(x16)
+    p1.push(rv_store(3, 5, 12, 12 * 8));
+
+    rv_li_u64(&mut p1, 6, 0x03);
+    p1.push(rv_store(3, 6, 10, 0x40)); // COMMIT.LATCH | COMMIT.I2C_REINIT
 
     // Publish RESULT.counter = 1 and RESULT.magic = INGRIDOK, then park in WFI.
     rv_li_u64(&mut p1, 6, 1);
@@ -2035,6 +2086,18 @@ fn e2e_hdmi_video_pattern_mmio_cell_ram_and_warm_restart_preservation() {
     assert_eq!(bram.mmio.read64(out + 48).unwrap(), 0xFFFFFF);
     assert_eq!(bram.mmio.read64(out + 56).unwrap(), FB_WORD0_EXPECTED);
     assert_eq!(bram.mmio.read64(out + 64).unwrap(), FB_WORD_TOP);
+    assert_eq!(bram.mmio.read64(out + 72).unwrap(), FONT_A_DEFAULT_LO);
+    assert_eq!(bram.mmio.read64(out + 80).unwrap(), FONT_A_CUSTOM_LO_PATCHED);
+    assert_eq!(
+        bram.mmio.read64(out + 88).unwrap(),
+        (64u64 << 48) | (256u64 << 32) | (30u64 << 16) | 80u64,
+        "expected dynamic GEOMETRY = 80x30 after MODE_PRESET=1 (480p60)"
+    );
+    assert_eq!(
+        bram.mmio.read64(out + 96).unwrap(),
+        platform::HDMI_MODE_480P60_PLL_K as u64,
+        "expected hdmi_pll_reconfig DSM_K readback to match 480p60"
+    );
 
     // Warm core restart exercises the 7th low-bus barrier (INGRID_BARRIER_ADDR_HDMI)
     // and hdmi_soft_rst (which must preserve display CSRs + 32 KiB Cell RAM while
@@ -2058,8 +2121,9 @@ fn e2e_hdmi_video_pattern_mmio_cell_ram_and_warm_restart_preservation() {
     rv_li_u64(&mut p2, 12, OUT_BASE + 0x80);
     rv_li_u64(&mut p2, 13, platform::RESULT_BASE);
     rv_li_u64(&mut p2, 14, platform::HDMI_FB_BASE + platform::HDMI_FB_SPAN - 8);
+    rv_li_u64(&mut p2, 15, platform::HDMI_FONT_BASE);
 
-    for (idx, reg_off) in [0x18, 0x20, 0x28, 0x38, 0x80 + 4 * 8, 0x58, 0x60]
+    for (idx, reg_off) in [0x18, 0x20, 0x28, 0x38, 0x80 + 4 * 8, 0x58, 0x60, 0x118]
         .into_iter()
         .enumerate()
     {
@@ -2067,9 +2131,11 @@ fn e2e_hdmi_video_pattern_mmio_cell_ram_and_warm_restart_preservation() {
         p2.push(rv_store(3, 5, 12, (idx * 8) as i32));
     }
     p2.push(rv_ld(5, 11, 0));
-    p2.push(rv_store(3, 5, 12, 7 * 8));
-    p2.push(rv_ld(5, 14, 0));
     p2.push(rv_store(3, 5, 12, 8 * 8));
+    p2.push(rv_ld(5, 14, 0));
+    p2.push(rv_store(3, 5, 12, 9 * 8));
+    p2.push(rv_ld(5, 15, FONT_A_OFFSET));
+    p2.push(rv_store(3, 5, 12, 10 * 8));
 
     rv_li_u64(&mut p2, 6, 2);
     p2.push(rv_store(3, 6, 13, 8));
@@ -2109,8 +2175,10 @@ fn e2e_hdmi_video_pattern_mmio_cell_ram_and_warm_restart_preservation() {
     assert_eq!(bram.mmio.read64(out2 + 32).unwrap(), 0xDEADBE); // PALETTE[4] preserved
     assert_eq!(bram.mmio.read64(out2 + 40).unwrap(), 0); // IRQ_ENABLE cleared on soft_rst
     assert_eq!(bram.mmio.read64(out2 + 48).unwrap(), 0); // IRQ_PENDING cleared on soft_rst
-    assert_eq!(bram.mmio.read64(out2 + 56).unwrap(), FB_WORD0_EXPECTED); // Cell RAM preserved
-    assert_eq!(bram.mmio.read64(out2 + 64).unwrap(), FB_WORD_TOP); // Cell RAM top preserved
+    assert_eq!(bram.mmio.read64(out2 + 56).unwrap(), platform::HDMI_MODE_480P60_ID); // MODE_PRESET preserved
+    assert_eq!(bram.mmio.read64(out2 + 64).unwrap(), FB_WORD0_EXPECTED); // Cell RAM preserved
+    assert_eq!(bram.mmio.read64(out2 + 72).unwrap(), FB_WORD_TOP); // Cell RAM top preserved
+    assert_eq!(bram.mmio.read64(out2 + 80).unwrap(), FONT_A_CUSTOM_LO_PATCHED); // Font RAM preserved
 
     let cache_st = hps.cache_status(cache_ctrl::DEVICE_NAME).unwrap();
     assert!(!cache_st.has_errors(), "unexpected cache_ctrl errors: {cache_st:?}");

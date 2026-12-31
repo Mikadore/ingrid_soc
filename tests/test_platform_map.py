@@ -1332,6 +1332,8 @@ class TestQsysAndIpWiring:
         assert ("ingrid_spade_core.clint_soft_reset", "ingrid_clint.soft_reset") in conduits
         assert ("ingrid_spade_core.hdmi_soft_reset", "ingrid_hdmi.soft_reset") in conduits
         assert ("hdmi_pll.locked", "hdmi_pll_reset_from_locked_signal.locked") in conduits
+        assert ("hdmi_pll_reconfig.reconfig_to_pll", "hdmi_pll.reconfig_to_pll") in conduits
+        assert ("hdmi_pll_reconfig.reconfig_from_pll", "hdmi_pll.reconfig_from_pll") in conduits
 
         # HDMI PLIC IRQ (Source 3 -> QSys irqNumber 2) and Avalon base addresses.
         hdmi_irqs = [
@@ -1356,12 +1358,27 @@ class TestQsysAndIpWiring:
             for c in conns
             if c.attrib.get("kind") == "avalon"
             and c.attrib.get("start") == "ingrid_spade_core.avm"
-            and str(c.attrib.get("end", "")).startswith("ingrid_hdmi.")
+            and (
+                str(c.attrib.get("end", "")).startswith("ingrid_hdmi.")
+                or c.attrib.get("end") == "hdmi_pll_reconfig.mgmt_avalon_slave"
+            )
         }
         assert hdmi_avmm == {
             "ingrid_hdmi.s_ctrl": "0x00020400",
+            "hdmi_pll_reconfig.mgmt_avalon_slave": "0x00020600",
+            "ingrid_hdmi.s_font": "0x00024000",
             "ingrid_hdmi.s_fb": "0x00028000",
         }
+
+        hdmi_pll_mod = next(
+            m for m in root.findall("module") if m.attrib.get("name") == "hdmi_pll"
+        )
+        hdmi_pll_params = {
+            p.attrib["name"]: p.attrib.get("value")
+            for p in hdmi_pll_mod.findall("parameter")
+        }
+        assert hdmi_pll_params["gui_en_reconf"] == "true"
+        assert hdmi_pll_params["gui_pll_mode"] == "Fractional-N PLL"
 
     def test_hw_tcl_files_declare_new_interfaces_and_packages(self) -> None:
         mbox_tcl = (REPO_ROOT / "platform/ghrd/ip/ingrid_mailbox/ingrid_mailbox_hw.tcl").read_text()
@@ -1386,10 +1403,74 @@ class TestQsysAndIpWiring:
 
         hdmi_tcl = (REPO_ROOT / "platform/ghrd/ip/ingrid_hdmi/ingrid_hdmi_hw.tcl").read_text()
         assert "add_interface s_ctrl avalon end" in hdmi_tcl
+        assert "explicitAddressSpan 512" in hdmi_tcl
+        assert "add_interface_port s_ctrl s_ctrl_address address Input 9" in hdmi_tcl
+        assert "add_interface s_font avalon end" in hdmi_tcl
         assert "add_interface s_fb avalon end" in hdmi_tcl
         assert "add_interface irq_sender interrupt end" in hdmi_tcl
         assert "add_interface soft_reset conduit end" in hdmi_tcl
+        assert "ingrid_hdmi_font.mif" in hdmi_tcl
         assert "ingrid_hdmi_map_pkg.sv" in hdmi_tcl
+
+    def test_hdmi_font_table_and_mapgen_views(self) -> None:
+        from pybuild.hdmi_font import (
+            DEFAULT_FONT_BYTES,
+            FONT_BYTES,
+            FONT_WORDS_U64,
+            default_font_words_u64,
+            glyph_rows,
+            render_font_mif,
+        )
+
+        assert len(DEFAULT_FONT_BYTES) == FONT_BYTES == 4096
+        words = default_font_words_u64()
+        assert len(words) == FONT_WORDS_U64 == 512
+
+        # Control codes 0x00..0x1F and 0x7F are blank; printable 0x21..0x7E are non-blank.
+        for ctrl in (*range(0x00, 0x20), 0x7F):
+            assert glyph_rows(ctrl) == (0,) * 16
+        assert glyph_rows(ord(" ")) == (0,) * 16
+        for ch in range(0x21, 0x7F):
+            rows = glyph_rows(ch)
+            assert any(rows), f"printable ASCII {ch:#x} ({chr(ch)!r}) should be non-blank"
+            assert rows[14] == 0 and rows[15] == 0, f"ASCII {ch:#x} should leave cursor rows 14..15 clear"
+
+        # CP437 box-drawing & block-element glyphs (0xB0..0xDF) are populated.
+        for ch in range(0xB0, 0xE0):
+            assert any(glyph_rows(ch)), f"CP437 box/block glyph {ch:#x} should be non-blank"
+        assert glyph_rows(0xDB) == (0xFF,) * 16
+
+        # Quartus MIF view matches 512 x 64-bit depth/width and word encoding.
+        mif = render_font_mif(words)
+        assert "WIDTH=64;" in mif
+        assert "DEPTH=512;" in mif
+        assert f"082 : {words[ord('A') * 2]:016X};" in mif
+
+        # PlatformMapConfig + mapgen expose 0x24000 (4 KiB) Font RAM, 0x20600 PLL reconfig,
+        # and combined CAPS (HAS_FONT_RAM | HAS_VAR_MODES | HAS_PLL_RECONFIG).
+        cfg = load_project(REPO_ROOT).platform_map
+        assert cfg.hdmi_font_core_base == 0x24000
+        assert cfg.hdmi_font_core_span == 0x1000
+        assert (cfg.hdmi_caps & (1 << 20)) != 0
+        assert (cfg.hdmi_caps & (1 << 21)) != 0
+        assert (cfg.hdmi_caps & (1 << 22)) != 0
+        assert cfg.hdmi_caps == 0x0000_0000_007D_0001
+
+        from pybuild.mapgen import render_hdmi_pkg, render_platform_dts
+
+        hdmi_pkg = render_hdmi_pkg(cfg)
+        assert "INGRID_HDMI_FONT_BASE = 32'h00024000;" in hdmi_pkg
+        assert "INGRID_HDMI_FONT_SPAN = 32'h00001000;" in hdmi_pkg
+        assert "INGRID_HDMI_PLL_BASE = 32'h00020600;" in hdmi_pkg
+        assert "INGRID_HDMI_CAPS_HAS_FONT_RAM_BIT = 6'd20;" in hdmi_pkg
+        assert "INGRID_HDMI_CAPS_HAS_VAR_MODES_BIT = 6'd21;" in hdmi_pkg
+        assert "INGRID_HDMI_CAPS_HAS_PLL_RECONFIG_BIT = 6'd22;" in hdmi_pkg
+        assert "INGRID_HDMI_DEFAULT_FONT [0:511]" in hdmi_pkg
+
+        dts = render_platform_dts(cfg)
+        assert 'reg-names = "ctrl", "cells", "font", "pll";' in dts
+        assert "<0x0 0x00024000 0x0 0x00001000>," in dts
+        assert "<0x0 0x00020600 0x0 0x00000100>;" in dts
 
     def test_converter_cli_rejects_oversized_images(self, tmp_path: Path) -> None:
         import subprocess

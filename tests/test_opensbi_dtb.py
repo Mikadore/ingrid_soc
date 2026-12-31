@@ -86,8 +86,11 @@ class TestIngridDtsAndDtb:
 
         assert "hdmi_text0: display-console@20400 {" in dts
         assert 'compatible = "ingrid,hdmi-text-v1";' in dts
-        assert "reg = <0x0 0x00020400 0x0 0x00000100>," in dts
-        assert "<0x0 0x00028000 0x0 0x00008000>;" in dts
+        assert "reg = <0x0 0x00020400 0x0 0x00000200>," in dts
+        assert "<0x0 0x00028000 0x0 0x00008000>," in dts
+        assert "<0x0 0x00024000 0x0 0x00001000>," in dts
+        assert "<0x0 0x00020600 0x0 0x00000100>;" in dts
+        assert 'reg-names = "ctrl", "cells", "font", "pll";' in dts
         assert "interrupts = <3>;" in dts
         assert "ingrid,cols = <160>;" in dts
         assert "ingrid,rows = <45>;" in dts
