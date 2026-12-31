@@ -13,7 +13,7 @@ The top-level entity `ingrid_spade_core` orchestrates variable-length 16-bit/32-
 | Port | Direction | Spade Type | Width | Domain / Timing | Description |
 |---|---|---|---:|---|---|
 | `clk` | Input | `clock` | 1 | Core clock (`50 MHz` default) | Rising-edge synchronous clock (`core_pll.outclk0` in GHRD, configured via `build.py`). |
-| `rst` | Input | `bool` | 1 | Synchronous, active-high | Clears FSM, `pc`, `instruction`, `prepared`, reservation, regfile, CSRs, MDU, and memory adapter. |
+| `rst` | Input | `bool` | 1 | Synchronous, active-high | Clears FSM, `pc`, `fetched_r`, `prepared`, reservation, `sc_failed_r`, trap/CSR latches, regfile, CSRs, MDU, and memory adapter. |
 | `avm_waitrequest` | Input | `bool` | 1 | Core clock | Avalon-MM stall signal (`waitrequestAllowance = 0`). |
 | `avm_readdata` | Input | `uint<64>` | 64 | Core clock | 64-bit little-endian Avalon-MM read data bus. |
 | `avm_readdatavalid` | Input | `bool` | 1 | Core clock | Qualifies `avm_readdata`; accepted on command-acceptance edge (latency 0) or later. |
@@ -34,13 +34,14 @@ The top-level entity `ingrid_spade_core` orchestrates variable-length 16-bit/32-
 | `avm_write` | Output | `inv bool` | 1 | Core clock | Avalon-MM write request; mutually exclusive with `avm_read`; suppressed during `rst` and for misaligned, out-of-range, or PMP-denied stores. |
 | `avm_writedata` | Output | `inv uint<64>` | 64 | Core clock | Store data shifted left to the byte lanes selected by `addr[2:0]`. |
 | `avm_byteenable` | Output | `inv uint<8>` | 8 | Core clock | Active byte lanes (`mask << addr[2:0]`). |
+| `amo_addr` | Output | `inv uint<32>` | 32 | Core clock | Registered `data_addr_r[31:0]` feeding `ingrid_spade_core_wrapper` for `amo_allowed` RAM checks and 32-byte-aligned `Zicbom` block addresses (`rs1 & ~31`) in `CboExecute`. |
 | `halt` | Output | `inv bool` | 1 | Constant `false` | Inactive legacy compatibility port; always `false`. |
 | `halt_reason` | Output | `inv HaltReason` | 3 | Constant `None` (`0`) | Inactive legacy compatibility port; always `HaltReason::None`. |
 | `halt_pc` | Output | `inv uint<64>` | 64 | Constant `0` | Inactive legacy compatibility port; always `0`. |
 | `dbg_value` | Output | `inv uint<64>` | 64 | Combinational | Asynchronous read value of `regs[dbg_addr]` (`x0` always reads `0`). |
 
 > [!NOTE]
-> Under the M/U-mode trap architecture, `ECALL`, `EBREAK`, U-mode privileged/illegal instructions, PMP-denied accesses, and all fault conditions enter the M-mode trap handler rather than halting the core. The `halt`, `halt_reason`, and `halt_pc` ports are preserved solely so existing GHRD and archived simulation wrappers continue to elaborate; `dbg_addr`/`dbg_value` remain fully active in every state.
+> Under the M/S/U-mode trap architecture, `ECALL`, `EBREAK`, S/U-mode privileged/illegal instructions, PMP-denied accesses, and all fault conditions latch into `TrapEntry` and enter the M-mode (or delegated S-mode) trap handler rather than halting the core. The `halt`, `halt_reason`, and `halt_pc` ports are preserved solely so existing GHRD and archived simulation wrappers continue to elaborate; `dbg_addr`/`dbg_value` remain fully active in every state.
 
 ---
 
@@ -51,21 +52,28 @@ The top-level entity `ingrid_spade_core` orchestrates variable-length 16-bit/32-
 | Register | Type | Reset Value | Purpose |
 |---|---|---|---|
 | `state` | `CoreState` | `CoreState::FetchRequest` | Current top-level FSM state (20 variants). |
-| `pc` | `uint<64>` | `0u64` | Architectural 64-bit program counter; held constant during multi-cycle execution until commit or trap. |
-| `instruction` | `uint<32>` | `0u32` | Registered 32-bit fetched instruction word; decoded combinationally throughout execution and data phases. |
-| `prepared` | `PreparedExec` | Zeroed / `AluOp::ADD` / `None` / `false` | Execution context captured at the end of `Execute` and held stable through `Compute`, `Data*`, and `Mdu*`. |
+| `pc` | `uint<64>` | `0u64` | Architectural 64-bit program counter; held constant during multi-cycle execution until commit or `TrapEntry`. |
+| `pc_plus_2_r` / `pc_plus_2_in_range_r` | `uint<64>` / `bool` | `0u64` / `true` | Registered `pc + 2` and 32-bit range flag captured in `FetchRequest` so Beat-2 continuation PMP checks in `FetchResponse` never pay a 64-bit adder. |
+| `fetched_r` / `fetch_lo_half_r` | `FetchedInstruction` / `uint<16>` | Zeroed (`length_bytes = 4`) / `0u16` | Registered raw/canonical instruction word and length (`2` or `4` bytes), plus Beat-1 low halfword for `(pc & 7) == 6` 2-beat straddles. |
+| `prepared` | `PreparedExec` | Zeroed / `AluOp::ADD` / `None` / `false` | Execution context captured at the end of `Execute` and held stable through `Compute`, `CsrCommit`, `Data*`, `Cbo*`, and `Mdu*`. |
+| `data_addr_r` | `uint<64>` | `0u64` | Effective data/atomic/CBO address registered on `Compute -> DataRequest` / `CboCheck`, decoupling `ingrid_alu` from the shared 30-bit PMP checker and `amo_allowed`. |
+| `res_valid_r` / `res_addr_r` / `res_is_d_r` | `bool` / `uint<32>` / `bool` | `false` / `0u32` / `false` | Single-hart core-local `Zalrsc` (`LR`/`SC`) reservation state. |
+| `amo_old_r` / `atomic_order_ready` / `sc_failed_r` | `uint<64>` / `bool` / `bool` | `0u64` / `false` / `false` | Latched `AMO` read value, pre-atomic barrier status, and registered failed-`SC` flag latched in `DataRequest` and committed in `AtomicOrderAfter` on `order_ack` (0 extra cycles; decouples `shared_pmp_ok` from `regfile`/`pc`/`minstret`). |
+| `cbo_chunk_r` / `cbo_eff_op_r` | `uint<2>` / `uint<2>` | `0u2` / `0u2` | `Zicbom` 4 × 8-byte block PMP scan counter (`CboCheck`) and resolved effective op (`1 = Inval`, `2 = Clean`, `3 = Flush`). |
+| `trap_cause_r` / `trap_tval_r` / `trap_epc_r` | `uint<64>` × 3 | `0u64` | Latched trap descriptor applied in the 1-cycle `TrapEntry` state, decoupling PMP/ALU/IRQ from CSR delegation and 64-bit `mtvec`/`stvec` vector addition. |
+| `csr_old_r` / `csr_wdata_r` / `csr_wen_r` | `uint<64>` / `uint<64>` / `bool` | `0u64` / `0u64` / `false` | Latched CSR readback, RMW write value, and write-enable applied in `CsrCommit` (`direct_write_valid`). |
 
-`ingrid_machine_csr` (`src/csr.spade`) holds the architectural current-privilege register `priv_r` (`M=3`, `U=0`, reset `M`), `mstatus.MPP` WARL, the machine trap/ISA CSRs (`mstatus`, `misa`, `mie`, `mtvec`, `mscratch`, `mepc`, `mcause`, `mtval`, `mip`), read-only Machine Information CSRs (`mvendorid`, `marchid`, `mimpid`, `mhartid`, `mconfigptr`, enforcing `csr[11:10] == 2'b11` write traps), and `pmpcfg0`/`pmpaddr0..7`. `src/pmp.spade` implements PMP WARL/lock helpers and the combinational matcher used before bus requests.
+`ingrid_machine_csr` (`src/csr.spade`) holds the architectural current-privilege register `priv_r` (`M=3`, `S=1`, `U=0`, reset `M`), `mstatus`/`sstatus`, `misa`, `medeleg`/`mideleg`, `mie`/`sie`/`mip`/`sip`, `mtvec`/`stvec`, `mscratch`/`sscratch`, `mepc`/`sepc`, `mcause`/`scause`, `mtval`/`stval`, `satp` (hardwired `0` / `Bare`), `mcounteren`/`scounteren`/`mcountinhibit`, `menvcfg`/`senvcfg`, `Zicntr` (`mcycle`/`minstret`/`cycle`/`time`/`instret`) and hardwired-zero `Zihpm` v0 CSRs, read-only Machine Information CSRs (`mvendorid`, `marchid`, `mimpid`, `mhartid`, `mconfigptr`), `pmpcfg0`/`pmpaddr0..7`, and pre-registered 30-bit NAPOT high masks (`pmp_hm0_r..pmp_hm7_r`). `src/pmp.spade` implements PMP WARL/lock helpers and the single shared 30-bit precomputed matcher.
 
 ### `PreparedExec` Struct
 
-Splitting `Execute` (decode + operand read) from `Compute` (ALU evaluation + target/range validation) shortens the 40 MHz critical path by isolating the combinational ALU and address-range logic behind registers. `prepared` captures:
+Splitting `Execute` (decode + parallel regfile read) from `Compute` (ALU/`BitManip`/CSR evaluation + target/range validation) and `CsrCommit`/`TrapEntry` closes the **50 MHz** Cyclone V timing target by isolating combinational decode, ALU, PMP, and CSR paths behind registers. `prepared` captures:
 
-- **Operands and write data:** `a: uint<64>` (`pc` or `rs1`), `b: uint<64>` (`immediate` or `rs2`), `write_data: uint<64>` (`rs2` for stores), `rd: uint<5>`.
-- **Operation selectors:** `alu_op: AluOp`, `mul_op: MulOp`, `div_op: DivOp`.
-- **Classification flags:** `is_alu`, `is_bitmanip`, `is_multiply`, `is_divide`, `is_load`, `is_store`, `is_atomic`, `is_branch`, `is_jump_or_jalr`, `is_jalr`, `is_fence`, `is_fence_i`, and `branch_taken` (pre-evaluated in `Execute` from `rs1` and `rs2`).
+- **Operands and write data:** `a: uint<64>` (`pc` or `rs1`), `b: uint<64>` (`immediate` or `rs2`), `write_data: uint<64>` (`rs2` for stores/`AMO`/`SC`), `rd: uint<5>`.
+- **Operation selectors:** `alu_op: AluOp`, `bitmanip_op: BitManipOp`, `mul_op: MulOp`, `div_op: DivOp`, `memory_op: MemoryOp`, `atomic_op: AtomicOp`, `atomic_is_d: bool`, `cbo_op: CboOp`, `system_op: SystemOp`, `csr_address: uint<12>`, `csr_source_field: uint<5>`.
+- **Classification flags:** `is_alu`, `is_bitmanip`, `is_multiply`, `is_divide`, `is_load`, `is_store`, `is_atomic`, `is_lr`, `is_sc`, `is_amo`, `is_cbo`, `is_branch`, `is_jump_or_jalr`, `is_jalr`, `is_fence`, `is_fence_i`, `is_csr`, `is_mret`, `is_sret`, and `branch_taken` (pre-evaluated in `Execute` directly from `rs1_raw` and `rs2`).
 
-Because `prepared` and `instruction` stay frozen until the next instruction enters `Execute`, `alu.result`, `prepared.write_data`, and `decoded.memory_op` remain stable across arbitrary `avm_waitrequest` stalls and multi-cycle data responses.
+Because `prepared`, `fetched_r`, and `data_addr_r` stay frozen until the next instruction enters `Execute`, all memory, atomic, CSR, and CBO outputs remain stable across arbitrary `avm_waitrequest`, `order_ack`, and `cbo_ack` stalls.
 
 ### Contractual Enum Indices (`src/main.spade`, `src/common.spade`)
 
@@ -102,56 +110,58 @@ Verification harnesses and probe tooling read the declaration-order indices of `
 stateDiagram-v2
     [*] --> FetchRequest : rst = 1
 
-    FetchRequest --> FetchRequest : trap_taken (irq, misalign, range/PMP fetch fault)
+    FetchRequest --> TrapEntry : fetch_request_trap (irq, misalign, range/PMP fault)
     FetchRequest --> FetchRequest : !rst & fetch_allowed & !fetch_ready
     FetchRequest --> FetchResponse : !rst & fetch_allowed & fetch_ready
 
     FetchResponse --> FetchResponse : !fetch_done
-    FetchResponse --> FetchRequest : fetch_done & fetch_fault (cause 1)
-    FetchResponse --> FetchHiRequest : 32-bit instr straddling pc+2 (range & PMP ok)
-    FetchResponse --> Execute : 16-bit C or 32-bit aligned instr ready
+    FetchResponse --> TrapEntry : fetch_fault or Beat-2 range/PMP fault (cause 1)
+    FetchResponse --> FetchHiRequest : 32-bit instr at (pc & 7) == 6 (pc+2 range & PMP ok)
+    FetchResponse --> Execute : 16-bit C or 32-bit instr ready
 
-    FetchHiRequest --> FetchHiResponse : Beat-2 fetch handshake at pc+2
+    FetchHiRequest --> FetchHiResponse : Beat-2 fetch handshake at pc_plus_2_r
     FetchHiResponse --> Execute : Beat-2 upper halfword merged
-    FetchHiResponse --> FetchRequest : fetch_fault (cause 1, tval=pc+2)
+    FetchHiResponse --> TrapEntry : fetch_fault (cause 1, tval=pc_plus_2_r)
 
-    Execute --> FetchRequest : execute_trap (cause 0/1/2/3/8/9/11)
-    Execute --> FetchRequest : mret_valid / sret_valid (pc <- mepc/sepc)
-    Execute --> FetchRequest : csr_commit (pc <- pc+len, optional rd wr)
+    Execute --> TrapEntry : execute_trap (illegal, ECALL, EBREAK, U-WFI, !seq_ok WFI)
     Execute --> Wait : M/S WFI & seq_ok
     Execute --> MduRequest : is_multiply or is_divide
-    Execute --> Compute : ALU / BitManip / Load / Store / Atomic / Branch / Jump / Fence / CBO
+    Execute --> Compute : ALU / BitManip / Load / Store / Atomic / Branch / Jump / Fence / CBO / CSR / MRET / SRET
 
-    Compute --> FetchRequest : compute_trap (target/seq 0/1 or CBO priv 2)
+    Compute --> TrapEntry : compute_trap (target/seq 0/1, CSR/MRET/SRET/CBO priv 2)
+    Compute --> CsrCommit : valid CSR (latches csr_old_r, csr_wdata_r, csr_wen_r)
+    CsrCommit --> FetchRequest : direct_write_valid + rd writeback + pc+len
     Compute --> CboCheck : permitted CBO (data_addr_r <= rs1 & ~31)
     CboCheck --> CboCheck : scanning 4x8B chunks (PMP + RAM)
-    CboCheck --> FetchRequest : range / PMP / !amo_allowed fault (cause 7)
+    CboCheck --> TrapEntry : range / PMP / !amo_allowed fault (cause 7)
     CboCheck --> CboExecute : all 32B block checks passed
     CboExecute --> CboExecute : !cbo_ack
     CboExecute --> FetchRequest : cbo_ack (clears reservation, retires)
     Compute --> DataRequest : (Load / Store / Atomic) & seq_ok (data_addr_r <= alu.result)
-    Compute --> FetchRequest : ALU / BitManip / Branch / Jump commit or FENCE acknowledged
-    Compute --> Compute : FENCE waiting for platform barrier
+    Compute --> FetchRequest : ALU / BitManip / Branch / Jump / MRET / SRET commit or Fence/Fence.I acked
+    Compute --> Compute : Fence / Fence.I waiting for order_ack
 
-    DataRequest --> FetchRequest : !data_in_range or !data_pmp_ok or !amo_allowed or atomic misalign (cause 4/5/6/7)
+    DataRequest --> TrapEntry : !data_in_range or !data_pmp_ok or !amo_allowed or atomic misalign (cause 4/5/6/7)
     DataRequest --> AtomicOrderBefore : valid atomic before first request
-    AtomicOrderBefore --> DataRequest : platform barrier acknowledged
-    DataRequest --> AtomicOrderAfter : SC fail (rd=1, zero bus write)
+    AtomicOrderBefore --> DataRequest : order_ack (atomic_order_ready <= true)
+    DataRequest --> AtomicOrderAfter : sc_fail_enter (latches sc_failed_r, zero bus write)
     DataRequest --> DataRequest : allowed & !data_ready
-    DataRequest --> DataResponse : Load / Store / LR / SC handshake
+    DataRequest --> DataResponse : Load / Store / LR / valid SC handshake
     DataRequest --> AmoReadResponse : AMO read handshake
 
     DataResponse --> DataResponse : !data_done
-    DataResponse --> FetchRequest : data_done & data_fault (cause 4 or 6)
+    DataResponse --> TrapEntry : data_done & data_fault (cause 4 or 6)
     DataResponse --> FetchRequest : non-atomic data_done & !data_fault
-    DataResponse --> AtomicOrderAfter : LR or SC commits
+    DataResponse --> AtomicOrderAfter : LR or valid SC commits
 
-    AmoReadResponse --> AmoWriteRequest : AMO read done (non-interruptible)
+    AmoReadResponse --> TrapEntry : data_done & data_fault (cause 6)
+    AmoReadResponse --> AmoWriteRequest : AMO read done (latches amo_old_r, non-interruptible)
     AmoWriteRequest --> AmoWriteResponse : AMO write handshake
+    AmoWriteResponse --> TrapEntry : data_done & data_fault (cause 6)
     AmoWriteResponse --> AtomicOrderAfter : AMO write done and commit
-    AtomicOrderAfter --> FetchRequest : platform barrier acknowledged
+    AtomicOrderAfter --> FetchRequest : order_ack (also commits failed SC if sc_failed_r)
 
-    MduRequest --> FetchRequest : !seq_ok (cause 1)
+    MduRequest --> TrapEntry : !seq_ok (cause 1)
     MduRequest --> MduRequest : seq_ok & !mdu_request_accepted
     MduRequest --> MduResponse : seq_ok & mdu_request_accepted
 
@@ -159,28 +169,32 @@ stateDiagram-v2
     MduResponse --> FetchRequest : mdu_response_consumed (rd wr, pc <- pc+len)
 
     Wait --> Wait : (mie & mip) == 0
-    Wait --> FetchRequest : wait_wake & irq_enabled (trap, epc <- pc+len)
+    Wait --> TrapEntry : wait_wake_trap (epc <- pc+len)
     Wait --> FetchRequest : wait_wake & !irq_enabled (resume, pc <- pc+len)
+
+    TrapEntry --> FetchRequest : apply trap_*_r, clear reservation, pc <- csr.trap_target
 ```
 
 ### Per-State Behavior Summary
 
 | State | Bus / Unit Activity | Checks Performed | Next State & Side Effects |
 |---|---|---|---|
-| `FetchRequest` | Asserts `fetch_req` only when `!rst && pc_aligned && pc_in_range && fetch_pmp_ok && !csr.interrupt_pending` (16-bit alignment `(pc & 1) == 0`, 2 B Beat-1 span if `pc[1] == 1`). | Priority: `csr.interrupt_pending` > `!pc_aligned` (cause 0) > `!pc_in_range` or PMP-denied fetch (cause 1, `tval = pc`). | Trap → `FetchRequest` (`pc <= trap_target`, no bus command). Handshake → `FetchResponse`. |
-| `FetchResponse` | Holds `fetch_response` readiness high (`awaiting_fetch`); checks Beat-2 range & PMP at `pc + 2` when a 32-bit instruction straddles `pc % 4 == 2`. | `fetch_done && fetch_fault` → cause 1 (`tval = pc`); straddling 32-bit instruction with `!hi_in_range` or `!hi_pmp_ok` → cause 1 (`tval = pc + 2`, zero Beat-2 bus read). | Fault → `FetchRequest`. 32-bit straddle → `FetchHiRequest`. Otherwise latches instruction + `length_bytes` (`2` or `4`), enters `Execute`. |
-| `FetchHiRequest` / `FetchHiResponse` | Issues Beat-2 halfword fetch at `pc + 2` and merges `{hi16, lo16}` into the 32-bit instruction word. | `fetch_fault` → cause 1 (`tval = pc + 2`). | Merges 32-bit instruction (`length_bytes = 4`) and enters `Execute`. |
-| `Execute` | Combinational RV64C decompression + decode, regfile read, CSR query (`csr_check`); M/S/U privilege checks in CSR/Execute. | Priority: `Illegal` (2, `tval = zext(raw16)` or `zext(raw32)`) > `ECALL` (8 in U / 9 in S / 11 in M) > `EBREAK` (3) > `MRET` (S/U illegal 2; M target misalign `(mepc & 1) != 0` 0 > range 1) > `SRET` (U illegal 2; M/S target misalign `(sepc & 1) != 0` 0 > range 1) > `CSR` (illegal/privilege/RO-write 2 > `seq_ok` 1) > `WFI` (U illegal 2; M/S legal > `seq_ok` 1). | Trap/`MRET`/`SRET`/CSR → `FetchRequest`; M/S-mode `WFI` → `Wait`; MDU → captures `prepared`, enters `MduRequest`; others → captures `prepared`, enters `Compute`. |
-| `Compute` | Evaluates `ingrid_alu` and `ingrid_bitmanip` (`Zba`/`Zbb`/`Zbs`) on registered `prepared`; evaluates S/U `menvcfg`/`senvcfg` gating for `cbo.*`. | Checks target and sequential PC; `FENCE` and `FENCE.I` wait for `order_ack`; disallowed S/U `cbo.*` traps Illegal (cause 2). | Load/store/atomic registers `data_addr_r` and enters `DataRequest`; permitted `cbo.*` latches `data_addr_r <= rs1 & ~31`, `cbo_eff_op_r`, and enters `CboCheck`; `FENCE` commits after its barrier; `FENCE.I` additionally asserts `fence_i_req` for L1 invalidation and clears any `Zalrsc` reservation on commit. |
-| `CboCheck` | Scans all 4 × 8-byte aligned chunks (all 8 × 4-byte PMP granules) of the 32-byte block using the shared 30-bit PMP checker (`PmpAccess::Load`, i.e., `R \|\| W`) and `amo_allowed`. | Any chunk failing 32-bit range, PMP `R \|\| W`, or `!amo_allowed` traps Store/AMO Access Fault (cause 7, `tval = prepared.a` unmasked `rs1`) strictly pre-bus. | All 4 chunks pass → enters `CboExecute` (holding `data_addr_r = rs1 & ~31`). |
+| `FetchRequest` | Asserts `fetch_req` only when `!rst && pc_aligned && pc_in_range && fetch_pmp_ok && !csr.interrupt_pending` (16-bit alignment `(pc & 1) == 0`, 2 B Beat-1 PMP check at `pc`). Unconditionally latches `pc_plus_2_r <= pc + 2` and `pc_plus_2_in_range_r`. | Priority: `csr.interrupt_pending` > `!pc_aligned` (cause 0) > `!pc_in_range` or Beat-1 PMP-denied fetch (cause 1, `tval = pc`). | Trap → `TrapEntry` (no bus command). Handshake → `FetchResponse`. |
+| `FetchResponse` | Holds `fetch_response` readiness high (`awaiting_fetch`); for any 32-bit instruction (`half0[1:0] == 2'b11`), checks `pc_plus_2_in_range_r` and 2-byte PMP at registered `pc_plus_2_r`. | `fetch_done && fetch_fault` → cause 1 (`tval = pc`); 32-bit instruction with `!pc_plus_2_in_range_r` or `!fetch_cont_pmp_ok` → cause 1 (`tval = pc_plus_2_r`, zero Beat-2 bus read). | Fault → `TrapEntry`. 32-bit instruction at `(pc & 7) == 6` → latches `fetch_lo_half_r`, enters `FetchHiRequest`. Otherwise latches `fetched_r` (`length_bytes` = `2` or `4`), enters `Execute`. |
+| `FetchHiRequest` / `FetchHiResponse` | Issues Beat-2 halfword fetch at `pc_plus_2_r` and merges `{beat2_half1, fetch_lo_half_r}` into `fetched_r`. | `fetch_fault` → cause 1 (`tval = pc_plus_2_r`). | Fault → `TrapEntry`. Otherwise merges 32-bit instruction (`length_bytes = 4`) and enters `Execute`. |
+| `Execute` | Parallel regfile read from `fetched_r` bits + combinational `DecodedInstruction::decode` and branch evaluation; captures `prepared` (including decoded CSR/`MRET`/`SRET` fields so `decode` never drives `ingrid_machine_csr` combinationally). | Priority: `is_illegal` (2, `tval = zext(raw16)` or `zext(raw32)`) > `ECALL` (8 in U / 9 in S / 11 in M) > `EBREAK` (3) > `WFI` (U illegal 2; M/S legal > `!seq_ok` 1). | Trap → `TrapEntry`; M/S-mode `WFI` → `Wait`; MDU → `MduRequest`; all others (including CSR/`MRET`/`SRET`) → `Compute`. |
+| `Compute` | Evaluates `ingrid_alu`, `ingrid_bitmanip` (`Zba`/`Zbb`/`Zbs`), CSR query (`csr_check` from registered `prepared`), `MRET`/`SRET`, and S/U `menvcfg`/`senvcfg` gating for `cbo.*`. | Checks taken branch/jump target (align 0 > range 1), `MRET`/`SRET` privilege (2) and target (0/1), CSR legality (2) > `seq_ok` (1), CBO privilege (2) > `seq_ok` (1), and sequential `seq_ok` (1); `FENCE` and `FENCE.I` wait for `order_ack`. | Trap → `TrapEntry`; valid CSR latches `csr_old_r`/`csr_wdata_r`/`csr_wen_r` → `CsrCommit`; `MRET`/`SRET` restores privilege/PC and clears reservation → `FetchRequest`; load/store/atomic registers `data_addr_r <= alu.result` → `DataRequest`; permitted `cbo.*` latches `data_addr_r <= rs1 & ~31`, `cbo_eff_op_r` → `CboCheck`; `ALU`/`BitManip`/`Branch`/`Jump`/`FENCE`/`FENCE.I` commit → `FetchRequest` (`FENCE.I` also asserts `fence_i_req` and clears reservation). |
+| `CsrCommit` | Commits pre-latched `csr_wdata_r` via `direct_write_valid` and writes `csr_old_r` to `rd` (`rd != x0`), advancing `pc <= pc + length_bytes` and retiring `minstret`. | None (validated in `Compute`). | Always transitions to `FetchRequest`. |
+| `TrapEntry` | 1-cycle registered trap-commit state applying `trap_cause_r`, `trap_tval_r`, and `trap_epc_r` to `ingrid_machine_csr` (`trap_valid = true`). | None (latched on `enter_trap`). | Clears `Zalrsc` reservation, redirects `pc <= csr.trap_target` (M-mode or delegated S-mode), suppresses `instret_retire`, and enters `FetchRequest`. |
+| `CboCheck` | Scans all 4 × 8-byte aligned chunks (all 8 × 4-byte PMP granules) of the 32-byte block using the shared 30-bit PMP checker (`PmpAccess::Load`, i.e., `R \|\| W`) and `amo_allowed`. | Any chunk failing 32-bit range, PMP `R \|\| W`, or `!amo_allowed` traps Store/AMO Access Fault (cause 7, `tval = prepared.a` unmasked `rs1`) strictly pre-bus. | Trap → `TrapEntry`. All 4 chunks pass → restores `data_addr_r <= rs1 & ~31`, enters `CboExecute`. |
 | `CboExecute` | Holds `cbo_req = 1`, `cbo_op = cbo_eff_op_r`, and `amo_addr = rs1 & ~31` until `cbo_ack`. | Interrupt entry suppressed while `cbo_req` is in flight. | On `cbo_ack`, retires (`instret_retire`), clears core-local `Zalrsc` reservation, advances `pc <= pc + length_bytes`, and returns to `FetchRequest`. |
-| `DataRequest` | Shared PMP, range, RAM-only atomic and alignment checks precede any atomic barrier or data command. | Faults trap before issuing the operation. Failed `SC` writes `rd = 1` without a store. | Valid atomics enter `AtomicOrderBefore` once, then return to issue the operation; failed `SC` enters `AtomicOrderAfter`. |
-| `DataResponse` | Holds `data_response` readiness high (`awaiting_data`). | `data_done && data_fault` → cause 4 (load) or 6 (store), `tval = data_addr_r`. | Successful loads/stores enter `FetchRequest`; LR/SC enter `AtomicOrderAfter`. |
-| `AmoReadResponse` / `AmoWriteRequest` / `AmoWriteResponse` | Executes non-interruptible `AMO*.{W,D}` read → ALU compute → write. | Interrupt entry suppressed between read and write. | Commits the result, then waits in `AtomicOrderAfter`. |
-| `AtomicOrderBefore` / `AtomicOrderAfter` | Hold `order_req` until the wrapper acknowledges a full platform barrier. | The pre-barrier is requested only after the atomic access passes range, PMP, MMIO and alignment checks. | The pre-barrier leads to `DataRequest`; the post-barrier leads to `FetchRequest`. |
-| `MduRequest` | Asserts `mul_request_valid` or `div_request_valid` when `seq_ok && !rst`. | `!seq_ok` → cause 1 (`tval = pc + length_bytes`) before launching arithmetic. | Fault → `FetchRequest`. Handshake → `MduResponse`. |
+| `DataRequest` | Shared 30-bit PMP, 32-bit range, RAM-only `amo_allowed`, and atomic alignment checks precede any atomic barrier or data command. | Faults trap to `TrapEntry` before issuing the operation. On reservation miss (`sc_fail_enter`), latches `sc_failed_r <= true` with **zero bus write** (committing `rd = 1`, `pc + len`, `minstret`, and reservation clear later in `AtomicOrderAfter` on `order_ack`). | Valid atomics enter `AtomicOrderBefore` once (`!atomic_order_ready`), then return to `DataRequest`; failed `SC` enters `AtomicOrderAfter`; loads/stores/`LR`/valid `SC` → `DataResponse`; `AMO` → `AmoReadResponse`. |
+| `DataResponse` | Holds `data_response` readiness high (`awaiting_data`). | `data_done && data_fault` → cause 4 (load) or 6 (store), `tval = data_addr_r`. | Fault → `TrapEntry`. Successful non-atomic loads/stores → `FetchRequest`; `LR` / valid `SC` commit (`rd` / reservation) and enter `AtomicOrderAfter`. |
+| `AmoReadResponse` / `AmoWriteRequest` / `AmoWriteResponse` | Executes non-interruptible `AMO*.{W,D}` read (latching `amo_old_r`) → compute from FFs → write. | Interrupt entry suppressed between read and write; defensive adapter fault → cause 6 (`TrapEntry`). | Commits `rd = amo_old_r`, clears reservation, and waits in `AtomicOrderAfter`. |
+| `AtomicOrderBefore` / `AtomicOrderAfter` | Hold `order_req` until the wrapper acknowledges a full platform barrier (`order_ack`). | Pre-barrier runs only after `DataRequest` passes range, PMP, `amo_allowed`, and alignment checks. | `AtomicOrderBefore` sets `atomic_order_ready <= true` → `DataRequest`. `AtomicOrderAfter` (on `order_ack`) also performs `sc_fail_commit` when `sc_failed_r` is set, then enters `FetchRequest`. |
+| `MduRequest` | Asserts `mul_request_valid` or `div_request_valid` when `seq_ok && !rst`. | `!seq_ok` → cause 1 (`tval = pc + length_bytes`) before launching arithmetic. | Fault → `TrapEntry`. Handshake → `MduResponse`. |
 | `MduResponse` | Holds `response_ready` high only to the selected MDU unit. | None (MDU ops never raise arithmetic traps). | `mdu_response_valid` → writes `rd`, `pc <= pc + length_bytes`, enters `FetchRequest`. |
-| `Wait` | None (no Avalon command, no MDU/ALU activity). | Entered by M-mode or S-mode `WFI`; evaluates `(csr.mie & csr.mip) != 0` every clock (not gated by global `MIE`/`SIE`). | If an enabled interrupt is globally eligible → trap (M or delegated S) with `mepc`/`sepc <= pc + length_bytes`, `pc <= trap_target`. Else → resume at `pc <= pc + length_bytes`. Both enter `FetchRequest`. U-mode `WFI` traps Illegal (cause 2). |
+| `Wait` | None (no Avalon command, no MDU/ALU activity). | Entered by M-mode or S-mode `WFI`; evaluates `(csr.mie & csr.mip) != 0` every clock (not gated by global `MIE`/`SIE`). | If an enabled interrupt is globally eligible → `TrapEntry` (M or delegated S) with `epc <= pc + length_bytes`. Else → retires `WFI`, resumes at `pc <= pc + length_bytes` (`FetchRequest`). U-mode `WFI` traps Illegal (cause 2) in `Execute`. |
 
 ---
 
@@ -188,7 +202,7 @@ stateDiagram-v2
 
 Every instruction commits its register write, store, CSR mutation, `minstret` increment (`instret_retire`), and PC update atomically, and **only** if all preconditions succeed:
 
-1. **No partial commit on trap:** when `trap_taken` is asserted, `writeback` is forced to `None`, `csr_commit`, `mret_valid`, `sret_valid`, and `instret_retire` are suppressed, `next_pc` is redirected to `csr.trap_target`, and no Avalon command is emitted on that edge.
+1. **No partial commit on trap:** when any `enter_trap` condition fires, `writeback` is forced to `None`, `csr_direct_write_valid`, `mret_valid`, `sret_valid`, and `instret_retire` are suppressed, no Avalon/`cbo_req` command is emitted, and the core transitions to `TrapEntry` (which applies `trap_*_r`, clears any `Zalrsc` reservation, and redirects `next_pc` to `csr.trap_target`).
 2. **Physical address space vs. RV64 link values:** physical fetch and data addresses are checked against the 32-bit bus (`addr >> 32 == 0`). Sequential `pc + length_bytes` (`+2` for compressed, `+4` for 32-bit) is computed as `uint<65>` so `seq_ok = (pc_sum >> 32) == 0` catches wrap-out past `0xFFFF_FFFF` for sequential instructions. By contrast, a valid `JAL`/`JALR` at the top of 32-bit space does **not** check `seq_ok` and writes the full 64-bit link value `pc + length_bytes` to `rd` while jumping to its valid 32-bit target.
 3. **Target validation before link write (IALIGN=16):** for `JAL`, `JALR` (after clearing target bit 0), and taken branches, 16-bit alignment (`(target & 1) == 0`) and 32-bit range (`(target >> 32) == 0`) are validated in `Compute`; a faulting jump writes no link register and leaves `pc` untouched for `mepc`/`sepc`.
 4. **No forbidden bus transactions:** PMP-denied fetches trap in `FetchRequest` (or `FetchResponse` for Beat-2 `pc + 2` straddles); PMP-denied, out-of-range, and `!amo_allowed` loads/stores/atomics all trap in `DataRequest` on registered `data_addr_r` before the memory adapter sees a request, so `avm_read`/`avm_write` never assert; misaligned in-range PMP-allowed loads/stores are rejected locally in `ingrid_spade_memory` (and atomic misalignment in `DataRequest`) with `avm_read = false` and `avm_write = false`.
@@ -210,17 +224,8 @@ entries and real `+1` granule span checks):
   `data_pmp_ok`, and `amo_allowed` strictly **before** asserting `avm_read` or
   `avm_write`, so no denied load, store, or atomic can cause a bus or MMIO side
   effect.
-- **2-beat RV64C (`Zca`) halfword fetch:** when `pc` is `2 mod 4`, the core
-  fetches the low halfword at `pc` (with PMP checked at `pc`). If `raw16[1:0] == 2'b11`
-  (a 32-bit instruction spanning `pc` and `pc + 2`), a second fetch beat checks
-  PMP at `pc + 2` (recording `tval = pc + 2` on a continuation fault) and
-  assembles the 32-bit word before `Execute`. Sequential PC advances by
-  `zext(length_bytes)` (`+2` or `+4`).
-- **Non-interruptible single-hart `AMO` RMW:** `AMO*.{W,D}` runs
-  `read -> compute -> write` over the single 64-bit Avalon-MM master with
-  interrupt entry suppressed between the read and write phases, committing
-  `rd = old_val` and `minstret` only once the write completes. Failed `SC`
-  writes `rd = 1` with zero bus traffic.
+- **2-beat RV64C (`Zca`) halfword fetch:** `FetchRequest` always checks 2-byte PMP at `pc` and latches `pc_plus_2_r <= pc + 2`. For any 32-bit instruction (`half0[1:0] == 2'b11`), `FetchResponse` validates `pc_plus_2_in_range_r` and 2-byte PMP at registered `pc_plus_2_r` (recording `tval = pc_plus_2_r` on continuation fault). When `(pc & 7) == 6` (8-byte Avalon word straddle), a second bus beat (`FetchHiRequest` → `FetchHiResponse`) fetches the upper halfword at `pc_plus_2_r` and merges it before `Execute`. Sequential PC advances by `zext(length_bytes)` (`+2` or `+4`).
+- **Non-interruptible single-hart `AMO` RMW & registered failed-`SC` commit:** `AMO*.{W,D}` runs `read -> compute -> write` over the single 64-bit Avalon-MM master with interrupt entry suppressed between the read and write phases, committing `rd = amo_old_r` and `minstret` only once the write completes. On a failed `SC`, `DataRequest` latches `sc_failed_r <= true` with zero bus traffic and transitions to `AtomicOrderAfter`, where `order_ack` commits `rd = 1`, `pc + length_bytes`, `minstret`, and reservation clear (`0` extra cycles, decoupling `shared_pmp_ok` from `regfile`/`pc`/`minstret`).
 - PMP confines only the core's Avalon-MM master, not the HPS's separate
   Avalon-MM path into shared BRAM or HPS peripherals, and applies identically
   to S-mode and U-mode (`!is_m_mode`).
@@ -230,27 +235,29 @@ entries and real `+1` granule span checks):
 ### Synchronous Reset
 
 Asserting `rst` synchronously resets:
-- `state <= FetchRequest`, `pc <= 0`, `instruction <= 0`, `prepared <= default`,
+- `state <= FetchRequest`, `pc <= 0`, `fetched_r <= default`, `prepared <= default`, `sc_failed_r <= false`, `res_valid_r <= false`,
 - all 32 register-file entries to `0`,
-- current privilege `M`, `mstatus = 0x1800` (`MPP=M`), all other machine CSRs `0`, and all nine PMP CSRs `0` (`OFF`, unlocked, clearing all locks),
+- current privilege `M`, `mstatus = 0x0000_000A_0000_1800` (`SXL=2, UXL=2, MPP=M`), all other M/S CSRs `0`, all nine PMP CSRs `0` (`OFF`, unlocked, clearing all locks), and precomputed `pmp_hm0_r..pmp_hm7_r = 0x3FFFFFFE`,
 - the multiplier, divider, and Avalon memory adapter (`MemoryState::Idle`).
 
-While `rst` is high, `avm_read`, `avm_write`, `mul_request_valid`, `div_request_valid`, and all trap/commit strobes are suppressed. Because Avalon-MM has no transaction cancellation, external slaves and interconnects must discard any pre-reset in-flight read response across reset.
+While `rst` is high, `avm_read`, `avm_write`, `order_req`, `cbo_req`, `fence_i_req`, `mul_request_valid`, `div_request_valid`, and all trap/commit strobes are suppressed. Because Avalon-MM has no transaction cancellation, external slaves and interconnects must discard any pre-reset in-flight read response across reset.
 
 ### `WFI` and `Wait`
 
-In U-mode, `WFI` (`0x10500073`) traps as Illegal Instruction (cause 2, `mtval = instruction`) before the `seq_ok` check. In M-mode it checks `seq_ok` in `Execute` and transitions to `Wait` without changing `pc`. In `Wait`:
+In U-mode, `WFI` (`0x10500073`) traps as Illegal Instruction (cause 2, `tval = zext(raw_instruction)`) before the `seq_ok` check. In M-mode or S-mode (`mstatus.TW == 0`), it checks `seq_ok` in `Execute` and transitions to `Wait` without changing `pc`. In `Wait`:
 - No bus transactions occur (`fetching = false`, `requesting_data = false`).
-- Wake-up depends strictly on `(csr.mie & csr.mip) != 0` — global `mstatus.MIE` does **not** block waking.
-- When `wait_wake` fires with `mstatus.MIE == 1` (`wait_wake_trap = true`), `trap_pc_value` selects `pc_plus_four` so `mepc` points to the instruction immediately after `WFI` and `mtval = 0`.
-- When `wait_wake` fires with `mstatus.MIE == 0`, `next_pc` advances to `pc_plus_four` with no trap and the interrupt remains pending until `MIE` is set.
-- `Wait` is a plain FSM stall with no clock gating. Because `mip` has no edge latches, interrupt sources must hold their level until serviced.
+- Wake-up depends strictly on `(csr.mie & csr.mip) != 0` — global `mstatus.MIE` / `sstatus.SIE` do **not** block waking.
+- When `wait_wake` fires with a globally eligible interrupt (`wait_wake_trap = true`), `Wait` enters `TrapEntry` with `trap_epc_r <= pc_plus_len` so `mepc`/`sepc` points to the instruction immediately after `WFI` and `mtval`/`stval = 0`.
+- When `wait_wake` fires with no globally eligible interrupt, `WFI` retires (`instret_retire`), `next_pc` advances to `pc_plus_len` with no trap (`FetchRequest`), and the interrupt remains pending until `MIE`/`SIE` is enabled.
+- `Wait` is a plain FSM stall with no clock gating. Because `mip` has no hardware edge latches for external inputs, interrupt sources must hold their level until serviced.
 
 ---
 
 ## Related Pages
 
 - [Ingrid Core Overview](./index.md)
+- [Unified Memory Model, PMAs, Ordering & Coherence](../architecture/memory-model-and-coherence.md)
+- [Sv39 Memory Management Unit (Standalone Unit)](./mmu-sv39.md)
 - [Decoder and Register File](./decode-and-regfile.md)
-- [Machine CSRs, Exceptions, and Interrupts](./csr-and-traps.md)
+- [Machine/Supervisor/User CSRs, Exceptions, PMP, and Interrupts](./csr-and-traps.md)
 - [M-Mode Trap and Interrupt MVP Contract](../subsystems/spade-core/m-mode-traps.md)

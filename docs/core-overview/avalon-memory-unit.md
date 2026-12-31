@@ -85,7 +85,7 @@ avm_writedata  = write_data << shift       // least-significant bytes placed in 
 
 | Access Type | Width (`bytes`) | Natural Alignment Rule | Base `mask` | Valid `offset` (`addr[2:0]`) | Load Extension (`load_result`) |
 |---|---:|---|---|---|---|
-| **Instruction Fetch** | 4 | `(addr & 3) == 0` | `0x0F` | `0` (`be=0x0F`), `4` (`be=0xF0`) | Low (`[31:0]`) or high (`[63:32]`) 32-bit word (`trunc(readdata >> shift)`) |
+| **Instruction Fetch** (`RV64C` `IALIGN=16`) | 4 (`offset` 0/2/4) or 2 (`offset` 6) | `(addr & 1) == 0` | `0x0F` (0/2/4) or `0x03` (6) | `0` (`be=0x0F`), `2` (`be=0x3C`), `4` (`be=0xF0`), `6` (`be=0xC0`) | Offsets 0/2/4 extract 32 bits (`{half1, half0}`); offset 6 extracts `{16'b0, half0}` (core issues Beat 2 at `pc + 2` only if `half0[1:0] == 2'b11` and `pc + 2` passes range + PMP) |
 | `LB` / `LBU` / `SB` | 1 | Always aligned | `0x01` | `0, 1, 2, 3, 4, 5, 6, 7` | `LB`: `sext(byte)`; `LBU`: `zext(byte)` |
 | `LH` / `LHU` / `SH` | 2 | `(addr & 1) == 0` | `0x03` | `0, 2, 4, 6` | `LH`: `sext(half)`; `LHU`: `zext(half)` |
 | `LW` / `LWU` / `SW` | 4 | `(addr & 3) == 0` | `0x0F` | `0, 4` | `LW`: `sext(word)`; `LWU`: `zext(word)` |
@@ -102,31 +102,36 @@ Memory faults are split cleanly across `src/main.spade`, `src/pmp.spade`, and
 `src/memory_unit.spade` so **no PMP-denied, out-of-range, or misaligned access
 ever asserts `avm_read` or `avm_write`** and no slave side effect can occur:
 
-| Condition | Where Checked | Bus Command Emitted? | Resulting Core Trap |
+| Condition | Where Checked | Bus Command Emitted? | Resulting Core Trap (via `TrapEntry`) |
 |---|---|---|---|
-| PMP-denied fetch (full 4-byte span, current privilege) | `src/main.spade` (`FetchRequest`) + `src/pmp.spade` matcher | **No** — `fetch_allowed = false`; adapter stays `Idle` | Cause `1` (Instruction access fault), `mepc = pc`, `mtval = pc` |
+| PMP-denied Beat-1 fetch (2-byte span at `pc`, current privilege) | `src/main.spade` (`FetchRequest`) + shared `src/pmp.spade` matcher | **No** — `fetch_allowed = false`; adapter stays `Idle` | Cause `1` (Instruction access fault), `epc = pc`, `tval = pc` |
+| PMP-denied or out-of-range Beat-2 fetch (`pc + 2` for 32-bit instruction with `half0[1:0] == 2'b11`) | `src/main.spade` (`FetchResponse`) on registered `pc_plus_2_r` | **No** — Beat 2 (`FetchHiRequest`) is never issued | Cause `1` (Instruction access fault), `epc = pc`, `tval = pc + 2` |
 | PMP-denied load/store/atomic (full 1/2/4/8-byte span, current privilege) | `src/main.spade` (`DataRequest`) + shared `src/pmp.spade` matcher on registered `data_addr_r` | **No** — `avm_read = false`, `avm_write = false` | Cause `5` (Load/`LR` access fault) or `7` (Store/`SC`/`AMO` access fault), `tval = data_addr_r` |
+| `Zicbom` `cbo.*` out-of-range, PMP `R \|\| W` denial on any of the 8 × 4-byte block granules, or `!amo_allowed` | `src/main.spade` (`CboCheck`, 4 × 8-byte scan) | **No** — `cbo_req` never asserts; zero bus traffic | Cause `7` (Store/AMO access fault), `tval = rs1` (exact unmasked `prepared.a`) |
 | Peripheral MMIO / unmapped atomic (`!amo_allowed`) | `src/main.spade` (`DataRequest`) via wrapper `amo_allowed` | **No** — `avm_read = false`, `avm_write = false` | Cause `5` (`LR`) or `7` (`SC`/`AMO`), `tval = data_addr_r` |
 | Effective data address `data_addr_r >> 32 != 0` (PMP-allowed) | `src/main.spade` (`DataRequest`) | **No** — `data_req` stays `None`; adapter stays `Idle` | Cause `5` (Load/`LR` access fault) or `7` (Store/`SC`/`AMO` access fault), `tval = data_addr_r` |
-| In-range, PMP-allowed data address violates natural alignment (or `MemoryOp::None`) | `src/memory_unit.spade` (`Issue`) / `DataRequest` | **No** — `avm_read = false`, `avm_write = false`; adapter enters `Respond` with `fault = true` | Cause `4` (Load/`LR` misaligned) or `6` (Store/`SC`/`AMO` misaligned), `tval = data_addr_r` |
-| Fetch PC `pc >> 32 != 0` or `(pc & 1) != 0` (IALIGN=16) | `src/main.spade` (`FetchRequest`) | **No** — `fetch_allowed = false` | Cause `0` (misaligned) or `1` (access fault), `tval = pc` (or `pc + 2` for Beat-2 32-bit straddle fault) |
-| Defensive adapter fetch fault (`FetchResponse.fault`) | `src/memory_unit.spade` (`Issue`) → `FetchResponse` | **No** | Consumed in `FetchResponse` → Cause `1`, `mepc = pc`, `mtval = pc` |
+| In-range, PMP-allowed data address violates natural alignment (or `MemoryOp::None`) | `src/memory_unit.spade` (`Issue`) / `DataRequest` (atomics) | **No** — `avm_read = false`, `avm_write = false`; adapter enters `Respond` with `fault = true` | Cause `4` (Load/`LR` misaligned) or `6` (Store/`SC`/`AMO` misaligned), `tval = data_addr_r` |
+| Fetch PC `pc >> 32 != 0` or `(pc & 1) != 0` (IALIGN=16) | `src/main.spade` (`FetchRequest`) | **No** — `fetch_allowed = false` | Cause `0` (misaligned) or `1` (access fault), `tval = pc` |
+| Defensive adapter fetch fault (`FetchResponse.fault`) | `src/memory_unit.spade` (`Issue`) → `FetchResponse` / `FetchHiResponse` | **No** | Consumed in `FetchResponse` / `FetchHiResponse` → Cause `1`, `epc = pc`, `tval = pc` (or `pc + 2`) |
 
 ### PMP Gating Contract
 
-The core checks PMP in `FetchRequest` (fetch, including Beat-2 `pc + 2`
-straddles for 32-bit instructions at `pc % 4 == 2`) and **`DataRequest`**
-(loads, stores, and atomics on registered `data_addr_r`) before the memory
-adapter receives a request. A single shared 30-bit matcher in `src/pmp.spade`
-supports `OFF`, `TOR`, `NA4`, and `NAPOT` with lowest-number-entry priority,
-M-mode default allow / S-mode and U-mode default deny (`!is_m_mode`), unlocked
-M-mode bypass, locked-entry M/X/R/W enforcement, and full multi-byte span
-checks across 4-byte PMP granules. The pinned memory adapter itself remains
-privilege-agnostic; it simply never sees a PMP-denied or `!amo_allowed`
-request, so accepted Avalon commands are strictly allowed transfers. PMP
-constrains only this core Avalon-MM master (not HPS accesses) and does not
-isolate S-mode from U-mode. Full detail is in
-[Machine/Supervisor/User CSR Unit, Exceptions, PMP, and Interrupts](./csr-and-traps.md).
+The core checks PMP in `FetchRequest` (2-byte Beat 1 at `pc`), `FetchResponse`
+(2-byte continuation at registered `pc_plus_2_r` for any 32-bit instruction),
+**`DataRequest`** (loads, stores, and atomics on registered `data_addr_r`), and
+**`CboCheck`** (4 × 8-byte = 8 × 4-byte granule scan over the 32-byte cache
+block) before the memory adapter receives a request. A single shared 30-bit
+matcher in `src/pmp.spade` (using NAPOT high masks pre-registered inside
+`ingrid_machine_csr` and a balanced 3-level priority tree) supports `OFF`,
+`TOR`, `NA4`, and `NAPOT` with lowest-number-entry priority, M-mode default
+allow / S-mode and U-mode default deny (`!is_m_mode`), unlocked M-mode bypass,
+locked-entry M/X/R/W enforcement, and full multi-byte span checks across 4-byte
+PMP granules. The memory adapter itself remains privilege-agnostic; it simply
+never sees a PMP-denied or `!amo_allowed` request, so accepted Avalon commands
+are strictly allowed transfers. PMP constrains only this core Avalon-MM master
+(not HPS accesses) and does not isolate S-mode from U-mode. Full detail is in
+[Unified Memory Model, PMAs, Ordering & Coherence](../architecture/memory-model-and-coherence.md)
+and [Machine/Supervisor/User CSR Unit, Exceptions, PMP, and Interrupts](./csr-and-traps.md).
 
 > [!WARNING]
 > **No Avalon bus-error detection inside the core:** `AvalonMasterMM` does not include an Avalon `response` (error/decode-error) input, so accessing an unmapped 32-bit physical address (outside BRAM `0x0..0x7FFF`, core MMIO `0x20000..0x203FF`, and DDR `0x8000_0000..0x83FF_FFFF`) does not raise a RISC-V synchronous trap. Instead, `ingrid_spade_core_wrapper` intercepts every unmapped 32-bit access locally before `mm_interconnect_0` and `avm_ddr`: reads return `0`, writes are dropped with zero bus traffic, and sticky `CACHE_CTRL.STATUS.ERR_UNMAPPED` is latched. Nonzero upper-32-bit addresses (`addr >> 32 != 0`) trap pre-bus inside `src/main.spade` (causes 1/5/7).
@@ -150,6 +155,8 @@ isolate S-mode from U-mode. Full detail is in
 ## Related Pages
 
 - [Ingrid Core Overview](./index.md)
+- [Unified Memory Model, PMAs, Ordering & Coherence](../architecture/memory-model-and-coherence.md)
 - [Control Unit and Top-Level FSM](./control-and-fsm.md)
+- [Sv39 Memory Management Unit (Standalone Unit)](./mmu-sv39.md)
 - [Platform Wrapper, CDC, and Peripherals](./platform-wrapper-and-bus.md)
 - [Avalon-MM Verification](../subsystems/rtl/avalon-verification.md)

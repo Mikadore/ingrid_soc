@@ -35,7 +35,8 @@ typed **Python + Ninja** build system.
 ### Architecture & Ingrid Core
 - [System Overview](architecture/system-overview.md) — High-level RV64IM SoC architecture, ownership boundaries, and roadmap.
 - [Memory & IRQ Map](architecture/memory-and-irq-map.md) — Core and HPS address spaces, BRAM layout, and interrupt routing.
-- [Ingrid Core Overview](core-overview/index.md) — Guided visual walkthrough of the core microarchitecture, Avalon-MM signaling, Platform Designer/HPS boundaries, and per-component reference pages.
+- [Unified Memory Model, PMAs, Ordering & Coherence](architecture/memory-model-and-coherence.md) — Authoritative living contract for PMAs, fault precedence, 16 KiB L1 cache, ISA ordering/`Zicbom`/`Zifencei`/`RV64A`, Cyclone V SDRAM inter-bank barriers, and HPS↔core coherence.
+- [Ingrid Core Overview](core-overview/index.md) — Guided visual walkthrough of the core microarchitecture, Avalon-MM signaling, Platform Designer/HPS boundaries, and per-component reference pages (including the standalone verified [Sv39 MMU](core-overview/mmu-sv39.md)).
 
 ### Subsystems
 - **Spade Core:** [Workspace & Simulation](subsystems/spade-core/workspace-and-sim.md) · [M-mode Traps & Interrupts](subsystems/spade-core/m-mode-traps.md) · [RV64M Extension](subsystems/spade-core/rv64m-extension.md)
@@ -53,4 +54,4 @@ typed **Python + Ninja** build system.
 - [CLINT (`mtime` / `mtimecmp` / `msip`)](features/clint.md) — Machine timer and software interrupts.
 
 ### History & Evolution
-- [Development Changelog & Legacy Doc Index](history/changelog.md) — Chronological record of decisions, Fmax experiments, hardware bring-up logs, and mapping from legacy `docs/01`–`29` IDs.
+- [Development Changelog & Legacy Doc Index](history/changelog.md) — Chronological record of decisions, Fmax experiments, hardware bring-up logs, and mapping from legacy `docs/01`–`29` IDs (including [ADR-35: Sv39 MMU Architecture & Contract](history/decisions/35-sv39-mmu-architecture-and-contract.md) and [Experiment 36: Memory, Cache & 50 MHz Timing Lessons](history/experiments/36-memory-cache-and-50mhz-timing-lessons.md)).

@@ -96,7 +96,7 @@ flowchart TD
     ALU["ingrid_alu<br/>src/alu.spade · combinational"]
     MUL["ingrid_multiplier<br/>src/multiplier.spade · 1-cycle"]
     DIV["ingrid_divider<br/>src/divider.spade · 64-step restoring"]
-    CSR["ingrid_machine_csr<br/>src/csr.spade · 44 M/S/PMP/Zicntr/envcfg CSRs"]
+    CSR["ingrid_machine_csr<br/>src/csr.spade · 131 M/S/PMP/Zicntr/Zihpm/envcfg CSRs"]
     MEM["ingrid_spade_memory<br/>src/memory_unit.spade + avalon_mm.spade · Avalon-MM"]
     FSM["CoreState FSM<br/>20 states · precise retirement"]
 
@@ -121,80 +121,92 @@ flowchart TD
     FSM -->|"next_pc, next_instruction"| PC
 ```
 
-### Why `Execute` and `Compute` Are Split
+### Why `Execute`, `Compute`, `CsrCommit`, and `TrapEntry` Are Split
 
 To meet the 50 MHz Cyclone V timing target cleanly, instruction execution is split across registered stages:
 
-1. **`Execute`** decompresses and decodes the fetched 16-bit (`RV64C`/`Zca`+`Zcb`+`Zcmop`) or 32-bit instruction, reads `rs1`/`rs2` from `regfile`, evaluates branch comparisons and combinational CSR queries, and latches ALU/`Zba`/`Zbb`/`Zbs`/MDU operands (`a`, `b`, `write_data`, `rd`, control flags) into `prepared`. System instructions (`ECALL`, `EBREAK`, `MRET`, `SRET`, `Zicsr`/`Zicntr`/`Zihpm`, `WFI`) and illegal instructions resolve immediately in `Execute` without entering `Compute`.
-2. **`Compute`** evaluates the combinational `ingrid_alu` and `ingrid_bitmanip` (`Zba`/`Zbb`/`Zbs`) strictly on the registered `prepared` operands, validates 16-bit-aligned branch/jump targets or sequential `pc + length_bytes` range, and either commits (`ALU`, `BitManip`, `FENCE`, `FENCE.I`, `Branch`, `JAL`/`JALR`), enters `CboCheck` → `CboExecute` (`Zicbom` `cbo.{inval,clean,flush}` after `menvcfg`/`senvcfg` privilege gating), or registers `data_addr_r <= alu.result` into `DataRequest` (loads/stores/atomics, where range, shared 30-bit PMP, and RAM-only `amo_allowed` checks execute pre-bus with zero combinational ALU→PMP path).
+1. **`Execute`** decompresses and decodes the fetched 16-bit (`RV64C`/`Zca`+`Zcb`+`Zcmop`) or 32-bit instruction in parallel with the `regfile` read (`rs1`/`rs2` indexed directly from `fetched_r` bits), evaluates branch comparisons, and latches ALU/`Zba`/`Zbb`/`Zbs`/MDU/CSR/`MRET`/`SRET`/CBO operands and control flags into `prepared`. Only illegal encodings, `ECALL`, `EBREAK`, and `WFI` resolve directly in `Execute` (traps latch into `TrapEntry`).
+2. **`Compute`** evaluates the combinational `ingrid_alu`, `ingrid_bitmanip` (`Zba`/`Zbb`/`Zbs`), CSR queries (`csr_check` from registered `prepared`), `MRET`/`SRET`, and S/U `menvcfg`/`senvcfg` gating for `cbo.*`, validates 16-bit-aligned branch/jump targets or sequential `pc + length_bytes` range, and either commits (`ALU`, `BitManip`, `FENCE`, `FENCE.I`, `Branch`, `JAL`/`JALR`, `MRET`/`SRET`), latches `(csr_old_r, csr_wdata_r, csr_wen_r)` into **`CsrCommit`** (so `decode` never drives CSR FFs combinationally), enters `CboCheck` → `CboExecute` (`Zicbom`), or registers `data_addr_r <= alu.result` into `DataRequest` (where range, shared 30-bit PMP, and RAM-only `amo_allowed` checks execute pre-bus with zero combinational ALU→PMP path).
+3. **`TrapEntry`** applies registered `(trap_cause_r, trap_tval_r, trap_epc_r)` to `ingrid_machine_csr` in a dedicated 1-cycle state, decoupling PMP/ALU/IRQ detection from CSR delegation and 64-bit `mtvec`/`stvec` vector addition.
 
 ### CoreState FSM Overview
 
 ```mermaid
 stateDiagram-v2
     [*] --> FetchRequest : rst
-    FetchRequest --> FetchRequest : irq / fetch addr or PMP trap / !fetch_ready
+    FetchRequest --> TrapEntry : irq / fetch addr or PMP trap
+    FetchRequest --> FetchRequest : fetch_allowed & !fetch_ready
     FetchRequest --> FetchResponse : fetch_allowed & fetch_ready
     FetchResponse --> FetchResponse : !fetch_done
-    FetchResponse --> FetchRequest : fetch_fault (cause 1)
-    FetchResponse --> FetchHiRequest : 32-bit straddle at pc+2
+    FetchResponse --> TrapEntry : fetch_fault or Beat-2 range/PMP fault (cause 1)
+    FetchResponse --> FetchHiRequest : 32-bit straddle at (pc & 7) == 6
     FetchResponse --> Execute : instr ready (2B or 4B)
     FetchHiRequest --> FetchHiResponse : Beat-2 handshake
+    FetchHiResponse --> TrapEntry : fetch_fault (cause 1)
     FetchHiResponse --> Execute : Beat-2 merged
 
-    Execute --> FetchRequest : trap / mret / sret / csr_commit
+    Execute --> TrapEntry : illegal / ECALL / EBREAK / U-WFI / !seq_ok WFI
     Execute --> Wait : M/S WFI & seq_ok
     Execute --> MduRequest : Multiply / Divide
-    Execute --> Compute : ALU / BitManip / Load / Store / Atomic / Branch / Jump / Fence / CBO
+    Execute --> Compute : ALU / BitManip / Load / Store / Atomic / Branch / Jump / Fence / CBO / CSR / MRET / SRET
 
-    Compute --> FetchRequest : trap / ALU / BitManip / Branch / Jump / acknowledged Fence
-    Compute --> Compute : Fence waits for platform barrier
+    Compute --> TrapEntry : target / seq / CSR / MRET / SRET / CBO priv trap
+    Compute --> CsrCommit : valid CSR
+    CsrCommit --> FetchRequest : direct_write_valid + rd wr + pc+len
+    Compute --> FetchRequest : ALU / BitManip / Branch / Jump / MRET / SRET / acked Fence or Fence.I
+    Compute --> Compute : Fence / Fence.I waits for order_ack
     Compute --> CboCheck : permitted CBO (data_addr_r <= rs1 & ~31)
     CboCheck --> CboCheck : scanning 4x8B block chunks (PMP + RAM)
-    CboCheck --> FetchRequest : range / PMP / !amo_allowed fault (cause 7)
+    CboCheck --> TrapEntry : range / PMP / !amo_allowed fault (cause 7)
     CboCheck --> CboExecute : all 32B block checks passed
     CboExecute --> CboExecute : !cbo_ack
     CboExecute --> FetchRequest : cbo_ack (clears reservation, retires)
     Compute --> DataRequest : Load / Store / Atomic & seq_ok (data_addr_r <= alu.result)
 
-    DataRequest --> FetchRequest : range / PMP / !amo_allowed / atomic misalign
+    DataRequest --> TrapEntry : range / PMP / !amo_allowed / atomic misalign
     DataRequest --> AtomicOrderBefore : valid atomic prior to data operation
-    AtomicOrderBefore --> DataRequest : platform barrier acknowledged
-    DataRequest --> AtomicOrderAfter : SC fail
+    AtomicOrderBefore --> DataRequest : order_ack
+    DataRequest --> AtomicOrderAfter : sc_fail_enter (latches sc_failed_r, zero bus write)
     DataRequest --> DataRequest : !data_ready
     DataRequest --> DataResponse : Load / Store / LR / valid SC
     DataRequest --> AmoReadResponse : AMO read handshake
     DataResponse --> DataResponse : !data_done
-    DataResponse --> FetchRequest : non-atomic completion or fault
-    DataResponse --> AtomicOrderAfter : LR or SC completion
+    DataResponse --> TrapEntry : data_fault (cause 4/6)
+    DataResponse --> FetchRequest : non-atomic completion
+    DataResponse --> AtomicOrderAfter : LR or valid SC completion
     AmoReadResponse --> AmoWriteRequest : AMO read done (non-interruptible)
     AmoWriteRequest --> AmoWriteResponse : AMO write handshake
     AmoWriteResponse --> AtomicOrderAfter : AMO commit
-    AtomicOrderAfter --> FetchRequest : platform barrier acknowledged
+    AtomicOrderAfter --> FetchRequest : order_ack (commits failed SC if sc_failed_r)
 
-    MduRequest --> FetchRequest : !seq_ok trap (cause 1)
+    MduRequest --> TrapEntry : !seq_ok trap (cause 1)
     MduRequest --> MduRequest : !mdu_request_accepted
     MduRequest --> MduResponse : mdu_request_accepted
     MduResponse --> MduResponse : !mdu_response_valid
     MduResponse --> FetchRequest : mdu_response_consumed
 
     Wait --> Wait : (mie & mip) == 0
-    Wait --> FetchRequest : (mie & mip) != 0 (trap if enabled, else pc+len)
+    Wait --> TrapEntry : wait_wake_trap (epc <= pc+len)
+    Wait --> FetchRequest : wait_wake & !irq_enabled (resume pc+len)
+
+    TrapEntry --> FetchRequest : apply trap_*_r, clear reservation, pc <= trap_target
 ```
 
 ### Typical Execution-Phase Latencies (Excluding Bus Wait)
 
 | Instruction Class | States After `FetchResponse` | Execution Cycles | Notes |
 |---|---|---:|---|
-| `ECALL`, `EBREAK`, `Illegal` | `Execute` | 1 | Enters trap handler directly (`FetchRequest`). |
-| `CSR*`, `MRET` | `Execute` | 1 | Commits CSR + `rd` (or restores `mstatus`/`pc`) in `Execute`. |
-| `WFI` (when `(mie & mip) == 0`) | `Execute` → `Wait` | 1 + wait | No bus traffic in `Wait`; wakes on `(mie & mip) != 0`. |
-| `ALU`, `PAUSE` (`Zihintpause`), `Zihintntl`, `Zicbop`, `Branch`, `JAL`/`JALR` | `Execute` → `Compute` | 2 | Commits in `Compute` with zero `order_req` barrier. |
+| `ECALL`, `EBREAK`, `Illegal` | `Execute` → `TrapEntry` | 2 | Latches trap in `Execute`, applies in `TrapEntry`, fetches handler in `FetchRequest`. |
+| `MRET`, `SRET` | `Execute` → `Compute` | 2 | Restores privilege/`MIE`/`SIE`/`pc` and clears reservation in `Compute`. |
+| `CSR*` (`Zicsr`/`Zicntr`/`Zihpm`) | `Execute` → `Compute` → `CsrCommit` | 3 | Queries/validates in `Compute`, commits `csr_wdata_r` + `rd` in `CsrCommit`. |
+| `WFI` (when `(mie & mip) == 0`) | `Execute` → `Wait` | 1 + wait | No bus traffic in `Wait`; wakes on `(mie & mip) != 0` (traps via `TrapEntry` if globally eligible). |
+| `ALU`, `BitManip`, `PAUSE` (`Zihintpause`), `Zihintntl`, `Zicbop`, `Zimop`/`Zcmop`, `Branch`, `JAL`/`JALR` | `Execute` → `Compute` | 2 | Commits in `Compute` with zero `order_req` barrier. |
 | `FENCE` (non-`PAUSE`), `FENCE.I` (`Zifencei`) | `Execute` → `Compute` | 2 + barrier | Asserts `order_req` (plus `fence_i_req` for L1 invalidation on `FENCE.I`) and waits in `Compute` for `order_ack`. |
+| `Zicbom` (`cbo.{inval,clean,flush}`) | `Execute` → `Compute` → `CboCheck` (4 cycles) → `CboExecute` | 6 + maint | 4-cycle 32 B block PMP/RAM scan in `CboCheck`, then waits in `CboExecute` for `cbo_ack`. |
 | `MUL`, `MULH`, `MULHU`, `MULHSU`, `MULW` | `Execute` → `MduRequest` → `MduResponse` | 3 | Registered 64×64→128 multiply (1 cycle in `MduResponse`). |
 | `DIV*`/`REM*` (divisor == 0) | `Execute` → `MduRequest` → `MduResponse` | 3 | Fast-path zero-divisor result (1 cycle in `MduResponse`). |
 | `DIV*`/`REM*` (divisor != 0) | `Execute` → `MduRequest` → `MduResponse` | 67 | 64 restoring cycles + 1 `Response` cycle in `ingrid_divider`. |
-| `Load` / `Store` | `Execute` → `Compute` → `DataRequest` → `DataResponse` | 5 + bus | `Execute` (1) + `Compute` (1) + 3-cycle data phase on a latency-0 slave or local misalignment (`bus` = extra `waitrequest`/`WaitRead` cycles); out-of-range traps in `DataRequest` in 3 cycles. |
+| `Load` / `Store` | `Execute` → `Compute` → `DataRequest` → `DataResponse` | 5 + bus | `Execute` (1) + `Compute` (1) + 3-cycle data phase on a latency-0 slave or local misalignment (`bus` = extra `waitrequest`/`WaitRead` cycles); out-of-range/PMP traps via `TrapEntry` from `DataRequest`. |
 
 ---
 
@@ -203,10 +215,10 @@ stateDiagram-v2
 A single 64-bit, byte-addressed Avalon-MM master (`avm_*`) serves both instruction fetches and data accesses through `ingrid_spade_memory` (`src/memory_unit.spade`). Its signal bundle `AvalonMasterMM<DWIDTH, AWIDTH>` and helpers live in the shared `src/avalon_mm.spade` module alongside the reversed `AvalonSlaveMM` view used by UART and CLINT.
 
 - **One command at a time, `waitrequestAllowance = 0`:** a command transfers on the rising clock edge where its command signal is asserted, `avm_waitrequest` is low, and reset is deasserted (shared reset-gated acceptance predicates). While `avm_waitrequest` is high, the adapter holds `avm_address`, `avm_read`/`avm_write`, `avm_writedata`, and `avm_byteenable` stable.
-- **Word-aligned address + byte-lane steering:** `avm_address` is always `address & 0xFFFF_FFF8` (8-byte aligned). The low three address bits `address[2:0]` shift `avm_byteenable` and `avm_writedata` to the target little-endian lanes (4-byte instruction fetches enable `0x0F` when `pc[2] == 0` and `0xF0` when `pc[2] == 1`).
-- **Variable read latency (0 or more cycles):** reads accept `avm_readdatavalid` either on the same rising edge as command acceptance (latency-0 slaves such as `ingrid_uart` and `ingrid_clint`) or on any later edge (`WaitRead`, such as `onchip_memory2_0` and `ingrid_mailbox` through the QSys clock crossing).
+- **Word-aligned address + byte-lane steering:** `avm_address` is always `address & 0xFFFF_FFF8` (8-byte aligned). The low three address bits `address[2:0]` shift `avm_byteenable` and `avm_writedata` to the target little-endian lanes (RV64C `IALIGN=16` instruction fetches enable `0x0F`/`0x3C`/`0xF0` for 4-byte reads at offsets `0`/`2`/`4` and `0xC0` for the 2-byte Beat-1 read at offset `6`).
+- **Variable read latency (0 or more cycles):** reads accept `avm_readdatavalid` either on the same rising edge as command acceptance (latency-0 slaves such as `ingrid_uart`, `ingrid_clint`, and `ingrid_cache_ctrl.s0`) or on any later edge (`WaitRead`, such as `onchip_memory2_0` and `ingrid_mailbox` through the QSys clock crossing).
 - **Arbitration and response tagging:** `ingrid_spade_memory` merges `data_req` and `fetch_req` into one `pending` slot (`data_req` wins if both assert simultaneously) and remembers whether the in-flight transaction is a fetch or data access. In the sequential core, fetch and data states are mutually exclusive.
-- **No Avalon `response` (bus-error) port:** the core's Avalon-MM master does **not** expose an `avm_response` error input. Unmapped interconnect addresses or slave timeouts cannot be detected by the core; only address-range checks (`addr >> 32 != 0`) and natural-alignment checks generate memory access/misaligned faults.
+- **No Avalon `response` (bus-error) port:** the core's Avalon-MM master does **not** expose an `avm_response` error input. Unmapped 32-bit addresses are intercepted locally inside `ingrid_spade_core_wrapper` (returning `0` on read, dropping writes, and setting `CACHE_CTRL.STATUS.ERR_UNMAPPED` with zero bus traffic), while upper-64-bit range checks (`addr >> 32 != 0`), PMP checks, `!amo_allowed` RAM guards, and natural-alignment checks trap synchronously pre-bus. See [Unified Memory Model & Coherence](../architecture/memory-model-and-coherence.md).
 
 ```mermaid
 sequenceDiagram
@@ -302,9 +314,9 @@ All base addresses, spans, and register offsets are declared once in `build.py` 
 
 ### C. Taking a Trap or Interrupt and Returning via `MRET` / `SRET`
 
-- **Synchronous trap** (e.g., illegal instruction in `Execute`, misaligned branch target in `Compute`, out-of-range/PMP-denied/`!amo_allowed` access in `DataRequest`, misaligned store in `DataResponse`): the core suppresses all architectural register writes, stores, `minstret` increments, and sequential PC updates, and clears any `LR`/`SC` reservation. Traps from S/U-mode with `medeleg[code] == 1` delegate to S-mode (`sepc <= pc & ~1`, `scause <= cause`, `stval <= tval`, `SPP <= priv`, `SPIE <= SIE`, `SIE <= 0`, `pc <= stvec & ~3`); all other traps enter M-mode (`mepc <= pc & ~1`, `mcause <= cause`, `mtval <= tval`, `MPP <= priv`, `MPIE <= MIE`, `MIE <= 0`, `pc <= mtvec & ~3`).
-- **Asynchronous interrupt:** sampled **only** at the `FetchRequest` boundary (or when waking from `Wait`; suppressed mid-`AMO`). M-mode interrupts (`MEI > MSI > MTI`) preempt S/U-mode unconditionally and jump to `mtvec`; delegated S-mode interrupts (`SEI > SSI > STI` via `mideleg = 0x0222`) jump to `stvec` (`base + 4*code` in vectored mode, or `base` in direct mode).
-- **`MRET` / `SRET`:** resolve in `Execute`, check that `mepc` / `sepc` is 16-bit aligned (`& 1 == 0`) and in the 32-bit physical space, restore privilege and `MIE`/`SIE` from `MPP`/`SPP` and `MPIE`/`SPIE`, clear any `LR`/`SC` reservation, redirect `pc <= epc`, and enter `FetchRequest`.
+- **Synchronous trap** (e.g., illegal instruction in `Execute`, misaligned branch target or illegal CSR/CBO in `Compute`, out-of-range/PMP-denied/`!amo_allowed` access in `DataRequest`/`CboCheck`, misaligned load/store in `DataResponse`): the core suppresses all architectural register writes, stores, `minstret` increments, and sequential PC updates, latches `(trap_cause_r, trap_tval_r, trap_epc_r)` into `TrapEntry`, and clears any `LR`/`SC` reservation. Traps from S/U-mode with `medeleg[code] == 1` delegate to S-mode (`sepc <= pc & ~1`, `scause <= cause`, `stval <= tval`, `SPP <= priv`, `SPIE <= SIE`, `SIE <= 0`, `pc <= stvec & ~3`); all other traps enter M-mode (`mepc <= pc & ~1`, `mcause <= cause`, `mtval <= tval`, `MPP <= priv`, `MPIE <= MIE`, `MIE <= 0`, `pc <= mtvec & ~3`).
+- **Asynchronous interrupt:** sampled **only** at the `FetchRequest` boundary (or when waking from `Wait`; suppressed mid-`AMO` and mid-`CboExecute`). M-mode interrupts (`MEI > MSI > MTI`) preempt S/U-mode unconditionally and jump via `TrapEntry` to `mtvec`; delegated S-mode interrupts (`SEI > SSI > STI` via `mideleg = 0x0222`) jump via `TrapEntry` to `stvec` (`base + 4*code` in vectored mode, or `base` in direct mode).
+- **`MRET` / `SRET`:** resolve in `Compute`, check that `mepc` / `sepc` is 16-bit aligned (`& 1 == 0`) and in the 32-bit physical space, restore privilege and `MIE`/`SIE` from `MPP`/`SPP` and `MPIE`/`SPIE`, clear any `LR`/`SC` reservation, redirect `pc <= epc`, and enter `FetchRequest`.
 
 ### D. Sleeping and Waking on `WFI`
 
@@ -327,10 +339,12 @@ All base addresses, spans, and register offsets are declared once in `build.py` 
 | [ALU and RV64M Multiply/Divide](./alu-and-rv64m.md) | `src/alu.spade`, `src/multiplier.spade`, `src/divider.spade` | Registered ALU boundary, 1-cycle multiplier, 64-step restoring divider, corner cases |
 | [Machine/Supervisor/User CSRs, Traps & HPM](./csr-and-traps.md) | `src/csr.spade`, `src/pmp.spade`, `src/main.spade` | 131 CSRs (44 M/S/PMP/`Zicntr`/envcfg + 87 hardwired-zero `Zihpm`), WARL masks, exception priority, `MRET`/`SRET`, future live-HPM roadmap |
 | [Avalon-MM Memory Unit](./avalon-memory-unit.md) | `src/avalon_mm.spade`, `src/memory_unit.spade` | Shared bundle subset/helpers, single-master arbitration, byte-enable/lane steering, load extension, fault split |
-| [Platform Wrapper, CDC, and Peripherals](./platform-wrapper-and-bus.md) | `platform/ghrd/ip/ingrid_*`, `soc_system.qsys`, `build.py` | QSys wrapper, clock/reset domains, shared BRAM, bringup/mailbox/UART/CLINT |
+| [Sv39 Memory Management Unit (Standalone Unit)](./mmu-sv39.md) | `src/mmu.spade`, `sim/test/test_spade_mmu.py` | Standalone verified Bare/Sv39 PTW, Svade A/D policy, 16-entry unified FF TLB, `SFENCE.VMA` contract (not yet integrated into `ingrid_spade_core`) |
+| [Platform Wrapper, CDC, and Peripherals](./platform-wrapper-and-bus.md) | `platform/ghrd/ip/ingrid_*`, `soc_system.qsys`, `build.py` | QSys wrapper, clock/reset domains, shared BRAM, bringup/mailbox/UART/CLINT/cache_ctrl |
 
 ### Normative Feature and Subsystem Specs
 
+- [Unified Memory Model, PMAs, Ordering & Coherence](../architecture/memory-model-and-coherence.md)
 - [M-Mode Trap and Interrupt MVP Contract](../subsystems/spade-core/m-mode-traps.md)
 - [RV64M Multiply and Divide Extension](../subsystems/spade-core/rv64m-extension.md)
 - [Spade Workspace and Simulation Path](../subsystems/spade-core/workspace-and-sim.md)

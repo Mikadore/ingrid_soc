@@ -29,6 +29,7 @@ The Swim-generated `build/spade.quartus.sv` is compiled ahead of `ingrid_spade_c
 | `irq_external` | `interrupt start` | `irq_external[1:0]` In 2 (`INDIVIDUAL_REQUESTS`) | `clk` / `reset` | Bit 0 = `mailbox_irq_crosser.sender`, Bit 1 = `ingrid_uart.irq_sender` |
 | `irq_software` | `conduit end` | `irq_software` In 1 | `clk` / `reset` | Direct `core_pll` conduit from `ingrid_clint.irq_software` |
 | `irq_timer` | `conduit end` | `irq_timer` In 1 | `clk` / `reset` | Direct `core_pll` conduit from `ingrid_clint.irq_timer` |
+| `mtime_value` | `conduit end` | `mtime_value[63:0]` In 64 | `clk` / `reset` | Direct `core_pll` conduit carrying live 64-bit `ingrid_clint` `MTIME` into `ingrid_spade_core` for the read-only `Zicntr` `time` CSR (`0xC01`) |
 | `debug` | `conduit end` | `dbg_addr[4:0]` In 5, `dbg_value[63:0]` Out 64 | `clk` / `reset` | Asynchronous architectural register observation |
 
 ### Internal Wrapper Logic (Address Isolation, DDR Bank Ordering, and Warm-Restart Shim)
@@ -49,7 +50,7 @@ The Swim-generated `build/spade.quartus.sv` is compiled ahead of `ingrid_spade_c
    - runs **Platform DDR Drain** (`DRAIN_DDR = 8`: `cache.drain` + per-dirty-bank readbacks) followed by **`cache.inval`** (`INVAL_CACHE = 9`);
    - only **after** all barriers, DDR drain, and cache invalidation complete, transitions to `C_HOLD_RESET` (`HOLD_RESET = 10`), asserts `core_soft_rst <= 1` and `periph_soft_rst <= 1` (resetting the core, `ingrid_uart`, `ingrid_clint`, and `ingrid_cache_ctrl`), clears the legacy halt snapshot, and raises `drain_ack = 1` (publishing 4-bit Gray-coded `drain_stage_gray[3:0]` throughout);
    - holds reset while `ingrid_bringup` pulses `mbox_soft_rst` on `clk_0`, increments `RESTART_EPOCH`, and raises `reset_phase_go`; after the synchronized flush window, the wrapper drops `periph_soft_rst`, raises `reset_ack`, closes the 4-phase handshake, and enters `C_RUN` (`AUTO_RESUME=1`) or `C_HELD` (`AUTO_RESUME=0`).
-5. **External interrupt OR-reduction & legacy halt snapshot:** `wire core_irq_external = |irq_external;` combines bit 0 (mailbox via `mailbox_irq_crosser`) and bit 1 (UART, native `core_pll`). Legacy `core_halt` stays `0` under the M/U-mode trap architecture, while `core_released` reports core reset release back to `ingrid_bringup`.
+5. **External interrupt OR-reduction & legacy halt snapshot:** `wire core_irq_external = |irq_external;` combines bit 0 (mailbox via `mailbox_irq_crosser`) and bit 1 (UART, native `core_pll`). Legacy `core_halt` stays `0` under the M/S/U-mode trap architecture, while `core_released` reports core reset release back to `ingrid_bringup`.
 
 ---
 
@@ -72,8 +73,8 @@ flowchart LR
     LOCK -->|"reset_in1"| CRST
     PLL -->|"outclk0 (core_clock_hz)"| CRST
 
-    CRST -->|"reset_out"| CORE["ingrid_spade_core<br/>ingrid_uart · ingrid_clint<br/>mailbox_irq_crosser.sender"]
-    RST50 -->|"50 MHz reset"| PERIPH50["mm_bridge_0 · onchip_memory2_0<br/>ingrid_bringup · ingrid_mailbox<br/>mailbox_irq_crosser.receiver"]
+    CRST -->|"reset_out"| CORE["ingrid_spade_core · ingrid_cache_l1_v0<br/>ingrid_uart · ingrid_clint · ingrid_cache_ctrl.s0<br/>mailbox_irq_crosser.sender"]
+    RST50 -->|"50 MHz reset"| PERIPH50["mm_bridge_0 · onchip_memory2_0<br/>ingrid_bringup · ingrid_mailbox · ingrid_cache_ctrl.s1<br/>mailbox_irq_crosser.receiver"]
 ```
 
 ### SDC CDC Constraints (`platform/ghrd/DE10_NANO_SOC_GHRD.sdc`)
@@ -160,8 +161,8 @@ Memory partitioning (authoritative in `build.py`):
 
 ## 5. Declarative Map Generation and Vertical-Slice Simulation
 
-- **Single source of truth (`build.py` → `pybuild.mapgen` & `pybuild.qsys_stage`):** `PlatformMapConfig` in `build.py` declares `core_clock_hz` (50 MHz default), the verified `f2h_irq0[3]` HPS IRQ mapping, and all peripheral/bring-up maps, generating `ingrid_bringup_map_pkg.sv`, `ingrid_mbox_map_pkg.sv`, `ingrid_uart_map_pkg.sv` (including `INGRID_UART_BAUD_DIVISOR`), `ingrid_clint_map_pkg.sv` (including `INGRID_CLINT_TICK_HZ`), and `ingrid_platform.{h,ld,rs,zig,json}` under `build/generated/`. During QSys staging, Ninja patches `core_pll.gui_output_clock_frequency0` in the staged `build/ghrd/soc_system.qsys` via `pybuild.qsys_stage` and copies the generated SystemVerilog map packages into `build/ghrd/ip/ingrid_*/` before `qsys-generate` runs.
-- **Simplified two-clock boot slice (`sim/bringup/ingrid_boot_slice_sim.sv`):** instantiates `ingrid_spade_core_wrapper`, `ingrid_bringup`, `ingrid_mailbox`, `ingrid_uart_wrapper`, and `ingrid_clint_wrapper` across independent `clk40` and `clk50` clocks with a 3-stage `clk40` model of `altera_irq_clock_crosser`, exercising full bootloader→payload handoff, core-to-HPS `irq_hps` notifications (boot-ready, accept, reject, `PAYLOAD_ACTIVE`, unsolicited payload), multi-run warm restarts, UART IRQ echo, and CLINT timer/software interrupts under Verilator and Questa.
+- **Single source of truth (`build.py` → `pybuild.mapgen` & `pybuild.qsys_stage`):** `PlatformMapConfig` in `build.py` declares `core_clock_hz` (50 MHz default), the verified `f2h_irq0[3]` HPS IRQ mapping, and all peripheral/bring-up/cache-control maps, generating `ingrid_bringup_map_pkg.sv`, `ingrid_mbox_map_pkg.sv`, `ingrid_uart_map_pkg.sv` (including `INGRID_UART_BAUD_DIVISOR`), `ingrid_clint_map_pkg.sv` (including `INGRID_CLINT_TICK_HZ`), `ingrid_cache_ctrl_map_pkg.sv`, and `ingrid_platform.{h,ld,rs,zig,json}` under `build/generated/`. During QSys staging, Ninja patches `core_pll.gui_output_clock_frequency0` in the staged `build/ghrd/soc_system.qsys` via `pybuild.qsys_stage` and copies the generated SystemVerilog map packages into `build/ghrd/ip/ingrid_*/` before `qsys-generate` runs.
+- **Simplified two-clock boot slice (`sim/bringup/ingrid_boot_slice_sim.sv`):** instantiates `ingrid_spade_core_wrapper` (real `ingrid_spade_core` + `ingrid_cache_l1_v0`), `ingrid_bringup`, `ingrid_mailbox`, `ingrid_uart_wrapper`, `ingrid_clint_wrapper`, and `ingrid_cache_ctrl` across independent `clk40` and `clk50` clocks with a 3-stage `clk40` model of `altera_irq_clock_crosser`, exercising full bootloader→payload handoff, core-to-HPS `irq_hps` notifications (boot-ready, accept, reject, `PAYLOAD_ACTIVE`, unsolicited payload), DDR3/L1/`Zicbom`/`Zifencei`/`PAUSE` coherence, multi-run warm restarts, UART IRQ echo, and CLINT timer/software interrupts under Verilator and Questa.
 - **Real QSys interconnect & clock-crosser restart torture bench (`sim/bringup/ingrid_restart_qsys_sim.sv`):** instantiates the actual generated `soc_system_mm_interconnect_0` (with all four `altera_avalon_st_handshake_clock_crosser` instances) and `altera_irq_clock_crosser` to stress-test posted-write draining, Avalon-MM command stability during stalls, stalled-target fault injection, multi-clock-phase/multi-seed consecutive warm restarts, and zero late writes / phantom tokens under Verilator and Questa. Live DE10-Nano hardware verification of both UIO SPI 43 interrupts and repeatable warm core restart (`--hold` and `--auto-resume`, with FPGA configuration performed manually over JTAG) is recorded in [31-hps-uio-irq-and-warm-restart-bringup.md](../history/bringup-log/31-hps-uio-irq-and-warm-restart-bringup.md); stalled-target watchdog fault recovery remains simulation-only, and fabric UART RX board validation, dedicated live RV64M/CLINT runs, and Rust-controlled FPGA programming remain pending.
 
 ---
@@ -169,8 +170,9 @@ Memory partitioning (authoritative in `build.py`):
 ## Related Pages
 
 - [Ingrid Core Overview](./index.md)
+- [Unified Memory Model, PMAs, Ordering & Coherence](../architecture/memory-model-and-coherence.md)
 - [Avalon-MM Memory Unit](./avalon-memory-unit.md)
-- [Machine CSRs, Exceptions, and Interrupts](./csr-and-traps.md)
+- [Machine/Supervisor/User CSRs, Exceptions, PMP, and Interrupts](./csr-and-traps.md)
 - [HPS-Controlled Boot and Mailbox Handoff](../features/hps-boot-handoff.md)
 - [DDR3 Main Memory & Unified L1 Cache](../features/ddr3-and-l1-cache.md)
 - [Fabric Avalon-MM UART and DE10-Nano Wiring](../features/fabric-uart.md)

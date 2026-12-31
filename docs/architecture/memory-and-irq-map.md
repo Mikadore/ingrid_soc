@@ -101,16 +101,22 @@ permissions, `L` lock (including locking `pmpaddr[i-1]` for a locked TOR entry
 entry enforces permissions in M-mode too.
 
 PMP is checked before the core's Avalon-MM transaction is issued (`FetchRequest`
-for 2-byte/4-byte fetches, `DataRequest` for loads/stores/atomics on registered
-`data_addr_r`): denied fetches trap as cause 1 and denied loads/stores/atomics
-as causes 5/7 with no `avm_read`/`avm_write` assertion, so denied accesses
-cannot write BRAM or cause UART/mailbox/CLINT side effects. PMP confines **only
-the core's single Avalon-MM master** — HPS's separate path into shared BRAM and
-peripherals is outside PMP scope. In addition, PMP applies identically to
-S-mode and U-mode (`!is_m_mode`), so it isolates M-mode from S/U-mode rather
-than S-mode from U-mode. `satp` is hardwired `0` (`Bare`, no MMU) and
-`SFENCE.VMA` traps as Illegal Instruction. See
-[Supervisor Mode & Resident M-Monitor](../features/s-mode-and-monitor.md).
+for 2-byte Beat 1 at `pc`, `FetchResponse` for 2-byte Beat 2 at registered
+`pc_plus_2_r` on 32-bit instructions, `DataRequest` for loads/stores/atomics on
+registered `data_addr_r`, and `CboCheck` scanning 4 × 8-byte = 8 × 4-byte
+granules across the 32-byte `Zicbom` cache block): denied fetches trap as cause
+1 and denied loads/stores/atomics/`cbo.*` as causes 5/7 with no `avm_read`/
+`avm_write` or `cbo_req` assertion, so denied accesses cannot write BRAM or
+cause UART/mailbox/CLINT side effects. PMP confines **only the core's single
+Avalon-MM master** — HPS's separate path into shared BRAM and peripherals is
+outside PMP scope. In addition, PMP applies identically to S-mode and U-mode
+(`!is_m_mode`), so it isolates M-mode from S/U-mode rather than S-mode from
+U-mode. On current `master`, `satp` is hardwired `0` (`Bare`, no MMU) and
+`SFENCE.VMA` traps as Illegal Instruction while the standalone Sv39 MMU unit
+(`src/mmu.spade`) is verified separately in Verilator cocotb. See
+[Unified Memory Model, PMAs, Ordering & Coherence](./memory-model-and-coherence.md),
+[Sv39 Memory Management Unit (Standalone Unit)](../core-overview/mmu-sv39.md),
+and [Supervisor Mode & Resident M-Monitor](../features/s-mode-and-monitor.md).
 
 ## HPS Address Space (ARM Cortex-A9)
 
@@ -186,3 +192,11 @@ tables are rendered automatically from `PlatformMapConfig` in `build.py` by
 `pybuild.mapgen` into `build/generated/` (and published under
 **Architecture → Generated Platform Map Reference** in the Sphinx build via
 `uv run ingrid build docs`).
+
+## Related Pages
+
+- [System Architecture Overview](./system-overview.md)
+- [Unified Memory Model, PMAs, Ordering & Coherence](./memory-model-and-coherence.md)
+- [Generated Platform Map Reference](./generated-platform-map.md)
+- [Sv39 Memory Management Unit (Standalone Unit)](../core-overview/mmu-sv39.md)
+- [DDR3 Main Memory & Unified L1 Cache](../features/ddr3-and-l1-cache.md)

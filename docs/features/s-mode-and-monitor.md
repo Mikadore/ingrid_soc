@@ -10,9 +10,12 @@ Ingrid implements single-hart RISC-V **Supervisor mode (S-mode)** with
 
 > [!WARNING]
 > **Explicit `satp=Bare` No-MMU Scope Boundary:**
-> `satp` (`0x180`) is hardwired to `0` (`MODE = Bare`); writes to `satp` are
-> ignored and read back `0`. `SFENCE.VMA` is **not** implemented and traps as
-> Illegal Instruction (cause 2). This milestone is **not** an MMU and is
+> On current `master`, `satp` (`0x180`) on `ingrid_spade_core` is hardwired to
+> `0` (`MODE = Bare`); writes to `satp` are ignored and read back `0`, and
+> `SFENCE.VMA` traps as Illegal Instruction (cause 2). The standalone Sv39 MMU
+> unit (`src/mmu.spade`) is verified in Verilator cocotb (see
+> [Sv39 Memory Management Unit (Standalone Unit)](../core-overview/mmu-sv39.md))
+> but is **not yet integrated into `ingrid_spade_core`**; this milestone is
 > **not** Linux-ready.
 >
 > **PMP Does Not Isolate S-Mode From U-Mode:**
@@ -20,7 +23,8 @@ Ingrid implements single-hart RISC-V **Supervisor mode (S-mode)** with
 > (`!is_m_mode`). PMP isolates the M-mode monitor, mailbox, and CLINT from
 > S/U-mode, but it does **not** isolate S-mode kernel memory from U-mode tasks.
 > Any U-mode code launched under `satp=Bare` shares S-mode's PMP permissions
-> unless/until a future MMU or dynamic PMP reprogramming policy is added.
+> unless/until Sv39 MMU core integration or a dynamic PMP reprogramming policy
+> lands.
 
 ---
 
@@ -218,6 +222,8 @@ on `f2h_req`: `[0..4] event_seq (u32)`, `[4..8] mbox_seq (u32)`,
 
 ## Related Pages
 
+- [Unified Memory Model, PMAs, Ordering & Coherence](../architecture/memory-model-and-coherence.md)
+- [Sv39 Memory Management Unit (Standalone Unit)](../core-overview/mmu-sv39.md)
 - [Machine/Supervisor/User CSRs, Exceptions, PMP & Interrupts](../core-overview/csr-and-traps.md)
 - [Memory & Interrupt Map](../architecture/memory-and-irq-map.md)
 - [HPS Boot Handoff](./hps-boot-handoff.md)

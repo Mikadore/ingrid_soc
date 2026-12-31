@@ -38,7 +38,7 @@ flowchart TB
 
     subgraph CLKCORE["Core PLL Domain (core_pll)"]
         direction LR
-        CORE["ingrid_spade_core_wrapper<br/>RV64IM + M/U + PMP + ingrid_cache_l1_v0"]
+        CORE["ingrid_spade_core_wrapper<br/>RV64IMACSU + M/S/U + PMP + ingrid_cache_l1_v0"]
         UART["ingrid_uart<br/>0x20100"]
         CLINT["ingrid_clint<br/>0x20200"]
         CCTRL["ingrid_cache_ctrl<br/>Core 0x20300 · HPS LW 0x9000"]
@@ -61,7 +61,10 @@ flowchart TB
 ```
 
 For detailed signaling diagrams and per-module internals of the core itself,
-continue to the [Ingrid Core Overview](../core-overview/index.md).
+continue to the [Ingrid Core Overview](../core-overview/index.md); for the
+authoritative PMA, fault-precedence, L1 cache, ISA ordering/atomics, and
+HPS↔core coherence contract, see
+[Unified Memory Model, PMAs, Ordering & Coherence](./memory-model-and-coherence.md).
 
 ## Architectural Parameters
 
@@ -145,7 +148,10 @@ verification contracts are agreed:
   handling, S/U memory isolation, and RISC-V Linux execution on the soft core
   (the standalone Sv39 MMU unit in `src/mmu.spade` is verified in Verilator
   cocotb, while `ingrid_spade_core` remains `satp=Bare` until core integration
-  lands; see [S-Mode & M-Monitor](../features/s-mode-and-monitor.md)).
+  lands; see [Sv39 MMU (Standalone Unit)](../core-overview/mmu-sv39.md),
+  [ADR-35](../history/decisions/35-sv39-mmu-architecture-and-contract.md),
+  [Unified Memory Model & Coherence](./memory-model-and-coherence.md), and
+  [S-Mode & M-Monitor](../features/s-mode-and-monitor.md)).
 - Set-associative / write-back L1 cache (`HAS_WRITEBACK = 1`) beyond `src/cache_l1_v0.spade`
   (currently 16 KiB direct-mapped write-through; see [DDR3 & L1 Cache](../features/ddr3-and-l1-cache.md)).
 - Floating-point (`F`, `D`, `C.FLD*`/`C.FSD*`), vector (`V`), `Zabha`, `Zacas`,

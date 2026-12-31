@@ -60,6 +60,7 @@ caption = "Architecture"
 pages = [
     "architecture/system-overview.md",
     "architecture/memory-and-irq-map.md",
+    "architecture/memory-model-and-coherence.md",
     "architecture/generated-platform-map.md",
 ]
 
@@ -72,6 +73,7 @@ pages = [
     "core-overview/alu-and-rv64m.md",
     "core-overview/csr-and-traps.md",
     "core-overview/avalon-memory-unit.md",
+    "core-overview/mmu-sv39.md",
     "core-overview/platform-wrapper-and-bus.md",
 ]
 
@@ -139,6 +141,7 @@ pages = [
     "history/decisions/13-hps-ddr-source-audit.md",
     "history/decisions/22-rust-payload-bringup.md",
     "history/decisions/25-hps-firmware-migration-baseline.md",
+    "history/decisions/35-sv39-mmu-architecture-and-contract.md",
     "history/decisions/core-slot-v0.md",
 ]
 
@@ -150,6 +153,7 @@ pages = [
     "history/experiments/24-m-mode-fmax.md",
     "history/experiments/33-board-performance-baseline.md",
     "history/experiments/34-l1-cache-v0-board-results.md",
+    "history/experiments/36-memory-cache-and-50mhz-timing-lessons.md",
 ]
 
 [[sections]]
