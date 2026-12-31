@@ -92,8 +92,11 @@ class TestLinuxRv64Dts:
         project = load_project(REPO_ROOT)
         dts = mod.render_linux_dts(project.platform_map)
 
-        assert 'bootargs = "earlycon=sbi console=hvc0 loglevel=7 rdinit=/init";' in dts
+        assert 'bootargs = "earlycon=sbi console=tty0 console=hvc0 loglevel=7 rdinit=/init";' in dts
         assert 'stdout-path = "/soc/uart@20100";' in dts
+        assert 'compatible = "ingrid,hdmi-v1";' in dts
+        assert "reg = <0x0 0x00020400 0x0 0x00000100>," in dts
+        assert "<0x0 0x00028000 0x0 0x00008000>;" in dts
         assert 'mmu-type = "riscv,sv39";' in dts
         assert "riscv,cbom-block-size = <32>;" in dts
         assert "reg = <0x0 0x80000000 0x0 0x04000000>;" in dts

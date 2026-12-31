@@ -1,0 +1,382 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ingrid SoC <ingrid@localhost>
+Date: Thu, 31 Dec 2026 15:35:00 +0100
+Subject: [PATCH] video: console: add minimal Ingrid HDMI hardware text console (consw)
+
+Signed-off-by: Ingrid SoC <ingrid@localhost>
+---
+--- a/drivers/video/console/Kconfig
++++ b/drivers/video/console/Kconfig
+@@ -150,5 +150,15 @@
+ 	  machines.  Say Y here to build support for it into your kernel.
+ 	  The alternative is to use your primary serial port as a console.
+ 
+-endmenu
++config INGRID_HDMI_CONSOLE
++	bool "Ingrid SoC 720p60 HDMI hardware text console"
++	depends on VT && HAS_IOMEM && OF
++	select VT_HW_CONSOLE_BINDING
++	help
++	  Minimal Linux VT (struct consw) driver for the Ingrid RV64IMACSU
++	  hardware character-cell HDMI controller (ingrid,hdmi-v1).
++	  Renders 160x45 16-color text directly into the 32 KiB dual-clock
++	  Cell Framebuffer RAM with O(1) hardware ring scrolling and a
++	  hardware cursor, without requiring DRM or fbdev.
+ 
++endmenu
+--- a/drivers/video/console/Makefile
++++ b/drivers/video/console/Makefile
+@@ -8,3 +8,4 @@
+ obj-$(CONFIG_STI_CONSOLE)         += sticon.o
+ obj-$(CONFIG_VGA_CONSOLE)         += vgacon.o
+ obj-$(CONFIG_MDA_CONSOLE)         += mdacon.o
++obj-$(CONFIG_INGRID_HDMI_CONSOLE) += ingrid_hdmicon.o
+--- /dev/null
++++ b/drivers/video/console/ingrid_hdmicon.c
+@@ -0,0 +1,346 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Minimal Linux VT (struct consw) driver for Ingrid SoC 720p60 HDMI
++ * hardware character-cell console (`ingrid,hdmi-v1`).
++ */
++
++#include <linux/console.h>
++#include <linux/init.h>
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/types.h>
++#include <linux/vt_buffer.h>
++#include <linux/vt_kern.h>
++
++#define INGRID_HDMI_ID_MAGIC		0x494E475248444D49ULL /* "INGRHDMI" */
++
++#define REG_ID				0x00
++#define REG_CAPS			0x08
++#define REG_GEOMETRY			0x10
++#define REG_CTRL			0x18
++#define REG_SCROLL_ROW			0x20
++#define REG_CURSOR_POS			0x28
++#define REG_CURSOR_SHAPE		0x30
++#define REG_BORDER_RGB			0x38
++#define REG_COMMIT			0x40
++#define REG_STATUS			0x48
++#define REG_FRAME_COUNT			0x50
++#define REG_PALETTE_BASE		0x80
++
++#define CTRL_ENABLE			BIT_ULL(0)
++#define CTRL_BLANK			BIT_ULL(1)
++#define CTRL_AUTO_COMMIT		BIT_ULL(2)
++#define CTRL_TEST_PATTERN		BIT_ULL(3)
++#define CTRL_BLINK_EN			BIT_ULL(4)
++#define CTRL_HDMI_MODE			BIT_ULL(5)
++
++#define CURSOR_SHAPE_UNDERLINE_EN	0x00030F0EULL /* start=14, end=15, en=1, blink=1 */
++#define CURSOR_SHAPE_DISABLED		0x00020F0EULL /* start=14, end=15, en=0, blink=1 */
++
++#define DEFAULT_COLS			160U
++#define DEFAULT_ROWS			45U
++#define DEFAULT_STRIDE			256U
++#define DEFAULT_RING_ROWS		64U
++
++struct ingrid_hdmi_state {
++	void __iomem *ctrl;
++	void __iomem *fb;
++	unsigned int cols;
++	unsigned int rows;
++	unsigned int stride;
++	unsigned int ring_rows;
++	unsigned int ring_mask;
++	unsigned int scroll_row;
++	u64 ctrl_shadow;
++};
++
++static struct ingrid_hdmi_state hdmi_st;
++
++static inline void hdmi_write_cell(unsigned int y, unsigned int x, u16 cell)
++{
++	unsigned int ring_row;
++	unsigned int off;
++
++	if (y >= hdmi_st.rows || x >= hdmi_st.cols)
++		return;
++
++	ring_row = (y + hdmi_st.scroll_row) & hdmi_st.ring_mask;
++	off = (ring_row * hdmi_st.stride + x) * sizeof(u16);
++	writew_relaxed(cell, hdmi_st.fb + off);
++}
++
++static void hdmi_clear_row(unsigned int y, u16 erase_char)
++{
++	unsigned int ring_row = (y + hdmi_st.scroll_row) & hdmi_st.ring_mask;
++	unsigned int base = ring_row * hdmi_st.stride * sizeof(u16);
++	u64 fill64 = (u64)erase_char | ((u64)erase_char << 16) |
++		     ((u64)erase_char << 32) | ((u64)erase_char << 48);
++	unsigned int col;
++
++	for (col = 0; col < hdmi_st.cols; col += 4)
++		writeq_relaxed(fill64, hdmi_st.fb + base + col * sizeof(u16));
++}
++
++static void hdmi_clear_all(u16 erase_char)
++{
++	u64 fill64 = (u64)erase_char | ((u64)erase_char << 16) |
++		     ((u64)erase_char << 32) | ((u64)erase_char << 48);
++	unsigned int total_qwords = (hdmi_st.ring_rows * hdmi_st.stride) / 4;
++	unsigned int i;
++
++	for (i = 0; i < total_qwords; i++)
++		writeq_relaxed(fill64, hdmi_st.fb + i * sizeof(u64));
++}
++
++static void hdmi_redraw_rows(struct vc_data *vc, unsigned int top,
++			     unsigned int bottom)
++{
++	unsigned int y, x;
++	unsigned int max_y = min(bottom, hdmi_st.rows);
++	unsigned int max_x = min_t(unsigned int, vc->vc_cols, hdmi_st.cols);
++
++	for (y = top; y < max_y; y++) {
++		u16 *src = (u16 *)(vc->vc_origin + y * vc->vc_size_row);
++		unsigned int ring_row = (y + hdmi_st.scroll_row) & hdmi_st.ring_mask;
++		unsigned int row_off = ring_row * hdmi_st.stride * sizeof(u16);
++
++		for (x = 0; x < max_x; x++)
++			writew_relaxed(scr_readw(src + x),
++				       hdmi_st.fb + row_off + x * sizeof(u16));
++	}
++}
++
++static const char *ingrid_hdmicon_startup(void)
++{
++	return "ingrid-hdmi";
++}
++
++static void ingrid_hdmicon_init(struct vc_data *vc, bool init)
++{
++	vc->vc_can_do_color = 1;
++	if (init) {
++		vc->vc_cols = hdmi_st.cols;
++		vc->vc_rows = hdmi_st.rows;
++	} else {
++		vc_resize(vc, hdmi_st.cols, hdmi_st.rows);
++	}
++}
++
++static void ingrid_hdmicon_deinit(struct vc_data *vc)
++{
++}
++
++static void ingrid_hdmicon_clear(struct vc_data *vc, unsigned int y,
++				 unsigned int x, unsigned int count)
++{
++	unsigned int cols = vc->vc_cols ? vc->vc_cols : hdmi_st.cols;
++	unsigned int pos = y * cols + x;
++	u16 erase = vc->vc_video_erase_char;
++	unsigned int i;
++
++	if (!con_is_visible(vc))
++		return;
++
++	for (i = 0; i < count; i++) {
++		unsigned int cy = (pos + i) / cols;
++		unsigned int cx = (pos + i) % cols;
++
++		hdmi_write_cell(cy, cx, erase);
++	}
++}
++
++static void ingrid_hdmicon_putc(struct vc_data *vc, u16 ca, unsigned int y,
++				unsigned int x)
++{
++	if (!con_is_visible(vc))
++		return;
++
++	hdmi_write_cell(y, x, ca);
++}
++
++static void ingrid_hdmicon_putcs(struct vc_data *vc, const u16 *s,
++				 unsigned int count, unsigned int ypos,
++				 unsigned int xpos)
++{
++	unsigned int i;
++
++	if (!con_is_visible(vc))
++		return;
++
++	for (i = 0; i < count; i++)
++		hdmi_write_cell(ypos, xpos + i, scr_readw(s + i));
++}
++
++static void ingrid_hdmicon_cursor(struct vc_data *vc, bool enable)
++{
++	if (!con_is_visible(vc))
++		return;
++
++	if (enable) {
++		u64 pos = ((u64)(vc->state.y & 0xFF) << 8) |
++			  (u64)(vc->state.x & 0xFF);
++		writeq_relaxed(pos, hdmi_st.ctrl + REG_CURSOR_POS);
++		writeq_relaxed(CURSOR_SHAPE_UNDERLINE_EN,
++			       hdmi_st.ctrl + REG_CURSOR_SHAPE);
++	} else {
++		writeq_relaxed(CURSOR_SHAPE_DISABLED,
++			       hdmi_st.ctrl + REG_CURSOR_SHAPE);
++	}
++}
++
++static bool ingrid_hdmicon_scroll(struct vc_data *vc, unsigned int top,
++				  unsigned int bottom, enum con_scroll dir,
++				  unsigned int lines)
++{
++	u16 *src, *dst, *clear;
++	unsigned int count, i;
++
++	if (!lines || top >= bottom)
++		return false;
++
++	/* Update Linux VT's shadow vc_screenbuf first so it stays in sync. */
++	count = (bottom - top - lines) * vc->vc_cols;
++	if (dir == SM_UP) {
++		src = (u16 *)(vc->vc_origin + vc->vc_size_row * (top + lines));
++		dst = (u16 *)(vc->vc_origin + vc->vc_size_row * top);
++		clear = (u16 *)(vc->vc_origin + vc->vc_size_row * (bottom - lines));
++	} else {
++		src = (u16 *)(vc->vc_origin + vc->vc_size_row * top);
++		dst = (u16 *)(vc->vc_origin + vc->vc_size_row * (top + lines));
++		clear = src;
++	}
++	scr_memmovew(dst, src, count * sizeof(u16));
++	scr_memsetw(clear, vc->vc_video_erase_char, lines * vc->vc_size_row);
++
++	/* Fast path: full-screen scroll-up uses O(1) hardware SCROLL_ROW ring. */
++	if (dir == SM_UP && top == 0 && bottom == vc->vc_rows &&
++	    lines < hdmi_st.rows) {
++		hdmi_st.scroll_row = (hdmi_st.scroll_row + lines) &
++				     hdmi_st.ring_mask;
++		for (i = hdmi_st.rows - lines; i < hdmi_st.rows; i++)
++			hdmi_clear_row(i, vc->vc_video_erase_char);
++		writeq_relaxed(hdmi_st.scroll_row,
++			       hdmi_st.ctrl + REG_SCROLL_ROW);
++		return true;
++	}
++
++	/* Fallback: partial region or scroll-down redraws affected rows. */
++	hdmi_redraw_rows(vc, top, bottom);
++	return true;
++}
++
++static bool ingrid_hdmicon_switch(struct vc_data *vc)
++{
++	hdmi_st.scroll_row = 0;
++	writeq_relaxed(0, hdmi_st.ctrl + REG_SCROLL_ROW);
++	return true; /* Ask VT layer to redraw full vc_screenbuf */
++}
++
++static bool ingrid_hdmicon_blank(struct vc_data *vc, enum vesa_blank_mode blank,
++				 bool mode_switch)
++{
++	if (blank != VESA_NO_BLANKING)
++		hdmi_st.ctrl_shadow |= CTRL_BLANK;
++	else
++		hdmi_st.ctrl_shadow &= ~CTRL_BLANK;
++
++	writeq_relaxed(hdmi_st.ctrl_shadow, hdmi_st.ctrl + REG_CTRL);
++	return false;
++}
++
++static void ingrid_hdmicon_set_palette(struct vc_data *vc,
++				       const unsigned char *table)
++{
++	unsigned int i;
++
++	for (i = 0; i < 16; i++) {
++		unsigned int slot = table[i] & 0x0F;
++		u64 rgb = ((u64)vc->vc_palette[3 * i + 0] << 16) |
++			  ((u64)vc->vc_palette[3 * i + 1] << 8) |
++			  (u64)vc->vc_palette[3 * i + 2];
++		writeq_relaxed(rgb, hdmi_st.ctrl + REG_PALETTE_BASE + slot * 8);
++	}
++}
++
++static const struct consw ingrid_hdmi_con = {
++	.owner		 = THIS_MODULE,
++	.con_startup	 = ingrid_hdmicon_startup,
++	.con_init	 = ingrid_hdmicon_init,
++	.con_deinit	 = ingrid_hdmicon_deinit,
++	.con_clear	 = ingrid_hdmicon_clear,
++	.con_putc	 = ingrid_hdmicon_putc,
++	.con_putcs	 = ingrid_hdmicon_putcs,
++	.con_cursor	 = ingrid_hdmicon_cursor,
++	.con_scroll	 = ingrid_hdmicon_scroll,
++	.con_switch	 = ingrid_hdmicon_switch,
++	.con_blank	 = ingrid_hdmicon_blank,
++	.con_set_palette = ingrid_hdmicon_set_palette,
++};
++
++static int ingrid_hdmicon_probe(struct platform_device *pdev)
++{
++	u64 id, geom, status;
++	int ret;
++
++	hdmi_st.ctrl = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(hdmi_st.ctrl))
++		return PTR_ERR(hdmi_st.ctrl);
++
++	hdmi_st.fb = devm_platform_ioremap_resource(pdev, 1);
++	if (IS_ERR(hdmi_st.fb))
++		return PTR_ERR(hdmi_st.fb);
++
++	id = readq(hdmi_st.ctrl + REG_ID);
++	if (id != INGRID_HDMI_ID_MAGIC) {
++		dev_err(&pdev->dev, "unexpected HDMI ID 0x%016llx\n", id);
++		return -ENODEV;
++	}
++
++	geom = readq(hdmi_st.ctrl + REG_GEOMETRY);
++	hdmi_st.cols      = (geom & 0xFFFFU) ? (geom & 0xFFFFU) : DEFAULT_COLS;
++	hdmi_st.rows      = ((geom >> 16) & 0xFFFFU) ? ((geom >> 16) & 0xFFFFU) : DEFAULT_ROWS;
++	hdmi_st.stride    = ((geom >> 32) & 0xFFFFU) ? ((geom >> 32) & 0xFFFFU) : DEFAULT_STRIDE;
++	hdmi_st.ring_rows = ((geom >> 48) & 0xFFFFU) ? ((geom >> 48) & 0xFFFFU) : DEFAULT_RING_ROWS;
++	hdmi_st.ring_mask = hdmi_st.ring_rows - 1;
++	hdmi_st.scroll_row = 0;
++
++	/* Clear Cell RAM to light-gray-on-black spaces and switch out of test pattern. */
++	hdmi_clear_all(0x0720U);
++	writeq_relaxed(0, hdmi_st.ctrl + REG_SCROLL_ROW);
++	writeq_relaxed(0, hdmi_st.ctrl + REG_CURSOR_POS);
++	writeq_relaxed(CURSOR_SHAPE_UNDERLINE_EN, hdmi_st.ctrl + REG_CURSOR_SHAPE);
++	hdmi_st.ctrl_shadow = CTRL_ENABLE | CTRL_AUTO_COMMIT;
++	writeq(hdmi_st.ctrl_shadow, hdmi_st.ctrl + REG_CTRL);
++
++	status = readq(hdmi_st.ctrl + REG_STATUS);
++	dev_info(&pdev->dev,
++		 "ingrid_hdmicon: %ux%u text console (ring %u, stride %u, status=0x%llx)\n",
++		 hdmi_st.cols, hdmi_st.rows, hdmi_st.ring_rows, hdmi_st.stride, status);
++
++	console_lock();
++	ret = do_take_over_console(&ingrid_hdmi_con, 0, MAX_NR_CONSOLES - 1, 1);
++	console_unlock();
++	if (ret) {
++		dev_err(&pdev->dev, "do_take_over_console failed: %d\n", ret);
++		return ret;
++	}
++
++	return 0;
++}
++
++static const struct of_device_id ingrid_hdmicon_of_match[] = {
++	{ .compatible = "ingrid,hdmi-v1" },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, ingrid_hdmicon_of_match);
++
++static struct platform_driver ingrid_hdmicon_driver = {
++	.probe = ingrid_hdmicon_probe,
++	.driver = {
++		.name = "ingrid-hdmicon",
++		.of_match_table = ingrid_hdmicon_of_match,
++	},
++};
++builtin_platform_driver(ingrid_hdmicon_driver);

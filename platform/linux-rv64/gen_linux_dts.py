@@ -51,7 +51,7 @@ C44BFC2_ISA_STRING = (
     "zicbom_zicbop_zihintntl_zihintpause_zimop_zcmop"
 )
 
-DEFAULT_LINUX_BOOTARGS = "earlycon=sbi console=hvc0 loglevel=7 rdinit=/init"
+DEFAULT_LINUX_BOOTARGS = "earlycon=sbi console=tty0 console=hvc0 loglevel=7 rdinit=/init"
 
 
 def _reg64(base: int, size: int) -> str:
@@ -150,6 +150,15 @@ def render_linux_dts(
         f"\t\tcache_ctrl0: cache-ctrl@{cfg.cache_ctrl_core_base:x} {{",
         '\t\t\tcompatible = "ingrid,cache-ctrl-v1";',
         f"\t\t\treg = {_reg64(cfg.cache_ctrl_core_base, cfg.cache_ctrl_core_span)};",
+        "\t\t};",
+        "",
+        f"\t\thdmi0: hdmi@{cfg.hdmi_ctrl_core_base:x} {{",
+        '\t\t\tcompatible = "ingrid,hdmi-v1";',
+        f"\t\t\treg = {_reg64(cfg.hdmi_ctrl_core_base, cfg.hdmi_ctrl_core_span)},",
+        f"\t\t\t      {_reg64(cfg.hdmi_fb_core_base, cfg.hdmi_fb_core_span)};",
+        '\t\t\treg-names = "ctrl", "fb";',
+        "\t\t\tinterrupt-parent = <&plic>;",
+        f"\t\t\tinterrupts = <{cfg.plic_irq_hdmi}>;",
         "\t\t};",
         "",
         f"\t\tshared_bram0: shared-bram@{cfg.reserved.base:x} {{",
