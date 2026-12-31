@@ -45,7 +45,7 @@ flowchart LR
     L1 --> ORDER
     ORDER --> SDRAM
     CTRL <-->|"maint conduit (clk_core)"| ORDER
-    L1 -. "drain_req/ack · inval_req/ack<br/>busy · err_protocol" .- ORDER
+    L1 -. "drain_req/ack · inval_req/ack<br/>inval_line_req/addr/ack · busy · err_protocol" .- ORDER
 ```
 
 - **Shared BRAM (`0x0000_0000..0x0000_7FFF`, 32 KiB):** Resident bootloader
@@ -216,7 +216,7 @@ sequenceDiagram
     participant L1 as ingrid_cache_l1_v0
     participant DDR as avm_ddr (256-bit)
 
-    Note over Core,DDR: 1. Read Hit (zero DDR traffic, 2 cycles from Idle)
+    Note over Core,DDR: 1. Read Hit (zero DDR traffic, 3 cycles from core_read: Idle -> Lookup -> ReadAckRespond)
     Core->>L1: core_read=1, core_address=0x000_0048 (line 0x40, lane 1)
     Note right of L1: Idle -> Lookup (reads tag + 4 lane M10Ks synchronously)
     Note right of L1: Lookup -> ReadAckRespond (valid & tag match, latches lookup_word)
@@ -303,7 +303,7 @@ non-blocking refill) must preserve:
 
 1. **Preserve the exact entity port contract & timing guarantees:**
    - Keep the exact `#[no_mangle(all)]` port list (`core_*`, `ddr_*`,
-     `drain_*`, `inval_*`, `busy`, `err_protocol`).
+     `drain_*`, `inval_*`, `inval_line_*`, `busy`, `err_protocol`).
    - Never introduce a combinational path from `ddr_waitrequest` to
      `core_waitrequest` or drop an asserted `ddr_read`/`ddr_write` while
      `ddr_waitrequest == 1`.
@@ -396,9 +396,12 @@ over the existing 64-bit Avalon-MM master, with **zero changes to
   after the read succeeds (`LR.W` sign-extends to 64 bits; `rs2 != 0` traps
   Illegal Instruction cause 2). `SC.W/D` succeeds (`rd = 0`) and issues a
   normal bus write iff `res_valid` holds and `(addr, width)` match; otherwise
-  `SC` emits **no bus write** and writes `rd = 1`. The reservation clears on
-  **every** `SC` (success or fail), every retired core store (`SB`/`SH`/`SW`/`SD`/
-  `AMO`), `FENCE.I`, every trap or interrupt entry, `MRET`/`SRET`, and reset.
+  `SC` latches `sc_failed_r` in `DataRequest` with **no bus write**, enters
+  `AtomicOrderAfter`, and commits `rd = 1`, `pc + length_bytes`, `minstret`,
+  and reservation clear on `order_ack` (0 extra cycles). The reservation clears
+  on **every** `SC` (success or fail), every retired core store (`SB`/`SH`/
+  `SW`/`SD`/`AMO`), every retired `Zicbom` instruction (`cbo.*`), `FENCE.I`,
+  every trap or interrupt entry (`TrapEntry`), `MRET`/`SRET`, and reset.
 - **Non-interruptible read-modify-write (`Zaamo`):** every `AMO*.{W,D}`
   executes as one architectural instruction (`read -> compute -> write`) with
   interrupt entry suppressed between read and write. Both `rd = old_val`
@@ -475,3 +478,15 @@ cause 2).
 > BRAM/DDR will require an FPGA-side coherent interconnect or atomic arbiter
 > providing reservation snooping/invalidation across harts and serialized AMO
 > RMW execution in front of `ingrid_cache_l1_v0` / `onchip_memory2_0`.
+
+---
+
+## Related Pages
+
+- [Unified Memory Model, PMAs, Ordering & Coherence](../architecture/memory-model-and-coherence.md)
+- [Memory & Interrupt Map](../architecture/memory-and-irq-map.md)
+- [Control Unit and Top-Level FSM](../core-overview/control-and-fsm.md)
+- [Platform Wrapper, CDC, and Peripherals](../core-overview/platform-wrapper-and-bus.md)
+- [Sv39 Memory Management Unit (Standalone Unit)](../core-overview/mmu-sv39.md)
+- [Experiment 34: L1 Cache v0 Board Results](../history/experiments/34-l1-cache-v0-board-results.md)
+- [Experiment 36: Memory, Cache & 50 MHz Timing Lessons](../history/experiments/36-memory-cache-and-50mhz-timing-lessons.md)
