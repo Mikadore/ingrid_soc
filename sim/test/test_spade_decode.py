@@ -740,16 +740,17 @@ async def zba_zbb_zbs_and_rv64a_decode_and_reject_reserved(dut):
 
 
 @cocotb.test()
-async def zicbom_decode_and_reject_reserved_and_cbo_zero(dut):
-    """Verify Zicbom v1.0 cbo.{inval,clean,flush} decode and Illegal rejection of cbo.zero / rd!=0 / reserved imm."""
+async def zicbom_zicboz_decode_and_reject_reserved(dut):
+    """Verify Zicbom + Zicboz v1.0 cbo.{inval,clean,flush,zero} decode and Illegal rejection of rd!=0 / reserved imm."""
     if not hasattr(dut, "cbo_op"):
-        return  # archive_spade_sv_decode_dut predates Zicbom
+        return  # archive_spade_sv_decode_dut predates Zicbom/Zicboz
     neutral = _illegal_expected() | {"bitmanip_op": 0, "atomic_op": 0, "cbo_op": 0}
 
     for name, imm12, op_name in (
         ("cbo.inval", 0x000, "Inval"),
         ("cbo.clean", 0x001, "Clean"),
         ("cbo.flush", 0x002, "Flush"),
+        ("cbo.zero",  0x004, "Zero"),
     ):
         for rs1 in (0, 1, 5, 17, 31):
             raw = (imm12 << 20) | (rs1 << 15) | (0b010 << 12) | (0 << 7) | 0b0001111
@@ -776,16 +777,62 @@ async def zicbom_decode_and_reject_reserved_and_cbo_zero(dut):
             })
 
     # Rejected encodings in MISC-MEM funct3=010:
-    #   - cbo.zero (imm12=0x004, Zicboz not implemented)
-    #   - reserved imm12 values (0x003, 0x005, 0x010, 0xFFF)
-    #   - rd != 0 for cbo.inval/clean/flush
-    for bad_imm in (0x003, 0x004, 0x005, 0x008, 0x100, 0xFFF):
+    #   - reserved imm12 values (0x003, 0x005, 0x008, 0x100, 0xFFF)
+    #   - rd != 0 for cbo.inval/clean/flush/zero
+    for bad_imm in (0x003, 0x005, 0x008, 0x100, 0xFFF):
         raw = (bad_imm << 20) | (5 << 15) | (0b010 << 12) | (0 << 7) | 0b0001111
         await _check(dut, f"cbo bad imm12={bad_imm:#x}", raw, neutral)
-    for imm12 in (0x000, 0x001, 0x002):
+    for imm12 in (0x000, 0x001, 0x002, 0x004):
         for rd in (1, 2, 15, 31):
             raw = (imm12 << 20) | (5 << 15) | (0b010 << 12) | (rd << 7) | 0b0001111
             await _check(dut, f"cbo imm12={imm12:#x} rd={rd}", raw, neutral)
+
+
+@cocotb.test()
+async def zicond_decode_and_reject_reserved(dut):
+    """Verify Zicond v1.0 czero.{eqz,nez} decode and Illegal rejection of reserved funct3 / OP-32."""
+    if not hasattr(dut, "cbo_op"):
+        return  # archive_spade_sv_decode_dut predates Zicond
+    neutral = _illegal_expected() | {"bitmanip_op": 0, "atomic_op": 0, "cbo_op": 0}
+
+    for name, funct3, alu_name in (
+        ("czero.eqz", 0b101, "CZERO_EQZ"),
+        ("czero.nez", 0b111, "CZERO_NEZ"),
+    ):
+        for rd, rs1, rs2 in ((0, 0, 0), (1, 2, 3), (10, 11, 12), (31, 30, 29)):
+            raw = (0b0000111 << 25) | (rs2 << 20) | (rs1 << 15) | (funct3 << 12) | (rd << 7) | 0b0110011
+            await _check(dut, f"{name} x{rd}, x{rs1}, x{rs2}", raw, {
+                "kind": ref.KIND["Alu"],
+                "alu_op": ref.ALU_OP[alu_name],
+                "alu_a": ref.ALU_A["RS1"],
+                "alu_b": ref.ALU_B["RS2"],
+                "rs1": rs1,
+                "rs2": rs2,
+                "rd": rd,
+                "uses_rs1": 1,
+                "uses_rs2": 1,
+                "writes_rd": 1,
+                "immediate": 0,
+                "memory_op": ref.MEMORY_OP["None"],
+                "branch_op": ref.BRANCH_OP["None"],
+                "system_op": ref.SYSTEM_OP["None"],
+                "mul_op": ref.MUL_OP["None"],
+                "div_op": ref.DIV_OP["None"],
+                "bitmanip_op": 0,
+                "atomic_op": 0,
+                "cbo_op": 0,
+                "csr_address": 0,
+            })
+
+    # Reserved funct3 values under OP (0b0110011) with funct7=0b0000111 must stay Illegal.
+    for bad_f3 in (0, 1, 2, 3, 4, 6):
+        raw = (0b0000111 << 25) | (3 << 20) | (2 << 15) | (bad_f3 << 12) | (1 << 7) | 0b0110011
+        await _check(dut, f"zicond OP reserved f3={bad_f3}", raw, neutral)
+
+    # OP-32 (0b0111011) with funct7=0b0000111 has NO Zicond instructions and must stay Illegal.
+    for f3 in range(8):
+        raw = (0b0000111 << 25) | (3 << 20) | (2 << 15) | (f3 << 12) | (1 << 7) | 0b0111011
+        await _check(dut, f"zicond OP-32 illegal f3={f3}", raw, neutral)
 
 
 @cocotb.test()

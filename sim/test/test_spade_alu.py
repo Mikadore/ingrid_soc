@@ -22,6 +22,8 @@ SUBW = 11
 SLLW = 12
 SRLW = 13
 SRAW = 14
+CZERO_EQZ = 15
+CZERO_NEZ = 16
 
 MASK32 = (1 << 32) - 1
 MASK64 = (1 << 64) - 1
@@ -73,6 +75,10 @@ def reference(op: int, a: int, b: int) -> tuple[int, bool, bool, bool]:
         result = sign_extend_word((a & MASK32) >> (b & 0x1F))
     elif op == SRAW:
         result = sign_extend_word(signed(a & MASK32, SIGN32, 32) >> (b & 0x1F))
+    elif op == CZERO_EQZ:
+        result = 0 if b == 0 else a
+    elif op == CZERO_NEZ:
+        result = 0 if b != 0 else a
     else:
         raise AssertionError(f"unknown ALU operation {op}")
 
@@ -121,7 +127,8 @@ async def rv64_operations_and_flags_match_reference(dut):
         (0x0123456789ABCDEF, 40),
         (0xFEDCBA9876543210, 63),
     )
-    for op in range(15):
+    op_count = 17 if len(dut.op) >= 5 else 15
+    for op in range(op_count):
         for a, b in boundary_operands:
             await check_case(dut, op, a, b)
 
@@ -129,5 +136,5 @@ async def rv64_operations_and_flags_match_reference(dut):
     for _ in range(32):
         a = rng.getrandbits(64)
         b = rng.getrandbits(64)
-        for op in range(15):
+        for op in range(op_count):
             await check_case(dut, op, a, b)

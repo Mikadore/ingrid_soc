@@ -87,6 +87,8 @@ CACHE_CTRL = PLATFORM["cache_ctrl"]
 CACHE_CTRL_BASE = CACHE_CTRL["core_base"]
 CACHE_CTRL_SPAN = CACHE_CTRL["core_span"]
 CACHE_CTRL_REGS = CACHE_CTRL["registers"]
+PLIC_BASE = PLATFORM["plic"]["core_base"]
+PLIC_SPAN = PLATFORM["plic"]["core_span"]
 DDR = PLATFORM["ddr"]
 DDR_CORE_BASE = DDR["core_base"]
 DDR_SIZE = DDR["size"]
@@ -594,6 +596,11 @@ class BootResponder:
                 await self._cache_ctrl_transaction(
                     address, read, write, byteenable, writedata
                 )
+                continue
+            if PLIC_BASE <= address < PLIC_BASE + PLIC_SPAN:
+                if read:
+                    assert self.pending_read is None, "command issued with a read pending"
+                    self.pending_read = 0
                 continue
             assert RAM_BASE <= address < RAM_BASE + RAM_SIZE, (
                 f"unmapped/out-of-window address reached low-bus avm: {address:#x}"

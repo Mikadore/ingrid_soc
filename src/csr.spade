@@ -506,11 +506,12 @@ pub entity ingrid_machine_csr(
     let mcounteren_write_value: uint<64> = commit_value & 0x7u64;
     let scounteren_write_value: uint<64> = commit_value & 0x7u64;
     let mcountinhibit_write_value: uint<64> = commit_value & 0x5u64;
-    // Zicbom menvcfg/senvcfg WARL: CBIE[5:4] in {00, 01, 11} (reserved 10 -> 00),
-    // CBCFE[6] RW, CBZE[7]=0 (no Zicboz), all other unsupported bits hardwired 0.
+    // Zicbom + Zicboz menvcfg/senvcfg WARL: CBIE[5:4] in {00, 01, 11}
+    // (reserved 10 -> 00), CBCFE[6] RW, CBZE[7] RW, all other unsupported
+    // bits hardwired 0.
     let envcfg_cbie_raw: uint<64> = commit_value & 0x30u64;
     let envcfg_cbie: uint<64> = if envcfg_cbie_raw == 0x20u64 { 0u64 } else { envcfg_cbie_raw };
-    let envcfg_write_value: uint<64> = envcfg_cbie | (commit_value & 0x40u64);
+    let envcfg_write_value: uint<64> = envcfg_cbie | (commit_value & 0xC0u64);
 
     // Trap delegation.
     let is_interrupt_cause = (trap_cause & 0x8000000000000000u64) != 0u64;

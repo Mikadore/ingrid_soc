@@ -50,6 +50,7 @@ CSR_NAMES = {
     0x104: "sie",
     0x105: "stvec",
     0x106: "scounteren",
+    0x10A: "senvcfg",
     0x140: "sscratch",
     0x141: "sepc",
     0x142: "scause",
@@ -63,6 +64,7 @@ CSR_NAMES = {
     0x304: "mie",
     0x305: "mtvec",
     0x306: "mcounteren",
+    0x30A: "menvcfg",
     0x320: "mcountinhibit",
     0x340: "mscratch",
     0x341: "mepc",
@@ -204,6 +206,8 @@ def _format_instruction(
         zimm = (word >> 15) & 0x1F
         return f"{mnemonic}\t{_reg(rd)}, {csr_text}, {zimm}"
     if opcode == 0x0F:
+        if funct3 == 2:
+            return f"{mnemonic}\t0({_reg(rs1)})"
         return mnemonic
     raise UnsupportedInstruction(f"cannot format opcode {opcode:#x}")
 

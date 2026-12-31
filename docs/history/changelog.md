@@ -420,6 +420,38 @@ records**. For current behavior, always consult the living docs under
   legacy `--mode m`/`--mode s` backward compatibility on live hardware
   ([37-sv39-plic-opensbi-board-bringup](bringup-log/37-sv39-plic-opensbi-board-bringup.md)).
 
+### Phase 17 — RISC-V `Zicboz` (v1.0) & `Zicond` (v1.0) Extensions (2026-12-31)
+- **`Zicond` v1.0 (`src/common.spade`, `src/alu.spade`, `src/decode.spade`):**
+  Appended `AluOp::CZERO_EQZ` and `AluOp::CZERO_NEZ` and decoded `czero.eqz`
+  (`OP`, `funct7=0x07`, `funct3=5`) and `czero.nez` (`OP`, `funct7=0x07`,
+  `funct3=7`) in `Compute` on registered `prepared` operands while keeping
+  reserved `OP` `funct3` neighbors and `OP-32` `funct7=0x07` Illegal.
+- **`Zicboz` v1.0 (`src/common.spade`, `src/decode.spade`, `src/csr.spade`,
+  `src/main.spade`):** Decoded `cbo.zero` (`MISC-MEM`, `funct3=2`, `rd=0`,
+  `imm12=0x004` → `CboOp::Zero`), enabled RW `CBZE[7]` in `menvcfg` (`0x30A`)
+  and `senvcfg` (`0x10A`) with M/S/U privilege gating, translated `cbo.zero`
+  as `MmuAccess::Store` under Sv39 (`W+A+D`, `SUM`, `MPRV`, Store Page Fault
+  cause 15 with exact unmasked `rs1` in `mtval`/`stval`), enforced
+  `PmpAccess::Store` (`W=1`) across all 8 × 4-byte block granules plus RAM-only
+  `amo_allowed` pre-bus (Store Access Fault cause 7 with zero memory writes),
+  and added `CboZeroRequest`/`CboZeroResponse` to issue 4 sequential 64-bit
+  aligned `SD 0` (`byteenable=0xFF`) writes across `[pa & ~31, (pa & ~31) + 32)`
+  (updating L1 on hit, no-write-allocate write-through on DDR miss, auto-drain
+  on BRAM, non-interruptible, clearing `Zalrsc` reservation, retiring `minstret`
+  once).
+- **DTB, ISA audit & verification (`pybuild/config/platform_map.py`,
+  `pybuild/mapgen.py`, `sw/tools/check_rv64i.py`, `sw/tools/elf_views.py`):**
+  Advertised `zicboz` and `zicond` in `cpu_isa_string` plus
+  `riscv,cbom-block-size = <32>` and `riscv,cboz-block-size = <32>` in
+  `ingrid.dts`; verified via `pytest` (`517` passed), full `ingrid test spade`
+  under Verilator (`47/47` test targets including `test_spade_alu`,
+  `test_spade_decode`, `test_spade_csr`, `test_ingrid_spade_zicond` 3/3 with
+  QEMU differential, `test_ingrid_spade_zicboz` 6/6 with Sv39/PMP/CBZE/QEMU
+  differential, `test_ingrid_spade_zicbom` 5/5, and
+  `test_ingrid_ddr_wrapper::test_zicboz_ddr3_l1_hit_miss_bram_and_mmio_faults`),
+  and clean `ingrid build docs`. (Simulation and host verification; no DE10-Nano
+  hardware run in this change.)
+
 ---
 
 ## Legacy Document ID Lookup (`docs/01`–`docs/29`)

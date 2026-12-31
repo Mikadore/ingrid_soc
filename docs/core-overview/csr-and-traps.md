@@ -50,7 +50,7 @@ RV32 `*h` high-half counters (`0xB80..0xB9F`, `0xC80..0xC9F`), and `pmpcfg1..3`
 | `0x304` | `mie` | `0x0000_0000_0000_0000` | `MEIE[11]`, `SEIE[9]`, `MTIE[7]`, `STIE[5]`, `MSIE[3]`, `SSIE[1]` RW; others RAZ/WI. | `val & 0x0AAA` |
 | `0x305` | `mtvec` | `0x0000_0000_0000_0000` | `BASE[63:2]` RW; `MODE[1:0]` WARL: `0` = direct, `1` = vectored. | `(val & ~3) \| ((val & 3) == 1 ? 1 : 0)` |
 | `0x306` | `mcounteren` | `0x0000_0000_0000_0000` | Enables S-mode reads of URO counters: `IR[2]` (`instret`), `TM[1]` (`time`), `CY[0]` (`cycle`). Bits `[31:3]` (`HPM3..31`) are WARL-0 because all 29 HPM counters are hardwired `0`. | `val & 0x7` (HPM bits RAZ/WI per Priv Spec) |
-| `0x30A` | `menvcfg` | `0x0000_0000_0000_0000` | `Zicbom` environment config: `CBCFE[6]` (allow `cbo.clean`/`cbo.flush` in S/U), `CBIE[5:4]` (`00` illegal in S/U, `01` execute `cbo.inval` as flush, `11` execute as inval). `CBZE[7]` and all other bits hardwired `0` (no `Zicboz`). | `CBIE` legalizes reserved `10 -> 00`; `CBCFE[6]` RW; all other bits `0` |
+| `0x30A` | `menvcfg` | `0x0000_0000_0000_0000` | `Zicbom` + `Zicboz` environment config: `CBZE[7]` (allow `cbo.zero` in S/U), `CBCFE[6]` (allow `cbo.clean`/`cbo.flush` in S/U), `CBIE[5:4]` (`00` illegal in S/U, `01` execute `cbo.inval` as flush, `11` execute as inval). All other bits hardwired `0`. | `CBIE` legalizes reserved `10 -> 00`; `CBCFE[6]` and `CBZE[7]` RW (`0xC0`); all other bits `0` |
 | `0x320` | `mcountinhibit` | `0x0000_0000_0000_0000` | Inhibits `minstret` (`IR[2]`) and `mcycle` (`CY[0]`). Bit 1 (`TM`) is hardwired `0` (`time` is never inhibited); bits `[31:3]` are WARL-0 for hardwired-zero HPM counters. | `val & 0x5` |
 | `0x340` | `mscratch` | `0x0000_0000_0000_0000` | Full 64-bit RW scratch register. | `val` |
 | `0x341` | `mepc` | `0x0000_0000_0000_0000` | Bits `[63:1]` RW; bit `0` hardwired `0` (IALIGN=16 for RV64C `Zca`). | `val & ~1` (`0xFFFF_FFFF_FFFF_FFFE`) |
@@ -66,7 +66,7 @@ RV32 `*h` high-half counters (`0xB80..0xB9F`, `0xC80..0xC9F`), and `pmpcfg1..3`
 | `0x104` | `sie` | `0x0000_0000_0000_0000` | Restricted view of `mie & mideleg` (bits `{9, 5, 1}` when delegated). |
 | `0x105` | `stvec` | `0x0000_0000_0000_0000` | `BASE[63:2]` RW; `MODE[1:0]` WARL (`0` direct, `1` vectored; `2`/`3` coerce to `0`). |
 | `0x106` | `scounteren` | `0x0000_0000_0000_0000` | Enables U-mode reads of `cycle`/`time`/`instret` (when also enabled in `mcounteren`); mask `0x7`. |
-| `0x10A` | `senvcfg` | `0x0000_0000_0000_0000` | `Zicbom` supervisor environment config for U-mode (`CBCFE[6]`, `CBIE[5:4]`; `10 -> 00` WARL; `CBZE[7]` and all other bits hardwired `0`). Combined with `menvcfg` in U-mode (`01` overrides `11` to flush). |
+| `0x10A` | `senvcfg` | `0x0000_0000_0000_0000` | `Zicbom` + `Zicboz` supervisor environment config for U-mode (`CBZE[7]`, `CBCFE[6]`, `CBIE[5:4]`; `10 -> 00` WARL; all other bits hardwired `0`). Combined with `menvcfg` in U-mode (`01` overrides `11` to flush; `CBZE`/`CBCFE` require both `menvcfg` and `senvcfg` bits set). |
 | `0x140` | `sscratch` | `0x0000_0000_0000_0000` | Full 64-bit RW supervisor scratch register. |
 | `0x141` | `sepc` | `0x0000_0000_0000_0000` | Bits `[63:1]` RW; bit `0` hardwired `0` (IALIGN=16). |
 | `0x142` | `scause` | `0x0000_0000_0000_0000` | Full 64-bit RW supervisor trap cause. |
@@ -90,7 +90,7 @@ RV32 `*h` high-half counters (`0xB80..0xB9F`, `0xC80..0xC9F`), and `pmpcfg1..3`
 | Address | Name | Privilege / Access | Behavior |
 |---:|---|---|---|
 | `0xB00` | `mcycle` | MRW | 64-bit cycle counter incrementing `+1` every core clock (including stalls and `WFI`) unless `mcountinhibit[0] == 1`. On a cycle where M-mode writes `mcycle`, the written value wins over automatic `+1` (Priv Spec §3.1.10). |
-| `0xB02` | `minstret` | MRW | 64-bit retired-instruction counter incrementing on one precise architectural `instret_retire` pulse per committed instruction (ALU/CSR/memory/MDU/`Zba`/`Zbb`/`Zbs`/`Zcb`/`Zifencei`/`Zicbom`/`Zimop`/`Zcmop`/`LR`/`SC`/`AMO`/`MRET`/`SRET`/completed `WFI`), never on exceptions or interrupt entry, never double-counted on stalls or multi-cycle `WFI`, inhibited when `mcountinhibit[2] == 1`. M-mode writes win over automatic `+1`. |
+| `0xB02` | `minstret` | MRW | 64-bit retired-instruction counter incrementing on one precise architectural `instret_retire` pulse per committed instruction (ALU/`Zicond`/CSR/memory/MDU/`Zba`/`Zbb`/`Zbs`/`Zcb`/`Zifencei`/`Zicbom`/`Zicboz`/`Zimop`/`Zcmop`/`LR`/`SC`/`AMO`/`MRET`/`SRET`/`SFENCE.VMA`/completed `WFI`), never on exceptions or interrupt entry, never double-counted on stalls or multi-cycle `WFI`, inhibited when `mcountinhibit[2] == 1`. M-mode writes win over automatic `+1`. |
 | `0xC00` | `cycle` | URO (`csr[11:10]==11`) | Read-only alias of `mcycle`. Readable in M always, in S iff `mcounteren[0]==1`, in U iff `mcounteren[0] && scounteren[0]`; else Illegal (cause 2). Any write attempt traps Illegal (cause 2). |
 | `0xC01` | `time` | URO (`csr[11:10]==11`) | Read-only live view of `ingrid_clint` 64-bit `mtime_value` conduit (`core_pll`, 50 MHz default, never inhibited). Gated by `mcounteren[1]` (S) and `mcounteren[1] && scounteren[1]` (U). Any write attempt traps Illegal (cause 2). |
 | `0xC02` | `instret` | URO (`csr[11:10]==11`) | Read-only alias of `minstret`. Gated by `mcounteren[2]` (S) and `mcounteren[2] && scounteren[2]` (U). Any write attempt traps Illegal (cause 2). |
@@ -138,13 +138,14 @@ There are no other PMP CSRs (no `pmpcfg2`, no configuration lock register).
 - **Priority:** the lowest-numbered matching entry wins.
 - **Default (no match):** allow in M-mode, deny in S-mode and U-mode.
 - **Permissions:** a matching entry checks `X` for fetch, `R` for load / `LR`,
-  `W` (normalized to `W && R`) for store / `SC` / `AMO` (`AMO` requires both
-  `R` and `W`, which equals `W` since `R=0, W=1` is normalized to `0`), and
-  `R || W` (= `R` since `R=0, W=1` is forbidden) across all 8 × 4-byte PMP
-  granules of the 32-byte cache block (`[rs1 & ~31, (rs1 & ~31) + 32)`) for
-  `Zicbom` `cbo.{inval,clean,flush}` (denying `X`-only and no-access entries,
-  trapping Store/AMO Access Fault cause 7 with exact unmasked `rs1` in `mtval`/
-  `stval`).
+  `W` (normalized to `W && R`) for store / `SC` / `AMO` / `Zicboz` `cbo.zero`
+  (`AMO` requires both `R` and `W`, which equals `W` since `R=0, W=1` is
+  normalized to `0`; `cbo.zero` checks `W` across all 8 × 4-byte PMP granules
+  of `[rs1 & ~31, (rs1 & ~31) + 32)` before issuing any store), and `R || W`
+  (= `R` since `R=0, W=1` is forbidden) across all 8 × 4-byte PMP granules of
+  the 32-byte cache block for `Zicbom` `cbo.{inval,clean,flush}`. Any CBO PMP
+  denial traps Store/AMO Access Fault (cause 7) with exact unmasked `rs1` in
+  `mtval`/`stval` and zero memory modification.
   In S-mode and U-mode permissions are always enforced identically
   (`!is_m_mode`). In M-mode a matching **unlocked** (`L=0`) entry's permissions
   are bypassed (allow); a matching **locked** (`L=1`) entry enforces `R`/`W`/`X`

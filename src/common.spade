@@ -14,6 +14,9 @@ pub enum AluOp {
     SLLW,
     SRLW,
     SRAW,
+    // RV64 Zicond (v1.0) conditional zero operations (appended to preserve indices 0..14).
+    CZERO_EQZ,
+    CZERO_NEZ,
 }
 
 // RV64 M-extension operation selects. `None` is used by decoded instructions
@@ -183,11 +186,12 @@ pub enum HaltReason {
     FetchFault,
 }
 
-// RV64 Zicbom (v1.0) cache-block management operation select.
+// RV64 Zicbom + Zicboz (v1.0) cache-block management/zero operation select.
 // Appended in a dedicated enum so existing enum variant indices stay unchanged.
 pub enum CboOp {
     None,
     Inval,
     Clean,
     Flush,
+    Zero,
 }

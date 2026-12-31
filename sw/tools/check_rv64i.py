@@ -85,16 +85,16 @@ SUPPORTED_CSRS = frozenset(
 # Rust lld emitted explicit `$xrv64i...` mapping symbols; Zig emits plain `$x`.
 # Accept plain `$x` and the documented ISA-profile mapping symbol names only.
 RV64I_MAPPING_SYMBOL = re.compile(
-    r"^\$xrv(?:32|64)i[0-9]+p[0-9]+(?:_(?:zicsr|zifencei|zihintntl|zicbop|zihintpause)[0-9]+p[0-9]+)*$"
+    r"^\$xrv(?:32|64)i[0-9]+p[0-9]+(?:_(?:zicsr|zifencei|zicbom|zicbop|zicboz|zicond|zihintntl|zihintpause)[0-9]+p[0-9]+)*$"
 )
 RV64IM_MAPPING_SYMBOL = re.compile(
-    r"^\$xrv64i[0-9]+p[0-9]+(?:_(?:m|zicsr|zicntr|zihpm|zifencei|zicbom|zihintntl|zicbop|zihintpause|zimop)[0-9]+p[0-9]+)*$"
+    r"^\$xrv64i[0-9]+p[0-9]+(?:_(?:m|zicsr|zicntr|zihpm|zifencei|zicbom|zicboz|zicond|zihintntl|zicbop|zihintpause|zimop)[0-9]+p[0-9]+)*$"
 )
 RV64IMAC_ZBB_MAPPING_SYMBOL = re.compile(
-    r"^\$xrv64i[0-9]+p[0-9]+(?:_(?:m|a|c|zicsr|zicntr|zihpm|zifencei|zicbom|zaamo|zalrsc|zca|zcb|zbb|zmmul|zihintntl|zicbop|zihintpause|zimop|zcmop)[0-9]+p[0-9]+)*$"
+    r"^\$xrv64i[0-9]+p[0-9]+(?:_(?:m|a|c|zicsr|zicntr|zihpm|zifencei|zicbom|zicboz|zicond|zaamo|zalrsc|zca|zcb|zbb|zmmul|zihintntl|zicbop|zihintpause|zimop|zcmop)[0-9]+p[0-9]+)*$"
 )
 RV64IMAC_ZBA_ZBB_ZBS_MAPPING_SYMBOL = re.compile(
-    r"^\$xrv64i[0-9]+p[0-9]+(?:_(?:m|a|c|b|zicsr|zicntr|zihpm|zifencei|zicbom|zaamo|zalrsc|zca|zcb|zba|zbb|zbs|zmmul|zihintntl|zicbop|zihintpause|zimop|zcmop)[0-9]+p[0-9]+)*$"
+    r"^\$xrv64i[0-9]+p[0-9]+(?:_(?:m|a|c|b|zicsr|zicntr|zihpm|zifencei|zicbom|zicboz|zicond|zaamo|zalrsc|zca|zcb|zba|zbb|zbs|zmmul|zihintntl|zicbop|zihintpause|zimop|zcmop)[0-9]+p[0-9]+)*$"
 )
 
 HELLO_BASE = 0x80000000
@@ -379,6 +379,8 @@ def _op(
             (0x00, 3): "sltu", (0x00, 4): "xor",
             (0x00, 5): "srl", (0x20, 5): "sra",
             (0x00, 6): "or", (0x00, 7): "and",
+            # Zicond v1.0
+            (0x07, 5): "czero.eqz", (0x07, 7): "czero.nez",
         }
         if allow_m:
             names.update({
@@ -473,7 +475,7 @@ def _op(
             rd = (word >> 7) & 0x1F
             if rd != 0:
                 raise UnsupportedInstruction(f"CBO requires rd=0 (got rd={rd})")
-            cbo_ops = {0x000: "cbo.inval", 0x001: "cbo.clean", 0x002: "cbo.flush"}
+            cbo_ops = {0x000: "cbo.inval", 0x001: "cbo.clean", 0x002: "cbo.flush", 0x004: "cbo.zero"}
             if imm12 in cbo_ops:
                 return cbo_ops[imm12]
             raise UnsupportedInstruction(f"unsupported CBO imm12={imm12:#x}")
@@ -1359,24 +1361,24 @@ def audit_elf(
     if isa == "rv64imac_zba_zbb_zbs":
         isa_label = (
             "RV64IMAC + Zba + Zbb + Zbs + Zicntr + Zihpm (0-mapped) + Zifencei + "
-            "Zcb + Zicbom + Zihintntl + Zicbop + Zihintpause + Zimop + Zcmop + "
-            "documented Zicsr/MRET/SRET/WFI subset"
+            "Zcb + Zicbom + Zicboz + Zicond + Zihintntl + Zicbop + Zihintpause + "
+            "Zimop + Zcmop + documented Zicsr/MRET/SRET/WFI subset"
         )
     elif isa == "rv64imac_zbb":
         isa_label = (
             "RV64IMAC + Zbb + Zicntr + Zihpm (0-mapped) + Zifencei + Zcb + "
-            "Zicbom + Zihintntl + Zicbop + Zihintpause + Zimop + Zcmop + "
-            "documented Zicsr/MRET/SRET/WFI subset"
+            "Zicbom + Zicboz + Zicond + Zihintntl + Zicbop + Zihintpause + "
+            "Zimop + Zcmop + documented Zicsr/MRET/SRET/WFI subset"
         )
     elif allow_m:
         isa_label = (
-            "RV64IM + Zifencei + Zicbom + Zihintntl + Zicbop + Zihintpause + "
-            "Zimop + Zihpm (0-mapped) + documented Zicsr/MRET/SRET/WFI subset"
+            "RV64IM + Zifencei + Zicbom + Zicboz + Zicond + Zihintntl + Zicbop + "
+            "Zihintpause + Zimop + Zihpm (0-mapped) + documented Zicsr/MRET/SRET/WFI subset"
         )
     else:
         isa_label = (
-            "RV32/RV64 base + Zifencei + Zicbom + Zihintntl + Zicbop + "
-            "Zihintpause + Zimop + documented Zicsr/MRET/SRET/WFI subset"
+            "RV32/RV64 base + Zifencei + Zicbom + Zicboz + Zicond + Zihintntl + "
+            "Zicbop + Zihintpause + Zimop + documented Zicsr/MRET/SRET/WFI subset"
         )
     lines += [
         "instruction histogram: "

@@ -1,6 +1,6 @@
 # Ingrid Core Overview
 
-The **Ingrid Spade Core** (`ingrid_spade_core`) is a sequential, single-hart, in-order **RV64IMACSU + `Zicsr` + `Zicntr` + `Zihpm` (0-mapped) + `Zifencei` + `Zba` + `Zbb` + `Zbs` + `Zcb` + `Zicbom` + `Zicbop` + `Zihintntl` + `Zihintpause` + `Zimop` + `Zcmop`** processor with **M/S/U privilege modes (`satp=Bare`, no MMU)** and an **8-entry PMP**, written in [Spade](https://spade-lang.org/) under `src/` and integrated into the DE10-Nano Cyclone V (`5CSEBA6U23I7`) SoC fabric via Platform Designer.
+The **Ingrid Spade Core** (`ingrid_spade_core`) is a sequential, single-hart, in-order **RV64IMACSU + `Zicsr` + `Zicntr` + `Zihpm` (0-mapped) + `Zifencei` + `Zba` + `Zbb` + `Zbs` + `Zcb` + `Zicbom` + `Zicbop` + `Zicboz` + `Zicond` + `Zihintntl` + `Zihintpause` + `Zimop` + `Zcmop`** processor with **M/S/U privilege modes (Sv39/Bare MMU)** and an **8-entry PMP**, written in [Spade](https://spade-lang.org/) under `src/` and integrated into the DE10-Nano Cyclone V (`5CSEBA6U23I7`) SoC fabric via Platform Designer.
 
 It executes one instruction at a time with no pipeline and no speculation, backed on the 64 MiB DDR3 window by a 16 KiB direct-mapped write-through unified L1 cache (`ingrid_cache_l1_v0`, leaving the 32 KiB shared BRAM uncached). Architectural registers, the program counter, immediates, and ALU/`Zba`/`Zbb`/`Zbs`/MDU datapaths are 64 bits wide (`XLEN = 64`), instructions use variable-length 16-bit (`RV64C`/`Zca`+`Zcb`+`Zcmop`, IALIGN=16) and 32-bit encodings, and physical bus addresses are 32 bits wide (`ADDR_WIDTH = 32`) behind a single 64-bit **Avalon-MM** master interface. Note that the `Zihpm` CSRs (`mhpmcounter3..31`, `hpmcounter3..31`, `mhpmevent3..31`) are currently **mapped to hardwired `0`** (see [CSR & Traps](./csr-and-traps.md) for the contract and future live-counter roadmap).
 
@@ -200,9 +200,10 @@ stateDiagram-v2
 | `MRET`, `SRET` | `Execute` → `Compute` | 2 | Restores privilege/`MIE`/`SIE`/`pc` and clears reservation in `Compute`. |
 | `CSR*` (`Zicsr`/`Zicntr`/`Zihpm`) | `Execute` → `Compute` → `CsrCommit` | 3 | Queries/validates in `Compute`, commits `csr_wdata_r` + `rd` in `CsrCommit`. |
 | `WFI` (when `(mie & mip) == 0`) | `Execute` → `Wait` | 1 + wait | No bus traffic in `Wait`; wakes on `(mie & mip) != 0` (traps via `TrapEntry` if globally eligible). |
-| `ALU`, `BitManip`, `PAUSE` (`Zihintpause`), `Zihintntl`, `Zicbop`, `Zimop`/`Zcmop`, `Branch`, `JAL`/`JALR` | `Execute` → `Compute` | 2 | Commits in `Compute` with zero `order_req` barrier. |
+| `ALU`, `Zicond` (`czero.{eqz,nez}`), `BitManip`, `PAUSE` (`Zihintpause`), `Zihintntl`, `Zicbop`, `Zimop`/`Zcmop`, `Branch`, `JAL`/`JALR` | `Execute` → `Compute` | 2 | Commits in `Compute` with zero `order_req` barrier. |
 | `FENCE` (non-`PAUSE`), `FENCE.I` (`Zifencei`) | `Execute` → `Compute` | 2 + barrier | Asserts `order_req` (plus `fence_i_req` for L1 invalidation on `FENCE.I`) and waits in `Compute` for `order_ack`. |
-| `Zicbom` (`cbo.{inval,clean,flush}`) | `Execute` → `Compute` → `CboCheck` (4 cycles) → `CboExecute` | 6 + maint | 4-cycle 32 B block PMP/RAM scan in `CboCheck`, then waits in `CboExecute` for `cbo_ack`. |
+| `Zicbom` (`cbo.{inval,clean,flush}`) | `Execute` → `Compute` → (`CboTranslate` →) `CboCheck` (4 cycles) → `CboExecute` | 6 + maint | 4-cycle 32 B block PMP/RAM scan in `CboCheck`, then waits in `CboExecute` for `cbo_ack`. |
+| `Zicboz` (`cbo.zero`) | `Execute` → `Compute` → (`CboTranslate` →) `CboCheck` (4 cycles) → 4 × (`CboZeroRequest` → `CboZeroResponse`) | 6 + 4 × store | 4-cycle 32 B W-PMP/RAM scan in `CboCheck`, then 4 sequential 64-bit aligned `SD 0` writes (`byteenable = 0xFF`) over Avalon-MM (updates L1 on hit, write-through to DDR3, clears `Zalrsc` reservation, retires once). |
 | `MUL`, `MULH`, `MULHU`, `MULHSU`, `MULW` | `Execute` → `MduRequest` → `MduResponse` | 3 | Registered 64×64→128 multiply (1 cycle in `MduResponse`). |
 | `DIV*`/`REM*` (divisor == 0) | `Execute` → `MduRequest` → `MduResponse` | 3 | Fast-path zero-divisor result (1 cycle in `MduResponse`). |
 | `DIV*`/`REM*` (divisor != 0) | `Execute` → `MduRequest` → `MduResponse` | 67 | 64 restoring cycles + 1 `Response` cycle in `ingrid_divider`. |
@@ -334,8 +335,8 @@ All base addresses, spans, and register offsets are declared once in `build.py` 
 
 | Page | Source Files Covered | Summary |
 |---|---|---|
-| [Control Unit and Top-Level FSM](./control-and-fsm.md) | `src/main.spade`, `src/common.spade` | Port list, 20-state FSM, `PreparedExec`, precise retirement, reset, `WFI`, `Zifencei`, `Zicbom`, legacy ports |
-| [Decoder and Register File](./decode-and-regfile.md) | `src/decode.spade`, `src/decompress.spade`, `src/regfile.spade` | RV64IMACSU+Zba/Zbb/Zbs+Zcb+Zifencei+Zicbom+Zicbop+Zihintntl+Zihintpause+Zimop+Zcmop+Zicsr ISA matrix, immediates, illegal detection, triple-read regfile |
+| [Control Unit and Top-Level FSM](./control-and-fsm.md) | `src/main.spade`, `src/common.spade` | Port list, 26-state FSM, `PreparedExec`, precise retirement, reset, `WFI`, `Zifencei`, `Zicbom`, `Zicboz`, Sv39 states, legacy ports |
+| [Decoder and Register File](./decode-and-regfile.md) | `src/decode.spade`, `src/decompress.spade`, `src/regfile.spade` | RV64IMACSU+Zba/Zbb/Zbs+Zcb+Zifencei+Zicbom+Zicbop+Zicboz+Zicond+Zihintntl+Zihintpause+Zimop+Zcmop+Zicsr ISA matrix, immediates, illegal detection, triple-read regfile |
 | [ALU and RV64M Multiply/Divide](./alu-and-rv64m.md) | `src/alu.spade`, `src/multiplier.spade`, `src/divider.spade` | Registered ALU boundary, 1-cycle multiplier, 64-step restoring divider, corner cases |
 | [Machine/Supervisor/User CSRs, Traps & HPM](./csr-and-traps.md) | `src/csr.spade`, `src/pmp.spade`, `src/main.spade` | 131 CSRs (44 M/S/PMP/`Zicntr`/envcfg + 87 hardwired-zero `Zihpm`), WARL masks, exception priority, `MRET`/`SRET`, future live-HPM roadmap |
 | [Avalon-MM Memory Unit](./avalon-memory-unit.md) | `src/avalon_mm.spade`, `src/memory_unit.spade` | Shared bundle subset/helpers, single-master arbitration, byte-enable/lane steering, load extension, fault split |

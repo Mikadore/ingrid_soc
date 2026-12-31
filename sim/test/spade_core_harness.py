@@ -232,6 +232,14 @@ def cbo_zero(rs1: int) -> int:
     return i_type(0x004, rs1, 2, 0, 0x0F)
 
 
+def czero_eqz(rd: int, rs1: int, rs2: int) -> int:
+    return r_type(0b0000111, rs2, rs1, 0b101, rd, 0x33)
+
+
+def czero_nez(rd: int, rs1: int, rs2: int) -> int:
+    return r_type(0b0000111, rs2, rs1, 0b111, rd, 0x33)
+
+
 def nop() -> int:
     return addi(0, 0, 0)
 

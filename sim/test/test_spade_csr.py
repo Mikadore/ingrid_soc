@@ -1440,7 +1440,7 @@ async def zicntr_counters_gating_inhibit_and_write_priority(dut):
 
 @cocotb.test()
 async def menvcfg_and_senvcfg_warl_reset_and_privilege_gating(dut):
-    """Verify menvcfg (0x30A, MRW) and senvcfg (0x10A, SRW) reset, WARL (CBIE/CBCFE), and M/S/U access."""
+    """Verify menvcfg (0x30A, MRW) and senvcfg (0x10A, SRW) reset, WARL (CBIE/CBCFE/CBZE), and M/S/U access."""
     bench = CsrBench(dut)
     await bench.reset()
 
@@ -1450,20 +1450,23 @@ async def menvcfg_and_senvcfg_warl_reset_and_privilege_gating(dut):
     assert await bench.query(CSRRS, CSR_SENVCFG, rd=1, source=0) == (0, False)
 
     # WARL table: CBIE[5:4] in {00, 01, 11}, reserved 10 -> 00; CBCFE[6] RW;
-    # CBZE[7] and all other bits hardwired 0.
+    # CBZE[7] RW (Zicboz); all other bits hardwired 0.
     warl_cases = [
         (0x00, 0x00),
-        (0x10, 0x10),  # CBIE=01 (flush), CBCFE=0
+        (0x10, 0x10),  # CBIE=01 (flush), CBCFE=0, CBZE=0
         (0x20, 0x00),  # CBIE=10 (reserved) -> 00!
-        (0x30, 0x30),  # CBIE=11 (inval), CBCFE=0
-        (0x40, 0x40),  # CBIE=00, CBCFE=1
-        (0x50, 0x50),  # CBIE=01, CBCFE=1
+        (0x30, 0x30),  # CBIE=11 (inval), CBCFE=0, CBZE=0
+        (0x40, 0x40),  # CBIE=00, CBCFE=1, CBZE=0
+        (0x50, 0x50),  # CBIE=01, CBCFE=1, CBZE=0
         (0x60, 0x40),  # CBIE=10 (reserved -> 00), CBCFE=1!
-        (0x70, 0x70),  # CBIE=11, CBCFE=1
-        (0x80, 0x00),  # CBZE=1 hardwired 0 (no Zicboz)
-        (0xFF, 0x70),  # FIOM/WPRI/CBZE masked 0, CBIE=11 & CBCFE=1 kept
-        (MASK64, 0x70),
-        (MASK64 ^ 0x10, 0x40),  # bits[5:4]=10 -> 00, bit 6=1 -> 0x40
+        (0x70, 0x70),  # CBIE=11, CBCFE=1, CBZE=0
+        (0x80, 0x80),  # CBZE=1 (Zicboz) RW!
+        (0xA0, 0x80),  # CBIE=10 (reserved -> 00), CBZE=1!
+        (0xC0, 0xC0),  # CBCFE=1, CBZE=1
+        (0xF0, 0xF0),  # CBIE=11, CBCFE=1, CBZE=1
+        (0xFF, 0xF0),  # FIOM/WPRI masked 0, CBIE=11 & CBCFE=1 & CBZE=1 kept
+        (MASK64, 0xF0),
+        (MASK64 ^ 0x10, 0xC0),  # bits[5:4]=10 -> 00, bits[7:6]=11 -> 0xC0
     ]
     for csr_addr, out_name in ((CSR_MENVCFG, "menvcfg"), (CSR_SENVCFG, "senvcfg")):
         for raw_val, expected in warl_cases:
@@ -1475,17 +1478,17 @@ async def menvcfg_and_senvcfg_warl_reset_and_privilege_gating(dut):
             assert (got, illegal) == (expected, False)
 
     # S-mode: menvcfg (0x30A) traps Illegal; senvcfg (0x10A) is RW with same WARL.
-    await bench.commit(CSRRW, CSR_MENVCFG, source=0x50)
+    await bench.commit(CSRRW, CSR_MENVCFG, source=0xD0)  # CBIE=01, CBCFE=1, CBZE=1
     await bench.commit(CSRRW, CSR_MSTATUS, source=0x0800)  # MPP=S
     await bench.mret()
     assert int(dut.privilege.value) == 1
     assert await bench.query(CSRRS, CSR_MENVCFG, rd=1, source=0) == (0, True)
-    assert await bench.query(CSRRW, CSR_MENVCFG, rd=0, source=0x70) == (0, True)
-    await bench.commit(CSRRW, CSR_SENVCFG, source=0x60)  # CBIE=10->00, CBCFE=1
-    assert int(dut.senvcfg.value) == 0x40
-    await bench.commit(CSRRW, CSR_SENVCFG, source=0x70)
-    assert int(dut.senvcfg.value) == 0x70
-    assert int(dut.menvcfg.value) == 0x50  # untouched by S-mode
+    assert await bench.query(CSRRW, CSR_MENVCFG, rd=0, source=0xF0) == (0, True)
+    await bench.commit(CSRRW, CSR_SENVCFG, source=0xE0)  # CBIE=10->00, CBCFE=1, CBZE=1
+    assert int(dut.senvcfg.value) == 0xC0
+    await bench.commit(CSRRW, CSR_SENVCFG, source=0xF0)
+    assert int(dut.senvcfg.value) == 0xF0
+    assert int(dut.menvcfg.value) == 0xD0  # untouched by S-mode
 
     # U-mode: BOTH menvcfg and senvcfg trap Illegal!
     await bench.commit(CSRRW, CSR_SSTATUS, source=0)  # SPP=0 (U)
