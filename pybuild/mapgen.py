@@ -17,6 +17,7 @@ Rendered views (all under ``build/generated/``):
 * ``ingrid_uart_map_pkg.sv`` -- UART register/bitfield constants for the RTL;
 * ``ingrid_clint_map_pkg.sv`` -- CLINT register/bitfield constants for the RTL;
 * ``ingrid_cache_ctrl_map_pkg.sv`` -- cache/DDR control and address-window constants for the RTL;
+* ``ingrid_hdmi_map_pkg.sv`` -- HDMI 720p60 framebuffer shell register/geometry constants for the RTL;
 * ``ingrid_platform.json`` -- machine-readable view for host tests;
 * ``ingrid.dts`` -- Ingrid SoC Device Tree Source (compiled to ``ingrid.dtb`` by ``dtc``).
 """
@@ -216,6 +217,16 @@ def render_platform_header(cfg: PlatformMapConfig) -> str:
         f"#define INGRID_BARRIER_ADDR_CLINT {_h(cfg.barrier_addr_clint)}",
         f"#define INGRID_BARRIER_ADDR_CACHE_CTRL {_h(cfg.barrier_addr_cache_ctrl)}",
         f"#define INGRID_BARRIER_ADDR_PLIC {_h(cfg.barrier_addr_plic)}",
+        f"#define INGRID_BARRIER_ADDR_HDMI {_h(cfg.barrier_addr_hdmi)}",
+        f"#define INGRID_HDMI_CTRL_BASE {_h(cfg.hdmi_ctrl_core_base)}",
+        f"#define INGRID_HDMI_CTRL_SPAN {_h(cfg.hdmi_ctrl_core_span)}",
+        f"#define INGRID_HDMI_FB_BASE {_h(cfg.hdmi_fb_core_base)}",
+        f"#define INGRID_HDMI_FB_SPAN {_h(cfg.hdmi_fb_core_span)}",
+        f"#define INGRID_HDMI_PIXEL_CLOCK_HZ {cfg.hdmi_pixel_clock_hz}ULL",
+        f"#define INGRID_HDMI_ID_VALUE 0x{cfg.hdmi_id:016x}ULL",
+        f"#define INGRID_HDMI_CAPS_VALUE 0x{cfg.hdmi_caps:016x}ULL",
+        f"#define INGRID_HDMI_GEOMETRY_VALUE 0x{cfg.hdmi_geometry:016x}ULL",
+        f"#define INGRID_PLIC_IRQ_HDMI {cfg.plic_irq_hdmi}U",
     ]
     for register in cfg.bringup_regs:
         lines.append(f"#define INGRID_BRINGUP_{register.name} {_h(register.offset)}")
@@ -368,6 +379,10 @@ def render_linker_fragment(cfg: PlatformMapConfig) -> str:
         f"INGRID_CLINT_CORE_SPAN = {_h(cfg.clint_core_span)};",
         f"INGRID_CACHE_CTRL_BASE = {_h(cfg.cache_ctrl_core_base)};",
         f"INGRID_CACHE_CTRL_CORE_SPAN = {_h(cfg.cache_ctrl_core_span)};",
+        f"INGRID_HDMI_CTRL_BASE = {_h(cfg.hdmi_ctrl_core_base)};",
+        f"INGRID_HDMI_CTRL_CORE_SPAN = {_h(cfg.hdmi_ctrl_core_span)};",
+        f"INGRID_HDMI_FB_BASE = {_h(cfg.hdmi_fb_core_base)};",
+        f"INGRID_HDMI_FB_CORE_SPAN = {_h(cfg.hdmi_fb_core_span)};",
         "",
         "/* Canonical lowercase memory boundary symbols. */",
         "_bram_base = INGRID_BRAM_BASE;",
@@ -629,6 +644,7 @@ def render_platform_zig(cfg: PlatformMapConfig) -> str:
         f"    pub const num_sources: u32 = {cfg.plic_num_sources};",
         f"    pub const irq_mailbox: u32 = {cfg.plic_irq_mailbox};",
         f"    pub const irq_uart: u32 = {cfg.plic_irq_uart};",
+        f"    pub const irq_hdmi: u32 = {cfg.plic_irq_hdmi};",
         "    pub const priority_base: u64 = 0x0;",
         "    pub const pending: u64 = 0x1000;",
         "    pub const enable_m: u64 = 0x2000;",
@@ -637,6 +653,33 @@ def render_platform_zig(cfg: PlatformMapConfig) -> str:
         "    pub const claim_m: u64 = 0x200004;",
         "    pub const threshold_s: u64 = 0x201000;",
         "    pub const claim_s: u64 = 0x201004;",
+        "};",
+        "",
+        "pub const hdmi = struct {",
+        f"    pub const ctrl_base: u64 = {u64(cfg.hdmi_ctrl_core_base)};",
+        f"    pub const ctrl_span: u64 = {u64(cfg.hdmi_ctrl_core_span)};",
+        f"    pub const fb_base: u64 = {u64(cfg.hdmi_fb_core_base)};",
+        f"    pub const fb_span: u64 = {u64(cfg.hdmi_fb_core_span)};",
+        f"    pub const pixel_clock_hz: u64 = {cfg.hdmi_pixel_clock_hz};",
+        f"    pub const h_active: u32 = {cfg.hdmi_h_active};",
+        f"    pub const v_active: u32 = {cfg.hdmi_v_active};",
+        f"    pub const cols: u32 = {cfg.hdmi_cols};",
+        f"    pub const rows: u32 = {cfg.hdmi_rows};",
+        f"    pub const row_stride: u32 = {cfg.hdmi_row_stride};",
+        f"    pub const ring_rows: u32 = {cfg.hdmi_ring_rows};",
+        f"    pub const id_value: u64 = 0x{cfg.hdmi_id:016x};",
+        f"    pub const caps_value: u64 = 0x{cfg.hdmi_caps:016x};",
+        f"    pub const geometry_value: u64 = 0x{cfg.hdmi_geometry:016x};",
+        f"    pub const irq_source: u32 = {cfg.plic_irq_hdmi};",
+        *[f"    pub const {r.name.lower()}: u64 = 0x{r.offset:x};" for r in cfg.hdmi_regs],
+        *[
+            f"    pub const {f.register.lower()}_{f.name.lower()}_bit: u6 = {f.bit};"
+            for f in cfg.hdmi_bitfields
+        ],
+        *[
+            f"    pub const {f.register.lower()}_{f.name.lower()}_mask: u64 = 0x{1 << f.bit:x};"
+            for f in cfg.hdmi_bitfields
+        ],
         "};",
         "",
         "pub const boot_reason = struct {",
@@ -864,6 +907,16 @@ def render_platform_rust(cfg: PlatformMapConfig) -> str:
         f"pub const BARRIER_ADDR_UART: u32 = 0x{cfg.barrier_addr_uart:x};",
         f"pub const BARRIER_ADDR_CLINT: u32 = 0x{cfg.barrier_addr_clint:x};",
         f"pub const BARRIER_ADDR_CACHE_CTRL: u32 = 0x{cfg.barrier_addr_cache_ctrl:x};",
+        f"pub const BARRIER_ADDR_PLIC: u32 = 0x{cfg.barrier_addr_plic:x};",
+        f"pub const BARRIER_ADDR_HDMI: u32 = 0x{cfg.barrier_addr_hdmi:x};",
+        f"pub const HDMI_CTRL_BASE: u64 = {u64(cfg.hdmi_ctrl_core_base)};",
+        f"pub const HDMI_CTRL_SPAN: u64 = {u64(cfg.hdmi_ctrl_core_span)};",
+        f"pub const HDMI_FB_BASE: u64 = {u64(cfg.hdmi_fb_core_base)};",
+        f"pub const HDMI_FB_SPAN: u64 = {u64(cfg.hdmi_fb_core_span)};",
+        f"pub const HDMI_ID_VALUE: u64 = 0x{cfg.hdmi_id:016x};",
+        f"pub const HDMI_CAPS_VALUE: u64 = 0x{cfg.hdmi_caps:016x};",
+        f"pub const HDMI_GEOMETRY_VALUE: u64 = 0x{cfg.hdmi_geometry:016x};",
+        f"pub const PLIC_IRQ_HDMI: u32 = {cfg.plic_irq_hdmi};",
     ]
     for register in cfg.bringup_regs:
         lines.append(f"pub const BRINGUP_{register.name.upper()}: u64 = 0x{register.offset:x};")
@@ -923,6 +976,7 @@ def render_bringup_pkg(cfg: PlatformMapConfig) -> str:
         f"    localparam logic [31:0] INGRID_BARRIER_ADDR_CLINT = 32'h{cfg.barrier_addr_clint:08x};",
         f"    localparam logic [31:0] INGRID_BARRIER_ADDR_CACHE_CTRL = 32'h{cfg.barrier_addr_cache_ctrl:08x};",
         f"    localparam logic [31:0] INGRID_BARRIER_ADDR_PLIC = 32'h{cfg.barrier_addr_plic:08x};",
+        f"    localparam logic [31:0] INGRID_BARRIER_ADDR_HDMI = 32'h{cfg.barrier_addr_hdmi:08x};",
     ]
     for register in cfg.bringup_regs:
         lines.append(
@@ -1021,6 +1075,10 @@ def render_cache_ctrl_pkg(cfg: PlatformMapConfig) -> str:
         f"    localparam logic [31:0] INGRID_CACHE_CTRL_END = 32'h{cfg.cache_ctrl_end:08x};",
         f"    localparam logic [31:0] INGRID_CORE_PLIC_BASE = 32'h{cfg.plic_core_base:08x};",
         f"    localparam logic [31:0] INGRID_CORE_PLIC_END = 32'h{cfg.plic_end:08x};",
+        f"    localparam logic [31:0] INGRID_CORE_HDMI_CTRL_BASE = 32'h{cfg.hdmi_ctrl_core_base:08x};",
+        f"    localparam logic [31:0] INGRID_CORE_HDMI_CTRL_END = 32'h{cfg.hdmi_ctrl_end:08x};",
+        f"    localparam logic [31:0] INGRID_CORE_HDMI_FB_BASE = 32'h{cfg.hdmi_fb_core_base:08x};",
+        f"    localparam logic [31:0] INGRID_CORE_HDMI_FB_END = 32'h{cfg.hdmi_fb_end:08x};",
         f"    localparam logic [31:0] INGRID_CACHE_CTRL_HPS_PHYS_BASE = 32'h{cfg.cache_ctrl_hps_phys_base:08x};",
         f"    localparam logic [31:0] INGRID_CACHE_CTRL_HPS_SPAN = 32'h{cfg.cache_ctrl_hps_span:08x};",
         f"    localparam logic [63:0] INGRID_CACHE_CTRL_ID_VALUE = 64'h{cfg.cache_ctrl_id:016x};",
@@ -1052,6 +1110,41 @@ def render_cache_ctrl_pkg(cfg: PlatformMapConfig) -> str:
         lines.append(f"    localparam logic [5:0] {prefix}_SHIFT = 6'd{field.shift};")
         lines.append(
             f"    localparam logic [63:0] {prefix}_MASK = 64'h{field.mask:016x};"
+        )
+    lines.extend(("endpackage", ""))
+    return "\n".join(lines)
+
+
+def render_hdmi_pkg(cfg: PlatformMapConfig) -> str:
+    """HDMI 720p60 framebuffer shell register/geometry constants for the RTL."""
+    lines = [
+        "// Generated by pybuild.mapgen from build.py. Do not edit.",
+        "package ingrid_hdmi_map_pkg;",
+        f"    localparam logic [31:0] INGRID_HDMI_CTRL_BASE = 32'h{cfg.hdmi_ctrl_core_base:08x};",
+        f"    localparam logic [31:0] INGRID_HDMI_CTRL_SPAN = 32'h{cfg.hdmi_ctrl_core_span:08x};",
+        f"    localparam logic [31:0] INGRID_HDMI_FB_BASE = 32'h{cfg.hdmi_fb_core_base:08x};",
+        f"    localparam logic [31:0] INGRID_HDMI_FB_SPAN = 32'h{cfg.hdmi_fb_core_span:08x};",
+        f"    localparam int unsigned INGRID_HDMI_PIXEL_CLOCK_HZ = {cfg.hdmi_pixel_clock_hz};",
+        f"    localparam int unsigned INGRID_HDMI_H_ACTIVE = {cfg.hdmi_h_active};",
+        f"    localparam int unsigned INGRID_HDMI_V_ACTIVE = {cfg.hdmi_v_active};",
+        f"    localparam int unsigned INGRID_HDMI_COLS = {cfg.hdmi_cols};",
+        f"    localparam int unsigned INGRID_HDMI_ROWS = {cfg.hdmi_rows};",
+        f"    localparam int unsigned INGRID_HDMI_ROW_STRIDE = {cfg.hdmi_row_stride};",
+        f"    localparam int unsigned INGRID_HDMI_RING_ROWS = {cfg.hdmi_ring_rows};",
+        f"    localparam logic [63:0] INGRID_HDMI_ID_VALUE = 64'h{cfg.hdmi_id:016x};",
+        f"    localparam logic [63:0] INGRID_HDMI_CAPS_VALUE = 64'h{cfg.hdmi_caps:016x};",
+        f"    localparam logic [63:0] INGRID_HDMI_GEOMETRY_VALUE = 64'h{cfg.hdmi_geometry:016x};",
+    ]
+    for register in cfg.hdmi_regs:
+        lines.append(
+            f"    localparam logic [7:0] INGRID_HDMI_{register.name.upper()}_OFFSET = "
+            f"8'h{register.offset:02x};"
+        )
+    for field in cfg.hdmi_bitfields:
+        prefix = f"INGRID_HDMI_{field.register.upper()}_{field.name.upper()}"
+        lines.append(f"    localparam logic [5:0] {prefix}_BIT = 6'd{field.bit};")
+        lines.append(
+            f"    localparam logic [63:0] {prefix}_MASK = 64'h{1 << field.bit:016x};"
         )
     lines.extend(("endpackage", ""))
     return "\n".join(lines)
@@ -1164,6 +1257,7 @@ def render_platform_json(cfg: PlatformMapConfig) -> str:
                 "CLINT": cfg.barrier_addr_clint,
                 "CACHE_CTRL": cfg.barrier_addr_cache_ctrl,
                 "PLIC": cfg.barrier_addr_plic,
+                "HDMI": cfg.barrier_addr_hdmi,
             },
             "registers": {r.name: r.offset for r in cfg.bringup_regs},
             "access": {r.name: r.access for r in cfg.bringup_regs},
@@ -1265,6 +1359,26 @@ def render_platform_json(cfg: PlatformMapConfig) -> str:
             "num_sources": cfg.plic_num_sources,
             "irq_mailbox": cfg.plic_irq_mailbox,
             "irq_uart": cfg.plic_irq_uart,
+            "irq_hdmi": cfg.plic_irq_hdmi,
+        },
+        "hdmi": {
+            "ctrl_base": cfg.hdmi_ctrl_core_base,
+            "ctrl_span": cfg.hdmi_ctrl_core_span,
+            "ctrl_end": cfg.hdmi_ctrl_end,
+            "fb_base": cfg.hdmi_fb_core_base,
+            "fb_span": cfg.hdmi_fb_core_span,
+            "fb_end": cfg.hdmi_fb_end,
+            "pixel_clock_hz": cfg.hdmi_pixel_clock_hz,
+            "h_active": cfg.hdmi_h_active,
+            "v_active": cfg.hdmi_v_active,
+            "cols": cfg.hdmi_cols,
+            "rows": cfg.hdmi_rows,
+            "row_stride": cfg.hdmi_row_stride,
+            "ring_rows": cfg.hdmi_ring_rows,
+            "irq_source": cfg.plic_irq_hdmi,
+            "id": cfg.hdmi_id,
+            "caps": cfg.hdmi_caps,
+            "geometry": cfg.hdmi_geometry,
         },
         "opensbi": {
             "fw_text_start": cfg.opensbi_fw_text_start,
@@ -1438,7 +1552,7 @@ def render_platform_markdown(cfg: PlatformMapConfig) -> str:
             "",
             f"- HPS physical base: `{_h(cfg.bringup_hps_phys_base)}` (lightweight bridge offset `{_h(cfg.bringup_hps_page, 4)}`, span `{_h(cfg.bringup_hps_span, 2)}`)",
             f"- Default drain timeout: `{cfg.bringup_default_timeout_cycles:,}` cycles (`clk_0` 50 MHz)",
-            f"- Write-commit barrier addresses: BRAM `{_h(cfg.barrier_addr_bram)}`, Mailbox `{_h(cfg.barrier_addr_mbox)}`, UART `{_h(cfg.barrier_addr_uart)}`, CLINT `{_h(cfg.barrier_addr_clint)}`, Cache Ctrl `{_h(cfg.barrier_addr_cache_ctrl)}`",
+            f"- Write-commit barrier addresses: BRAM `{_h(cfg.barrier_addr_bram)}`, Mailbox `{_h(cfg.barrier_addr_mbox)}`, UART `{_h(cfg.barrier_addr_uart)}`, CLINT `{_h(cfg.barrier_addr_clint)}`, Cache Ctrl `{_h(cfg.barrier_addr_cache_ctrl)}`, PLIC `{_h(cfg.barrier_addr_plic)}`, HDMI `{_h(cfg.barrier_addr_hdmi)}`",
             "",
             "| Register | Offset | Access |",
             "|---|---|---|",
@@ -1469,6 +1583,29 @@ def render_platform_markdown(cfg: PlatformMapConfig) -> str:
             ]
             for entry in cfg.bringup_enums:
                 lines.append(f"| `{entry.group}` | `{entry.name}` | `{entry.value}` |")
+    lines += [
+        "",
+        "## HDMI 720p60 Framebuffer Shell (`ingrid_hdmi`)",
+        "",
+        f"- Control CSR Avalon-MM base: `{_h(cfg.hdmi_ctrl_core_base)}` (span `{_h(cfg.hdmi_ctrl_core_span, 3)}`)",
+        f"- Cell Framebuffer RAM Avalon-MM base: `{_h(cfg.hdmi_fb_core_base)}` (span `{_h(cfg.hdmi_fb_core_span, 4)}`)",
+        f"- Pixel clock: `{cfg.hdmi_pixel_clock_hz:,}` Hz (`{cfg.hdmi_pixel_pll_mhz_str}` MHz, `{cfg.hdmi_h_active}×{cfg.hdmi_v_active}` @ 60 Hz)",
+        f"- Grid geometry: `{cfg.hdmi_cols}×{cfg.hdmi_rows}` visible cells, stride `{cfg.hdmi_row_stride}`, ring rows `{cfg.hdmi_ring_rows}`",
+        f"- Interrupt: `ingrid_plic` Source `{cfg.plic_irq_hdmi}`",
+        f"- `ID` value: `{_h(cfg.hdmi_id, 16)}` · `CAPS` value: `{_h(cfg.hdmi_caps, 16)}` · `GEOMETRY` value: `{_h(cfg.hdmi_geometry, 16)}`",
+        "",
+        "| Register | Offset | Access |",
+        "|---|---|---|",
+    ]
+    for reg in cfg.hdmi_regs:
+        lines.append(f"| `{reg.name}` | `{_h(reg.offset, 2)}` | `{reg.access}` |")
+    lines += [
+        "",
+        "| Register | Bitfield | Bit | Mask |",
+        "|---|---|---|---|",
+    ]
+    for bf in cfg.hdmi_bitfields:
+        lines.append(f"| `{bf.register}` | `{bf.name}` | `{bf.bit}` | `{_h(1 << bf.bit, 8)}` |")
     lines.append("")
     return "\n".join(lines)
 
@@ -1575,6 +1712,19 @@ def render_platform_dts(cfg: PlatformMapConfig) -> str:
         '\t\t\tcompatible = "ingrid,shared-bram-v1";',
         f"\t\t\treg = {_reg64(cfg.reserved.base, cfg.reserved.size)};",
         "\t\t};",
+        "",
+        f"\t\thdmi_text0: display-console@{cfg.hdmi_ctrl_core_base:x} {{",
+        '\t\t\tcompatible = "ingrid,hdmi-text-v1";',
+        f"\t\t\treg = {_reg64(cfg.hdmi_ctrl_core_base, cfg.hdmi_ctrl_core_span)},",
+        f"\t\t\t      {_reg64(cfg.hdmi_fb_core_base, cfg.hdmi_fb_core_span)};",
+        '\t\t\treg-names = "ctrl", "cells";',
+        "\t\t\tinterrupt-parent = <&plic>;",
+        f"\t\t\tinterrupts = <{cfg.plic_irq_hdmi}>;",
+        f"\t\t\tingrid,cols = <{cfg.hdmi_cols}>;",
+        f"\t\t\tingrid,rows = <{cfg.hdmi_rows}>;",
+        f"\t\t\tingrid,row-stride = <{cfg.hdmi_row_stride}>;",
+        f"\t\t\tingrid,ring-rows = <{cfg.hdmi_ring_rows}>;",
+        "\t\t};",
         "\t};",
         "};",
         "",
@@ -1594,6 +1744,7 @@ def write_views(project: ProjectConfig) -> tuple[Path, ...]:
     uart_pkg = project.abs(f"{GENERATED_DIR}/ingrid_uart_map_pkg.sv")
     clint_pkg = project.abs(f"{GENERATED_DIR}/ingrid_clint_map_pkg.sv")
     cache_ctrl_pkg = project.abs(f"{GENERATED_DIR}/ingrid_cache_ctrl_map_pkg.sv")
+    hdmi_pkg = project.abs(f"{GENERATED_DIR}/ingrid_hdmi_map_pkg.sv")
     platform_json = project.abs(f"{GENERATED_DIR}/ingrid_platform.json")
     platform_dts = project.abs(f"{GENERATED_DIR}/ingrid.dts")
     cfg = project.platform_map
@@ -1609,6 +1760,7 @@ def write_views(project: ProjectConfig) -> tuple[Path, ...]:
         (uart_pkg, render_uart_pkg(cfg)),
         (clint_pkg, render_clint_pkg(cfg)),
         (cache_ctrl_pkg, render_cache_ctrl_pkg(cfg)),
+        (hdmi_pkg, render_hdmi_pkg(cfg)),
         (platform_json, render_platform_json(cfg)),
         (platform_dts, render_platform_dts(cfg)),
     ):
@@ -1617,7 +1769,7 @@ def write_views(project: ProjectConfig) -> tuple[Path, ...]:
     return (
         sv_path, h_path, platform_h, platform_ld, platform_rs,
         platform_zig, mbox_pkg, bringup_pkg, uart_pkg, clint_pkg,
-        cache_ctrl_pkg, platform_json, platform_dts,
+        cache_ctrl_pkg, hdmi_pkg, platform_json, platform_dts,
     )
 
 

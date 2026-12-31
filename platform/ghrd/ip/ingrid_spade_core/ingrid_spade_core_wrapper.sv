@@ -6,8 +6,9 @@
 //          hardwired to `27'h180_0000..27'h19F_FFFF` (phys `0x3000_0000..0x33FF_FFFF`).
 //        - Valid low-bus windows (BRAM 0x0..0x7FFF, mailbox 0x20000..0x200FF,
 //          UART 0x20100..0x201FF, CLINT 0x20200..0x202FF, cache_ctrl
-//          0x20300..0x203FF, PLIC 0x0C00_0000..0x0C3F_FFFF) -> `avm`
-//          (`soc_system_mm_interconnect_0`).
+//          0x20300..0x203FF, HDMI ctrl 0x20400..0x204FF, PLIC
+//          0x0C00_0000..0x0C3F_FFFF, HDMI fb 0x1000_0000..0x1000_3FFF) ->
+//          `avm` (`soc_system_mm_interconnect_0`).
 //        - All other 32-bit addresses -> intercepted locally (read returns 0,
 //          write dropped, `err_unmapped_pulse` pulsed; zero transactions reach
 //          `avm` or `avm_ddr`).
@@ -21,20 +22,20 @@
 //        - Automatically runs platform DDR drain before forwarding any core
 //          write to HPS-visible BRAM (`0x0..0x7FFF`) or mailbox (`0x20000..0x200FF`)
 //          whenever `dirty_bank_mask != 0`.
-//        - FENCE and both sides of each RAM atomic request six low-bus
+//        - FENCE and both sides of each RAM atomic request seven low-bus
 //          readback barriers followed by the same dirty-bank DDR drain.
-//        - FENCE.I (Zifencei) requests those six low-bus readback barriers
+//        - FENCE.I (Zifencei) requests those seven low-bus readback barriers
 //          and dirty-bank DDR drain followed by `cache.inval` (1-cycle L1
 //          valid-bit clear) before acknowledging the core.
 //   3. Dual-clock `ingrid_cache_ctrl` maintenance conduit (`DRAIN`,
 //      `DRAIN_FORCE`, `INVAL_ALL`) serviced cleanly in both `C_HELD` and `C_RUN`.
 //   4. Repeatable HPS-requested warm core restart:
 //        - Quiesces any in-flight low-bus or DDR command (preserving Avalon
-//          command stability), runs 6 low-bus write-commit barrier reads
-//          (BRAM, mailbox, UART, CLINT, cache_ctrl, PLIC), runs platform DDR
-//          drain (`cache.drain` + dirty-bank readbacks) and `cache.inval`, then
-//          asserts `core_soft_rst` and `periph_soft_rst`
-//          (`uart`/`clint`/`cache_ctrl`/`plic`).
+//          command stability), runs 7 low-bus write-commit barrier reads
+//          (BRAM, mailbox, UART, CLINT, cache_ctrl, PLIC, HDMI), runs platform
+//          DDR drain (`cache.drain` + dirty-bank readbacks) and `cache.inval`,
+//          then asserts `core_soft_rst` and `periph_soft_rst`
+//          (`uart`/`clint`/`cache_ctrl`/`plic`/`hdmi`).
 //        - `ingrid_cache_l1_v0` receives ONLY hard `rst` — never pulsed during
 //          warm restart.
 
@@ -97,6 +98,7 @@ module ingrid_spade_core_wrapper (
     output logic              clint_soft_rst,
     output logic              cache_ctrl_soft_rst,
     output logic              plic_soft_rst,
+    output logic              hdmi_soft_rst,
 
     // Maintenance & diagnostic conduit to/from ingrid_cache_ctrl (core clock).
     input  wire logic         maint_drain_req,
@@ -256,7 +258,8 @@ module ingrid_spade_core_wrapper (
             3'd2:    return INGRID_BARRIER_ADDR_UART;
             3'd3:    return INGRID_BARRIER_ADDR_CLINT;
             3'd4:    return INGRID_BARRIER_ADDR_CACHE_CTRL;
-            default: return INGRID_BARRIER_ADDR_PLIC;
+            3'd5:    return INGRID_BARRIER_ADDR_PLIC;
+            default: return INGRID_BARRIER_ADDR_HDMI;
         endcase
     endfunction
 
@@ -294,7 +297,8 @@ module ingrid_spade_core_wrapper (
                     3'd2:    return INGRID_BRINGUP_DRAIN_STAGE_BARRIER_UART;
                     3'd3:    return INGRID_BRINGUP_DRAIN_STAGE_BARRIER_CLINT;
                     3'd4:    return INGRID_BRINGUP_DRAIN_STAGE_BARRIER_CACHE_CTRL;
-                    default: return INGRID_BRINGUP_DRAIN_STAGE_BARRIER_PLIC;
+                    3'd5:    return INGRID_BRINGUP_DRAIN_STAGE_BARRIER_PLIC;
+                    default: return INGRID_BRINGUP_DRAIN_STAGE_BARRIER_HDMI;
                 endcase
             end
             C_DDR_DRAIN_CACHE,
@@ -327,8 +331,12 @@ module ingrid_spade_core_wrapper (
                          (core_avm_address <  INGRID_CACHE_CTRL_END);
     wire is_plic = (core_avm_address >= INGRID_CORE_PLIC_BASE) &&
                    (core_avm_address <  INGRID_CORE_PLIC_END);
+    wire is_hdmi_ctrl = (core_avm_address >= INGRID_CORE_HDMI_CTRL_BASE) &&
+                        (core_avm_address <  INGRID_CORE_HDMI_CTRL_END);
+    wire is_hdmi_fb = (core_avm_address >= INGRID_CORE_HDMI_FB_BASE) &&
+                      (core_avm_address <  INGRID_CORE_HDMI_FB_END);
 
-    wire is_low_valid       = is_bram || is_mbox || is_uart || is_clint || is_cache_ctrl || is_plic;
+    wire is_low_valid       = is_bram || is_mbox || is_uart || is_clint || is_cache_ctrl || is_plic || is_hdmi_ctrl || is_hdmi_fb;
     wire is_hps_visible_low = is_bram || is_mbox;
     wire is_unmapped        = !is_ddr && !is_low_valid;
 
@@ -695,11 +703,11 @@ module ingrid_spade_core_wrapper (
                     end
                 end
 
-                // 6 sequential low-bus write-commit barrier reads (BRAM, MBOX, UART, CLINT, CACHE_CTRL, PLIC).
+                // 7 sequential low-bus write-commit barrier reads (BRAM, MBOX, UART, CLINT, CACHE_CTRL, PLIC, HDMI).
                 C_BARRIER_ISSUE: begin
                     if (!avm_waitrequest) begin
                         if (avm_readdatavalid) begin
-                            if (barrier_idx == 3'd5) begin
+                            if (barrier_idx == 3'd6) begin
                                 drain_force_q    <= 1'b0;
                                 cache_drain_req_q <= 1'b1;
                                 shim_state       <= C_DDR_DRAIN_CACHE;
@@ -715,7 +723,7 @@ module ingrid_spade_core_wrapper (
 
                 C_BARRIER_WAIT: begin
                     if (avm_readdatavalid) begin
-                        if (barrier_idx == 3'd5) begin
+                        if (barrier_idx == 3'd6) begin
                             drain_force_q    <= 1'b0;
                             cache_drain_req_q <= 1'b1;
                             shim_state       <= C_DDR_DRAIN_CACHE;
@@ -1035,6 +1043,7 @@ module ingrid_spade_core_wrapper (
     assign clint_soft_rst      = periph_soft_rst;
     assign cache_ctrl_soft_rst = periph_soft_rst;
     assign plic_soft_rst       = periph_soft_rst;
+    assign hdmi_soft_rst       = periph_soft_rst;
 
     assign maint_ack           = maint_ack_q;
     assign maint_busy          = (shim_state != C_HELD) && (shim_state != C_RUN);

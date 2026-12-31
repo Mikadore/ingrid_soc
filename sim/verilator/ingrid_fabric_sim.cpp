@@ -77,7 +77,9 @@ using ingrid_sim::Space;
 using ingrid_sim::Status;
 
 constexpr std::uint64_t kHpsHalfPeriodPs = 10000ULL;         // 50 MHz -> 20 ns period
+constexpr std::uint64_t kPixHalfPeriodPs = 6734ULL;          // ~74.25 MHz -> 13.468 ns period
 constexpr std::uint64_t kDefaultCorePhasePs = 3000ULL;       // 3 ns CDC offset
+constexpr std::uint64_t kDefaultPixPhasePs = 1000ULL;        // 1 ns CDC offset
 constexpr std::uint64_t kDefaultMaxIrqWaitNs = 100000000ULL; // 100 ms sim time cap for u64::MAX
 constexpr std::uint64_t kMaxCoreHz = 500000000000ULL;
 constexpr std::uint32_t kMaxPayloadBytes = 16U * 1024U * 1024U;
@@ -585,8 +587,11 @@ public:
         // Initial pin levels before first edge.
         dut_->clk_hps = 0U;
         dut_->clk_core = 0U;
+        dut_->clk_pix = 0U;
         dut_->base_reset = 1U;
         dut_->uart_rx = 1U;
+        dut_->hdmi_tx_int = 1U;
+        dut_->hdmi_i2c_sda_in = 1U;
         dut_->dbg_addr = 0U;
         idle_hps_buses();
         ddr_.update_outputs_after_core_posedge(*dut_);
@@ -623,12 +628,14 @@ public:
     [[nodiscard]] bool has_bootloader() const noexcept { return has_bootloader_; }
 
     // ------------------------------------------------------------------
-    // Clock scheduler
+    // Clock scheduler (3 asynchronous domains: clk_hps, clk_core, clk_pix)
     // ------------------------------------------------------------------
     void step_next_edge() {
-        const std::uint64_t next_ps = std::min(next_hps_edge_ps_, next_core_edge_ps_);
+        const std::uint64_t next_ps =
+            std::min({next_hps_edge_ps_, next_core_edge_ps_, next_pix_edge_ps_});
         const bool hps_edge = (next_hps_edge_ps_ == next_ps);
         const bool core_edge = (next_core_edge_ps_ == next_ps);
+        const bool pix_edge = (next_pix_edge_ps_ == next_ps);
         const bool hps_posedge = hps_edge && (dut_->clk_hps == 0U);
         const bool core_posedge = core_edge && (dut_->clk_core == 0U);
 
@@ -648,6 +655,11 @@ public:
             dut_->clk_core = next_val;
             next_core_edge_ps_ += (next_val != 0U) ? core_high_ps_ : core_low_ps_;
         }
+        if (pix_edge) {
+            const std::uint8_t next_val = (dut_->clk_pix != 0U) ? 0U : 1U;
+            dut_->clk_pix = next_val;
+            next_pix_edge_ps_ += kPixHalfPeriodPs;
+        }
 
         eval_and_dump();
 
@@ -666,7 +678,8 @@ public:
             return;
         }
         const std::uint64_t target_ps = add_ns_saturating_ps(now_ps_, duration_ns);
-        while (!stop_requested() && std::min(next_hps_edge_ps_, next_core_edge_ps_) <= target_ps) {
+        while (!stop_requested() &&
+               std::min({next_hps_edge_ps_, next_core_edge_ps_, next_pix_edge_ps_}) <= target_ps) {
             step_next_edge();
         }
         if (!stop_requested() && target_ps > now_ps_) {
@@ -892,7 +905,8 @@ public:
 
         const std::uint64_t deadline_ps = add_ns_saturating_ps(now_ps_, effective_timeout_ns);
         while (!stop_requested() && irq_count_ == last_seen_count &&
-               std::min(next_hps_edge_ps_, next_core_edge_ps_) <= deadline_ps) {
+               std::min({next_hps_edge_ps_, next_core_edge_ps_, next_pix_edge_ps_}) <=
+                   deadline_ps) {
             step_next_edge();
         }
 
@@ -1236,6 +1250,7 @@ private:
     std::uint64_t now_ps_ = 0ULL;
     std::uint64_t next_hps_edge_ps_ = kHpsHalfPeriodPs;
     std::uint64_t next_core_edge_ps_ = kDefaultCorePhasePs;
+    std::uint64_t next_pix_edge_ps_ = kDefaultPixPhasePs;
 
     bool irq_available_ = true;
     bool irq_enabled_ = false;

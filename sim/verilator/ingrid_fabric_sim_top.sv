@@ -10,7 +10,11 @@
 //   - `ingrid_mailbox`            (`clk_hps`, core s0 bridged from `clk_core`)
 //   - `ingrid_uart_wrapper`       (`clk_core`, latency-0 Avalon-MM)
 //   - `ingrid_clint_wrapper`      (`clk_core`, latency-0 Avalon-MM)
+//   - `ingrid_plic_wrapper`       (`clk_core`, latency-0 Avalon-MM, Sources 1..3)
 //   - `ingrid_cache_ctrl`         (core s0 `0x0002_0300` lat-0, HPS s1 lat-1)
+//   - `ingrid_hdmi_wrapper`       (core `s_ctrl` `0x0002_0400` lat-0,
+//     `s_fb` `0x0002_8000` 32 KiB Cell RAM lat-1, `clk_pix` 74.25 MHz,
+//     `i2c_clk` = `clk_hps` 50 MHz, IRQ -> PLIC Source 3)
 //   - 32 KiB dual-port BRAM (`bram_mem[0:4095]` x 64-bit, single `clk_hps`
 //     process serving HPS `s1` directly and core `s2` via the 2-clock bridge;
 //     contents retained across both warm core restart and hard `base_reset`)
@@ -23,9 +27,9 @@
 //   - The core-side interconnect, 2-clock `clk_core` <-> `clk_hps` handshake
 //     bridge, `ingrid_cache_l1_v0`, and 3-FF IRQ synchronizer receive ONLY hard
 //     `base_reset`, never warm-restart soft resets.
-//   - All 5 core-side low-bus slaves respond cleanly to normal transactions
-//     and to `ingrid_spade_core_wrapper`'s 5 sequential warm-restart barrier
-//     reads (`BRAM`, `MBOX`, `UART`, `CLINT`, `CACHE_CTRL`).
+//   - All 7 core-side low-bus slaves respond cleanly to normal transactions
+//     and to `ingrid_spade_core_wrapper`'s 7 sequential warm-restart barrier
+//     reads (`BRAM`, `MBOX`, `UART`, `CLINT`, `CACHE_CTRL`, `PLIC`, `HDMI`).
 //   - Read response routing (`avm_readdatavalid`/`avm_readdata`) is driven by
 //     slave response valids, never live `avm_address`.
 `default_nettype none
@@ -33,6 +37,7 @@
 module ingrid_fabric_sim_top (
     input  wire logic         clk_hps,
     input  wire logic         clk_core,
+    input  wire logic         clk_pix,
     input  wire logic         base_reset,
 
     // HPS Avalon-MM slave port to ingrid_bringup (clk_hps, 64-byte span, readLatency=1).
@@ -82,6 +87,17 @@ module ingrid_fabric_sim_top (
     input  wire logic         uart_rx,
     output logic              uart_tx,
 
+    // 720p60 HDMI video pattern generator & ADV7513 I2C pins.
+    input  wire logic         hdmi_tx_int,
+    input  wire logic         hdmi_i2c_sda_in,
+    output logic              hdmi_tx_clk,
+    output logic [23:0]       hdmi_tx_d,
+    output logic              hdmi_tx_de,
+    output logic              hdmi_tx_hs,
+    output logic              hdmi_tx_vs,
+    output logic              hdmi_i2c_scl_oe,
+    output logic              hdmi_i2c_sda_oe,
+
     // Architectural register debug port on ingrid_spade_core.
     input  wire logic [4:0]   dbg_addr,
     output logic [63:0]       dbg_value,
@@ -90,13 +106,15 @@ module ingrid_fabric_sim_top (
     output logic              mailbox_irq,
     output logic              mailbox_hps_irq,
     output logic              uart_irq,
+    output logic              hdmi_irq,
     output logic              clint_irq_software,
     output logic              clint_irq_timer,
     output logic              core_released,
     output logic              mbox_soft_rst,
     output logic              uart_soft_rst,
     output logic              clint_soft_rst,
-    output logic              cache_ctrl_soft_rst
+    output logic              cache_ctrl_soft_rst,
+    output logic              hdmi_soft_rst
 );
     // ------------------------------------------------------------------
     // Bring-up <-> Core wrapper conduits and 3-FF mailbox IRQ crosser.
@@ -126,7 +144,7 @@ module ingrid_fabric_sim_top (
 
     logic [2:0]  mbox_irq_sync_pipe;
     wire         mbox_irq_sync       = mbox_irq_sync_pipe[2];
-    wire  [3:0]  plic_irq_sources    = {2'b00, uart_irq, mbox_irq_sync};
+    wire  [3:0]  plic_irq_sources    = {1'b0, hdmi_irq, uart_irq, mbox_irq_sync};
     logic        plic_irq_m_external;
     logic        plic_irq_s_external;
     logic        plic_soft_rst;
@@ -151,21 +169,25 @@ module ingrid_fabric_sim_top (
     logic [63:0] avm_readdata;
     logic        avm_readdatavalid;
 
-    // Low-bus address map decode (32 KiB BRAM + 5 core MMIO blocks):
+    // Low-bus address map decode (32 KiB BRAM + 7 core MMIO/FB blocks):
     //   0x0000_0000 .. 0x0000_7FFF : BRAM s2              (clk_hps via bridge)
     //   0x0002_0000 .. 0x0002_00FF : ingrid_mailbox.s0    (clk_hps via bridge)
     //   0x0002_0100 .. 0x0002_01FF : ingrid_uart          (clk_core direct)
     //   0x0002_0200 .. 0x0002_02FF : ingrid_clint         (clk_core direct)
     //   0x0002_0300 .. 0x0002_03FF : ingrid_cache_ctrl.s0 (clk_core direct)
+    //   0x0002_0400 .. 0x0002_04FF : ingrid_hdmi.s_ctrl   (clk_core direct)
+    //   0x0002_8000 .. 0x0002_FFFF : ingrid_hdmi.s_fb     (clk_core direct, 32 KiB Cell RAM)
     //   0x0C00_0000 .. 0x0C3F_FFFF : ingrid_plic.s0       (clk_core direct)
     wire sel_bram       = (avm_address[31:15] == 17'd0);
     wire sel_mbox       = (avm_address[31:8]  == 24'h0002_00);
     wire sel_uart       = (avm_address[31:8]  == 24'h0002_01);
     wire sel_clint      = (avm_address[31:8]  == 24'h0002_02);
     wire sel_cache_ctrl = (avm_address[31:8]  == 24'h0002_03);
+    wire sel_hdmi_ctrl  = (avm_address[31:8]  == 24'h0002_04);
+    wire sel_hdmi_fb    = (avm_address[31:15] == 17'h0005);
     wire sel_plic       = (avm_address[31:22] == 10'h030);
     wire sel_hps_domain = sel_bram || sel_mbox;
-    wire sel_unmapped   = !(sel_bram || sel_mbox || sel_uart || sel_clint || sel_cache_ctrl || sel_plic);
+    wire sel_unmapped   = !(sel_bram || sel_mbox || sel_uart || sel_clint || sel_cache_ctrl || sel_hdmi_ctrl || sel_hdmi_fb || sel_plic);
 
     // ------------------------------------------------------------------
     // 2-clock Avalon-MM toggle-handshake bridge (`clk_core` <-> `clk_hps`)
@@ -356,6 +378,24 @@ module ingrid_fabric_sim_top (
     logic        plic_s_waitrequest;
     logic        plic_s_readdatavalid;
 
+    wire [7:0]   hdmi_ctrl_s_address    = avm_address[7:0];
+    wire         hdmi_ctrl_s_read       = !base_reset && !bridge_busy && sel_hdmi_ctrl && avm_read;
+    wire         hdmi_ctrl_s_write      = !base_reset && !bridge_busy && sel_hdmi_ctrl && avm_write;
+    wire [63:0]  hdmi_ctrl_s_writedata  = avm_writedata;
+    wire [7:0]   hdmi_ctrl_s_byteenable = avm_byteenable;
+    logic [63:0] hdmi_ctrl_s_readdata;
+    logic        hdmi_ctrl_s_waitrequest;
+    logic        hdmi_ctrl_s_readdatavalid;
+
+    wire [14:0]  hdmi_fb_s_address      = avm_address[14:0];
+    wire         hdmi_fb_s_read         = !base_reset && !bridge_busy && sel_hdmi_fb && avm_read;
+    wire         hdmi_fb_s_write        = !base_reset && !bridge_busy && sel_hdmi_fb && avm_write;
+    wire [63:0]  hdmi_fb_s_writedata    = avm_writedata;
+    wire [7:0]   hdmi_fb_s_byteenable   = avm_byteenable;
+    logic [63:0] hdmi_fb_s_readdata;
+    logic        hdmi_fb_s_waitrequest;
+    logic        hdmi_fb_s_readdatavalid;
+
     // ------------------------------------------------------------------
     // Core low-bus Avalon-MM waitrequest & response mux.
     // Read responses are muxed strictly by slave `*_rdv` signals.
@@ -364,10 +404,12 @@ module ingrid_fabric_sim_top (
     wire uart_rdv       = !base_reset && uart_s_readdatavalid;
     wire clint_rdv      = !base_reset && clint_s_readdatavalid;
     wire cache_rdv      = !base_reset && cache_s0_readdatavalid;
+    wire hdmi_ctrl_rdv  = !base_reset && hdmi_ctrl_s_readdatavalid;
+    wire hdmi_fb_rdv    = !base_reset && hdmi_fb_s_readdatavalid;
     wire plic_rdv       = !base_reset && plic_s_readdatavalid;
     wire unmapped_rdv   = !base_reset && !bridge_busy && sel_unmapped && avm_read;
 
-    assign avm_readdatavalid = hps_bridge_rdv || uart_rdv || clint_rdv || cache_rdv || plic_rdv || unmapped_rdv;
+    assign avm_readdatavalid = hps_bridge_rdv || uart_rdv || clint_rdv || cache_rdv || hdmi_ctrl_rdv || hdmi_fb_rdv || plic_rdv || unmapped_rdv;
 
     always_comb begin
         if (hps_bridge_rdv) begin
@@ -378,6 +420,10 @@ module ingrid_fabric_sim_top (
             avm_readdata = clint_s_readdata;
         end else if (cache_rdv) begin
             avm_readdata = cache_s0_readdata;
+        end else if (hdmi_ctrl_rdv) begin
+            avm_readdata = hdmi_ctrl_s_readdata;
+        end else if (hdmi_fb_rdv) begin
+            avm_readdata = hdmi_fb_s_readdata;
         end else if (plic_rdv) begin
             avm_readdata = plic_s_readdata;
         end else begin
@@ -398,6 +444,10 @@ module ingrid_fabric_sim_top (
             avm_waitrequest = clint_s_waitrequest;
         end else if (sel_cache_ctrl) begin
             avm_waitrequest = cache_s0_waitrequest;
+        end else if (sel_hdmi_ctrl) begin
+            avm_waitrequest = hdmi_ctrl_s_waitrequest;
+        end else if (sel_hdmi_fb) begin
+            avm_waitrequest = hdmi_fb_s_waitrequest;
         end else if (sel_plic) begin
             avm_waitrequest = plic_s_waitrequest;
         end else begin
@@ -447,6 +497,7 @@ module ingrid_fabric_sim_top (
         .clint_soft_rst        (clint_soft_rst),
         .cache_ctrl_soft_rst   (cache_ctrl_soft_rst),
         .plic_soft_rst         (plic_soft_rst),
+        .hdmi_soft_rst         (hdmi_soft_rst),
         .maint_drain_req       (maint_drain_req),
         .maint_drain_force     (maint_drain_force),
         .maint_inval_req       (maint_inval_req),
@@ -584,6 +635,42 @@ module ingrid_fabric_sim_top (
         .dirty_bank_mask    (dirty_bank_mask),
         .err_protocol_pulse (err_protocol_pulse),
         .err_unmapped_pulse (err_unmapped_pulse)
+    );
+
+    ingrid_hdmi_wrapper u_hdmi (
+        .clk                  (clk_core),
+        .reset                (base_reset),
+        .soft_reset           (hdmi_soft_rst),
+        .pix_clk              (clk_pix),
+        .pix_reset            (base_reset),
+        .i2c_clk              (clk_hps),
+        .i2c_reset            (base_reset),
+        .s_ctrl_address       (hdmi_ctrl_s_address),
+        .s_ctrl_read          (hdmi_ctrl_s_read),
+        .s_ctrl_write         (hdmi_ctrl_s_write),
+        .s_ctrl_writedata     (hdmi_ctrl_s_writedata),
+        .s_ctrl_byteenable    (hdmi_ctrl_s_byteenable),
+        .s_ctrl_readdata      (hdmi_ctrl_s_readdata),
+        .s_ctrl_waitrequest   (hdmi_ctrl_s_waitrequest),
+        .s_ctrl_readdatavalid (hdmi_ctrl_s_readdatavalid),
+        .s_fb_address         (hdmi_fb_s_address),
+        .s_fb_read            (hdmi_fb_s_read),
+        .s_fb_write           (hdmi_fb_s_write),
+        .s_fb_writedata       (hdmi_fb_s_writedata),
+        .s_fb_byteenable      (hdmi_fb_s_byteenable),
+        .s_fb_readdata        (hdmi_fb_s_readdata),
+        .s_fb_waitrequest     (hdmi_fb_s_waitrequest),
+        .s_fb_readdatavalid   (hdmi_fb_s_readdatavalid),
+        .irq                  (hdmi_irq),
+        .hdmi_tx_clk          (hdmi_tx_clk),
+        .hdmi_tx_d            (hdmi_tx_d),
+        .hdmi_tx_de           (hdmi_tx_de),
+        .hdmi_tx_hs           (hdmi_tx_hs),
+        .hdmi_tx_vs           (hdmi_tx_vs),
+        .hdmi_tx_int          (hdmi_tx_int),
+        .hdmi_i2c_scl_oe      (hdmi_i2c_scl_oe),
+        .hdmi_i2c_sda_oe      (hdmi_i2c_sda_oe),
+        .hdmi_i2c_sda_in      (hdmi_i2c_sda_in)
     );
 endmodule
 

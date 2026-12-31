@@ -30,7 +30,7 @@ flowchart LR
     subgraph SRCS["Level-Triggered Sources (core_pll)"]
         S1["irq_in[0] - Source 1\ningrid_mailbox (via IRQ crosser)"]
         S2["irq_in[1] - Source 2\ningrid_uart (native core_pll)"]
-        S3["irq_in[2] - Source 3 (spare)"]
+        S3["irq_in[2] - Source 3\ningrid_hdmi (native core_pll)"]
         S4["irq_in[3] - Source 4 (spare)"]
     end
 
@@ -205,7 +205,7 @@ flowchart LR
 | `0x00_0000` | `0x00_0000` lo | `PRIORITY[0]` | RO | `0` | Reserved Source 0; hardwired `0`, writes ignored. |
 | `0x00_0004` | `0x00_0000` hi | `PRIORITY[1]` | R/W | `0` | `[2:0]` priority for Source 1 (`ingrid_mailbox`, `0..7`). |
 | `0x00_0008` | `0x00_0008` lo | `PRIORITY[2]` | R/W | `0` | `[2:0]` priority for Source 2 (`ingrid_uart`, `0..7`). |
-| `0x00_000C` | `0x00_0008` hi | `PRIORITY[3]` | R/W | `0` | `[2:0]` priority for Source 3 (spare, `0..7`). |
+| `0x00_000C` | `0x00_0008` hi | `PRIORITY[3]` | R/W | `0` | `[2:0]` priority for Source 3 (`ingrid_hdmi`, `0..7`). |
 | `0x00_0010` | `0x00_0010` lo | `PRIORITY[4]` | R/W | `0` | `[2:0]` priority for Source 4 (spare, `0..7`). |
 | `0x00_1000` | `0x00_1000` lo | `PENDING` | RO | `0` | `[4:1]` = `irq_in[i-1] && !claimed[i-1]`; bit `0` hardwired `0`. |
 | `0x00_2000` | `0x00_2000` lo | `ENABLE[0]` (M) | R/W | `0` | `[4:1]` per-source enable for Context 0 (Hart 0 M-mode); bit `0` hardwired `0`. |
@@ -225,7 +225,7 @@ flowchart LR
 | `s_address` | Input | 22 | `core_pll` | 22-bit local byte address inside 4 MiB NAPOT window (`0x0C00_0000..0x0C3F_FFFF`). |
 | `s_read`, `s_write`, `s_writedata[63:0]`, `s_byteenable[7:0]` | Input | 1 / 1 / 64 / 8 | `core_pll` | 64-bit SYMBOLS Avalon-MM slave command channels (`waitrequestAllowance = 0`). |
 | `s_waitrequest`, `s_readdata[63:0]`, `s_readdatavalid` | Output | 1 / 64 / 1 | `core_pll` | 0-cycle read response; stalls only when `rst \|\| soft_rst`. |
-| `irq_in[3:0]` (`irq_sources[3:0]`) | Input | 4 | `core_pll` | Active-high level-triggered sources: bit 0 = Source 1 (`ingrid_mailbox` via IRQ crosser), bit 1 = Source 2 (`ingrid_uart`), bits 2..3 = spare. |
+| `irq_in[3:0]` (`irq_sources[3:0]`) | Input | 4 | `core_pll` | Active-high level-triggered sources: bit 0 = Source 1 (`ingrid_mailbox` via IRQ crosser), bit 1 = Source 2 (`ingrid_uart`), bit 2 = Source 3 (`ingrid_hdmi`), bit 3 = spare. |
 | `irq_m_external` | Output | 1 | `core_pll` | Context 0 (Hart 0 M-mode) active-high level IRQ → `ingrid_spade_core` → `mip.MEIP`. |
 | `irq_s_external` | Output | 1 | `core_pll` | Context 1 (Hart 0 S-mode) active-high level IRQ → `ingrid_spade_core` → `mip.SEIP`. |
 

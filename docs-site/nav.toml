@@ -40,6 +40,10 @@ dest = "subsystems/platform-designer/mailbox-ip.md"
 source = "platform/ghrd/ip/ingrid_cache_ctrl/README.md"
 dest = "subsystems/platform-designer/cache-ctrl-ip.md"
 
+[[external_pages]]
+source = "platform/ghrd/ip/ingrid_hdmi/README.md"
+dest = "subsystems/platform-designer/hdmi-ip.md"
+
 # Generated pages rendered from build.py during staging.
 [[generated_pages]]
 generator = "platform_map"
@@ -89,6 +93,7 @@ pages = [
     "features/fabric-uart.md",
     "features/clint.md",
     "features/plic.md",
+    "features/hdmi-text-console.md",
 ]
 
 [[sections]]
@@ -114,6 +119,7 @@ pages = [
     "subsystems/platform-designer/hps-platform-baseline.md",
     "subsystems/platform-designer/mailbox-ip.md",
     "subsystems/platform-designer/cache-ctrl-ip.md",
+    "subsystems/platform-designer/hdmi-ip.md",
 ]
 
 [[sections]]

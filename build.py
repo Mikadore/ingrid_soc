@@ -247,6 +247,8 @@ def project(root: Path) -> ProjectConfig:
                 _P("build/generated/ingrid_clint_map_pkg.sv"),
                 _P("platform/ghrd/ip/ingrid_clint/ingrid_clint_wrapper.sv"),
                 _P("platform/ghrd/ip/ingrid_plic/ingrid_plic_wrapper.sv"),
+                _P("build/generated/ingrid_hdmi_map_pkg.sv"),
+                _P("platform/ghrd/ip/ingrid_hdmi/ingrid_hdmi_wrapper.sv"),
                 _P("sim/verilator/ingrid_fabric_sim_top.sv"),
             ),
             "ingrid_fabric_sim_top",
@@ -362,6 +364,40 @@ def project(root: Path) -> ProjectConfig:
             "generated Spade Avalon-MM SiFive PLIC Cocotb top",
             (_P("build/spade.sv"),),
             "ingrid_spade_core",
+        ),
+        "ingrid_hdmi_timing": FileSet(
+            "ingrid_hdmi_timing",
+            "generated Spade CEA-861 720p60 HDMI timing generator Cocotb top",
+            (_P("build/spade.sv"),),
+            "ingrid_spade_core",
+        ),
+        "ingrid_hdmi_ctrl": FileSet(
+            "ingrid_hdmi_ctrl",
+            "generated Spade Avalon-MM HDMI control CSR block Cocotb top",
+            (_P("build/spade.sv"),),
+            "ingrid_spade_core",
+        ),
+        "ingrid_hdmi_pixel_gen": FileSet(
+            "ingrid_hdmi_pixel_gen",
+            "generated Spade 720p60 test-pattern & character-renderer hook Cocotb top",
+            (_P("build/spade.sv"),),
+            "ingrid_spade_core",
+        ),
+        "ingrid_adv7513_i2c": FileSet(
+            "ingrid_adv7513_i2c",
+            "generated Spade autonomous ADV7513 I2C init FSM Cocotb top",
+            (_P("build/spade.sv"),),
+            "ingrid_spade_core",
+        ),
+        "ingrid_hdmi_wrapper": FileSet(
+            "ingrid_hdmi_wrapper",
+            "integrated 720p60 HDMI framebuffer shell (dual-clock Cell RAM + CSRs + timing + test pattern + ADV7513 I2C)",
+            (
+                _P("build/spade.sv"),
+                _P("build/generated/ingrid_hdmi_map_pkg.sv"),
+                _P("platform/ghrd/ip/ingrid_hdmi/ingrid_hdmi_wrapper.sv"),
+            ),
+            "ingrid_hdmi",
         ),
         "ingrid_cache_l1_v0": FileSet(
             "ingrid_cache_l1_v0",
@@ -639,6 +675,7 @@ def project(root: Path) -> ProjectConfig:
         plic_max_priority=7,
         plic_irq_mailbox=1,
         plic_irq_uart=2,
+        plic_irq_hdmi=3,
         plic_regs=(
             PlicRegister("PRIORITY_BASE", 0x00_0000, "rw"),
             PlicRegister("PENDING", 0x00_1000, "ro"),
@@ -761,6 +798,7 @@ def project(root: Path) -> ProjectConfig:
             BringupEnum("DRAIN_STAGE", "INVAL_CACHE", 9),
             BringupEnum("DRAIN_STAGE", "HOLD_RESET", 10),
             BringupEnum("DRAIN_STAGE", "BARRIER_PLIC", 11),
+            BringupEnum("DRAIN_STAGE", "BARRIER_HDMI", 12),
             BringupEnum("FSM_STATE", "IDLE", 0),
             BringupEnum("FSM_STATE", "DRAIN", 1),
             BringupEnum("FSM_STATE", "MBOX_RESET", 2),
@@ -1004,10 +1042,13 @@ def project(root: Path) -> ProjectConfig:
             "ip/ingrid_plic/ingrid_plic_wrapper.sv",
             "ip/ingrid_cache_ctrl/ingrid_cache_ctrl_hw.tcl",
             "ip/ingrid_cache_ctrl/ingrid_cache_ctrl.sv",
+            "ip/ingrid_hdmi/ingrid_hdmi_hw.tcl",
+            "ip/ingrid_hdmi/ingrid_hdmi_wrapper.sv",
         )),
-        # Generated component inputs: the bring-up, mailbox, UART, and CLINT
-        # register-map packages are rendered from the platform map (build.py)
-        # and staged next to their components before qsys-generate.
+        # Generated component inputs: the bring-up, mailbox, UART, CLINT,
+        # cache_ctrl, and HDMI register-map packages are rendered from the
+        # platform map (build.py) and staged next to their components before
+        # qsys-generate.
         extra_staged=(
             (_P("build/generated/ingrid_bringup_map_pkg.sv"),
              _P("ip/ingrid_bringup/ingrid_bringup_map_pkg.sv")),
@@ -1023,6 +1064,8 @@ def project(root: Path) -> ProjectConfig:
              _P("ip/ingrid_cache_ctrl/ingrid_cache_ctrl_map_pkg.sv")),
             (_P("build/generated/ingrid_cache_ctrl_map_pkg.sv"),
              _P("ip/ingrid_spade_core/ingrid_cache_ctrl_map_pkg.sv")),
+            (_P("build/generated/ingrid_hdmi_map_pkg.sv"),
+             _P("ip/ingrid_hdmi/ingrid_hdmi_map_pkg.sv")),
         ),
     )
 
@@ -1084,6 +1127,11 @@ def project(root: Path) -> ProjectConfig:
             ("test_spade_timer", "ingrid_spade_timer"),
             ("test_spade_clint", "ingrid_clint"),
             ("test_spade_plic", "ingrid_plic"),
+            ("test_spade_hdmi_timing", "ingrid_hdmi_timing"),
+            ("test_spade_hdmi_ctrl", "ingrid_hdmi_ctrl"),
+            ("test_spade_hdmi_pixel_gen", "ingrid_hdmi_pixel_gen"),
+            ("test_spade_adv7513_i2c", "ingrid_adv7513_i2c"),
+            ("test_ingrid_hdmi", "ingrid_hdmi_wrapper"),
             ("test_spade_sync_fifo", "ingrid_spade_sync_fifo_dut"),
             ("test_uart_avmm", "ingrid_uart"),
             ("test_ingrid_bringup_core", "ingrid_bringup_core_sim"),
@@ -1269,6 +1317,7 @@ def project(root: Path) -> ProjectConfig:
                     _P("build/generated/ingrid_clint_map_pkg.sv"),
                     _P("build/generated/ingrid_bringup_map_pkg.sv"),
                     _P("build/generated/ingrid_cache_ctrl_map_pkg.sv"),
+                    _P("build/generated/ingrid_hdmi_map_pkg.sv"),
                     _P("build/spade.sv"),
                     _P("platform/ghrd/ip/ingrid_spade_core/ingrid_spade_core_wrapper.sv"),
                     _P("platform/ghrd/ip/ingrid_bringup/ingrid_bringup.sv"),
@@ -1277,6 +1326,7 @@ def project(root: Path) -> ProjectConfig:
                     _P("platform/ghrd/ip/ingrid_uart/ingrid_uart_wrapper.sv"),
                     _P("platform/ghrd/ip/ingrid_clint/ingrid_clint_wrapper.sv"),
                     _P("platform/ghrd/ip/ingrid_plic/ingrid_plic_wrapper.sv"),
+                    _P("platform/ghrd/ip/ingrid_hdmi/ingrid_hdmi_wrapper.sv"),
                     _P(f"{platform.baseline_build_dir}/{platform.baseline_system}"
                        "/synthesis/submodules/altera_std_synchronizer_nocut.v"),
                     _P(f"{platform.baseline_build_dir}/{platform.baseline_system}"

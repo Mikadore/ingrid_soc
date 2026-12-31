@@ -602,6 +602,17 @@ class BootResponder:
                     assert self.pending_read is None, "command issued with a read pending"
                     self.pending_read = 0
                 continue
+            hdmi_ctrl_base = PLATFORM["hdmi"]["ctrl_base"]
+            hdmi_ctrl_span = PLATFORM["hdmi"]["ctrl_span"]
+            hdmi_fb_base = PLATFORM["hdmi"]["fb_base"]
+            hdmi_fb_span = PLATFORM["hdmi"]["fb_span"]
+            if (hdmi_ctrl_base <= address < hdmi_ctrl_base + hdmi_ctrl_span) or (
+                hdmi_fb_base <= address < hdmi_fb_base + hdmi_fb_span
+            ):
+                if read:
+                    assert self.pending_read is None, "command issued with a read pending"
+                    self.pending_read = 0
+                continue
             assert RAM_BASE <= address < RAM_BASE + RAM_SIZE, (
                 f"unmapped/out-of-window address reached low-bus avm: {address:#x}"
             )

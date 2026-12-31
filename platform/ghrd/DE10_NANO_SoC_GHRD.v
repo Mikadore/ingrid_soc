@@ -106,10 +106,23 @@ wire                hps_warm_reset;
 wire                hps_debug_reset;
 wire     [27: 0]    stm_hw_events;
 wire                fpga_clk_50;
+wire                hdmi_i2c_scl_oe;
+wire                hdmi_i2c_sda_oe;
+wire                hdmi_i2c_sda_in;
 // connection of internal logics
 assign LED[7: 1] = fpga_led_internal;
 assign fpga_clk_50 = FPGA_CLK1_50;
 assign stm_hw_events = {{15{1'b0}}, SW, fpga_led_internal, fpga_debounced_buttons};
+
+// Open-drain I2C pins for ADV7513 HDMI TX (external pull-ups on DE10-Nano).
+assign HDMI_I2C_SCL    = hdmi_i2c_scl_oe ? 1'b0 : 1'bz;
+assign HDMI_I2C_SDA    = hdmi_i2c_sda_oe ? 1'b0 : 1'bz;
+assign hdmi_i2c_sda_in = HDMI_I2C_SDA;
+// Unused HDMI audio pins left tri-stated.
+assign HDMI_I2S        = 1'bz;
+assign HDMI_LRCLK      = 1'bz;
+assign HDMI_MCLK       = 1'bz;
+assign HDMI_SCLK       = 1'bz;
 
 
 
@@ -205,7 +218,17 @@ soc_system u0(
                .hps_0_f2h_warm_reset_req_reset_n(~hps_warm_reset),          //       hps_0_f2h_warm_reset_req.reset_n
                // Fabric UART to Arduino D0/RX and D2 header pins
                .uart_tx(FABRIC_UART_TX),                                    //                               uart.tx
-               .uart_rx(FABRIC_UART_RX)                                     //                               uart.rx
+               .uart_rx(FABRIC_UART_RX),                                    //                               uart.rx
+               // ADV7513 720p60 HDMI TX & open-drain I2C
+               .hdmi_tx_clk(HDMI_TX_CLK),                                   //                               hdmi.tx_clk
+               .hdmi_tx_d(HDMI_TX_D),                                       //                                   .tx_d
+               .hdmi_tx_de(HDMI_TX_DE),                                     //                                   .tx_de
+               .hdmi_tx_hs(HDMI_TX_HS),                                     //                                   .tx_hs
+               .hdmi_tx_vs(HDMI_TX_VS),                                     //                                   .tx_vs
+               .hdmi_tx_int(HDMI_TX_INT),                                   //                                   .tx_int
+               .hdmi_i2c_scl_oe(hdmi_i2c_scl_oe),                           //                                   .i2c_scl_oe
+               .hdmi_i2c_sda_oe(hdmi_i2c_sda_oe),                           //                                   .i2c_sda_oe
+               .hdmi_i2c_sda_in(hdmi_i2c_sda_in)                            //                                   .i2c_sda_in
 
            );
 

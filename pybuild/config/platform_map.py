@@ -80,6 +80,24 @@ class PlicRegister:
 
 
 @dataclass(frozen=True)
+class HdmiRegister:
+    """One 64-bit ingrid_hdmi control register, addressed by its 8-byte aligned offset."""
+
+    name: str
+    offset: int
+    access: str = "rw"
+
+
+@dataclass(frozen=True)
+class HdmiBitfield:
+    """One named single-bit position inside a 64-bit ingrid_hdmi register."""
+
+    register: str
+    name: str
+    bit: int
+
+
+@dataclass(frozen=True)
 class CacheCtrlRegister:
     """One 64-bit ingrid_cache_ctrl register, addressed by its 8-byte aligned offset."""
 
@@ -257,6 +275,7 @@ class PlatformMapConfig:
     plic_max_priority: int = 7
     plic_irq_mailbox: int = 1
     plic_irq_uart: int = 2
+    plic_irq_hdmi: int = 3
     plic_regs: tuple[PlicRegister, ...] = (
         PlicRegister("PRIORITY_BASE", 0x00_0000, "rw"),
         PlicRegister("PENDING", 0x00_1000, "ro"),
@@ -266,6 +285,68 @@ class PlatformMapConfig:
         PlicRegister("CLAIM_M", 0x20_0004, "rw"),
         PlicRegister("THRESHOLD_S", 0x20_1000, "rw"),
         PlicRegister("CLAIM_S", 0x20_1004, "rw"),
+    )
+    #: Avalon-MM HDMI 720p60 framebuffer shell (control CSRs + dual-clock Cell RAM).
+    hdmi_ctrl_core_base: int = 0x20400
+    hdmi_ctrl_core_span: int = 0x100
+    hdmi_fb_core_base: int = 0x28000
+    hdmi_fb_core_span: int = 0x8000
+    hdmi_pixel_clock_hz: int = 74_250_000
+    hdmi_h_active: int = 1280
+    hdmi_v_active: int = 720
+    hdmi_cols: int = 160
+    hdmi_rows: int = 45
+    hdmi_row_stride: int = 256
+    hdmi_ring_rows: int = 64
+    hdmi_id: int = 0x494E475248444D49  # "INGRHDMI"
+    hdmi_version: int = 1
+    hdmi_regs: tuple[HdmiRegister, ...] = (
+        HdmiRegister("ID", 0x00, "ro"),
+        HdmiRegister("CAPS", 0x08, "ro"),
+        HdmiRegister("GEOMETRY", 0x10, "ro"),
+        HdmiRegister("CTRL", 0x18, "rw"),
+        HdmiRegister("SCROLL_ROW", 0x20, "rw"),
+        HdmiRegister("CURSOR_POS", 0x28, "rw"),
+        HdmiRegister("CURSOR_SHAPE", 0x30, "rw"),
+        HdmiRegister("BORDER_RGB", 0x38, "rw"),
+        HdmiRegister("COMMIT", 0x40, "wo"),
+        HdmiRegister("STATUS", 0x48, "ro"),
+        HdmiRegister("FRAME_COUNT", 0x50, "ro"),
+        HdmiRegister("IRQ_ENABLE", 0x58, "rw"),
+        HdmiRegister("IRQ_PENDING", 0x60, "ro"),
+        HdmiRegister("IRQ_CLEAR", 0x68, "w1c"),
+        HdmiRegister("FB_NEXT_BASE", 0x70, "ro"),
+        HdmiRegister("FB_ACTIVE_BASE", 0x78, "ro"),
+        HdmiRegister("PALETTE_BASE", 0x80, "rw"),
+    )
+    hdmi_bitfields: tuple[HdmiBitfield, ...] = (
+        HdmiBitfield("CAPS", "HAS_CELL_RAM", 16),
+        HdmiBitfield("CAPS", "HAS_DDR_FB", 17),
+        HdmiBitfield("CAPS", "HAS_I2C_FSM", 18),
+        HdmiBitfield("CAPS", "HAS_PALETTE_RW", 19),
+        HdmiBitfield("CTRL", "ENABLE", 0),
+        HdmiBitfield("CTRL", "BLANK", 1),
+        HdmiBitfield("CTRL", "AUTO_COMMIT", 2),
+        HdmiBitfield("CTRL", "TEST_PATTERN", 3),
+        HdmiBitfield("CTRL", "BLINK_EN", 4),
+        HdmiBitfield("CTRL", "HDMI_MODE", 5),
+        HdmiBitfield("COMMIT", "LATCH", 0),
+        HdmiBitfield("COMMIT", "I2C_REINIT", 1),
+        HdmiBitfield("STATUS", "VBLANK", 0),
+        HdmiBitfield("STATUS", "COMMIT_PENDING", 1),
+        HdmiBitfield("STATUS", "I2C_DONE", 2),
+        HdmiBitfield("STATUS", "HPD_DETECTED", 3),
+        HdmiBitfield("STATUS", "I2C_NACK_ERR", 4),
+        HdmiBitfield("STATUS", "PLL_LOCKED", 5),
+        HdmiBitfield("IRQ_ENABLE", "VSYNC", 0),
+        HdmiBitfield("IRQ_ENABLE", "COMMIT_DONE", 1),
+        HdmiBitfield("IRQ_ENABLE", "HPD_CHANGE", 2),
+        HdmiBitfield("IRQ_PENDING", "VSYNC", 0),
+        HdmiBitfield("IRQ_PENDING", "COMMIT_DONE", 1),
+        HdmiBitfield("IRQ_PENDING", "HPD_CHANGE", 2),
+        HdmiBitfield("IRQ_CLEAR", "VSYNC", 0),
+        HdmiBitfield("IRQ_CLEAR", "COMMIT_DONE", 1),
+        HdmiBitfield("IRQ_CLEAR", "HPD_CHANGE", 2),
     )
     #: HPS-facing ingrid_bringup register block (core release + warm restart).
     bringup_hps_page: int = 0x7000
@@ -482,6 +563,43 @@ class PlatformMapConfig:
         return self.plic_core_base + self.plic_core_span
 
     @property
+    def hdmi_ctrl_end(self) -> int:
+        return self.hdmi_ctrl_core_base + self.hdmi_ctrl_core_span
+
+    @property
+    def hdmi_fb_end(self) -> int:
+        return self.hdmi_fb_core_base + self.hdmi_fb_core_span
+
+    @property
+    def hdmi_caps(self) -> int:
+        """CAPS read value for ``ingrid_hdmi``."""
+        return (
+            (self.hdmi_version & 0xFFFF)
+            | (1 << 16)  # HAS_CELL_RAM
+            | (0 << 17)  # HAS_DDR_FB (reserved for Phase 2)
+            | (1 << 18)  # HAS_I2C_FSM
+            | (1 << 19)  # HAS_PALETTE_RW
+        )
+
+    @property
+    def hdmi_geometry(self) -> int:
+        """GEOMETRY read value: {RING_ROWS[15:0], ROW_STRIDE[15:0], ROWS[15:0], COLS[15:0]}."""
+        return (
+            (self.hdmi_cols & 0xFFFF)
+            | ((self.hdmi_rows & 0xFFFF) << 16)
+            | ((self.hdmi_row_stride & 0xFFFF) << 32)
+            | ((self.hdmi_ring_rows & 0xFFFF) << 48)
+        )
+
+    @property
+    def hdmi_pixel_pll_mhz_str(self) -> str:
+        """Formatted MHz string for Platform Designer ``hdmi_pll``."""
+        text = f"{self.hdmi_pixel_clock_hz / 1_000_000:.6f}".rstrip("0")
+        if text.endswith("."):
+            text += "0"
+        return text
+
+    @property
     def cache_ctrl_end(self) -> int:
         return self.cache_ctrl_core_base + self.cache_ctrl_core_span
 
@@ -554,6 +672,11 @@ class PlatformMapConfig:
         return self.plic_core_base + self.plic_register("PENDING").offset
 
     @property
+    def barrier_addr_hdmi(self) -> int:
+        """32-bit core address used as the HDMI write-commit barrier read."""
+        return self.hdmi_ctrl_core_base + self.hdmi_register("ID").offset
+
+    @property
     def mailbox_caps(self) -> int:
         """CAPS read value: version plus the implemented feature bits."""
         return (
@@ -586,6 +709,12 @@ class PlatformMapConfig:
 
     def plic_register(self, name: str) -> PlicRegister:
         for register in self.plic_regs:
+            if register.name == name:
+                return register
+        raise KeyError(name)
+
+    def hdmi_register(self, name: str) -> HdmiRegister:
+        for register in self.hdmi_regs:
             if register.name == name:
                 return register
         raise KeyError(name)
@@ -731,6 +860,20 @@ def validate_platform_map(cfg: PlatformMapConfig) -> None:
     if cfg.plic_core_base < 0 or cfg.plic_end > u32_limit:
         raise ValueError("PLIC core view must fit in 32-bit physical space")
 
+    if not _aligned(cfg.hdmi_ctrl_core_base, 8):
+        raise ValueError("HDMI ctrl core view must be 8-byte aligned")
+    if not _is_power_of_two(cfg.hdmi_ctrl_core_span):
+        raise ValueError("HDMI ctrl core span must be a positive power of two")
+    if cfg.hdmi_ctrl_core_base < 0 or cfg.hdmi_ctrl_end > u32_limit:
+        raise ValueError("HDMI ctrl core view must fit in 32-bit physical space")
+
+    if not _is_power_of_two(cfg.hdmi_fb_core_span):
+        raise ValueError("HDMI framebuffer span must be a positive power of two")
+    if not _aligned(cfg.hdmi_fb_core_base, cfg.hdmi_fb_core_span):
+        raise ValueError("HDMI framebuffer base must be naturally aligned to its span")
+    if cfg.hdmi_fb_core_base < 0 or cfg.hdmi_fb_end > u32_limit:
+        raise ValueError("HDMI framebuffer view must fit in 32-bit physical space")
+
     core_windows = (
         ("BRAM", bram.base, bram.size),
         ("DDR", ddr_core.base, ddr_core.size),
@@ -739,6 +882,8 @@ def validate_platform_map(cfg: PlatformMapConfig) -> None:
         ("CLINT", cfg.clint_core_base, cfg.clint_core_span),
         ("cache_ctrl", cfg.cache_ctrl_core_base, cfg.cache_ctrl_core_span),
         ("PLIC", cfg.plic_core_base, cfg.plic_core_span),
+        ("HDMI_CTRL", cfg.hdmi_ctrl_core_base, cfg.hdmi_ctrl_core_span),
+        ("HDMI_FB", cfg.hdmi_fb_core_base, cfg.hdmi_fb_core_span),
     )
     for idx, (name_a, base_a, span_a) in enumerate(core_windows):
         for name_b, base_b, span_b in core_windows[idx + 1:]:
@@ -1038,8 +1183,10 @@ def validate_platform_map(cfg: PlatformMapConfig) -> None:
         raise ValueError("PLIC mailbox IRQ source ID out of range 1..plic_num_sources")
     if not 1 <= cfg.plic_irq_uart <= cfg.plic_num_sources:
         raise ValueError("PLIC UART IRQ source ID out of range 1..plic_num_sources")
-    if cfg.plic_irq_mailbox == cfg.plic_irq_uart:
-        raise ValueError("PLIC mailbox and UART IRQ source IDs must be distinct")
+    if not 1 <= cfg.plic_irq_hdmi <= cfg.plic_num_sources:
+        raise ValueError("PLIC HDMI IRQ source ID out of range 1..plic_num_sources")
+    if len({cfg.plic_irq_mailbox, cfg.plic_irq_uart, cfg.plic_irq_hdmi}) != 3:
+        raise ValueError("PLIC mailbox, UART, and HDMI IRQ source IDs must be distinct")
 
     plic_reg_names = [register.name for register in cfg.plic_regs]
     plic_reg_offsets = [register.offset for register in cfg.plic_regs]
@@ -1060,6 +1207,44 @@ def validate_platform_map(cfg: PlatformMapConfig) -> None:
             )
     plic_reg_by_name = {register.name: register for register in cfg.plic_regs}
 
+    # --- HDMI control registers & geometry -------------------------------
+    if cfg.hdmi_pixel_clock_hz <= 0:
+        raise ValueError("HDMI pixel clock frequency must be positive")
+    if cfg.hdmi_row_stride < cfg.hdmi_cols or not _is_power_of_two(cfg.hdmi_row_stride):
+        raise ValueError("HDMI row stride must be a power of two >= hdmi_cols")
+    if cfg.hdmi_ring_rows < cfg.hdmi_rows or not _is_power_of_two(cfg.hdmi_ring_rows):
+        raise ValueError("HDMI ring rows must be a power of two >= hdmi_rows")
+    if cfg.hdmi_row_stride * cfg.hdmi_ring_rows * 2 != cfg.hdmi_fb_core_span:
+        raise ValueError("HDMI framebuffer span must equal ring_rows * row_stride * 2 bytes")
+    hdmi_reg_names = [register.name for register in cfg.hdmi_regs]
+    hdmi_reg_offsets = [register.offset for register in cfg.hdmi_regs]
+    if len(set(hdmi_reg_names)) != len(hdmi_reg_names):
+        raise ValueError("HDMI register names must be unique")
+    if len(set(hdmi_reg_offsets)) != len(hdmi_reg_offsets):
+        raise ValueError("HDMI register offsets must be unique")
+    for register in cfg.hdmi_regs:
+        if not _aligned(register.offset, 8):
+            raise ValueError(f"HDMI register {register.name} must be 8-byte aligned")
+        if register.offset + 8 > cfg.hdmi_ctrl_core_span:
+            raise ValueError(f"HDMI register {register.name} exceeds the HDMI ctrl span")
+        if register.access not in {"ro", "rw", "wo", "w1c"}:
+            raise ValueError(
+                f"HDMI register {register.name} has unsupported access {register.access!r}"
+            )
+    hdmi_reg_by_name = {register.name: register for register in cfg.hdmi_regs}
+    seen_hdmi_bitfields: set[tuple[str, str]] = set()
+    for field in cfg.hdmi_bitfields:
+        if field.register not in hdmi_reg_by_name:
+            raise ValueError(
+                f"HDMI bitfield {field.name} refers to unknown register {field.register}"
+            )
+        if not 0 <= field.bit < 64:
+            raise ValueError(f"HDMI bitfield {field.register}.{field.name} outside 0..63")
+        key = (field.register, field.name)
+        if key in seen_hdmi_bitfields:
+            raise ValueError(f"duplicate HDMI bitfield {field.register}.{field.name}")
+        seen_hdmi_bitfields.add(key)
+
     # --- Barrier target existence checks ---------------------------------
     for reg_name in ("ID",):
         if reg_name not in names:
@@ -1072,6 +1257,8 @@ def validate_platform_map(cfg: PlatformMapConfig) -> None:
         raise ValueError("cache_ctrl register map must define ID for barrier reads")
     if "PENDING" not in plic_reg_by_name:
         raise ValueError("PLIC register map must define PENDING for barrier reads")
+    if "ID" not in hdmi_reg_by_name:
+        raise ValueError("HDMI register map must define ID for barrier reads")
 
     # --- Protocol identities & reason codes ------------------------------
     if not 1 <= cfg.mailbox_version <= 0xFFFF:

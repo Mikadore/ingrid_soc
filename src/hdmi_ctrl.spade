@@ -1,0 +1,364 @@
+// Core-domain Avalon-MM CSR controller for the Ingrid 720p60 HDMI framebuffer
+// shell (`0x0002_0400..0x0002_04FF`, 64-bit, 8-byte aligned, readLatency=0).
+//
+// Reset policy:
+//   - `hard_rst` resets all CSRs to power-on defaults (ENABLE=1, AUTO_COMMIT=1,
+//     TEST_PATTERN=1, DVI mode for HDMI-to-VGA compatibility, standard 16-color
+//     VGA palette) and arms an initial CDC config snapshot so the monitor
+//     displays the 720p60 test pattern immediately out of FPGA configuration.
+//   - `soft_rst` (warm core restart from `ingrid_bringup`) clears ONLY
+//     `IRQ_ENABLE` and `IRQ_PENDING` and gates Avalon-MM acceptance while
+//     preserving display configuration so the monitor never blanks on reboot.
+//
+// Register map (declared authoritatively in build.py -> ingrid_hdmi_map_pkg):
+//   0x00 ID             RO   0x494E475248444D49 ("INGRHDMI")
+//   0x08 CAPS           RO   0x00000000000D0001 (v1, CELL_RAM, I2C_FSM, PAL_RW)
+//   0x10 GEOMETRY       RO   0x00400100002D00A0 (cols=160, rows=45, stride=256, ring=64)
+//   0x18 CTRL           RW   [0]ENABLE [1]BLANK [2]AUTO_COMMIT [3]TEST_PATTERN
+//                            [4]BLINK_EN [5]HDMI_MODE (0=DVI, 1=HDMI) [7:6]MODE
+//   0x20 SCROLL_ROW     RW   [5:0] top ring row (0..63)
+//   0x28 CURSOR_POS     RW   [7:0] COL (0..159), [15:8] ROW (0..44)
+//   0x30 CURSOR_SHAPE   RW   [3:0] START, [11:8] END, [16] EN, [17] BLINK
+//   0x38 BORDER_RGB     RW   [23:0] {R, G, B}
+//   0x40 COMMIT         WO   [0] LATCH (arm VSYNC shadow commit)
+//                            [1] I2C_REINIT (toggle ADV7513 I2C re-init)
+//   0x48 STATUS         RO   [0]VBLANK [1]COMMIT_PENDING [2]I2C_DONE
+//                            [3]HPD_DETECTED [4]I2C_NACK_ERR [5]PLL_LOCKED
+//                            [31:16] I2C_INIT_COUNT
+//   0x50 FRAME_COUNT    RO   64-bit VSYNC counter
+//   0x58 IRQ_ENABLE     RW   [0]VSYNC [1]COMMIT_DONE [2]HPD_CHANGE
+//   0x60 IRQ_PENDING    RO   [0]VSYNC [1]COMMIT_DONE [2]HPD_CHANGE
+//   0x68 IRQ_CLEAR      W1C  [2:0]
+//   0x70 FB_NEXT_BASE   RO   Reserved (Phase 2 DDR framebuffer; RAZ/WI)
+//   0x78 FB_ACTIVE_BASE RO   Reserved (Phase 2 DDR framebuffer; RAZ)
+//   0x80..0xF8 PALETTE[0..15] RW [23:0] {R, G, B} VGA 16-color palette
+
+use ingrid_spade::avalon_mm::{
+    AvalonMasterMM, AvalonSlaveMM, read_accepted, write_accepted,
+    register_grid_word, require_avalon_width,
+};
+
+fn merge_u64(old: uint<64>, new: uint<64>, be: uint<8>) -> uint<64> {
+    let mask: uint<64> =
+        (if (be & 0x01u8) != 0u8 { 0x00000000000000FFu64 } else { 0u64 })
+        | (if (be & 0x02u8) != 0u8 { 0x000000000000FF00u64 } else { 0u64 })
+        | (if (be & 0x04u8) != 0u8 { 0x0000000000FF0000u64 } else { 0u64 })
+        | (if (be & 0x08u8) != 0u8 { 0x00000000FF000000u64 } else { 0u64 })
+        | (if (be & 0x10u8) != 0u8 { 0x000000FF00000000u64 } else { 0u64 })
+        | (if (be & 0x20u8) != 0u8 { 0x0000FF0000000000u64 } else { 0u64 })
+        | (if (be & 0x40u8) != 0u8 { 0x00FF000000000000u64 } else { 0u64 })
+        | (if (be & 0x80u8) != 0u8 { 0xFF00000000000000u64 } else { 0u64 });
+    (old & (mask ^ 0xFFFFFFFFFFFFFFFFu64)) | (new & mask)
+}
+
+fn default_vga_palette() -> [uint<24>; 16] {
+    [
+        0x000000u24, // 0:  Black
+        0x0000AAu24, // 1:  Blue
+        0x00AA00u24, // 2:  Green
+        0x00AAAAu24, // 3:  Cyan
+        0xAA0000u24, // 4:  Red
+        0xAA00AAu24, // 5:  Magenta
+        0xAA5500u24, // 6:  Brown
+        0xAAAAAAu24, // 7:  Light Gray
+        0x555555u24, // 8:  Dark Gray
+        0x5555FFu24, // 9:  Light Blue
+        0x55FF55u24, // 10: Light Green
+        0x55FFFFu24, // 11: Light Cyan
+        0xFF5555u24, // 12: Light Red
+        0xFF55FFu24, // 13: Light Magenta
+        0xFFFF55u24, // 14: Yellow
+        0xFFFFFFu24, // 15: White
+    ]
+}
+
+fn pack_palette(p: [uint<24>; 16]) -> uint<384> {
+    p[15] `concat` p[14] `concat` p[13] `concat` p[12]
+        `concat` p[11] `concat` p[10] `concat` p[9] `concat` p[8]
+        `concat` p[7] `concat` p[6] `concat` p[5] `concat` p[4]
+        `concat` p[3] `concat` p[2] `concat` p[1] `concat` p[0]
+}
+
+#[no_mangle(all)]
+entity ingrid_hdmi_ctrl(
+    clk: clock,
+    hard_rst: bool,
+    soft_rst: bool,
+    // Core-side Avalon-MM slave (256-byte window, 64-bit, latency 0).
+    s_address: uint<32>,
+    s_read: bool,
+    s_write: bool,
+    s_writedata: uint<64>,
+    s_byteenable: uint<8>,
+    s_waitrequest: inv bool,
+    s_readdata: inv uint<64>,
+    s_readdatavalid: inv bool,
+    // Synchronized status & event pulses from pixel / I2C domains.
+    vblank_sync: bool,
+    vsync_pulse: bool,
+    cfg_ack_tog_sync: bool,
+    i2c_done_sync: bool,
+    hpd_detected_sync: bool,
+    i2c_nack_sync: bool,
+    pll_locked_sync: bool,
+    i2c_init_count_sync: uint<16>,
+    // Static shadow snapshot + toggle handshake to pixel domain.
+    cfg_req_tog: inv bool,
+    snap_ctrl: inv uint<8>,
+    snap_scroll_row: inv uint<6>,
+    snap_cursor_pos: inv uint<16>,
+    snap_cursor_shape: inv uint<18>,
+    snap_border_rgb: inv uint<24>,
+    snap_palette_flat: inv uint<384>,
+    // Control signals to clk_0 ADV7513 I2C FSM.
+    hdmi_mode_out: inv bool,
+    i2c_reinit_tog: inv bool,
+    // Active-high level IRQ to ingrid_plic Source 3.
+    irq_hdmi: inv bool,
+) {
+    require_avalon_width::<64, 8>();
+    let bus: AvalonSlaveMM<64, 32> = inv AvalonMasterMM::<64, 32> {
+        address: s_address,
+        read: s_read,
+        write: s_write,
+        writedata: s_writedata,
+        byteenable: s_byteenable,
+        waitrequest: s_waitrequest,
+        readdata: s_readdata,
+        readdatavalid: s_readdatavalid,
+    };
+
+    let any_rst = hard_rst || soft_rst;
+    let waitrequest_val = any_rst;
+    let write_valid = write_accepted(bus.write, waitrequest_val, any_rst);
+    let read_valid = read_accepted(bus.read, waitrequest_val, any_rst);
+
+    let word_offset: uint<32> = register_grid_word(bus.address);
+    let lane0_en = (bus.byteenable & 0x01u8) != 0u8;
+    let any_be = bus.byteenable != 0u8;
+
+    let is_id          = word_offset == 0x00u32;
+    let is_caps        = word_offset == 0x08u32;
+    let is_geometry    = word_offset == 0x10u32;
+    let is_ctrl        = word_offset == 0x18u32;
+    let is_scroll_row  = word_offset == 0x20u32;
+    let is_cursor_pos  = word_offset == 0x28u32;
+    let is_cursor_shp  = word_offset == 0x30u32;
+    let is_border_rgb  = word_offset == 0x38u32;
+    let is_commit      = word_offset == 0x40u32;
+    let is_status      = word_offset == 0x48u32;
+    let is_frame_cnt   = word_offset == 0x50u32;
+    let is_irq_enable  = word_offset == 0x58u32;
+    let is_irq_pending = word_offset == 0x60u32;
+    let is_irq_clear   = word_offset == 0x68u32;
+    let is_palette     = (word_offset >= 0x80u32) && (word_offset < 0x100u32);
+    let pal_off: uint<32> = trunc(word_offset - 0x80u32);
+    let pal_idx: uint<4> = trunc(pal_off >> 3u32);
+
+    // --- Live CSRs (preserved across warm soft_rst) --------------------
+    // Reset CTRL = 0x0D: ENABLE=1, BLANK=0, AUTO_COMMIT=1, TEST_PATTERN=1,
+    //                    BLINK_EN=0, HDMI_MODE=0 (DVI), MODE=0.
+    reg(clk) ctrl_reg: uint<8> reset(hard_rst: 0x0Du8) =
+        if write_valid && is_ctrl && lane0_en {
+            trunc(bus.writedata & 0x3Fu64) // MODE[7:6] reserved 0 in Phase 1
+        } else {
+            ctrl_reg
+        };
+
+    reg(clk) scroll_row_reg: uint<6> reset(hard_rst: 0u6) =
+        if write_valid && is_scroll_row && lane0_en {
+            trunc(bus.writedata & 0x3Fu64)
+        } else {
+            scroll_row_reg
+        };
+
+    reg(clk) cursor_pos_reg: uint<16> reset(hard_rst: 0u16) =
+        if write_valid && is_cursor_pos && any_be {
+            trunc(merge_u64(zext(cursor_pos_reg), bus.writedata, bus.byteenable))
+        } else {
+            cursor_pos_reg
+        };
+
+    // Default cursor: underline lines 14..15, enabled, blinking.
+    reg(clk) cursor_shape_reg: uint<18> reset(hard_rst: 0x30F0Eu18) =
+        if write_valid && is_cursor_shp && any_be {
+            trunc(merge_u64(zext(cursor_shape_reg), bus.writedata, bus.byteenable) & 0x30F0Fu64)
+        } else {
+            cursor_shape_reg
+        };
+
+    reg(clk) border_rgb_reg: uint<24> reset(hard_rst: 0u24) =
+        if write_valid && is_border_rgb && any_be {
+            trunc(merge_u64(zext(border_rgb_reg), bus.writedata, bus.byteenable) & 0xFFFFFFu64)
+        } else {
+            border_rgb_reg
+        };
+
+    reg(clk) palette_reg: [uint<24>; 16] reset(hard_rst: default_vga_palette()) = {
+        let wr_pal = write_valid && is_palette && any_be;
+        let cur: uint<24> = palette_reg[pal_idx];
+        let next_val: uint<24> = trunc(merge_u64(zext(cur), bus.writedata, bus.byteenable) & 0xFFFFFFu64);
+        [
+            if wr_pal && (pal_idx == 0u4)  { next_val } else { palette_reg[0] },
+            if wr_pal && (pal_idx == 1u4)  { next_val } else { palette_reg[1] },
+            if wr_pal && (pal_idx == 2u4)  { next_val } else { palette_reg[2] },
+            if wr_pal && (pal_idx == 3u4)  { next_val } else { palette_reg[3] },
+            if wr_pal && (pal_idx == 4u4)  { next_val } else { palette_reg[4] },
+            if wr_pal && (pal_idx == 5u4)  { next_val } else { palette_reg[5] },
+            if wr_pal && (pal_idx == 6u4)  { next_val } else { palette_reg[6] },
+            if wr_pal && (pal_idx == 7u4)  { next_val } else { palette_reg[7] },
+            if wr_pal && (pal_idx == 8u4)  { next_val } else { palette_reg[8] },
+            if wr_pal && (pal_idx == 9u4)  { next_val } else { palette_reg[9] },
+            if wr_pal && (pal_idx == 10u4) { next_val } else { palette_reg[10] },
+            if wr_pal && (pal_idx == 11u4) { next_val } else { palette_reg[11] },
+            if wr_pal && (pal_idx == 12u4) { next_val } else { palette_reg[12] },
+            if wr_pal && (pal_idx == 13u4) { next_val } else { palette_reg[13] },
+            if wr_pal && (pal_idx == 14u4) { next_val } else { palette_reg[14] },
+            if wr_pal && (pal_idx == 15u4) { next_val } else { palette_reg[15] },
+        ]
+    };
+
+    // --- Toggle-handshake shadow CDC to pixel domain -------------------
+    let auto_commit_en = (ctrl_reg & 0x04u8) != 0u8;
+    let explicit_commit = write_valid && is_commit && lane0_en && ((bus.writedata & 1u64) != 0u64);
+    let i2c_reinit_pulse = write_valid && is_commit && lane0_en && ((bus.writedata & 2u64) != 0u64);
+    let shadow_reg_written = write_valid && (
+        (is_ctrl && lane0_en)
+        || (is_scroll_row && lane0_en)
+        || (is_cursor_pos && any_be)
+        || (is_cursor_shp && any_be)
+        || (is_border_rgb && any_be)
+        || (is_palette && any_be)
+    );
+    // Notice: if CTRL itself is written, use the NEW auto_commit bit too.
+    let next_auto_commit_en = if write_valid && is_ctrl && lane0_en {
+        (bus.writedata & 0x04u64) != 0u64
+    } else {
+        auto_commit_en
+    };
+    let want_commit_now = explicit_commit || (shadow_reg_written && next_auto_commit_en);
+
+    decl cfg_req_tog_r;
+    decl rearm_commit_r;
+    let commit_in_flight = cfg_req_tog_r != cfg_ack_tog_sync;
+
+    reg(clk) prev_in_flight_r: bool reset(hard_rst: false) = commit_in_flight;
+    let commit_completed_now = prev_in_flight_r && !commit_in_flight;
+
+    // Launch a new snapshot whenever idle and either `want_commit_now` or a
+    // queued `rearm_commit_r` is waiting. Note: when `want_commit_now` fires
+    // on the same cycle a CSR is written, capture the NEW values by deferring
+    // 1 cycle via `rearm_commit_r` (simplest, zero muxing, 1 core cycle = 20 ns!).
+    let launch_snapshot = !commit_in_flight && rearm_commit_r;
+
+    reg(clk) rearm_commit_r: bool reset(hard_rst: true) =
+        if want_commit_now {
+            true
+        } else if launch_snapshot {
+            false
+        } else {
+            rearm_commit_r
+        };
+
+    reg(clk) cfg_req_tog_r: bool reset(hard_rst: false) =
+        if launch_snapshot { !cfg_req_tog_r } else { cfg_req_tog_r };
+
+    reg(clk) snap_ctrl_r: uint<8> reset(hard_rst: 0x0Du8) =
+        if launch_snapshot { ctrl_reg } else { snap_ctrl_r };
+    reg(clk) snap_scroll_r: uint<6> reset(hard_rst: 0u6) =
+        if launch_snapshot { scroll_row_reg } else { snap_scroll_r };
+    reg(clk) snap_cpos_r: uint<16> reset(hard_rst: 0u16) =
+        if launch_snapshot { cursor_pos_reg } else { snap_cpos_r };
+    reg(clk) snap_cshp_r: uint<18> reset(hard_rst: 0x30F0Eu18) =
+        if launch_snapshot { cursor_shape_reg } else { snap_cshp_r };
+    reg(clk) snap_border_r: uint<24> reset(hard_rst: 0u24) =
+        if launch_snapshot { border_rgb_reg } else { snap_border_r };
+    reg(clk) snap_pal_r: [uint<24>; 16] reset(hard_rst: default_vga_palette()) =
+        if launch_snapshot { palette_reg } else { snap_pal_r };
+
+    reg(clk) i2c_reinit_tog_r: bool reset(hard_rst: false) =
+        if i2c_reinit_pulse { !i2c_reinit_tog_r } else { i2c_reinit_tog_r };
+
+    // --- Frame counter & IRQ state (IRQ state clears on soft_rst) ------
+    reg(clk) frame_count_r: uint<64> reset(hard_rst: 0u64) =
+        if vsync_pulse { trunc(frame_count_r + 1u64) } else { frame_count_r };
+
+    reg(clk) prev_hpd_r: bool reset(hard_rst: false) = hpd_detected_sync;
+    let hpd_changed_now = hpd_detected_sync != prev_hpd_r;
+
+    reg(clk) irq_enable_r: uint<3> reset(any_rst: 0u3) =
+        if write_valid && is_irq_enable && lane0_en {
+            trunc(bus.writedata & 0x07u64)
+        } else {
+            irq_enable_r
+        };
+
+    let clear_mask: uint<3> =
+        if write_valid && is_irq_clear && lane0_en {
+            trunc(bus.writedata & 0x07u64)
+        } else {
+            0u3
+        };
+    let set_mask: uint<3> =
+        (if vsync_pulse { 0x01u3 } else { 0u3 })
+        | (if commit_completed_now { 0x02u3 } else { 0u3 })
+        | (if hpd_changed_now { 0x04u3 } else { 0u3 });
+
+    reg(clk) irq_pending_r: uint<3> reset(any_rst: 0u3) =
+        (irq_pending_r & (clear_mask ^ 0x07u3)) | set_mask;
+
+    // --- Readback mux --------------------------------------------------
+    let commit_pending_vis = commit_in_flight || rearm_commit_r;
+    let status_val: uint<64> =
+        (if vblank_sync { 0x01u64 } else { 0u64 })
+        | (if commit_pending_vis { 0x02u64 } else { 0u64 })
+        | (if i2c_done_sync { 0x04u64 } else { 0u64 })
+        | (if hpd_detected_sync { 0x08u64 } else { 0u64 })
+        | (if i2c_nack_sync { 0x10u64 } else { 0u64 })
+        | (if pll_locked_sync { 0x20u64 } else { 0u64 })
+        | (zext(i2c_init_count_sync) << 16u64);
+
+    let read_value: uint<64> = if is_id {
+        0x494E475248444D49u64 // "INGRHDMI"
+    } else if is_caps {
+        0x00000000000D0001u64 // v1, CELL_RAM | I2C_FSM | PALETTE_RW
+    } else if is_geometry {
+        0x00400100002D00A0u64 // ring=64, stride=256, rows=45, cols=160
+    } else if is_ctrl {
+        zext(ctrl_reg)
+    } else if is_scroll_row {
+        zext(scroll_row_reg)
+    } else if is_cursor_pos {
+        zext(cursor_pos_reg)
+    } else if is_cursor_shp {
+        zext(cursor_shape_reg)
+    } else if is_border_rgb {
+        zext(border_rgb_reg)
+    } else if is_status {
+        status_val
+    } else if is_frame_cnt {
+        frame_count_r
+    } else if is_irq_enable {
+        zext(irq_enable_r)
+    } else if is_irq_pending {
+        zext(irq_pending_r)
+    } else if is_palette {
+        zext(palette_reg[pal_idx])
+    } else {
+        0u64
+    };
+
+    set bus.waitrequest = waitrequest_val;
+    set bus.readdatavalid = read_valid;
+    set bus.readdata = if read_valid { read_value } else { 0u64 };
+    set cfg_req_tog = cfg_req_tog_r;
+    set snap_ctrl = snap_ctrl_r;
+    set snap_scroll_row = snap_scroll_r;
+    set snap_cursor_pos = snap_cpos_r;
+    set snap_cursor_shape = snap_cshp_r;
+    set snap_border_rgb = snap_border_r;
+    set snap_palette_flat = pack_palette(snap_pal_r);
+    set hdmi_mode_out = (ctrl_reg & 0x20u8) != 0u8;
+    set i2c_reinit_tog = i2c_reinit_tog_r;
+    set irq_hdmi = !any_rst && ((irq_enable_r & irq_pending_r) != 0u3);
+}

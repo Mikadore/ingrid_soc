@@ -1886,6 +1886,7 @@ def _tests(
         _P("build/generated/ingrid_uart_map_pkg.sv"),
         _P("build/generated/ingrid_clint_map_pkg.sv"),
         _P("build/generated/ingrid_cache_ctrl_map_pkg.sv"),
+        _P("build/generated/ingrid_hdmi_map_pkg.sv"),
         _P("build/generated/ingrid_platform.json"),
         _P("build/generated/ingrid.dts"),
     )
