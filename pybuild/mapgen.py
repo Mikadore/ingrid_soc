@@ -1163,6 +1163,7 @@ def render_platform_json(cfg: PlatformMapConfig) -> str:
                 "UART": cfg.barrier_addr_uart,
                 "CLINT": cfg.barrier_addr_clint,
                 "CACHE_CTRL": cfg.barrier_addr_cache_ctrl,
+                "PLIC": cfg.barrier_addr_plic,
             },
             "registers": {r.name: r.offset for r in cfg.bringup_regs},
             "access": {r.name: r.access for r in cfg.bringup_regs},

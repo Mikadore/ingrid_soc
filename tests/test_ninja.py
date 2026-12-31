@@ -599,6 +599,8 @@ class TestGeneration:
             "build/sw/payload/payload.bin",
             "build/sw/uart-payload/uart-payload.bin",
             "build/kernel/kernel.bin",
+            "build/kernel/kernel-opensbi.bin",
+            "build/generated/ingrid.dtb",
             "build/generated/ingrid_platform.json",
             "build/generated/ingrid_platform.rs",
             "Cargo.toml",

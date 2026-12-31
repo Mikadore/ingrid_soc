@@ -3,14 +3,16 @@
 // Zihintpause + Zimop + Zcmop core (single-hart Sv39/Bare S-mode MMU with
 // 16-entry unified FF TLB, 8-entry PMP with G=0, unified 64-bit Avalon-MM master).
 //
-// 50 MHz Cyclone V timing-closure microarchitecture:
-//   - Single shared 30-bit PMP checker (`pmp_access_allowed_precomp`) using
-//     NAPOT masks pre-registered inside `ingrid_machine_csr`, a balanced
-//     3-level priority tree, and 31-bit granule increments across FetchRequest
-//     (pc), FetchResponse (registered `pc_plus_2_r`), and DataRequest
-//     (registered `data_addr_r`).
-//   - `regfile` read ports are driven directly from `fetched_r` instruction
-//     bits (in parallel with `DecodedInstruction::decode`, never in series!).
+// 50+ MHz Cyclone V timing-closure microarchitecture (Experiment 39):
+//   - Single shared 29-bit precomputed PMP checker (`pmp_access_allowed_pa32`)
+//     using NAPOT masks pre-registered inside `ingrid_machine_csr`, a balanced
+//     3-level priority tree, and pre-registered core PMP inputs behind a 1-LUT
+//     `in_mmu_translate_r` mux (with trap-only `DataMisalignPmp` scanning
+//     multi-granule misaligned spans).
+//   - Synchronous 2-bank M10K register file (`regfile_sync`) whose read
+//     addresses are driven during `FetchResponse`/`FetchHiResponse` (aligned
+//     with `Execute`, zero extra cycles) and fed by a 2-level balanced
+//     writeback mux.
 //   - `TrapEntry` (1-cycle FSM state): registers `(trap_cause_r, trap_tval_r,
 //     trap_epc_r)` on any exception/interrupt, decoupling PMP/ALU/IRQ from
 //     CSR delegation + 64-bit vectored `mtvec`/`stvec` adder -> `pc` (0 extra
@@ -556,7 +558,7 @@ entity ingrid_spade_core(
     let mmu_req_access = if translating_fetch || translating_fetch_hi {
         MmuAccess::Fetch
     } else if translating_cbo {
-        if cbo_is_zero || (cbo_eff_op_r == 1u2) { MmuAccess::Store } else { MmuAccess::Load }
+        if cbo_is_zero { MmuAccess::Store } else { MmuAccess::Load }
     } else if prepared.is_load || prepared.is_lr {
         MmuAccess::Load
     } else {

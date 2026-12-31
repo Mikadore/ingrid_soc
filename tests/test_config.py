@@ -168,6 +168,7 @@ class TestFilesetsAgainstRealRepo:
             "build/sw/uart-payload/uart-payload.bin",
             "build/sw/ddr-proof/ddr-proof.bin",
             "build/kernel/kernel.bin",
+            "build/kernel/kernel-opensbi.bin",
         )
 
 

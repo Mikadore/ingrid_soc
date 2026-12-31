@@ -4,17 +4,18 @@
 // Instantiates the ACTUAL QSys-generated `soc_system_mm_interconnect_0`
 // (including its 4 `altera_avalon_st_handshake_clock_crosser` instances for
 // `ingrid_mailbox` and `onchip_memory2_0.s2`, plus core-domain `ingrid_uart`,
-// `ingrid_clint`, and `ingrid_cache_ctrl`) and the real
+// `ingrid_clint`, `ingrid_cache_ctrl`, and `ingrid_plic`) and the real
 // `altera_irq_clock_crosser` (depth 3), alongside `ingrid_spade_core_wrapper`
 // (including Spade `ingrid_cache_l1_v0`), `ingrid_bringup`, `ingrid_mailbox`,
-// `ingrid_uart_wrapper`, `ingrid_clint_wrapper`, `ingrid_cache_ctrl`, and a
-// 32 KiB dual-port BRAM model matching `onchip_memory2_0` (4096 x 64-bit s2
-// core side + 32-bit s1 HPS side, both on `clk_hps`).
+// `ingrid_uart_wrapper`, `ingrid_clint_wrapper`, `ingrid_plic_wrapper`,
+// `ingrid_cache_ctrl`, and a 32 KiB dual-port BRAM model matching
+// `onchip_memory2_0` (4096 x 64-bit s2 core side + 32-bit s1 HPS side, both
+// on `clk_hps`).
 //
 // The direct 256-bit DDR master (`avm_ddr_*`, WORDS addressing) is exported
 // to Cocotb alongside optional lossless `fault_*` stall hooks covering core
-// commands, each low-bus barrier slave (BRAM, MBOX, UART, CLINT, CACHE_CTRL),
-// and DDR drain/quiesce stalls.
+// commands, each low-bus barrier slave (BRAM, MBOX, UART, CLINT, CACHE_CTRL,
+// PLIC), and DDR drain/quiesce stalls.
 `default_nettype none
 
 module ingrid_restart_qsys_sim (
@@ -75,6 +76,7 @@ module ingrid_restart_qsys_sim (
     input  wire logic         fault_uart_waitreq,
     input  wire logic         fault_clint_waitreq,
     input  wire logic         fault_cache_ctrl_waitreq,
+    input  wire logic         fault_plic_waitreq,
 
     // Architectural register debug port on ingrid_spade_core.
     input  wire logic [4:0]   dbg_addr,
@@ -115,6 +117,7 @@ module ingrid_restart_qsys_sim (
     output logic              uart_soft_rst,
     output logic              clint_soft_rst,
     output logic              cache_ctrl_soft_rst,
+    output logic              plic_soft_rst,
     output logic              core_released,
     output logic              drain_ack,
     output logic              reset_ack,
@@ -129,7 +132,9 @@ module ingrid_restart_qsys_sim (
     logic [2:0]  core_halt_reason;
     logic [63:0] core_halt_pc;
     logic        mbox_irq_sync;
-    logic [1:0]  irq_external_vector;
+    wire [3:0]   plic_irq_sources = {2'b00, uart_irq, mbox_irq_sync};
+    logic        plic_irq_m_external;
+    logic        plic_irq_s_external;
     logic [63:0] clint_mtime_value;
 
     logic        maint_drain_req;
@@ -142,7 +147,6 @@ module ingrid_restart_qsys_sim (
     logic        err_unmapped_pulse;
 
     assign mailbox_irq_crosser_sender = mbox_irq_sync;
-    assign irq_external_vector        = {uart_irq, mbox_irq_sync};
 
     // ------------------------------------------------------------------
     // Core wrapper <-> soc_system_mm_interconnect_0 with lossless optional
@@ -250,6 +254,19 @@ module ingrid_restart_qsys_sim (
     wire cache_ctrl_read_gated      = fault_cache_ctrl_waitreq ? 1'b0 : ic_cache_ctrl_read;
     wire cache_ctrl_write_gated     = fault_cache_ctrl_waitreq ? 1'b0 : ic_cache_ctrl_write;
     wire cache_ctrl_waitrequest_eff = fault_cache_ctrl_waitreq ? 1'b1 : cache_ctrl_waitrequest_raw;
+
+    logic [21:0] ic_plic_address;
+    logic        ic_plic_write;
+    logic        ic_plic_read;
+    logic [63:0] ic_plic_writedata;
+    logic [7:0]  ic_plic_byteenable;
+    logic [63:0] plic_readdata;
+    logic        plic_readdatavalid;
+    logic        plic_waitrequest_raw;
+
+    wire plic_read_gated      = fault_plic_waitreq ? 1'b0 : ic_plic_read;
+    wire plic_write_gated     = fault_plic_waitreq ? 1'b0 : ic_plic_write;
+    wire plic_waitrequest_eff = fault_plic_waitreq ? 1'b1 : plic_waitrequest_raw;
 
     logic [4:0]  ic_mbox_s0_address;
     logic        ic_mbox_s0_write;
@@ -382,6 +399,15 @@ module ingrid_restart_qsys_sim (
         .ingrid_mailbox_s0_writedata                         (ic_mbox_s0_writedata),
         .ingrid_mailbox_s0_byteenable                        (ic_mbox_s0_byteenable),
 
+        .ingrid_plic_s0_address                              (ic_plic_address),
+        .ingrid_plic_s0_write                                (ic_plic_write),
+        .ingrid_plic_s0_read                                 (ic_plic_read),
+        .ingrid_plic_s0_readdata                             (plic_readdata),
+        .ingrid_plic_s0_writedata                            (ic_plic_writedata),
+        .ingrid_plic_s0_byteenable                           (ic_plic_byteenable),
+        .ingrid_plic_s0_readdatavalid                        (plic_readdatavalid),
+        .ingrid_plic_s0_waitrequest                          (plic_waitrequest_eff),
+
         .ingrid_uart_s0_address                              (ic_uart_address),
         .ingrid_uart_s0_write                                (ic_uart_write),
         .ingrid_uart_s0_read                                 (ic_uart_read),
@@ -424,8 +450,8 @@ module ingrid_restart_qsys_sim (
         .core_release          (core_release),
         .restart_req           (restart_req),
         .reset_phase_go        (reset_phase_go),
-        .irq_m_external        (|irq_external_vector),
-        .irq_s_external        (1'b0),
+        .irq_m_external        (plic_irq_m_external),
+        .irq_s_external        (plic_irq_s_external),
         .irq_software          (clint_irq_software),
         .irq_timer             (clint_irq_timer),
         .mtime_value           (clint_mtime_value),
@@ -456,7 +482,7 @@ module ingrid_restart_qsys_sim (
         .uart_soft_rst         (uart_soft_rst),
         .clint_soft_rst        (clint_soft_rst),
         .cache_ctrl_soft_rst   (cache_ctrl_soft_rst),
-        .plic_soft_rst         (),
+        .plic_soft_rst         (plic_soft_rst),
         .maint_drain_req       (maint_drain_req),
         .maint_drain_force     (maint_drain_force),
         .maint_inval_req       (maint_inval_req),
@@ -577,6 +603,23 @@ module ingrid_restart_qsys_sim (
         .irq_software    (clint_irq_software),
         .irq_timer       (clint_irq_timer),
         .mtime_value     (clint_mtime_value)
+    );
+
+    ingrid_plic_wrapper u_plic (
+        .clk             (clk_core),
+        .reset           (base_reset),
+        .soft_reset      (plic_soft_rst),
+        .s_address       (ic_plic_address),
+        .s_read          (plic_read_gated),
+        .s_write         (plic_write_gated),
+        .s_writedata     (ic_plic_writedata),
+        .s_byteenable    (ic_plic_byteenable),
+        .s_readdata      (plic_readdata),
+        .s_waitrequest   (plic_waitrequest_raw),
+        .s_readdatavalid (plic_readdatavalid),
+        .irq_sources     (plic_irq_sources),
+        .irq_m_external  (plic_irq_m_external),
+        .irq_s_external  (plic_irq_s_external)
     );
 endmodule
 

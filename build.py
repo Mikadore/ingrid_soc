@@ -760,6 +760,7 @@ def project(root: Path) -> ProjectConfig:
             BringupEnum("DRAIN_STAGE", "DRAIN_DDR", 8),
             BringupEnum("DRAIN_STAGE", "INVAL_CACHE", 9),
             BringupEnum("DRAIN_STAGE", "HOLD_RESET", 10),
+            BringupEnum("DRAIN_STAGE", "BARRIER_PLIC", 11),
             BringupEnum("FSM_STATE", "IDLE", 0),
             BringupEnum("FSM_STATE", "DRAIN", 1),
             BringupEnum("FSM_STATE", "MBOX_RESET", 2),
@@ -1275,6 +1276,7 @@ def project(root: Path) -> ProjectConfig:
                     _P("platform/ghrd/ip/ingrid_mailbox/ingrid_mailbox.sv"),
                     _P("platform/ghrd/ip/ingrid_uart/ingrid_uart_wrapper.sv"),
                     _P("platform/ghrd/ip/ingrid_clint/ingrid_clint_wrapper.sv"),
+                    _P("platform/ghrd/ip/ingrid_plic/ingrid_plic_wrapper.sv"),
                     _P(f"{platform.baseline_build_dir}/{platform.baseline_system}"
                        "/synthesis/submodules/altera_std_synchronizer_nocut.v"),
                     _P(f"{platform.baseline_build_dir}/{platform.baseline_system}"
@@ -1562,6 +1564,11 @@ def project(root: Path) -> ProjectConfig:
             uart_payload.bin,
             ddr_proof.bin,
             ingrid_kernel.bin,
+            *(
+                (ingrid_kernel.opensbi_bin,)
+                if ingrid_kernel.opensbi_bin is not None
+                else ()
+            ),
         ),
         extra_test_inputs=(_P("build/generated/ingrid_platform.json"),),
     )

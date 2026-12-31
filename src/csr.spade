@@ -1,6 +1,7 @@
 // Machine- and Supervisor-mode CSR storage and trap/MRET/SRET bookkeeping
-// (RV64IMACSU + Zicntr + Zihpm[hardwired-zero v0] + Zbb + Zimop + Zcmop,
-// single-hart S-mode with Sv39/Bare MMU support).
+// (RV64IMACSU + Zicsr + Zicntr + Zihpm[hardwired-zero v0] + Zifencei +
+// Zba + Zbb + Zbs + Zcb + Zicbom + Zicbop + Zicboz + Zicond + Zihintntl +
+// Zihintpause + Zimop + Zcmop, single-hart S-mode with Sv39/Bare MMU support).
 //
 // 50 MHz timing-closure support:
 //   - Pre-registers 8x30-bit PMP NAPOT high masks (`pmp_hm0_r..pmp_hm7_r`) on

@@ -1,11 +1,13 @@
-// Platform Designer wrapper for the sequential RV64IM Spade core with:
+// Platform Designer wrapper for the sequential RV64IMACSU (+ Sv39/Zicbom/
+// Zicboz/Zicond/Zba/Zbb/Zbs/Zcb/Zifencei) Spade core with:
 //   1. Hardware-enforced core address routing & isolation pre-interconnect:
 //        - 0x8000_0000..0x83FF_FFFF (64 MiB DDR) -> Spade `ingrid_cache_l1_v0`
 //          -> direct 256-bit `avm_ddr` (`hps_0.f2h_sdram0_data`, WORDS),
 //          hardwired to `27'h180_0000..27'h19F_FFFF` (phys `0x3000_0000..0x33FF_FFFF`).
 //        - Valid low-bus windows (BRAM 0x0..0x7FFF, mailbox 0x20000..0x200FF,
 //          UART 0x20100..0x201FF, CLINT 0x20200..0x202FF, cache_ctrl
-//          0x20300..0x203FF) -> `avm` (`soc_system_mm_interconnect_0`).
+//          0x20300..0x203FF, PLIC 0x0C00_0000..0x0C3F_FFFF) -> `avm`
+//          (`soc_system_mm_interconnect_0`).
 //        - All other 32-bit addresses -> intercepted locally (read returns 0,
 //          write dropped, `err_unmapped_pulse` pulsed; zero transactions reach
 //          `avm` or `avm_ddr`).
@@ -19,19 +21,20 @@
 //        - Automatically runs platform DDR drain before forwarding any core
 //          write to HPS-visible BRAM (`0x0..0x7FFF`) or mailbox (`0x20000..0x200FF`)
 //          whenever `dirty_bank_mask != 0`.
-//        - FENCE and both sides of each RAM atomic request five low-bus
+//        - FENCE and both sides of each RAM atomic request six low-bus
 //          readback barriers followed by the same dirty-bank DDR drain.
-//        - FENCE.I (Zifencei) requests those five low-bus readback barriers
+//        - FENCE.I (Zifencei) requests those six low-bus readback barriers
 //          and dirty-bank DDR drain followed by `cache.inval` (1-cycle L1
 //          valid-bit clear) before acknowledging the core.
 //   3. Dual-clock `ingrid_cache_ctrl` maintenance conduit (`DRAIN`,
 //      `DRAIN_FORCE`, `INVAL_ALL`) serviced cleanly in both `C_HELD` and `C_RUN`.
 //   4. Repeatable HPS-requested warm core restart:
 //        - Quiesces any in-flight low-bus or DDR command (preserving Avalon
-//          command stability), runs 5 low-bus write-commit barrier reads
-//          (BRAM, mailbox, UART, CLINT, cache_ctrl), runs platform DDR drain
-//          (`cache.drain` + dirty-bank readbacks) and `cache.inval`, then asserts
-//          `core_soft_rst` and `periph_soft_rst` (`uart`/`clint`/`cache_ctrl`).
+//          command stability), runs 6 low-bus write-commit barrier reads
+//          (BRAM, mailbox, UART, CLINT, cache_ctrl, PLIC), runs platform DDR
+//          drain (`cache.drain` + dirty-bank readbacks) and `cache.inval`, then
+//          asserts `core_soft_rst` and `periph_soft_rst`
+//          (`uart`/`clint`/`cache_ctrl`/`plic`).
 //        - `ingrid_cache_l1_v0` receives ONLY hard `rst` — never pulsed during
 //          warm restart.
 
@@ -290,7 +293,8 @@ module ingrid_spade_core_wrapper (
                     3'd1:    return INGRID_BRINGUP_DRAIN_STAGE_BARRIER_MBOX;
                     3'd2:    return INGRID_BRINGUP_DRAIN_STAGE_BARRIER_UART;
                     3'd3:    return INGRID_BRINGUP_DRAIN_STAGE_BARRIER_CLINT;
-                    default: return INGRID_BRINGUP_DRAIN_STAGE_BARRIER_CACHE_CTRL;
+                    3'd4:    return INGRID_BRINGUP_DRAIN_STAGE_BARRIER_CACHE_CTRL;
+                    default: return INGRID_BRINGUP_DRAIN_STAGE_BARRIER_PLIC;
                 endcase
             end
             C_DDR_DRAIN_CACHE,
