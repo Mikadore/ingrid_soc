@@ -141,7 +141,11 @@ for `quartus_cdb --update_mif`). Because `QSYS_BASELINE` only has an
 order-only prerequisite on `build/spade.quartus.sv`, pure Spade RTL edits and
 bootloader-only edits skip the ~90s `qsys-generate` run while QSys structural
 edits (`.qsys`, `*_hw.tcl`, platform map/clock) regenerate QSys and re-sync
-both files automatically.
+both files automatically. The `QSYS_STAGE` edge stages all declared inputs
+with content-preserving writes and a content-digest stamp (`restat = 1`), so
+even after a `git checkout`/rebase bumps source mtimes, byte-identical QSys
+inputs skip `qsys-generate`; any real `.qsys`, `*_hw.tcl`, `_map_pkg.sv` or
+`ingrid_platform.json` content change still forces regeneration.
 
 > [!NOTE]
 > **Sign-off vs. fast developer iteration:** `ghrd-bitstream-fast` writes an

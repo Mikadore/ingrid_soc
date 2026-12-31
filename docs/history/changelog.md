@@ -374,6 +374,32 @@ records**. For current behavior, always consult the living docs under
   dedicated docs for nontrivial features, immutable lessons capture, and
   accurate platform/scope boundaries.
 
+### Phase 15 — Build, Simulation & Test Workflow Performance (2026-12-31)
+- **Shared Verilator DUT builds:** one `VERILATOR_BUILD` edge per unique
+  `(dut, parameters, source set, build flags)` builds
+  `sim_build/<dut>__<hash>__verilator/<dut>` once (pool `verilator_build`,
+  depth 2; bounded CLI Ninja jobs ≤ 6) and every `COCOTB_RUN` edge runs
+  run-only in an isolated work dir, eliminating the 14× `ingrid_spade_core`
+  and 8× `ingrid_boot_slice_sim` recompiles. Short DUTs compile with `-O1`,
+  long SoC DUTs keep `-O2`; `ccache` is auto-wired through `OBJCACHE`.
+- **Simulation tail:** boot-slice and restart benches use GPI `Clock` +
+  event-driven idle-waiting BFMs; UART-heavy suites use `UART_BAUD_DIVISOR=1`
+  with bench timing derived from the parameter; long test modules split into
+  parallel `COCOTB_TEST_FILTER` edges; the pre-existing umode-payload `.map`
+  input race was declared in `test_inputs`.
+- **QSys content-hash staging:** `QSYS_STAGE` (`pybuild.qsys_ops` +
+  `pybuild.qsys_stage`) stages inputs with content-preserving writes and a
+  digest stamp (`restat = 1`), so mtime-only git churn skips
+  `qsys-generate` while real content edits still regenerate.
+- **Portable Spade compiler cache:** `pybuild.spade_ops` caches the pinned
+  `spadec` in the XDG/override cache keyed by `swim.toml`/`swim.lock` +
+  platform (fresh worktree cache hit ~3 s vs ~100–190 s cold; opt out with
+  `INGRID_SPADE_NO_CACHE=1`).
+- On this host, `test-spade-verilator` dropped from 821 s to 190 s (all 247
+  tests actually executed and passing), `test-smoke-verilator` from 28 s to
+  16 s, and the incremental rebuild after touching `src/main.spade` from
+  911 s to 128 s; a mtime-only QSys input bump skips `qsys-generate`.
+
 ---
 
 ## Legacy Document ID Lookup (`docs/01`–`docs/29`)

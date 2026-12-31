@@ -341,7 +341,12 @@ The generated top for the platform shell is `ingrid_spade_core`. The same
 generated file also contains the standalone ALU and RV64 register-file test
 tops. Swim writes `build/spade.sv`; this path is ignored by Git and regenerated
 by the build edge. `build/hdl/ingrid_spade_core.f` is the Bender source list
-used by the Cocotb suite. Neither output should be edited by hand.
+used by the Cocotb suite. Neither output should be edited by hand. The
+`SPADE_BUILD` edge invokes Swim through `pybuild.spade_ops`
+(`--skip-surfer-plugin`) and reuses a cached pinned `spadec` binary from
+`$INGRID_SPADE_CACHE_DIR` or the XDG cache (`~/.cache/ingrid/spade-compiler`)
+so fresh worktrees skip the ~100s Rust compiler rebuild; set
+`INGRID_SPADE_NO_CACHE=1` to force a from-source build.
 
 **`swim clean` caveat:** because the Swim project's `build/` output IS the
 repository's shared `build/` directory, `swim clean` deletes everything in

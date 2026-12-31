@@ -168,7 +168,15 @@ host-specific values enter through env vars or `ingrid.local.toml`.
   of `build/` (`spade.sv`, `spade.spmir`, `items.ron`, `libraries.json`,
   `spadec`, `state.bincode`, `compiler_hash`, `swim.log`) and its own
   directories (`spade/`, `spade-language-server/`), none of which ingrid
-  uses for anything else.
+  uses for anything else. The `SPADE_BUILD` edge runs Swim through
+  `pybuild.spade_ops`, which passes `--skip-surfer-plugin` (editor-only
+  integration) and caches the pinned `spadec` binary across fresh worktrees:
+  `INGRID_SPADE_CACHE_DIR` overrides the cache root, otherwise
+  `$XDG_CACHE_HOME/ingrid/spade-compiler` (or `~/.cache/...`) is used keyed
+  by `swim.toml`/`swim.lock` content and host platform. Set
+  `INGRID_SPADE_NO_CACHE=1` (or `INGRID_SPADE_CACHE_DIR=off`) for a fully
+  uncached build; cache failures fall back transparently to building from
+  source and a corrupt/stale entry is discarded and rebuilt.
 - `build.py` is the single declarative source for both the local AXI-Lite smoke
   register window (`ProjectConfig.maps`) and the DE10-Nano platform map
   (`ProjectConfig.platform_map`, including `core_clock_hz` and `uart_target_baud`).
@@ -219,9 +227,36 @@ optional for every target** — the documented flow does not require them.
 - Vendor commands that genuinely produce several files together use
   multiple outputs (the Quartus project edge emits `.qpf` + `.qsf` on one
   edge).
-- Resource pools: `pool quartus` (depth 1 — heavyweight synthesis) and
-  `pool questa` (depth 1 — one license seat). Licensed sim and synthesis
-  work can never run concurrently with itself.
+- Resource pools: `pool quartus` (depth 1 — heavyweight synthesis),
+  `pool questa` (depth 1 — one license seat), `pool kbuild` (depth 1) and
+  `pool verilator_build` (depth 2 — caps concurrent Verilator/`g++` model
+  builds while simulations run independently). Licensed sim and synthesis
+  work can never run concurrently with itself. The CLI invokes Ninja with a
+  bounded default job count (min(6, max(2, cpu_count // 2))) unless `-j` is
+  given, so nested Verilator `make` jobs cannot oversubscribe the host.
+- **Verilator build/run split:** one `VERILATOR_BUILD` edge per unique
+  `(dut, parameters, source set, build flags)` compiles
+  `sim_build/<dut>__<hash>__verilator/<dut>` once (in the
+  `verilator_build` pool; short unit/core DUTs use `-O1`, long SoC DUTs
+  listed in `SimConfig.verilator_slow_duts` use `-O2`, and `ccache` is
+  wired through Verilator's `OBJCACHE` hook automatically when present on
+  `PATH`). Every `COCOTB_RUN` edge is run-only (`--run-only`) and executes
+  in its own isolated `sim_build/<dut>__<test_module>__<simulator>/` work
+  directory so parallel runs never race on `results.xml` or trace files.
+  Direct `python -m pybuild.sim.runner --root . --sim verilator --dut ...
+  --test-module ...` keeps building/reusing the same shared binary. Questa
+  keeps its per-test build+run flow, serialized by the `questa` pool.
+- **Parallel long test cases:** `SimConfig.test_case_splits` emits one
+  `COCOTB_RUN` edge per test case with `--test-case` (cocotb
+  `COCOTB_TEST_FILTER`), so the long kernel-boot, UART-rx-probe and DDR
+  wrapper cases run in parallel with identical assertions.
+- **Content-preserving QSys staging:** a separate `QSYS_STAGE` edge
+  (`pybuild.qsys_ops` + `pybuild.qsys_stage`) copies/patches the staged
+  GHRD inputs only when bytes change and writes a content-digest stamp; with
+  `restat = 1`, mtime bumps from `git checkout`/rebase with identical
+  content skip the ~90s `qsys-generate` edge, while any `.qsys`,
+  `*_hw.tcl`, generated `_map_pkg.sv` or `ingrid_platform.json` content
+  change regenerates QSys.
 - Blocked targets are excluded from the manifest and surfaced through
   `ingrid graph` / the build commands.
 - Default Ninja targets: the ready group aliases (`soc`, `firmware`, `hps`).

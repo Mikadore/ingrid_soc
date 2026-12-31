@@ -40,6 +40,7 @@ import random
 import struct
 
 import cocotb
+from cocotb.clock import Clock
 from cocotb.triggers import RisingEdge, Timer
 
 from pybuild.config.project import load_project
@@ -324,15 +325,24 @@ def prog_read_alignment_loop() -> bytes:
     return _pack_insns(insns)
 
 
-async def _clock_loop(signal, high_ns: int, low_ns: int, offset_ns: int = 0):
+def _start_clock(signal, high_ns: int, low_ns: int, offset_ns: int = 0):
+    """Create a GPI-accelerated clock with the requested phase offset."""
     signal.value = 0
-    if offset_ns > 0:
+    clock = Clock(
+        signal,
+        high_ns + low_ns,
+        unit="ns",
+        period_high=high_ns,
+    )
+    if offset_ns <= 0:
+        clock.start(start_high=False)
+        return clock, None
+
+    async def _delayed_start() -> None:
         await Timer(offset_ns, unit="ns")
-    while True:
-        await Timer(low_ns, unit="ns")
-        signal.value = 1
-        await Timer(high_ns, unit="ns")
-        signal.value = 0
+        clock.start(start_high=False)
+
+    return clock, cocotb.start_soon(_delayed_start())
 
 
 class RealInterconnectBench:
@@ -353,8 +363,17 @@ class RealInterconnectBench:
         dut.base_reset.value = 1
 
         self._tasks = []
-        self._tasks.append(cocotb.start_soon(_clock_loop(dut.clk_hps, hps_hi_ns, hps_lo_ns, 0)))
-        self._tasks.append(cocotb.start_soon(_clock_loop(dut.clk_core, core_hi_ns, core_lo_ns, core_offset_ns)))
+        self._clocks = []
+        clk_hps, delayed = _start_clock(dut.clk_hps, hps_hi_ns, hps_lo_ns, 0)
+        self._clocks.append(clk_hps)
+        if delayed is not None:
+            self._tasks.append(delayed)
+        clk_core, delayed = _start_clock(
+            dut.clk_core, core_hi_ns, core_lo_ns, core_offset_ns
+        )
+        self._clocks.append(clk_core)
+        if delayed is not None:
+            self._tasks.append(delayed)
 
         # Continuous scoreboard & monitor state.
         self.ddr = SparseDdr256()
@@ -427,6 +446,12 @@ class RealInterconnectBench:
         for t in self._tasks:
             t.cancel()
         self._tasks.clear()
+        for clock in self._clocks:
+            try:
+                clock.stop()
+            except RuntimeError:
+                pass
+        self._clocks.clear()
 
     async def hard_reset(self, cycles: int = 6):
         d = self.dut

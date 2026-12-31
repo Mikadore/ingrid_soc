@@ -1090,6 +1090,9 @@ def project(root: Path) -> ProjectConfig:
             ("test_ingrid_boot_slice_umode", (
                 _P("build/sw/bootloader/bootloader.bin"),
                 _P("build/sw/umode-payload/umode-payload.bin"),
+                # The bench also asserts symbol addresses from the ELF map;
+                # depend on the map view so parallel Zig edges cannot race.
+                _P("build/sw/umode-payload/umode-payload.map"),
                 _P("build/generated/ingrid_platform.json"),
             )),
             ("test_ingrid_uart_irq", (
@@ -1122,12 +1125,53 @@ def project(root: Path) -> ProjectConfig:
                 _P("build/generated/ingrid_platform.json"),
             )),
         ),
-        # Speed up UART-heavy kernel boot/panic simulations by overriding the
-        # simulation-only UART baud divisor to 1 (27x faster TX than 115200);
-        # synthesis and UART contract suites keep INGRID_UART_BAUD_DIVISOR (27).
+        # Speed up UART-heavy kernel/payload/probe simulations by overriding
+        # the simulation-only UART baud divisor to 1 (27x faster TX than
+        # 115200); synthesis and UART contract suites keep
+        # INGRID_UART_BAUD_DIVISOR (27). The benches derive their bit timing
+        # from INGRID_PARAM_UART_BAUD_DIVISOR so assertions are unchanged.
         test_params=(
             ("test_ingrid_kernel_boot", (
                 ("UART_BAUD_DIVISOR", 1),
+            )),
+            ("test_ingrid_uart_rx_probe", (
+                ("UART_BAUD_DIVISOR", 1),
+            )),
+            ("test_ingrid_boot_slice_zig_uart", (
+                ("UART_BAUD_DIVISOR", 1),
+            )),
+            ("test_ingrid_uart_irq", (
+                ("UART_BAUD_DIVISOR", 1),
+            )),
+        ),
+        # Long multi-million-cycle SoC simulations keep -O2 for fast runtime;
+        # short unit/core DUTs compile with -O1 (see pybuild/sim/runner.py).
+        verilator_slow_duts=(
+            "ingrid_boot_slice_sim",
+            "ingrid_restart_qsys_sim",
+        ),
+        # Split independent slow test cases onto parallel COCOTB_RUN edges
+        # (each selects its case via COCOTB_TEST_FILTER). Every test in the
+        # module is listed so there is no coverage loss.
+        test_case_splits=(
+            ("test_ingrid_kernel_boot", (
+                "kernel_m6_boots_runs_timers_wfi_uart_irq_and_ipc_protocol",
+                "kernel_m6_panic_reports_uart_and_bram_on_stack_guard_corruption",
+            )),
+            ("test_ingrid_uart_rx_probe", (
+                "uart_rx_probe_loopback_pass",
+                "uart_rx_probe_external_rx_polled",
+            )),
+            ("test_ingrid_ddr_wrapper", (
+                "test_out_of_window_isolation_and_err_unmapped",
+                "test_large_139kib_ddr_proof_with_stalls_and_latencies",
+                "test_fence_orders_posted_ddr_writes_across_banks",
+                "test_multibank_dirty_mask_auto_drain_before_bram_and_mailbox_writes",
+                "test_hps_cache_ctrl_while_held_and_running_plus_stalled_ddr_restart",
+                "test_ddr_atomics_auto_drain_mmio_rejection_and_clint_rdtime",
+                "test_zicbom_ddr3_coherence_clean_inval_flush_cbie_and_mmio_faults",
+                "test_pause_does_not_drain_dirty_ddr_banks_unlike_fence",
+                "test_fence_i_self_modifying_code_bram_and_ddr_with_l1_inval_and_bank_drain",
             )),
         ),
         # Opt-in vendor-IP suite: the saved GHRD system's dual-port on-chip

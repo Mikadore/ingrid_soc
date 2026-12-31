@@ -15,9 +15,13 @@ an invented default.
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
+import json
 import os
+import re
 import sys
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 
@@ -167,9 +171,74 @@ class SimConfig:
     #: per-test-module HDL top-level parameter overrides (e.g. faster UART
     #: baud divisor in simulation while keeping synthesis at real baud).
     test_params: tuple[tuple[str, tuple[tuple[str, int | str], ...]], ...] = ()
+    #: DUTs whose simulations run for millions of cycles keep the higher
+    #: Verilator C++ optimization level; all other DUTs compile at the fast
+    #: level so unit/core rebuilds stay quick.
+    verilator_slow_duts: tuple[str, ...] = ()
+    verilator_fast_opt: str = "-O1"
+    verilator_slow_opt: str = "-O2"
+    #: Long test modules split into independent per-case Ninja edges (with a
+    #: cocotb COCOTB_TEST_FILTER) so independent cases run in parallel. The
+    #: union of cases must cover every test in the module (no coverage loss).
+    test_case_splits: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
     def test_path(self, test_module: str) -> PurePosixPath:
         return self.test_dir / f"{test_module}.py"
+
+    def test_cases_for(self, test_module: str) -> tuple[str, ...]:
+        for name, cases in self.test_case_splits:
+            if name == test_module:
+                return cases
+        return ()
+
+    def verilator_opt_level(self, dut: str) -> str:
+        """C++ optimization flag for one DUT's Verilator model build."""
+        if dut in self.verilator_slow_duts:
+            return self.verilator_slow_opt
+        return self.verilator_fast_opt
+
+    def verilator_build_args(self, dut: str) -> tuple[str, ...]:
+        """Verilator build flags for one DUT (policy lives in build.py)."""
+        return (
+            "-Wno-fatal",
+            "--timing",
+            "--threads",
+            "1",
+            "-CFLAGS",
+            self.verilator_opt_level(dut),
+        )
+
+    def verilator_build_path(
+        self,
+        dut: str,
+        parameters: Mapping[str, int | str],
+        sources: Sequence[Path | PurePosixPath | str],
+        build_args: Sequence[str],
+    ) -> PurePosixPath:
+        """Shared Verilator DUT build dir keyed by DUT/params/sources/flags."""
+        meta = {
+            "dut": dut,
+            "parameters": sorted((k, str(v)) for k, v in parameters.items()),
+            "build_args": list(build_args),
+            "sources": [str(Path(s).resolve()) for s in sources],
+        }
+        digest = hashlib.sha256(
+            json.dumps(meta, sort_keys=True).encode("utf-8")
+        ).hexdigest()[:12]
+        return self.build_dir / f"{dut}__{digest}__verilator"
+
+    def test_work_path(
+        self,
+        dut: str,
+        test_module: str,
+        simulator: str,
+        test_case: str | None = None,
+    ) -> PurePosixPath:
+        """Isolated per-edge working directory (results.xml, trace output)."""
+        if test_case is None:
+            return self.build_path(dut, test_module, simulator)
+        safe_case = re.sub(r"[^A-Za-z0-9_.-]", "_", test_case)
+        return self.build_dir / f"{dut}__{test_module}__{safe_case}__{simulator}"
 
     def test_input_files(self, test_module: str) -> tuple[PurePosixPath, ...]:
         for name, files in self.test_inputs:
