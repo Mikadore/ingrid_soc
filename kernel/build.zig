@@ -79,6 +79,46 @@ pub fn build(b: *std.Build) void {
 
     b.installArtifact(exe);
 
+    // OpenSBI S-mode kernel target (`0x8020_0000`, `-mcmodel=medium`, dynamic
+    // FDT + SiFive PLIC + SBI v2.0 DBCN/TIME/SRST). Built alongside the legacy
+    // BRAM M-monitor `kernel.elf` (`0x8000_0000`) so existing tests stay green
+    // during the OpenSBI transition.
+    const opensbi_root_mod = b.createModule(.{
+        .root_source_file = b.path("src/main_opensbi.zig"),
+        .target = rv64im_target,
+        .optimize = optimize,
+        .code_model = .medium,
+        .unwind_tables = .none,
+        .strip = false,
+        .imports = &.{
+            .{ .name = "kernel", .module = kernel_lib_mod },
+            .{ .name = "platform", .module = platform_mod },
+        },
+    });
+    const opensbi_exe = b.addExecutable(.{
+        .name = "kernel-opensbi.elf",
+        .root_module = opensbi_root_mod,
+    });
+    opensbi_exe.entry = .disabled;
+    opensbi_exe.bundle_compiler_rt = false;
+    opensbi_exe.link_function_sections = true;
+    opensbi_exe.setLinkerScript(b.path("link_opensbi.ld"));
+
+    const install_opensbi_elf = b.addInstallArtifact(opensbi_exe, .{});
+    const opensbi_bin = b.addObjCopy(opensbi_exe.getEmittedBin(), .{
+        .format = .binary,
+    });
+    const install_opensbi_bin = b.addInstallBinFile(opensbi_bin.getOutput(), "kernel-opensbi.bin");
+    b.getInstallStep().dependOn(&install_opensbi_elf.step);
+    b.getInstallStep().dependOn(&install_opensbi_bin.step);
+
+    const opensbi_step = b.step(
+        "opensbi",
+        "Build OpenSBI S-mode kernel ELF and raw binary (linked at 0x8020_0000)",
+    );
+    opensbi_step.dependOn(&install_opensbi_elf.step);
+    opensbi_step.dependOn(&install_opensbi_bin.step);
+
     // Host-native unit tests for hardware-independent kernel modules.
     const host_target = b.graph.host;
     const host_platform_mod = b.createModule(.{

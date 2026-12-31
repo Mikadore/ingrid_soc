@@ -5722,4 +5722,211 @@ mod core_reboot_unit {
             assert!(report.boot.handoff.is_none());
         }
     }
+
+    #[test]
+    fn opensbi_flags_and_segment_validation_enforce_layout_invariants() {
+        use crate::protocol::boot::{
+            validate_ddr_segments, DdrSegment, BOOT_FLAG_OPENSBI, OPENSBI_DEFAULT_DTB_ADDR,
+            OPENSBI_DEFAULT_FW_ADDR, OPENSBI_DEFAULT_KERNEL_ADDR,
+        };
+
+        assert_eq!(BootMode::OpenSbi.flags(), BOOT_FLAG_OPENSBI);
+        assert_eq!(
+            BootMode::opensbi_flags_for_dtb(OPENSBI_DEFAULT_DTB_ADDR).unwrap(),
+            BOOT_FLAG_OPENSBI
+        );
+        // Non-default 4 KiB-aligned DTB address encodes page offset in bits [15:2].
+        let custom_dtb = platform::PAYLOAD_BASE + 0x001E_0000;
+        assert_eq!(
+            BootMode::opensbi_flags_for_dtb(custom_dtb).unwrap(),
+            BOOT_FLAG_OPENSBI | (0x1E0u32 << 2)
+        );
+        // Misaligned and out-of-range DTB addresses fail cleanly.
+        assert!(matches!(
+            BootMode::opensbi_flags_for_dtb(OPENSBI_DEFAULT_DTB_ADDR + 4),
+            Err(BootError::InvalidBootRange { .. })
+        ));
+        assert!(matches!(
+            BootMode::opensbi_flags_for_dtb(0x0000_4000),
+            Err(BootError::InvalidBootRange { .. })
+        ));
+
+        let fw = [0x13u8; 64];
+        let dtb = [0xD0u8; 64];
+        let kernel = [0x93u8; 64];
+        validate_ddr_segments(&[
+            DdrSegment {
+                name: "opensbi",
+                addr: OPENSBI_DEFAULT_FW_ADDR,
+                bytes: &fw,
+            },
+            DdrSegment {
+                name: "dtb",
+                addr: OPENSBI_DEFAULT_DTB_ADDR,
+                bytes: &dtb,
+            },
+            DdrSegment {
+                name: "kernel",
+                addr: OPENSBI_DEFAULT_KERNEL_ADDR,
+                bytes: &kernel,
+            },
+        ])
+        .unwrap();
+
+        // Overlapping segments (dtb spills into kernel) must be rejected.
+        let oversized_dtb = vec![0xD0u8; 0x10001];
+        assert!(matches!(
+            validate_ddr_segments(&[
+                DdrSegment {
+                    name: "opensbi",
+                    addr: OPENSBI_DEFAULT_FW_ADDR,
+                    bytes: &fw,
+                },
+                DdrSegment {
+                    name: "dtb",
+                    addr: OPENSBI_DEFAULT_DTB_ADDR,
+                    bytes: &oversized_dtb,
+                },
+                DdrSegment {
+                    name: "kernel",
+                    addr: OPENSBI_DEFAULT_KERNEL_ADDR,
+                    bytes: &kernel,
+                },
+            ]),
+            Err(BootError::InvalidBootRange { .. })
+        ));
+    }
+
+    #[test]
+    fn core_reboot_opensbi_stages_three_segments_and_supports_repeatable_warm_reboot() {
+        use crate::protocol::boot::{
+            BOOT_FLAG_OPENSBI, OPENSBI_DEFAULT_DTB_ADDR, OPENSBI_DEFAULT_FW_ADDR,
+            OPENSBI_DEFAULT_KERNEL_ADDR,
+        };
+
+        // 3 MiB mock DDR covers fw_jump @ 0x0, dtb @ 0x1F_0000, kernel @ 0x20_0000.
+        let state = Arc::new(Mutex::new(MockRebootState::new(3 * 1024 * 1024)));
+        let canary_off = 0x0028_0000usize;
+        state.lock().unwrap().ddr[canary_off..canary_off + 8]
+            .copy_from_slice(&0xCAFE_BABE_1234_5678u64.to_le_bytes());
+
+        let hps = IngridHps::with_backend(
+            crate::BoundaryConfig::default(),
+            Arc::new(MockBackend(Arc::clone(&state))),
+        );
+
+        let fw_bytes = vec![0xAAu8; 128];
+        let dtb_bytes = vec![0xBBu8; 64];
+        let kernel_bytes = vec![0xCCu8; 256];
+
+        // 1. Overlapping segments fail fast BEFORE touching reset or DDR.
+        let overlap_err = hps
+            .core_reboot(&CoreRebootOptions {
+                payload: RebootPayloadSource::StageOpenSbiBytes {
+                    opensbi_bytes: fw_bytes.clone(),
+                    dtb_bytes: vec![0xBBu8; 0x10004],
+                    kernel_bytes: kernel_bytes.clone(),
+                    opensbi_addr: OPENSBI_DEFAULT_FW_ADDR,
+                    dtb_addr: OPENSBI_DEFAULT_DTB_ADDR,
+                    kernel_addr: OPENSBI_DEFAULT_KERNEL_ADDR,
+                },
+                base: OPENSBI_DEFAULT_FW_ADDR,
+                entry: OPENSBI_DEFAULT_FW_ADDR,
+                mode: BootMode::OpenSbi,
+                wait_mode: WaitMode::Poll,
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(matches!(
+            overlap_err,
+            HpsError::Boot(BootError::InvalidBootRange { .. })
+        ));
+        assert!(state.lock().unwrap().steps.is_empty());
+        assert_eq!(state.lock().unwrap().ddr_write_count, 0);
+
+        // 2. Full triple-stage OpenSBI reboot: stages fw, dtb, kernel while held in reset.
+        let report1 = hps
+            .core_reboot(&CoreRebootOptions {
+                payload: RebootPayloadSource::StageOpenSbiBytes {
+                    opensbi_bytes: fw_bytes.clone(),
+                    dtb_bytes: dtb_bytes.clone(),
+                    kernel_bytes: kernel_bytes.clone(),
+                    opensbi_addr: OPENSBI_DEFAULT_FW_ADDR,
+                    dtb_addr: OPENSBI_DEFAULT_DTB_ADDR,
+                    kernel_addr: OPENSBI_DEFAULT_KERNEL_ADDR,
+                },
+                base: OPENSBI_DEFAULT_FW_ADDR,
+                entry: OPENSBI_DEFAULT_FW_ADDR,
+                mode: BootMode::OpenSbi,
+                wait_mode: WaitMode::Poll,
+                ..Default::default()
+            })
+            .unwrap();
+
+        assert!(report1.staged_to_ddr);
+        assert_eq!(report1.mode, BootMode::OpenSbi);
+        assert_eq!(report1.base, OPENSBI_DEFAULT_FW_ADDR);
+        assert_eq!(report1.entry, OPENSBI_DEFAULT_FW_ADDR);
+        assert_eq!(report1.payload_len, fw_bytes.len() as u64);
+        assert_eq!(report1.restart.epoch_before, 0);
+        assert_eq!(report1.restart.epoch_after, 1);
+        assert_eq!(report1.boot.status.result, CoreResult::Accepted);
+
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(
+                st.steps,
+                vec![
+                    RebootStep::RestartHold,
+                    RebootStep::DdrWrite(0x0000_0000, fw_bytes.len()),
+                    RebootStep::DdrWrite(0x001F_0000, dtb_bytes.len()),
+                    RebootStep::DdrWrite(0x0020_0000, kernel_bytes.len()),
+                    RebootStep::CoreRelease,
+                    RebootStep::Doorbell(platform::MBOX_CMD_BOOT, BOOT_FLAG_OPENSBI, 1),
+                ]
+            );
+            assert_eq!(&st.ddr[0..fw_bytes.len()], fw_bytes.as_slice());
+            assert_eq!(
+                &st.ddr[0x001F_0000..0x001F_0000 + dtb_bytes.len()],
+                dtb_bytes.as_slice()
+            );
+            assert_eq!(
+                &st.ddr[0x0020_0000..0x0020_0000 + kernel_bytes.len()],
+                kernel_bytes.as_slice()
+            );
+            assert_eq!(
+                u64::from_le_bytes(st.ddr[canary_off..canary_off + 8].try_into().unwrap()),
+                0xCAFE_BABE_1234_5678
+            );
+        }
+
+        // 3. Repeatable warm OpenSBI reboot with ReuseDdr (--no-stage): ZERO DDR writes!
+        let writes_before = state.lock().unwrap().ddr_write_count;
+        state.lock().unwrap().steps.clear();
+        let report2 = hps
+            .core_reboot(&CoreRebootOptions {
+                payload: RebootPayloadSource::ReuseDdr {
+                    img_len: fw_bytes.len() as u64,
+                },
+                base: OPENSBI_DEFAULT_FW_ADDR,
+                entry: OPENSBI_DEFAULT_FW_ADDR,
+                mode: BootMode::OpenSbi,
+                wait_mode: WaitMode::Poll,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!report2.staged_to_ddr);
+        assert_eq!(report2.mode, BootMode::OpenSbi);
+        assert_eq!(report2.restart.epoch_before, 1);
+        assert_eq!(report2.restart.epoch_after, 2);
+        assert_eq!(state.lock().unwrap().ddr_write_count, writes_before);
+        assert_eq!(
+            state.lock().unwrap().steps,
+            vec![
+                RebootStep::RestartHold,
+                RebootStep::CoreRelease,
+                RebootStep::Doorbell(platform::MBOX_CMD_BOOT, BOOT_FLAG_OPENSBI, 1),
+            ]
+        );
+    }
 }

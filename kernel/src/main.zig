@@ -547,11 +547,11 @@ export fn kernelMain(handoff_base: u64, mbox_base: u64, m2s_base: u64) callconv(
     clint.disarmTimer();
     uart.initPolled();
 
-    // Verify Bare-only `satp` contract (no MMU): initial value 0 and non-Bare
-    // writes (e.g. Sv39 mode = 8) are hardwired/ignored back to 0.
+    // Verify initial Bare `satp` contract and WARL rejection of unsupported
+    // modes (mode 9 = Sv48 is ignored on both Bare-only and Sv39-only cores).
     if (arch.readSatp() != 0) @panic("satp not Bare on S-mode entry");
-    arch.writeSatp(@as(u64, 8) << 60);
-    if (arch.readSatp() != 0) @panic("satp accepted non-Bare mode");
+    arch.writeSatp(@as(u64, 9) << 60);
+    if (arch.readSatp() != 0) @panic("satp accepted unsupported mode");
 
     var handles = mem.init() catch @panic("mem init failed");
     kernel.panic.registerStackGuard(handles.stack_guard);

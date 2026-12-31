@@ -11,9 +11,13 @@ pub mod m2s;
 pub mod mailbox;
 
 pub use boot::{
-    check_staging_ownership, execute as boot_execute, execute_with_mode as boot_execute_with_mode,
-    send_request_without_staging as boot_send_request_without_staging, validate_boot_range,
-    BootMode, BootOptions,
+    check_staging_ownership, execute as boot_execute,
+    execute_opensbi_with_guard as boot_execute_opensbi_with_guard,
+    execute_with_mode as boot_execute_with_mode,
+    send_request_without_staging as boot_send_request_without_staging, stage_opensbi_segments,
+    validate_boot_range, validate_ddr_segments, BootMode, BootOptions, DdrSegment,
+    BOOT_FLAG_OPENSBI, OPENSBI_DEFAULT_DTB_ADDR, OPENSBI_DEFAULT_FW_ADDR,
+    OPENSBI_DEFAULT_KERNEL_ADDR,
 };
 pub use bram::{Bram, Handoff, ResultArea};
 pub use cache_ctrl::{
