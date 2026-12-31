@@ -883,9 +883,11 @@ class TestStandaloneZigKernel:
         inv = ToolInventory(root=fake_repo, env=dict(tool_env))
         result = graph_gen.generate(project, inv)
         content = result.content
-        assert "build build/kernel/kernel.elf: ZIG_KERNEL" in content
+        assert "build build/kernel/kernel.elf build/kernel/kernel-opensbi.elf: ZIG_KERNEL" in content
         assert "build build/kernel/kernel.bin: ZIG_OBJCOPY build/kernel/kernel.elf" in content
+        assert "build build/kernel/kernel-opensbi.bin: ZIG_OBJCOPY build/kernel/kernel-opensbi.elf" in content
         assert "--kind kernel --isa rv64imac_zbb" in content
+        assert "--kind kernel-opensbi --isa rv64imac_zbb" in content
         assert "build ingrid-kernel: phony" in content
         assert "build test-kernel-host: phony" in content
         assert result.targets["ingrid-kernel"].ready
@@ -895,6 +897,8 @@ class TestStandaloneZigKernel:
         )
         assert "build/kernel/kernel.bin" in fw_line
         assert "build/kernel/kernel.audit.txt" in fw_line
+        assert "build/kernel/kernel-opensbi.bin" in fw_line
+        assert "build/kernel/kernel-opensbi.audit.txt" in fw_line
 
     def test_built_kernel_passes_rv64im_audit_if_present(self) -> None:
         project = load_project(REPO_ROOT)
