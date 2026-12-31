@@ -28,6 +28,43 @@ in the CLI + generated Ninja targets, all validated on this host).
   missing tool, unfetched source, or open decision — never silently
   substituted or claimed to work.
 
+## Build & Verification Pipeline
+
+```mermaid
+flowchart LR
+    BP["build.py (PlatformMapConfig, ProjectConfig)"]
+    PB["pybuild (config, tools, mapgen, ninja, cpp_ops, docs_stage)"]
+    NJ["build/build.ninja (Generated, Content-Stable)"]
+
+    SPADE["Spade / Swim (src/*.spade -> build/spade.sv + spade.quartus.sv)"]
+    MAP["Mapgen / DTB / OpenSBI (build/generated/*, ingrid.dts -> dtc -> ingrid.dtb, fw_jump.bin + audit)"]
+    ZIG["Zig 0.17.1 Firmware & Kernel (sw/, kernel/ -> .elf/.bin/.hex + check_rv64i.py + test-kernel-host)"]
+    RUST["Rust Cargo Workspace (hps/ -> armv7-musl ingrid-hps + cargo test)"]
+    SIM["Verilator / Questa & HPS-Sim (Bender flists, cocotb runner, Conan 2 + CMake C++20 ingrid_fabric_sim, clang-tidy)"]
+    GHRD["Quartus / QSys & SD Image (soc_system.qsys -> .sof/.rbf; ingrid-image container -> U-Boot/Linux/Debian .img)"]
+    DOCS["Sphinx Docs (docs-site/nav.toml + docs/ + READMEs + generated map -> build/docs/html/)"]
+
+    BP --> PB
+    PB --> NJ
+    NJ --> SPADE
+    NJ --> MAP
+    NJ --> ZIG
+    NJ --> RUST
+    NJ --> SIM
+    NJ --> GHRD
+    NJ --> DOCS
+
+    MAP -->|"ingrid_platform.zig/.ld"| ZIG
+    MAP -->|"ingrid_platform.rs"| RUST
+    MAP -->|"ingrid_platform.h/.json + *_map_pkg.sv"| SIM
+    MAP -->|"ingrid_*_map_pkg.sv"| GHRD
+    MAP -->|"generated-platform-map.md"| DOCS
+    SPADE -->|"build/spade.sv"| SIM
+    SPADE -->|"build/spade.quartus.sv"| GHRD
+    ZIG -->|"bootloader.hex"| GHRD
+    ZIG -->|"bootloader.bin / kernel.bin"| SIM
+```
+
 ## Commands
 
 ```

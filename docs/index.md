@@ -53,6 +53,7 @@ typed **Python + Ninja** build system.
 - [Physical-Frame Allocator Exercise](features/frame-allocator-exercise.md) — Locked `kernel/src/frame_alloc.zig` public interface, stubbed post-acceptance exercise, and host-side contract test suite (`kernel/src/frame_alloc_test.zig`).
 - [Fabric UART & Combined IRQ](features/fabric-uart.md) — Non-16550 Avalon-MM UART, `clk_0`→`core_pll` IRQ CDC, and DE10-Nano header wiring.
 - [CLINT (`mtime` / `mtimecmp` / `msip`)](features/clint.md) — Machine timer and software interrupts.
+- [Platform-Level Interrupt Controller (PLIC)](features/plic.md) — Standard SiFive PLIC (`0x0C00_0000`, 4 sources, M/S contexts, level-triggered claim/complete gateway).
 
 ### History & Evolution
 - [Development Changelog & Legacy Doc Index](history/changelog.md) — Chronological record of decisions, Fmax experiments, hardware bring-up logs, and mapping from legacy `docs/01`–`29` IDs (including [ADR-35: Sv39 MMU Architecture & Contract](history/decisions/35-sv39-mmu-architecture-and-contract.md) and [Experiment 36: Memory, Cache & 50 MHz Timing Lessons](history/experiments/36-memory-cache-and-50mhz-timing-lessons.md)).

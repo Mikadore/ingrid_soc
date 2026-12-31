@@ -29,6 +29,85 @@ Sources: zangman DE10-Nano guide (referencing 2026-era tags such as U-Boot
 `v2026.07`), plus Intel/Altera SoC FPGA conventions and verified DE10-Nano
 board runs.
 
+## HPS Linux, UIO, Bridges & SD Boot Architecture
+
+### ARM HPS Linux ↔ Cyclone V Bridges ↔ FPGA Fabric
+
+```mermaid
+flowchart TB
+    subgraph HPS["ARM Cortex-A9 HPS (Debian 13 Linux 6.18.68)"]
+        CLI["ingrid-hps Userspace CLI & Library"]
+        UIO_BRAM["UIO ghrd-bram (0xFF22_0000, 32 KiB)"]
+        UIO_MBOX["UIO ingrid-mbox (0xFF20_8000, GIC SPI 43 / ID 75)"]
+        UIO_CACHE["UIO ingrid-cache (0xFF20_9000, 4 KiB)"]
+        UIO_DDR["UIO ingrid-ddr (0x3000_0000, 64 MiB no-map)"]
+        DEVMEM["/dev/mem O_SYNC (ingrid_bringup 0xFF20_7000, GHRD)"]
+        GIC["ARM GIC-400 (f2h_irq0 bit 3 -> SPI 43)"]
+        CLI --> UIO_BRAM
+        CLI --> UIO_MBOX
+        CLI --> UIO_CACHE
+        CLI --> UIO_DDR
+        CLI --> DEVMEM
+        GIC --> UIO_MBOX
+    end
+
+    subgraph BRIDGES["Cyclone V HPS-FPGA Bridges & SDRAM"]
+        LW["h2f_lw_axi_master -> mm_bridge_0 (0xFF20_0000, 50 MHz clk_0)"]
+        SDRAM["HPS DDR3 Carveout (0x3000_0000..0x33FF_FFFF) / f2h_sdram0"]
+    end
+
+    subgraph FABRIC["Cyclone V FPGA Fabric (soc_system.qsys)"]
+        BRAM["onchip_memory2_0 (32 KiB Dual-Port BRAM)"]
+        MBOX["ingrid_mailbox (s1 HPS 32b / s0 Core 64b)"]
+        BRINGUP["ingrid_bringup (Warm-Restart & Release)"]
+        CCTRL["ingrid_cache_ctrl (s1 clk_0 / s0 core_pll)"]
+        CORE["ingrid_spade_core_wrapper + ingrid_cache_l1_v0 (core_pll)"]
+    end
+
+    UIO_BRAM --> LW
+    UIO_MBOX --> LW
+    UIO_CACHE --> LW
+    DEVMEM --> LW
+    UIO_DDR --> SDRAM
+
+    LW --> BRAM
+    LW --> MBOX
+    LW --> BRINGUP
+    LW --> CCTRL
+    MBOX -->|"irq_hps (level high)"| GIC
+    BRINGUP -->|"control / status CDC"| CORE
+    CCTRL <-->|"maint conduit"| CORE
+    CORE -->|"avm (64-bit)"| BRAM
+    CORE -->|"avm (64-bit)"| MBOX
+    CORE -->|"avm_ddr (256-bit WORDS)"| SDRAM
+```
+
+### SD-Card Partition Layout & Cyclone V Boot Chain
+
+```mermaid
+flowchart LR
+    subgraph SD["SD Card MBR Layout (build/image/ingrid-de10-nano-sd.img)"]
+        MBR["MBR + Env @ 0x4400"]
+        P1["p1 Type 0xA2 (4 MiB): u-boot-with-spl.sfp"]
+        P2["p2 FAT32 (128 MiB): soc_system.rbf, boot.scr, zImage, DTB"]
+        P3["p3 ext4 (4 GiB -> auto-grow): Debian 13 armhf Rootfs"]
+    end
+
+    ROM["Cyclone V BootROM (scans MBR for type 0xA2)"]
+    SPL["U-Boot SPL (LBA 2048 -> loads U-Boot @ +512 sectors)"]
+    UBOOT["U-Boot Proper + boot.scr (fpga load + bridge enable 2 + applycfg)"]
+    LINUX["Linux 6.18.68 (zImage @ 0x0100_0000, uio_pdrv_genirq)"]
+    USER["Debian 13 Userspace (SSH, growpart, ingrid-hps)"]
+
+    P1 --> ROM
+    ROM --> SPL
+    SPL --> UBOOT
+    P2 --> UBOOT
+    UBOOT --> LINUX
+    P3 --> LINUX
+    LINUX --> USER
+```
+
 ## Component inventory and coupling to Quartus
 
 | Component | Source | Coupled to Quartus release? |

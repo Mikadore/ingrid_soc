@@ -107,6 +107,156 @@ Linux UIO, `/dev/mem`, FPGA manager/configfs overlay, bridge controls and
 resets are implemented behind these APIs. The CLI is the first thin client:
 it parses options, calls the library and prints typed results.
 
+## Architecture & UML Diagrams
+
+### `ingrid-hps` Crate Class Structure
+
+```mermaid
+classDiagram
+    class IngridHps {
+        +new() IngridHps
+        +connect_sim(socket) IngridHps
+        +with_backend(backend) IngridHps
+        +boot_run(opts) BootRunOutcome
+        +core_reboot(opts) CoreRebootReport
+        +core_restart(opts) CoreRestartOutcome
+        +cache_drain(force) CacheMaintOutcome
+        +cache_invalidate() CacheMaintOutcome
+        +open_ipc() IpcTransport
+    }
+
+    class HardwareBackend {
+        <<trait>>
+        +open_bram() Mmio
+        +open_ddr() Ddr
+        +open_mailbox() Mailbox
+        +open_cache_ctrl() CacheCtrl
+        +open_bringup() BringupControl
+        +open_uio_irq(name) IrqWaiter
+        +clock() WaitClock
+    }
+
+    class LinuxBackend {
+        -sysfs_root PathBuf
+        -dev_root PathBuf
+        -dev_mem PathBuf
+    }
+
+    class SimBackend {
+        -client SimClient
+        -clock_cfg SimClockConfig
+    }
+
+    class WaitClock {
+        <<trait>>
+        +now_ns() u64
+        +sleep_ms(ms) void
+    }
+
+    class Mmio {
+        +read32(off) u32
+        +write32(off, val) void
+        +read64(off) u64
+        +write64(off, val) void
+    }
+
+    class BringupControl~B~ {
+        +status() RestartStatus
+        +release() void
+        +restart(opts) CoreRestartOutcome
+        +clear_errors(mask) RestartClearOutcome
+    }
+
+    class Mailbox {
+        +info() MboxInfo
+        +status() MboxStatus
+        +ring_doorbell(staging) void
+        +wait_result_with_mode(seq, mode) CoreStatus
+        +acknowledge_hps_notify() HpsNotifyStatus
+    }
+
+    class Ddr {
+        +stage_bytes(core_addr, data) void
+        +verify_bytes(core_addr, data) DdrVerifyResult
+        +stage_opensbi_segments(segs) void
+    }
+
+    class CacheCtrl {
+        +caps() CacheCaps
+        +status() CacheStatus
+        +drain(force) CacheMaintOutcome
+        +invalidate_all() CacheMaintOutcome
+        +clear_errors(mask) void
+    }
+
+    class BootMode {
+        <<enumeration>>
+        Machine
+        Supervisor
+        OpenSbi
+    }
+
+    class IpcTransport {
+        +send_request(msg) void
+        +poll_response() Option~IpcMessage~
+        +poll_event() Option~IpcMessage~
+    }
+
+    class AsyncIpc {
+        +spawn(transport, irq_waiter, handler) AsyncIpcClient
+    }
+
+    IngridHps --> HardwareBackend
+    HardwareBackend <|.. LinuxBackend
+    HardwareBackend <|.. SimBackend
+    HardwareBackend ..> WaitClock
+    IngridHps ..> BringupControl~B~
+    IngridHps ..> Mailbox
+    IngridHps ..> Ddr
+    IngridHps ..> CacheCtrl
+    IngridHps ..> BootMode
+    IngridHps ..> IpcTransport
+    BringupControl~B~ --> Mmio
+    Mailbox --> Mmio
+    Ddr --> Mmio
+    CacheCtrl --> Mmio
+    IpcTransport --> Mmio
+    IpcTransport --> Mailbox
+    AsyncIpc --> IpcTransport
+```
+
+### Triple-Stage OpenSBI Boot & Warm-Reboot Sequence
+
+```mermaid
+sequenceDiagram
+    participant CLI as ingrid-hps CLI
+    participant BU as BringupControl (ingrid_bringup)
+    participant DDR as Ddr (ingrid-ddr 64 MiB)
+    participant MBOX as Mailbox (ingrid-mbox + UIO IRQ)
+    participant BL as BRAM Bootloader (0x0000)
+    participant SBI as OpenSBI fw_jump (0x8000_0000)
+    participant K as Zig S-Mode Kernel (0x8020_0000)
+
+    CLI->>CLI: validate_ddr_segments (bounds, 4 KiB align, zero overlap)
+    CLI->>BU: core restart --hold (quiesce, barriers, DDR drain, L1 inval, hold reset)
+    BU-->>CLI: CORE_HELD = 1, RESTART_EPOCH++
+    CLI->>DDR: Stage fw_jump.bin @ 0x8000_0000 + readback verify
+    CLI->>DDR: Stage ingrid.dtb @ 0x801F_0000 + readback verify
+    CLI->>DDR: Stage kernel-opensbi.bin @ 0x8020_0000 + readback verify
+    CLI->>BU: core release (CONTROL.CORE_RELEASE = 1)
+    CLI->>MBOX: open_uio_irq(ingrid-mbox) and wait CORE_READY
+    CLI->>MBOX: Stage ENTRY_PC=0x8000_0000, REQ_META(CMD_BOOT, BOOT_FLAG_OPENSBI, seq)
+    CLI->>MBOX: Ring DOORBELL (32-bit write last)
+    MBOX->>BL: irq_external (MEIP via PLIC / crosser)
+    BL->>BL: CACHE_CTRL.CMD.INVAL_ALL, disarm CLINT, clear PMP/CSRs
+    BL->>MBOX: Publish HANDOFF, CORE_STATUS=ACCEPTED, ACK(seq), HPS_NOTIFY
+    MBOX-->>CLI: GIC SPI 43 UIO wake (W1C + readback + dmb sy)
+    BL->>SBI: fence.i + M-mode jump (a0=0, a1=0x801F_0000, a2=0)
+    SBI->>SBI: Parse FDT, init Ingrid UART/CLINT/IPI/Reset/PLIC, lock 5/8 PMP
+    SBI->>K: MRET to S-mode @ 0x8020_0000 (a0=0, a1=0x801F_0000)
+    K->>K: DBCN banner, FDT parse, PLIC Context 1 SEIP, IPC v2 ready
+```
+
 ## CLI commands
 
 ```text

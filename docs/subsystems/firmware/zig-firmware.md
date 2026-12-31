@@ -51,6 +51,141 @@ Platform constants always come from `build.py`'s `PlatformMapConfig` via
 `pybuild.mapgen` (`build/generated/ingrid_platform.{ld,zig,json,h,rs}`), never
 from duplicated literals in firmware.
 
+## 1.1 Shared Firmware Library UML & Bootloader Dispatch
+
+### `sw/zig/` Shared Freestanding Library Class Diagram
+
+```mermaid
+classDiagram
+    class firmware {
+        <<barrel module>>
+        +platform
+        +arch
+        +mmio
+        +clint
+        +mailbox
+        +uart
+        +pmp
+        +cache_ctrl
+        +evidence
+    }
+
+    class platform {
+        <<generated from build.py>>
+        +BRAM_BASE u64
+        +DDR_CORE_BASE u64
+        +MBOX_BASE u64
+        +UART_BASE u64
+        +CLINT_BASE u64
+        +CACHE_CTRL_BASE u64
+    }
+
+    class arch {
+        +readCsr(csr) u64
+        +writeCsr(csr, val) void
+        +fence() void
+        +fenceI() void
+        +wfi() void
+    }
+
+    class mmio {
+        +read32(addr) u32
+        +write32(addr, val) void
+        +read64(addr) u64
+        +write64(addr, val) void
+    }
+
+    class clint {
+        +readMtime() u64
+        +writeMtimecmp(val) void
+        +setMsip(val) void
+    }
+
+    class mailbox {
+        +readShadowRequest() Request
+        +writeCoreStatus(status) void
+        +ack(seq) void
+        +notifyHps() void
+    }
+
+    class uart {
+        +writeByte(b) void
+        +writeBytes(s) void
+        +readByte() Option~u8~
+        +enableRxIrq() void
+    }
+
+    class pmp {
+        +encodeNapot(base, size) u64
+        +writeEntry(idx, cfg, addr) void
+    }
+
+    class cache_ctrl {
+        +invalAllAndWait() void
+        +drainAndWait(force) void
+        +readStatus() u64
+    }
+
+    class evidence {
+        +writeHandoff(rec) void
+        +writeResult(magic, counter) void
+    }
+
+    class sw_apps {
+        <<freestanding targets>>
+        bootloader.zig
+        payload.zig
+        uart-payload.zig
+        umode-payload.zig
+        ddr-proof.zig
+    }
+
+    firmware --> platform
+    firmware --> arch
+    firmware --> mmio
+    firmware --> clint
+    firmware --> mailbox
+    firmware --> uart
+    firmware --> pmp
+    firmware --> cache_ctrl
+    firmware --> evidence
+    clint --> mmio
+    mailbox --> mmio
+    uart --> mmio
+    cache_ctrl --> mmio
+    evidence --> mmio
+    pmp --> arch
+    sw_apps ..> firmware
+```
+
+### Bootloader Mode Dispatch (`BOOT_FLAG_M` / `BOOT_FLAG_SMODE` / `BOOT_FLAG_OPENSBI`)
+
+```mermaid
+flowchart TD
+    RST["Core Reset (PC = 0x0000_0000, M-Mode, BRAM 0x0000..0x3FFF)"]
+    INIT["Init BRAM Stack (0x4000), Zero .bss, Set CORE_READY, Arm WFI on MEIP"]
+    WAIT["Wait for Mailbox CMD_BOOT Doorbell (REQ_META)"]
+    CHECK["Validate Entry/Range in DDR3 [0x8000_0000, 0x8400_0000) & Flag Legality"]
+    REJECT["Write CORE_STATUS=REJECTED + Reason, ACK(seq), HPS_NOTIFY -> Loop"]
+    INVAL["Execute CACHE_CTRL.CMD.INVAL_ALL and Poll STATUS.BUSY == 0"]
+    SPLIT{"Inspect REQ_META[31:8] Boot Mode Flags"}
+
+    OPENSBI["BOOT_FLAG_OPENSBI (bit 1): Disarm CLINT, Zero PMP/Delegation/M+S CSRs, Publish HANDOFF/ACK/HPS_NOTIFY, fence.i, M-Mode Jump (a0=0, a1=dtb_addr, a2=0)"]
+    SMODE["BOOT_FLAG_SMODE (bit 0): Init m2s_events, Program 8-Entry NAPOT PMP, Set medeleg=0x01FF / mideleg=0x0222 / mcounteren=0x7, Install Resident M-Monitor mtvec, Publish HANDOFF/ACK/HPS_NOTIFY, MRET to S-Mode"]
+    MMODE["Legacy M-Mode (flags == 0): Publish HANDOFF/ACK/HPS_NOTIFY, Direct M-Mode Jump to entry_pc"]
+
+    RST --> INIT
+    INIT --> WAIT
+    WAIT --> CHECK
+    CHECK -->|"Invalid range or SMODE|OPENSBI conflict"| REJECT
+    REJECT --> WAIT
+    CHECK -->|"Valid"| INVAL
+    INVAL --> SPLIT
+    SPLIT -->|"BOOT_FLAG_OPENSBI"| OPENSBI
+    SPLIT -->|"BOOT_FLAG_SMODE"| SMODE
+    SPLIT -->|"0 (M-Mode)"| MMODE
+```
+
 ## 2. RV64 `-mcmodel=medium` (`medany`) DDR3 linking at `0x8000_0000`
 
 The Spade core **rejects** any physical fetch or data address with nonzero

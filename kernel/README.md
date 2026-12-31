@@ -15,6 +15,206 @@ monitor in uncached BRAM `[0x0000_0000, 0x0000_4000)` after
 See [Supervisor Mode (`satp=Bare`), Resident M-Monitor & M→S Event Queue](../docs/features/s-mode-and-monitor.md)
 for the full privilege, PMP, SBI, and `m2s_events` contract.
 
+## Architecture, UML Class Diagram & Runtime Flows
+
+### Zig Kernel Module Structure (including OpenSBI + PLIC + Sv39 Interfaces)
+
+```mermaid
+classDiagram
+    class main_opensbi {
+        +_start(a0_hartid, a1_dtb_addr) void
+        +kmain(boot_cfg) noreturn
+        +onExternalIrq(tf) void
+        +onTimerIrq(tf) void
+    }
+
+    class opensbi {
+        +getSpecVersion() SpecVersion
+        +probeExtension(eid) bool
+        +dbcnWriteBytes(bytes) void
+        +setTimer(stime_val) void
+        +systemReset(reset_type, reason) void
+    }
+
+    class fdt_BootConfig {
+        +dtb_phys u64
+        +mem_base u64
+        +mem_size u64
+        +timebase_hz u64
+        +plic DeviceInfo
+        +uart DeviceInfo
+        +mailbox DeviceInfo
+        +cache_ctrl DeviceInfo
+        +shared_bram DeviceInfo
+        +sliceFromAddr(dtb_addr) ByteSlice
+        +parseBootConfig(bytes, phys) BootConfig
+    }
+
+    class fdt_DeviceInfo {
+        +base u64
+        +size u64
+        +irq u32
+        +present bool
+    }
+
+    class plic_Plic {
+        +base u64
+        +context u32
+        +max_irq u32
+        +init(base, ctx, max_irq) Plic
+        +setPriority(id, prio) void
+        +enable(id) void
+        +setThreshold(thresh) void
+        +claim() u32
+        +complete(id) void
+    }
+
+    class frame_alloc_Allocator {
+        +managed PhysRange
+        +init(managed, reserved, metadata) Allocator
+        +allocRun(count, align_pages) PageRun
+        +freeRun(run) void
+        +stats() Stats
+    }
+
+    class mmu_AddressSpace {
+        +root_phys u64
+        +frames FrameSource
+        +phys_map PhysMap
+        +init(frames, phys_map) AddressSpace
+        +map(va, pa, level, flags) void
+        +unmap(va) void
+        +translate(va) Translation
+        +satp(mode) Satp
+    }
+
+    class mmu_Types {
+        +VirtAddr vpn2_vpn1_vpn0_offset
+        +Pte V_R_W_X_U_G_A_D_ppn
+        +PhysMap physToVirt_virtToPhys
+        +FrameSource allocFrame_freeFrame
+    }
+
+    class trap_TrapFrame {
+        +regs Array31~u64~
+        +sepc u64
+        +sstatus u64
+        +scause u64
+        +stval u64
+    }
+
+    class timer_TimerQueue {
+        +schedule(deadline, cb) Handle
+        +cancel(handle) void
+        +dispatch(now) void
+        +nextDeadline() Option~u64~
+    }
+
+    class ipc_v2_Channel {
+        +init(shared_region) Channel
+        +pollRequest() Option~Message~
+        +sendReply(msg) void
+        +sendEvent(opcode, payload) void
+    }
+
+    class mem_SharedRegion {
+        +base usize
+        +len usize
+        +split(at) Pair
+        +readU32(off) u32
+        +writeU32(off, val) void
+    }
+
+    class uart {
+        +initPolled() void
+        +writeBytes(bytes) void
+        +readByteNonBlocking() Option~u8~
+    }
+
+    main_opensbi --> opensbi
+    main_opensbi --> fdt_BootConfig
+    fdt_BootConfig --> fdt_DeviceInfo
+    main_opensbi --> plic_Plic
+    main_opensbi --> trap_TrapFrame
+    main_opensbi --> timer_TimerQueue
+    main_opensbi --> ipc_v2_Channel
+    main_opensbi --> uart
+    ipc_v2_Channel --> mem_SharedRegion
+    mmu_AddressSpace --> mmu_Types
+    mmu_AddressSpace ..> frame_alloc_Allocator
+```
+
+### S-Mode OpenSBI (`DBCN` / `TIME` / `SRST`) & PLIC `SEIP` IRQ Flow
+
+```mermaid
+sequenceDiagram
+    participant SBI as OpenSBI fw_jump (M-mode)
+    participant K as Zig S-Mode Kernel (main_opensbi)
+    participant PLIC as ingrid_plic (0x0C00_0000)
+    participant DEV as ingrid_mailbox / ingrid_uart
+    participant CLINT as ingrid_clint (M-only)
+
+    SBI->>K: MRET to S-mode @ 0x8020_0000 (a0=0, a1=0x801F_0000)
+    K->>SBI: ECALL DBCN (0x4442434E) early boot banner
+    SBI-->>K: Banner written to ingrid_uart
+    K->>K: fdt.sliceFromAddr + fdt.parseBootConfig (discover PLIC, UART, MBOX, BRAM)
+    K->>PLIC: Context 1 init (setPriority, enable src 1 & 2, threshold = 0)
+    K->>SBI: ECALL TIME (0x54494D45) setTimer(deadline)
+    SBI->>CLINT: Write MTIMECMP, clear STIP, arm MTIE
+    K->>K: Idle loop (SIE=0 -> check -> WFI -> SIE=1)
+
+    DEV->>PLIC: Assert irq_in (src 1 mailbox or src 2 uart)
+    PLIC->>K: Assert irq_s_external -> mip.SEIP -> trapEntry
+    K->>PLIC: id = Plic.claim() (Context 1 offset 0x20_1004)
+    K->>DEV: Service mailbox IPC / drain UART RX FIFO
+    K->>PLIC: Plic.complete(id) (re-arms gateway if level still high)
+    K->>K: sret back to idle loop
+
+    CLINT->>SBI: MTIP (M-mode timer interrupt)
+    SBI->>K: Inject mip.STIP -> trapEntry -> TimerQueue.dispatch()
+    K->>SBI: Optional ECALL SRST (0x53525354) systemReset(shutdown/reboot)
+```
+
+### DDR3, Sv39 Page Tables & Two-Bitmap Frame Allocator Layout
+
+```mermaid
+flowchart TD
+    subgraph DDR["64 MiB DDR3 Window (0x8000_0000..0x83FF_FFFF = 16,384 x 4 KiB Pages)"]
+        SBI_MEM["OpenSBI fw_jump (0x8000_0000..0x8002_5000, PMP M-only RX/RW)"]
+        DTB_MEM["Flattened Device Tree ingrid.dtb (0x801F_0000)"]
+        KERN_IMG["Kernel Image (legacy 0x8000_0000 or OpenSBI 0x8020_0000, -mcmodel=medium)"]
+        MANAGED["Managed Physical Frames (KernelHeap / frame_alloc.Allocator)"]
+        GUARD["StackGuard (64 B canary @ 0x83FF_DFC0) + 8 KiB Stack (SP=0x8400_0000)"]
+    end
+
+    subgraph ALLOC["frame_alloc.Allocator (Two-Bitmap Metadata)"]
+        RES_BM["Reserved Bitmap (1 bit/page: FW, DTB, Kernel, Metadata, Stack)"]
+        ALLOC_BM["Allocated Bitmap (1 bit/page: first-fit aligned PageRun)"]
+    end
+
+    subgraph SV39["mmu.AddressSpace (Sv39 3-Level Radix-512)"]
+        SATP["satp (MODE=8, PPN=root_phys >> 12)"]
+        L2["Level 2 PageTable (1 GiB / VPN2)"]
+        L1["Level 1 PageTable (2 MiB / VPN1)"]
+        L0["Level 0 PageTable (4 KiB / VPN0)"]
+        SATP --> L2
+        L2 --> L1
+        L1 --> L0
+    end
+
+    subgraph BRAM["Uncached 32 KiB Dual-Port BRAM (0x0000_0000..0x0000_7FFF)"]
+        BL_MON["Bootloader / M-Monitor (0x0000..0x3FFF)"]
+        HR["HANDOFF (0x4000) & RESULT (0x4040)"]
+        M2S["m2s_events + USB_TX_BUF (0x4800..0x4FFF)"]
+        IPC["IPC v2 Four SPSC Rings (0x5000..0x7FFF)"]
+    end
+
+    MANAGED --> ALLOC
+    ALLOC -->|"FrameSource.allocFrame()"| SV39
+    SV39 -->|"PhysMap translation"| DDR
+    SV39 -->|"Identity / Device map"| BRAM
+```
+
 ## Capabilities (S-Mode `satp=Bare` + `Zicntr`/`C`/`Zbb`/`A`)
 
 | Subsystem | Scope | Module(s) |

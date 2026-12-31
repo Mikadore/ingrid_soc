@@ -39,6 +39,68 @@ This opt-in build stages the saved GHRD Platform Designer system and Quartus
 project into `build/ghrd/`. It does not program the FPGA or write an SD card.
 It is a reference baseline, not the finished Ingrid shell.
 
+## QSys Interconnect, Clock Domains, Reset Tree & Interrupt Wiring
+
+```mermaid
+flowchart TB
+    subgraph CLK50["50 MHz Fabric Domain (clk_0 / clk_0.clk_reset from hps_0.h2f_reset)"]
+        HPS["hps_0 (ARM Cortex-A9: h2f_lw_axi_master, f2h_irq0, f2h_sdram0)"]
+        MMB["mm_bridge_0 (32-bit LW Bridge @ 0xFF20_0000)"]
+        BRINGUP["ingrid_bringup (LW 0x7000, 64 B, 4-bit Gray stage)"]
+        MBOX["ingrid_mailbox (s1 LW 0x8000 / s0 Core 0x20000)"]
+        BRAM["onchip_memory2_0 (32 KiB Dual-Port BRAM, s1 LW 0x20000 / s2 Core 0x0)"]
+        IRQ_CDC["mailbox_irq_crosser (altera_irq_clock_crosser clk_0 -> core_pll)"]
+        PLL["core_pll (altera_pll: 50 MHz ref -> core_clock_hz)"]
+    end
+
+    subgraph CLKCORE["Core PLL Domain (core_pll.outclk0 / core_reset_controller)"]
+        CRST["core_reset_controller (SYNC_DEPTH=2: h2f_reset + !core_pll.locked)"]
+        CORE["ingrid_spade_core_wrapper (ingrid_spade_core + ingrid_cache_l1_v0)"]
+        AVM["soc_system_mm_interconnect_0 (64-bit avm + QSys handshake clock crossers)"]
+        UART["ingrid_uart (Core 0x20100, Arduino D0/D2)"]
+        CLINT["ingrid_clint (Core 0x20200, MSIP/MTIME/MTIMECMP)"]
+        CCTRL["ingrid_cache_ctrl (s0 Core 0x20300 / s1 LW 0x9000 internal CDC)"]
+        PLIC["ingrid_plic (Core 0x0C00_0000, 4 MiB, 4 sources, Context 0 M / Context 1 S)"]
+    end
+
+    HPS --> MMB
+    MMB --> BRINGUP
+    MMB --> MBOX
+    MMB --> BRAM
+    MMB -->|"s1 (clk_0)"| CCTRL
+
+    PLL -->|"outclk0"| CRST
+    CRST -->|"hard rst (core_pll)"| CORE
+    CRST -->|"hard rst"| UART
+    CRST -->|"hard rst"| CLINT
+    CRST -->|"hard rst"| CCTRL
+    CRST -->|"hard rst"| PLIC
+
+    CORE -->|"avm (low valid windows)"| AVM
+    AVM -->|"QSys CDC"| BRAM
+    AVM -->|"QSys CDC"| MBOX
+    AVM --> UART
+    AVM --> CLINT
+    AVM --> CCTRL
+    AVM --> PLIC
+    CORE -->|"avm_ddr (256-bit WORDS direct 1:1, 0x3000_0000..0x33FF_FFFF)"| HPS
+
+    BRINGUP -->|"core_release / restart_req / reset_phase_go (CDC)"| CORE
+    BRINGUP -->|"mbox_soft_rst (clk_0)"| MBOX
+    CORE -->|"uart/clint/cache_ctrl/plic soft_rst (core_pll)"| UART
+    CORE -.->|"soft_rst"| CLINT
+    CORE -.->|"soft_rst"| CCTRL
+    CORE -.->|"soft_rst"| PLIC
+    CCTRL <-->|"maint conduit (clk_core)"| CORE
+
+    MBOX -->|"irq_hps -> f2h_irq0[3] (GIC SPI 43 / ID 75)"| HPS
+    MBOX -->|"irq (PENDING)"| IRQ_CDC
+    IRQ_CDC -->|"Source 1"| PLIC
+    UART -->|"Source 2"| PLIC
+    PLIC -->|"irq_m_external / irq_s_external"| CORE
+    CLINT -->|"irq_software / irq_timer / mtime_value"| CORE
+```
+
 ## Source and changes
 
 The inputs in `platform/ghrd/` come from the reviewed working copy

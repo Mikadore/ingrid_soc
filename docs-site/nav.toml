@@ -87,6 +87,7 @@ pages = [
     "features/frame-allocator-exercise.md",
     "features/fabric-uart.md",
     "features/clint.md",
+    "features/plic.md",
 ]
 
 [[sections]]
