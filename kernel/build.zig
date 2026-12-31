@@ -185,4 +185,72 @@ pub fn build(b: *std.Build) void {
         "Run physical-frame allocator behavioral contract test suite on host",
     );
     frame_alloc_test_step.dependOn(&run_frame_alloc_tests.step);
+
+    // Freestanding RV64 cross-compile check for `mmu.zig` + `fdt.zig` + `plic.zig` + `opensbi.zig`.
+    const rv64_mmu_check_src = wf.add(
+        "check_mmu_rv64.zig",
+        \\const k = @import("kernel");
+        \\
+        \\export fn checkMmuAndOpenSbiContract(dtb_addr: u64, root_phys: u64) u64 {
+        \\    _ = k.opensbi.probeExtension(k.opensbi.eid_dbcn);
+        \\    const dtb_slice = k.fdt.sliceFromAddr(dtb_addr) catch return 1;
+        \\    const cfg = k.fdt.parseBootConfig(dtb_slice, dtb_addr) catch return 2;
+        \\    if (cfg.plic) |p| {
+        \\        const plic = k.plic.Plic.init(p.base, k.plic.default_s_context, p.ndev orelse 4);
+        \\        plic.setThreshold(0);
+        \\    }
+        \\    const satp = k.mmu.Satp.sv39(root_phys) catch return 3;
+        \\    return satp.toU64();
+        \\}
+        \\
+    );
+    const rv64_mmu_check_mod = b.createModule(.{
+        .root_source_file = rv64_mmu_check_src,
+        .target = rv64im_target,
+        .optimize = optimize,
+        .code_model = .medium,
+        .unwind_tables = .none,
+        .imports = &.{
+            .{ .name = "kernel", .module = kernel_lib_mod },
+        },
+    });
+    const rv64_mmu_obj = b.addObject(.{
+        .name = "mmu_opensbi_rv64_check",
+        .root_module = rv64_mmu_check_mod,
+    });
+    const check_mmu_step = b.step(
+        "check-mmu-freestanding",
+        "Cross-compile mmu/fdt/plic/opensbi for freestanding RV64IMAC+Zbb+Zicntr (-mcmodel=medium)",
+    );
+    check_mmu_step.dependOn(&rv64_mmu_obj.step);
+    test_step.dependOn(&rv64_mmu_obj.step);
+
+    // Dedicated behavioral contract test suite for the Sv39 MMU exercise
+    // (`kernel/src/mmu_test.zig`). Compiles cleanly against stubbed `mmu.zig`
+    // and fails loudly with `error.Unimplemented` until implemented.
+    const host_mmu_mod = b.createModule(.{
+        .root_source_file = b.path("src/mmu.zig"),
+        .target = host_target,
+        .optimize = .debug,
+        .imports = &.{
+            .{ .name = "platform", .module = host_platform_mod },
+        },
+    });
+    const mmu_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/mmu_test.zig"),
+        .target = host_target,
+        .optimize = .debug,
+        .imports = &.{
+            .{ .name = "mmu", .module = host_mmu_mod },
+        },
+    });
+    const mmu_tests = b.addTest(.{
+        .root_module = mmu_test_mod,
+    });
+    const run_mmu_tests = b.addRunArtifact(mmu_tests);
+    const mmu_test_step = b.step(
+        "test-mmu",
+        "Run Sv39 MMU behavioral contract test suite on host",
+    );
+    mmu_test_step.dependOn(&run_mmu_tests.step);
 }
