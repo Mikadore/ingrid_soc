@@ -2,7 +2,7 @@
 
 **Sources:** `src/decompress.spade`, `src/decode.spade`, `src/bitmanip.spade`, `src/regfile.spade`, `src/common.spade`
 
-Fetched instructions pass through the combinational RV64C (`Zca` + `Zcb` + `Zcmop`) decompressor (`src/decompress.spade`) before latching into `fetched_r` and feeding `src/decode.spade` (`RawInstruction = uint<32>`) in parallel with the synchronous M10K-backed register file (`regfile_sync` in `src/regfile.spade`). The register file presents `rs1`/`rs2` read addresses during `FetchResponse`/`FetchHiResponse` so operands arrive from M10K outputs at the start of `Execute` with zero extra cycles, alongside an asynchronous debug shadow port for simulation harnesses.
+Fetched instructions pass through the combinational RV64C (`Zca` + `Zcb` + `Zcmop`) decompressor (`src/decompress.spade`) before latching into `fetched_r` and feeding `src/decode.spade` (`RawInstruction = uint<32>`, using parallel 2–3 LUT legality predicates) in parallel with the synchronous M10K-backed register file (`regfile_sync_scalar` in `src/regfile.spade`). The core extracts `rs1`/`rs2` read addresses directly from un-gated `saved_fetch.instruction` bits during `FetchResponse`/`FetchHiResponse` (bypassing the full 32-bit decompressor) so operands arrive from M10K outputs at the start of `Execute` with zero extra cycles, alongside an asynchronous debug shadow port for simulation harnesses.
 
 ```mermaid
 flowchart LR
@@ -11,7 +11,7 @@ flowchart LR
     FETCHFF["fetched_r FFs\nraw_instruction[31:0]\ncanonical_instruction[31:0]\nlength_bytes (2 or 4)"]
 
     DEC["DecodedInstruction::decode\nsrc/decode.spade\nInstructionKind, Alu/BitManip/Mul/Div/\nMem/Atomic/Cbo/SystemOp, 64b imm"]
-    RF["regfile_sync XLEN=64 (src/regfile.spade)\n2x 32x64 SDP M10K RAMs + 32b written_mask FF\nsync 1-cycle read aligned with FetchResponse->Execute\nasync dbg_regs shadow (pruned on FPGA)"]
+    RF["regfile_sync_scalar XLEN=64 (src/regfile.spade)\n2x 32x64 SDP M10K RAMs + 32b written_mask FF\nun-wrapped wr_valid/wr_rd/wr_data · 1-cycle sync read\nasync dbg_regs shadow (pruned on FPGA)"]
 
     OPMUX["Operand & Branch Prep (Execute)\nzero_alu_a (LUI/Zimop)\nAluASource (PC/RS1), AluBSource (IMM/RS2)\nbranch_taken directly on rs1_raw, rs2"]
     PREP["prepared: PreparedExec FFs\na[63:0], b[63:0], write_data[63:0], rd[4:0]\nops, flags, csr_address, branch_taken"]
@@ -26,13 +26,15 @@ flowchart LR
 ```
 
 > [!NOTE]
-> **> 60 MHz M10K timing separation:** `ingrid_spade_core` drives
-> `regfile_sync` read indices (`rf_rs1_addr`, `rf_rs2_addr`) from the
-> decompressed fetch word on the `FetchResponse` / `FetchHiResponse` → `Execute`
-> transition so the synchronous 1-cycle M10K reads complete right as `Execute`
-> begins, running **in parallel** with `DecodedInstruction::decode` with zero
-> extra cycles, zero 32:1 FF read muxes, and zero read-during-write hazards
-> (`writeback` is always `None` during fetch states).
+> **> 80 MHz M10K timing separation:** `ingrid_spade_core` drives
+> `regfile_sync_scalar` read indices (`rf_rs1_addr`, `rf_rs2_addr`) directly
+> from un-gated `saved_fetch.instruction` bits (`fast_rf_rs1_addr` /
+> `fast_rf_rs2_addr`, bypassing `decompress_halfword`) on the `FetchResponse` /
+> `FetchHiResponse` → `Execute` transition so the synchronous 1-cycle M10K
+> reads complete right as `Execute` begins, running **in parallel** with
+> `DecodedInstruction::decode` with zero extra cycles, zero 32:1 FF read muxes,
+> un-wrapped scalar M10K writeback (`wr_valid`/`wr_rd`/`wr_data`), and zero
+> read-during-write hazards (`writeback` is always `None` during fetch states).
 
 ---
 
@@ -192,11 +194,13 @@ All standard RISC-V immediates are sign-extended to 64 bits (`uint<64>`), except
 ## 4. Register File (`src/regfile.spade`)
 
 `ingrid_spade_core` instantiates the synchronous M10K-backed entity
-`regfile_sync::<64>` (while the FF-based asynchronous `regfile::<64>` remains
-for the standalone `ingrid_spade_regfile_dut` unit test):
+`regfile_sync_scalar::<64>` (which takes un-wrapped `wr_valid`, `wr_rd`, and
+`wr_data` ports to avoid `Option` zero-gating on M10K `porta_datain`; the
+wrapped `regfile_sync::<64>` and FF-based `regfile::<64>` remain for standalone
+`ingrid_spade_regfile_dut` unit tests):
 
 ```text
-Inputs:  clk, rst, rs1_addr[4:0], rs2_addr[4:0], dbg[4:0], wr: Option<(uint<5>, uint<64>)>
+Inputs:  clk, rst, rs1_addr[4:0], rs2_addr[4:0], dbg[4:0], wr_valid, wr_rd[4:0], wr_data[63:0]
 Outputs: (rs1_data: uint<64>, rs2_data: uint<64>, dbg_data: uint<64>)
 ```
 

@@ -44,7 +44,7 @@ flowchart LR
     MTIME --> TIMECOND
 ```
 
-The CLINT lives in the `core_pll.outclk0` core clock domain (50 MHz default,
+The CLINT lives in the `core_pll.outclk0` core clock domain (80 MHz default,
 configured via `PlatformMapConfig.core_clock_hz` in `build.py`; reset by
 `core_reset_controller.reset_out`) as a core-only Avalon-MM slave on
 `ingrid_spade_core.avm`. Its authoritative address and register definitions
@@ -55,7 +55,7 @@ live in `build.py`'s `PlatformMapConfig`:
   `0x20100..0x20200`).
 - Span: `0x100` (256 bytes, 64-bit data, 8 byte lanes, read latency 0).
 - Tick frequency: `PlatformMapConfig.clint_tick_hz` (derived from
-  `core_clock_hz`; `50_000_000` Hz default, 1 tick = 20 ns raw core clock).
+  `core_clock_hz`; `80_000_000` Hz default, 1 tick = 12.5 ns raw core clock).
 
 | Offset | Register | Access | Reset | Description |
 |---|---|---|---|---|
@@ -84,7 +84,8 @@ priority, byte-enabled writes, register decode, interrupt levels, and the local
   `ingrid_spade_core.irq_timer` → `mip.MTIP` (bit 7), gated by `mie.MTIE`
   (bit 7) and `mstatus.MIE` (cause 7).
 - **`mtime_value` conduit (`Zicntr` `time` CSR):** `ingrid_clint` exports its
-  live 64-bit `MTIME` value (`core_pll` domain, `clint_tick_hz = 50 MHz`) over
+  live 64-bit `MTIME` value (`core_pll` domain, `clint_tick_hz = 80 MHz`
+  default) over
   a dedicated QSys conduit directly into `ingrid_spade_core_wrapper` →
   `ingrid_spade_core` → `ingrid_machine_csr` to drive the read-only `time` CSR
   (`0xC01`, gated by `mcounteren[1]` in S-mode and `mcounteren[1] &&

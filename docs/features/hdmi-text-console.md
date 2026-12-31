@@ -84,11 +84,17 @@ All 5 built-in presets match Quartus 25.1std's generated `soc_system_hdmi_pll.v`
 | `4` | **1080p60** | `148.500 MHz` | `1920/88/44/148 = 2200` | `1080/4/5/36 = 1125` | `+/+` | `16` / 16:9 | `240 × 64` *(+56 px border)* | `0x00020605` (`11`) | `0xE147AE14` | `0x00000202` (`4`) | `1188.0 MHz` (`594.0`) |
 
 > [!TIP]
-> **1080p60 timing note:** Timing counters (`12b H × 11b V`), Fractional-N PLL
-> parameters (`148.500 MHz`), ADV7513 VIC 16 I2C config, shadow CDC (`6.0 ns`
-> `set_max_delay`), and the 5-stage M10K Font RAM pixel pipeline
-> (`ingrid_hdmi_pixel_gen`) are all architected for 1080p60 (`148.5 MHz`)
-> operation alongside 480p60, SVGA, XGA, and 720p60.
+> **Measured 4-corner Cyclone V STA & 1080p60 (`148.5 MHz`) readiness (`1ddc25e`):**
+> Fractional-N `hdmi_pll` (`74.27 MHz` boot default, `u_font_ram` 4 M10Ks +
+> `altera_pll_reconfig`, constrained via `{*hdmi_pll*divclk}`) closes all 4 PVT
+> corners with **`92.33 MHz` Slow `100 °C` / `90.68 MHz` Slow `−40 °C`**
+> (`+2.633 / +2.436 ns` intra-clock setup slack, `hdmi_tx_clk_pin` `+3.38 /
+> +5.39 ns`, `6.0 ns` shadow CDC `+1.037 / +1.381 ns`, `TNS = 0.000 ns`) —
+> giving `>16 MHz` margin across 480p60, SVGA, XGA, and 720p60. Timing counters
+> (`12b H × 11b V`), Fractional-N PLL parameters (`148.500 MHz`), ADV7513 VIC
+> 16 I2C config, and `6.0 ns` shadow CDC are already wired for 1080p60; closing
+> `148.5 MHz` STA will require adding 1 pipeline register on the current worst
+> pixel path (`latched_timing_h_p → u_pixel_gen|vid_rgb_r`, `10.50–10.71 ns`).
 
 ---
 
@@ -196,4 +202,4 @@ All CSRs are 64-bit on an 8-byte aligned grid (`build.py` / `pybuild/config/plat
 4. **Stage 3 (reg):** `u_font_ram` Port B read + 8:1 8-bit lane mux returns `font_rdata[7:0]`.
 5. **Stage 4 (reg):** Registers `font_row_s4`, selects pixel bit `font_row_pixel(font_row_s4, glyph_x_s4)`, applies blink/cursor XOR and dynamic `vis_cols`/`vis_rows` border clamping, looks up `pal_rgb`, and muxes adaptive test-pattern/border/blanking into Stage 5 `vid_rgb_r`/`vid_de_r`/`vid_hs_r`/`vid_vs_r` (followed by `FAST_OUTPUT_REGISTER` I/O flops in `ingrid_hdmi_wrapper.sv`).
 
-To customize the **power-on default font**, edit `pybuild/hdmi_font.py` and regenerate via `uv run ingrid build maps` (which updates `build/generated/ingrid_hdmi_font.mif` and `build/generated/ingrid_hdmi_map_pkg.sv`). To load a custom font **at runtime**, write 4,096 bytes directly to `0x0002_4000..0x0002_4FFF` (or `ingrid_hdmi_map_pkg::INGRID_HDMI_FONT_BASE`).
+To customize the **power-on default font**, edit `pybuild/hdmi_font.py` and regenerate the map targets (`ninja -f build/build.ninja build/generated/ingrid_hdmi_font.mif build/generated/ingrid_hdmi_map_pkg.sv`, or `uv run ingrid build firmware`). To load a custom font **at runtime**, write 4,096 bytes directly to `0x0002_4000..0x0002_4FFF` (or `ingrid_hdmi_map_pkg::INGRID_HDMI_FONT_BASE`).

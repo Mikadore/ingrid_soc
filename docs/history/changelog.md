@@ -507,6 +507,36 @@ records**. For current behavior, always consult the living docs under
   *(Simulation and Quartus STA verification; live DE10-Nano silicon run
   remains a separate supervised hardware step.)*
 
+### Phase 20 — 80 MHz Core Fmax Optimization, Variable-Mode HDMI + Loadable M10K Font RAM & Live DE10-Nano Benchmarks (2026-12-31 – 2027-01-01)
+- **3-iteration core Fmax campaign (`50 → 65 → 75 → 80 MHz`, `74792e9 → 4e916fe → 24b4d5c → 1ddc25e`):**
+  Added dedicated fast `addr_sum`, pre-registered `pc_plus_4_r`, opcode-fast
+  `Execute` operand/regfile prep, unified radix-4 `ingrid_alu_core` (`−61.5%`
+  ALMs) and `ingrid_bitmanip_core` (`−25.1%` ALMs), 2-stage pipelined 12-DSP
+  `ingrid_multiplier` (`+1` cycle on `MUL*` only, `91–94 MHz`), flat 4×4
+  `tlb_lookup` mux + direct `pmp_core_g_r` PTW shadow, pre-registered
+  `ingrid_spade_memory_core` with raw 64-bit capture + 2-stage `load_result`
+  mux, un-wrapped `regfile_sync_scalar`, and parallel `decode.spade` legality
+  predicates. Raised `PlatformMapConfig.core_clock_hz` to **`80_000_000` Hz**
+  (UART divisor `43`) and tightened `clk_0 ↔ core_pll` SDC `set_max_delay`
+  bounds to `12.0 ns`.
+- **Integrated variable-mode HDMI + 4 KiB M10K Video Font RAM (`ff758dc`, `1ddc25e`):**
+  Added dual-clock 4 KiB M10K `u_font_ram` (`0x0002_4000..0x0002_4FFF`, 4
+  M10Ks, native 8×16 ASCII/CP437 MIF), programmable `MODE_TIMING_H/V/CONFIG/PRESET`
+  CSRs (`0x0002_0500..0x0002_05FF`), `altera_pll_reconfig` (`0x0002_0600..0x0002_06FF`)
+  attached to Fractional-N `hdmi_pll` (`CAPS = 0x7D0001`), and fixed the
+  Fractional-N `hdmi_pll` SDC wildcard (`{*hdmi_pll*divclk}`).
+- **4-corner Quartus STA, 100% E2E sim & live DE10-Nano silicon results (`1ddc25e`, ASM `0x04B0F110`):**
+  Closed **`80.0 MHz`** across all 4 corners (`81.87 MHz` Slow `100 °C` /
+  `82.22 MHz` Slow `−40 °C`, `TNS = 0.000 ns`, core `−806 ALMs`), closed
+  `hdmi_pll` at `92.33 / 90.68 MHz`, passed `535` pytest + `61/61` (`290/290`)
+  Spade cocotb + `10/10` QSys restart torture + `13/13` Rust↔Verilator
+  `hps-sim` E2E, measured **`79.989641 MHz`** physical core clock on live
+  DE10-Nano silicon, and achieved **`25.6973` S-mode / `25.9539` M-mode
+  official EEMBC CoreMark `v1.02`** (**`1.595×`** vs 50 MHz L1 cache,
+  **`3.784×`** vs 50 MHz uncached, `1`-cycle spread across 1.245B cycles) with
+  `0/60` custom-suite checksum mismatches and `0` L1 cache errors
+  ([40-80mhz-fmax-pll-and-live-board-bench](experiments/40-80mhz-fmax-pll-and-live-board-bench.md)).
+
 ---
 
 ## Legacy Document ID Lookup (`docs/01`–`docs/29`)

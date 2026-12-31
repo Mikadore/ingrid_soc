@@ -2,7 +2,7 @@
 
 **Sources:** `src/avalon_mm.spade`, `src/memory_unit.spade`, `src/main.spade`, `src/common.spade`
 
-`ingrid_spade_memory` adapts the core's internal instruction-fetch and data-access ready/valid (`std::rv::Rv`) channels onto a single 64-bit, byte-addressed **Avalon-MM** master. PMP permission checks happen in the core before these channels accept a fetch/load/store request, so a PMP-denied access never reaches the adapter or drives `avm_read`/`avm_write`. The master signal bundle `AvalonMasterMM<DWIDTH, AWIDTH>` lives in the shared `src/avalon_mm.spade` module; the adapter instantiates it with a 64-bit data width and 32-bit address width. It serializes all bus traffic to one outstanding transaction at a time, steers little-endian byte lanes, extracts and extends sub-word loads, and detects natural-alignment faults locally without emitting a bus command.
+`ingrid_spade_core` instantiates `ingrid_spade_memory_core` (while the standalone `ingrid_spade_memory` / `ingrid_spade_memory_dut` wrapper preserves the original external testbench interface), adapting the core's internal instruction-fetch and data-access ready/valid (`std::rv::Rv`) channels onto a single 64-bit, byte-addressed **Avalon-MM** master. PMP permission checks happen in the core before these channels accept a fetch/load/store request, so a PMP-denied access never reaches the adapter or drives `avm_read`/`avm_write`. For `80+ MHz` Cyclone V timing closure, `ingrid_spade_memory_core` pre-decodes and registers `avm_address`, `avm_byteenable`, `avm_writedata`, `avm_read_r`, and `avm_write_r` into `pending` on acceptance (`Idle → Issue`), captures raw 64-bit `avm.readdata` directly into `saved_data_raw` (zero combinational shift on latency-0 peripheral reads), exposes un-gated `saved_fetch.instruction` for fast `Execute` register-index extraction, and applies a 2-stage byte-lane shift/extension mux (`load_result`) on the `Respond` output side.
 
 ## 0. Shared Avalon-MM Subset and Helpers (`src/avalon_mm.spade`)
 
@@ -196,7 +196,7 @@ avm_writedata  = write_data << shift       // least-significant bytes placed in 
 | `LD` / `SD` | 8 | `(addr & 7) == 0` | `0xFF` | `0` | `LD`: full 64-bit `readdata` |
 | `MemoryOp::None` | 0 | Invalid (`aligned` returns `false`) | `0x00` | None | Local fault, no bus command |
 
-For reads, `load_result` shifts `avm_readdata` right by `offset * 8`, truncates to 8/16/32/64 bits, and applies signed (`sext`) or unsigned (`zext`) extension to 64 bits before latching `saved_data`.
+For reads, `ingrid_spade_memory_core` captures raw 64-bit `avm_readdata` into `saved_data_raw` with zero combinational delay on latency-0 peripherals, and `load_result` applies a balanced 2-stage byte-lane shift (`s4` 0/32-bit + `s10` 0/8/16/24-bit) plus signed (`sext`) or unsigned (`zext`) extension on the `Respond` output path into `regfile_sync_scalar`.
 
 ---
 

@@ -5,8 +5,8 @@
 Integer execution in `ingrid_spade_core` fans out from the registered
 `PreparedExec` operands (`prepared.a`, `prepared.b`, and decoded op selectors)
 into two 0-cycle combinational units evaluated in `Compute` — the **RV64I + `Zicond` ALU**
-(`ingrid_alu`) and the 40-op **RV64 `Zba`/`Zbb`/`Zbs` bit-manipulation unit**
-(`ingrid_bitmanip`) — plus two dedicated **RV64M** sequential units
+(`ingrid_alu_core`, with `ingrid_alu` preserved for standalone `ingrid_spade_alu_dut`) and the 40-op **RV64 `Zba`/`Zbb`/`Zbs` bit-manipulation unit**
+(`ingrid_bitmanip_core`, with `ingrid_bitmanip` preserved for standalone `ingrid_spade_bitmanip_dut`) — plus a dedicated fast address adder (`addr_sum = prepared.a + prepared.b` in `src/main.spade`) and two **RV64M** sequential units
 (`ingrid_multiplier` and `ingrid_divider`) sharing a uniform request/response
 handshake in `MduRequest` / `MduResponse`.
 
@@ -15,16 +15,16 @@ flowchart LR
     PREP["prepared: PreparedExec FFs\na[63:0], b[63:0], rd[4:0]\nalu_op, bitmanip_op, mul_op, div_op"]
 
     subgraph COMB["0-Cycle Combinational Units (Compute)"]
-        ALU["ingrid_alu (src/alu.spade)\n64b ADD/SUB/SLL/SRL/SRA/SLT/logic\n32b *W ops with sext_w"]
-        BM["ingrid_bitmanip (src/bitmanip.spade)\nZba: 1x 64b shift-add + shared L-shifter\nZbb: CLZ/CTZ/CPOP/min/max/rot/ORC.B/REV8\nZbs: 1-bit mask + shared R-shifter"]
+        ALU["ingrid_alu_core (src/alu.spade)\nShared 65b add/sub/cmp + 2x radix-4 shifters\nPre-registered shift ctrl from Execute"]
+        BM["ingrid_bitmanip_core (src/bitmanip.spade)\n4-lvl nibble CLZ/CTZ + 1x radix-4 cyclic rotator\nPre-registered rot_sh + single 65b MIN/MAX"]
     end
 
     subgraph MDU["Sequential RV64M Units (MduRequest -> MduResponse)"]
-        MUL["ingrid_multiplier (src/multiplier.spade)\n64x64->128b unsigned product FF (9 DSPs)\n1-cycle + signed high/MULW mux"]
+        MUL["ingrid_multiplier (src/multiplier.spade)\n2-stage pipelined 4x 32x32 DSPs (12 DSPs)\nStage 1 partial products -> Stage 2 128b sum"]
         DIV["ingrid_divider (src/divider.spade)\nnormalize_operand + div-by-0 fast path\n64-step restoring loop (65b rem)"]
     end
 
-    OUT["ingrid_spade_core Commit\nregfile writeback (rd)\ndata_addr_r (load/store/AMO)\nbranch/jump target"]
+    OUT["ingrid_spade_core Commit\nregfile writeback (rd)\nfast addr_sum -> data_addr_r / target"]
 
     PREP --> ALU
     PREP --> BM
@@ -32,7 +32,7 @@ flowchart LR
     PREP -->|"request_valid (seq_ok)"| DIV
     ALU -->|"alu.result"| OUT
     BM -->|"bitmanip_result"| OUT
-    MUL -->|"response_result (1 cyc)"| OUT
+    MUL -->|"response_result (2 cyc)"| OUT
     DIV -->|"response_result (1 or 65 cyc)"| OUT
 ```
 
@@ -40,17 +40,20 @@ flowchart LR
 
 ## 1. Registered ALU & Bit-Manipulation Boundaries (`src/alu.spade`, `src/bitmanip.spade`)
 
-`ingrid_alu` (`(op: AluOp, a: uint<64>, b: uint<64>) -> AluResult`) and
-`ingrid_bitmanip` (`(op: BitManipOp, a: uint<64>, b: uint<64>) -> uint<64>`)
-are purely combinational units instantiated in parallel on registered
-`prepared.a` and `prepared.b`. Capturing register-file outputs and immediate
-muxes into `prepared` during `Execute` ensures both paths start from
-flip-flops in `Compute` (and holds effective load/store addresses stable across
-`DataRequest` and `DataResponse`). Inside `ingrid_bitmanip`, resource sharing
-keeps Cyclone V ALM overhead compact: all 7 `Zba` address-add instructions
-share one 64-bit shift-and-add adder (`zba_sum`), `SLLI.UW` shares the 64-bit
-left shifter with `ROL`, and `BEXT`/`BEXTI` share the 64-bit right shifter with
-`ROR`/`RORI`.
+`ingrid_alu_core` (standalone wrapper `ingrid_alu`) and `ingrid_bitmanip_core`
+(standalone wrapper `ingrid_bitmanip`) are purely combinational units
+instantiated in parallel on registered `prepared.a`, `prepared.b`, and
+pre-registered shift/rotate controls captured in `Execute` (`alu_shamt`,
+`alu_rshift_is_w`, `alu_rshift_sign`, `bitmanip_rot_sh`). For `80+ MHz` Cyclone
+V closure and compact area, `ingrid_alu_core` shares a single 65-bit
+add/sub/compare carry chain and two radix-4 shifters with folded 32-bit word
+extension (`303.5 ALMs`), while `ingrid_bitmanip_core` uses 4-level parallel
+nibble trees for `CLZ`/`CTZ`, a single 3-stage radix-4 cyclic 64-bit right
+rotator (serving `ROL`/`ROR`/`RORI`/`ROLW`/`RORW`/`RORIW`/`BEXT`/`BEXTI`) plus
+a slim `SLLIUW` shifter, one 65-bit `MIN/MAX` comparator, and a balanced 2-level
+output mux (`671.0 ALMs`). Load/store/atomic effective addresses and branch/jump
+targets bypass `ingrid_alu_core` entirely through a dedicated fast adder
+`addr_sum = trunc(prepared.a + prepared.b)` in `src/main.spade`.
 
 ### `AluOp` Operations
 
@@ -96,29 +99,41 @@ Both `ingrid_multiplier` and `ingrid_divider` expose an identical one-outstandin
 
 ---
 
-## 3. Multiplier (`src/multiplier.spade`)
+## 3. 2-Stage Pipelined Multiplier (`src/multiplier.spade`)
 
-`ingrid_multiplier` implements `MUL`, `MULH`, `MULHU`, `MULHSU`, and `MULW` using a single 64×64 unsigned multiply whose full 128-bit product is registered on request acceptance.
+`ingrid_multiplier` implements `MUL`, `MULH`, `MULHU`, `MULHSU`, and `MULW` as a
+**2-stage pipelined** (`Idle → Sum → Respond`, 2-cycle unit latency) 64×64→128
+multiplier closing `>91 MHz` across all Cyclone V Slow corners (up from the
+`65.08 MHz` 1-cycle DSP ceiling):
 
 ### Datapath and Signed Correction
 
-1. **Acceptance edge (`request_valid && request_ready`):** computes the unsigned 128-bit product `request_a * request_b` (`uint<128>`) and registers `product`, `op`, `a`, `b`, and `valid <= true`. On Cyclone V (`5CSEBA6U23I7`), Quartus infers 9 DSP blocks for this 64×64 multiplier.
-2. **Response cycle (`response_valid = valid && !rst`):** combinationally selects the output from the registered `product`, `a`, `b`, and `op`:
-   - `MUL`: `product[63:0]`
-   - `MULHU`: `product_high = product[127:64]`
-   - `MULH`: two's-complement correction `product_high - (a[63] ? b : 0) - (b[63] ? a : 0)` (mod `2^64`)
-   - `MULHSU`: signed-by-unsigned correction `product_high - (a[63] ? b : 0)` (mod `2^64`)
-   - `MULW`: `sext(product[31:0])` (low 32 bits sign-extended to 64 bits)
-3. **Back-to-back readiness:** `request_ready = !rst && (!valid || response_ready)` allows a standalone consumer to stream back-to-back multiplies while stalling cleanly when `valid && !response_ready`. Inside the sequential core, the unit drains to idle (`valid <= false`) on every `MduResponse` commit.
+1. **Stage 1 (`Idle → Sum`, acceptance edge `request_valid && request_ready`):**
+   Splits `request_a` and `request_b` into 32-bit halves and computes four
+   independent 32×32 → 64-bit unsigned DSP partial products (`p_ll`, `p_lh`,
+   `p_hl`, `p_hh`, inferring **12 DSP blocks** on Cyclone V `5CSEBA6U23I7`) in
+   parallel with the folded signed-high correction `corr = (sign_a ? b : 0) +
+   (sign_b ? a : 0)`, registering `(p_ll, p_lh, p_hl, p_hh, corr, op)` into
+   Stage 1 flip-flops.
+2. **Stage 2 (`Sum → Respond`):** Combines the four partial products into the
+   128-bit product while folding `p_hh - corr` in parallel, selects the
+   operation output (`MUL`: `[63:0]`, `MULH`/`MULHU`/`MULHSU`: corrected
+   `[127:64]`, `MULW`: `sext(low[31:0])`), and registers the final 64-bit
+   `result_r` so `MduResponse → regfile_sync_scalar` launches directly from
+   pure flip-flops (`response_valid = (state == Respond) && !rst`).
+3. **Handshake readiness:** `request_ready = !rst && (state == Idle || (state == Respond && response_ready))`
+   holds `result_r` stable across arbitrary `response_ready == 0` stalls and
+   accepts a new multiply as soon as the current result is consumed.
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Empty : rst = 1 (valid = 0)
-    Empty --> Empty : !request_valid
-    Empty --> Valid : request_valid & request_ready (latch product[127:0], op, a, b)
-    Valid --> Valid : !response_ready (hold response_result stable)
-    Valid --> Valid : response_ready & request_valid (back-to-back pipeline latch)
-    Valid --> Empty : response_ready & !request_valid (valid <= 0)
+    [*] --> Idle : rst = 1
+    Idle --> Idle : !request_valid
+    Idle --> Sum : request_valid & request_ready (register 4x 32x32 partial products + corr)
+    Sum --> Respond : combine 128b sum & select final 64b result_r
+    Respond --> Respond : !response_ready (hold result_r stable)
+    Respond --> Sum : response_ready & request_valid (back-to-back launch)
+    Respond --> Idle : response_ready & !request_valid
 ```
 
 ---
@@ -174,10 +189,11 @@ sequenceDiagram
     participant Mul as ingrid_multiplier
     participant Div as ingrid_divider
 
-    Note over Core,Mul: Multiply (3 execution cycles: Execute -> MduRequest -> MduResponse)
+    Note over Core,Mul: Multiply (4 execution cycles: Execute -> MduRequest -> 2x MduResponse)
     Core->>Mul: [MduRequest] request_valid=1, op, a, b (request_ready=1)
-    Note right of Mul: Latches 128-bit product, valid=1
-    Mul-->>Core: [MduResponse] response_valid=1, response_result (response_ready=1)
+    Note right of Mul: Stage 1 (Sum): latches 4x 32x32 DSP partial products + corr
+    Note right of Mul: Stage 2 (Respond): combines 128b sum into registered 64b result_r
+    Mul-->>Core: [MduResponse cycle 2] response_valid=1, result_r (response_ready=1)
     Note left of Core: Writes rd, pc <= pc+4, -> FetchRequest
 
     Note over Core,Div: Non-zero Divide (67 execution cycles: Execute -> MduRequest -> 65x MduResponse)
@@ -196,7 +212,7 @@ sequenceDiagram
 | Operation | Unit Latency (Acceptance → `response_valid`) | Core Execution Cycles (`Execute` → Commit) | Core States |
 |---|---:|---:|---|
 | ALU (`ADD`, `SUB`, `ADDW`, shifts, logic) | 0 (combinational on `prepared`) | 2 | `Execute`, `Compute` |
-| `MUL`, `MULH`, `MULHU`, `MULHSU`, `MULW` | 1 cycle | 3 | `Execute`, `MduRequest`, `MduResponse` |
+| `MUL`, `MULH`, `MULHU`, `MULHSU`, `MULW` | 2 cycles (`Sum` + `Respond`) | 4 | `Execute`, `MduRequest`, 2× `MduResponse` |
 | `DIV*` / `REM*` with `eff_b == 0` | 1 cycle | 3 | `Execute`, `MduRequest`, `MduResponse` |
 | `DIV*` / `REM*` with `eff_b != 0` | 65 cycles (64 `Calculate` + `Response`) | 67 | `Execute`, `MduRequest`, 65× `MduResponse` |
 

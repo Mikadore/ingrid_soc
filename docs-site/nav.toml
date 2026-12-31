@@ -164,6 +164,7 @@ pages = [
     "history/experiments/34-l1-cache-v0-board-results.md",
     "history/experiments/36-memory-cache-and-50mhz-timing-lessons.md",
     "history/experiments/39-sv39-fmax-optimization.md",
+    "history/experiments/40-80mhz-fmax-pll-and-live-board-bench.md",
 ]
 
 [[sections]]

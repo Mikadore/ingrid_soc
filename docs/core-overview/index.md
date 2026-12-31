@@ -14,7 +14,7 @@ It executes one instruction at a time with no pipeline and no speculation, backe
 Inside the DE10-Nano Platform Designer system (`platform/ghrd/soc_system.qsys`), the SoC is split across two fabric clock domains:
 
 - **50 MHz `clk_0` domain (`FPGA_CLK1_50`):** hosts the HPS lightweight bridge (`hps_0.h2f_lw_axi_master` → `mm_bridge_0`), the bring-up register block (`ingrid_bringup`), the HPS↔core doorbell mailbox (`ingrid_mailbox`), the HPS side (`s1`) of `ingrid_cache_ctrl`, and the 32 KiB dual-port M10K on-chip RAM (`onchip_memory2_0`, configured with `singleClockOperation = true` on `clk_0.clk`).
-- **Core PLL domain (`core_pll.outclk0`, 50 MHz default):** hosts `ingrid_spade_core`, the 16 KiB direct-mapped unified L1 cache (`ingrid_cache_l1_v0`, driving direct 256-bit `avm_ddr` into `hps_0.f2h_sdram0_data` for the 64 MiB DDR3 carveout), the fabric UART (`ingrid_uart`), the core-local interruptor (`ingrid_clint`), and the core side (`s0`) of `ingrid_cache_ctrl`, released by `core_reset_controller` once `clk_0.clk_reset` clears and `core_pll.locked` asserts. The target frequency is configured once via `PlatformMapConfig.core_clock_hz` in `build.py` (which patches `core_pll` during QSys staging, sets CLINT's tick rate, and derives the UART baud divisor); `core_pll` and the CDC boundaries stay in place so the core clock remains easily reconfigurable.
+- **Core PLL domain (`core_pll.outclk0`, 80 MHz default):** hosts `ingrid_spade_core`, the 16 KiB direct-mapped unified L1 cache (`ingrid_cache_l1_v0`, driving direct 256-bit `avm_ddr` into `hps_0.f2h_sdram0_data` for the 64 MiB DDR3 carveout), the fabric UART (`ingrid_uart`), the core-local interruptor (`ingrid_clint`), the SiFive PLIC (`ingrid_plic`), the core side (`s0`) of `ingrid_cache_ctrl`, and the core-domain CSR/Font/Cell ports of `ingrid_hdmi`, released by `core_reset_controller` once `clk_0.clk_reset` clears and `core_pll.locked` asserts. The target frequency is configured once via `PlatformMapConfig.core_clock_hz` in `build.py` (which patches `core_pll` during QSys staging, sets CLINT's tick rate, and derives the UART baud divisor); `core_pll` and the CDC boundaries stay in place so the core clock remains easily reconfigurable.
 
 ```mermaid
 flowchart TB
@@ -94,14 +94,14 @@ The top-level entity `ingrid_spade_core` (`src/main.spade`) connects seven sub-b
 flowchart TD
     PC["pc (64-bit) + instruction (32-bit)"]
     DEC["DecodedInstruction::decode<br/>src/decode.spade"]
-    RF["regfile_sync<br/>src/regfile.spade · 2x 32x64 M10K · async dbg"]
+    RF["regfile_sync_scalar<br/>src/regfile.spade · 2x 32x64 M10K · async dbg"]
     PREP["prepared: PreparedExec<br/>registered in Execute"]
-    ALU["ingrid_alu + ingrid_bitmanip<br/>src/alu.spade · src/bitmanip.spade"]
-    MUL["ingrid_multiplier<br/>src/multiplier.spade · 1-cycle"]
+    ALU["ingrid_alu_core + ingrid_bitmanip_core<br/>src/alu.spade · src/bitmanip.spade"]
+    MUL["ingrid_multiplier<br/>src/multiplier.spade · 2-stage (12 DSPs)"]
     DIV["ingrid_divider<br/>src/divider.spade · 64-step restoring"]
     CSR["ingrid_machine_csr<br/>src/csr.spade · 131 M/S/PMP/Zicntr/Zihpm/envcfg CSRs"]
     MMU["ingrid_spade_mmu<br/>src/mmu.spade · Bare/Sv39 · 16-entry TLB"]
-    MEM["ingrid_spade_memory<br/>src/memory_unit.spade + avalon_mm.spade · Avalon-MM"]
+    MEM["ingrid_spade_memory_core<br/>src/memory_unit.spade + avalon_mm.spade · Avalon-MM"]
     FSM["CoreState FSM<br/>27 states · precise retirement"]
 
     PC --> DEC
@@ -130,10 +130,10 @@ flowchart TD
 
 ### Why `Execute`, `Compute`, `CsrCommit`, and `TrapEntry` Are Split
 
-To meet the 50 MHz Cyclone V timing target cleanly, instruction execution is split across registered stages:
+To meet the 80 MHz Cyclone V timing target cleanly (`81.87 / 82.22 MHz` 4-corner STA), instruction execution is split across registered stages:
 
-1. **`Execute`** decompresses and decodes the fetched 16-bit (`RV64C`/`Zca`+`Zcb`+`Zcmop`) or 32-bit instruction in parallel with the `regfile` read (`rs1`/`rs2` indexed directly from `fetched_r` bits), evaluates branch comparisons, and latches ALU/`Zba`/`Zbb`/`Zbs`/MDU/CSR/`MRET`/`SRET`/CBO operands and control flags into `prepared`. Only illegal encodings, `ECALL`, `EBREAK`, and `WFI` resolve directly in `Execute` (traps latch into `TrapEntry`).
-2. **`Compute`** evaluates the combinational `ingrid_alu`, `ingrid_bitmanip` (`Zba`/`Zbb`/`Zbs`), CSR queries (`csr_check` from registered `prepared`), `MRET`/`SRET`, and S/U `menvcfg`/`senvcfg` gating for `cbo.*`, validates 16-bit-aligned branch/jump targets or sequential `pc + length_bytes` range, and either commits (`ALU`, `BitManip`, `FENCE`, `FENCE.I`, `Branch`, `JAL`/`JALR`, `MRET`/`SRET`), latches `(csr_old_r, csr_wdata_r, csr_wen_r)` into **`CsrCommit`** (so `decode` never drives CSR FFs combinationally), enters `CboCheck` → `CboExecute` (`Zicbom`), or registers `data_addr_r <= alu.result` into `DataRequest` (where range, shared 30-bit PMP, and RAM-only `amo_allowed` checks execute pre-bus with zero combinational ALU→PMP path).
+1. **`Execute`** decompresses and decodes the fetched 16-bit (`RV64C`/`Zca`+`Zcb`+`Zcmop`) or 32-bit instruction in parallel with the M10K `regfile_sync_scalar` read (whose `rf_rs1`/`rf_rs2` addresses are extracted directly from un-gated fetch bits during `FetchResponse` bypassing the full decompressor), evaluates branch comparisons, pre-registers ALU/bitmanip shift controls, and latches operands into `prepared` via fast opcode-only muxes. Only illegal encodings, `ECALL`, `EBREAK`, and `WFI` resolve directly in `Execute` (traps latch into `TrapEntry`).
+2. **`Compute`** evaluates the combinational `ingrid_alu_core`, `ingrid_bitmanip_core` (`Zba`/`Zbb`/`Zbs`), a dedicated fast `addr_sum = prepared.a + prepared.b` adder (for branch/jump targets, `data_addr_r`, and `pmp_core_g_r`), CSR queries (`csr_check` from registered `prepared`), `MRET`/`SRET`, and S/U `menvcfg`/`senvcfg` gating for `cbo.*`, validates 16-bit-aligned branch/jump targets or pre-registered `pc + length_bytes` range, and either commits (`ALU`, `BitManip`, `FENCE`, `FENCE.I`, `Branch`, `JAL`/`JALR`, `MRET`/`SRET`), latches `(csr_old_r, csr_wdata_r, csr_wen_r)` into **`CsrCommit`** (so `decode` never drives CSR FFs combinationally), enters `CboCheck` → `CboExecute` (`Zicbom`), or registers `data_addr_r <= addr_sum` into `DataRequest` (where range, shared 29-bit PMP, and RAM-only `amo_allowed` checks execute pre-bus with zero combinational ALU→PMP path).
 3. **`TrapEntry`** applies registered `(trap_cause_r, trap_tval_r, trap_epc_r)` to `ingrid_machine_csr` in a dedicated 1-cycle state, decoupling PMP/ALU/IRQ detection from CSR delegation and 64-bit `mtvec`/`stvec` vector addition.
 
 ### CoreState FSM Overview
@@ -211,7 +211,7 @@ stateDiagram-v2
 | `FENCE` (non-`PAUSE`), `FENCE.I` (`Zifencei`) | `Execute` → `Compute` | 2 + barrier | Asserts `order_req` (plus `fence_i_req` for L1 invalidation on `FENCE.I`) and waits in `Compute` for `order_ack`. |
 | `Zicbom` (`cbo.{inval,clean,flush}`) | `Execute` → `Compute` → (`CboTranslate` →) `CboCheck` (4 cycles) → `CboExecute` | 6 + maint | 4-cycle 32 B block PMP/RAM scan in `CboCheck`, then waits in `CboExecute` for `cbo_ack`. |
 | `Zicboz` (`cbo.zero`) | `Execute` → `Compute` → (`CboTranslate` →) `CboCheck` (4 cycles) → 4 × (`CboZeroRequest` → `CboZeroResponse`) | 6 + 4 × store | 4-cycle 32 B W-PMP/RAM scan in `CboCheck`, then 4 sequential 64-bit aligned `SD 0` writes (`byteenable = 0xFF`) over Avalon-MM (updates L1 on hit, write-through to DDR3, clears `Zalrsc` reservation, retires once). |
-| `MUL`, `MULH`, `MULHU`, `MULHSU`, `MULW` | `Execute` → `MduRequest` → `MduResponse` | 3 | Registered 64×64→128 multiply (1 cycle in `MduResponse`). |
+| `MUL`, `MULH`, `MULHU`, `MULHSU`, `MULW` | `Execute` → `MduRequest` → 2× `MduResponse` | 4 | 2-stage pipelined 64×64→128 DSP multiply (2 cycles in `MduResponse`; 12 DSP blocks). |
 | `DIV*`/`REM*` (divisor == 0) | `Execute` → `MduRequest` → `MduResponse` | 3 | Fast-path zero-divisor result (1 cycle in `MduResponse`). |
 | `DIV*`/`REM*` (divisor != 0) | `Execute` → `MduRequest` → `MduResponse` | 67 | 64 restoring cycles + 1 `Response` cycle in `ingrid_divider`. |
 | `Load` / `Store` | `Execute` → `Compute` → `DataRequest` → `DataResponse` | 5 + bus | `Execute` (1) + `Compute` (1) + 3-cycle data phase on a latency-0 slave or local misalignment (`bus` = extra `waitrequest`/`WaitRead` cycles); out-of-range/PMP traps via `TrapEntry` from `DataRequest`. |
@@ -220,7 +220,7 @@ stateDiagram-v2
 
 ## 3. Avalon-MM Single-Master Protocol and Signaling
 
-A single 64-bit, byte-addressed Avalon-MM master (`avm_*`) serves both instruction fetches and data accesses through `ingrid_spade_memory` (`src/memory_unit.spade`). Its signal bundle `AvalonMasterMM<DWIDTH, AWIDTH>` and helpers live in the shared `src/avalon_mm.spade` module alongside the reversed `AvalonSlaveMM` view used by UART and CLINT.
+A single 64-bit, byte-addressed Avalon-MM master (`avm_*`) serves both instruction fetches and data accesses through `ingrid_spade_memory_core` (`src/memory_unit.spade`, alongside the preserved standalone `ingrid_spade_memory` / `ingrid_spade_memory_dut` test wrapper). Its signal bundle `AvalonMasterMM<DWIDTH, AWIDTH>` and helpers live in the shared `src/avalon_mm.spade` module alongside the reversed `AvalonSlaveMM` view used by UART and CLINT.
 
 - **One command at a time, `waitrequestAllowance = 0`:** a command transfers on the rising clock edge where its command signal is asserted, `avm_waitrequest` is low, and reset is deasserted (shared reset-gated acceptance predicates). While `avm_waitrequest` is high, the adapter holds `avm_address`, `avm_read`/`avm_write`, `avm_writedata`, and `avm_byteenable` stable.
 - **Word-aligned address + byte-lane steering:** `avm_address` is always `address & 0xFFFF_FFF8` (8-byte aligned). The low three address bits `address[2:0]` shift `avm_byteenable` and `avm_writedata` to the target little-endian lanes (RV64C `IALIGN=16` instruction fetches enable `0x0F`/`0x3C`/`0xF0` for 4-byte reads at offsets `0`/`2`/`4` and `0xC0` for the 2-byte Beat-1 read at offset `6`).
@@ -346,7 +346,7 @@ All base addresses, spans, and register offsets are declared once in `build.py` 
 |---|---|---|
 | [Control Unit and Top-Level FSM](./control-and-fsm.md) | `src/main.spade`, `src/common.spade` | Port list, 27-state FSM, `PreparedExec`, precise retirement, reset, `WFI`, `Zifencei`, `Zicbom`, `Zicboz`, Sv39 states, `DataMisalignPmp`, legacy ports |
 | [Decoder and Register File](./decode-and-regfile.md) | `src/decode.spade`, `src/decompress.spade`, `src/regfile.spade` | RV64IMACSU+Zba/Zbb/Zbs+Zcb+Zifencei+Zicbom+Zicbop+Zicboz+Zicond+Zihintntl+Zihintpause+Zimop+Zcmop+Zicsr ISA matrix, immediates, illegal detection, 2-bank M10K `regfile_sync` |
-| [ALU and RV64M Multiply/Divide](./alu-and-rv64m.md) | `src/alu.spade`, `src/multiplier.spade`, `src/divider.spade` | Registered ALU boundary, 1-cycle multiplier, 64-step restoring divider, corner cases |
+| [ALU and RV64M Multiply/Divide](./alu-and-rv64m.md) | `src/alu.spade`, `src/multiplier.spade`, `src/divider.spade` | Registered ALU boundary (`ingrid_alu_core` + `ingrid_bitmanip_core`), 2-stage pipelined multiplier, 64-step restoring divider, corner cases |
 | [Machine/Supervisor/User CSRs, Traps & HPM](./csr-and-traps.md) | `src/csr.spade`, `src/pmp.spade`, `src/main.spade` | 131 CSRs (44 M/S/PMP/`Zicntr`/envcfg + 87 hardwired-zero `Zihpm`), WARL masks, exception priority, `MRET`/`SRET`, future live-HPM roadmap |
 | [Avalon-MM Memory Unit](./avalon-memory-unit.md) | `src/avalon_mm.spade`, `src/memory_unit.spade` | Shared bundle subset/helpers, single-master arbitration, byte-enable/lane steering, load extension, fault split |
 | [Sv39 Memory Management Unit](./mmu-sv39.md) | `src/mmu.spade`, `sim/test/test_spade_mmu.py`, `sim/test/test_ingrid_spade_sv39.py` | Integrated Bare/Sv39 PTW, Svade A/D policy, 16-entry unified FF TLB, `SFENCE.VMA` contract |

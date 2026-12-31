@@ -28,7 +28,7 @@ flowchart LR
     end
 
     subgraph IRQBLK["Status, Sticky Errors & Interrupt"]
-        BAUD["baud_divisor[15:0]\n(27 @ 50 MHz -> ~115,741 baud;\n0 clamped to 1)"]
+        BAUD["baud_divisor[15:0]\n(43 @ 80 MHz -> ~116,279 baud;\n0 clamped to 1)"]
         ERR["Sticky Errors\nrx_overrun, frame_error\n(new event beats W1C IRQ_CLEAR)"]
         IRQ["irq_enable[2:0] & irq_pending[2:0]\n(rx_ready, rx_overrun, frame_error)\n-> irq_uart = !rst && |(en & pend)"]
     end
@@ -51,7 +51,7 @@ flowchart LR
 ```
 
 The UART is an Avalon-MM slave on the `core_pll.outclk0` core clock/reset
-(50 MHz default, configured via `PlatformMapConfig.core_clock_hz` in `build.py`)
+(80 MHz default, configured via `PlatformMapConfig.core_clock_hz` in `build.py`)
 with 64-bit data and 8 byte enables, byte-addressed on an 8-byte-aligned grid. All
 registers use byte lane 0; wider accesses complete normally, other lanes
 read zero, and writes with lane 0 disabled are ignored.
@@ -86,8 +86,8 @@ registers and no software baud divisor. The `ingrid_uart` Spade entity takes a
 which `ingrid_uart_wrapper` binds directly to
 `ingrid_uart_map_pkg::INGRID_UART_BAUD_DIVISOR` generated from
 `PlatformMapConfig.core_clock_hz` and `uart_target_baud` (115200 nominal). At
-the default 50 MHz core clock, the derived divisor is `27` (432 clocks per bit,
-50,000,000 / 432 ≈ 115,741 baud, +0.47% error).
+the default 80 MHz core clock, the derived divisor is `43` (688 clocks per bit,
+80,000,000 / 688 ≈ 116,279 baud, +0.94% error; previously `27` at 50 MHz).
 
 ### Avalon-MM handshake
 
@@ -130,7 +130,7 @@ The single source of truth is `build.py`'s `PlatformMapConfig`:
 - `platform/ghrd/ip/ingrid_uart/` provides the QSys component
   (`ingrid_uart_hw.tcl` + `ingrid_uart_wrapper.sv`) around the Swim-generated
   `ingrid_uart` entity supplied by `build/spade.quartus.sv`.
-  - `clk`/`reset`: `core_pll.outclk0` (50 MHz default, staged from `build.py`) and
+  - `clk`/`reset`: `core_pll.outclk0` (80 MHz default, staged from `build.py`) and
     `core_reset_controller.reset_out`.
   - `s0`: 64-bit byte-addressed Avalon slave with an 8-bit local byte
     address (256-byte span, `explicitAddressSpan 256`), read latency 0,

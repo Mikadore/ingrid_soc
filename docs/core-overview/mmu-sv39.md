@@ -5,9 +5,10 @@
 This page documents Ingrid's **Bare + Sv39 Memory Management Unit**
 (`ingrid_spade_mmu` in `src/mmu.spade`), covering its architectural translation
 contract, exact fault precedence, permission and privilege matrix, entity
-interface, 50 MHz Cyclone V microarchitecture (including the 16-entry unified
-FF TLB and 1-cycle `SFENCE.VMA`), standalone + integrated verification suites,
-and core-integration architecture.
+interface, 80 MHz Cyclone V microarchitecture (including the 16-entry unified
+FF TLB with flat 4×4 lookup mux, direct `pmp_core_g_r` PTW shadow, and 1-cycle
+`SFENCE.VMA`), standalone + integrated verification suites, and core-integration
+architecture.
 
 > [!NOTE]
 > **Integrated & Silicon-Verified (`master`):**
@@ -17,11 +18,13 @@ and core-integration architecture.
 >   faults (`12`/`13`/`15`), shared 30-bit PMP checking for PTW PTE loads and
 >   final PAs, and 2-beat RV64C cross-page fetch straddles.
 > - **Verified across all levels:** Passes standalone `test_spade_mmu` (`12/12`),
->   integrated core `test_ingrid_spade_sv39` (`6/6`), end-to-end OpenSBI v1.6 →
->   live Sv39 Zig kernel Verilator `hps-sim`, 4-corner 50 MHz Quartus STA
->   (`TNS = 0.000 ns`, `720.8 ALMs` inside `ingrid_spade_core`), and live
->   **DE10-Nano silicon** (`satp = 0x8000000000080040`, see
->   [Bring-Up Log 37](../history/bringup-log/37-sv39-plic-opensbi-board-bringup.md)).
+>   integrated core `test_ingrid_spade_sv39` (`7/7`), end-to-end OpenSBI v1.6 →
+>   live Sv39 Zig kernel Verilator `hps-sim`, 4-corner 80 MHz Quartus STA
+>   (`TNS = 0.000 ns`, `85.3 / 88.0 MHz` MMU implied Fmax, `739.7 ALMs` inside
+>   `ingrid_spade_core`), and live **DE10-Nano silicon**
+>   (`satp = 0x8000000000080040`, see
+>   [Bring-Up Log 37](../history/bringup-log/37-sv39-plic-opensbi-board-bringup.md)
+>   and [Experiment 40](../history/experiments/40-80mhz-fmax-pll-and-live-board-bench.md)).
 >
 > For physical memory attributes, L1 cache coherence, and the pre-bus fault
 > pipeline, see [Memory Model & Coherence](../architecture/memory-model-and-coherence.md).
@@ -33,7 +36,7 @@ and core-integration architecture.
 `ingrid_spade_mmu` implements the RISC-V Privileged **Bare** and **Sv39**
 virtual-memory modes behind a single request/response + PTW + shared-PMP
 interface tailored for Ingrid's 32-bit physical address space (`ADDR_WIDTH = 32`)
-and 50 MHz Cyclone V timing budget.
+and 80 MHz Cyclone V timing budget.
 
 ### Supported Modes, Page Sizes, and Policy Summary
 
@@ -185,13 +188,13 @@ Each 64-bit Sv39 PTE is decoded by `decode_pte` (`RSW = pte[9:8]` ignored):
 |---|---|---|---|
 | `MmuAccess` | `pub enum` | `Fetch`, `Load`, `Store` | `req_access: uint<2>`: `0` = `Fetch`, `1` = `Load`, `2` (or `3`) = `Store` |
 | `MmuFault` | `pub enum` | `None`, `PageFault`, `AccessFault` | `rsp_fault: inv uint<2>`: `0` = `None`, `1` = `PageFault`, `2` = `AccessFault` |
-| `MmuResult` | `pub struct` | 13 output signals driven by `ingrid_spade_mmu` (table below, including ungated `ptw_addr_raw` for Experiment 39 PMP pre-registration) | Expanded 1:1 to `inv` ports on `ingrid_spade_mmu_dut` (`#[no_mangle(all)]`; `ptw_addr_raw` internal to core) |
+| `MmuResult` | `pub struct` | 15 output signals driven by `ingrid_spade_mmu` (table below, including ungated `ptw_addr_raw` and 1-cycle-earlier `ptw_addr_update_en`/`ptw_addr_next` for direct `pmp_core_g_r` shadowing) | Expanded 1:1 to `inv` ports on `ingrid_spade_mmu_dut` (`#[no_mangle(all)]`; `ptw_addr_raw` / `ptw_addr_update_en` / `ptw_addr_next` internal to core) |
 
 ### `ingrid_spade_mmu` Input Ports
 
 | Group | Port | Spade Type | Width | Description |
 |---|---|---|---:|---|
-| **Clock / Reset** | `clk` | `clock` | 1 | Core clock (`core_pll.outclk0`, 50 MHz target). |
+| **Clock / Reset** | `clk` | `clock` | 1 | Core clock (`core_pll.outclk0`, 80 MHz default). |
 | **Clock / Reset** | `rst` | `bool` | 1 | Synchronous active-high reset; returns FSM to `Idle`, clears active outputs, invalidates all 16 TLB entries. |
 | **CSR Controls** | `satp` | `uint<64>` | 64 | Supervisor address translation and protection (`MODE = [63:60]`, `ASID = [59:44]` ignored, `PPN = [43:0]`). |
 | **CSR Controls** | `priv` | `uint<2>` | 2 | Current privilege level (`0` = U, `1` = S, `3` = M). |
@@ -225,7 +228,8 @@ Each 64-bit Sv39 PTE is decoded by `decode_pte` (`RSW = pte[9:8]` ignored):
 | **SFENCE.VMA** | `sfence_ready` | `bool` | 1 | `!rst && is_idle`. Strictly takes priority over `req_valid` when both assert in `Idle`. |
 | **Shared PMP** | `ptw_pmp_valid` | `bool` | 1 | `!rst && is_ptw_pmp`. Active for 1 cycle before every PTW bus read. |
 | **Shared PMP** | `ptw_pmp_addr` | `uint<32>` | 32 | Driven directly from registered `ptw_addr_r` during `PtwPmpCheck` (`0` otherwise); always 8-byte aligned (`[2:0] == 0`). |
-| **Shared PMP** | `ptw_addr_raw` | `uint<32>` | 32 | Ungated `ptw_addr_r` FF output allowing `ingrid_spade_core` to mux PTW addresses into `pmp_access_allowed_pa32` behind a single 1-LUT `in_mmu_translate_r` mux. |
+| **Shared PMP** | `ptw_addr_raw` | `uint<32>` | 32 | Ungated `ptw_addr_r` FF output (retained for observability / compatibility). |
+| **Shared PMP** | `ptw_addr_update_en`, `ptw_addr_next` | `bool`, `uint<32>` | 1, 32 | 1-cycle-earlier PTW address update strobe (`req_accept \|\| ptw_descend`) and next 32-bit PTE address so `ingrid_spade_core` shadows `ptw_addr_r` directly into `pmp_core_g_r` with zero combinational mux ahead of `pmp_access_allowed_pa32`. |
 | **PTW Memory** | `ptw_req_valid` | `bool` | 1 | `!rst && is_ptw_issue`. Driven solely from FF state; never asserted if `ptw_pmp_ok == 0`. |
 | **PTW Memory** | `ptw_req_addr` | `uint<32>` | 32 | Driven directly from registered `ptw_addr_r` during `PtwIssueReq` (`0` otherwise); always 8-byte aligned and held bit-stable across arbitrary `ptw_req_ready == 0` stalls. |
 | **PTW Memory** | `ptw_rsp_ready` | `bool` | 1 | `!rst && (is_ptw_issue || is_ptw_wait)`. Accepts latency-0 (`PtwIssueReq && ptw_req_ready && ptw_rsp_valid`) and latency ≥ 1 (`PtwWaitRsp && ptw_rsp_valid`) responses. |
@@ -241,7 +245,7 @@ Each 64-bit Sv39 PTE is decoded by `decode_pte` (`RSW = pte[9:8]` ignored):
 
 ---
 
-## 3. Microarchitecture & 50 MHz Cyclone V Timing Boundaries
+## 3. Microarchitecture & 80 MHz Cyclone V Timing Boundaries
 
 ### FSM State Diagram (`MmuState`)
 
@@ -278,10 +282,10 @@ stateDiagram-v2
 
 ### Per-State Timing & Activity Table
 
-| State | Active Outputs | Operations Performed | Timing-Boundary Role (50 MHz Cyclone V) |
+| State | Active Outputs | Operations Performed | Timing-Boundary Role (80 MHz Cyclone V) |
 |---|---|---|---|
 | `Idle` | `sfence_ready = !rst`, `req_ready = !rst && !sfence_valid`, `busy = 0` | Accepts `SFENCE.VMA` (1-cycle parallel TLB clear) or latches request context (`req_va39_r`, CSR flags, `rsp_eff_is_m_r`, L2 `ptw_addr_r`, `walk_level_r = 2`, `walk_g_r = false`). Evaluates Bare bypass and `is_canonical_sv39`. | Keeps TLB lookup and PTW isolated from core-side muxes and changing CSR/address wires. |
-| `TlbLookup` | `busy = 1` | Runs 4-level balanced binary reduction tree (`tlb_lookup`) on registered `req_vpn_r`, dynamically checks `check_leaf_perms` on hit, or checks `req_satp_ppn_hi_nonzero_r` on miss. | Pure FF-to-FF TLB lookup + PA assembly; never shares a cycle with PMP or bus arbitration. |
+| `TlbLookup` | `busy = 1` | Runs flat 4×4 group lookup (`tlb_lookup` via `tlb_group4`) over 27-bit `TlbLookupPayload` on registered `req_vpn_r`, dynamically checks `check_leaf_perms` on hit, or checks `req_satp_ppn_hi_nonzero_r` on miss. | Pure FF-to-FF TLB lookup + decoupled `rsp_paddr_r` PA assembly (`87.6 / 88.5 MHz` STA); never shares a cycle with PMP or bus arbitration. |
 | `PtwPmpCheck` | `ptw_pmp_valid = 1`, `ptw_pmp_addr = ptw_addr_r`, `busy = 1` | Queries shared 30-bit PMP checker on registered `ptw_addr_r`. | Separates PMP combinational tree from `ptw_addr_r` computation and from `avm` bus request emission. |
 | `PtwIssueReq` | `ptw_req_valid = 1`, `ptw_req_addr = ptw_addr_r`, `ptw_rsp_ready = 1`, `busy = 1` | Drives FF-backed 64-bit PTW read until `ptw_req_ready`; latches `pte_r <= ptw_rsp_rdata` on latency-0 response. | Zero combinational path into `ptw_req_*`; cuts memory-read data into `pte_r` before PTE decode. |
 | `PtwWaitRsp` | `ptw_rsp_ready = 1`, `busy = 1` | Waits for delayed `ptw_rsp_valid`; latches `pte_r <= ptw_rsp_rdata` (or faults to `Respond`). | Isolates external DDR/BRAM read-data return from PTE validation and PA assembly. |
@@ -305,11 +309,12 @@ that synchronous reset and all four `SFENCE.VMA` modes complete in **1 cycle**:
 
 Key TLB microarchitectural properties:
 
-- **4-level balanced binary lookup tree (`tlb_lookup`):** computes 16 parallel
-  match signals (`entries[i].valid && tlb_entry_matches_vpn(entries[i], vpn)`),
-  then reduces 16 → 8 → 4 → 2 → 1 through four balanced levels of `tlb_merge`
-  (lower slot index wins on any hypothetical overlap), avoiding a 16-deep serial
-  priority chain for 50 MHz Cyclone V timing closure.
+- **Flat 4×4 group priority lookup tree (`tlb_lookup` / `tlb_group4`):** computes
+  16 parallel match signals (`entries[i].valid && tlb_entry_matches_vpn(entries[i], vpn)`),
+  then reduces 16 → 4 → 1 across a compact 27-bit `TlbLookupPayload`
+  (`ppn20`, `level`, `r`, `w`, `x`, `u`, `d`, omitting `valid`/`vpn`/`g`) with
+  `rsp_paddr_r` decoupled from `ptw_pmp_ok` (lower slot index wins on any
+  hypothetical overlap), achieving `>85 MHz` Cyclone V timing closure.
 - **Dynamic permission / CSR / Svade-`D` recheck on hit:** on a TLB hit in
   `TlbLookup`, `check_leaf_perms` re-evaluates `r`, `w`, `x`, `u`, `a = true`,
   `d` against the *current* request's `req_access_r`, `req_eff_is_u_r`,
@@ -362,7 +367,7 @@ sequenceDiagram
 
     Note over Core,Mem: 2. Subsequent TLB Hit (Different Offset in Same Page, Zero PTW Reads)
     Core->>MMU: req_valid=1, req_vaddr=VA_same_page, req_access=Load
-    Note right of MMU: Idle -> TlbLookup (4-level tree hit + dynamic check_leaf_perms)
+    Note right of MMU: Idle -> TlbLookup (flat 4x4 group hit + dynamic check_leaf_perms)
     MMU-->>Core: rsp_valid=1, rsp_paddr=PA32_2, rsp_fault=None (0 PMP / 0 Mem ops)
     Core->>MMU: rsp_ready=1 (Respond -> Idle)
 
@@ -423,8 +428,9 @@ stalls, and **zero bus reads to PMP-denied addresses**:
 
 `ingrid_spade_mmu` is wired into `ingrid_spade_core` with all of the following
 coordinated components verified in Verilator cocotb (`test_ingrid_spade_sv39`),
-Quartus 4-corner 50 MHz STA, and live DE10-Nano hardware
-([Bring-Up Log 37](../history/bringup-log/37-sv39-plic-opensbi-board-bringup.md)):
+Quartus 4-corner 80 MHz STA, and live DE10-Nano hardware
+([Bring-Up Log 37](../history/bringup-log/37-sv39-plic-opensbi-board-bringup.md),
+[Experiment 40](../history/experiments/40-80mhz-fmax-pll-and-live-board-bench.md)):
 
 1. **CSR & decode updates (`src/csr.spade`, `src/decode.spade`):**
    - Make `satp` (`0x180`) writable with WARL `MODE ∈ {Bare (0), Sv39 (8)}`,
@@ -439,10 +445,12 @@ Quartus 4-corner 50 MHz STA, and live DE10-Nano hardware
      Fault (cause 12)**, **Load Page Fault (cause 13)**, and **Store/AMO Page
      Fault (cause 15)**.
 2. **Core FSM, shared PMP, and Avalon PTW arbitration (`src/main.spade`):**
-   - Mux the single shared precomputed 29-bit PMP checker (`pmp_access_allowed_pa32`)
-     behind a 1-LUT `in_mmu_translate_r` mux against `mmu.ptw_addr_raw` to serve
-     PTW PTE loads as an 8-byte non-M `Load` while the MMU is active, then apply
-     the final-PA PMP check using `rsp_paddr` and `rsp_eff_is_m_mode`.
+   - Drive the single shared precomputed 29-bit PMP checker
+     (`pmp_access_allowed_pa32`) directly from `pmp_core_g_r`, which shadows
+     `mmu.ptw_addr_next[31:2]` whenever `mmu.ptw_addr_update_en` asserts
+     (eliminating the combinational `in_mmu_translate_r` mux ahead of PMP) to
+     serve PTW PTE loads as an 8-byte non-M `Load` while the MMU is active, then
+     apply the final-PA PMP check using `rsp_paddr` and `rsp_eff_is_m_mode`.
    - Route `ptw_req_*` / `ptw_rsp_*` through `ingrid_spade_memory` (64-bit
      physical reads), preserving non-speculative ordering and avoiding
      combinational loops into `avm_*`.
@@ -461,10 +469,14 @@ Quartus 4-corner 50 MHz STA, and live DE10-Nano hardware
 3. **End-to-end verification (completed):**
    - Verified via Verilator cocotb (`sim/test/test_ingrid_spade_sv39.py`,
      `test_spade_mmu.py`, and QEMU differential tests), Verilator ↔ Rust
-     `hps-sim` E2E (`OpenSBI v1.6 -> Sv39 Zig kernel`), 4-corner 50 MHz Cyclone
-     V STA (`>60 MHz` Slow corners in Experiment 39), and live DE10-Nano silicon
-     bring-up running OpenSBI v1.6 → Sv39 Zig kernel (Bring-Up Log 37) and
-     Buildroot Linux 6.12 LTS to interactive BusyBox `/bin/sh` (Bring-Up Log 38).
+     `hps-sim` E2E (`OpenSBI v1.6 -> Sv39 Zig kernel`), 4-corner 80 MHz Cyclone
+     V STA (`81.87 / 82.22 MHz` top-level, `85.3 / 88.0 MHz` MMU in
+     [Experiment 40](../history/experiments/40-80mhz-fmax-pll-and-live-board-bench.md)),
+     and live DE10-Nano silicon bring-up running OpenSBI v1.6 → Sv39 Zig kernel
+     at 50 MHz ([Bring-Up Log 37](../history/bringup-log/37-sv39-plic-opensbi-board-bringup.md))
+     and 80 MHz ([Experiment 40](../history/experiments/40-80mhz-fmax-pll-and-live-board-bench.md))
+     and Buildroot Linux 6.12 LTS to interactive BusyBox `/bin/sh`
+     ([Bring-Up Log 38](../history/bringup-log/38-buildroot-linux-rv64-board-bringup.md)).
 
 ---
 
