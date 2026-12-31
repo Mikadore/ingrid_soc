@@ -244,6 +244,7 @@ entity ingrid_spade_core(
     decl next_res_is_d;
     decl next_amo_old;
     decl next_atomic_order_ready;
+    decl next_sc_failed;
     decl next_cbo_chunk;
     decl next_cbo_eff_op;
     decl next_trap_cause;
@@ -297,6 +298,10 @@ entity ingrid_spade_core(
     reg(clk) res_is_d_r: bool reset(rst: false) = next_res_is_d;
     reg(clk) amo_old_r: uint<64> reset(rst: 0u64) = next_amo_old;
     reg(clk) atomic_order_ready: bool reset(rst: false) = next_atomic_order_ready;
+    // Registered SC-failure flag latched in DataRequest and committed in
+    // AtomicOrderAfter on order_ack, decoupling shared_pmp_ok from regfile
+    // writeback, pc, and minstret (0 extra cycles).
+    reg(clk) sc_failed_r: bool reset(rst: false) = next_sc_failed;
     // Zicbom 32-byte block PMP scan counter (4 x 8-byte chunks = 8 x 4-byte
     // PMP granules) and resolved effective op (1=Inval, 2=Clean, 3=Flush).
     reg(clk) cbo_chunk_r: uint<2> reset(rst: 0u2) = next_cbo_chunk;
@@ -555,7 +560,7 @@ entity ingrid_spade_core(
 
     let data_addr32: uint<32> = trunc(data_addr_r);
     let res_match = res_valid_r && (res_addr_r == data_addr32) && (res_is_d_r == prepared.atomic_is_d);
-    let sc_fail_commit = requesting_data && !rst && !data_request_trap && atomic_order_ready
+    let sc_fail_enter = requesting_data && !rst && !data_request_trap && atomic_order_ready
         && prepared.is_sc && !res_match;
 
     // --- Memory Adapter Requests & Responses ---
@@ -581,7 +586,7 @@ entity ingrid_spade_core(
     } else {
         prepared.memory_op
     };
-    let data_req_valid = (requesting_data && !rst && !data_request_trap && !sc_fail_commit
+    let data_req_valid = (requesting_data && !rst && !data_request_trap && !sc_fail_enter
         && (!prepared.is_atomic || atomic_order_ready))
         || (requesting_amo_write && !rst);
     let data_req_wdata = if requesting_amo_write { amo_write_value } else { prepared.write_data };
@@ -826,6 +831,7 @@ entity ingrid_spade_core(
     let load_commit = awaiting_data && !rst && data_done && !data_fault && prepared.is_load;
     let lr_commit = awaiting_data && !rst && data_done && !data_fault && prepared.is_lr;
     let sc_success_commit = awaiting_data && !rst && data_done && !data_fault && prepared.is_sc;
+    let sc_fail_commit = atomic_order_after && !rst && order_ack && sc_failed_r;
     let store_commit = awaiting_data && !rst && data_done && !data_fault && prepared.is_store;
     let amo_commit = awaiting_amo_write && !rst && data_done && !data_fault;
     let cbo_commit = executing_cbo && !rst && cbo_ack;
@@ -950,6 +956,13 @@ entity ingrid_spade_core(
     } else {
         atomic_order_ready
     };
+    let next_sc_failed = if requesting_data {
+        prepared.is_sc && !res_match
+    } else if fetching {
+        false
+    } else {
+        sc_failed_r
+    };
 
     let next_trap_cause = if enter_trap { pending_trap_cause } else { trap_cause_r };
     let next_trap_tval = if enter_trap { pending_trap_tval } else { trap_tval_r };
@@ -1028,7 +1041,7 @@ entity ingrid_spade_core(
         CoreState::TrapEntry => CoreState::FetchRequest,
         CoreState::DataRequest => if data_request_trap { CoreState::TrapEntry }
             else if prepared.is_atomic && !atomic_order_ready { CoreState::AtomicOrderBefore }
-            else if sc_fail_commit { CoreState::AtomicOrderAfter }
+            else if sc_fail_enter { CoreState::AtomicOrderAfter }
             else if data_ready {
                 if prepared.is_amo { CoreState::AmoReadResponse } else { CoreState::DataResponse }
             } else {
