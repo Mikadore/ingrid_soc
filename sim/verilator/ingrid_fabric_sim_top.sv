@@ -126,7 +126,10 @@ module ingrid_fabric_sim_top (
 
     logic [2:0]  mbox_irq_sync_pipe;
     wire         mbox_irq_sync       = mbox_irq_sync_pipe[2];
-    wire  [1:0]  irq_external_vector = {uart_irq, mbox_irq_sync};
+    wire  [3:0]  plic_irq_sources    = {2'b00, uart_irq, mbox_irq_sync};
+    logic        plic_irq_m_external;
+    logic        plic_irq_s_external;
+    logic        plic_soft_rst;
 
     always_ff @(posedge clk_core) begin
         if (base_reset) begin
@@ -148,19 +151,21 @@ module ingrid_fabric_sim_top (
     logic [63:0] avm_readdata;
     logic        avm_readdatavalid;
 
-    // Low-bus address map decode (32 KiB BRAM + 4 core MMIO blocks):
+    // Low-bus address map decode (32 KiB BRAM + 5 core MMIO blocks):
     //   0x0000_0000 .. 0x0000_7FFF : BRAM s2              (clk_hps via bridge)
     //   0x0002_0000 .. 0x0002_00FF : ingrid_mailbox.s0    (clk_hps via bridge)
     //   0x0002_0100 .. 0x0002_01FF : ingrid_uart          (clk_core direct)
     //   0x0002_0200 .. 0x0002_02FF : ingrid_clint         (clk_core direct)
     //   0x0002_0300 .. 0x0002_03FF : ingrid_cache_ctrl.s0 (clk_core direct)
+    //   0x0C00_0000 .. 0x0C3F_FFFF : ingrid_plic.s0       (clk_core direct)
     wire sel_bram       = (avm_address[31:15] == 17'd0);
     wire sel_mbox       = (avm_address[31:8]  == 24'h0002_00);
     wire sel_uart       = (avm_address[31:8]  == 24'h0002_01);
     wire sel_clint      = (avm_address[31:8]  == 24'h0002_02);
     wire sel_cache_ctrl = (avm_address[31:8]  == 24'h0002_03);
+    wire sel_plic       = (avm_address[31:22] == 10'h030);
     wire sel_hps_domain = sel_bram || sel_mbox;
-    wire sel_unmapped   = !(sel_bram || sel_mbox || sel_uart || sel_clint || sel_cache_ctrl);
+    wire sel_unmapped   = !(sel_bram || sel_mbox || sel_uart || sel_clint || sel_cache_ctrl || sel_plic);
 
     // ------------------------------------------------------------------
     // 2-clock Avalon-MM toggle-handshake bridge (`clk_core` <-> `clk_hps`)
@@ -342,6 +347,15 @@ module ingrid_fabric_sim_top (
     logic        cache_s0_waitrequest;
     logic        cache_s0_readdatavalid;
 
+    wire [21:0]  plic_s_address      = avm_address[21:0];
+    wire         plic_s_read         = !base_reset && !bridge_busy && sel_plic && avm_read;
+    wire         plic_s_write        = !base_reset && !bridge_busy && sel_plic && avm_write;
+    wire [63:0]  plic_s_writedata    = avm_writedata;
+    wire [7:0]   plic_s_byteenable   = avm_byteenable;
+    logic [63:0] plic_s_readdata;
+    logic        plic_s_waitrequest;
+    logic        plic_s_readdatavalid;
+
     // ------------------------------------------------------------------
     // Core low-bus Avalon-MM waitrequest & response mux.
     // Read responses are muxed strictly by slave `*_rdv` signals.
@@ -350,9 +364,10 @@ module ingrid_fabric_sim_top (
     wire uart_rdv       = !base_reset && uart_s_readdatavalid;
     wire clint_rdv      = !base_reset && clint_s_readdatavalid;
     wire cache_rdv      = !base_reset && cache_s0_readdatavalid;
+    wire plic_rdv       = !base_reset && plic_s_readdatavalid;
     wire unmapped_rdv   = !base_reset && !bridge_busy && sel_unmapped && avm_read;
 
-    assign avm_readdatavalid = hps_bridge_rdv || uart_rdv || clint_rdv || cache_rdv || unmapped_rdv;
+    assign avm_readdatavalid = hps_bridge_rdv || uart_rdv || clint_rdv || cache_rdv || plic_rdv || unmapped_rdv;
 
     always_comb begin
         if (hps_bridge_rdv) begin
@@ -363,6 +378,8 @@ module ingrid_fabric_sim_top (
             avm_readdata = clint_s_readdata;
         end else if (cache_rdv) begin
             avm_readdata = cache_s0_readdata;
+        end else if (plic_rdv) begin
+            avm_readdata = plic_s_readdata;
         end else begin
             avm_readdata = 64'd0;
         end
@@ -381,6 +398,8 @@ module ingrid_fabric_sim_top (
             avm_waitrequest = clint_s_waitrequest;
         end else if (sel_cache_ctrl) begin
             avm_waitrequest = cache_s0_waitrequest;
+        end else if (sel_plic) begin
+            avm_waitrequest = plic_s_waitrequest;
         end else begin
             avm_waitrequest = 1'b0;
         end
@@ -395,7 +414,8 @@ module ingrid_fabric_sim_top (
         .core_release          (core_release),
         .restart_req           (restart_req),
         .reset_phase_go        (reset_phase_go),
-        .irq_external          (irq_external_vector),
+        .irq_m_external        (plic_irq_m_external),
+        .irq_s_external        (plic_irq_s_external),
         .irq_software          (clint_irq_software),
         .irq_timer             (clint_irq_timer),
         .mtime_value           (clint_mtime_value),
@@ -426,6 +446,7 @@ module ingrid_fabric_sim_top (
         .uart_soft_rst         (uart_soft_rst),
         .clint_soft_rst        (clint_soft_rst),
         .cache_ctrl_soft_rst   (cache_ctrl_soft_rst),
+        .plic_soft_rst         (plic_soft_rst),
         .maint_drain_req       (maint_drain_req),
         .maint_drain_force     (maint_drain_force),
         .maint_inval_req       (maint_inval_req),
@@ -514,6 +535,23 @@ module ingrid_fabric_sim_top (
         .irq_software    (clint_irq_software),
         .irq_timer       (clint_irq_timer),
         .mtime_value     (clint_mtime_value)
+    );
+
+    ingrid_plic_wrapper u_plic (
+        .clk             (clk_core),
+        .reset           (base_reset),
+        .soft_reset      (plic_soft_rst),
+        .s_address       (plic_s_address),
+        .s_read          (plic_s_read),
+        .s_write         (plic_s_write),
+        .s_writedata     (plic_s_writedata),
+        .s_byteenable    (plic_s_byteenable),
+        .s_readdata      (plic_s_readdata),
+        .s_waitrequest   (plic_s_waitrequest),
+        .s_readdatavalid (plic_s_readdatavalid),
+        .irq_sources     (plic_irq_sources),
+        .irq_m_external  (plic_irq_m_external),
+        .irq_s_external  (plic_irq_s_external)
     );
 
     ingrid_cache_ctrl u_cache_ctrl (

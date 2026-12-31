@@ -223,7 +223,7 @@ struct PreparedExec {
 entity ingrid_spade_core(
     clk: clock, rst: bool,
     avm_waitrequest: bool, avm_readdata: uint<64>, avm_readdatavalid: bool,
-    irq_software: bool, irq_timer: bool, irq_external: bool,
+    irq_software: bool, irq_timer: bool, irq_m_external: bool, irq_s_external: bool,
     mtime_value: uint<64>,
     amo_allowed: bool,
     order_ack: bool,
@@ -467,7 +467,8 @@ entity ingrid_spade_core(
         sret_valid: sret_valid,
         irq_software: irq_software,
         irq_timer: irq_timer,
-        irq_external: irq_external,
+        irq_m_external: irq_m_external,
+        irq_s_external: irq_s_external,
         mtime_value: mtime_value,
         instret_retire: instret_retire,
     );

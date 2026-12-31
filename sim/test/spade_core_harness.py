@@ -524,7 +524,11 @@ class CoreBench:
         d.avm_readdatavalid.value = 0
         d.irq_software.value = 0
         d.irq_timer.value = 0
-        d.irq_external.value = 0
+        if hasattr(d, "irq_m_external"):
+            d.irq_m_external.value = 0
+            d.irq_s_external.value = 0
+        else:
+            d.irq_external.value = 0
         if hasattr(d, "mtime_value"):
             d.mtime_value.value = 0
         if hasattr(d, "amo_allowed"):
@@ -541,6 +545,7 @@ class CoreBench:
         software: int | None = None,
         timer: int | None = None,
         external: int | None = None,
+        s_external: int | None = None,
     ) -> None:
         d = self.dut
         if software is not None:
@@ -548,7 +553,12 @@ class CoreBench:
         if timer is not None:
             d.irq_timer.value = int(timer)
         if external is not None:
-            d.irq_external.value = int(external)
+            if hasattr(d, "irq_m_external"):
+                d.irq_m_external.value = int(external)
+            else:
+                d.irq_external.value = int(external)
+        if s_external is not None and hasattr(d, "irq_s_external"):
+            d.irq_s_external.value = int(s_external)
 
     async def reset(self, edges: int = 2) -> None:
         """Hold the core in reset; also drops any pending read response
@@ -603,13 +613,19 @@ class CoreBench:
         irq_software: int | None = None,
         irq_timer: int | None = None,
         irq_external: int | None = None,
+        irq_s_external: int | None = None,
         mtime_value: int | None = None,
         amo_allowed: int | None = None,
         amo_allowed_fn=None,
     ) -> bool:
         """One clock cycle. Returns True once the mailbox write was accepted."""
         dut = self.dut
-        self.set_irqs(software=irq_software, timer=irq_timer, external=irq_external)
+        self.set_irqs(
+            software=irq_software,
+            timer=irq_timer,
+            external=irq_external,
+            s_external=irq_s_external,
+        )
         if mtime_value is not None and hasattr(dut, "mtime_value"):
             dut.mtime_value.value = mtime_value & MASK64
         if amo_allowed_fn is not None and hasattr(dut, "amo_allowed") and hasattr(dut, "amo_addr"):
@@ -638,7 +654,7 @@ class CoreBench:
         irq_tuple = (
             int(dut.irq_software.value),
             int(dut.irq_timer.value),
-            int(dut.irq_external.value),
+            int(dut.irq_m_external.value) if hasattr(dut, "irq_m_external") else int(dut.irq_external.value),
         )
 
         assert not (read and write), "read and write asserted together"

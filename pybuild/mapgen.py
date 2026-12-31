@@ -215,6 +215,7 @@ def render_platform_header(cfg: PlatformMapConfig) -> str:
         f"#define INGRID_BARRIER_ADDR_UART {_h(cfg.barrier_addr_uart)}",
         f"#define INGRID_BARRIER_ADDR_CLINT {_h(cfg.barrier_addr_clint)}",
         f"#define INGRID_BARRIER_ADDR_CACHE_CTRL {_h(cfg.barrier_addr_cache_ctrl)}",
+        f"#define INGRID_BARRIER_ADDR_PLIC {_h(cfg.barrier_addr_plic)}",
     ]
     for register in cfg.bringup_regs:
         lines.append(f"#define INGRID_BRINGUP_{register.name} {_h(register.offset)}")
@@ -622,6 +623,22 @@ def render_platform_zig(cfg: PlatformMapConfig) -> str:
     lines += [
         "};",
         "",
+        "pub const plic = struct {",
+        f"    pub const base: u64 = 0x{cfg.plic_core_base:x};",
+        f"    pub const core_span: u64 = 0x{cfg.plic_core_span:x};",
+        f"    pub const num_sources: u32 = {cfg.plic_num_sources};",
+        f"    pub const irq_mailbox: u32 = {cfg.plic_irq_mailbox};",
+        f"    pub const irq_uart: u32 = {cfg.plic_irq_uart};",
+        "    pub const priority_base: u64 = 0x0;",
+        "    pub const pending: u64 = 0x1000;",
+        "    pub const enable_m: u64 = 0x2000;",
+        "    pub const enable_s: u64 = 0x2080;",
+        "    pub const threshold_m: u64 = 0x200000;",
+        "    pub const claim_m: u64 = 0x200004;",
+        "    pub const threshold_s: u64 = 0x201000;",
+        "    pub const claim_s: u64 = 0x201004;",
+        "};",
+        "",
         "pub const boot_reason = struct {",
     ]
     for reason in cfg.reasons:
@@ -905,6 +922,7 @@ def render_bringup_pkg(cfg: PlatformMapConfig) -> str:
         f"    localparam logic [31:0] INGRID_BARRIER_ADDR_UART = 32'h{cfg.barrier_addr_uart:08x};",
         f"    localparam logic [31:0] INGRID_BARRIER_ADDR_CLINT = 32'h{cfg.barrier_addr_clint:08x};",
         f"    localparam logic [31:0] INGRID_BARRIER_ADDR_CACHE_CTRL = 32'h{cfg.barrier_addr_cache_ctrl:08x};",
+        f"    localparam logic [31:0] INGRID_BARRIER_ADDR_PLIC = 32'h{cfg.barrier_addr_plic:08x};",
     ]
     for register in cfg.bringup_regs:
         lines.append(
@@ -1001,6 +1019,8 @@ def render_cache_ctrl_pkg(cfg: PlatformMapConfig) -> str:
         f"    localparam logic [31:0] INGRID_CACHE_CTRL_BASE = 32'h{cfg.cache_ctrl_core_base:08x};",
         f"    localparam logic [31:0] INGRID_CACHE_CTRL_CORE_SPAN = 32'h{cfg.cache_ctrl_core_span:08x};",
         f"    localparam logic [31:0] INGRID_CACHE_CTRL_END = 32'h{cfg.cache_ctrl_end:08x};",
+        f"    localparam logic [31:0] INGRID_CORE_PLIC_BASE = 32'h{cfg.plic_core_base:08x};",
+        f"    localparam logic [31:0] INGRID_CORE_PLIC_END = 32'h{cfg.plic_end:08x};",
         f"    localparam logic [31:0] INGRID_CACHE_CTRL_HPS_PHYS_BASE = 32'h{cfg.cache_ctrl_hps_phys_base:08x};",
         f"    localparam logic [31:0] INGRID_CACHE_CTRL_HPS_SPAN = 32'h{cfg.cache_ctrl_hps_span:08x};",
         f"    localparam logic [63:0] INGRID_CACHE_CTRL_ID_VALUE = 64'h{cfg.cache_ctrl_id:016x};",

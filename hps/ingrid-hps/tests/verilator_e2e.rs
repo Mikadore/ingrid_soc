@@ -44,6 +44,9 @@ struct SimEnv {
     uart_payload: PathBuf,
     ddr_proof: PathBuf,
     kernel: PathBuf,
+    kernel_opensbi: PathBuf,
+    opensbi_fw: PathBuf,
+    opensbi_dtb: PathBuf,
 }
 
 fn require_sim_env() -> Option<SimEnv> {
@@ -63,6 +66,9 @@ fn require_sim_env() -> Option<SimEnv> {
     let uart_payload = root.join("build/sw/uart-payload/uart-payload.bin");
     let ddr_proof = root.join("build/sw/ddr-proof/ddr-proof.bin");
     let kernel = root.join("build/kernel/kernel.bin");
+    let kernel_opensbi = root.join("build/kernel/kernel-opensbi.bin");
+    let opensbi_fw = root.join("build/opensbi/fw_jump.bin");
+    let opensbi_dtb = root.join("build/generated/ingrid.dtb");
     assert!(
         sim_bin.is_file(),
         "INGRID_SIM_BIN does not exist: {}",
@@ -100,6 +106,9 @@ fn require_sim_env() -> Option<SimEnv> {
         uart_payload,
         ddr_proof,
         kernel,
+        kernel_opensbi,
+        opensbi_fw,
+        opensbi_dtb,
     })
 }
 
@@ -1578,5 +1587,262 @@ fn e2e_core_reboot_smode_to_smode_clears_stale_state_preserves_ddr_and_supports_
             .value,
         canary_val
     );
+    assert_eq!(ctrl.ddr_stats(false).unwrap().violation_count, 0);
+}
+
+#[test]
+fn e2e_opensbi_triple_stage_boot_plic_ipc_and_warm_reboot() {
+    let Some(env) = require_sim_env() else {
+        return;
+    };
+    assert!(
+        env.opensbi_fw.is_file(),
+        "missing OpenSBI image: {}",
+        env.opensbi_fw.display()
+    );
+    assert!(
+        env.opensbi_dtb.is_file(),
+        "missing DTB image: {}",
+        env.opensbi_dtb.display()
+    );
+    assert!(
+        env.kernel_opensbi.is_file(),
+        "missing OpenSBI kernel image: {}",
+        env.kernel_opensbi.display()
+    );
+
+    let sim = RunningSim::spawn(&env, "opensbi-e2e");
+    let hps = &sim.hps;
+    let ctrl = sim.control();
+    let bram_sel = BramSelector::default();
+    let res_base = platform::RESULT_BASE as usize;
+
+    // 1. Triple-stage boot from C_HELD:
+    //    BRAM stage-0 -> OpenSBI fw_jump.bin @ 0x8000_0000
+    //                 -> ingrid.dtb @ 0x801F_0000
+    //                 -> S-mode Zig kernel-opensbi.bin @ 0x8020_0000.
+    let r1 = hps
+        .core_reboot(&CoreRebootOptions {
+            payload: RebootPayloadSource::StageOpenSbiFiles {
+                opensbi_path: path_string(&env.opensbi_fw),
+                dtb_path: path_string(&env.opensbi_dtb),
+                kernel_path: path_string(&env.kernel_opensbi),
+                opensbi_addr: 0x8000_0000,
+                dtb_addr: 0x801F_0000,
+                kernel_addr: 0x8020_0000,
+            },
+            mode: BootMode::OpenSbi,
+            wait_mode: WaitMode::Irq,
+            timeout_ms: 5000,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(r1.staged_to_ddr);
+    assert_eq!(r1.restart.epoch_before, 0);
+    assert_eq!(r1.restart.epoch_after, 1);
+    assert_eq!(r1.boot.status.result, CoreResult::Accepted);
+    assert_eq!(r1.boot.seq, 1);
+
+    // 2. Step simulation until OpenSBI finishes booting and Zig S-mode kernel
+    //    publishes RESULT_MAGIC (INGRIDOK) + IPC v2 header (INGRIPC1).
+    let transport = IpcTransport::new(
+        hps.open_bram(&bram_sel).unwrap(),
+        hps.open_mailbox(mailbox::DEVICE_NAME).unwrap(),
+    );
+    let mut uart_log = String::new();
+    let mut ready = false;
+    for _ in 0..2600 {
+        ctrl.step_ns(500_000).unwrap();
+        let chunk = ctrl.uart_take_tx(0).unwrap();
+        if !chunk.is_empty() {
+            uart_log.push_str(&String::from_utf8_lossy(&chunk));
+        }
+        let magic = transport.bram.mmio.read64(res_base).unwrap();
+        assert!(
+            magic != PANIC_MAGIC && magic != 0x494E_4752_4944_4552,
+            "OpenSBI Zig kernel panicked during boot (magic=0x{magic:016x}); UART log:\n{uart_log}"
+        );
+        if transport.probe_kernel_version().ok() == Some(KernelIpcVersion::V2)
+            && magic == platform::RESULT_MAGIC
+        {
+            ready = true;
+            break;
+        }
+    }
+    // Drain any trailing READY banner bytes.
+    for _ in 0..10 {
+        ctrl.step_ns(500_000).unwrap();
+        let tail = ctrl.uart_take_tx(0).unwrap();
+        if !tail.is_empty() {
+            uart_log.push_str(&String::from_utf8_lossy(&tail));
+        }
+    }
+
+    eprintln!("=== OpenSBI -> Zig Kernel UART Log ===\n{uart_log}\n======================================");
+
+    assert!(
+        ready,
+        "OpenSBI Zig kernel never reached READY (result_magic=0x{:016x}, status={:?}, ra=0x{:x}, sp=0x{:x}, a0=0x{:x}, a1=0x{:x}, s0=0x{:x}, t0=0x{:x}); UART log:\n{uart_log}",
+        transport.bram.mmio.read64(res_base).unwrap(),
+        hps.core_restart_status(),
+        ctrl.dbg_read_reg(1).unwrap_or(0),
+        ctrl.dbg_read_reg(2).unwrap_or(0),
+        ctrl.dbg_read_reg(10).unwrap_or(0),
+        ctrl.dbg_read_reg(11).unwrap_or(0),
+        ctrl.dbg_read_reg(8).unwrap_or(0),
+        ctrl.dbg_read_reg(5).unwrap_or(0),
+    );
+    assert!(
+        uart_log.contains("OpenSBI"),
+        "expected OpenSBI boot banner in UART log:\n{uart_log}"
+    );
+    assert!(
+        uart_log.contains("INGRID KERNEL OPENSBI S-MODE"),
+        "expected Zig DBCN early banner in UART log:\n{uart_log}"
+    );
+    assert!(
+        uart_log.contains("ext[dbcn=1 time=1 srst=1]"),
+        "expected SBI v2.0 DBCN/TIME/SRST probe in UART log:\n{uart_log}"
+    );
+    assert!(
+        uart_log.contains("plic=0xc000000(ndev=4) uart=0x20100(irq=2) mbox=0x20000(irq=1)"),
+        "expected FDT peripheral/IRQ discovery in UART log:\n{uart_log}"
+    );
+    assert!(
+        uart_log.contains("ctx=1 thresh=0 enabled_irqs=[1,2]"),
+        "expected PLIC Context 1 S-mode init in UART log:\n{uart_log}"
+    );
+    assert!(
+        uart_log.contains("opensbi_timer=ok"),
+        "expected OpenSBI TIME/STIP self-test in UART log:\n{uart_log}"
+    );
+    assert!(
+        uart_log.contains("READY hart=0"),
+        "expected READY log line in UART log:\n{uart_log}"
+    );
+
+    // 3. Exercise direct S-mode PLIC SEIP mailbox doorbell -> IPC v2 echo!
+    let waiter = SimAsyncIrqWaiter::from_backend(&sim.backend).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let ipc = spawn_ipc_driver(
+            transport,
+            waiter,
+            Arc::new(BuiltInHostHandler),
+            AsyncIpcOptions {
+                default_request_timeout: Duration::from_secs(10),
+                irq_wait_slice: Duration::from_millis(100),
+                poll_interval: Duration::from_millis(1),
+                command_channel_capacity: 32,
+                event_channel_capacity: 128,
+            },
+        );
+        let client = ipc.client();
+        let echoed = client
+            .echo(b"opensbi-plic-seip-hello")
+            .await
+            .expect("IPC v2 echo via S-mode PLIC SEIP failed");
+        assert_eq!(echoed, b"opensbi-plic-seip-hello");
+        ipc.shutdown().await;
+    });
+
+    // 4. Exercise direct S-mode PLIC SEIP UART RX interrupt!
+    ctrl.uart_push_rx(b"Z").unwrap();
+    let mut rx_seen = false;
+    for _ in 0..80 {
+        ctrl.step_ns(500_000).unwrap();
+        let chunk = ctrl.uart_take_tx(0).unwrap();
+        if !chunk.is_empty() {
+            uart_log.push_str(&String::from_utf8_lossy(&chunk));
+        }
+        if uart_log.contains("uart rx=0x5a count=1") {
+            rx_seen = true;
+            break;
+        }
+    }
+    assert!(
+        rx_seen,
+        "expected S-mode PLIC SEIP UART RX log ('uart rx=0x5a count=1'); UART log:\n{uart_log}"
+    );
+
+    // 5. Repeatable warm reboot back into OpenSBI + S-mode Zig kernel!
+    let r2 = hps
+        .core_reboot(&CoreRebootOptions {
+            payload: RebootPayloadSource::StageOpenSbiFiles {
+                opensbi_path: path_string(&env.opensbi_fw),
+                dtb_path: path_string(&env.opensbi_dtb),
+                kernel_path: path_string(&env.kernel_opensbi),
+                opensbi_addr: 0x8000_0000,
+                dtb_addr: 0x801F_0000,
+                kernel_addr: 0x8020_0000,
+            },
+            mode: BootMode::OpenSbi,
+            wait_mode: WaitMode::Irq,
+            timeout_ms: 5000,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(r2.staged_to_ddr);
+    assert_eq!(r2.restart.epoch_before, 1);
+    assert_eq!(r2.restart.epoch_after, 2);
+    assert_eq!(r2.boot.status.result, CoreResult::Accepted);
+    assert_eq!(r2.boot.seq, 1);
+
+    let transport2 = IpcTransport::new(
+        hps.open_bram(&bram_sel).unwrap(),
+        hps.open_mailbox(mailbox::DEVICE_NAME).unwrap(),
+    );
+    let mut uart_log2 = String::new();
+    let mut ready2 = false;
+    for _ in 0..2600 {
+        ctrl.step_ns(500_000).unwrap();
+        let chunk = ctrl.uart_take_tx(0).unwrap();
+        if !chunk.is_empty() {
+            uart_log2.push_str(&String::from_utf8_lossy(&chunk));
+        }
+        let magic = transport2.bram.mmio.read64(res_base).unwrap();
+        assert!(
+            magic != PANIC_MAGIC && magic != 0x494E_4752_4944_4552,
+            "warm-rebooted OpenSBI kernel panicked (magic=0x{magic:016x}):\n{uart_log2}"
+        );
+        if transport2.probe_kernel_version().ok() == Some(KernelIpcVersion::V2)
+            && magic == platform::RESULT_MAGIC
+        {
+            ready2 = true;
+            break;
+        }
+    }
+    assert!(
+        ready2,
+        "warm-rebooted OpenSBI kernel never reached READY:\n{uart_log2}"
+    );
+    assert!(uart_log2.contains("OpenSBI"));
+    assert!(uart_log2.contains("INGRID KERNEL OPENSBI S-MODE"));
+
+    let waiter2 = SimAsyncIrqWaiter::from_backend(&sim.backend).unwrap();
+    rt.block_on(async {
+        let ipc2 = spawn_ipc_driver(
+            transport2,
+            waiter2,
+            Arc::new(BuiltInHostHandler),
+            AsyncIpcOptions {
+                default_request_timeout: Duration::from_secs(10),
+                irq_wait_slice: Duration::from_millis(100),
+                poll_interval: Duration::from_millis(1),
+                command_channel_capacity: 32,
+                event_channel_capacity: 128,
+            },
+        );
+        let client2 = ipc2.client();
+        let echoed2 = client2
+            .echo(b"opensbi-reboot-ok")
+            .await
+            .expect("IPC v2 echo after OpenSBI warm reboot failed");
+        assert_eq!(echoed2, b"opensbi-reboot-ok");
+        ipc2.shutdown().await;
+    });
     assert_eq!(ctrl.ddr_stats(false).unwrap().violation_count, 0);
 }

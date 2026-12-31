@@ -146,6 +146,12 @@ proc elaborate {} {
     set_interface_property cache_ctrl_soft_reset ENABLED true
     add_interface_port cache_ctrl_soft_reset cache_ctrl_soft_rst soft_reset Output 1
 
+    add_interface plic_soft_reset conduit end
+    set_interface_property plic_soft_reset associatedClock clk
+    set_interface_property plic_soft_reset associatedReset reset
+    set_interface_property plic_soft_reset ENABLED true
+    add_interface_port plic_soft_reset plic_soft_rst soft_reset Output 1
+
     # Maintenance & diagnostic conduit to/from ingrid_cache_ctrl (core clock).
     add_interface cache_maint conduit end
     set_interface_property cache_maint associatedClock clk
@@ -162,13 +168,18 @@ proc elaborate {} {
     add_interface_port cache_maint err_protocol_pulse err_protocol_pulse Output 1
     add_interface_port cache_maint err_unmapped_pulse err_unmapped_pulse Output 1
 
-    # External-device interrupt receiver vector in the 40 MHz core clock domain.
-    add_interface irq_external interrupt start
-    set_interface_property irq_external associatedClock clk
-    set_interface_property irq_external associatedReset reset
-    set_interface_property irq_external irqScheme INDIVIDUAL_REQUESTS
-    set_interface_property irq_external ENABLED true
-    add_interface_port irq_external irq_external irq Input 2
+    # External interrupts from ingrid_plic (Context 0 M-mode, Context 1 S-mode).
+    add_interface irq_m_external conduit end
+    set_interface_property irq_m_external associatedClock clk
+    set_interface_property irq_m_external associatedReset reset
+    set_interface_property irq_m_external ENABLED true
+    add_interface_port irq_m_external irq_m_external irq_m_external Input 1
+
+    add_interface irq_s_external conduit end
+    set_interface_property irq_s_external associatedClock clk
+    set_interface_property irq_s_external associatedReset reset
+    set_interface_property irq_s_external ENABLED true
+    add_interface_port irq_s_external irq_s_external irq_s_external Input 1
 
     # Machine software (msip) and timer (mtime >= mtimecmp) interrupts from ingrid_clint.
     add_interface irq_software conduit end

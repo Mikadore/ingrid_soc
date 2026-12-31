@@ -70,7 +70,8 @@ module ingrid_bringup_core_sim (
         .reset_phase_go        (reset_phase_go),
         // No peripheral interrupts in this bring-up-only top; the mailbox
         // and UART vector is exercised by the separate boot-slice simulation.
-        .irq_external          (2'b00),
+        .irq_m_external        (1'b0),
+        .irq_s_external        (1'b0),
         .irq_software          (1'b0),
         .irq_timer             (1'b0),
         .mtime_value           (64'd0),
@@ -101,6 +102,7 @@ module ingrid_bringup_core_sim (
         .uart_soft_rst         (uart_soft_rst),
         .clint_soft_rst        (clint_soft_rst),
         .cache_ctrl_soft_rst   (cache_ctrl_soft_rst),
+        .plic_soft_rst         (),
         .maint_drain_req       (maint_drain_req),
         .maint_drain_force     (maint_drain_force),
         .maint_inval_req       (maint_inval_req),

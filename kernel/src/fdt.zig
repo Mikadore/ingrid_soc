@@ -180,8 +180,13 @@ pub fn parseHeader(bytes: []const u8) Error!Header {
 pub fn sliceFromAddr(dtb_addr: u64) Error![]const u8 {
     if (dtb_addr == 0 or (dtb_addr & 3) != 0) return error.CorruptHeader;
     const hdr_ptr: [*]const u8 = @ptrFromInt(dtb_addr);
-    const hdr = try parseHeader(hdr_ptr[0..fdt_header_size]);
-    return hdr_ptr[0..hdr.totalsize];
+    const magic = try readBe32(hdr_ptr[0..fdt_header_size], 0);
+    if (magic != fdt_magic) return error.BadMagic;
+    const total = try readBe32(hdr_ptr[0..fdt_header_size], 4);
+    if (total < fdt_header_size or total > 16 * 1024 * 1024) return error.CorruptHeader;
+    const full_slice = hdr_ptr[0..total];
+    _ = try parseHeader(full_slice);
+    return full_slice;
 }
 
 fn readCells(bytes: []const u8, off: usize, cells: u32) Error!u64 {

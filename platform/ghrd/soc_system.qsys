@@ -1260,6 +1260,7 @@
    enabled="1" />
  <module name="ingrid_uart" kind="ingrid_uart" version="1.0" enabled="1" />
  <module name="ingrid_clint" kind="ingrid_clint" version="1.0" enabled="1" />
+ <module name="ingrid_plic" kind="ingrid_plic" version="1.0" enabled="1" />
  <module
    name="ingrid_cache_ctrl"
    kind="ingrid_cache_ctrl"
@@ -1389,6 +1390,15 @@
    end="ingrid_clint.s0">
   <parameter name="arbitrationPriority" value="1" />
   <parameter name="baseAddress" value="0x00020200" />
+  <parameter name="defaultConnection" value="false" />
+ </connection>
+ <connection
+   kind="avalon"
+   version="25.1"
+   start="ingrid_spade_core.avm"
+   end="ingrid_plic.s0">
+  <parameter name="arbitrationPriority" value="1" />
+  <parameter name="baseAddress" value="0x0c000000" />
   <parameter name="defaultConnection" value="false" />
  </connection>
  <connection
@@ -1658,6 +1668,11 @@
    kind="clock"
    version="25.1"
    start="core_pll.outclk0"
+   end="ingrid_plic.clk" />
+ <connection
+   kind="clock"
+   version="25.1"
+   start="core_pll.outclk0"
    end="ingrid_cache_ctrl.clk_core" />
  <connection
    kind="clock"
@@ -1707,6 +1722,17 @@
    version="25.1"
    start="ingrid_spade_core.clint_soft_reset"
    end="ingrid_clint.soft_reset">
+  <parameter name="endPort" value="" />
+  <parameter name="endPortLSB" value="0" />
+  <parameter name="startPort" value="" />
+  <parameter name="startPortLSB" value="0" />
+  <parameter name="width" value="0" />
+ </connection>
+ <connection
+   kind="conduit"
+   version="25.1"
+   start="ingrid_spade_core.plic_soft_reset"
+   end="ingrid_plic.soft_reset">
   <parameter name="endPort" value="" />
   <parameter name="endPortLSB" value="0" />
   <parameter name="startPort" value="" />
@@ -1791,6 +1817,28 @@
   <parameter name="width" value="0" />
  </connection>
  <connection
+   kind="conduit"
+   version="25.1"
+   start="ingrid_plic.irq_m_external"
+   end="ingrid_spade_core.irq_m_external">
+  <parameter name="endPort" value="" />
+  <parameter name="endPortLSB" value="0" />
+  <parameter name="startPort" value="" />
+  <parameter name="startPortLSB" value="0" />
+  <parameter name="width" value="0" />
+ </connection>
+ <connection
+   kind="conduit"
+   version="25.1"
+   start="ingrid_plic.irq_s_external"
+   end="ingrid_spade_core.irq_s_external">
+  <parameter name="endPort" value="" />
+  <parameter name="endPortLSB" value="0" />
+  <parameter name="startPort" value="" />
+  <parameter name="startPortLSB" value="0" />
+  <parameter name="width" value="0" />
+ </connection>
+ <connection
    kind="interrupt"
    version="25.1"
    start="hps_0.f2h_irq0"
@@ -1830,14 +1878,14 @@
  <connection
    kind="interrupt"
    version="25.1"
-   start="ingrid_spade_core.irq_external"
+   start="ingrid_plic.irq_receiver"
    end="ingrid_uart.irq_sender">
   <parameter name="irqNumber" value="1" />
  </connection>
  <connection
    kind="interrupt"
    version="25.1"
-   start="ingrid_spade_core.irq_external"
+   start="ingrid_plic.irq_receiver"
    end="mailbox_irq_crosser.sender">
   <parameter name="irqNumber" value="0" />
  </connection>
@@ -1939,6 +1987,11 @@
    version="25.1"
    start="core_reset_controller.reset_out"
    end="ingrid_clint.reset" />
+ <connection
+   kind="reset"
+   version="25.1"
+   start="core_reset_controller.reset_out"
+   end="ingrid_plic.reset" />
  <connection
    kind="reset"
    version="25.1"

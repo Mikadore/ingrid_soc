@@ -148,6 +148,7 @@ sources:
       - platform/ghrd/ip/ingrid_uart/ingrid_uart_wrapper.sv
       - build/generated/ingrid_clint_map_pkg.sv
       - platform/ghrd/ip/ingrid_clint/ingrid_clint_wrapper.sv
+      - platform/ghrd/ip/ingrid_plic/ingrid_plic_wrapper.sv
       - sim/verilator/ingrid_fabric_sim_top.sv
 
   - target: rv64_core

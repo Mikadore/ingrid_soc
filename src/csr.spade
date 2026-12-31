@@ -100,7 +100,8 @@ pub entity ingrid_machine_csr(
     sret_valid: bool,
     irq_software: bool,
     irq_timer: bool,
-    irq_external: bool,
+    irq_m_external: bool,
+    irq_s_external: bool,
     mtime_value: uint<64>,
     instret_retire: bool,
 ) -> MachineCsrResult {
@@ -201,8 +202,8 @@ pub entity ingrid_machine_csr(
         | (if irq_software { 0x8u64 } else { 0u64 })
         | (if stip_r { 0x20u64 } else { 0u64 })
         | (if irq_timer { 0x80u64 } else { 0u64 })
-        | (if seip_r { 0x200u64 } else { 0u64 })
-        | (if irq_external { 0x800u64 } else { 0u64 });
+        | (if seip_r || irq_s_external { 0x200u64 } else { 0u64 })
+        | (if irq_m_external { 0x800u64 } else { 0u64 });
 
     let sstatus_value: uint<64> = sstatus_uxl_fixed | (mstatus_r & 0x000C0122u64);
     let sie_value: uint<64> = mie_r & mideleg_r;
@@ -401,14 +402,23 @@ pub entity ingrid_machine_csr(
 
     let source_value: uint<64> = if is_immediate { zext(csr_source_field) } else { csr_source };
 
+    // Per RISC-V Priv Spec, CSRRS/CSRRC on `mip` uses the software-writable
+    // SEIP bit (`seip_r`) rather than the OR'd external wire (`seip_r || irq_s_external`).
+    let rmw_base: uint<64> = if csr_address == 0x344u12 {
+        (selected_read & (0x200u64 ^ 0xffffffffffffffffu64))
+        | (if seip_r { 0x200u64 } else { 0u64 })
+    } else {
+        selected_read
+    };
+
     let write_base_value: uint<64> = match csr_op {
         SystemOp::CsrReadWrite => source_value,
         SystemOp::CsrReadWriteImmediate => source_value,
-        SystemOp::CsrReadSet => selected_read | source_value,
-        SystemOp::CsrReadClear => selected_read & (source_value ^ 0xffffffffffffffffu64),
-        SystemOp::CsrReadSetImmediate => selected_read | source_value,
-        SystemOp::CsrReadClearImmediate => selected_read & (source_value ^ 0xffffffffffffffffu64),
-        _ => selected_read,
+        SystemOp::CsrReadSet => rmw_base | source_value,
+        SystemOp::CsrReadClear => rmw_base & (source_value ^ 0xffffffffffffffffu64),
+        SystemOp::CsrReadSetImmediate => rmw_base | source_value,
+        SystemOp::CsrReadClearImmediate => rmw_base & (source_value ^ 0xffffffffffffffffu64),
+        _ => rmw_base,
     };
 
     // Split-commit path (`direct_write_valid`, used by `ingrid_spade_core` with
@@ -863,7 +873,8 @@ entity ingrid_spade_csr_dut(
     sret_valid: bool,
     irq_software: bool,
     irq_timer: bool,
-    irq_external: bool,
+    irq_m_external: bool,
+    irq_s_external: bool,
     mtime_value: uint<64>,
     instret_retire: bool,
     csr_read_value: inv uint<64>,
@@ -925,7 +936,8 @@ entity ingrid_spade_csr_dut(
         sret_valid: sret_valid,
         irq_software: irq_software,
         irq_timer: irq_timer,
-        irq_external: irq_external,
+        irq_m_external: irq_m_external,
+        irq_s_external: irq_s_external,
         mtime_value: mtime_value,
         instret_retire: instret_retire,
     );

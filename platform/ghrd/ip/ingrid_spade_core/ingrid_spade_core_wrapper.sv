@@ -47,10 +47,10 @@ module ingrid_spade_core_wrapper (
     input  wire logic         restart_req,
     input  wire logic         reset_phase_go,
 
-    // External-device interrupt vector already synchronized to the core
-    // clock (mailbox through the Platform Designer IRQ clock crosser, UART
-    // in the same core clock domain). Reduced to the core's scalar irq_external.
-    input  wire logic [1:0]   irq_external,
+    // External interrupts from ingrid_plic (core clock domain):
+    // Context 0 (Hart 0 M-mode -> mip.MEIP) and Context 1 (Hart 0 S-mode -> mip.SEIP).
+    input  wire logic         irq_m_external,
+    input  wire logic         irq_s_external,
     // Machine software and timer interrupts from ingrid_clint (core clock domain).
     input  wire logic         irq_software,
     input  wire logic         irq_timer,
@@ -93,6 +93,7 @@ module ingrid_spade_core_wrapper (
     output logic              uart_soft_rst,
     output logic              clint_soft_rst,
     output logic              cache_ctrl_soft_rst,
+    output logic              plic_soft_rst,
 
     // Maintenance & diagnostic conduit to/from ingrid_cache_ctrl (core clock).
     input  wire logic         maint_drain_req,
@@ -201,8 +202,6 @@ module ingrid_spade_core_wrapper (
     logic [2:0]  status_reason_q;
     logic [63:0] status_pc_q;
 
-    wire core_irq_external = |irq_external;
-
     logic        core_halt;
     logic [2:0]  core_halt_reason;
     logic [63:0] core_halt_pc;
@@ -253,7 +252,8 @@ module ingrid_spade_core_wrapper (
             3'd1:    return INGRID_BARRIER_ADDR_MBOX;
             3'd2:    return INGRID_BARRIER_ADDR_UART;
             3'd3:    return INGRID_BARRIER_ADDR_CLINT;
-            default: return INGRID_BARRIER_ADDR_CACHE_CTRL;
+            3'd4:    return INGRID_BARRIER_ADDR_CACHE_CTRL;
+            default: return INGRID_BARRIER_ADDR_PLIC;
         endcase
     endfunction
 
@@ -321,8 +321,10 @@ module ingrid_spade_core_wrapper (
                     (core_avm_address <  INGRID_CORE_CLINT_END);
     wire is_cache_ctrl = (core_avm_address >= INGRID_CACHE_CTRL_BASE) &&
                          (core_avm_address <  INGRID_CACHE_CTRL_END);
+    wire is_plic = (core_avm_address >= INGRID_CORE_PLIC_BASE) &&
+                   (core_avm_address <  INGRID_CORE_PLIC_END);
 
-    wire is_low_valid       = is_bram || is_mbox || is_uart || is_clint || is_cache_ctrl;
+    wire is_low_valid       = is_bram || is_mbox || is_uart || is_clint || is_cache_ctrl || is_plic;
     wire is_hps_visible_low = is_bram || is_mbox;
     wire is_unmapped        = !is_ddr && !is_low_valid;
 
@@ -689,11 +691,11 @@ module ingrid_spade_core_wrapper (
                     end
                 end
 
-                // 5 sequential low-bus write-commit barrier reads (BRAM, MBOX, UART, CLINT, CACHE_CTRL).
+                // 6 sequential low-bus write-commit barrier reads (BRAM, MBOX, UART, CLINT, CACHE_CTRL, PLIC).
                 C_BARRIER_ISSUE: begin
                     if (!avm_waitrequest) begin
                         if (avm_readdatavalid) begin
-                            if (barrier_idx == 3'd4) begin
+                            if (barrier_idx == 3'd5) begin
                                 drain_force_q    <= 1'b0;
                                 cache_drain_req_q <= 1'b1;
                                 shim_state       <= C_DDR_DRAIN_CACHE;
@@ -709,7 +711,7 @@ module ingrid_spade_core_wrapper (
 
                 C_BARRIER_WAIT: begin
                     if (avm_readdatavalid) begin
-                        if (barrier_idx == 3'd4) begin
+                        if (barrier_idx == 3'd5) begin
                             drain_force_q    <= 1'b0;
                             cache_drain_req_q <= 1'b1;
                             shim_state       <= C_DDR_DRAIN_CACHE;
@@ -1028,6 +1030,7 @@ module ingrid_spade_core_wrapper (
     assign uart_soft_rst       = periph_soft_rst;
     assign clint_soft_rst      = periph_soft_rst;
     assign cache_ctrl_soft_rst = periph_soft_rst;
+    assign plic_soft_rst       = periph_soft_rst;
 
     assign maint_ack           = maint_ack_q;
     assign maint_busy          = (shim_state != C_HELD) && (shim_state != C_RUN);
@@ -1049,7 +1052,8 @@ module ingrid_spade_core_wrapper (
         .avm_readdatavalid (core_avm_readdatavalid),
         .irq_software      (irq_software),
         .irq_timer         (irq_timer),
-        .irq_external      (core_irq_external),
+        .irq_m_external    (irq_m_external),
+        .irq_s_external    (irq_s_external),
         .mtime_value       (mtime_value),
         .amo_allowed       (core_amo_allowed),
         .order_ack         (core_order_ack),
