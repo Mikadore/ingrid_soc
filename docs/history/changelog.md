@@ -400,6 +400,26 @@ records**. For current behavior, always consult the living docs under
   16 s, and the incremental rebuild after touching `src/main.spade` from
   911 s to 128 s; a mtime-only QSys input bump skips `qsys-generate`.
 
+### Phase 16 — Sv39 MMU Core Integration, SiFive PLIC, OpenSBI v1.6 & Live DE10-Nano Bring-Up (2026-12-31)
+- **Live Sv39 MMU + SiFive PLIC + OpenSBI v1.6 + S-mode Zig kernel (`c44bfc2`):**
+  Integrated the hardware Sv39 MMU (`src/mmu.spade`) into `src/main.spade`,
+  added the standard SiFive PLIC (`0x0C00_0000`, 4 sources, Contexts 0/1) with
+  direct M/S external interrupts, wired the triple-stage OpenSBI v1.6
+  (`fw_jump.bin` @ `0x8000_0000`, `ingrid.dtb` @ `0x801F_0000`,
+  `kernel-opensbi.bin` @ `0x8020_0000`) boot chain, and activated live
+  `frame_alloc` + hardware Sv39 paging (`satp = 0x8000000000080040`) inside the
+  S-mode Zig kernel.
+- **50 MHz 4-corner PVT timing closure & live DE10-Nano + Pi Zero 2 W silicon
+  bring-up:** Closed timing across all 4 Cyclone V corners (`Slow 100C`:
+  `50.63 MHz`, `+0.250 ns`; `Slow -40C`: `50.34 MHz`, `+0.136 ns`;
+  `TNS = 0.000 ns` everywhere; `14,242 ALMs (34%)`, `54 M10Ks (10%)`, ASM
+  checksum `0x03DE433E`) and verified zero-JTAG U-Boot RBF load, verbatim
+  OpenSBI v1.6 → `DBCN` → FDT → `frame_alloc` → live Sv39 `satp` → PLIC Context
+  1 `SEIP` (UART RX Source 2 & Mailbox IPC v2 Source 1 + GIC SPI `43`),
+  repeatable staged warm reboot with `0x83F0_0000` DDR3 canary persistence, and
+  legacy `--mode m`/`--mode s` backward compatibility on live hardware
+  ([37-sv39-plic-opensbi-board-bringup](bringup-log/37-sv39-plic-opensbi-board-bringup.md)).
+
 ---
 
 ## Legacy Document ID Lookup (`docs/01`–`docs/29`)

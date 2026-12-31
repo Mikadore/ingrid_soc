@@ -9,14 +9,19 @@ BRAM stage-0 (0x0000, BOOT_FLAG_OPENSBI)
   -> S-mode Zig kernel-opensbi.bin (0x8020_0000, PLIC Context 1 SEIP + SBI v2.0 DBCN/TIME/SRST)
 ```
 
-> [!WARNING]
-> **Explicit verification boundary:** The `codex/sv39-plic-opensbi-mvp` milestone
-> has been verified in Verilator simulation (standalone Sv39/PLIC/CSR cocotb
-> benches and end-to-end `ingrid_fabric_sim` OpenSBI → Zig kernel boot with
-> PLIC `SEIP` mailbox/UART IRQs, IPC v2, and warm reboot). Neither the
-> 4-corner 50 MHz Quartus GHRD compile/STA nor live DE10-Nano board bring-up
-> has been executed yet; both remain explicit supervised steps below.
-> Never program hardware or write to an SD card implicitly.
+> [!NOTE]
+> **Verified on live DE10-Nano silicon (`c44bfc2`, 2026-12-31):** Both the
+> 4-corner 50 MHz Quartus GHRD compile/STA (`Slow 100C`: 50.63 MHz `+0.250 ns`,
+> `Slow -40C`: 50.34 MHz `+0.136 ns`, `TNS = 0.000 ns` across all 4 corners,
+> `14,242 ALMs (34%)`, `54 M10Ks (10%)`, ASM checksum `0x03DE433E`) and live
+> DE10-Nano + Pi Zero 2 W hardware bring-up (triple-stage OpenSBI v1.6 →
+> S-mode Zig kernel with live `frame_alloc` and hardware Sv39 `satp`, direct
+> S-mode PLIC `SEIP` UART RX + Mailbox IPC v2, GIC SPI `43`, and repeatable
+> staged warm reboot with DDR3 canary persistence) have been completed and
+> recorded in
+> [37-sv39-plic-opensbi-board-bringup.md](../history/bringup-log/37-sv39-plic-opensbi-board-bringup.md).
+> Never program hardware or write to an SD card implicitly; every step below
+> remains operator-explicit.
 
 ## 1. Host Artifact Build & Supervised 4-Corner 50 MHz Quartus STA
 
