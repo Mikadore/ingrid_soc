@@ -5900,10 +5900,11 @@ mod core_reboot_unit {
             );
         }
 
-        // 3. Repeatable warm OpenSBI reboot with ReuseDdr (--no-stage): ZERO DDR writes!
+        // 3. ReuseDdr (--no-stage) is rejected for BootMode::OpenSbi BEFORE touching
+        //    reset or DDR (upstream OpenSBI fw_jump mutates .data and patches DTB in place).
         let writes_before = state.lock().unwrap().ddr_write_count;
         state.lock().unwrap().steps.clear();
-        let report2 = hps
+        let reuse_err = hps
             .core_reboot(&CoreRebootOptions {
                 payload: RebootPayloadSource::ReuseDdr {
                     img_len: fw_bytes.len() as u64,
@@ -5914,19 +5915,43 @@ mod core_reboot_unit {
                 wait_mode: WaitMode::Poll,
                 ..Default::default()
             })
+            .unwrap_err();
+        assert!(matches!(
+            reuse_err,
+            HpsError::Boot(BootError::InvalidBootRange { .. })
+        ));
+        assert!(state.lock().unwrap().steps.is_empty());
+        assert_eq!(state.lock().unwrap().ddr_write_count, writes_before);
+
+        // 4. Repeatable staged OpenSBI reboot succeeds and preserves non-overlapping DDR canary.
+        let report2 = hps
+            .core_reboot(&CoreRebootOptions {
+                payload: RebootPayloadSource::StageOpenSbiBytes {
+                    opensbi_bytes: fw_bytes.clone(),
+                    dtb_bytes: dtb_bytes.clone(),
+                    kernel_bytes: kernel_bytes.clone(),
+                    opensbi_addr: OPENSBI_DEFAULT_FW_ADDR,
+                    dtb_addr: OPENSBI_DEFAULT_DTB_ADDR,
+                    kernel_addr: OPENSBI_DEFAULT_KERNEL_ADDR,
+                },
+                base: OPENSBI_DEFAULT_FW_ADDR,
+                entry: OPENSBI_DEFAULT_FW_ADDR,
+                mode: BootMode::OpenSbi,
+                wait_mode: WaitMode::Poll,
+                ..Default::default()
+            })
             .unwrap();
-        assert!(!report2.staged_to_ddr);
+        assert!(report2.staged_to_ddr);
         assert_eq!(report2.mode, BootMode::OpenSbi);
         assert_eq!(report2.restart.epoch_before, 1);
         assert_eq!(report2.restart.epoch_after, 2);
-        assert_eq!(state.lock().unwrap().ddr_write_count, writes_before);
         assert_eq!(
-            state.lock().unwrap().steps,
-            vec![
-                RebootStep::RestartHold,
-                RebootStep::CoreRelease,
-                RebootStep::Doorbell(platform::MBOX_CMD_BOOT, BOOT_FLAG_OPENSBI, 1),
-            ]
+            u64::from_le_bytes(
+                state.lock().unwrap().ddr[canary_off..canary_off + 8]
+                    .try_into()
+                    .unwrap()
+            ),
+            0xCAFE_BABE_1234_5678
         );
     }
 }

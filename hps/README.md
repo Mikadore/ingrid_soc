@@ -301,6 +301,7 @@ ingrid-hps core restart [--hold|--auto-resume] [--timeout-ms MS] [--hw-timeout-c
 ingrid-hps core restart-clear [--timeout] [--overlap]
 ingrid-hps core restart-timeout [--cycles N]
 ingrid-hps core reboot (--payload FILE | --no-stage --img-len BYTES) [--base ADDR] [--entry-pc ADDR] [--mode m|s] [--wait-mode auto|irq|poll] [--timeout-ms MS] [--hw-timeout-cycles N] [--dev-mem]
+ingrid-hps core reboot --mode opensbi --opensbi FW.bin --dtb INGRID.dtb --payload KERNEL.bin [--opensbi-addr ADDR] [--dtb-addr ADDR] [--kernel-addr ADDR] [--wait-mode auto|irq|poll] [--timeout-ms MS] [--hw-timeout-cycles N] [--dev-mem]
 ```
 
 `--sysfs-root` / `INGRID_SYSFS_ROOT` and `--dev-root` / `INGRID_DEV_ROOT`
@@ -554,15 +555,19 @@ before reading/writing the seven-bit PIO.
   quiesce watchdog cycle threshold (`0` disables the watchdog; default
   `5_000_000`, 100 ms).
 - `core reboot (--payload FILE | --no-stage --img-len BYTES) [--mode m|s] ...`
-  performs a single unified, idempotent DDR-safe warm core reset and DDR boot
+  and `core reboot --mode opensbi --opensbi FW.bin --dtb INGRID.dtb --payload KERNEL.bin ...`
+  perform a single unified, idempotent DDR-safe warm core reset and DDR boot
   from any core state (held, bootloader idle, running M-mode, or running
   S-mode): pre-validates the DDR boot range (`InvalidBootRange`) before
   touching reset registers, runs `core restart --hold` (reporting typed
   `DrainStage` timeouts on stall without releasing the core), stages &
   verifies `[base, base+len)` in DDR while the core is held in reset (or
-  verifies DDR readability with zero DDR writes under `--no-stage`), releases
-  the core, waits for `CORE_STATUS.CORE_READY` (`Mailbox::wait_ready_with_mode`),
-  and executes the ordered mailbox boot handoff.
+  verifies DDR readability with zero DDR writes under `--no-stage` for
+  `--mode m` / `--mode s`; `--no-stage` is intentionally rejected for
+  `--mode opensbi` because upstream OpenSBI `fw_jump.bin` mutates `.data` and
+  patches the DTB in place), releases the core, waits for
+  `CORE_STATUS.CORE_READY` (`Mailbox::wait_ready_with_mode`), and executes the
+  ordered mailbox boot handoff.
 
 ## FPGA manager behind the API
 

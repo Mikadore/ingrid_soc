@@ -295,7 +295,9 @@ pub enum RebootPayloadSource {
     StageBytes(Vec<u8>),
     /// Reuse an image already present in DDR (`--no-stage`): perform ZERO DDR
     /// writes, verify DDR readability at `[base, base + img_len)`, and boot
-    /// directly from preserved DDR.
+    /// directly from preserved DDR. Supported for `BootMode::Machine` and
+    /// `BootMode::Supervisor` only (rejected for `BootMode::OpenSbi` because
+    /// upstream OpenSBI `fw_jump` mutates `.data` and patches the DTB in place).
     ReuseDdr { img_len: u64 },
     /// Triple-stage OpenSBI boot from files: stage `fw_jump.bin` @ `opensbi_addr`
     /// (`0x8000_0000`), `ingrid.dtb` @ `dtb_addr` (`0x801F_0000`), and `kernel.bin`
@@ -331,7 +333,7 @@ pub struct CoreRebootOptions {
     pub timeout_ms: u64,
     pub hw_timeout_cycles: Option<u32>,
     pub ddr_selector: DdrSelector,
-    /// Optional explicit DTB address when `mode == BootMode::OpenSbi` (used by `ReuseDdr`).
+    /// Optional explicit DTB address when `mode == BootMode::OpenSbi`.
     pub dtb_addr: Option<u64>,
 }
 
@@ -1611,11 +1613,15 @@ impl IngridHps {
                 )
             }
             RebootPayloadSource::ReuseDdr { img_len } => {
-                boot::validate_boot_range(options.base, options.entry, *img_len)?;
                 if options.mode == BootMode::OpenSbi {
-                    let dtb = options.dtb_addr.unwrap_or(boot::OPENSBI_DEFAULT_DTB_ADDR);
-                    BootMode::opensbi_flags_for_dtb(dtb)?;
+                    return Err(HpsError::Boot(BootError::InvalidBootRange {
+                        base: options.base,
+                        entry: options.entry,
+                        img_len: *img_len,
+                        reason: "BootMode::OpenSbi cannot use ReuseDdr (--no-stage); upstream OpenSBI fw_jump mutates .data and patches the DTB in place and must be re-staged",
+                    }));
                 }
+                boot::validate_boot_range(options.base, options.entry, *img_len)?;
                 (
                     ResolvedStaging::Reuse,
                     options.base,

@@ -1697,8 +1697,12 @@ fn e2e_opensbi_triple_stage_boot_plic_ipc_and_warm_reboot() {
         "expected OpenSBI boot banner in UART log:\n{uart_log}"
     );
     assert!(
-        uart_log.contains("INGRID KERNEL OPENSBI S-MODE"),
-        "expected Zig DBCN early banner in UART log:\n{uart_log}"
+        uart_log.contains("INGRID KERNEL OPENSBI S-MODE\r\n"),
+        "expected Zig DBCN early banner with clean CRLF in UART log:\n{uart_log}"
+    );
+    assert!(
+        !uart_log.contains("\r\r\n"),
+        "unexpected double-CR (\\r\\r\\n) in OpenSBI/DBCN UART log:\n{uart_log:?}"
     );
     assert!(
         uart_log.contains("ext[dbcn=1 time=1 srst=1]"),
