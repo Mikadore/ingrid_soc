@@ -13,15 +13,16 @@ generated Markdown reference table included in the Sphinx build.
 
 ## Core Address Space (`core_pll.outclk0`, 50 MHz default — `ingrid_spade_core_wrapper`)
 
-All addresses below are 32-bit byte addresses seen by the RV64IM core on its
-single 64-bit Avalon-MM master. `ingrid_spade_core_wrapper` routes the valid
-low windows (`0x0000_0000..0x0000_7FFF` and `0x0002_0000..0x0002_03FF`) onto
-`avm` (`mm_interconnect_0`), routes the 64 MiB DDR3 alias
-(`0x8000_0000..0x83FF_FFFF`) through `ingrid_cache_l1_v0` onto direct 256-bit
-`avm_ddr` (`hps_0.f2h_sdram0_data`), and intercepts any other 32-bit address
-locally (read returns `0`, write dropped, sticky `CACHE_CTRL.STATUS.ERR_UNMAPPED`,
-zero transactions emitted on `avm` or `avm_ddr`). Nonzero upper-32-bit
-addresses (`addr >> 32 != 0`) trap pre-bus inside `src/main.spade`.
+All addresses below are 32-bit byte addresses seen by the RV64IMACSU core on
+its single 64-bit Avalon-MM master. `ingrid_spade_core_wrapper` routes the
+valid low-bus windows (`0x0000_0000..0x0000_7FFF`, `0x0002_0000..0x0002_03FF`,
+and PLIC `0x0C00_0000..0x0C3F_FFFF`) onto `avm` (`mm_interconnect_0`), routes
+the 64 MiB DDR3 alias (`0x8000_0000..0x83FF_FFFF`) through `ingrid_cache_l1_v0`
+onto direct 256-bit `avm_ddr` (`hps_0.f2h_sdram0_data`), and intercepts any
+other 32-bit address locally (read returns `0`, write dropped, sticky
+`CACHE_CTRL.STATUS.ERR_UNMAPPED`, zero transactions emitted on `avm` or
+`avm_ddr`). Nonzero upper-32-bit addresses (`addr >> 32 != 0`) trap pre-bus
+inside `src/main.spade`.
 
 The core clock frequency is declared once in `build.py`
 (`PlatformMapConfig.core_clock_hz = 50_000_000`), which drives the staged
@@ -34,6 +35,7 @@ The core clock frequency is declared once in `build.py`
 | `0x0002_0100` | `0x0002_0200` | 256 B | `ingrid_uart.s0` (64-bit lane 0 registers) | `core_pll` (50 MHz default) | [Fabric UART](../features/fabric-uart.md) |
 | `0x0002_0200` | `0x0002_0300` | 256 B | `ingrid_clint.s0` (`MSIP`, `MTIME`, `MTIMECMP`) | `core_pll` (50 MHz default) | [CLINT](../features/clint.md) |
 | `0x0002_0300` | `0x0002_0400` | 256 B | `ingrid_cache_ctrl.s0` (DDR/cache control & status) | `core_pll` (50 MHz default) | [DDR3 & L1 Cache](../features/ddr3-and-l1-cache.md) |
+| `0x0C00_0000` | `0x0C40_0000` | 4 MiB | `ingrid_plic.s0` (`sifive,plic-1.0.0`, 4 sources, 2 contexts M/S) | `core_pll` (50 MHz default) | [PLIC](../features/plic.md) |
 | `0x8000_0000` | `0x8400_0000` | 64 MiB | `ingrid_cache_l1_v0` → `avm_ddr` → `hps_0.f2h_sdram0_data` (HPS phys `0x3000_0000..0x33FF_FFFF`) | `core_pll` (direct 1:1 256-bit WORDS) | [DDR3 & L1 Cache](../features/ddr3-and-l1-cache.md) |
 
 ### Shared 32 KiB BRAM Partitioning (Uncached)
@@ -114,8 +116,9 @@ outside PMP scope. In addition, PMP applies identically to S-mode and U-mode
 U-mode. For S/U isolation and virtual addressing, `ingrid_spade_core`
 integrates the **Bare + Sv39 MMU** (`src/mmu.spade`, writable `satp` MODE
 `0`/`8`, 16-entry FF TLB, `SFENCE.VMA`); every Sv39 PTW PTE load shares this
-same 30-bit PMP checker (`8-byte non-M Load`) before hitting memory, and the
-translated final physical address is checked again with `rsp_eff_is_m_mode`.
+same 29-bit PMP checker (`pmp_access_allowed_pa32`, 8-byte non-M Load) before
+hitting memory, and the translated final physical address is checked again with
+`rsp_eff_is_m_mode`.
 See [Unified Memory Model, PMAs, Ordering & Coherence](./memory-model-and-coherence.md),
 [Sv39 Memory Management Unit](../core-overview/mmu-sv39.md),
 [PLIC](../features/plic.md), and
@@ -165,23 +168,26 @@ Cyclone V `hps_0.f2h_irq0[31:0]` maps to ARM Cortex-A9 GIC interrupt IDs `72..10
 
 ## Interrupt & Counter Routing (Core M/S/U Modes)
 
-The core samples three active-high level M-mode interrupt inputs plus three
-software-injectable S-mode interrupt pending bits (`mip.SSIP`/`STIP`/`SEIP`,
-delegatable via `mideleg = 0x0222`) at instruction `FetchRequest` boundaries
-(and wakes from M-mode or S-mode `WFI` on any enabled pending source, ignoring
-global `MIE`/`SIE` during sleep). M-mode interrupts are always globally enabled
-while executing in S-mode or U-mode (gated by `mstatus.MIE` only in M-mode);
-delegated S-mode interrupts are gated by `sstatus.SIE` in S-mode and always
-enabled in U-mode. U-mode `WFI` traps as Illegal Instruction:
+The core samples four active-high level hardware interrupt inputs
+(`irq_m_external` from PLIC Context 0, `irq_s_external` from PLIC Context 1,
+`irq_software` and `irq_timer` from CLINT) plus three software-writable S-mode
+pending latches (`seip_r`/`stip_r`/`ssip_r`, delegatable via `mideleg = 0x0222`,
+with `mip.SEIP` reading as `seip_r || irq_s_external`) at instruction
+`FetchRequest` boundaries (and wakes from M-mode or S-mode `WFI` on any enabled
+pending source, ignoring global `MIE`/`SIE` during sleep). M-mode interrupts are
+always globally enabled while executing in S-mode or U-mode (gated by
+`mstatus.MIE` only in M-mode); delegated S-mode interrupts are gated by
+`sstatus.SIE` in S-mode and always enabled in U-mode. U-mode `WFI` (and S-mode
+`WFI` when `mstatus.TW == 1`) traps as Illegal Instruction:
 
 | Source / Bit | `mip` / `mie` Bit | Cause Code | Priority | Origin / Delivery |
 |---|---|---|---|---|
-| `MEIP` / `MEIE` (`irq_external`) | bit 11 | `11` | 1 (highest) | Wired OR of `ingrid_mailbox` (`clk_0`→`core_pll` `altera_irq_clock_crosser`) and `ingrid_uart` (native `core_pll`); handled by resident M-monitor in S-mode boots |
+| `MEIP` / `MEIE` (`irq_m_external`) | bit 11 | `11` | 1 (highest) | `ingrid_plic` Context 0 (Source 1 = `ingrid_mailbox` via `altera_irq_clock_crosser`, Source 2 = `ingrid_uart` native `core_pll`, Sources 3–4 spare) |
 | `MSIP` / `MSIE` (`irq_software`) | bit 3 | `3` | 2 | `ingrid_clint.irq_software` (`MSIP[0]`, native `core_pll`) |
-| `MTIP` / `MTIE` (`irq_timer`) | bit 7 | `7` | 3 | `ingrid_clint.irq_timer` (`MTIME >= MTIMECMP`, native `core_pll`); M-monitor masks `MTIE` and injects `STIP` |
-| `SEIP` / `SEIE` | bit 9 | `9` | 4 | Software-writable `mip.SEIP` (delegated when `mideleg[9] == 1`) |
-| `SSIP` / `SSIE` | bit 1 | `1` | 5 | Software-writable `mip.SSIP` / `sip.SSIP`; raised by M-monitor on `m2s_events` enqueue or `CMD_IPC` epoch bump |
-| `STIP` / `STIE` | bit 5 | `5` | 6 (lowest) | Software-writable `mip.STIP`; injected by M-monitor on `MTI` and cleared by `SBI_FID_SET_TIMER` |
+| `MTIP` / `MTIE` (`irq_timer`) | bit 7 | `7` | 3 | `ingrid_clint.irq_timer` (`MTIME >= MTIMECMP`, native `core_pll`); M-monitor / OpenSBI masks `MTIE` and injects `STIP` |
+| `SEIP` / `SEIE` (`irq_s_external` \|\| `seip_r`) | bit 9 | `9` | 4 | `ingrid_plic` Context 1 hardware external interrupt ORed with software-writable `seip_r` (delegated when `mideleg[9] == 1`) |
+| `SSIP` / `SSIE` | bit 1 | `1` | 5 | Software-writable `mip.SSIP` / `sip.SSIP`; raised by M-monitor / OpenSBI on IPI or `m2s_events` enqueue |
+| `STIP` / `STIE` | bit 5 | `5` | 6 (lowest) | Software-writable `mip.STIP`; injected by M-monitor / OpenSBI on `MTI` and cleared by `SBI_FID_SET_TIMER` |
 
 In addition, `ingrid_clint` exports its live 64-bit `mtime_value` (`core_pll`,
 `clint_tick_hz = 50 MHz`) directly over a dedicated QSys conduit into
@@ -201,5 +207,6 @@ tables are rendered automatically from `PlatformMapConfig` in `build.py` by
 - [System Architecture Overview](./system-overview.md)
 - [Unified Memory Model, PMAs, Ordering & Coherence](./memory-model-and-coherence.md)
 - [Generated Platform Map Reference](./generated-platform-map.md)
-- [Sv39 Memory Management Unit (Standalone Unit)](../core-overview/mmu-sv39.md)
+- [Sv39 Memory Management Unit](../core-overview/mmu-sv39.md)
+- [Platform-Level Interrupt Controller (PLIC)](../features/plic.md)
 - [DDR3 Main Memory & Unified L1 Cache](../features/ddr3-and-l1-cache.md)

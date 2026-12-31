@@ -105,11 +105,11 @@ system integration (documented further in the Avalon section below).
 ### FENCE and FENCE.I (`Zifencei`)
 
 `FENCE` (`funct3 = 000`) holds `order_req` until the platform wrapper completes
-the five low-bus write-commit barrier reads and drains all dirty Cyclone V DDR
+the six low-bus write-commit barrier reads and drains all dirty Cyclone V DDR
 banks (`order_ack`), guaranteeing prior posted writes across low-bus clock
 crossers and multi-bank SDRAM are visible before subsequent operations.
 `FENCE.I` (`Zifencei` v2.0, `funct3 = 001`, `imm12`/`rs1`/`rd` ignored, legal
-in M/S/U) asserts both `order_req` and `fence_i_req`, running the same five
+in M/S/U) asserts both `order_req` and `fence_i_req`, running the same six
 low-bus barriers and DDR dirty-bank drain followed by a 1-cycle unified L1
 invalidation (`ingrid_cache_l1_v0` `inval_req`/`inval_ack`), and clears the
 core-local `Zalrsc` reservation on commit so self-modifying code in both BRAM
@@ -141,18 +141,17 @@ master, the `avm_ddr` 256-bit WORDS DDR3 Avalon-MM master, the `status` conduit
 Gray-coded `drain_stage_gray[3:0]`), the `control` conduit (`core_release`,
 `restart_req`, `reset_phase_go`), the `maint` conduit to `ingrid_cache_ctrl`
 (`drain_req`/`inval_req`/`drain_done`/`inval_done`/`busy`/`err_protocol`/`err_unmapped`),
-point-to-point `uart_soft_reset`, `clint_soft_reset`, and
-`cache_ctrl_soft_reset` conduits (all driven from registered `periph_soft_rst`
-to satisfy QSys 1-to-1 conduit rules), the `debug` conduit described above, a
-2-bit `irq_external` interrupt receiver vector, and separate `irq_software` /
-`irq_timer` conduits. The wrapper reduces `irq_external` to the core's scalar
-input and wires `irq_software` and `irq_timer` from `ingrid_clint`. In the
-saved system:
+point-to-point `uart_soft_reset`, `clint_soft_reset`,
+`cache_ctrl_soft_reset`, and `plic_soft_reset` conduits (all driven from
+registered `periph_soft_rst` to satisfy QSys 1-to-1 conduit rules), the `debug`
+conduit described above, `irq_m_external` / `irq_s_external` conduits from
+`ingrid_plic`, and separate `irq_software` / `irq_timer` conduits from
+`ingrid_clint`. In the saved system:
 
 - `avm` connects to `onchip_memory2_0.s2` (64-bit data port of the dual-port
   **32 KiB** on-chip BRAM at `0x0000_0000..0x0000_7FFF`), `ingrid_mailbox.s0`
   at `0x20000`, `ingrid_uart.s0` at `0x20100`, `ingrid_clint.s0` at `0x20200`,
-  and `ingrid_cache_ctrl.s0` at `0x20300`.
+  `ingrid_cache_ctrl.s0` at `0x20300`, and `ingrid_plic.s0` at `0x0C00_0000`.
 - `avm_ddr` connects directly 1:1 to `hps_0.f2h_sdram0_data` (256-bit WORDS,
   `f2h_sdram0_clock = core_pll.outclk0`, `avm_ddr_burstcount = 1`), mapping
   core `0x8000_0000..0x83FF_FFFF` to HPS physical `0x3000_0000..0x33FF_FFFF`
@@ -224,13 +223,14 @@ simulation/toolchain compatibility update has not been re-run on the board.
   `f2h_sdram0` are therefore **never** soft-reset. Instead, `ingrid_bringup`
   drives a synchronized quiesce handshake: the wrapper stops forwarding new
   core commands while preserving Avalon command stability (`waitrequest`),
-  waits for any in-flight core read response, executes **5 sequential
+  waits for any in-flight core read response, executes **6 sequential
   side-effect-free low-bus barrier reads** (`BRAM 0x0`, `MBOX ID 0x20000`,
-  `UART STATUS 0x20108`, `CLINT MSIP 0x20200`, `CACHE_CTRL ID 0x20300`) to
-  guarantee all prior posted writes have committed across the clock crossings,
-  drains any dirty DDR3 banks via `dirty_bank_mask[7:0]` + `cache.drain`, and
-  runs `cache.inval` before synchronously resetting the core, `ingrid_uart`,
-  `ingrid_clint`, `ingrid_mailbox`, and `ingrid_cache_ctrl` (`soft_reset`).
+  `UART STATUS 0x20108`, `CLINT MSIP 0x20200`, `CACHE_CTRL ID 0x20300`,
+  `PLIC PENDING 0x0C00_1000`) to guarantee all prior posted writes have committed across
+  the clock crossings, drains any dirty DDR3 banks via `dirty_bank_mask[7:0]` +
+  `cache.drain`, and runs `cache.inval` before synchronously resetting the core,
+  `ingrid_uart`, `ingrid_clint`, `ingrid_plic`, `ingrid_mailbox`, and
+  `ingrid_cache_ctrl` (`soft_reset`).
   Only after reset completes does `ingrid_bringup` either park the core in
   reset (`AUTO_RESUME=0`) or release it to restart from PC `0x0000`
   (`AUTO_RESUME=1`). See

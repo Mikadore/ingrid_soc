@@ -53,16 +53,25 @@ sets. The repository root is itself a Swim project (`swim.toml` + `swim.lock`),
 so the Spade LSP works from a plain editor window on the repo folder.
 
 The RTL core (`src/main.spade`) is native RV64: `XLEN=64`, 32-bit instruction
-encoding, and `ADDR_WIDTH=32` are separate. It implements RV64I, RV64M (all 13
-multiply/divide instructions), Zicsr/MRET M-mode traps and interrupts, genuine
-`WFI`, and core-domain Avalon-MM peripherals (`ingrid_uart` at `0x20100`,
-`ingrid_clint` at `0x20200`). The HPS boot flow boots a Quartus-initialized
-Zig bootloader from the shared 128 KiB BRAM, waits in `WFI`, validates an
-HPS-submitted `BOOT` request through the `ingrid_mailbox` doorbell, and
-transfers to the payload. The Zig soft-core firmware and Rust HPS boundary
-library/CLI remain separate workflows (Zig stays outside Cargo); see
+encoding, and `ADDR_WIDTH=32` are separate. It implements `RV64IMACSU` +
+`Zicsr`/`Zicntr`/`Zihpm` (0-mapped)/`Zifencei`/`Zba`/`Zbb`/`Zbs`/`Zcb`/
+`Zicbom`/`Zicbop`/`Zicboz`/`Zicond`/`Zihintntl`/`Zihintpause`/`Zimop`/`Zcmop`,
+an integrated Bare/Sv39 MMU (`src/mmu.spade`, 16-entry TLB, `SFENCE.VMA`),
+8-entry PMP (`pmp_access_allowed_pa32`), a 2-bank M10K `regfile_sync` closing
+`>60 MHz` Cyclone V Slow-corner STA (Experiment 39), a 16 KiB direct-mapped
+write-through L1 cache (`src/cache_l1_v0.spade`) over 64 MiB DDR3
+(`f2h_sdram0`), and core-domain Avalon-MM peripherals (`ingrid_uart` at
+`0x20100`, `ingrid_clint` at `0x20200`, `ingrid_cache_ctrl` at `0x20300`, and
+SiFive `ingrid_plic` at `0x0C00_0000`). The HPS boot flow boots a
+Quartus-initialized Zig bootloader/M-monitor from the 32 KiB shared BRAM,
+stages payloads or OpenSBI v1.6 + S-mode kernels / Buildroot RV64 Linux 6.12
+LTS into the 64 MiB DDR3 carveout, validates an HPS-submitted `BOOT` request
+through `ingrid_mailbox`, and supports repeatable warm core restarts. The Zig
+soft-core firmware and Rust HPS boundary library/CLI remain separate workflows
+(Zig stays outside Cargo); see
 [System Overview](docs/architecture/system-overview.md),
-[HPS Boot Handoff](docs/features/hps-boot-handoff.md), and
+[HPS Boot Handoff](docs/features/hps-boot-handoff.md),
+[Linux RV64 Bring-Up](docs/getting-started/linux-rv64-bringup.md), and
 [Zig Firmware Tree](docs/subsystems/firmware/zig-firmware.md).
 
 ## Vendor flow (one manual download required)
@@ -101,7 +110,10 @@ first-boot credentials come from the git-ignored `ingrid.local.toml` (see
 password is ever baked in). Flashing a physical card stays an explicit manual
 step (`ingrid deploy` is an honest stub). Static image validation does not
 establish a DE10-Nano boot; see
-[2026-12-30 UIO IRQ & Warm Restart Bring-Up](docs/history/bringup-log/31-hps-uio-irq-and-warm-restart-bringup.md)
-for the latest verified hardware state (using explicit JTAG FPGA programming;
-Rust-controlled FPGA programming, fabric UART RX board validation, and
-dedicated live RV64M/CLINT payload runs remain pending).
+[Bring-Up Log 37 — Sv39, PLIC & OpenSBI v1.6 Silicon Bring-Up](docs/history/bringup-log/37-sv39-plic-opensbi-board-bringup.md)
+and
+[Bring-Up Log 38 — Buildroot RV64IMAC Linux 6.12 LTS Board Bring-Up](docs/history/bringup-log/38-buildroot-linux-rv64-board-bringup.md)
+for the latest verified DE10-Nano silicon milestones (OpenSBI v1.6 → Sv39 Zig
+kernel and interactive Buildroot BusyBox `/bin/sh` on live hardware), and
+[Experiment 39 — Cyclone V Sv39 Fmax Optimization](docs/history/experiments/39-sv39-fmax-optimization.md)
+for the latest `>60 MHz` 4-corner Quartus STA results.

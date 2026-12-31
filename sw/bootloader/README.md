@@ -101,8 +101,8 @@ All constants come from the generated
    `mailbox.notifyHps()`, and return; nothing is consumed, so no handoff
    record and no ACK are written.
 9. **Warm-restart image retention:** HPS warm restart (`ingrid-hps core
-   restart`) runs the 5 low-bus barriers, DDR3 dirty-bank drain, and
-   L1 cache invalidation, then resets the core, UART, CLINT, mailbox, and
+   restart`) runs the 6 low-bus barriers, DDR3 dirty-bank drain, and
+   L1 cache invalidation, then resets the core, UART, CLINT, PLIC, mailbox, and
    `ingrid_cache_ctrl` while leaving the 32 KiB shared BRAM intact and
    restarting execution at PC `0x0000`. The bootloader bytes in
    `[0x0000, _bootloader_end)` must therefore not be overwritten while

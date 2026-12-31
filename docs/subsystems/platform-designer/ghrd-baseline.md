@@ -16,16 +16,18 @@
 > `hps_0.f2h_irq0[3]` (GIC SPI `43`, active-high level `4`), the
 > `core_pll`-domain `ingrid_uart` (`0x20100`, Arduino D0/D1, build-generated
 > baud divisor), the `core_pll`-domain `ingrid_clint` (`0x20200`, driving
-> `irq_software` and `irq_timer`), and the dual-clock `ingrid_cache_ctrl`
-> (`0x20300` core / `0xFF20_9000` HPS, `maint` conduit to the core wrapper).
+> `irq_software` and `irq_timer`), the dual-clock `ingrid_cache_ctrl`
+> (`0x20300` core / `0xFF20_9000` HPS, `maint` conduit to the core wrapper),
+> and the `core_pll`-domain SiFive `ingrid_plic` (`0x0C00_0000`, 4 sources,
+> 2 contexts driving `irq_m_external` and `irq_s_external`).
 > Synchronous soft-reset conduits (`mbox_soft_rst`, `uart_soft_rst`,
-> `clint_soft_rst`, `cache_ctrl_soft_rst`) allow repeatable HPS-requested warm
-> core restart (with 5 low-bus barriers + DDR bank-reordering drain +
-> L1 cache invalidation) without resetting `mm_interconnect_0`,
+> `clint_soft_rst`, `cache_ctrl_soft_rst`, `plic_soft_rst`) allow repeatable
+> HPS-requested warm core restart (with 6 low-bus barriers + DDR bank-reordering
+> drain + L1 cache invalidation) without resetting `mm_interconnect_0`,
 > `onchip_memory2_0`, or `f2h_sdram0`. `ghrd-rbf` emits a compressed `.rbf`
-> (`-o bitstream_compression=on`) matching DE10-Nano `MSEL=0x0A`. Mailbox and
-> UART external interrupts feed the core's 2-bit `irq_external` vector
-> (mailbox via the single `clk_0`→`core_pll` `altera_irq_clock_crosser`). See
+> (`-o bitstream_compression=on`) matching DE10-Nano `MSEL=0x0A`. Mailbox
+> (Source 1 via the single `clk_0`→`core_pll` `altera_irq_clock_crosser`) and
+> UART (Source 2) external interrupts feed `ingrid_plic`. See
 > [DDR3 Main Memory & Unified L1 Cache](../../features/ddr3-and-l1-cache.md),
 > [HPS Boot Handoff](../../features/hps-boot-handoff.md),
 > [Fabric UART](../../features/fabric-uart.md),
