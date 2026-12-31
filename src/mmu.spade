@@ -377,14 +377,54 @@ fn tlb_entry_matches_vpn(e: TlbEntry, vpn: uint<27>) -> bool {
     }
 }
 
-/// Balanced 2:1 priority reduction node for the TLB lookup tree (lower index wins).
-fn tlb_merge(h_lo: bool, e_lo: TlbEntry, h_hi: bool, e_hi: TlbEntry) -> (bool, TlbEntry) {
-    (h_lo || h_hi, if h_lo { e_lo } else { e_hi })
+/// Compact payload extracted from a matching TLB entry (27 bits instead of
+/// 56-bit `TlbEntry`, cutting TLB lookup mux routing congestion in half).
+struct TlbLookupPayload {
+    ppn20: uint<20>,
+    level: uint<2>,
+    r: bool,
+    w: bool,
+    x: bool,
+    u: bool,
+    d: bool,
 }
 
-/// Fully-associative 16-entry TLB lookup using a 4-level balanced binary reduction tree
-/// for 50 MHz Cyclone V timing closure.
-fn tlb_lookup(entries: [TlbEntry; 16], vpn: uint<27>) -> (bool, TlbEntry) {
+fn tlb_payload(e: TlbEntry) -> TlbLookupPayload {
+    TlbLookupPayload {
+        ppn20: e.ppn20,
+        level: e.level,
+        r: e.r,
+        w: e.w,
+        x: e.x,
+        u: e.u,
+        d: e.d,
+    }
+}
+
+/// 4-way priority mux for one 4-entry TLB group (lowest index wins; 27-bit
+/// payload fits in a single ALM mux stage instead of 2 serial 2:1 stages).
+fn tlb_group4(
+    m0: bool, e0: TlbEntry,
+    m1: bool, e1: TlbEntry,
+    m2: bool, e2: TlbEntry,
+    m3: bool, e3: TlbEntry,
+) -> (bool, TlbLookupPayload) {
+    let hit = m0 || m1 || m2 || m3;
+    let payload = if m0 {
+        tlb_payload(e0)
+    } else if m1 {
+        tlb_payload(e1)
+    } else if m2 {
+        tlb_payload(e2)
+    } else {
+        tlb_payload(e3)
+    };
+    (hit, payload)
+}
+
+/// Fully-associative 16-entry TLB lookup using a flat 4x4 group priority tree
+/// over the 27-bit lookup payload (replaces 4-level 56-bit binary tree).
+fn tlb_lookup(entries: [TlbEntry; 16], vpn: uint<27>) -> (bool, TlbLookupPayload) {
     let m0  = entries[0].valid  && tlb_entry_matches_vpn(entries[0],  vpn);
     let m1  = entries[1].valid  && tlb_entry_matches_vpn(entries[1],  vpn);
     let m2  = entries[2].valid  && tlb_entry_matches_vpn(entries[2],  vpn);
@@ -402,28 +442,22 @@ fn tlb_lookup(entries: [TlbEntry; 16], vpn: uint<27>) -> (bool, TlbEntry) {
     let m14 = entries[14].valid && tlb_entry_matches_vpn(entries[14], vpn);
     let m15 = entries[15].valid && tlb_entry_matches_vpn(entries[15], vpn);
 
-    // Level 1: 16 -> 8
-    let (h01,   e01)   = tlb_merge(m0,  entries[0],  m1,  entries[1]);
-    let (h23,   e23)   = tlb_merge(m2,  entries[2],  m3,  entries[3]);
-    let (h45,   e45)   = tlb_merge(m4,  entries[4],  m5,  entries[5]);
-    let (h67,   e67)   = tlb_merge(m6,  entries[6],  m7,  entries[7]);
-    let (h89,   e89)   = tlb_merge(m8,  entries[8],  m9,  entries[9]);
-    let (h1011, e1011) = tlb_merge(m10, entries[10], m11, entries[11]);
-    let (h1213, e1213) = tlb_merge(m12, entries[12], m13, entries[13]);
-    let (h1415, e1415) = tlb_merge(m14, entries[14], m15, entries[15]);
+    let (h0, g0) = tlb_group4(m0,  entries[0],  m1,  entries[1],  m2,  entries[2],  m3,  entries[3]);
+    let (h1, g1) = tlb_group4(m4,  entries[4],  m5,  entries[5],  m6,  entries[6],  m7,  entries[7]);
+    let (h2, g2) = tlb_group4(m8,  entries[8],  m9,  entries[9],  m10, entries[10], m11, entries[11]);
+    let (h3, g3) = tlb_group4(m12, entries[12], m13, entries[13], m14, entries[14], m15, entries[15]);
 
-    // Level 2: 8 -> 4
-    let (h03,   e03)   = tlb_merge(h01,   e01,   h23,   e23);
-    let (h47,   e47)   = tlb_merge(h45,   e45,   h67,   e67);
-    let (h811,  e811)  = tlb_merge(h89,   e89,   h1011, e1011);
-    let (h1215, e1215) = tlb_merge(h1213, e1213, h1415, e1415);
-
-    // Level 3: 4 -> 2
-    let (h07,  e07)  = tlb_merge(h03,  e03,  h47,   e47);
-    let (h815, e815) = tlb_merge(h811, e811, h1215, e1215);
-
-    // Level 4: 2 -> 1
-    tlb_merge(h07, e07, h815, e815)
+    let hit = h0 || h1 || h2 || h3;
+    let payload = if h0 {
+        g0
+    } else if h1 {
+        g1
+    } else if h2 {
+        g2
+    } else {
+        g3
+    };
+    (hit, payload)
 }
 
 /// Unified `SFENCE.VMA` invalidation predicate covering all 4 modes
@@ -674,16 +708,20 @@ pub entity ingrid_spade_mmu(
     // -------------------------------------------------------------------------
     // Registered response channel (`Respond`)
     // -------------------------------------------------------------------------
+    // Decoupled from `ptw_pmp_ok`, `tlb_hit`, and `tlb_perm_ok`:
+    //   - `PtwPmpCheck` unconditionally clears `rsp_paddr_r = 0` (if PMP passes,
+    //     `PtwDecode` overwrites it; if PMP or bus fails, `rsp_paddr_r == 0`).
+    //   - `TlbLookup` unconditionally latches `tlb_paddr` (when `!tlb_hit`,
+    //     `PtwPmpCheck` clears it; when `tlb_hit && !tlb_perm_ok`, `rsp_fault_r`
+    //     reports `PageFault` and `rsp_paddr` is invalid per contract).
     reg(clk) rsp_paddr_r: uint<32> reset(rst: 0u32) =
         if req_accept {
             if do_bare && !bare_hi_nonzero { trunc(req_vaddr) } else { 0u32 }
-        } else if is_tlb_lookup && tlb_hit {
-            if tlb_perm_ok { tlb_paddr } else { 0u32 }
-        } else if is_tlb_lookup && req_satp_ppn_hi_nonzero_r {
+        } else if is_tlb_lookup {
+            tlb_paddr
+        } else if is_ptw_pmp {
             0u32
-        } else if ptw_access_fault {
-            0u32
-        } else if is_ptw_decode && !ptw_descend {
+        } else if is_ptw_decode {
             if ptw_decode_ok { leaf_paddr } else { 0u32 }
         } else {
             rsp_paddr_r

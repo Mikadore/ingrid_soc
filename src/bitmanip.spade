@@ -201,35 +201,28 @@ fn slliuw_r4(a_w: uint<32>, sh: uint<6>) -> uint<64> {
     }
 }
 
-pub entity ingrid_bitmanip(
+pub entity ingrid_bitmanip_core(
     op: BitManipOp,
     a: uint<64>,
     b: uint<64>,
+    rot_sh: uint<6>,
 ) -> uint<64> {
     let a_w: uint<32> = trunc(a);
     let a_uw: uint<64> = zext(a_w);
     let a_b: uint<8> = trunc(a);
     let a_h: uint<16> = trunc(a);
     let sh6: uint<6> = trunc(b);
-    let sh5: uint<5> = trunc(b);
 
     // 1. Unified 3-stage radix-4 cyclic rotator for ROL/ROR/RORI/ROLW/RORW/RORIW/BEXT/BEXTI.
+    // `rot_sh` is precomputed and registered in `Execute` so `rot_r64_r4`
+    // launches directly from pure FFs (no `0 - sh6` adder or select before shift).
     let is_rot_w = match op {
         BitManipOp::ROLW => true,
         BitManipOp::RORW => true,
         BitManipOp::RORIW => true,
         _ => false,
     };
-    let neg_sh6: uint<6> = trunc(0u6 - sh6);
-    let neg_sh5: uint<5> = trunc(0u5 - sh5);
     let rot_in: uint<64> = if is_rot_w { concat(a_w, a_w) } else { a };
-    let rot_sh: uint<6> = match op {
-        BitManipOp::ROL => neg_sh6,
-        BitManipOp::ROLW => zext(neg_sh5),
-        BitManipOp::RORW => zext(sh5),
-        BitManipOp::RORIW => zext(sh5),
-        _ => sh6,
-    };
     let rot_out: uint<64> = rot_r64_r4(rot_in, rot_sh);
     let rot_w_out: uint<64> = sext_w64(trunc(rot_out));
     let slliuw_res: uint<64> = slliuw_r4(a_w, sh6);
@@ -424,6 +417,25 @@ pub entity ingrid_bitmanip(
     } else {
         slow_grp
     }
+}
+
+pub entity ingrid_bitmanip(
+    op: BitManipOp,
+    a: uint<64>,
+    b: uint<64>,
+) -> uint<64> {
+    let sh6: uint<6> = trunc(b);
+    let sh5: uint<5> = trunc(b);
+    let neg_sh6: uint<6> = trunc(0u6 - sh6);
+    let neg_sh5: uint<5> = trunc(0u5 - sh5);
+    let rot_sh: uint<6> = match op {
+        BitManipOp::ROL => neg_sh6,
+        BitManipOp::ROLW => zext(neg_sh5),
+        BitManipOp::RORW => zext(sh5),
+        BitManipOp::RORIW => zext(sh5),
+        _ => sh6,
+    };
+    inst ingrid_bitmanip_core(op:, a:, b:, rot_sh:)
 }
 
 // Flattened unit-test top for the RV64 Zba + Zbb + Zbs bit-manipulation unit.

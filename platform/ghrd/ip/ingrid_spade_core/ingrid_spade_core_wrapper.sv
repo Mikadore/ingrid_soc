@@ -378,10 +378,13 @@ module ingrid_spade_core_wrapper (
     // Low-bus Avalon-MM master (`avm` -> `mm_interconnect_0`).
     // All control terms are FFs; avm_waitrequest never feeds back.
     // ------------------------------------------------------------------
+    // `core_avm_read` and `core_avm_write` are mutually exclusive and
+    // `auto_drain_needed` only asserts on writes, so `avm_read` does not
+    // depend on `auto_drain_needed` (keeps dirty_bank_mask off latency-0 reads).
     wire barrier_read_en = (shim_state == C_BARRIER_ISSUE);
     assign avm_address    = bus_gated ? barrier_addr(barrier_idx) : core_avm_address;
     assign avm_read       = bus_gated ? barrier_read_en
-                                      : (!auto_drain_needed && is_low_valid && core_avm_read);
+                                      : (is_low_valid && core_avm_read);
     assign avm_write      = bus_gated ? 1'b0
                                       : (!auto_drain_needed && is_low_valid && core_avm_write);
     assign avm_writedata  = bus_gated ? 64'b0 : core_avm_writedata;

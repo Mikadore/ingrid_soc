@@ -31,21 +31,23 @@ pub entity regfile<#uint XLEN>(
 // `dbg_regs` provides an asynchronous combinational debug port for cocotb
 // harnesses; `dbg_value` is unconnected in `DE10_NANO_SoC_GHRD`, so Quartus
 // synthesis prunes `dbg_regs` completely (0 ALMs / 0 FFs on FPGA).
-pub entity regfile_sync<#uint XLEN>(
+// Scalar-port synchronous 1-cycle read, synchronous write M10K register file.
+// Passing un-wrapped `(wr_valid, wr_rd, wr_data)` avoids Option zero-gating on
+// all 64 bits of M10K `porta_datain` (M10K `we` already gates writes cleanly).
+pub entity regfile_sync_scalar<#uint XLEN>(
     clk: clock,
     rst: bool,
     rs1_addr: uint<5>,
     rs2_addr: uint<5>,
     dbg: uint<5>,
-    wr: Option<(uint<5>, uint<XLEN>)>,
+    wr_valid: bool,
+    wr_rd: uint<5>,
+    wr_data: uint<XLEN>,
 ) -> (uint<XLEN>, uint<XLEN>, uint<XLEN>) {
     let (rf1_rd, rf1_wr) = inst std::mem::simple_dual_port_ram::<uint<XLEN>, 32>(clk, clk);
     let (rf2_rd, rf2_wr) = inst std::mem::simple_dual_port_ram::<uint<XLEN>, 32>(clk, clk);
 
-    let (wr_en, wr_rd, wr_data) = match wr {
-        Some((rd, data)) => (!rst && rd != 0u5, rd, data),
-        None => (false, 0u5, 0),
-    };
+    let wr_en = wr_valid && !rst && (wr_rd != 0u5);
     let ram_wr = if wr_en { Option::Some((wr_rd, wr_data)) } else { Option::None };
     rf1_wr.write(ram_wr);
     rf2_wr.write(ram_wr);
@@ -78,6 +80,21 @@ pub entity regfile_sync<#uint XLEN>(
     };
 
     (rs1_out, rs2_out, dbg_regs[dbg])
+}
+
+pub entity regfile_sync<#uint XLEN>(
+    clk: clock,
+    rst: bool,
+    rs1_addr: uint<5>,
+    rs2_addr: uint<5>,
+    dbg: uint<5>,
+    wr: Option<(uint<5>, uint<XLEN>)>,
+) -> (uint<XLEN>, uint<XLEN>, uint<XLEN>) {
+    let (wr_valid, wr_rd, wr_data) = match wr {
+        Some((rd, data)) => (true, rd, data),
+        None => (false, 0u5, 0),
+    };
+    inst regfile_sync_scalar::<XLEN>(clk:, rst:, rs1_addr:, rs2_addr:, dbg:, wr_valid:, wr_rd:, wr_data:)
 }
 
 // Concrete, flattened test top for the RV64 specialization of the generic

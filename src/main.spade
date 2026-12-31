@@ -52,7 +52,7 @@ mod util;
 
 use ingrid_spade::alu::ingrid_alu;
 use ingrid_spade::avalon_mm::{AvalonMasterMM, require_avalon_width};
-use ingrid_spade::bitmanip::ingrid_bitmanip;
+use ingrid_spade::bitmanip::ingrid_bitmanip_core;
 use ingrid_spade::common::{
     AluOp, MulOp, DivOp, BitManipOp, AtomicOp, CboOp,
     BranchOp, HaltReason, SystemOp, MemoryOp,
@@ -313,6 +313,7 @@ struct PreparedExec {
     is_alu: bool,
     is_bitmanip: bool,
     bitmanip_op: BitManipOp,
+    bitmanip_rot_sh: uint<6>,
     is_multiply: bool,
     is_divide: bool,
     mul_op: MulOp,
@@ -397,13 +398,15 @@ entity ingrid_spade_core(
     decl next_data_translated;
     decl next_mmu_req_sent;
     decl next_in_mmu_translate;
+    decl next_pmp_use_ptw_g;
     decl next_pmp_core_g;
     decl next_pmp_hi_one;
     decl next_pmp_two_g;
     decl next_pmp_is_m;
     decl next_pmp_access;
     decl next_pmp_misalign_step;
-    decl writeback;
+    decl wb_valid;
+    decl wb_data;
     decl rf_rs1_addr;
     decl rf_rs2_addr;
 
@@ -440,6 +443,7 @@ entity ingrid_spade_core(
     reg(clk) prepared: PreparedExec reset(rst: PreparedExec {
         alu_op: AluOp::ADD, a: 0, b: 0, write_data: 0, rd: 0,
         is_alu: false, is_bitmanip: false, bitmanip_op: BitManipOp::None,
+        bitmanip_rot_sh: 0u6,
         is_multiply: false, is_divide: false,
         mul_op: MulOp::None, div_op: DivOp::None,
         is_load: false, is_store: false, memory_op: MemoryOp::None,
@@ -486,6 +490,9 @@ entity ingrid_spade_core(
     // Pre-registered PMP check inputs (decouples FSM state/translation muxes
     // from `pmp_access_allowed_pa32` with zero extra cycles on aligned accesses).
     reg(clk) in_mmu_translate_r: bool reset(rst: false) = next_in_mmu_translate;
+    // Dedicated low-fanout copy of `in_mmu_translate_r` driving only the 30-bit
+    // PMP granule mux (avoids FO=764 bloat on shared PMP paths).
+    reg(clk) pmp_use_ptw_g_r: bool reset(rst: false) = next_pmp_use_ptw_g;
     reg(clk) pmp_core_g_r: uint<30> reset(rst: 0u30) = next_pmp_core_g;
     reg(clk) pmp_hi_one_r: bool reset(rst: false) = next_pmp_hi_one;
     reg(clk) pmp_two_g_r: bool reset(rst: false) = next_pmp_two_g;
@@ -535,8 +542,9 @@ entity ingrid_spade_core(
     let raw_rs2: uint<5> = trunc(raw_canon >> 20);
     let raw_csr_addr: uint<12> = trunc(raw_canon >> 20);
     let decoded = DecodedInstruction::decode(raw_canon);
-    let (rs1_raw, rs2, dbg_read) = inst regfile::regfile_sync::<64>(
-        clk:, rst:, rs1_addr: rf_rs1_addr, rs2_addr: rf_rs2_addr, dbg: dbg_addr, wr: writeback,
+    let (rs1_raw, rs2, dbg_read) = inst regfile::regfile_sync_scalar::<64>(
+        clk:, rst:, rs1_addr: rf_rs1_addr, rs2_addr: rf_rs2_addr, dbg: dbg_addr,
+        wr_valid: wb_valid, wr_rd: prepared.rd, wr_data: wb_data,
     );
     // Pure opcode-only operand selection (2-3 LUTs, completely decoupled from
     // `decode_0` validity/bitmanip decode so DSP-packed `prepared.{a,b}` FFs
@@ -634,7 +642,9 @@ entity ingrid_spade_core(
     );
 
     let alu = inst ingrid_alu(op: prepared.alu_op, a: prepared.a, b: prepared.b);
-    let bitmanip_result = inst ingrid_bitmanip(op: prepared.bitmanip_op, a: prepared.a, b: prepared.b);
+    let bitmanip_result = inst ingrid_bitmanip_core(
+        op: prepared.bitmanip_op, a: prepared.a, b: prepared.b, rot_sh: prepared.bitmanip_rot_sh,
+    );
 
     // Sv39 & mstatus privilege/translation controls (pure FFs from csr).
     let mstatus_mprv: bool = (csr.mstatus & 0x00020000u64) != 0u64;
@@ -784,19 +794,15 @@ entity ingrid_spade_core(
     } else {
         memory_access_size(prepared.memory_op)
     };
-    let pmp_check_g: uint<30> = if in_mmu_translate_r {
+    let pmp_check_g: uint<30> = if pmp_use_ptw_g_r {
         trunc(mmu.ptw_addr_raw >> 2)
     } else {
         pmp_core_g_r
     };
-    let pmp_check_hi_one: bool = !in_mmu_translate_r && pmp_hi_one_r;
-    let pmp_check_two_g: bool = in_mmu_translate_r || pmp_two_g_r;
-    let pmp_check_is_m: bool = !in_mmu_translate_r && pmp_is_m_r;
-    let pmp_check_access = if in_mmu_translate_r {
-        PmpAccess::Load
-    } else {
-        pmp_access_r
-    };
+    let pmp_check_hi_one: bool = pmp_hi_one_r;
+    let pmp_check_two_g: bool = pmp_two_g_r;
+    let pmp_check_is_m: bool = pmp_is_m_r;
+    let pmp_check_access = pmp_access_r;
     let shared_pmp_ok = pmp_access_allowed_pa32(
         csr.pmpcfg0,
         csr.pmpaddr0, csr.pmpaddr1, csr.pmpaddr2, csr.pmpaddr3,
@@ -1000,22 +1006,21 @@ entity ingrid_spade_core(
     let wfi_trap = executing && !rst && is_wfi_op && !wfi_priv_illegal && !seq_ok;
     let execute_trap = executing && !rst
         && (is_illegal || is_ecall_op || is_ebreak_op || wfi_priv_trap || wfi_trap);
-    let execute_cause: uint<64> = if is_illegal {
-        2u64
-    } else if is_ecall_op {
+    // Match ECALL/EBREAK/WFI directly on `raw_canon` so neither `trap_cause_r`
+    // nor `trap_tval_r` waits on `decode_0`'s full `is_illegal` tree.
+    let raw_is_ecall = raw_canon == 0x00000073u32;
+    let raw_is_ebreak = raw_canon == 0x00100073u32;
+    let raw_is_wfi = raw_canon == 0x10500073u32;
+    let execute_cause: uint<64> = if raw_is_ecall {
         if csr.is_m_mode { 11u64 } else if csr.is_s_mode { 9u64 } else { 8u64 }
-    } else if is_ebreak_op {
+    } else if raw_is_ebreak {
         3u64
-    } else if is_wfi_op {
+    } else if raw_is_wfi {
         if wfi_priv_illegal { 2u64 } else { 1u64 }
     } else {
-        0u64
+        2u64
     };
-    // Match ECALL/EBREAK/WFI directly on `raw_canon` so `trap_tval_r` never
-    // waits on `decode_0`'s full `is_illegal` tree.
-    let raw_is_ecall_or_ebreak = raw_canon == 0x00000073u32 || raw_canon == 0x00100073u32;
-    let raw_is_wfi = raw_canon == 0x10500073u32;
-    let execute_tval: uint<64> = if raw_is_ecall_or_ebreak {
+    let execute_tval: uint<64> = if raw_is_ecall || raw_is_ebreak {
         0u64
     } else if raw_is_wfi && !wfi_priv_illegal {
         pc_plus_len
@@ -1255,7 +1260,25 @@ entity ingrid_spade_core(
     } else {
         fetched_r
     };
-    let next_fetch_lo_half = if beat1_needs_hi_beat || beat1_needs_hi_translate { beat1_half0 } else { fetch_lo_half_r };
+    // Latch low halfword unconditionally during `FetchResponse` (pure 1-FF
+    // `awaiting_fetch` enable, removing `shared_pmp_ok` fanout; `fetch_lo_half_r`
+    // is only ever read in `FetchHiResponse` after PMP succeeded).
+    let next_fetch_lo_half = if awaiting_fetch { beat1_half0 } else { fetch_lo_half_r };
+
+    // Precompute bitmanip rotator shift amount in `Execute` so `rot_r64_r4`
+    // launches directly from pure FFs in `Compute` (removes 6-bit subtractor
+    // and FO=64 select ahead of the rotator).
+    let prep_sh6: uint<6> = trunc(prepare_b);
+    let prep_sh5: uint<5> = trunc(prepare_b);
+    let prep_neg_sh6: uint<6> = trunc(0u6 - prep_sh6);
+    let prep_neg_sh5: uint<5> = trunc(0u5 - prep_sh5);
+    let prep_rot_sh: uint<6> = match decoded.bitmanip_op {
+        BitManipOp::ROL => prep_neg_sh6,
+        BitManipOp::ROLW => zext(prep_neg_sh5),
+        BitManipOp::RORW => zext(prep_sh5),
+        BitManipOp::RORIW => zext(prep_sh5),
+        _ => prep_sh6,
+    };
 
     // Enable `prepared` purely on 1-FF `executing` (Illegal/ECALL/EBREAK/WFI
     // enter TrapEntry/Wait and never read `prepared` before the next Execute).
@@ -1269,6 +1292,7 @@ entity ingrid_spade_core(
             is_alu,
             is_bitmanip,
             bitmanip_op: decoded.bitmanip_op,
+            bitmanip_rot_sh: prep_rot_sh,
             is_multiply, is_divide,
             mul_op: decoded.mul_op, div_op: decoded.div_op,
             is_load, is_store,
@@ -1416,7 +1440,9 @@ entity ingrid_spade_core(
     let next_csr_wen = if csr_compute_ok { csr.csr_write_enabled } else { csr_wen_r };
 
     // PC update: trap_target ONLY in TrapEntry (pure FF inputs -> CSR -> pc!);
-    // never polluted by PMP or fetch traps!
+    // in Compute, MRET/SRET/taken-target update `pc` without waiting for
+    // `target_ok`/`mret_target_ok`/`sret_target_ok` (on any trap, `trap_epc_r`
+    // latches old `pc` on this edge and `TrapEntry` overwrites `pc`).
     let seq_advance = csr_commit_done
         || (wait_wake && !wait_wake_trap)
         || alu_commit || bitmanip_commit || fence_commit || fence_i_commit
@@ -1424,23 +1450,29 @@ entity ingrid_spade_core(
         || branch_untaken_commit || mdu_commit || sc_fail_commit
         || load_commit || lr_commit || sc_success_commit || store_commit || amo_commit;
     let next_pc = if trap_commit { csr.trap_target }
-        else if mret_valid { mret_target }
-        else if sret_valid { sret_target }
-        else if jump_commit || branch_taken_commit { target }
+        else if computing && prepared.is_mret { mret_target }
+        else if computing && prepared.is_sret { sret_target }
+        else if computing && compute_taken_target { target }
         else if seq_advance { pc_plus_len }
         else { pc };
 
     // Pre-register PMP inputs on state transitions (zero dependency on
     // `shared_pmp_ok`, `alu.result`, `target_ok`, `seq_ok`, or `next_pc`!).
-    // On any Compute trap, `TrapEntry` overwrites `pmp_*_r` on `trap_commit`.
+    // Entering MMU translate pre-loads PTW PMP attributes `(hi_one=false,
+    // two_g=true, is_m=false, access=Load)` directly into FFs so `in_mmu_translate_r`
+    // never fans out across PMP entry logic.
+    let compute_is_data_op = prepared.is_load || prepared.is_store || prepared.is_atomic;
     let entering_mmu_translate = fetch_do_translate
         || beat1_needs_hi_translate
         || (computing && !rst && !compute_trap
-            && (prepared.is_load || prepared.is_store || prepared.is_atomic || prepared.is_cbo)
+            && (compute_is_data_op || prepared.is_cbo)
             && data_needs_mmu);
+    let pmp_enter_mmu = fetch_do_translate
+        || beat1_needs_hi_translate
+        || (computing && (compute_is_data_op || prepared.is_cbo) && data_needs_mmu);
     let next_in_mmu_translate = entering_mmu_translate || (in_mmu_translate_r && !mmu_done);
+    let next_pmp_use_ptw_g = next_in_mmu_translate;
 
-    let compute_is_data_op = prepared.is_load || prepared.is_store || prepared.is_atomic;
     let compute_uses_addr_pmp = compute_is_data_op || compute_taken_target;
     let entering_fetch_seq_non_compute = csr_commit_done
         || (wait_wake && !wait_wake_trap)
@@ -1481,7 +1513,9 @@ entity ingrid_spade_core(
     } else {
         pmp_core_g_r
     };
-    let next_pmp_hi_one: bool = if requesting_data && data_misaligned_needs_more {
+    let next_pmp_hi_one: bool = if pmp_enter_mmu {
+        false
+    } else if requesting_data && data_misaligned_needs_more {
         pmp_g_plus_1_carry
     } else if in_data_misalign_pmp {
         pmp_hi_one_r || pmp_g_plus_1_carry
@@ -1492,7 +1526,7 @@ entity ingrid_spade_core(
     } else {
         pmp_hi_one_r
     };
-    let next_pmp_two_g: bool = if cbo_translate_ok || checking_cbo {
+    let next_pmp_two_g: bool = if pmp_enter_mmu || cbo_translate_ok || checking_cbo {
         true
     } else if data_translate_ok {
         (data_size == 8u4) && ((mmu.rsp_paddr & 7u32) == 0u32)
@@ -1511,7 +1545,9 @@ entity ingrid_spade_core(
     } else {
         pmp_two_g_r
     };
-    let next_pmp_is_m: bool = if data_translate_ok || cbo_translate_ok {
+    let next_pmp_is_m: bool = if pmp_enter_mmu {
+        false
+    } else if data_translate_ok || cbo_translate_ok {
         mmu.rsp_eff_is_m_mode
     } else if computing {
         if compute_is_data_op || prepared.is_cbo {
@@ -1531,7 +1567,9 @@ entity ingrid_spade_core(
     } else {
         pmp_is_m_r
     };
-    let next_pmp_access = if cbo_translate_ok {
+    let next_pmp_access = if pmp_enter_mmu {
+        PmpAccess::Load
+    } else if cbo_translate_ok {
         if cbo_is_zero { PmpAccess::Store } else { PmpAccess::Load }
     } else if data_translate_ok {
         if prepared.is_load || prepared.is_lr { PmpAccess::Load } else { PmpAccess::Store }
@@ -1557,18 +1595,11 @@ entity ingrid_spade_core(
         pmp_misalign_step_r
     };
 
-    // Regfile writeback: 2-level balanced mux (Compute vs non-Compute) instead
-    // of a 9-deep serial priority chain, with local state-specific enables.
+    // Regfile writeback: flat 4:1 mux fed directly into scalar-port M10K
+    // `regfile_sync_scalar` (zero Option zero-gating on M10K `porta_datain`).
     let wb_valid = (csr_commit_done && prepared.rd != 0u5)
         || alu_commit || bitmanip_commit || jump_commit || mdu_commit
         || sc_fail_commit || sc_success_commit || load_commit || lr_commit || amo_commit;
-    let wb_compute_data: uint<64> = if prepared.is_alu {
-        alu.result
-    } else if prepared.is_bitmanip {
-        bitmanip_result
-    } else {
-        pc_plus_len
-    };
     let wb_other_data: uint<64> = match state {
         CoreState::CsrCommit => csr_old_r,
         CoreState::MduResponse => mdu_response_result,
@@ -1576,8 +1607,18 @@ entity ingrid_spade_core(
         CoreState::AtomicOrderAfter => 1u64,
         _ => if prepared.is_sc { 0u64 } else { load_value },
     };
-    let wb_data: uint<64> = if computing { wb_compute_data } else { wb_other_data };
-    let writeback = if wb_valid { Some((prepared.rd, wb_data)) } else { None };
+    let wb_sel_alu = computing && prepared.is_alu;
+    let wb_sel_bitmanip = computing && prepared.is_bitmanip;
+    let wb_sel_link = computing && !prepared.is_alu && !prepared.is_bitmanip;
+    let wb_data: uint<64> = if wb_sel_alu {
+        alu.result
+    } else if wb_sel_bitmanip {
+        bitmanip_result
+    } else if wb_sel_link {
+        pc_plus_len
+    } else {
+        wb_other_data
+    };
 
     let next_state = match state {
         CoreState::FetchRequest => if fetch_request_trap {
