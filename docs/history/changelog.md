@@ -277,7 +277,7 @@ records**. For current behavior, always consult the living docs under
   ([34-l1-cache-v0-board-results](experiments/34-l1-cache-v0-board-results.md)).
 
 ### Phase 12 — Standalone RV64 Sv39 MMU Unit (`src/mmu.spade`) (2026-12-30)
-- **Standalone Sv39 + Bare MMU (`src/mmu.spade`, `sim/test/test_spade_mmu.py`):**
+- **Standalone Sv39 + Bare MMU (`src/mmu.spade`, `sim/test/test_spade_mmu.py`, `64b9885`..`abd6d85`):**
   Implemented `ingrid_spade_mmu` (with `ingrid_spade_mmu_dut` simulation
   boundary) supporting Bare / M-mode bypass (with `mstatus.MPRV` for data
   accesses), Sv39 canonical VA checks, 3-level radix-512 Svade page-table walks
@@ -285,7 +285,9 @@ records**. For current behavior, always consult the living docs under
   checks with architectural PageFault-before-AccessFault priority, latency-≥-0
   PTW responses, and a 16-entry unified FF TLB (4-level balanced lookup tree,
   round-robin replacement, 1-cycle `SFENCE.VMA` across all 4 modes + propagated
-  non-leaf `G` bit + superpage invalidation).
+  non-leaf `G` bit + superpage invalidation)
+  ([Sv39 MMU](../core-overview/mmu-sv39.md),
+  [35-sv39-mmu-architecture-and-contract](decisions/35-sv39-mmu-architecture-and-contract.md)).
 - **Verification boundary:** Verified via Spade compile (`uv run ingrid build spade`),
   standalone Verilator cocotb contract suite (`test_spade_mmu`, `12/12` pass),
   and Python build-graph tests (`uv run pytest`). Not yet wired into
@@ -350,6 +352,27 @@ records**. For current behavior, always consult the living docs under
   `scounteren[31:3]`/`mcountinhibit[31:3]` kept WARL-0 per the RISC-V
   Privileged Spec, plus the hardware-grounded
   [Future Real Performance Counters Roadmap](../core-overview/csr-and-traps.md#7-future-real-performance-counters-roadmap)).
+
+### Phase 14 — Critical-Path Timing Fix (`sc_failed_r`) & MMU / Memory Semantics Docs (2026-12-31)
+- **PMP-to-regfile critical-path fix (`1065b31`):** Added `sc_failed_r` in
+  `src/main.spade` to latch failed Store-Conditional reservation-miss status in
+  `DataRequest` and commit `rd = 1`, `pc + len`, `minstret`, and reservation
+  clear in `AtomicOrderAfter` on `order_ack` (zero extra cycles), removing the
+  ~6 ns `shared_pmp_ok -> sc_fail_commit -> writeback -> regfile_0|regs[*]`
+  path that caused a `-0.033 ns` (`49.92 MHz`) Slow −40 °C setup violation
+  under Cyclone V placement seed variation.
+- **Living docs, immutable records & `AGENTS.md` policy:** Added dedicated
+  living documentation for the standalone Sv39 MMU
+  ([Sv39 MMU](../core-overview/mmu-sv39.md)) and the unified memory model &
+  coherence architecture
+  ([Memory Model & Coherence](../architecture/memory-model-and-coherence.md)),
+  recorded the standalone Sv39 MMU architecture/contract decision
+  ([35-sv39-mmu-architecture-and-contract](decisions/35-sv39-mmu-architecture-and-contract.md))
+  and Phase 10–13 memory/cache/50 MHz timing engineering lessons
+  ([36-memory-cache-and-50mhz-timing-lessons](experiments/36-memory-cache-and-50mhz-timing-lessons.md)),
+  and updated `AGENTS.md` to enforce continuous living-doc maintenance,
+  dedicated docs for nontrivial features, immutable lessons capture, and
+  accurate platform/scope boundaries.
 
 ---
 

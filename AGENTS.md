@@ -141,9 +141,11 @@
 - Do not invent Platform Designer HPS component parameters, bridge choices,
   pin assignments, address maps, or IRQ assignments. Keep
   `qsys-hps-revision-1` blocked until those facts are confirmed.
-- Document caches, traps/CSRs, Linux support, and other later features as
-  roadmap items. Do not implement caches or Linux execution features before
-  their architecture and verification plan are agreed.
+- Keep unagreed next-stage architectural features — including Sv39 MMU core
+  integration (while `src/mmu.spade` remains standalone), write-back or
+  set-associative cache upgrades (`v1`), multi-hart coherence, and Linux
+  execution on the soft core — documented as roadmap items. Do not implement
+  them before their architecture and verification plan are agreed.
 - Never write to an SD card or program hardware as a side effect of a build,
   test, or validation command. Keep flashing and board boot explicit.
 - Keep first-boot credentials machine-local and out of source control.
@@ -159,17 +161,29 @@
 - Maintain the strict separation between **living docs** and **history**:
   - **Living docs** (`docs/getting-started/`, `docs/architecture/`,
     `docs/core-overview/`, `docs/subsystems/`, `docs/features/`) describe how
-    the system works *today*. Whenever an implementation PR changes core ISA
-    behavior, microarchitecture/FSM states, Avalon-MM signaling, memory/IRQ
-    maps, QSys wiring, HPS CLI behavior, or Zig firmware structure, update
-    the corresponding living doc in the same PR. Do not leave stale banners
-    contradicting the body text.
+    the system works *today*. Keep living docs continuously up to date in the
+    **same task or PR** whenever implementation work changes core ISA
+    behavior, microarchitecture/FSM states, memory/coherence/MMU semantics,
+    Avalon-MM signaling, memory/IRQ maps, QSys wiring, HPS CLI behavior, or
+    Zig firmware/kernel structure. Do not leave stale banners, outdated scope
+    claims, or deferred doc debt contradicting the body text or code.
+  - **New living docs for nontrivial features:** whenever a nontrivial
+    feature or subsystem is added and lacks a dedicated living doc, create a
+    pure-GFM living doc under the appropriate `docs/` section in the same
+    PR, register it in `docs-site/nav.toml` and `docs/index.md` (plus any
+    section index such as `docs/core-overview/index.md`), and verify the site
+    builds cleanly with zero warnings via `uv run ingrid build docs` (requires
+    `uv sync --group docs`).
   - **Historical records** (`docs/history/decisions/`,
     `docs/history/experiments/`, `docs/history/bringup-log/`) are immutable
-    point-in-time records of design audits, Fmax experiments, and hardware
-    bring-up runs. Never rewrite history to match newer behavior; add new
-    dated/numbered entries for new experiments or board runs and record the
-    milestone in `docs/history/changelog.md`.
+    point-in-time records of design audits, architectural decisions, timing
+    and Fmax experiments, performance baselines, and hardware bring-up runs.
+    Never rewrite existing history to match newer behavior; instead, capture
+    valuable engineering lessons, design trade-offs, timing/resource
+    observations, and board runs in new numbered/dated entries under
+    `docs/history/`, record the milestone in `docs/history/changelog.md`, and
+    cite exact commit SHAs and actual verification levels (lint vs.
+    simulation vs. Quartus STA vs. live silicon).
 - Keep declarative memory and register constants in `build.py`
   (`PlatformMapConfig`). Do not copy-paste generated register tables by hand
   when `pybuild.mapgen` renders the authoritative view into the docs build.
@@ -177,7 +191,7 @@
   `rtl/ingrid/README.md`, `platform/ghrd/ip/ingrid_mailbox/README.md`, etc.)
   accurate next to their code — the Sphinx staging step pulls them into the
   documentation site without duplicating them.
-- When adding, renaming, or removing a page under `docs/`, update
+- When adding, renaming, or removing any page under `docs/`, update
   `docs-site/nav.toml` (and `docs/index.md` / `docs/history/changelog.md` as
   appropriate) and verify the site builds cleanly without warnings via
   `uv run ingrid build docs` (requires `uv sync --group docs`).
