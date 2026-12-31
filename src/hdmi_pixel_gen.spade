@@ -150,7 +150,9 @@ entity ingrid_hdmi_pixel_gen(
 
     // ------------------------------------------------------------------
     // Stage 1: Cell RAM returns `cell_rdata` matching Stage 0 address.
-    // Pipeline Stage 0 coordinates and sync signals by 1 cycle.
+    // Register `cell_rdata` and timing signals into Stage 2 so the M10K
+    // read + 4:1 lane mux is cleanly decoupled from the font ROM and
+    // 16:1 palette lookup at 74.25 MHz (`hdmi_pll`).
     // ------------------------------------------------------------------
     reg(clk) x_s1: uint<11> reset(rst: 0u11) = x;
     reg(clk) y_s1: uint<10> reset(rst: 0u10) = y;
@@ -158,57 +160,67 @@ entity ingrid_hdmi_pixel_gen(
     reg(clk) hs_s1: bool reset(rst: false) = hs;
     reg(clk) vs_s1: bool reset(rst: false) = vs;
 
-    let col_s1: uint<8> = trunc(x_s1 >> 3u11);
-    let row_s1: uint<6> = trunc(y_s1 >> 4u10);
-    let glyph_x_s1: uint<3> = trunc(x_s1 & 0x07u11);
-    let glyph_y_s1: uint<4> = trunc(y_s1 & 0x0Fu10);
+    // ------------------------------------------------------------------
+    // Stage 2: Font ROM lookup, blink/cursor logic, and palette mux.
+    // ------------------------------------------------------------------
+    reg(clk) x_s2: uint<11> reset(rst: 0u11) = x_s1;
+    reg(clk) y_s2: uint<10> reset(rst: 0u10) = y_s1;
+    reg(clk) de_s2: bool reset(rst: false) = de_s1;
+    reg(clk) hs_s2: bool reset(rst: false) = hs_s1;
+    reg(clk) vs_s2: bool reset(rst: false) = vs_s1;
+    reg(clk) cell_rdata_s2: uint<16> reset(rst: 0u16) = cell_rdata;
+
+    let col_s2: uint<8> = trunc(x_s2 >> 3u11);
+    let row_s2: uint<6> = trunc(y_s2 >> 4u10);
+    let glyph_x_s2: uint<3> = trunc(x_s2 & 0x07u11);
+    let glyph_y_s2: uint<4> = trunc(y_s2 & 0x0Fu10);
 
     // Unpack 16-bit VGA cell: { BG[3:0], FG[3:0], CHAR[7:0] }.
-    let ch_s1: uint<8> = trunc(cell_rdata & 0x00FFu16);
-    let fg_s1: uint<4> = trunc((cell_rdata >> 8u16) & 0x000Fu16);
-    let bg_raw_s1: uint<4> = trunc((cell_rdata >> 12u16) & 0x000Fu16);
-    let bg_s1: uint<4> = if blink_en { bg_raw_s1 & 0x07u4 } else { bg_raw_s1 };
+    let ch_s2: uint<8> = trunc(cell_rdata_s2 & 0x00FFu16);
+    let fg_s2: uint<4> = trunc((cell_rdata_s2 >> 8u16) & 0x000Fu16);
+    let bg_raw_s2: uint<4> = trunc((cell_rdata_s2 >> 12u16) & 0x000Fu16);
+    let bg_s2: uint<4> = if blink_en { bg_raw_s2 & 0x07u4 } else { bg_raw_s2 };
 
-    // Hardcoded 8x8 ASCII font vertically doubled 2x (`glyph_y_s1 >> 1`) into 8x16 cells.
-    let font_y_s1: uint<3> = trunc(glyph_y_s1 >> 1u4);
-    let glyph_px_s1 = font_pixel_8x8(ch_s1, glyph_x_s1, font_y_s1);
+    // Hardcoded 8x8 ASCII font vertically doubled 2x (`glyph_y_s2 >> 1`) into 8x16 cells.
+    let font_y_s2: uint<3> = trunc(glyph_y_s2 >> 1u4);
+    let glyph_px_s2 = font_pixel_8x8(ch_s2, glyph_x_s2, font_y_s2);
     let blink_phase = (frame_cnt_lo & 0x20u8) != 0u8;
-    let char_blink_hide = blink_en && ((bg_raw_s1 & 0x08u4) != 0u4) && blink_phase;
-    let fg_pixel_s1 = glyph_px_s1 && !char_blink_hide;
+    let char_blink_hide = blink_en && ((bg_raw_s2 & 0x08u4) != 0u4) && blink_phase;
+    let fg_pixel_s2 = glyph_px_s2 && !char_blink_hide;
 
     let cursor_visible = cursor_en && (!cursor_blink || !blink_phase);
     let cursor_hit = cursor_visible
-        && (col_s1 == cursor_col)
-        && (row_s1 == cursor_row)
-        && (glyph_y_s1 >= cursor_start)
-        && (glyph_y_s1 <= cursor_end);
+        && (col_s2 == cursor_col)
+        && (row_s2 == cursor_row)
+        && (glyph_y_s2 >= cursor_start)
+        && (glyph_y_s2 <= cursor_end);
 
-    let use_fg_s1 = fg_pixel_s1 ^^ cursor_hit;
-    let sel_pal_idx_s1: uint<4> = if use_fg_s1 { fg_s1 } else { bg_s1 };
+    let use_fg_s2 = fg_pixel_s2 ^^ cursor_hit;
+    let sel_pal_idx_s2: uint<4> = if use_fg_s2 { fg_s2 } else { bg_s2 };
 
-    // Select final pixel color (Stage 1 -> registered into Stage 2 outputs).
-    let active_rgb_s1: uint<24> = if !enable || blank {
+    // Select final pixel color (Stage 2 -> registered into Stage 3 outputs).
+    let active_rgb_s2: uint<24> = if !enable || blank {
         0u24
     } else if test_pattern {
-        test_pattern_rgb(x_s1, y_s1, frame_cnt_lo)
-    } else if (col_s1 < 160u8) && (row_s1 < 45u6) {
+        test_pattern_rgb(x_s2, y_s2, frame_cnt_lo)
+    } else if (col_s2 < 160u8) && (row_s2 < 45u6) {
         pal_rgb
     } else {
         border_rgb
     };
 
-    let out_rgb_s1: uint<24> = if de_s1 { active_rgb_s1 } else { 0u24 };
+    let out_rgb_s2: uint<24> = if de_s2 { active_rgb_s2 } else { 0u24 };
 
     // ------------------------------------------------------------------
-    // Stage 2: Registered video output stage (drives I/O flops cleanly).
+    // Stage 3: Registered video output stage (drives I/O flops cleanly).
     // ------------------------------------------------------------------
-    reg(clk) vid_rgb_r: uint<24> reset(rst: 0u24) = out_rgb_s1;
-    reg(clk) vid_de_r: bool reset(rst: false) = enable && de_s1;
-    reg(clk) vid_hs_r: bool reset(rst: false) = enable && hs_s1;
-    reg(clk) vid_vs_r: bool reset(rst: false) = enable && vs_s1;
+    reg(clk) vid_rgb_r: uint<24> reset(rst: 0u24) = out_rgb_s2;
+    reg(clk) vid_de_r: bool reset(rst: false) = enable && de_s2;
+    reg(clk) vid_hs_r: bool reset(rst: false) = enable && hs_s2;
+    reg(clk) vid_vs_r: bool reset(rst: false) = enable && vs_s2;
 
     set cell_addr = cell_addr_s0;
-    set pal_idx = sel_pal_idx_s1;
+    set pal_idx = sel_pal_idx_s2;
     set vid_r = trunc((vid_rgb_r >> 16u24) & 0xFFu24);
     set vid_g = trunc((vid_rgb_r >> 8u24) & 0xFFu24);
     set vid_b = trunc(vid_rgb_r & 0xFFu24);

@@ -43,7 +43,7 @@ async def _reset(dut) -> None:
 
 
 async def _sample_pixel(dut, x: int, y: int, de: int = 1, cell_word: int = 0) -> int:
-    # Stage 0 -> Stage 1 -> Stage 2 (2 rising edges from input to vid_r/g/b).
+    # Stage 0 -> Stage 1 (cell_rdata) -> Stage 2 (font+palette) -> Stage 3 (vid_r/g/b).
     dut.x.value = x
     dut.y.value = y
     dut.de.value = de
@@ -51,6 +51,7 @@ async def _sample_pixel(dut, x: int, y: int, de: int = 1, cell_word: int = 0) ->
     dut.vs.value = 0
     await RisingEdge(dut.clk)
     dut.cell_rdata.value = cell_word
+    await RisingEdge(dut.clk)
     await RisingEdge(dut.clk)
     await ReadOnly()
     rgb = (int(dut.vid_r.value) << 16) | (int(dut.vid_g.value) << 8) | int(dut.vid_b.value)
@@ -98,6 +99,7 @@ async def _sample_cell_pixel(
     cell_word: int,
 ) -> tuple[int, int]:
     """Drive one pixel in cell (col, row) at (gx, gy); return (pal_idx, rgb)."""
+    # Stage 0: present (x, y) -> Stage 1: present cell_rdata -> Stage 2: font+palette -> Stage 3: vid_r/g/b.
     dut.x.value = col * 8 + gx
     dut.y.value = row * 16 + gy
     dut.de.value = 1
@@ -105,6 +107,7 @@ async def _sample_cell_pixel(
     dut.vs.value = 0
     await RisingEdge(dut.clk)
     dut.cell_rdata.value = cell_word
+    await RisingEdge(dut.clk)
     await cocotb.triggers.Timer(1, unit="ns")
     pal_idx = int(dut.pal_idx.value)
     dut.pal_rgb.value = VGA_PALETTE[pal_idx]
