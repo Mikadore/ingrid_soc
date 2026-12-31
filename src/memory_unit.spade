@@ -122,9 +122,17 @@ fn prep_data_cmd(address: uint<32>, write_data: uint<64>, op: MemoryOp) -> Pendi
 }
 
 fn load_result(word: uint<64>, offset: uint<3>, op: MemoryOp) -> uint<64> {
-    // Byte offset * 8 gives the bit position of the requested little-endian lane.
-    let shift: uint<6> = concat(offset, 0u3);
-    let value = word >> zext(shift);
+    // Explicit 2-stage byte-lane shift (2 LUT levels instead of generic 64-bit
+    // barrel shift): stage 0 shifts by 0/32 bits, stage 1 by 0/8/16/24 bits.
+    let s4: bool = (offset & 4u3) != 0u3;
+    let s10: uint<2> = trunc(offset);
+    let st0: uint<64> = if s4 { zext(trunc::<uint<64>, uint<32>>(word >> 32)) } else { word };
+    let value: uint<64> = match s10 {
+        0u2 => st0,
+        1u2 => zext(trunc::<uint<64>, uint<56>>(st0 >> 8)),
+        2u2 => zext(trunc::<uint<64>, uint<48>>(st0 >> 16)),
+        _   => zext(trunc::<uint<64>, uint<40>>(st0 >> 24)),
+    };
     // Truncate to the load width before sign- or zero-extending to RV64.
     match op {
         MemoryOp::LB => { let x: uint<8> = trunc(value); sext(x.as_int()).as_uint() },
@@ -228,6 +236,8 @@ pub entity ingrid_spade_memory_core(
     // run `load_result` from pure FFs on the `Respond` output side!
     reg(clk) saved_fetch: FetchResponse reset(rst: FetchResponse { instruction: 0, fault: false }) =
         if completion { FetchResponse { instruction: if read_arrived { instr_word } else { 0 }, fault } } else { saved_fetch };
+    // `saved_data_raw` clears to 0 on non-read completions, and `load_result(0, ..)`
+    // is 0 for every offset/op, removing the extra `saved_data_valid_rd` mux level.
     reg(clk) saved_data_raw: uint<64> reset(rst: 0u64) =
         if read_arrived && !pending.fetching {
             avm.readdata
@@ -236,15 +246,9 @@ pub entity ingrid_spade_memory_core(
         } else {
             saved_data_raw
         };
-    reg(clk) saved_data_valid_rd: bool reset(rst: false) =
-        if completion { read_arrived && !pending.fetching } else { saved_data_valid_rd };
     reg(clk) saved_data_fault: bool reset(rst: false) =
         if completion { fault } else { saved_data_fault };
-    let saved_data_result: uint<64> = if saved_data_valid_rd {
-        load_result(saved_data_raw, pending.offset, pending.op)
-    } else {
-        0u64
-    };
+    let saved_data_result: uint<64> = load_result(saved_data_raw, pending.offset, pending.op);
     let response_taken = responding && if pending.fetching { fetch_rsp_ready } else { data_rsp_ready };
 
     let next_state = match state {

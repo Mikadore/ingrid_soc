@@ -317,23 +317,72 @@ impl DecodedInstruction {
             CboOp::None
         };
 
-        let is_mul_op = match mul_op { MulOp::None => false, _ => true };
-        let is_div_op = match div_op { DivOp::None => false, _ => true };
-        let is_bitmanip_op = match bitmanip_op { BitManipOp::None => false, _ => true };
-        let is_atomic_op = match atomic_op { AtomicOp::None => false, _ => true };
-        let is_cbo_op = match cbo_op { CboOp::None => false, _ => true };
-        let is_zexth_op = match bitmanip_op { BitManipOp::ZEXTH => true, _ => false };
-        let is_lr_op = match atomic_op { AtomicOp::LrW => true, AtomicOp::LrD => true, _ => false };
-        let is_rori_op = match bitmanip_op { BitManipOp::RORI => true, _ => false };
-        let is_roriw_op = match bitmanip_op { BitManipOp::RORIW => true, _ => false };
-        let is_slliuw_op = match bitmanip_op { BitManipOp::SLLIUW => true, _ => false };
-        let is_zbs_imm_op = match bitmanip_op {
-            BitManipOp::BCLRI => true,
-            BitManipOp::BEXTI => true,
-            BitManipOp::BINVI => true,
-            BitManipOp::BSETI => true,
+        // Direct 2-3 LUT legality predicates computed in parallel with enum
+        // encoders so `kind` / `is_illegal` / `CoreState` never wait behind
+        // the 40-variant `bitmanip_op` or 22-variant `atomic_op` selectors.
+        let is_mul_op = funct7 == 0b0000001u7 && (
+            (opcode == 0b0110011u7 && (funct3 & 0b100u3) == 0u3)
+            || (opcode == 0b0111011u7 && funct3 == 0b000u3)
+        );
+        let is_div_op = funct7 == 0b0000001u7 && (funct3 & 0b100u3) != 0u3
+            && (opcode == 0b0110011u7 || opcode == 0b0111011u7);
+        let is_bm_op = (funct7 == 0b0100000u7 && (funct3 == 0b111u3 || funct3 == 0b110u3 || funct3 == 0b100u3))
+            || (funct7 == 0b0000101u7 && (funct3 & 0b100u3) != 0u3)
+            || (funct7 == 0b0110000u7 && (funct3 == 0b001u3 || funct3 == 0b101u3))
+            || (funct7 == 0b0010000u7 && (funct3 == 0b010u3 || funct3 == 0b100u3 || funct3 == 0b110u3))
+            || (funct7 == 0b0100100u7 && (funct3 == 0b001u3 || funct3 == 0b101u3))
+            || ((funct7 == 0b0110100u7 || funct7 == 0b0010100u7) && funct3 == 0b001u3);
+        let is_bm_op32 = (funct7 == 0b0000100u7 && ((funct3 == 0b100u3 && rs2_raw == 0u5) || funct3 == 0b000u3))
+            || (funct7 == 0b0110000u7 && (funct3 == 0b001u3 || funct3 == 0b101u3))
+            || (funct7 == 0b0010000u7 && (funct3 == 0b010u3 || funct3 == 0b100u3 || funct3 == 0b110u3));
+        let is_bm_imm = (funct3 == 0b001u3 && (
+                funct6 == 0b010010u6 || funct6 == 0b011010u6 || funct6 == 0b001010u6
+                || imm12_raw == 0x600u12 || imm12_raw == 0x601u12 || imm12_raw == 0x602u12
+                || imm12_raw == 0x604u12 || imm12_raw == 0x605u12
+            ))
+            || (funct3 == 0b101u3 && (
+                funct6 == 0b011000u6 || funct6 == 0b010010u6
+                || imm12_raw == 0x287u12 || imm12_raw == 0x6B8u12
+            ));
+        let is_bm_imm32 = (funct3 == 0b001u3 && (
+                funct6 == 0b000010u6
+                || imm12_raw == 0x600u12 || imm12_raw == 0x601u12 || imm12_raw == 0x602u12
+            ))
+            || (funct3 == 0b101u3 && funct7 == 0b0110000u7);
+        let is_bitmanip_op = match opcode {
+            0b0110011 => is_bm_op,
+            0b0111011 => is_bm_op32,
+            0b0010011 => is_bm_imm,
+            0b0011011 => is_bm_imm32,
             _ => false,
         };
+        let is_atomic_f5_ok = match funct5 {
+            0b00010 => rs2_raw == 0u5,
+            0b00000 => true,
+            0b00001 => true,
+            0b00011 => true,
+            0b00100 => true,
+            0b01000 => true,
+            0b01100 => true,
+            0b10000 => true,
+            0b10100 => true,
+            0b11000 => true,
+            0b11100 => true,
+            _ => false,
+        };
+        let is_atomic_op = opcode == 0b0101111u7 && (funct3 == 0b010u3 || funct3 == 0b011u3) && is_atomic_f5_ok;
+        let is_cbo_op = opcode == 0b0001111u7 && funct3 == 0b010u3 && raw.rd_addr() == 0u5
+            && (imm12_raw == 0x000u12 || imm12_raw == 0x001u12 || imm12_raw == 0x002u12 || imm12_raw == 0x004u12);
+        let is_zexth_op = opcode == 0b0111011u7 && funct7 == 0b0000100u7 && rs2_raw == 0u5 && funct3 == 0b100u3;
+        let is_lr_op = opcode == 0b0101111u7 && funct5 == 0b00010u5 && rs2_raw == 0u5
+            && (funct3 == 0b010u3 || funct3 == 0b011u3);
+        let is_rori_op = opcode == 0b0010011u7 && funct3 == 0b101u3 && funct6 == 0b011000u6;
+        let is_roriw_op = opcode == 0b0011011u7 && funct3 == 0b101u3 && funct7 == 0b0110000u7;
+        let is_slliuw_op = opcode == 0b0011011u7 && funct3 == 0b001u3 && funct6 == 0b000010u6;
+        let is_zbs_imm_op = opcode == 0b0010011u7 && (
+            (funct3 == 0b001u3 && (funct6 == 0b010010u6 || funct6 == 0b011010u6 || funct6 == 0b001010u6))
+            || (funct3 == 0b101u3 && funct6 == 0b010010u6)
+        );
 
         // RV64 Zimop v1.0: MOP.R.0..31 (32 ops) and MOP.RR.0..7 (8 ops) in
         // SYSTEM (opcode 0b1110011, funct3 0b100). Both write 0u64 to rd via
