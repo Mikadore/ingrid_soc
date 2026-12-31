@@ -1,31 +1,30 @@
 use ingrid_spade::common::MulOp;
 
-fn corrected_high(op: MulOp, unsigned_high: uint<64>, a: uint<64>, b: uint<64>) -> uint<64> {
-    let sign_a = (a & 0x8000000000000000u64) != 0u64;
-    let sign_b = (b & 0x8000000000000000u64) != 0u64;
-    let signed_a_correction = match op {
-        MulOp::MULH => if sign_a { b } else { 0u64 },
-        MulOp::MULHSU => if sign_a { b } else { 0u64 },
-        _ => 0u64,
-    };
-    let signed_b_correction = match op {
-        MulOp::MULH => if sign_b { a } else { 0u64 },
-        _ => 0u64,
-    };
-    let corrected_once: uint<64> = trunc(unsigned_high - signed_a_correction);
-    trunc(corrected_once - signed_b_correction)
-}
-
 pub struct MultiplierResponse {
     request_ready: bool,
     response_valid: bool,
     response_result: uint<64>,
 }
 
-// One-entry request/response interface. A request is accepted on
-// request_valid && request_ready. The complete unsigned 64x64 product and the
-// operation select are captured in registers on that edge. The resulting
-// response is valid in the following cycle and remains stable until consumed.
+enum MulState {
+    Idle,
+    Sum,
+    Respond,
+}
+
+// 2-stage pipelined RV64M multiplier (`Idle -> Sum -> Respond`, 2-cycle
+// latency) engineered for >= 75-100+ MHz on Cyclone V:
+//   - Stage 1 (on `request_accepted`): splits 64x64 into four independent
+//     32x32 -> 64-bit unsigned DSP partial products (`p_ll, p_lh, p_hl, p_hh`)
+//     plus the signed-high correction term `corr = corr_a + corr_b`, and
+//     registers all five values (eliminating the single-cycle 64x64 DSP +
+//     3-carry-chain wall at 65.08 MHz Slow -40C).
+//   - Stage 2 (`Sum -> Respond`): combines the four partial products and
+//     signed-high correction in parallel, selects the final 64-bit architectural
+//     result (`MUL`/`MULH`/`MULHU`/`MULHSU`/`MULW`), and registers `result_r`
+//     so `MduResponse -> regfile_sync_0` launches straight from pure FFs.
+//   - Full request/response handshake preserved (including same-edge pop +
+//     replacement when `response_valid && response_ready`).
 pub entity ingrid_multiplier(
     clk: clock,
     rst: bool,
@@ -35,51 +34,93 @@ pub entity ingrid_multiplier(
     request_b: uint<64>,
     response_ready: bool,
 ) -> MultiplierResponse {
-    decl next_valid;
-    decl next_op;
-    decl next_product;
-    decl next_a;
-    decl next_b;
-
-    reg(clk) valid: bool reset(rst: false) = next_valid;
-    reg(clk) op: MulOp reset(rst: MulOp::None) = next_op;
-    reg(clk) product: uint<128> reset(rst: 0u128) = next_product;
-    reg(clk) a: uint<64> reset(rst: 0u64) = next_a;
-    reg(clk) b: uint<64> reset(rst: 0u64) = next_b;
-
-    let request_ready = !rst && (!valid || response_ready);
-    let response_valid = valid && !rst;
-    let request_accepted = request_valid && request_ready;
-
-    // Spade's uint<64> multiply returns a full uint<128> result. Capture this
-    // raw product directly so the combinational multiply ends at a register.
-    let request_product: uint<128> = request_a * request_b;
-    let next_product = if request_accepted { request_product } else { product };
-    let next_op = if request_accepted { request_op } else { op };
-    let next_a = if request_accepted { request_a } else { a };
-    let next_b = if request_accepted { request_b } else { b };
-    let next_valid = if request_accepted {
-        true
-    } else if response_valid && response_ready {
-        false
-    } else {
-        valid
+    decl next_state;
+    reg(clk) state: MulState reset(rst: MulState::Idle) = next_state;
+    let (is_idle, is_sum, is_respond) = match state {
+        MulState::Idle => (true, false, false),
+        MulState::Sum => (false, true, false),
+        MulState::Respond => (false, false, true),
     };
 
-    let product_high: uint<64> = trunc(product >> 64);
-    let product_word: uint<32> = trunc(product);
-    let result_word: uint<64> = sext(product_word.as_int()).as_uint();
-    let signed_high = corrected_high(op, product_high, a, b);
-    let result = match op {
-        MulOp::MUL => trunc(product),
-        MulOp::MULH => signed_high,
-        MulOp::MULHU => product_high,
-        MulOp::MULHSU => signed_high,
-        MulOp::MULW => result_word,
+    let request_ready = !rst && (is_idle || (is_respond && response_ready));
+    let response_valid = !rst && is_respond;
+    let request_accepted = request_valid && request_ready;
+
+    // Stage 1: 4 x 32x32 -> 64-bit unsigned partial products + signed correction.
+    let a_lo: uint<32> = trunc(request_a);
+    let a_hi: uint<32> = trunc(request_a >> 32);
+    let b_lo: uint<32> = trunc(request_b);
+    let b_hi: uint<32> = trunc(request_b >> 32);
+
+    let p_ll_in: uint<64> = a_lo * b_lo;
+    let p_lh_in: uint<64> = a_lo * b_hi;
+    let p_hl_in: uint<64> = a_hi * b_lo;
+    let p_hh_in: uint<64> = a_hi * b_hi;
+
+    let sign_a = (request_a & 0x8000000000000000u64) != 0u64;
+    let sign_b = (request_b & 0x8000000000000000u64) != 0u64;
+    let corr_a: uint<64> = match request_op {
+        MulOp::MULH => if sign_a { request_b } else { 0u64 },
+        MulOp::MULHSU => if sign_a { request_b } else { 0u64 },
+        _ => 0u64,
+    };
+    let corr_b: uint<64> = match request_op {
+        MulOp::MULH => if sign_b { request_a } else { 0u64 },
+        _ => 0u64,
+    };
+    let corr_in: uint<64> = trunc(corr_a + corr_b);
+
+    reg(clk) op_r: MulOp reset(rst: MulOp::None) =
+        if request_accepted { request_op } else { op_r };
+    reg(clk) p_ll_r: uint<64> reset(rst: 0u64) =
+        if request_accepted { p_ll_in } else { p_ll_r };
+    reg(clk) p_lh_r: uint<64> reset(rst: 0u64) =
+        if request_accepted { p_lh_in } else { p_lh_r };
+    reg(clk) p_hl_r: uint<64> reset(rst: 0u64) =
+        if request_accepted { p_hl_in } else { p_hl_r };
+    reg(clk) p_hh_r: uint<64> reset(rst: 0u64) =
+        if request_accepted { p_hh_in } else { p_hh_r };
+    reg(clk) corr_r: uint<64> reset(rst: 0u64) =
+        if request_accepted { corr_in } else { corr_r };
+
+    // Stage 2: combine partial products and fold signed-high correction in parallel.
+    let ll_lo32: uint<32> = trunc(p_ll_r);
+    let ll_hi32: uint<32> = trunc(p_ll_r >> 32);
+    let mid_sum1: uint<65> = p_lh_r + p_hl_r;
+    let mid_sum2: uint<66> = mid_sum1 + zext(ll_hi32);
+    let mid_lo32: uint<32> = trunc(mid_sum2);
+    let mid_hi34: uint<34> = trunc(mid_sum2 >> 32);
+
+    let prod_lo64: uint<64> = concat(mid_lo32, ll_lo32);
+    let hh_minus_corr: uint<64> = trunc(p_hh_r - corr_r);
+    let prod_hi64: uint<64> = trunc(hh_minus_corr + zext(mid_hi34));
+    let prod_word: uint<64> = sext(ll_lo32.as_int()).as_uint();
+
+    let stage2_result: uint<64> = match op_r {
+        MulOp::MUL => prod_lo64,
+        MulOp::MULH => prod_hi64,
+        MulOp::MULHU => prod_hi64,
+        MulOp::MULHSU => prod_hi64,
+        MulOp::MULW => prod_word,
         MulOp::None => 0u64,
     };
 
-    MultiplierResponse { request_ready, response_valid, response_result: result }
+    reg(clk) result_r: uint<64> reset(rst: 0u64) =
+        if is_sum { stage2_result } else { result_r };
+
+    let next_state = match state {
+        MulState::Idle => if request_accepted { MulState::Sum } else { MulState::Idle },
+        MulState::Sum => MulState::Respond,
+        MulState::Respond => if request_accepted {
+            MulState::Sum
+        } else if response_ready {
+            MulState::Idle
+        } else {
+            MulState::Respond
+        },
+    };
+
+    MultiplierResponse { request_ready, response_valid, response_result: result_r }
 }
 
 // Stable scalar-port top for the independent Cocotb interface bench.

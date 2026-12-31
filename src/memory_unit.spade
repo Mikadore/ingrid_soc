@@ -181,8 +181,29 @@ pub entity ingrid_spade_memory_core(
     reg(clk) pending: PendingCmd reset(rst: empty_pending_cmd()) =
         if idle { next_cmd } else { pending };
 
-    let read_command = issuing && pending.read_cmd_en;
-    let write_command = issuing && pending.write_cmd_en;
+    decl issue_accepted;
+    decl completion;
+    // Register `avm_read_r` and `avm_write_r` directly so Avalon command
+    // strobes launch from dedicated 1-bit FFs (0 LUTs from `state`/`pending`).
+    reg(clk) avm_read_r: bool reset(rst: false) =
+        if req_accepted {
+            next_cmd.read_cmd_en
+        } else if issuing && (issue_accepted || completion) {
+            false
+        } else {
+            avm_read_r
+        };
+    reg(clk) avm_write_r: bool reset(rst: false) =
+        if req_accepted {
+            next_cmd.write_cmd_en
+        } else if issuing && (issue_accepted || completion) {
+            false
+        } else {
+            avm_write_r
+        };
+
+    let read_command = avm_read_r;
+    let write_command = avm_write_r;
     set avm.address = pending.avm_address;
     set avm.read = read_command && !rst;
     set avm.write = write_command && !rst;
@@ -200,17 +221,30 @@ pub entity ingrid_spade_memory_core(
     let shift: uint<6> = concat(pending.offset, 0u3);
     // Offsets 0/2/4 extract 32 bits ({half1, half0}); offset 6 extracts {16'b0, half0}.
     let instr_word: uint<32> = trunc(avm.readdata >> zext(shift));
-    let response_data = if read_arrived && !pending.fetching {
-        load_result(avm.readdata, pending.offset, pending.op)
+
+    // Avalon has no response-ready signal, so buffer results for stalled consumers.
+    // Capture raw 64-bit `avm.readdata` directly into `saved_data_raw` (0 LUTs
+    // of load-lane shift/sign-extend on latency-0 peripheral read capture) and
+    // run `load_result` from pure FFs on the `Respond` output side!
+    reg(clk) saved_fetch: FetchResponse reset(rst: FetchResponse { instruction: 0, fault: false }) =
+        if completion { FetchResponse { instruction: if read_arrived { instr_word } else { 0 }, fault } } else { saved_fetch };
+    reg(clk) saved_data_raw: uint<64> reset(rst: 0u64) =
+        if read_arrived && !pending.fetching {
+            avm.readdata
+        } else if completion {
+            0u64
+        } else {
+            saved_data_raw
+        };
+    reg(clk) saved_data_valid_rd: bool reset(rst: false) =
+        if completion { read_arrived && !pending.fetching } else { saved_data_valid_rd };
+    reg(clk) saved_data_fault: bool reset(rst: false) =
+        if completion { fault } else { saved_data_fault };
+    let saved_data_result: uint<64> = if saved_data_valid_rd {
+        load_result(saved_data_raw, pending.offset, pending.op)
     } else {
         0u64
     };
-
-    // Avalon has no response-ready signal, so buffer results for stalled consumers.
-    reg(clk) saved_fetch: FetchResponse reset(rst: FetchResponse { instruction: 0, fault: false }) =
-        if completion { FetchResponse { instruction: if read_arrived { instr_word } else { 0 }, fault } } else { saved_fetch };
-    reg(clk) saved_data: DataResponse reset(rst: DataResponse { data: 0, fault: false }) =
-        if completion { DataResponse { data: response_data, fault } } else { saved_data };
     let response_taken = responding && if pending.fetching { fetch_rsp_ready } else { data_rsp_ready };
 
     let next_state = match state {
@@ -228,8 +262,8 @@ pub entity ingrid_spade_memory_core(
         fetch_rsp_valid,
         saved_fetch.fault,
         data_rsp_valid,
-        saved_data.data,
-        saved_data.fault,
+        saved_data_result,
+        saved_data_fault,
         saved_fetch.instruction,
     )
 }

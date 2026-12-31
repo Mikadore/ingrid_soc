@@ -113,8 +113,17 @@ async def accepts_replacement_on_response_consumption(dut):
     await tick(dut)
     dut.response_ready.value = 0
     dut.request_valid.value = 0
-    await Timer(1, unit="ns")
-    assert int(dut.response_valid.value) == 1
+    # Change inputs immediately after acceptance to confirm capture.
+    dut.request_op.value = MUL
+    dut.request_a.value = 99
+    dut.request_b.value = 77
+    for _ in range(8):
+        await Timer(1, unit="ns")
+        if int(dut.response_valid.value):
+            break
+        await tick(dut)
+    else:
+        raise AssertionError("replacement multiplier response did not become valid")
     assert int(dut.response_result.value) == MASK64, (
         "replacement request payload was not captured on the response edge"
     )

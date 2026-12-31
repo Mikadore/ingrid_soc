@@ -626,7 +626,7 @@ def project(root: Path) -> ProjectConfig:
         # Drives the staged QSys PLL frequency, CLINT tick rate, and UART baud
         # divisor; keep `core_pll` in place so changing this value reconfigures
         # the whole build.
-        core_clock_hz=65_000_000,
+        core_clock_hz=75_000_000,
         uart_target_baud=115_200,
         # Avalon-MM UART at the next free 8-byte aligned core address after
         # the 256-byte mailbox window (0x20000..0x20100).
