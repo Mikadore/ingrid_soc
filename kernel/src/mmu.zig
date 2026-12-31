@@ -278,9 +278,41 @@ pub const AddressSpace = struct {
 
     /// Allocate and zero a fresh 4 KiB L2 root page table from `frames`.
     pub fn init(frames: FrameSource, phys_map: PhysMap) MmuError!AddressSpace {
-        _ = frames;
-        _ = phys_map;
-        return error.Unimplemented;
+        const root_phys: PhysAddr = try frames.allocFrame();
+        errdefer frames.freeFrame(root_phys);
+        _ = try Satp.sv39(root_phys);
+        const table = phys_map.tableFromPhys(root_phys);
+        table.entries = @splat(.{});
+        return .{
+            .root_phys = root_phys,
+            .phys_map = phys_map,
+        };
+    }
+
+    fn findLeaf(self: *const AddressSpace, va: u64) MmuError!struct { entry: *Pte, level: PageLevel } {
+        const virt = VirtAddr.fromU64(va);
+        if (!virt.isCanonical()) return error.NonCanonicalVirtAddr;
+
+        var table_phys = self.root_phys;
+        var cur: i32 = 2;
+
+        while (cur >= 0) : (cur -= 1) {
+            const cur_level: PageLevel = @fromBackingInt(@as(u2, @intCast(cur)));
+            const entry = &self.phys_map.tableFromPhys(table_phys).entries[virt.vpn(cur_level)];
+
+            if (!entry.v) return error.NotMapped;
+            if (entry.isLeaf()) return .{
+                .entry = entry,
+                .level = cur_level,
+            };
+            if (entry.isBranch()) {
+                if (cur == 0) return error.NotMapped;
+                table_phys = entry.physAddr();
+            } else {
+                return error.NotMapped;
+            }
+        }
+        return error.NotMapped;
     }
 
     /// Physical address of the 4 KiB L2 root table.
@@ -305,37 +337,71 @@ pub const AddressSpace = struct {
         flags: MapFlags,
         frames: FrameSource,
     ) MmuError!void {
-        _ = self;
-        _ = va;
-        _ = pa;
-        _ = level;
-        _ = flags;
-        _ = frames;
-        return error.Unimplemented;
-    }
+        const virt = VirtAddr.fromU64(va);
+        if (!virt.isCanonical()) return error.NonCanonicalVirtAddr;
+        if ((va & (level.byteSize() - 1)) != 0) return error.UnalignedAddress;
 
+        const leaf = try Pte.fromLeaf(pa, level, flags);
+        var table_phys = self.root_phys;
+        var cur: u2 = 2;
+
+        // Descend from L2 (gib1) down to `level`, allocating missing branch tables.
+        while (cur > @backingInt(level)) : (cur -= 1) {
+            const cur_level: PageLevel = @fromBackingInt(@intCast(cur));
+            const table = self.phys_map.tableFromPhys(table_phys);
+            const entry = &table.entries[virt.vpn(cur_level)];
+
+            if (entry.isLeaf()) return error.SuperpageConflict;
+            if (entry.isBranch()) {
+                table_phys = entry.physAddr();
+            } else {
+                const child_phys = try frames.allocFrame();
+                errdefer frames.freeFrame(child_phys);
+                const branch = try Pte.fromBranch(child_phys);
+                self.phys_map.tableFromPhys(child_phys).entries = @splat(.{});
+                entry.* = branch;
+                table_phys = child_phys;
+            }
+        }
+
+        // Install the leaf PTE at the target level.
+        const leaf_table = self.phys_map.tableFromPhys(table_phys);
+        const leaf_entry = &leaf_table.entries[virt.vpn(level)];
+        if (leaf_entry.isLeaf()) return error.AlreadyMapped;
+        if (leaf_entry.isBranch()) return error.SuperpageConflict;
+        leaf_entry.* = leaf;
+    }
     /// Unmap the leaf entry covering `va` and return the unmapped `Translation`.
     /// Callers must execute `sfence.vma` before reusing the freed physical frame.
     pub fn unmap(self: *AddressSpace, va: u64) MmuError!Translation {
-        _ = self;
-        _ = va;
-        return error.Unimplemented;
+        const found = try self.findLeaf(va);
+        const pte = found.entry.*;
+        const mask = found.level.byteSize() - 1;
+        found.entry.* = .{};
+        return .{
+            .phys = (pte.physAddr() & ~mask) | (va & mask),
+            .level = found.level,
+            .pte = pte,
+        };
     }
 
     /// Update the flags (`r/w/x/u/g/a/d/rsw`) of an existing leaf mapping at `va`
     /// without changing its physical backing frame (useful for W^X and CoW).
     pub fn setFlags(self: *AddressSpace, va: u64, flags: MapFlags) MmuError!void {
-        _ = self;
-        _ = va;
-        _ = flags;
-        return error.Unimplemented;
+        const found = try self.findLeaf(va);
+        found.entry.* = try Pte.fromLeaf(found.entry.physAddr(), found.level, flags);
     }
 
     /// Software Sv39 walk translating any canonical `va` (preserving page offset).
     pub fn translate(self: *const AddressSpace, va: u64) MmuError!Translation {
-        _ = self;
-        _ = va;
-        return error.Unimplemented;
+        const found = try self.findLeaf(va);
+        const pte = found.entry.*;
+        const mask = found.level.byteSize() - 1;
+        return .{
+            .phys = (pte.physAddr() & ~mask) | (va & mask),
+            .level = found.level,
+            .pte = pte,
+        };
     }
 };
 
