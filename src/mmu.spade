@@ -132,8 +132,12 @@ pub struct MmuResult {
     ptw_pmp_valid: bool,
     // Registered 8-byte-aligned 32-bit PTE physical address checked against PMP.
     ptw_pmp_addr: uint<32>,
-    // Un-gated registered `ptw_addr_r` so `ingrid_spade_core` can mux PMP inputs directly from FFs.
+    // Un-gated registered `ptw_addr_r` and its 1-cycle-earlier update strobe/value
+    // so `ingrid_spade_core` can latch PTW addresses directly into `pmp_core_g_r`
+    // (eliminating the `in_mmu_translate_r` mux ahead of `pmp_access_allowed_pa32`).
     ptw_addr_raw: uint<32>,
+    ptw_addr_update_en: bool,
+    ptw_addr_next: uint<32>,
     // High during `PtwIssueReq` to issue a 64-bit physical PTE read at `ptw_req_addr`.
     ptw_req_valid: bool,
     // Registered 8-byte-aligned 32-bit PTE physical address for the memory read (held across stalls).
@@ -604,15 +608,17 @@ pub entity ingrid_spade_mmu(
         };
 
     // Pre-register the 8-byte-aligned PTE address before entering `PtwPmpCheck`
-    // so both `ptw_pmp_addr` and `ptw_req_addr` drive straight from FFs.
+    // so both `ptw_pmp_addr` and `ptw_req_addr` drive straight from FFs. Also
+    // expose `(ptw_addr_update_en, ptw_addr_next)` so the core's `pmp_core_g_r`
+    // shadows `ptw_addr_r` directly with zero combinational mux before PMP.
+    let ptw_addr_update_en: bool = req_accept || ptw_descend;
+    let ptw_addr_next: uint<32> = if req_accept {
+        make_pte_addr(trunc(satp), vpn_at_level(req_va39_in, 2u2))
+    } else {
+        make_pte_addr(pte.ppn20, vpn_at_level(req_va39_r, next_level))
+    };
     reg(clk) ptw_addr_r: uint<32> reset(rst: 0u32) =
-        if req_accept {
-            make_pte_addr(trunc(satp), vpn_at_level(req_va39_in, 2u2))
-        } else if ptw_descend {
-            make_pte_addr(pte.ppn20, vpn_at_level(req_va39_r, next_level))
-        } else {
-            ptw_addr_r
-        };
+        if ptw_addr_update_en { ptw_addr_next } else { ptw_addr_r };
 
     // -------------------------------------------------------------------------
     // PTE classification & leaf validation (`PtwDecode`)
@@ -813,6 +819,8 @@ pub entity ingrid_spade_mmu(
         ptw_pmp_valid: !rst && is_ptw_pmp,
         ptw_pmp_addr: if !rst && is_ptw_pmp { ptw_addr_r } else { 0u32 },
         ptw_addr_raw: ptw_addr_r,
+        ptw_addr_update_en: ptw_addr_update_en,
+        ptw_addr_next: ptw_addr_next,
         ptw_req_valid: !rst && is_ptw_issue,
         ptw_req_addr: if !rst && is_ptw_issue { ptw_addr_r } else { 0u32 },
         ptw_rsp_ready: !rst && (is_ptw_issue || is_ptw_wait),

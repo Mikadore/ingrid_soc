@@ -174,31 +174,29 @@ entity ingrid_hdmi_ctrl(
     let write_valid = write_accepted(bus.write, waitrequest_val, any_rst);
     let read_valid = read_accepted(bus.read, waitrequest_val, any_rst);
 
-    let word_offset: uint<32> = register_grid_word(bus.address);
     let lane0_en = (bus.byteenable & 0x01u8) != 0u8;
     let any_be = bus.byteenable != 0u8;
 
-    let is_id            = word_offset == 0x000u32;
-    let is_caps          = word_offset == 0x008u32;
-    let is_geometry      = word_offset == 0x010u32;
-    let is_ctrl          = word_offset == 0x018u32;
-    let is_scroll_row    = word_offset == 0x020u32;
-    let is_cursor_pos    = word_offset == 0x028u32;
-    let is_cursor_shp    = word_offset == 0x030u32;
-    let is_border_rgb    = word_offset == 0x038u32;
-    let is_commit        = word_offset == 0x040u32;
-    let is_status        = word_offset == 0x048u32;
-    let is_frame_cnt     = word_offset == 0x050u32;
-    let is_irq_enable    = word_offset == 0x058u32;
-    let is_irq_pending   = word_offset == 0x060u32;
-    let is_irq_clear     = word_offset == 0x068u32;
-    let is_palette       = (word_offset >= 0x080u32) && (word_offset < 0x100u32);
-    let pal_off: uint<32> = trunc(word_offset - 0x080u32);
-    let pal_idx: uint<4> = trunc(pal_off >> 3u32);
-    let is_mode_timing_h = word_offset == 0x100u32;
-    let is_mode_timing_v = word_offset == 0x108u32;
-    let is_mode_config   = word_offset == 0x110u32;
-    let is_mode_preset   = word_offset == 0x118u32;
+    // 512-byte register window (`0x000..0x1FF`): decode via 6-bit word index
+    // `addr_w = address[8:3]` and direct 4-bit slice `pal_idx = address[6:3]`
+    // (zero 32-bit subtractor `word_offset - 0x80` on palette reads/writes).
+    let in_window        = (bus.address >> 9u32) == 0u32;
+    let addr_w: uint<6>  = trunc(bus.address >> 3u32);
+    let pal_idx: uint<4> = trunc(bus.address >> 3u32);
+
+    let is_ctrl          = in_window && (addr_w == 3u6);
+    let is_scroll_row    = in_window && (addr_w == 4u6);
+    let is_cursor_pos    = in_window && (addr_w == 5u6);
+    let is_cursor_shp    = in_window && (addr_w == 6u6);
+    let is_border_rgb    = in_window && (addr_w == 7u6);
+    let is_commit        = in_window && (addr_w == 8u6);
+    let is_irq_enable    = in_window && (addr_w == 11u6);
+    let is_irq_clear     = in_window && (addr_w == 13u6);
+    let is_palette       = in_window && ((addr_w & 0x30u6) == 0x10u6);
+    let is_mode_timing_h = in_window && (addr_w == 32u6);
+    let is_mode_timing_v = in_window && (addr_w == 33u6);
+    let is_mode_config   = in_window && (addr_w == 34u6);
+    let is_mode_preset   = in_window && (addr_w == 35u6);
 
     let preset_req_idx: uint<3> = trunc(bus.writedata & 0x07u64);
     let preset_write_valid = write_valid && is_mode_preset && lane0_en && (preset_req_idx <= 4u3);
@@ -433,47 +431,39 @@ entity ingrid_hdmi_ctrl(
 
     let preset_id_cur: uint<3> = trunc(mode_config_reg >> 16u19);
 
-    let read_value: uint<64> = if is_id {
-        0x494E475248444D49u64 // "INGRHDMI"
-    } else if is_caps {
-        0x00000000007D0001u64 // v1, CELL_RAM | I2C_FSM | PALETTE_RW | FONT_RAM | VAR_MODES | PLL_RECONFIG
-    } else if is_geometry {
-        geometry_val
-    } else if is_ctrl {
-        zext(ctrl_reg)
-    } else if is_scroll_row {
-        zext(scroll_row_reg)
-    } else if is_cursor_pos {
-        zext(cursor_pos_reg)
-    } else if is_cursor_shp {
-        zext(cursor_shape_reg)
-    } else if is_border_rgb {
-        zext(border_rgb_reg)
-    } else if is_status {
-        status_val
-    } else if is_frame_cnt {
-        frame_count_r
-    } else if is_irq_enable {
-        zext(irq_enable_r)
-    } else if is_irq_pending {
-        zext(irq_pending_r)
+    // Balanced 6-bit word-index readback mux (zero 18-deep serial if/else chain)
+    // and un-gated `bus.readdata = read_value` (Avalon-MM ignores `readdata`
+    // when `readdatavalid == 0`, severing `bus_gated`/`s_read` from `readdata`).
+    let reg_read_value: uint<64> = match addr_w {
+        0u6  => 0x494E475248444D49u64, // ID: "INGRHDMI"
+        1u6  => 0x00000000007D0001u64, // CAPS: CELL_RAM|I2C_FSM|PALETTE_RW|FONT_RAM|VAR_MODES|PLL_RECONFIG
+        2u6  => geometry_val,
+        3u6  => zext(ctrl_reg),
+        4u6  => zext(scroll_row_reg),
+        5u6  => zext(cursor_pos_reg),
+        6u6  => zext(cursor_shape_reg),
+        7u6  => zext(border_rgb_reg),
+        9u6  => status_val,
+        10u6 => frame_count_r,
+        11u6 => zext(irq_enable_r),
+        12u6 => zext(irq_pending_r),
+        32u6 => mode_timing_h_reg,
+        33u6 => mode_timing_v_reg,
+        34u6 => zext(mode_config_reg),
+        35u6 => zext(preset_id_cur),
+        _    => 0u64,
+    };
+    let read_value: uint<64> = if !in_window {
+        0u64
     } else if is_palette {
         zext(palette_reg[pal_idx])
-    } else if is_mode_timing_h {
-        mode_timing_h_reg
-    } else if is_mode_timing_v {
-        mode_timing_v_reg
-    } else if is_mode_config {
-        zext(mode_config_reg)
-    } else if is_mode_preset {
-        zext(preset_id_cur)
     } else {
-        0u64
+        reg_read_value
     };
 
     set bus.waitrequest = waitrequest_val;
     set bus.readdatavalid = read_valid;
-    set bus.readdata = if read_valid { read_value } else { 0u64 };
+    set bus.readdata = read_value;
     set cfg_req_tog = cfg_req_tog_r;
     set snap_ctrl = snap_ctrl_r;
     set snap_scroll_row = snap_scroll_r;

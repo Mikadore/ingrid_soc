@@ -11,7 +11,7 @@ fn sext_w<#uint N>(x: uint<32>) -> uint<N> {
     sext(x.as_int()).as_uint()
 }
 
-// Explicit 3-stage radix-4 left barrel shifter (3 LUT levels).
+// Explicit 3-stage radix-4 left barrel shifter (3 LUT levels from pure FFs).
 fn lshift_r4(x: uint<64>, sh: uint<6>) -> uint<64> {
     let s16: uint<2> = trunc(sh >> 4);
     let s4: uint<2> = trunc(sh >> 2);
@@ -36,9 +36,12 @@ fn lshift_r4(x: uint<64>, sh: uint<6>) -> uint<64> {
     }
 }
 
-// Explicit 3-stage radix-4 logical/arithmetic right barrel shifter (3 LUT levels,
-// replaces SRL, SRA 128-bit shift, SRLW, and SRAW with one shared shifter).
-fn rshift_r4(x: uint<64>, sh: uint<6>, sign_fill: bool) -> uint<64> {
+// Explicit 3-stage radix-4 logical/arithmetic right barrel shifter with
+// 32-bit word-shift source folding integrated into stage 0 (keeps total depth
+// at 3 LUT levels from registered `sh`, `is_word`, and `sign_fill`, eliminating
+// the extra `rshift_in` mux before stage 0).
+fn rshift_r4_folded(x: uint<64>, sh: uint<6>, is_word: bool, sign_fill: bool) -> uint<64> {
+    let x_w: uint<32> = trunc(x);
     let f1: uint<1> = if sign_fill { 1u1 } else { 0u1 };
     let f2: uint<2> = if sign_fill { 0x3u2 } else { 0u2 };
     let f3: uint<3> = if sign_fill { 0x7u3 } else { 0u3 };
@@ -52,11 +55,20 @@ fn rshift_r4(x: uint<64>, sh: uint<6>, sign_fill: bool) -> uint<64> {
     let s16: uint<2> = trunc(sh >> 4);
     let s4: uint<2> = trunc(sh >> 2);
     let s1: uint<2> = trunc(sh);
-    let st0: uint<64> = match s16 {
-        0u2 => x,
-        1u2 => concat(f16, trunc::<uint<64>, uint<48>>(x >> 16)),
-        2u2 => concat(f32, trunc::<uint<64>, uint<32>>(x >> 32)),
-        _ => concat(f48, trunc::<uint<64>, uint<16>>(x >> 48)),
+    // When `is_word == true`, `sh[5]` is always 0, so `s16` is 0 or 1.
+    let st0: uint<64> = if is_word {
+        if (s16 & 1u2) != 0u2 {
+            concat(f48, trunc::<uint<32>, uint<16>>(x_w >> 16))
+        } else {
+            concat(f32, x_w)
+        }
+    } else {
+        match s16 {
+            0u2 => x,
+            1u2 => concat(f16, trunc::<uint<64>, uint<48>>(x >> 16)),
+            2u2 => concat(f32, trunc::<uint<64>, uint<32>>(x >> 32)),
+            _ => concat(f48, trunc::<uint<64>, uint<16>>(x >> 48)),
+        }
     };
     let st1: uint<64> = match s4 {
         0u2 => st0,
@@ -72,18 +84,18 @@ fn rshift_r4(x: uint<64>, sh: uint<6>, sign_fill: bool) -> uint<64> {
     }
 }
 
-pub entity ingrid_alu(
+// Fast-path ALU taking pre-registered shift control (`shamt`, `rshift_is_w`,
+// `rshift_sign`) computed in `Execute` so both radix-4 barrel shifters launch
+// directly from pure FFs (removes `Equal9 -> Mux9` FO=44 + `rshift_in` mux).
+pub entity ingrid_alu_core(
     op: AluOp,
     a: uint<64>,
     b: uint<64>,
+    shamt: uint<6>,
+    rshift_is_w: bool,
+    rshift_sign: bool,
 ) -> AluResult {
-    let a_w: uint<32> = trunc(a);
-    let shamt6: uint<6> = trunc(b);
-    let shamt5: uint<5> = trunc(b);
-
     // Single shared 65-bit add/sub/compare carry chain for ADD/SUB/ADDW/SUBW/SLT/SLTU.
-    // Packing carry-in in bit 0 (`{a, 1'b1} + {b_eff, is_sub}`) keeps the entire
-    // adder-subtractor on one Cyclone V ALM carry chain and yields `ltu = !cout`.
     let is_sub = match op {
         AluOp::SUB => true,
         AluOp::SUBW => true,
@@ -102,27 +114,9 @@ pub entity ingrid_alu(
     let b_msb: bool = (b >> 63) != 0u64;
     let sub_lt: bool = if a_msb != b_msb { a_msb } else { sub_ltu };
 
-    // Shared 3-stage radix-4 left and right barrel shifters.
-    let is_word_op = match op {
-        AluOp::SLLW => true,
-        AluOp::SRLW => true,
-        AluOp::SRAW => true,
-        _ => false,
-    };
-    let shamt: uint<6> = if is_word_op { zext(shamt5) } else { shamt6 };
-    let is_sra = match op {
-        AluOp::SRA => true,
-        AluOp::SRAW => true,
-        _ => false,
-    };
-    let rshift_in: uint<64> = match op {
-        AluOp::SRLW => zext(a_w),
-        AluOp::SRAW => sext_w(a_w),
-        _ => a,
-    };
-    let rshift_sign: bool = is_sra && ((rshift_in >> 63) != 0u64);
+    // Shared 3-stage radix-4 left and folded right barrel shifters.
     let lshift_res: uint<64> = lshift_r4(a, shamt);
-    let rshift_res: uint<64> = rshift_r4(rshift_in, shamt, rshift_sign);
+    let rshift_res: uint<64> = rshift_r4_folded(a, shamt, rshift_is_w, rshift_sign);
 
     // Bitwise & Zicond conditional-zero lane.
     let b_is_zero: bool = b == 0u64;
@@ -187,6 +181,33 @@ pub entity ingrid_alu(
         a_lt_b,
         a_ltu_b,
     }
+}
+
+pub entity ingrid_alu(
+    op: AluOp,
+    a: uint<64>,
+    b: uint<64>,
+) -> AluResult {
+    let shamt6: uint<6> = trunc(b);
+    let shamt5: uint<5> = trunc(b);
+    let is_word_shift = match op {
+        AluOp::SLLW => true,
+        AluOp::SRLW => true,
+        AluOp::SRAW => true,
+        _ => false,
+    };
+    let rshift_is_w = match op {
+        AluOp::SRLW => true,
+        AluOp::SRAW => true,
+        _ => false,
+    };
+    let shamt: uint<6> = if is_word_shift { zext(shamt5) } else { shamt6 };
+    let rshift_sign: bool = match op {
+        AluOp::SRA => (a >> 63) != 0u64,
+        AluOp::SRAW => ((a >> 31) & 1u64) != 0u64,
+        _ => false,
+    };
+    inst ingrid_alu_core(op:, a:, b:, shamt:, rshift_is_w:, rshift_sign:)
 }
 
 // Flattened, stable-name top used by the Spade Cocotb suite. The production
