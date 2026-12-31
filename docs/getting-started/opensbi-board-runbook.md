@@ -26,7 +26,7 @@ and FPGA artifact through the Ninja graph:
 
 ```sh
 # 1. Fetch pinned upstream OpenSBI v1.6 checkout (one-time)
-uv run ingrid sources fetch opensbi
+uv run ingrid sources fetch --source opensbi
 
 # 2. Build Spade RTL, DTB, OpenSBI fw_jump.bin, Zig firmware, and ARM HPS CLI
 uv run ingrid build spade
@@ -50,7 +50,7 @@ grep -E "Worst-case (Setup|Hold) Slack|TNS" \
 
 Confirm the generated RBF/SOF and software images exist:
 
-- `build/ghrd/output_files/DE10_NANO_SoC_GHRD.rbf` (or `.sof` for JTAG)
+- `build/ghrd/DE10_NANO_SoC_GHRD.rbf` (and `build/ghrd/output_files/DE10_NANO_SoC_GHRD.sof` for JTAG)
 - `build/hps/ingrid-hps` (static `armv7-unknown-linux-musleabihf` CLI)
 - `build/opensbi/fw_jump.bin` (OpenSBI v1.6 `platform/generic`, `0x8000_0000`)
 - `build/generated/ingrid.dtb` (compiled from `PlatformMapConfig`, `0x801F_0000`)
@@ -59,21 +59,24 @@ Confirm the generated RBF/SOF and software images exist:
 ## 2. Stage Bitstream & Artifacts on the DE10-Nano HPS
 
 Copy the built artifacts to the DE10-Nano HPS (preserving `/boot` backups per
-[ddr-acceptance-runbook.md](ddr-acceptance-runbook.md)) and load the new RBF
-explicitly through Linux FPGA Manager (or program `.sof` via JTAG):
+[ddr-acceptance-runbook.md](ddr-acceptance-runbook.md)) and install the new RBF
+into `/boot/soc_system.rbf` for U-Boot FPGA programming (or program
+`build/ghrd/output_files/DE10_NANO_SoC_GHRD.sof` explicitly over JTAG via
+`quartus_pgm`):
 
 ```sh
 # On the host: copy artifacts to the DE10-Nano
 scp build/hps/ingrid-hps \
-    build/ghrd/output_files/DE10_NANO_SoC_GHRD.rbf \
+    build/ghrd/DE10_NANO_SoC_GHRD.rbf \
     build/opensbi/fw_jump.bin \
     build/generated/ingrid.dtb \
     build/kernel/kernel-opensbi.bin \
     root@ingrid-de10:/root/opensbi-mvp/
 
-# On the DE10-Nano HPS: load RBF explicitly (or keep existing U-Boot RBF flow)
+# On the DE10-Nano HPS: install RBF into /boot (keep a rollback backup first!)
 cd /root/opensbi-mvp
-./ingrid-hps fpga load DE10_NANO_SoC_GHRD.rbf
+sudo install -m 0644 DE10_NANO_SoC_GHRD.rbf /boot/soc_system.rbf && sync && sudo reboot
+# After reboot, release the RISC-V core from reset:
 ./ingrid-hps core release
 ```
 
@@ -135,9 +138,10 @@ With the S-mode kernel running:
    example `Z`) in the Pi Zero UART terminal and verify the kernel logs
    `INFO(irq): uart rx=0x5a count=1`.
 2. **Direct S-mode PLIC `SEIP` mailbox doorbell & IPC v2 (Source 1):** run an
-   IPC echo from the HPS:
+   IPC smoke/echo check from the HPS:
    ```sh
-   ./ingrid-hps ipc echo "opensbi-board-ok"
+   ./ingrid-hps ipc status
+   ./ingrid-hps ipc smoke --echo "opensbi-board-ok"
    ```
 3. **Repeatable warm reboot back into OpenSBI:** confirm `ingrid_bringup`
    drains all 6 low-bus barriers (including PLIC `PENDING`), resets peripherals
@@ -149,8 +153,9 @@ With the S-mode kernel running:
      --dtb /root/opensbi-mvp/ingrid.dtb \
      --payload /root/opensbi-mvp/kernel-opensbi.bin
    ```
-   Verify `epoch` increments cleanly and a second `./ingrid-hps ipc echo`
-   succeeds after reboot.
+   Verify `epoch` increments cleanly and a second
+   `./ingrid-hps ipc smoke --echo "opensbi-board-reboot-ok"` succeeds after
+   reboot.
 
 ## 6. Post-Bring-Up Record
 
