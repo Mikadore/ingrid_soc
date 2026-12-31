@@ -1709,6 +1709,14 @@ fn e2e_opensbi_triple_stage_boot_plic_ipc_and_warm_reboot() {
         "expected FDT peripheral/IRQ discovery in UART log:\n{uart_log}"
     );
     assert!(
+        uart_log.contains("frame_alloc total=16384"),
+        "expected frame_alloc stats in UART log:\n{uart_log}"
+    );
+    assert!(
+        uart_log.contains("sv39=on satp=0x80000000"),
+        "expected live Sv39 activation ('sv39=on satp=0x80000000...') in UART log:\n{uart_log}"
+    );
+    assert!(
         uart_log.contains("ctx=1 thresh=0 enabled_irqs=[1,2]"),
         "expected PLIC Context 1 S-mode init in UART log:\n{uart_log}"
     );
@@ -1821,6 +1829,10 @@ fn e2e_opensbi_triple_stage_boot_plic_ipc_and_warm_reboot() {
     );
     assert!(uart_log2.contains("OpenSBI"));
     assert!(uart_log2.contains("INGRID KERNEL OPENSBI S-MODE"));
+    assert!(
+        uart_log2.contains("sv39=on satp=0x80000000"),
+        "expected live Sv39 activation after warm reboot:\n{uart_log2}"
+    );
 
     let waiter2 = SimAsyncIrqWaiter::from_backend(&sim.backend).unwrap();
     rt.block_on(async {
