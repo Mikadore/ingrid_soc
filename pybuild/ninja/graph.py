@@ -69,6 +69,8 @@ ALIAS_UMODE_PAYLOAD = "umode-payload"
 ALIAS_UART_RX_PROBE = "uart-rx-probe"
 ALIAS_DDR_PROOF = "ddr-proof"
 ALIAS_INGRID_KERNEL = "ingrid-kernel"
+ALIAS_DTB = "dtb"
+ALIAS_OPENSBI = "opensbi"
 ALIAS_HPS = "hps"
 ALIAS_HPS_SIM = "hps-sim"
 ALIAS_TEST_HPS = "test-hps-rust"
@@ -504,6 +506,201 @@ def _firmware(
                     ready=True,
                     outputs=k_outputs,
                     ninja_target=ALIAS_INGRID_KERNEL,
+                )
+            )
+
+    if project.opensbi is not None:
+        ocfg = project.opensbi
+        # --- Device Tree Blob (`build/generated/ingrid.dts` -> `.dtb`) ---
+        host_dtc = inv.resolve_host(ToolId.DTC)
+        container = inv.resolve(ToolId.CONTAINER_IMAGE)
+        if host_dtc.found:
+            dtc_cmd = shjoin([
+                *host_dtc.argv(),
+                "-I", "dts",
+                "-O", "dtb",
+                "-o", str(ocfg.dtb),
+                str(ocfg.dts),
+            ])
+            edges.append(
+                NinjaEdge(
+                    rule="DTC_COMPILE",
+                    outputs=(ocfg.dtb,),
+                    inputs=(ocfg.dts,),
+                    command=dtc_cmd,
+                    description=f"dtc compile {ocfg.dts} -> {ocfg.dtb}",
+                )
+            )
+            aliases.append(NinjaAlias(ALIAS_DTB, (str(ocfg.dtb),)))
+            results.append(
+                TargetResult(
+                    name=ALIAS_DTB,
+                    group=TargetId.FIRMWARE,
+                    description="Ingrid SoC Flattened Device Tree blob (ingrid.dtb)",
+                    ready=True,
+                    in_group_alias=False,
+                    outputs=(str(ocfg.dtb),),
+                    ninja_target=ALIAS_DTB,
+                )
+            )
+        elif container.found:
+            dtc_cmd = _container_run(project, inv, [
+                "dtc", "-I", "dts", "-O", "dtb",
+                "-o", f"/work/{ocfg.dtb}", f"/work/{ocfg.dts}",
+            ])
+            edges.append(
+                NinjaEdge(
+                    rule="DTC_COMPILE",
+                    outputs=(ocfg.dtb,),
+                    inputs=(ocfg.dts,),
+                    implicit=(project.image.container_stamp,),
+                    command=dtc_cmd,
+                    description=f"dtc compile (container) {ocfg.dts} -> {ocfg.dtb}",
+                )
+            )
+            aliases.append(NinjaAlias(ALIAS_DTB, (str(ocfg.dtb),)))
+            results.append(
+                TargetResult(
+                    name=ALIAS_DTB,
+                    group=TargetId.FIRMWARE,
+                    description="Ingrid SoC Flattened Device Tree blob (ingrid.dtb)",
+                    ready=True,
+                    in_group_alias=False,
+                    outputs=(str(ocfg.dtb),),
+                    ninja_target=ALIAS_DTB,
+                )
+            )
+        else:
+            dtc_blocker = _missing_tool_blocker(
+                inv, ToolId.DTC,
+                "required to compile build/generated/ingrid.dts -> ingrid.dtb",
+            )
+            results.append(
+                TargetResult(
+                    name=ALIAS_DTB,
+                    group=TargetId.FIRMWARE,
+                    description="Ingrid SoC Flattened Device Tree blob (ingrid.dtb)",
+                    ready=False,
+                    in_group_alias=False,
+                    outputs=(str(ocfg.dtb),),
+                    blockers=(dtc_blocker,) if dtc_blocker is not None else (),
+                )
+            )
+
+        # --- Pinned OpenSBI platform/generic (`fw_jump.elf` / `.bin` / audit) ---
+        osbi_outputs = (str(ocfg.elf), str(ocfg.bin), str(ocfg.audit))
+        osbi_src = project.source(ocfg.source_name)
+        riscv_gcc = inv.resolve(ToolId.RISCV_NONE_ELF_GCC)
+        osbi_blockers: list[Blocker] = []
+        if not riscv_gcc.found or riscv_gcc.path is None:
+            b = _missing_tool_blocker(
+                inv, ToolId.RISCV_NONE_ELF_GCC,
+                "required to compile OpenSBI platform/generic (RV64IMAC)",
+            )
+            if b is not None:
+                osbi_blockers.append(b)
+        if not zig_ready or zig.path is None:
+            if blocker is not None:
+                osbi_blockers.append(blocker)
+        if not (project.root / str(osbi_src.dest)).is_dir():
+            osbi_blockers.append(
+                Blocker(
+                    kind=BlockerKind.SOURCE_NOT_FETCHED,
+                    message=(
+                        f"pinned OpenSBI source ({osbi_src.ref}, {osbi_src.repo}) "
+                        f"is not fetched to {osbi_src.dest}"
+                    ),
+                    remedy="Run: uv run ingrid sources fetch --source opensbi",
+                )
+            )
+
+        if osbi_blockers:
+            results.append(
+                TargetResult(
+                    name=ALIAS_OPENSBI,
+                    group=TargetId.FIRMWARE,
+                    description=(
+                        "Pinned OpenSBI platform/generic fw_jump "
+                        "(ELF/binary/sign-extension audit)"
+                    ),
+                    ready=False,
+                    in_group_alias=False,
+                    outputs=osbi_outputs,
+                    blockers=tuple(osbi_blockers),
+                )
+            )
+        else:
+            gcc_str = str(riscv_gcc.path)
+            cross_prefix = gcc_str[:-3] if gcc_str.endswith("gcc") else f"{gcc_str}-"
+            osbi_inputs = (
+                _source_stamp_path(osbi_src),
+                ocfg.build_script,
+                ocfg.patch_file,
+                ocfg.defconfig,
+                *ocfg.drivers,
+            )
+            edges.append(
+                NinjaEdge(
+                    rule="OPENSBI_BUILD",
+                    outputs=(ocfg.elf, ocfg.bin),
+                    inputs=osbi_inputs,
+                    command=shjoin([
+                        py, str(ocfg.build_script),
+                        "--upstream-src", str(osbi_src.dest),
+                        "--overlay-dir", str(ocfg.overlay_dir),
+                        "--build-dir", str(ocfg.build_dir),
+                        "--cross-compile", cross_prefix,
+                        "--zig", str(zig.path),
+                        "--out-elf", str(ocfg.elf),
+                        "--out-bin", str(ocfg.bin),
+                        "--fw-text-start", hex(ocfg.fw_text_start),
+                        "--fw-jump-addr", hex(ocfg.fw_jump_addr),
+                        "--fw-jump-fdt-addr", hex(ocfg.fw_jump_fdt_addr),
+                        "--platform-isa", ocfg.platform_isa,
+                    ]),
+                    description=(
+                        f"build OpenSBI platform/generic ({ocfg.platform_isa}) -> {ocfg.bin}"
+                    ),
+                )
+            )
+            osbi_audit_tmp = str(ocfg.audit) + ".tmp"
+            osbi_audit_cmd = shjoin([
+                py, str(ocfg.audit_script),
+                "--elf", str(ocfg.elf),
+                "--bin", str(ocfg.bin),
+                "--repo-root", str(project.root),
+                "--fw-text-start", hex(ocfg.fw_text_start),
+                "--fw-jump-addr", hex(ocfg.fw_jump_addr),
+                "--fw-jump-fdt-addr", hex(ocfg.fw_jump_fdt_addr),
+                "--ddr-end", hex(project.platform_map.ddr_core.end),
+            ])
+            edges.append(
+                NinjaEdge(
+                    rule="OPENSBI_AUDIT",
+                    outputs=(ocfg.audit,),
+                    inputs=(ocfg.elf, ocfg.bin),
+                    implicit=(ocfg.audit_script, check_script),
+                    command=(
+                        f"rm -f {shq(str(ocfg.audit))} {shq(osbi_audit_tmp)} && "
+                        f"{osbi_audit_cmd} > {shq(osbi_audit_tmp)} && "
+                        f"mv {shq(osbi_audit_tmp)} {shq(str(ocfg.audit))}"
+                    ),
+                    description=f"audit OpenSBI ELF/sign-extension/PMP -> {ocfg.audit}",
+                )
+            )
+            aliases.append(NinjaAlias(ALIAS_OPENSBI, osbi_outputs))
+            results.append(
+                TargetResult(
+                    name=ALIAS_OPENSBI,
+                    group=TargetId.FIRMWARE,
+                    description=(
+                        "Pinned OpenSBI platform/generic fw_jump "
+                        "(ELF/binary/sign-extension audit)"
+                    ),
+                    ready=True,
+                    in_group_alias=False,
+                    outputs=osbi_outputs,
+                    ninja_target=ALIAS_OPENSBI,
                 )
             )
     return edges, aliases, results
@@ -1418,6 +1615,7 @@ def _tests(
         _P("build/generated/ingrid_clint_map_pkg.sv"),
         _P("build/generated/ingrid_cache_ctrl_map_pkg.sv"),
         _P("build/generated/ingrid_platform.json"),
+        _P("build/generated/ingrid.dts"),
     )
     generated_map_outputs = (map_sv, map_header, *platform_outputs)
     map_inputs = (
@@ -3464,6 +3662,9 @@ _RULES: tuple[NinjaRule, ...] = (
     NinjaRule("ELF_VIEWS", "ELF dis/map views + region check $out"),
     NinjaRule("ZIG_OBJCOPY", "zig objcopy raw firmware image $out"),
     NinjaRule("RV64_AUDIT", "ISA + ELF/raw image audit $out"),
+    NinjaRule("DTC_COMPILE", "dtc compile device tree $out"),
+    NinjaRule("OPENSBI_BUILD", "build OpenSBI platform/generic $out"),
+    NinjaRule("OPENSBI_AUDIT", "audit OpenSBI ELF/sign-extension/PMP $out"),
     NinjaRule("BIN2HEX", "$$readmemh image $out"),
     NinjaRule("CARGO_BUILD", "cargo cross-build $out"),
     NinjaRule("CARGO_CHECK", "cargo compile check $out"),

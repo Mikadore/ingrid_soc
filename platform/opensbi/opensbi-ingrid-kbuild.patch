@@ -1,0 +1,99 @@
+diff --git a/lib/utils/ipi/Kconfig b/lib/utils/ipi/Kconfig
+--- a/lib/utils/ipi/Kconfig
++++ b/lib/utils/ipi/Kconfig
+@@ -17,6 +17,10 @@ config FDT_IPI_PLICSW
+ 	select IPI_PLICSW
+ 	default n
+ 
++config FDT_IPI_INGRID
++	bool "Ingrid CLINT MSIP FDT driver"
++	default n
++
+ endif
+ 
+ config IPI_MSWI
+diff --git a/lib/utils/ipi/objects.mk b/lib/utils/ipi/objects.mk
+--- a/lib/utils/ipi/objects.mk
++++ b/lib/utils/ipi/objects.mk
+@@ -18,3 +18,6 @@ libsbiutils-objs-$(CONFIG_FDT_IPI_MSWI) += ipi/fdt_ipi_mswi.o
+ 
+ carray-fdt_ipi_drivers-$(CONFIG_FDT_IPI_PLICSW) += fdt_ipi_plicsw
+ libsbiutils-objs-$(CONFIG_FDT_IPI_PLICSW) += ipi/fdt_ipi_plicsw.o
++
++carray-fdt_ipi_drivers-$(CONFIG_FDT_IPI_INGRID) += fdt_ipi_ingrid
++libsbiutils-objs-$(CONFIG_FDT_IPI_INGRID) += ipi/fdt_ipi_ingrid.o
+diff --git a/lib/utils/reset/Kconfig b/lib/utils/reset/Kconfig
+--- a/lib/utils/reset/Kconfig
++++ b/lib/utils/reset/Kconfig
+@@ -42,6 +42,10 @@ config FDT_RESET_SYSCON
+ 	depends on FDT_REGMAP
+ 	default n
+ 
++config FDT_RESET_INGRID
++	bool "Ingrid mailbox/BRAM FDT reset driver"
++	default n
++
+ endif
+ 
+ endmenu
+diff --git a/lib/utils/reset/objects.mk b/lib/utils/reset/objects.mk
+--- a/lib/utils/reset/objects.mk
++++ b/lib/utils/reset/objects.mk
+@@ -32,3 +32,6 @@ libsbiutils-objs-$(CONFIG_FDT_RESET_SYSCON) += reset/fdt_reset_syscon.o
+ 
+ carray-fdt_reset_drivers-$(CONFIG_FDT_RESET_RPMI) += fdt_reset_rpmi
+ libsbiutils-objs-$(CONFIG_FDT_RESET_RPMI) += reset/fdt_reset_rpmi.o
++
++carray-fdt_reset_drivers-$(CONFIG_FDT_RESET_INGRID) += fdt_reset_ingrid
++libsbiutils-objs-$(CONFIG_FDT_RESET_INGRID) += reset/fdt_reset_ingrid.o
+diff --git a/lib/utils/serial/Kconfig b/lib/utils/serial/Kconfig
+--- a/lib/utils/serial/Kconfig
++++ b/lib/utils/serial/Kconfig
+@@ -54,6 +54,10 @@ config FDT_SERIAL_XILINX_UARTLITE
+ 	select SERIAL_XILINX_UARTLITE
+ 	default n
+ 
++config FDT_SERIAL_INGRID
++	bool "Ingrid Avalon-MM UART FDT driver"
++	default n
++
+ endif
+ 
+ config SERIAL_CADENCE
+diff --git a/lib/utils/serial/objects.mk b/lib/utils/serial/objects.mk
+--- a/lib/utils/serial/objects.mk
++++ b/lib/utils/serial/objects.mk
+@@ -37,6 +37,9 @@ libsbiutils-objs-$(CONFIG_FDT_SERIAL_UART8250) += serial/fdt_serial_uart8250.o
+ carray-fdt_serial_drivers-$(CONFIG_FDT_SERIAL_XILINX_UARTLITE) += fdt_serial_xlnx_uartlite
+ libsbiutils-objs-$(CONFIG_FDT_SERIAL_XILINX_UARTLITE) += serial/fdt_serial_xlnx_uartlite.o
+ 
++carray-fdt_serial_drivers-$(CONFIG_FDT_SERIAL_INGRID) += fdt_serial_ingrid
++libsbiutils-objs-$(CONFIG_FDT_SERIAL_INGRID) += serial/fdt_serial_ingrid.o
++
+ libsbiutils-objs-$(CONFIG_SERIAL_CADENCE) += serial/cadence-uart.o
+ libsbiutils-objs-$(CONFIG_SERIAL_GAISLER) += serial/gaisler-uart.o
+ libsbiutils-objs-$(CONFIG_SERIAL_RENESAS_SCIF) += serial/renesas_scif.o
+diff --git a/lib/utils/timer/Kconfig b/lib/utils/timer/Kconfig
+--- a/lib/utils/timer/Kconfig
++++ b/lib/utils/timer/Kconfig
+@@ -17,6 +17,10 @@ config FDT_TIMER_PLMT
+ 	select TIMER_PLMT
+ 	default n
+ 
++config FDT_TIMER_INGRID
++	bool "Ingrid CLINT timer FDT driver"
++	default n
++
+ endif
+ 
+ config TIMER_MTIMER
+diff --git a/lib/utils/timer/objects.mk b/lib/utils/timer/objects.mk
+--- a/lib/utils/timer/objects.mk
++++ b/lib/utils/timer/objects.mk
+@@ -18,3 +18,6 @@ libsbiutils-objs-$(CONFIG_FDT_TIMER_MTIMER) += timer/fdt_timer_mtimer.o
+ 
+ carray-fdt_timer_drivers-$(CONFIG_FDT_TIMER_PLMT) += fdt_timer_plmt
+ libsbiutils-objs-$(CONFIG_FDT_TIMER_PLMT) += timer/fdt_timer_plmt.o
++
++carray-fdt_timer_drivers-$(CONFIG_FDT_TIMER_INGRID) += fdt_timer_ingrid
++libsbiutils-objs-$(CONFIG_FDT_TIMER_INGRID) += timer/fdt_timer_ingrid.o

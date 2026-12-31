@@ -235,6 +235,11 @@ class ToolInventory:
         self._resolved[tool_id] = resolved
         return resolved
 
+    def resolve_host(self, tool_id: ToolId) -> ResolvedTool:
+        """Resolve a tool strictly on the host (bypassing container_tool)."""
+        spec = SPECS[tool_id]
+        return self._resolve_spec_on_host(spec)
+
     def _resolve_spec(self, spec: ToolSpec) -> ResolvedTool:
         if spec.id is ToolId.PYTHON:
             return ResolvedTool(spec, Path(sys.executable), ToolOrigin.BUILTIN, "running interpreter")
