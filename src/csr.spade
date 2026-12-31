@@ -1,6 +1,6 @@
 // Machine- and Supervisor-mode CSR storage and trap/MRET/SRET bookkeeping
 // (RV64IMACSU + Zicntr + Zihpm[hardwired-zero v0] + Zbb + Zimop + Zcmop,
-// single-hart Bare S-mode without MMU).
+// single-hart S-mode with Sv39/Bare MMU support).
 //
 // 50 MHz timing-closure support:
 //   - Pre-registers 8x30-bit PMP NAPOT high masks (`pmp_hm0_r..pmp_hm7_r`) on
@@ -128,6 +128,7 @@ pub entity ingrid_machine_csr(
     decl next_ssip;
     decl next_stip;
     decl next_seip;
+    decl next_satp;
     decl next_priv;
     decl next_pmpcfg0;
     decl next_pmpaddr0;
@@ -175,6 +176,7 @@ pub entity ingrid_machine_csr(
     reg(clk) ssip_r: bool reset(rst: false) = next_ssip;
     reg(clk) stip_r: bool reset(rst: false) = next_stip;
     reg(clk) seip_r: bool reset(rst: false) = next_seip;
+    reg(clk) satp_r: uint<64> reset(rst: 0u64) = next_satp;
     reg(clk) pmpcfg0_r: uint<64> reset(rst: 0u64) = next_pmpcfg0;
     reg(clk) pmpaddr0_r: uint<64> reset(rst: 0u64) = next_pmpaddr0;
     reg(clk) pmpaddr1_r: uint<64> reset(rst: 0u64) = next_pmpaddr1;
@@ -202,10 +204,10 @@ pub entity ingrid_machine_csr(
         | (if seip_r { 0x200u64 } else { 0u64 })
         | (if irq_external { 0x800u64 } else { 0u64 });
 
-    let sstatus_value: uint<64> = sstatus_uxl_fixed | (mstatus_r & 0x122u64);
+    let sstatus_value: uint<64> = sstatus_uxl_fixed | (mstatus_r & 0x000C0122u64);
     let sie_value: uint<64> = mie_r & mideleg_r;
     let sip_value: uint<64> = mip_value & mideleg_r;
-    let satp_value: uint<64> = 0u64;
+    let satp_value: uint<64> = satp_r;
 
     // Machine Information CSRs (0xF11..0xF15, MRO) and misa (0x301, MRW).
     // misa = MXL=2 (RV64, [63:62]) | A (0) | C (2) | I (8) | M (12) | S (18) | U (20)
@@ -382,10 +384,12 @@ pub entity ingrid_machine_csr(
         ((mcounteren_r & scounteren_r) & uro_counter_mask) != 0u64
     };
     let csr_counter_illegal = is_uro_counter && !uro_counter_allowed;
+    let mstatus_tvm = (mstatus_r & 0x00100000u64) != 0u64;
+    let csr_tvm_illegal = is_s_mode && mstatus_tvm && (csr_address == 0x180u12);
 
     let csr_illegal_internal = csr_check
         && (!is_csr_op || !address_supported || csr_privilege_illegal
-            || csr_readonly_illegal || csr_counter_illegal);
+            || csr_readonly_illegal || csr_counter_illegal || csr_tvm_illegal);
 
     let csr_read_value_internal = if csr_check
         && !csr_illegal_internal
@@ -431,6 +435,7 @@ pub entity ingrid_machine_csr(
     let commit_scause = commit_allowed && csr_address == 0x142u12;
     let commit_stval = commit_allowed && csr_address == 0x143u12;
     let commit_sip = commit_allowed && csr_address == 0x144u12;
+    let commit_satp = commit_allowed && csr_address == 0x180u12;
     let commit_mstatus = commit_allowed && csr_address == 0x300u12;
     let commit_medeleg = commit_allowed && csr_address == 0x302u12;
     let commit_mideleg = commit_allowed && csr_address == 0x303u12;
@@ -465,11 +470,18 @@ pub entity ingrid_machine_csr(
     } else {
         0u64
     };
-    let mstatus_write_value: uint<64> = mstatus_xl_fixed | mstatus_mpp | (commit_value & 0x1AAu64);
+    let mstatus_write_value: uint<64> = mstatus_xl_fixed | mstatus_mpp | (commit_value & 0x007E01AAu64);
     let sstatus_merged_mstatus: uint<64> = mstatus_xl_fixed
-        | (mstatus_r & 0x1888u64)
-        | (commit_value & 0x122u64);
-    let medeleg_write_value: uint<64> = commit_value & 0x03FFu64;
+        | (mstatus_r & 0x00721888u64)
+        | (commit_value & 0x000C0122u64);
+    let medeleg_write_value: uint<64> = commit_value & 0xB3FFu64;
+    let satp_req_mode: uint<4> = trunc(commit_value >> 60);
+    let satp_mode_supported = (satp_req_mode == 0u4) || (satp_req_mode == 8u4);
+    let satp_write_value: uint<64> = if satp_mode_supported {
+        commit_value & 0xF0000FFFFFFFFFFFu64
+    } else {
+        satp_r
+    };
     let mideleg_write_value: uint<64> = commit_value & 0x0222u64;
     let mie_write_value: uint<64> = commit_value & 0x0AAAu64;
     let sie_merged_mie: uint<64> = (mie_r & (mideleg_r ^ 0xffffffffffffffffu64))
@@ -507,17 +519,20 @@ pub entity ingrid_machine_csr(
         7 => (medeleg_r & 0x080u64) != 0u64,
         8 => (medeleg_r & 0x100u64) != 0u64,
         9 => (medeleg_r & 0x200u64) != 0u64,
+        12 => (medeleg_r & 0x1000u64) != 0u64,
+        13 => (medeleg_r & 0x2000u64) != 0u64,
+        15 => (medeleg_r & 0x8000u64) != 0u64,
         _ => false,
     };
     let trap_to_s_internal = !is_m_mode && (if is_interrupt_cause { deleg_irq } else { deleg_exc });
 
     let current_priv64: uint<64> = zext(priv_r);
     let trap_m_mstatus_value: uint<64> = mstatus_xl_fixed
-        | (mstatus_r & 0x122u64)
+        | (mstatus_r & 0x007E0122u64)
         | (current_priv64 << 11)
         | (if (mstatus_r & 0x8u64) != 0u64 { 0x80u64 } else { 0u64 });
     let trap_s_mstatus_value: uint<64> = mstatus_xl_fixed
-        | (mstatus_r & 0x1888u64)
+        | (mstatus_r & 0x007E1888u64)
         | (if is_s_mode { 0x100u64 } else { 0u64 })
         | (if (mstatus_r & 0x2u64) != 0u64 { 0x20u64 } else { 0u64 });
     let old_mpp: uint<64> = mstatus_r & 0x1800u64;
@@ -529,12 +544,13 @@ pub entity ingrid_machine_csr(
         0u2
     };
     let mret_mstatus_value: uint<64> = mstatus_xl_fixed
-        | (mstatus_r & 0x122u64)
+        | (mstatus_r & 0x007C0122u64)
+        | (if mret_priv == 3u2 { mstatus_r & 0x00020000u64 } else { 0u64 })
         | 0x80u64
         | (if (mstatus_r & 0x80u64) != 0u64 { 0x8u64 } else { 0u64 });
     let sret_priv: uint<2> = if (mstatus_r & 0x100u64) != 0u64 { 1u2 } else { 0u2 };
     let sret_mstatus_value: uint<64> = mstatus_xl_fixed
-        | (mstatus_r & 0x1888u64)
+        | (mstatus_r & 0x007C1888u64)
         | 0x20u64
         | (if (mstatus_r & 0x20u64) != 0u64 { 0x2u64 } else { 0u64 });
 
@@ -644,6 +660,7 @@ pub entity ingrid_machine_csr(
     } else {
         seip_r
     };
+    let next_satp: uint<64> = if commit_satp { satp_write_value } else { satp_r };
     let next_priv: uint<2> = if trap_valid {
         if trap_to_s_internal { 1u2 } else { 3u2 }
     } else if mret_valid {

@@ -2,10 +2,10 @@
 """check_rv64i.py -- audit a linked Ingrid firmware ELF against the core ISA.
 
 The Ingrid core implements RV64I + Zifencei (`FENCE.I`) with 32-bit
-instruction encodings plus the documented Zicsr/Zicntr/MRET/SRET/WFI subset,
-and in the full `rv64imac_zbb` profile also RV64M, RV64A (`Zaamo`+`Zalrsc`),
-RV64C (`Zca`+`Zcb`), and RV64 `Zbb`. It does not implement F, D, V, or
-`SFENCE.VMA`. RV32 smoke firmware must stay in the 32-bit base subset (no
+instruction encodings plus the documented Zicsr/Zicntr/MRET/SRET/WFI/SFENCE.VMA
+subset, and in the full `rv64imac_zbb` profile also RV64M, RV64A (`Zaamo`+`Zalrsc`),
+RV64C (`Zca`+`Zcb`), and RV64 `Zbb`. It does not implement F, D, or V.
+RV32 smoke firmware must stay in the 32-bit base subset (no
 compressed instructions).
 
 This checker decodes every 4-byte instruction word in every executable ELF
@@ -480,6 +480,8 @@ def _op(
         raise UnsupportedInstruction(f"FENCE funct3={funct3}")
     if opcode == 0x73:
         if funct3 == 0:
+            if funct7 == 0b0001001 and rd == 0:
+                return "sfence.vma"
             system = {
                 0x00000073: "ecall",
                 0x00100073: "ebreak",

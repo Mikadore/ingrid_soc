@@ -77,7 +77,8 @@ pub enum BranchOp {
 
 // M/S-mode system-operation select. Declaration-order indices 0..10 are
 // contractual (the CSR DUT contract and the decode bench oracle depend on
-// them); Sret (0x10200073) is appended at index 11 so no existing index shifts.
+// them); Sret (0x10200073) is at index 11 and SfenceVma (funct7=0b0001001,
+// rd=0) is appended at index 12 so no existing index shifts.
 pub enum SystemOp {
     None,
     Ecall,
@@ -91,6 +92,7 @@ pub enum SystemOp {
     CsrReadClearImmediate,
     Wfi,
     Sret,
+    SfenceVma,
 }
 
 // RV64 Zba + Zbb + Zbs bit-manipulation operation select (40 architectural ops + None).

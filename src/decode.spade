@@ -343,6 +343,8 @@ impl DecodedInstruction {
         let is_zimop_rr = opcode == 0b1110011 && funct3 == 0b100
             && (funct7 & 0b1011001u7) == 0b1000001u7;
         let is_zimop = is_zimop_r || is_zimop_rr;
+        let is_sfence_vma = opcode == 0b1110011 && funct3 == 0b000
+            && funct7 == 0b0001001 && raw.rd_addr() == 0u5;
 
         let (kind, alu_op, memory_op, branch_op, system_op) = match opcode {
             0b0110011 => {
@@ -492,16 +494,21 @@ impl DecodedInstruction {
                 (InstructionKind::Alu, AluOp::ADD, MemoryOp::None, BranchOp::None, SystemOp::None)
             } else {
                 let op = match funct3 {
-                    0b000 => match raw {
-                        // SYSTEM with funct3=000: exact 32-bit matches only.
-                        // Ecall/Ebreak/Mret/Sret/Wfi; every other encoding in
-                        // this space (SFENCE.VMA, hints) stays illegal.
-                        0b000000000000_00000_000_00000_1110011 => Some(SystemOp::Ecall),
-                        0b000000000001_00000_000_00000_1110011 => Some(SystemOp::Ebreak),
-                        0b001100000010_00000_000_00000_1110011 => Some(SystemOp::Mret),
-                        0b000100000010_00000_000_00000_1110011 => Some(SystemOp::Sret),
-                        0b000100000101_00000_000_00000_1110011 => Some(SystemOp::Wfi),
-                        _ => None,
+                    0b000 => if funct7 == 0b0001001u7 && raw.rd_addr() == 0u5 {
+                        Some(SystemOp::SfenceVma)
+                    } else {
+                        match raw {
+                            // SYSTEM with funct3=000: exact 32-bit matches for
+                            // Ecall/Ebreak/Mret/Sret/Wfi; SFENCE.VMA matched
+                            // above (funct7=0b0001001, rd=0); other encodings
+                            // stay illegal.
+                            0b000000000000_00000_000_00000_1110011 => Some(SystemOp::Ecall),
+                            0b000000000001_00000_000_00000_1110011 => Some(SystemOp::Ebreak),
+                            0b001100000010_00000_000_00000_1110011 => Some(SystemOp::Mret),
+                            0b000100000010_00000_000_00000_1110011 => Some(SystemOp::Sret),
+                            0b000100000101_00000_000_00000_1110011 => Some(SystemOp::Wfi),
+                            _ => None,
+                        }
                     },
                     0b001 => Some(SystemOp::CsrReadWrite),
                     0b010 => Some(SystemOp::CsrReadSet),
@@ -526,7 +533,7 @@ impl DecodedInstruction {
             0b0000011 => true, 0b0100011 => true, 0b0101111 => true,
             0b1100011 => true, 0b1100111 => true,
             0b0001111 => is_cbo_op,
-            0b1110011 => (is_csr && !csr_immediate) || is_zimop,
+            0b1110011 => (is_csr && !csr_immediate) || is_zimop || is_sfence_vma,
             _ => false,
         };
         let uses_rs2 = valid && (
@@ -536,6 +543,7 @@ impl DecodedInstruction {
             || (opcode == 0b0101111 && !is_lr_op)
             || opcode == 0b1100011
             || is_zimop_rr
+            || is_sfence_vma
         );
         let writes_rd = valid && match opcode {
             0b0110011 => true, 0b0111011 => true, 0b0010011 => true, 0b0011011 => true,

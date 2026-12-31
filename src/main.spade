@@ -1,7 +1,7 @@
 // Sequential RV64IMACSU + Zicsr + Zicntr + Zihpm (0-mapped) + Zifencei + Zba +
 // Zbb + Zbs + Zcb + Zicbom + Zicbop + Zihintntl + Zihintpause + Zimop + Zcmop
-// core (single-hart Bare S-mode without MMU, 8-entry PMP with G=0, unified
-// 64-bit Avalon-MM master).
+// core (single-hart Sv39/Bare S-mode MMU with 16-entry unified FF TLB, 8-entry
+// PMP with G=0, unified 64-bit Avalon-MM master).
 //
 // 50 MHz Cyclone V timing-closure microarchitecture:
 //   - Single shared 30-bit PMP checker (`pmp_access_allowed_precomp`) using
@@ -56,6 +56,7 @@ use ingrid_spade::decode::{DecodedInstruction, InstructionKind};
 use ingrid_spade::decompress::{FetchedInstruction, build_fetched_instruction};
 use ingrid_spade::divider::ingrid_divider;
 use ingrid_spade::memory_unit::{FetchRequest, DataRequest, ingrid_spade_memory};
+use ingrid_spade::mmu::{MmuAccess, MmuFault, ingrid_spade_mmu};
 use ingrid_spade::multiplier::ingrid_multiplier;
 use ingrid_spade::pmp::{pmp_access_allowed_precomp, PmpAccess};
 
@@ -147,8 +148,8 @@ fn amo_compute(op: AtomicOp, old: uint<64>, rs2: uint<64>) -> uint<64> {
     }
 }
 
-// Existing variant indices 0..17 are kept stable; CboCheck (18) and
-// CboExecute (19) are appended for Zicbom v1.0 (still fits in 5 bits).
+// Existing variant indices 0..19 are kept stable; FetchTranslate..CboTranslate
+// (20..23) are appended for Sv39 MMU integration (still fits in 5 bits).
 enum CoreState {
     FetchRequest,
     FetchResponse,
@@ -170,6 +171,10 @@ enum CoreState {
     AtomicOrderAfter,
     CboCheck,
     CboExecute,
+    FetchTranslate,
+    FetchHiTranslate,
+    DataTranslate,
+    CboTranslate,
 }
 
 struct PreparedExec {
@@ -202,11 +207,13 @@ struct PreparedExec {
     is_fence: bool,
     is_fence_i: bool,
     branch_taken: bool,
-    // Decoded CSR/MRET/SRET fields registered in Execute so decode_0 never
-    // feeds ingrid_machine_csr combinationally.
+    // Decoded CSR/MRET/SRET/SFENCE.VMA fields registered in Execute so
+    // decode_0 never feeds ingrid_machine_csr or ingrid_spade_mmu combinationally.
     is_csr: bool,
     is_mret: bool,
     is_sret: bool,
+    is_sfence_vma: bool,
+    sfence_flush_global: bool,
     system_op: SystemOp,
     csr_address: uint<12>,
     csr_source_field: uint<5>,
@@ -254,6 +261,12 @@ entity ingrid_spade_core(
     decl next_csr_old;
     decl next_csr_wdata;
     decl next_csr_wen;
+    decl next_pa;
+    decl next_pa_plus_2;
+    decl next_pa_eff_is_m;
+    decl next_fetch_translated;
+    decl next_data_translated;
+    decl next_mmu_req_sent;
     decl writeback;
 
     decl csr_check;
@@ -262,6 +275,11 @@ entity ingrid_spade_core(
     decl mret_valid;
     decl sret_valid;
     decl instret_retire;
+    decl ptw_pmp_ok;
+    decl ptw_req_ready;
+    decl ptw_rsp_valid;
+    decl ptw_rsp_rdata;
+    decl ptw_rsp_fault;
 
     require_avalon_width::<64, 8>();
 
@@ -291,6 +309,7 @@ entity ingrid_spade_core(
         is_fence_i: false,
         branch_taken: false,
         is_csr: false, is_mret: false, is_sret: false,
+        is_sfence_vma: false, sfence_flush_global: false,
         system_op: SystemOp::None, csr_address: 0u12, csr_source_field: 0u5,
     }) = next_prepared;
     reg(clk) data_addr_r: uint<64> reset(rst: 0u64) = next_data_addr;
@@ -316,6 +335,13 @@ entity ingrid_spade_core(
     reg(clk) csr_old_r: uint<64> reset(rst: 0u64) = next_csr_old;
     reg(clk) csr_wdata_r: uint<64> reset(rst: 0u64) = next_csr_wdata;
     reg(clk) csr_wen_r: bool reset(rst: false) = next_csr_wen;
+    // Registered Sv39 MMU translation results (keep MMU <-> shared-PMP inputs pure FFs).
+    reg(clk) pa_r: uint<32> reset(rst: 0u32) = next_pa;
+    reg(clk) pa_plus_2_r: uint<32> reset(rst: 0u32) = next_pa_plus_2;
+    reg(clk) pa_eff_is_m_r: bool reset(rst: true) = next_pa_eff_is_m;
+    reg(clk) fetch_translated_r: bool reset(rst: false) = next_fetch_translated;
+    reg(clk) data_translated_r: bool reset(rst: false) = next_data_translated;
+    reg(clk) mmu_req_sent_r: bool reset(rst: false) = next_mmu_req_sent;
 
     let fetching = match state { CoreState::FetchRequest => true, _ => false };
     let awaiting_fetch = match state { CoreState::FetchResponse => true, _ => false };
@@ -337,6 +363,12 @@ entity ingrid_spade_core(
     let atomic_order_after = match state { CoreState::AtomicOrderAfter => true, _ => false };
     let checking_cbo = match state { CoreState::CboCheck => true, _ => false };
     let executing_cbo = match state { CoreState::CboExecute => true, _ => false };
+    let translating_fetch = match state { CoreState::FetchTranslate => true, _ => false };
+    let translating_fetch_hi = match state { CoreState::FetchHiTranslate => true, _ => false };
+    let translating_data = match state { CoreState::DataTranslate => true, _ => false };
+    let translating_cbo = match state { CoreState::CboTranslate => true, _ => false };
+    let in_mmu_translate = translating_fetch || translating_fetch_hi
+        || translating_data || translating_cbo;
 
     // Drive regfile read addresses directly from fetched_r FF bits so regfile
     // reads run IN PARALLEL with DecodedInstruction::decode (never in series!).
@@ -403,6 +435,7 @@ entity ingrid_spade_core(
     };
     let is_mret_op = match decoded.system_op { SystemOp::Mret => true, _ => false };
     let is_sret_op = match decoded.system_op { SystemOp::Sret => true, _ => false };
+    let is_sfence_vma_op = match decoded.system_op { SystemOp::SfenceVma => true, _ => false };
     let is_ecall_op = match decoded.system_op { SystemOp::Ecall => true, _ => false };
     let is_ebreak_op = match decoded.system_op { SystemOp::Ebreak => true, _ => false };
     let is_wfi_op = match decoded.system_op { SystemOp::Wfi => true, _ => false };
@@ -442,6 +475,21 @@ entity ingrid_spade_core(
     let alu = inst ingrid_alu(op: prepared.alu_op, a: prepared.a, b: prepared.b);
     let bitmanip_result = inst ingrid_bitmanip(op: prepared.bitmanip_op, a: prepared.a, b: prepared.b);
 
+    // Sv39 & mstatus privilege/translation controls (pure FFs from csr).
+    let mstatus_mprv: bool = (csr.mstatus & 0x00020000u64) != 0u64;
+    let mstatus_sum: bool  = (csr.mstatus & 0x00040000u64) != 0u64;
+    let mstatus_mxr: bool  = (csr.mstatus & 0x00080000u64) != 0u64;
+    let mstatus_tvm: bool  = (csr.mstatus & 0x00100000u64) != 0u64;
+    let mstatus_tw: bool   = (csr.mstatus & 0x00200000u64) != 0u64;
+    let mstatus_tsr: bool  = (csr.mstatus & 0x00400000u64) != 0u64;
+    let mstatus_mpp: uint<2> = trunc(csr.mstatus >> 11);
+    let satp_mode: uint<4> = trunc(csr.satp >> 60);
+    let sv39_enabled: bool = satp_mode == 8u4;
+    let fetch_needs_mmu: bool = !csr.is_m_mode && sv39_enabled;
+    let data_eff_priv: uint<2> = if csr.is_m_mode && mstatus_mprv { mstatus_mpp } else { csr.privilege };
+    let data_eff_is_m: bool = data_eff_priv == 3u2;
+    let data_needs_mmu: bool = !data_eff_is_m && sv39_enabled;
+
     let pc_aligned = (pc & 1u64) == 0u64;
     let pc_in_range = (pc >> 32) == 0;
     let pc_plus_two_sum: uint<65> = pc + 2u64;
@@ -451,21 +499,78 @@ entity ingrid_spade_core(
     let instr_len64: uint<64> = zext(fetched_r.length_bytes);
     let pc_sum: uint<65> = pc + instr_len64;
     let pc_plus_len: uint<64> = trunc(pc_sum);
-    let seq_ok = (pc_sum >> 32) == 0;
+    let seq_ok = fetch_needs_mmu || ((pc_sum >> 32) == 0);
 
     let target: uint<64> = if prepared.is_jalr { alu.result & 0xfffffffffffffffeu64 } else { alu.result };
     let target_aligned = (target & 1u64) == 0u64;
-    let target_in_range = (target >> 32) == 0;
+    let target_in_range = fetch_needs_mmu || ((target >> 32) == 0);
     let target_ok = target_aligned && target_in_range;
 
     let mret_target = csr.mret_target;
     let mret_target_aligned = (mret_target & 1u64) == 0u64;
-    let mret_target_in_range = (mret_target >> 32) == 0;
+    let mret_will_be_sv39 = sv39_enabled && (mstatus_mpp != 3u2);
+    let mret_target_in_range = mret_will_be_sv39 || ((mret_target >> 32) == 0);
     let mret_target_ok = mret_target_aligned && mret_target_in_range;
     let sret_target = csr.sret_target;
     let sret_target_aligned = (sret_target & 1u64) == 0u64;
-    let sret_target_in_range = (sret_target >> 32) == 0;
+    let sret_target_in_range = sv39_enabled || ((sret_target >> 32) == 0);
     let sret_target_ok = sret_target_aligned && sret_target_in_range;
+
+    // Sv39 MMU instance (all request/response/PMP/PTW boundaries registered).
+    let sfence_priv_illegal = csr.is_user_mode || (csr.is_s_mode && mstatus_tvm);
+    let compute_sfence_trap = computing && !rst && prepared.is_sfence_vma && (sfence_priv_illegal || !seq_ok);
+    let mmu_req_valid = in_mmu_translate && !mmu_req_sent_r && !rst;
+    let mmu_req_vaddr: uint<64> = if translating_fetch {
+        pc
+    } else if translating_fetch_hi {
+        pc_plus_2_r
+    } else {
+        data_addr_r
+    };
+    let mmu_req_access = if translating_fetch || translating_fetch_hi {
+        MmuAccess::Fetch
+    } else if translating_cbo {
+        if cbo_eff_op_r == 1u2 { MmuAccess::Store } else { MmuAccess::Load }
+    } else if prepared.is_load || prepared.is_lr {
+        MmuAccess::Load
+    } else {
+        MmuAccess::Store
+    };
+    let mmu_rsp_ready = in_mmu_translate && mmu_req_sent_r && !rst;
+    let mmu_sfence_valid = computing && !rst && !compute_sfence_trap && prepared.is_sfence_vma;
+
+    let mmu = inst ingrid_spade_mmu(
+        clk: clk,
+        rst: rst,
+        satp: csr.satp,
+        priv: csr.privilege,
+        mstatus_mprv: mstatus_mprv,
+        mstatus_mpp: mstatus_mpp,
+        mstatus_mxr: mstatus_mxr,
+        mstatus_sum: mstatus_sum,
+        req_valid: mmu_req_valid,
+        req_vaddr: mmu_req_vaddr,
+        req_access: mmu_req_access,
+        rsp_ready: mmu_rsp_ready,
+        sfence_valid: mmu_sfence_valid,
+        sfence_vaddr_valid: prepared.csr_source_field != 0u5,
+        sfence_flush_global: prepared.sfence_flush_global,
+        sfence_vaddr: prepared.a,
+        ptw_pmp_ok: ptw_pmp_ok,
+        ptw_req_ready: ptw_req_ready,
+        ptw_rsp_valid: ptw_rsp_valid,
+        ptw_rsp_rdata: ptw_rsp_rdata,
+        ptw_rsp_fault: ptw_rsp_fault,
+    );
+
+    let mmu_rsp_is_page_fault = match mmu.rsp_fault { MmuFault::PageFault => true, _ => false };
+    let mmu_rsp_ok = match mmu.rsp_fault { MmuFault::None => true, _ => false };
+    let mmu_done = in_mmu_translate && mmu_req_sent_r && mmu.rsp_valid && !rst;
+    let fetch_translate_ok = translating_fetch && mmu_done && mmu_rsp_ok;
+    let fetch_hi_translate_ok = translating_fetch_hi && mmu_done && mmu_rsp_ok;
+    let data_translate_ok = translating_data && mmu_done && mmu_rsp_ok;
+    let cbo_translate_ok = translating_cbo && mmu_done && mmu_rsp_ok;
+    let mmu_translate_trap = mmu_done && !mmu_rsp_ok;
 
     // MDU units.
     let mul_request_valid = requesting_mdu && prepared.is_multiply && seq_ok && !rst;
@@ -498,11 +603,12 @@ entity ingrid_spade_core(
     let mdu_response_consumed = awaiting_mdu && mdu_response_valid;
 
     // --- Single Shared 30-bit Precomputed PMP Checker ---
-    // ALL address inputs are PURE FFs (`pc`, `pc_plus_2_r`, `data_addr_r`), and
-    // NAPOT masks `csr.pmp_hm0..7` are pre-registered FFs!
+    // ALL address inputs are PURE FFs (`mmu.ptw_pmp_addr`, `pa_r`, `pa_plus_2_r`,
+    // `pc`, `pc_plus_2_r`, `data_addr_r`), and NAPOT masks `csr.pmp_hm0..7` are
+    // pre-registered FFs!
     // For Zicbom (`CboCheck`), `data_size = 8u4` and `PmpAccess::Load` (which
     // checks R == R||W since PMP WARL forbids R=0,W=1) scan all 4 x 8-byte
-    // aligned chunks across the 32-byte block [rs1 & ~31, (rs1 & ~31) + 32).
+    // aligned chunks across the 32-byte block [base, base + 32).
     let data_size = if prepared.is_cbo {
         8u4
     } else if prepared.is_atomic {
@@ -510,19 +616,34 @@ entity ingrid_spade_core(
     } else {
         memory_access_size(prepared.memory_op)
     };
-    let pmp_check_addr: uint<64> = if fetching {
-        pc
+    let pmp_check_addr: uint<64> = if in_mmu_translate {
+        zext(mmu.ptw_pmp_addr)
+    } else if fetching || fetching_hi {
+        if fetch_translated_r { zext(pa_r) } else { pc }
     } else if awaiting_fetch {
-        pc_plus_2_r
+        if fetch_translated_r { zext(pa_plus_2_r) } else { pc_plus_2_r }
     } else {
-        data_addr_r
+        if data_translated_r { zext(pa_r) } else { data_addr_r }
     };
-    let pmp_check_size: uint<4> = if fetching || awaiting_fetch {
+    let pmp_check_size: uint<4> = if in_mmu_translate {
+        8u4
+    } else if fetching || awaiting_fetch || fetching_hi {
         2u4
     } else {
         data_size
     };
-    let pmp_check_access = if fetching || awaiting_fetch {
+    let pmp_check_is_m: bool = if in_mmu_translate {
+        false
+    } else if fetching || awaiting_fetch || fetching_hi {
+        csr.is_m_mode
+    } else if data_translated_r {
+        pa_eff_is_m_r
+    } else {
+        data_eff_is_m
+    };
+    let pmp_check_access = if in_mmu_translate {
+        PmpAccess::Load
+    } else if fetching || awaiting_fetch || fetching_hi {
         PmpAccess::Fetch
     } else if prepared.is_load || prepared.is_lr || prepared.is_cbo {
         PmpAccess::Load
@@ -535,14 +656,15 @@ entity ingrid_spade_core(
         csr.pmpaddr4, csr.pmpaddr5, csr.pmpaddr6, csr.pmpaddr7,
         csr.pmp_hm0, csr.pmp_hm1, csr.pmp_hm2, csr.pmp_hm3,
         csr.pmp_hm4, csr.pmp_hm5, csr.pmp_hm6, csr.pmp_hm7,
-        pmp_check_addr, pmp_check_size, csr.is_m_mode, pmp_check_access,
+        pmp_check_addr, pmp_check_size, pmp_check_is_m, pmp_check_access,
     );
+    let ptw_pmp_ok = shared_pmp_ok;
     let fetch_pmp_ok = shared_pmp_ok;
     let fetch_cont_pmp_ok = shared_pmp_ok;
     let data_pmp_ok = shared_pmp_ok;
 
-    // --- DataRequest Checks (registered data_addr_r, pre-bus) ---
-    let data_in_range = (data_addr_r >> 32) == 0;
+    // --- DataRequest Checks (registered data_addr_r / pa_r, pre-bus) ---
+    let data_in_range = data_translated_r || ((data_addr_r >> 32) == 0);
     let atomic_aligned = if prepared.atomic_is_d {
         (data_addr_r & 7u64) == 0u64
     } else {
@@ -553,14 +675,14 @@ entity ingrid_spade_core(
     let atomic_misaligned_fault = prepared.is_atomic && !data_access_fault && !atomic_aligned;
     let data_request_trap = requesting_data && !rst && (data_access_fault || atomic_misaligned_fault);
 
-    // Zicbom CboCheck pre-bus fault detection (registered data_addr_r):
+    // Zicbom CboCheck pre-bus fault detection (registered data_addr_r / pa_r):
     // high-64b address, PMP denial on any of the 8 x 4-byte granules in the
     // 32-byte block, or non-RAM PMA (!amo_allowed) -> Store/AMO Access Fault (7).
     let cbo_access_fault = !data_in_range || !data_pmp_ok || !amo_allowed;
     let cbo_check_trap = checking_cbo && !rst && cbo_access_fault;
 
-    let data_addr32: uint<32> = trunc(data_addr_r);
-    let res_match = res_valid_r && (res_addr_r == data_addr32) && (res_is_d_r == prepared.atomic_is_d);
+    let data_pa32: uint<32> = if data_translated_r { pa_r } else { trunc(data_addr_r) };
+    let res_match = res_valid_r && (res_addr_r == data_pa32) && (res_is_d_r == prepared.atomic_is_d);
     let sc_fail_enter = requesting_data && !rst && !data_request_trap && atomic_order_ready
         && prepared.is_sc && !res_match;
 
@@ -568,9 +690,21 @@ entity ingrid_spade_core(
     let (fetch_ready, fetch_ready_inv) = port();
     let (data_ready, data_ready_inv) = port();
 
-    let fetch_allowed = pc_aligned && pc_in_range && fetch_pmp_ok && !csr.interrupt_pending;
-    let fetch_req_valid = (fetching && !rst && fetch_allowed) || (fetching_hi && !rst);
-    let fetch_req_addr: uint<32> = if fetching_hi { trunc(pc_plus_2_r) } else { trunc(pc) };
+    let fetch_do_translate = fetching && !rst && !csr.interrupt_pending && pc_aligned
+        && fetch_needs_mmu && !fetch_translated_r;
+    let fetch_ready_to_check = !fetch_needs_mmu || fetch_translated_r;
+    let fetch_allowed = fetch_ready_to_check && pc_aligned
+        && (fetch_translated_r || pc_in_range) && fetch_pmp_ok && !csr.interrupt_pending;
+    let fetch_hi_pmp_fault = fetching_hi && !rst && fetch_translated_r && !shared_pmp_ok;
+    let fetch_req_valid = (fetching && !rst && fetch_allowed)
+        || (fetching_hi && !rst && !fetch_hi_pmp_fault);
+    let fetch_req_addr: uint<32> = if fetch_translated_r {
+        pa_r
+    } else if fetching_hi {
+        trunc(pc_plus_2_r)
+    } else {
+        trunc(pc)
+    };
     let fetch_request = Rv {
         _payload: if fetch_req_valid { Some(FetchRequest { address: fetch_req_addr }) } else { None },
         is_ready: fetch_ready_inv,
@@ -587,13 +721,23 @@ entity ingrid_spade_core(
     } else {
         prepared.memory_op
     };
-    let data_req_valid = (requesting_data && !rst && !data_request_trap && !sc_fail_enter
+    let ptw_data_req_valid = in_mmu_translate && !rst && mmu.ptw_req_valid;
+    let core_data_req_valid = (requesting_data && !rst && !data_request_trap && !sc_fail_enter
         && (!prepared.is_atomic || atomic_order_ready))
         || (requesting_amo_write && !rst);
-    let data_req_wdata = if requesting_amo_write { amo_write_value } else { prepared.write_data };
+    let data_req_valid = ptw_data_req_valid || core_data_req_valid;
+    let data_req_addr: uint<32> = if in_mmu_translate { mmu.ptw_req_addr } else { data_pa32 };
+    let data_req_op_eff = if in_mmu_translate { MemoryOp::LD } else { data_req_op };
+    let data_req_wdata = if in_mmu_translate {
+        0u64
+    } else if requesting_amo_write {
+        amo_write_value
+    } else {
+        prepared.write_data
+    };
     let data_request = Rv {
         _payload: if data_req_valid {
-            Some(DataRequest { address: data_addr32, write_data: data_req_wdata, access_type: data_req_op })
+            Some(DataRequest { address: data_req_addr, write_data: data_req_wdata, access_type: data_req_op_eff })
         } else { None },
         is_ready: data_ready_inv,
     };
@@ -611,26 +755,36 @@ entity ingrid_spade_core(
     let (fetch_response, data_response) = inst ingrid_spade_memory(clk:, rst:, avm:, fetch_req: fetch_request, data_req: data_request);
 
     let fetched = fetch_response.with_readiness(awaiting_fetch || awaiting_fetch_hi);
-    let loaded = data_response.with_readiness(awaiting_data || awaiting_amo_read || awaiting_amo_write);
+    let loaded = data_response.with_readiness(
+        awaiting_data || awaiting_amo_read || awaiting_amo_write || (in_mmu_translate && mmu.ptw_rsp_ready)
+    );
     let fetch_done = match fetched { Some(_) => true, None => false };
     let fetch_fault = match fetched { Some(r) => r.fault, None => false };
     let fetch_raw_word: uint<32> = match fetched { Some(r) => r.instruction, None => 0u32 };
     let data_done = match loaded { Some(_) => true, None => false };
     let data_fault = match loaded { Some(r) => r.fault, None => false };
     let load_value = match loaded { Some(r) => r.data, None => 0u64 };
+    let ptw_req_ready = in_mmu_translate && data_ready;
+    let ptw_rsp_valid = in_mmu_translate && data_done;
+    let ptw_rsp_rdata = load_value;
+    let ptw_rsp_fault = data_fault;
     let illegal_tval: uint<64> = zext(fetched_r.raw_instruction);
 
-    // --- 2-Beat Fetch Classification (uses registered pc_plus_2_r!) ---
+    // --- 2-Beat Fetch Classification (uses registered pc_plus_2_r / pa_plus_2_r!) ---
     let beat1_half0: uint<16> = trunc(fetch_raw_word);
     let beat1_is_compressed: bool = (beat1_half0 & 3u16) != 3u16;
     let beat1_needs_cont: bool = awaiting_fetch && !rst && fetch_done && !fetch_fault && !beat1_is_compressed;
-    let beat1_cont_fault: bool = beat1_needs_cont && (!pc_plus_2_in_range_r || !fetch_cont_pmp_ok);
-    let beat1_needs_hi_beat: bool = beat1_needs_cont && !beat1_cont_fault && ((pc & 7u64) == 6u64);
+    let beat1_straddles: bool = beat1_needs_cont && ((pc & 7u64) == 6u64);
+    let beat1_needs_hi_translate: bool = beat1_straddles && fetch_translated_r;
+    let beat1_cont_fault: bool = beat1_needs_cont && !beat1_needs_hi_translate
+        && ((!fetch_translated_r && !pc_plus_2_in_range_r) || !fetch_cont_pmp_ok);
+    let beat1_needs_hi_beat: bool = beat1_straddles && !fetch_translated_r && !beat1_cont_fault;
 
     // --- Per-state Trap Detection (latched into TrapEntry!) ---
     let fetch_request_misaligned = !pc_aligned;
-    let fetch_request_out_of_range = !pc_in_range;
-    let fetch_request_pmp_fault = pc_aligned && pc_in_range && !fetch_pmp_ok;
+    let fetch_request_out_of_range = fetch_ready_to_check && !fetch_translated_r && !pc_in_range;
+    let fetch_request_pmp_fault = fetch_ready_to_check && pc_aligned
+        && (fetch_translated_r || pc_in_range) && !fetch_pmp_ok;
     let fetch_request_trap = fetching && !rst
         && (csr.interrupt_pending || fetch_request_misaligned
             || fetch_request_out_of_range || fetch_request_pmp_fault);
@@ -645,16 +799,35 @@ entity ingrid_spade_core(
 
     let fetch_response_adapter_fault = awaiting_fetch && !rst && fetch_done && fetch_fault;
     let fetch_hi_response_fault = awaiting_fetch_hi && !rst && fetch_done && fetch_fault;
-    let fetch_response_trap = fetch_response_adapter_fault || beat1_cont_fault || fetch_hi_response_fault;
-    let fetch_response_tval: uint<64> = if beat1_cont_fault || fetch_hi_response_fault {
+    let fetch_response_trap = fetch_response_adapter_fault || beat1_cont_fault
+        || fetch_hi_pmp_fault || fetch_hi_response_fault;
+    let fetch_response_tval: uint<64> = if beat1_cont_fault || fetch_hi_pmp_fault || fetch_hi_response_fault {
         pc_plus_2_r
     } else {
         pc
     };
 
-    // Execute traps: ONLY illegal, ECALL, EBREAK, WFI (CSR/MRET/SRET resolve in Compute!).
-    let wfi_priv_trap = executing && !rst && is_wfi_op && csr.is_user_mode;
-    let wfi_trap = executing && !rst && is_wfi_op && !csr.is_user_mode && !seq_ok;
+    let mmu_trap_cause: uint<64> = if translating_fetch || translating_fetch_hi {
+        if mmu_rsp_is_page_fault { 12u64 } else { 1u64 }
+    } else if translating_data && (prepared.is_load || prepared.is_lr) {
+        if mmu_rsp_is_page_fault { 13u64 } else { 5u64 }
+    } else {
+        if mmu_rsp_is_page_fault { 15u64 } else { 7u64 }
+    };
+    let mmu_trap_tval: uint<64> = if translating_fetch {
+        pc
+    } else if translating_fetch_hi {
+        pc_plus_2_r
+    } else if translating_cbo {
+        prepared.a
+    } else {
+        data_addr_r
+    };
+
+    // Execute traps: ONLY illegal, ECALL, EBREAK, WFI (CSR/MRET/SRET/SFENCE resolve in Compute!).
+    let wfi_priv_illegal = csr.is_user_mode || (csr.is_s_mode && mstatus_tw);
+    let wfi_priv_trap = executing && !rst && is_wfi_op && wfi_priv_illegal;
+    let wfi_trap = executing && !rst && is_wfi_op && !wfi_priv_illegal && !seq_ok;
     let execute_trap = executing && !rst
         && (is_illegal || is_ecall_op || is_ebreak_op || wfi_priv_trap || wfi_trap);
     let execute_cause: uint<64> = if is_illegal {
@@ -664,11 +837,11 @@ entity ingrid_spade_core(
     } else if is_ebreak_op {
         3u64
     } else if is_wfi_op {
-        if csr.is_user_mode { 2u64 } else { 1u64 }
+        if wfi_priv_illegal { 2u64 } else { 1u64 }
     } else {
         0u64
     };
-    let execute_tval: uint<64> = if is_illegal || (is_wfi_op && csr.is_user_mode) {
+    let execute_tval: uint<64> = if is_illegal || (is_wfi_op && wfi_priv_illegal) {
         illegal_tval
     } else if is_wfi_op {
         pc_plus_len
@@ -713,7 +886,7 @@ entity ingrid_spade_core(
         3u2
     };
 
-    // Compute traps: taken target, sequential next-PC, CSR illegal/seq, MRET/SRET priv/target, CBO priv/seq.
+    // Compute traps: taken target, sequential next-PC, CSR illegal/seq, MRET/SRET priv/target, CBO priv/seq, SFENCE priv/seq.
     let compute_taken_target = (prepared.is_branch && prepared.branch_taken) || prepared.is_jump_or_jalr;
     let needs_seq_next = prepared.is_alu || prepared.is_bitmanip || prepared.is_fence
         || prepared.is_fence_i || prepared.is_load || prepared.is_store || prepared.is_atomic
@@ -722,24 +895,27 @@ entity ingrid_spade_core(
     let compute_seq_trap = computing && !rst && !compute_taken_target && needs_seq_next && !seq_ok;
     let compute_mret_priv_trap = computing && !rst && prepared.is_mret && !csr.is_m_mode;
     let compute_mret_target_trap = computing && !rst && prepared.is_mret && csr.is_m_mode && !mret_target_ok;
-    let compute_sret_priv_trap = computing && !rst && prepared.is_sret && csr.is_user_mode;
-    let compute_sret_target_trap = computing && !rst && prepared.is_sret && !csr.is_user_mode && !sret_target_ok;
+    let sret_priv_illegal = csr.is_user_mode || (csr.is_s_mode && mstatus_tsr);
+    let compute_sret_priv_trap = computing && !rst && prepared.is_sret && sret_priv_illegal;
+    let compute_sret_target_trap = computing && !rst && prepared.is_sret && !sret_priv_illegal && !sret_target_ok;
     let compute_csr_trap = computing && !rst && prepared.is_csr && (csr.csr_illegal || !seq_ok);
     let compute_cbo_trap = computing && !rst && prepared.is_cbo && (cbo_priv_illegal || !seq_ok);
     let compute_trap = compute_target_trap || compute_seq_trap
         || compute_mret_priv_trap || compute_mret_target_trap
         || compute_sret_priv_trap || compute_sret_target_trap
-        || compute_csr_trap || compute_cbo_trap;
+        || compute_csr_trap || compute_cbo_trap || compute_sfence_trap;
     let compute_cause: uint<64> = if compute_taken_target {
         if !target_aligned { 0u64 } else { 1u64 }
     } else if prepared.is_mret {
         if !csr.is_m_mode { 2u64 } else if !mret_target_aligned { 0u64 } else { 1u64 }
     } else if prepared.is_sret {
-        if csr.is_user_mode { 2u64 } else if !sret_target_aligned { 0u64 } else { 1u64 }
+        if sret_priv_illegal { 2u64 } else if !sret_target_aligned { 0u64 } else { 1u64 }
     } else if prepared.is_csr {
         if csr.csr_illegal { 2u64 } else { 1u64 }
     } else if prepared.is_cbo {
         if cbo_priv_illegal { 2u64 } else { 1u64 }
+    } else if prepared.is_sfence_vma {
+        if sfence_priv_illegal { 2u64 } else { 1u64 }
     } else {
         1u64
     };
@@ -747,7 +923,8 @@ entity ingrid_spade_core(
         target
     } else if compute_mret_priv_trap || compute_sret_priv_trap
         || (prepared.is_csr && csr.csr_illegal)
-        || (prepared.is_cbo && cbo_priv_illegal) {
+        || (prepared.is_cbo && cbo_priv_illegal)
+        || (prepared.is_sfence_vma && sfence_priv_illegal) {
         illegal_tval
     } else if prepared.is_mret {
         mret_target
@@ -765,13 +942,15 @@ entity ingrid_spade_core(
     let wait_wake_trap = wait_wake && csr.interrupt_pending;
 
     // Any trap raises `enter_trap`, latching (cause, tval, epc) into TrapEntry!
-    let enter_trap = fetch_request_trap || fetch_response_trap || execute_trap
-        || compute_trap || mdu_request_trap || data_request_trap || cbo_check_trap
-        || data_response_trap || amo_response_trap || wait_wake_trap;
+    let enter_trap = fetch_request_trap || fetch_response_trap || mmu_translate_trap
+        || execute_trap || compute_trap || mdu_request_trap || data_request_trap
+        || cbo_check_trap || data_response_trap || amo_response_trap || wait_wake_trap;
     let pending_trap_cause: uint<64> = if fetch_request_trap {
         fetch_request_cause
     } else if fetch_response_trap {
         1u64
+    } else if mmu_translate_trap {
+        mmu_trap_cause
     } else if execute_trap {
         execute_cause
     } else if compute_trap {
@@ -799,6 +978,8 @@ entity ingrid_spade_core(
         fetch_request_tval
     } else if fetch_response_trap {
         fetch_response_tval
+    } else if mmu_translate_trap {
+        mmu_trap_tval
     } else if execute_trap {
         execute_tval
     } else if compute_trap {
@@ -816,7 +997,7 @@ entity ingrid_spade_core(
 
     // MRET / SRET resolve from pure FFs in Compute; CSR commits in CsrCommit.
     let mret_valid = computing && !rst && prepared.is_mret && csr.is_m_mode && mret_target_ok;
-    let sret_valid = computing && !rst && prepared.is_sret && !csr.is_user_mode && sret_target_ok;
+    let sret_valid = computing && !rst && prepared.is_sret && !sret_priv_illegal && sret_target_ok;
     let csr_compute_ok = computing && !rst && prepared.is_csr && !csr.csr_illegal && seq_ok;
     let csr_commit_done = committing_csr && !rst;
 
@@ -825,6 +1006,7 @@ entity ingrid_spade_core(
     let bitmanip_commit = computing && !rst && !compute_seq_trap && prepared.is_bitmanip;
     let fence_commit = computing && !rst && !compute_seq_trap && prepared.is_fence && order_ack;
     let fence_i_commit = computing && !rst && !compute_seq_trap && prepared.is_fence_i && order_ack;
+    let sfence_commit = computing && !rst && !compute_sfence_trap && prepared.is_sfence_vma && mmu.sfence_ready;
     let branch_taken_commit = computing && !rst && !compute_target_trap && prepared.is_branch && prepared.branch_taken;
     let branch_untaken_commit = computing && !rst && !compute_seq_trap && prepared.is_branch && !prepared.branch_taken;
     let jump_commit = computing && !rst && !compute_target_trap && prepared.is_jump_or_jalr;
@@ -840,7 +1022,8 @@ entity ingrid_spade_core(
     // Single precise architectural retirement pulse (0 in TrapEntry, 1 per
     // committed instruction; completed WFI retires once on wait_wake).
     let instret_retire = csr_commit_done || mret_valid || sret_valid || wait_wake
-        || alu_commit || bitmanip_commit || fence_commit || fence_i_commit || cbo_commit
+        || alu_commit || bitmanip_commit || fence_commit || fence_i_commit
+        || sfence_commit || cbo_commit
         || branch_taken_commit || branch_untaken_commit || jump_commit
         || mdu_commit || load_commit || lr_commit || sc_success_commit
         || sc_fail_commit || store_commit || amo_commit;
@@ -852,7 +1035,8 @@ entity ingrid_spade_core(
 
     let beat2_half1: uint<16> = trunc(fetch_raw_word);
     let assembled_hi_raw: uint<32> = concat(beat2_half1, fetch_lo_half_r);
-    let next_fetched = if awaiting_fetch && !rst && fetch_done && !fetch_fault && !beat1_cont_fault && !beat1_needs_hi_beat {
+    let next_fetched = if awaiting_fetch && !rst && fetch_done && !fetch_fault
+        && !beat1_cont_fault && !beat1_needs_hi_beat && !beat1_needs_hi_translate {
         build_fetched_instruction(fetch_raw_word, false)
     } else if awaiting_fetch_hi && !rst && fetch_done && !fetch_fault {
         FetchedInstruction {
@@ -864,12 +1048,12 @@ entity ingrid_spade_core(
     } else {
         fetched_r
     };
-    let next_fetch_lo_half = if beat1_needs_hi_beat { beat1_half0 } else { fetch_lo_half_r };
+    let next_fetch_lo_half = if beat1_needs_hi_beat || beat1_needs_hi_translate { beat1_half0 } else { fetch_lo_half_r };
 
     let next_prepared = if executing
         && (is_alu || is_bitmanip || is_multiply || is_divide || is_load
             || is_store || is_atomic || is_cbo || is_branch || is_jump || is_jalr || is_fence
-            || is_fence_i || is_csr_op || is_mret_op || is_sret_op) {
+            || is_fence_i || is_csr_op || is_mret_op || is_sret_op || is_sfence_vma_op) {
         PreparedExec {
             alu_op: decoded.alu_op,
             a: prepare_a,
@@ -896,6 +1080,8 @@ entity ingrid_spade_core(
             is_csr: is_csr_op,
             is_mret: is_mret_op,
             is_sret: is_sret_op,
+            is_sfence_vma: is_sfence_vma_op,
+            sfence_flush_global: decoded.rs2 == 0u5,
             system_op: decoded.system_op,
             csr_address: decoded.csr_address,
             csr_source_field: decoded.rs1,
@@ -907,6 +1093,8 @@ entity ingrid_spade_core(
     let cbo_next_chunk: uint<2> = trunc(cbo_chunk_r + 1u2);
     let cbo_next_chunk_addr: uint<64> =
         (data_addr_r & 0xffffffffffffffe0u64) | (zext(cbo_next_chunk) << 3);
+    let cbo_next_chunk_pa: uint<32> =
+        (pa_r & 0xffffffe0u32) | (zext(cbo_next_chunk) << 3);
     let next_data_addr = if computing && !compute_seq_trap
         && (prepared.is_load || prepared.is_store || prepared.is_atomic) {
         alu.result
@@ -921,6 +1109,48 @@ entity ingrid_spade_core(
     } else {
         data_addr_r
     };
+    let next_pa = if fetch_translate_ok || fetch_hi_translate_ok || data_translate_ok || cbo_translate_ok {
+        mmu.rsp_paddr
+    } else if checking_cbo && data_translated_r {
+        if cbo_chunk_r == 3u2 {
+            pa_r & 0xffffffe0u32
+        } else {
+            cbo_next_chunk_pa
+        }
+    } else {
+        pa_r
+    };
+    let next_pa_plus_2 = if fetch_translate_ok {
+        trunc(mmu.rsp_paddr + 2u32)
+    } else {
+        pa_plus_2_r
+    };
+    let next_pa_eff_is_m = if data_translate_ok || cbo_translate_ok {
+        mmu.rsp_eff_is_m_mode
+    } else {
+        pa_eff_is_m_r
+    };
+    let next_fetch_translated = if fetch_translate_ok {
+        true
+    } else if executing || in_trap_entry {
+        false
+    } else {
+        fetch_translated_r
+    };
+    let next_data_translated = if data_translate_ok || cbo_translate_ok {
+        true
+    } else if fetching || in_trap_entry {
+        false
+    } else {
+        data_translated_r
+    };
+    let next_mmu_req_sent = if !in_mmu_translate {
+        false
+    } else if mmu_req_valid && mmu.req_ready {
+        true
+    } else {
+        mmu_req_sent_r
+    };
     let next_cbo_chunk = if computing && prepared.is_cbo {
         0u2
     } else if checking_cbo && cbo_chunk_r != 3u2 {
@@ -934,10 +1164,10 @@ entity ingrid_spade_core(
         cbo_eff_op_r
     };
 
-    // Reservation cleared in TrapEntry (any trap/IRQ), MRET/SRET, SC, store, AMO, CBO, FENCE.I, reset.
+    // Reservation cleared in TrapEntry (any trap/IRQ), MRET/SRET, SC, store, AMO, CBO, FENCE.I, SFENCE.VMA, reset.
     let clear_reservation = trap_commit || mret_valid || sret_valid
         || sc_fail_commit || sc_success_commit || store_commit || amo_commit
-        || cbo_commit || fence_i_commit;
+        || cbo_commit || fence_i_commit || sfence_commit;
     let next_res_valid = if clear_reservation {
         false
     } else if lr_commit {
@@ -945,7 +1175,7 @@ entity ingrid_spade_core(
     } else {
         res_valid_r
     };
-    let next_res_addr = if lr_commit { data_addr32 } else { res_addr_r };
+    let next_res_addr = if lr_commit { data_pa32 } else { res_addr_r };
     let next_res_is_d = if lr_commit { prepared.atomic_is_d } else { res_is_d_r };
 
     let amo_read_ok = awaiting_amo_read && !rst && data_done && !data_fault;
@@ -977,7 +1207,8 @@ entity ingrid_spade_core(
     // never polluted by PMP or fetch traps!
     let seq_advance = csr_commit_done
         || (wait_wake && !wait_wake_trap)
-        || alu_commit || bitmanip_commit || fence_commit || fence_i_commit || cbo_commit
+        || alu_commit || bitmanip_commit || fence_commit || fence_i_commit
+        || sfence_commit || cbo_commit
         || branch_untaken_commit || mdu_commit || sc_fail_commit
         || load_commit || lr_commit || sc_success_commit || store_commit || amo_commit;
     let next_pc = if trap_commit { csr.trap_target }
@@ -1002,13 +1233,24 @@ entity ingrid_spade_core(
     let next_state = match state {
         CoreState::FetchRequest => if fetch_request_trap {
             CoreState::TrapEntry
+        } else if fetch_do_translate {
+            CoreState::FetchTranslate
         } else if !rst && fetch_allowed && fetch_ready {
             CoreState::FetchResponse
         } else {
             CoreState::FetchRequest
         },
+        CoreState::FetchTranslate => if mmu_translate_trap {
+            CoreState::TrapEntry
+        } else if fetch_translate_ok {
+            CoreState::FetchRequest
+        } else {
+            CoreState::FetchTranslate
+        },
         CoreState::FetchResponse => if fetch_response_trap {
             CoreState::TrapEntry
+        } else if beat1_needs_hi_translate {
+            CoreState::FetchHiTranslate
         } else if beat1_needs_hi_beat {
             CoreState::FetchHiRequest
         } else if fetch_done {
@@ -1016,7 +1258,16 @@ entity ingrid_spade_core(
         } else {
             CoreState::FetchResponse
         },
-        CoreState::FetchHiRequest => if !rst && fetch_ready {
+        CoreState::FetchHiTranslate => if mmu_translate_trap {
+            CoreState::TrapEntry
+        } else if fetch_hi_translate_ok {
+            CoreState::FetchHiRequest
+        } else {
+            CoreState::FetchHiTranslate
+        },
+        CoreState::FetchHiRequest => if fetch_hi_pmp_fault {
+            CoreState::TrapEntry
+        } else if !rst && fetch_ready {
             CoreState::FetchHiResponse
         } else {
             CoreState::FetchHiRequest
@@ -1034,12 +1285,20 @@ entity ingrid_spade_core(
             else { CoreState::Compute },
         CoreState::Compute => if compute_trap { CoreState::TrapEntry }
             else if prepared.is_csr { CoreState::CsrCommit }
-            else if prepared.is_cbo { CoreState::CboCheck }
-            else if prepared.is_load || prepared.is_store || prepared.is_atomic { CoreState::DataRequest }
+            else if prepared.is_cbo {
+                if data_needs_mmu { CoreState::CboTranslate } else { CoreState::CboCheck }
+            }
+            else if prepared.is_load || prepared.is_store || prepared.is_atomic {
+                if data_needs_mmu { CoreState::DataTranslate } else { CoreState::DataRequest }
+            }
+            else if prepared.is_sfence_vma && !mmu.sfence_ready { CoreState::Compute }
             else if (prepared.is_fence || prepared.is_fence_i) && !order_ack { CoreState::Compute }
             else { CoreState::FetchRequest },
         CoreState::CsrCommit => CoreState::FetchRequest,
         CoreState::TrapEntry => CoreState::FetchRequest,
+        CoreState::DataTranslate => if mmu_translate_trap { CoreState::TrapEntry }
+            else if data_translate_ok { CoreState::DataRequest }
+            else { CoreState::DataTranslate },
         CoreState::DataRequest => if data_request_trap { CoreState::TrapEntry }
             else if prepared.is_atomic && !atomic_order_ready { CoreState::AtomicOrderBefore }
             else if sc_fail_enter { CoreState::AtomicOrderAfter }
@@ -1071,6 +1330,9 @@ entity ingrid_spade_core(
             else { CoreState::AtomicOrderBefore },
         CoreState::AtomicOrderAfter => if order_ack { CoreState::FetchRequest }
             else { CoreState::AtomicOrderAfter },
+        CoreState::CboTranslate => if mmu_translate_trap { CoreState::TrapEntry }
+            else if cbo_translate_ok { CoreState::CboCheck }
+            else { CoreState::CboTranslate },
         CoreState::CboCheck => if cbo_check_trap { CoreState::TrapEntry }
             else if cbo_chunk_r == 3u2 { CoreState::CboExecute }
             else { CoreState::CboCheck },
@@ -1086,7 +1348,7 @@ entity ingrid_spade_core(
     set cbo_req = !rst && executing_cbo;
     set cbo_op = if executing_cbo { cbo_eff_op_r } else { 0u2 };
     set fence_i_req = !rst && computing && prepared.is_fence_i && !compute_seq_trap;
-    set amo_addr = data_addr32;
+    set amo_addr = data_pa32;
     set halt = false;
     set halt_reason = HaltReason::None;
     set halt_pc = 0u64;

@@ -420,8 +420,8 @@ async def wfi_decodes_as_system_wfi(dut):
 
 
 @cocotb.test()
-async def sret_decodes_as_system_sret_and_sfence_stays_illegal(dut):
-    """SRET (0x10200073) decodes to SystemOp::Sret (index 11); SFENCE.VMA stays illegal."""
+async def sret_and_sfence_vma_decode_to_contract(dut):
+    """SRET (0x10200073) decodes to SystemOp::Sret (11); SFENCE.VMA decodes to SystemOp::SfenceVma (12)."""
     raw = ref.SUPPORTED["sret"].encoding({})
     assert raw == 0x10200073, f"reference sret word {raw:#010x}"
     expected = {
@@ -441,9 +441,29 @@ async def sret_decodes_as_system_sret_and_sfence_stays_illegal(dut):
     await _check(dut, "sret rs1!=0", raw | (1 << 15), _illegal_expected())
     await _check(dut, "sret rd!=0", raw | (1 << 7), _illegal_expected())
     await _check(dut, "sret imm12 changed", raw ^ (1 << 22), _illegal_expected())
-    # SFENCE.VMA remains Illegal (Bare-only S-mode, no MMU).
-    await _check(dut, "sfence.vma x0, x0", 0x12000073, _illegal_expected())
-    await _check(dut, "sfence.vma x1, x2", 0x12208073, _illegal_expected())
+
+    # SFENCE.VMA (funct7=0b0001001, funct3=0, rd=0) decodes to SystemOp::SfenceVma (12).
+    for rs1, rs2 in ((0, 0), (1, 0), (0, 2), (5, 7), (31, 31)):
+        word = (0b0001001 << 25) | (rs2 << 20) | (rs1 << 15) | 0b1110011
+        await _check(dut, f"sfence.vma x{rs1}, x{rs2}", word, {
+            "kind": ref.KIND["System"],
+            "rs1": rs1,
+            "rs2": rs2,
+            "rd": 0,
+            "uses_rs1": 1,
+            "uses_rs2": 1,
+            "writes_rd": 0,
+            "immediate": 0,
+            "memory_op": ref.MEMORY_OP["None"],
+            "branch_op": ref.BRANCH_OP["None"],
+            "system_op": 12,
+            "mul_op": ref.MUL_OP["None"],
+            "div_op": ref.DIV_OP["None"],
+            "csr_address": 0,
+        })
+    # SFENCE.VMA with rd!=0 and SINVAL.VMA remain Illegal.
+    await _check(dut, "sfence.vma rd!=0", 0x120000F3, _illegal_expected())
+    await _check(dut, "sinval.vma", 0x16000073, _illegal_expected())
 
 
 @cocotb.test()

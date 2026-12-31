@@ -168,6 +168,9 @@ class TestIngridIsaWhitelist:
             (0xCDF342F3, "mop.r.31"),
             (0x827342F3, "mop.rr.0"),
             (0xCE7342F3, "mop.rr.7"),
+            # Sv39 TLB invalidation (`sfence.vma` with rd=0).
+            (0x12000073, "sfence.vma"),
+            (0x12208073, "sfence.vma"),
         ],
     )
     def test_supported_rv64i_and_documented_system_ops(
@@ -194,8 +197,9 @@ class TestIngridIsaWhitelist:
             0x0005208F,
             0x0015208F,
             0x0025208F,
-            # SFENCE.VMA is explicitly rejected on satp=Bare (no MMU).
-            0x12000073,
+            # SFENCE.VMA requires rd=0; rd!=0 and SINVAL.VMA stay rejected.
+            0x120000F3,
+            0x16000073,
             # Non-Zimop SYSTEM funct3=100 encodings stay rejected.
             0x01C342F3,
             0x818342F3,

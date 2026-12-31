@@ -217,8 +217,8 @@ async def illegal_encodings_trap_with_zero_extended_instruction_mtval(dut):
         0x023312BB,                                  # OP-32 M-space reserved funct3=001
         i_type(0, 0, 3, 0, 0x0F),                    # MISC-MEM reserved funct3=3
         i_type(4, 0, 2, 0, 0x0F),                    # cbo.zero (Zicboz unsupported)
-        0x12000073,                                  # SFENCE.VMA (Bare-only S-mode)
-        0x12208073,                                  # SFENCE.VMA rs1!=0, rs2!=0
+        0x120000F3,                                  # SFENCE.VMA with rd!=0
+        0x16000073,                                  # SINVAL.VMA (Svinval unsupported)
         0x40000033 | (1 << 12),                      # sub with funct3=1
         i_type(0x401, 0, 1, 5, OPIMM),               # invalid slli funct6
         i_type(1, 0, 7, 5, LOAD),                    # load funct3=7
@@ -380,7 +380,7 @@ async def csr_instructions_and_masks_through_core(dut):
         12: 0x10,
         13: 0x10,
         14: 0,
-        16: MSTATUS_XL_FIXED | 0x19AA,
+        16: MSTATUS_XL_FIXED | 0x007E_19AA,
         17: 0xAAA,
         19: 0x123456789ABCDEF0,
         21: 0x123456789ABCDEF1,

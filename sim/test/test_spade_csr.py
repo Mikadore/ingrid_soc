@@ -112,12 +112,18 @@ from sim.ref.reference import (
     MIE_STIE,
     MSTATUS_MIE_BIT,
     MSTATUS_MPIE_BIT,
+    MSTATUS_MPRV_BIT,
     MSTATUS_MPP_FIXED,
     MSTATUS_MPP_S,
     MSTATUS_MPP_U,
+    MSTATUS_MXR_BIT,
     MSTATUS_SIE_BIT,
     MSTATUS_SPIE_BIT,
     MSTATUS_SPP_BIT,
+    MSTATUS_SUM_BIT,
+    MSTATUS_TSR_BIT,
+    MSTATUS_TVM_BIT,
+    MSTATUS_TW_BIT,
     MSTATUS_XL_FIXED,
     SSTATUS_UXL_FIXED,
     csr_mstatus_mpp_warl,
@@ -474,17 +480,18 @@ async def csr_masks_warl_and_full_transfers(dut):
     bench = CsrBench(dut)
     await bench.reset()
     # mstatus: SXL=2/UXL=2 fixed; MPP is WARL over M(3), S(1), U(0) with
-    # reserved 2 normalizing to U(0); writable status bits are SPP/MPIE/SPIE/MIE/SIE.
+    # reserved 2 normalizing to U(0); writable status bits are TSR/TW/TVM/MXR/
+    # SUM/MPRV/SPP/MPIE/SPIE/MIE/SIE (0x007E_01AA + MPP 0x1800 = 0x007E_19AA).
     cases = [
         (0, MSTATUS_XL_FIXED | 0x0000),
-        (MASK64, MSTATUS_XL_FIXED | 0x19AA),
+        (MASK64, MSTATUS_XL_FIXED | 0x007E_19AA),
         (MSTATUS_MIE_BIT, MSTATUS_XL_FIXED | 0x0008),
         (MSTATUS_MPIE_BIT, MSTATUS_XL_FIXED | 0x0080),
         (0x0000000000001800, MSTATUS_XL_FIXED | 0x1800),
         (0x0000000000000800, MSTATUS_XL_FIXED | 0x0800),  # MPP=01 -> S
         (0x0000000000001000, MSTATUS_XL_FIXED | 0x0000),  # MPP=10 illegal -> U
         (0x0000000000001008, MSTATUS_XL_FIXED | 0x0008),  # MPP=10 illegal -> U, MIE kept
-        (0x00000000FFFFF655, MSTATUS_XL_FIXED | 0x0000),
+        (0x00000000FF81E655, MSTATUS_XL_FIXED | 0x0000),
     ]
     for source, expected in cases:
         await bench.commit(CSRRW, CSR_MSTATUS, source=source)
@@ -1229,31 +1236,47 @@ async def machine_info_csrs_and_misa_reads_and_readonly_rules(dut):
 
 @cocotb.test()
 async def supervisor_csrs_delegation_sret_and_ssip_rules(dut):
-    """Verify M/S/U privilege checks, medeleg/mideleg, satp=Bare, sstatus/sie/sip, SRET, and IRQ priority."""
+    """Verify M/S/U privilege checks, medeleg/mideleg, satp Sv39/Bare WARL, sstatus/TVM/MPRV, SRET, and IRQ priority."""
     bench = CsrBench(dut)
     await bench.reset()
 
-    # medeleg mask 0x03FF (bit 11 M-ECALL and page-fault bits 12/13/15 hardwired 0).
+    # medeleg mask 0xB3FF (causes 0..9 + page faults 12/13/15; bit 11 M-ECALL hardwired 0).
     await bench.commit(CSRRW, CSR_MEDELEG, source=MASK64)
-    assert int(dut.medeleg.value) == 0x03FF
+    assert int(dut.medeleg.value) == 0xB3FF
     # mideleg mask 0x0222 (SSIP/STIP/SEIP only; M-interrupts 3/7/11 hardwired 0).
     await bench.commit(CSRRW, CSR_MIDELEG, source=MASK64)
     assert int(dut.mideleg.value) == 0x0222
-    # satp Bare-only: reads 0, non-zero MODE writes ignored.
-    for val in (0, 0x8000_0000_0000_1234, 0x9000_0000_000F_FFFF, MASK64):
-        await bench.commit(CSRRW, CSR_SATP, source=val)
-        got, illegal = await bench.query(CSRRS, CSR_SATP, rd=1, source=0)
-        assert (got, illegal) == (0, False)
-        assert int(dut.satp.value) == 0
+    # satp Sv39/Bare WARL: MODE=0 (Bare) & MODE=8 (Sv39) accepted, ASID[59:44] RAZ/WI,
+    # 44-bit PPN stored cleanly, unsupported modes ignored (preserve prior satp).
+    sv39_val = (8 << 60) | (0xFFFF << 44) | 0x0000_0ABC_DEF1_2345
+    sv39_exp = (8 << 60) | 0x0000_0ABC_DEF1_2345
+    await bench.commit(CSRRW, CSR_SATP, source=sv39_val)
+    got, illegal = await bench.query(CSRRS, CSR_SATP, rd=1, source=0)
+    assert (got, illegal) == (sv39_exp, False)
+    assert int(dut.satp.value) == sv39_exp
+    for bad_mode_val in (
+        (9 << 60) | 0x1234,    # Sv48 unsupported -> keep previous satp
+        (10 << 60) | 0x5678,   # Sv57 unsupported -> keep previous satp
+        (1 << 60) | 0x9999,    # reserved -> keep previous satp
+        MASK64,                # mode 15 unsupported -> keep previous satp
+    ):
+        await bench.commit(CSRRW, CSR_SATP, source=bad_mode_val)
+        assert int(dut.satp.value) == sv39_exp
+    await bench.commit(CSRRW, CSR_SATP, source=0)
+    assert int(dut.satp.value) == 0
 
-    # sstatus is a restricted view of mstatus (UXL=2, SPP/SPIE/SIE only).
-    await bench.commit(CSRRW, CSR_MSTATUS, source=0x1888)  # MPP=M, MPIE=1, MIE=1
+    # sstatus is a restricted view of mstatus (UXL=2, MXR/SUM/SPP/SPIE/SIE only).
+    await bench.commit(
+        CSRRW,
+        CSR_MSTATUS,
+        source=0x1888 | MSTATUS_MPRV_BIT | MSTATUS_TVM_BIT | MSTATUS_TW_BIT | MSTATUS_TSR_BIT,
+    )
     assert int(dut.sstatus.value) == SSTATUS_UXL_FIXED
     await bench.commit(CSRRW, CSR_SSTATUS, source=MASK64)
-    assert int(dut.sstatus.value) == (SSTATUS_UXL_FIXED | 0x122)
-    assert int(dut.mstatus.value) == (MSTATUS_XL_FIXED | 0x19AA)
+    assert int(dut.sstatus.value) == (SSTATUS_UXL_FIXED | 0x000C_0122)
+    assert int(dut.mstatus.value) == (MSTATUS_XL_FIXED | 0x007E_19AA)
     await bench.commit(CSRRW, CSR_SSTATUS, source=0)
-    assert int(dut.mstatus.value) == (MSTATUS_XL_FIXED | 0x1888)  # M bits intact
+    assert int(dut.mstatus.value) == (MSTATUS_XL_FIXED | 0x0072_1888)  # M bits intact
 
     # Dedicated ssip_r / stip_r / seip_r vs hardware MSIP/MTIP/MEIP:
     # M sets all S pending bits via mip; sip shows only delegated bits and
@@ -1262,13 +1285,23 @@ async def supervisor_csrs_delegation_sret_and_ssip_rules(dut):
     await bench.commit(CSRRW, CSR_MIP, source=0x222)
     assert int(dut.mip.value) == 0x222
     assert int(dut.sip.value) == 0x022  # SEIP masked because mideleg[9]==0
-    # Drop to S-mode via MRET (MPP=S = 0x0800).
-    await bench.commit(CSRRW, CSR_MSTATUS, source=0x0800 | MSTATUS_SIE_BIT)
+    # Drop to S-mode via MRET (MPP=S = 0x0800) with MPRV=1 and TVM=1:
+    # MRET to < M MUST clear MPRV while preserving TVM!
+    await bench.commit(
+        CSRRW,
+        CSR_MSTATUS,
+        source=0x0800 | MSTATUS_SIE_BIT | MSTATUS_MPRV_BIT | MSTATUS_TVM_BIT,
+    )
     await bench.mret()
     assert int(dut.privilege.value) == 1
     assert int(dut.is_s_mode.value) == 1 and int(dut.is_m_mode.value) == 0
+    assert (int(dut.mstatus.value) & MSTATUS_MPRV_BIT) == 0, "MRET to S must clear MPRV"
+    assert (int(dut.mstatus.value) & MSTATUS_TVM_BIT) != 0, "MRET must preserve TVM"
+    # With TVM=1 in S-mode, satp reads and writes trap Illegal!
+    assert await bench.query(CSRRS, CSR_SATP, rd=1, source=0) == (0, True)
+    assert await bench.query(CSRRW, CSR_SATP, rd=0, source=0) == (0, True)
 
-    # In S-mode: M-CSRs trap illegal; S-CSRs are legal.
+    # In S-mode: M-CSRs trap illegal; S-CSRs (other than TVM-gated satp) are legal.
     for mcsr in (CSR_MSTATUS, CSR_MIE, CSR_MIP, CSR_MEDELEG, CSR_MIDELEG, CSR_MISA, CSR_MHARTID):
         v, ill = await bench.query(CSRRS, mcsr, rd=1, source=0)
         assert (v, ill) == (0, True), f"S-mode access to {mcsr:#x} must trap"
@@ -1289,7 +1322,16 @@ async def supervisor_csrs_delegation_sret_and_ssip_rules(dut):
         v, ill = await bench.query(CSRRS, scsr, rd=1, source=0)
         assert (v, ill) == (0, True), f"U-mode access to {scsr:#x} must trap"
 
-    # Delegated U-ECALL (cause 8) traps to S-mode, NOT M-mode!
+    # Delegated page fault (cause 13) from U-mode traps to S-mode!
+    await bench.trap(13, 0x1800, 0xDEAD)
+    assert int(dut.privilege.value) == 1
+    assert int(dut.scause.value) == 13
+    assert int(dut.stval.value) == 0xDEAD
+    assert (int(dut.sstatus.value) & MSTATUS_SPP_BIT) == 0
+
+    # Drop back to U-mode and test delegated U-ECALL (cause 8).
+    await bench.commit(CSRRW, CSR_SSTATUS, source=0)
+    await bench.sret()
     await bench.trap(CAUSE_ECALL_U, 0x2000, 0)
     assert int(dut.privilege.value) == 1
     assert int(dut.scause.value) == CAUSE_ECALL_U
@@ -1597,7 +1639,7 @@ async def model_cross_check_random_sequences(dut):
         elif action < 9:
             cause = rng.choice(
                 (
-                    rng.randrange(12),
+                    rng.randrange(16),
                     IRQ_CAUSE_BIT | rng.choice((1, 3, 5, 7, 9, 11)),
                     rng.getrandbits(64),
                 )
