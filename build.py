@@ -1390,6 +1390,8 @@ def project(root: Path) -> ProjectConfig:
                     _P(f"{platform.baseline_build_dir}/{platform.baseline_system}"
                        "/synthesis/submodules/soc_system_mm_interconnect_0_rsp_demux.sv"),
                     _P(f"{platform.baseline_build_dir}/{platform.baseline_system}"
+                       "/synthesis/submodules/soc_system_mm_interconnect_0_rsp_demux_001.sv"),
+                    _P(f"{platform.baseline_build_dir}/{platform.baseline_system}"
                        "/synthesis/submodules/soc_system_mm_interconnect_0_rsp_mux.sv"),
                     _P(f"{platform.baseline_build_dir}/{platform.baseline_system}"
                        "/synthesis/submodules/soc_system_mm_interconnect_0.v"),

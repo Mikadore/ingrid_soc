@@ -150,7 +150,7 @@ set_false_path -from $ingrid_clk50 -to [get_registers {*mailbox_irq_crosser*}]
 # Pixel clock domain: hdmi_pll.outclk0 (74.25 MHz boot default via derive_pll_clocks;
 # dynamically reconfigurable across 25.175 / 40.0 / 65.0 / 74.25 / 148.5 MHz via
 # `hdmi_pll_reconfig` on clk_0). Asynchronous to clk_0 & core_pll.
-set ingrid_clk_pix [get_clocks {*hdmi_pll*PLL_OUTPUT_COUNTER*divclk}]
+set ingrid_clk_pix [get_clocks {*hdmi_pll*divclk}]
 
 # 2-FF synchronizers between core_pll, hdmi_pll, and clk_0 inside ingrid_hdmi_wrapper.
 set_false_path -from $ingrid_clk_pix -to [get_registers {*ingrid_hdmi*|vblank_meta_c}]
@@ -201,6 +201,6 @@ set_false_path -from [get_ports {HDMI_TX_INT HDMI_I2C_SDA}]
 set_false_path -to   [get_ports {HDMI_I2C_SCL HDMI_I2C_SDA HDMI_I2S HDMI_LRCLK HDMI_MCLK HDMI_SCLK}]
 
 # Source-synchronous ADV7513 video outputs (180-deg inverted HDMI_TX_CLK via altddio_out).
-create_generated_clock -name hdmi_tx_clk_pin -source [get_pins -compatibility_mode {*hdmi_pll*PLL_OUTPUT_COUNTER|divclk}] -invert [get_ports {HDMI_TX_CLK}]
+create_generated_clock -name hdmi_tx_clk_pin -source [get_pins -compatibility_mode {*hdmi_pll*divclk}] -invert [get_ports {HDMI_TX_CLK}]
 set_output_delay -clock hdmi_tx_clk_pin -max  2.0 [get_ports {HDMI_TX_D[*] HDMI_TX_DE HDMI_TX_HS HDMI_TX_VS}]
 set_output_delay -clock hdmi_tx_clk_pin -min -0.5 [get_ports {HDMI_TX_D[*] HDMI_TX_DE HDMI_TX_HS HDMI_TX_VS}]

@@ -1007,16 +1007,21 @@ entity ingrid_spade_core(
     };
 
     // Execute traps: ONLY illegal, ECALL, EBREAK, WFI (CSR/MRET/SRET/SFENCE resolve in Compute!).
-    let wfi_priv_illegal = csr.is_user_mode || (csr.is_s_mode && mstatus_tw);
-    let wfi_priv_trap = executing && !rst && is_wfi_op && wfi_priv_illegal;
-    let wfi_trap = executing && !rst && is_wfi_op && !wfi_priv_illegal && !seq_ok;
-    let execute_trap = executing && !rst
-        && (is_illegal || is_ecall_op || is_ebreak_op || wfi_priv_trap || wfi_trap);
-    // Match ECALL/EBREAK/WFI directly on `raw_canon` so neither `trap_cause_r`
-    // nor `trap_tval_r` waits on `decode_0`'s full `is_illegal` tree.
+    // Match ECALL/EBREAK/WFI directly on `raw_canon` so `execute_trap`,
+    // `execute_cause`, `execute_tval`, and `Execute -> next_state` stay shallow.
     let raw_is_ecall = raw_canon == 0x00000073u32;
     let raw_is_ebreak = raw_canon == 0x00100073u32;
     let raw_is_wfi = raw_canon == 0x10500073u32;
+    let raw_f7: uint<7> = trunc(raw_canon >> 25);
+    let raw_is_mdu = raw_f7 == 0b0000001u7 && (
+        raw_opcode == 0b0110011u7
+        || (raw_opcode == 0b0111011u7 && (raw_funct3 == 0b000u3 || (raw_funct3 & 0b100u3) != 0u3))
+    );
+    let wfi_priv_illegal = csr.is_user_mode || (csr.is_s_mode && mstatus_tw);
+    let wfi_priv_trap = executing && !rst && raw_is_wfi && wfi_priv_illegal;
+    let wfi_trap = executing && !rst && raw_is_wfi && !wfi_priv_illegal && !seq_ok;
+    let execute_trap = executing && !rst
+        && (is_illegal || raw_is_ecall || raw_is_ebreak || wfi_priv_trap || wfi_trap);
     let execute_cause: uint<64> = if raw_is_ecall {
         if csr.is_m_mode { 11u64 } else if csr.is_s_mode { 9u64 } else { 8u64 }
     } else if raw_is_ebreak {
@@ -1696,8 +1701,8 @@ entity ingrid_spade_core(
             CoreState::FetchHiResponse
         },
         CoreState::Execute => if execute_trap { CoreState::TrapEntry }
-            else if is_wfi_op { CoreState::Wait }
-            else if is_multiply || is_divide { CoreState::MduRequest }
+            else if raw_is_wfi { CoreState::Wait }
+            else if raw_is_mdu { CoreState::MduRequest }
             else { CoreState::Compute },
         CoreState::Compute => if compute_trap { CoreState::TrapEntry }
             else if prepared.is_csr { CoreState::CsrCommit }
