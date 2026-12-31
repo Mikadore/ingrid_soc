@@ -1432,6 +1432,7 @@ def project(root: Path) -> ProjectConfig:
         compiler_lock=_P("swim.lock"),
         sources=(
             _P("src/main.spade"),
+            _P("src/adv7513_i2c.spade"),
             _P("src/alu.spade"),
             _P("src/avalon_mm.spade"),
             _P("src/bitmanip.spade"),
@@ -1442,6 +1443,10 @@ def project(root: Path) -> ProjectConfig:
             _P("src/decode.spade"),
             _P("src/decompress.spade"),
             _P("src/divider.spade"),
+            _P("src/hdmi_ctrl.spade"),
+            _P("src/hdmi_font.spade"),
+            _P("src/hdmi_pixel_gen.spade"),
+            _P("src/hdmi_timing.spade"),
             _P("src/memory_unit.spade"),
             _P("src/mmu.spade"),
             _P("src/multiplier.spade"),

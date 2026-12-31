@@ -256,9 +256,11 @@ def fake_repo(tmp_path: Path) -> Path:
     _touch(root / "swim.toml", 'name = "ingrid_spade"\n')
     _touch(root / "swim.lock", '[spade]\ncommit = "fixture"\n')
     for name in (
-        "main", "alu", "avalon_mm", "bitmanip", "cache_l1_v0", "clint", "common",
-        "csr", "decode", "decompress", "divider", "memory_unit", "mmu", "multiplier",
-        "plic", "pmp", "regfile", "timer", "uart", "util",
+        "main", "adv7513_i2c", "alu", "avalon_mm", "bitmanip", "cache_l1_v0",
+        "clint", "common", "csr", "decode", "decompress", "divider",
+        "hdmi_ctrl", "hdmi_font", "hdmi_pixel_gen", "hdmi_timing",
+        "memory_unit", "mmu", "multiplier", "plic", "pmp", "regfile",
+        "timer", "uart", "util",
     ):
         _touch(root / "src" / f"{name}.spade", "// fixture\n")
     _touch(root / "pyproject.toml", '[project]\nname = "ingrid-soc"\n')

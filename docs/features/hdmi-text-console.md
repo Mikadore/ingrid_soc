@@ -1,18 +1,19 @@
 # 720p60 HDMI Framebuffer Shell (`ingrid_hdmi`)
 
-**Sources:** `src/hdmi_timing.spade`, `src/hdmi_ctrl.spade`, `src/hdmi_pixel_gen.spade`, `src/adv7513_i2c.spade`, `platform/ghrd/ip/ingrid_hdmi/ingrid_hdmi_wrapper.sv`, `platform/ghrd/ip/ingrid_hdmi/ingrid_hdmi_hw.tcl`, `build.py`
+**Sources:** `src/hdmi_timing.spade`, `src/hdmi_ctrl.spade`, `src/hdmi_font.spade`, `src/hdmi_pixel_gen.spade`, `src/adv7513_i2c.spade`, `platform/ghrd/ip/ingrid_hdmi/ingrid_hdmi_wrapper.sv`, `platform/ghrd/ip/ingrid_hdmi/ingrid_hdmi_hw.tcl`, `build.py`
 
 `ingrid_hdmi` provides Ingrid's **720p60 (`1280×720 @ 60 Hz`, CEA-861 VIC 4, `74.25 MHz`)** HDMI output infrastructure on the Terasic DE10-Nano's **Analog Devices ADV7513** transmitter, backed by a **32 KiB dual-clock mixed-width Cell Framebuffer RAM** (`64 × 256 × 16-bit`, `160 × 45` visible `8×16` cells) and an **autonomous FPGA I2C initializer**.
 
 > [!NOTE]
-> **Character-rendering hook:** `src/hdmi_pixel_gen.spade` intentionally leaves
-> font ROM storage and glyph bitmap rendering as a clean Spade hook. Out of
-> FPGA configuration (`CTRL.TEST_PATTERN = 1`), it immediately drives a 720p60
+> **Built-in basic ASCII font renderer:** Out of FPGA configuration
+> (`CTRL.TEST_PATTERN = 1`), `ingrid_hdmi_pixel_gen` immediately drives a 720p60
 > color-bar + RGB-ramp + 2 px border test pattern so you can verify HDMI /
 > HDMI-to-VGA monitor lock with zero CPU intervention. Clearing
-> `CTRL.TEST_PATTERN = 0` switches to reading the 32 KiB Cell Framebuffer RAM
-> (`cell_addr[13:0]` → `cell_rdata[15:0]`) with a solid-block FG/BG placeholder
-> until your Spade character renderer is plugged in.
+> `CTRL.TEST_PATTERN = 0` renders the 32 KiB Cell Framebuffer RAM
+> (`cell_addr[13:0]` → `cell_rdata[15:0]`) using the hardcoded 95-glyph
+> printable ASCII (`0x20..0x7E`) 8×8 bitmap font in `src/hdmi_font.spade`
+> vertically doubled `2×` (`glyph_y >> 1`) to fill each `8×16` cell, with
+> 16-color VGA palette lookup, blink attribute, and hardware cursor.
 
 ---
 
@@ -37,7 +38,7 @@ flowchart LR
 
     subgraph CLKPIX["hdmi_pll (74.25 MHz)"]
         TIM["ingrid_hdmi_timing (Spade)<br/>CEA-861 1280x720@60 (1650x750)"]
-        PIX["ingrid_hdmi_pixel_gen (Spade)<br/>Test Pattern & User Char Hook"]
+        PIX["ingrid_hdmi_pixel_gen (Spade)<br/>Test Pattern & 8x16 ASCII Font"]
         OUT["FAST_OUTPUT_REGISTER + altddio_out<br/>180-deg inverted HDMI_TX_CLK"]
     end
 
@@ -102,11 +103,11 @@ All CSRs are 64-bit on an 8-byte aligned grid (`build.py` `PlatformMapConfig` �
 
 ---
 
-## 4. Plugging In Your Spade Character Renderer
+## 4. Customizing the Spade Character Renderer / Font
 
-Edit `src/hdmi_pixel_gen.spade` (`ingrid_hdmi_pixel_gen`):
+Edit `src/hdmi_font.spade` and/or `src/hdmi_pixel_gen.spade` (`ingrid_hdmi_pixel_gen`):
 1. Keep the `#[no_mangle(all)]` port list unchanged so `ingrid_hdmi_wrapper.sv` and `soc_system.qsys` require zero structural edits.
-2. Stage 0 already outputs `cell_addr[13:0] = { (y[9:4] + scroll_row)[5:0], x[10:3] }` to Port B of the 32 KiB Cell RAM.
-3. Stage 1 receives `cell_rdata[15:0]` one cycle later (`CHAR = [7:0]`, `FG = [11:8]`, `BG = [15:12]`).
-4. Replace the placeholder `in_inner_box` check with your Font ROM lookup (adding one extra pipeline register stage for `de`/`hs`/`vs`/`fg`/`bg`/`glyph_x`/`cursor_hit` if your Font ROM has 1-cycle synchronous M10K read latency).
-5. Rebuild via `swim build` and `ninja -f build/build.ninja ghrd-bitstream-fast` (or `ghrd-bitstream`) — pure Spade edits skip `qsys-generate`.
+2. Stage 0 outputs `cell_addr[13:0] = { (y[9:4] + scroll_row)[5:0], x[10:3] }` to Port B of the 32 KiB Cell RAM.
+3. Stage 1 receives `cell_rdata[15:0]` one cycle later (`CHAR = [7:0]`, `FG = [11:8]`, `BG = [15:12]`) and currently looks up `font_pixel_8x8(ch_s1, glyph_x_s1, glyph_y_s1 >> 1)` combinationally in `src/hdmi_font.spade`.
+4. To upgrade to a native 8×16 synchronous M10K Font ROM (e.g., full CP437 / box-drawing glyphs), replace `font_pixel_8x8` and add one extra pipeline register stage for `de`/`hs`/`vs`/`fg`/`bg`/`glyph_x`/`cursor_hit` to match the 1-cycle ROM read latency.
+5. Rebuild via `uv run ingrid build spade` and `ninja -f build/build.ninja ghrd-bitstream-fast` (or `ghrd-bitstream`) — pure Spade edits skip `qsys-generate`.
