@@ -38,24 +38,28 @@ flowchart TB
 
     subgraph CLKCORE["Core PLL Domain (core_pll)"]
         direction LR
-        CORE["ingrid_spade_core_wrapper<br/>RV64IMACSU + M/S/U + PMP + ingrid_cache_l1_v0"]
+        CORE["ingrid_spade_core_wrapper<br/>RV64IMACSU + Sv39 MMU + M/S/U + PMP + ingrid_cache_l1_v0"]
         UART["ingrid_uart<br/>0x20100"]
         CLINT["ingrid_clint<br/>0x20200"]
         CCTRL["ingrid_cache_ctrl<br/>Core 0x20300 · HPS LW 0x9000"]
+        PLIC["ingrid_plic<br/>0x0C00_0000 · 4 src · M/S ctx"]
 
         CORE -- "avm (QSys clock crossing)" --> BRAM
         CORE -- "avm (QSys clock crossing)" --> MBOX
         CORE --> UART
         CORE --> CLINT
         CORE --> CCTRL
+        CORE --> PLIC
         MMB -- "s1 (HPS 0x9000 · internal CDC)" --> CCTRL
         CORE -- "avm_ddr (256-bit WORDS · direct 1:1)" --> SDRAM
-        CDC -- "irq_external[0]" --> CORE
-        UART -- "irq_external[1]" --> CORE
+        CDC -- "src[1]" --> PLIC
+        UART -- "src[2]" --> PLIC
+        PLIC -- "irq_external_m / irq_external_s" --> CORE
         CLINT -- "irq_software / irq_timer" --> CORE
         BRINGUP -- "core_release / restart / 4b stage" --> CORE
-        CORE -- "soft_rst (uart / clint / cache_ctrl)" --> UART
+        CORE -- "soft_rst (uart / clint / cache_ctrl / plic)" --> UART
         CORE --> CLINT
+        CORE --> PLIC
         CCTRL <-->|"maint conduit"| CORE
     end
 ```
@@ -73,8 +77,8 @@ HPS↔core coherence contract, see
 | `XLEN` | 64 bits | Architectural registers, PC, immediates, ALU, multiplier/divider, CSRs, and Avalon-MM data path |
 | `INSTR_WIDTH` | 16 / 32 bits | Variable-length RV64C (`Zca`+`Zcb`+`Zcmop`, IALIGN=16) + 32-bit base/M/A/`Zba`/`Zbb`/`Zbs`/`Zifencei`/`Zicbom`/`Zimop`/Zicsr encodings (separate from `XLEN`) |
 | `ADDR_WIDTH` | 32 bits | External byte-address interface width (separate from `XLEN`) |
-| Implemented ISA | RV64IMACSU + `Zicsr` + `Zicntr` + `Zihpm` (0-mapped) + `Zifencei` + `Zba` + `Zbb` + `Zbs` + `Zcb` + `Zicbom` + `Zicbop` + `Zihintntl` + `Zihintpause` + `Zimop` + `Zcmop` (`satp=Bare`) + 8-entry PMP | `misa = 0x8000_0000_0014_1105`; single-hart RAM-only `Zaamo`+`Zalrsc` (`amo_allowed`); `FENCE.I` runs platform barrier + 1-cycle L1 `inval_all`; `Zicbom` (`cbo.{inval,clean,flush}`, `menvcfg`/`senvcfg`); `Zihintntl` (`ntl.*`/`c.ntl.*`) and `Zicbop` (`prefetch.{i,r,w}`) execute as non-faulting NOPs with zero bus accesses in M/S/U; `Zihintpause` (`pause`, `0x0100000F`) executes as a non-ordering ALU NOP without asserting `order_req`; `Zimop` (`mop.r.*`/`mop.rr.*`) writes `0` to `rd` and `Zcmop` (`c.mop.{1..15}`) executes as canonical NOP; `Zihpm` CSRs (`mhpmcounter3..31`, `hpmcounter3..31`, `mhpmevent3..31`) are currently mapped to hardwired `0` (no live event counters yet); S-mode `satp=Bare` only (no MMU, `SFENCE.VMA` illegal); see [S-Mode & M-Monitor](../features/s-mode-and-monitor.md) and [CSR & Traps](../core-overview/csr-and-traps.md) |
-| Core Bus | Single 64-bit Avalon-MM master, split in wrapper | Low valid windows (`0x0..0x7FFF`, `0x20000..0x203FF`) → `avm`; DDR (`0x8000_0000..0x83FF_FFFF`) → `ingrid_cache_l1_v0` → 256-bit `avm_ddr`; unmapped 32-bit addresses intercepted locally (`ERR_UNMAPPED`) |
+| Implemented ISA | RV64IMACSU + `Zicsr` + `Zicntr` + `Zihpm` (0-mapped) + `Zifencei` + `Zba` + `Zbb` + `Zbs` + `Zcb` + `Zicbom` + `Zicbop` + `Zihintntl` + `Zihintpause` + `Zimop` + `Zcmop` + **Sv39 MMU (`Svade`)** + 8-entry PMP | `misa = 0x8000_0000_0014_1105`; single-hart RAM-only `Zaamo`+`Zalrsc` (`amo_allowed`); `FENCE.I` runs platform barrier + 1-cycle L1 `inval_all`; `Zicbom` (`cbo.{inval,clean,flush}`, `menvcfg`/`senvcfg`); `Zihintntl` (`ntl.*`/`c.ntl.*`) and `Zicbop` (`prefetch.{i,r,w}`) execute as non-faulting NOPs with zero bus accesses in M/S/U; `Zihintpause` (`pause`, `0x0100000F`) executes as a non-ordering ALU NOP without asserting `order_req`; `Zimop` (`mop.r.*`/`mop.rr.*`) writes `0` to `rd` and `Zcmop` (`c.mop.{1..15}`) executes as canonical NOP; `Zihpm` CSRs (`mhpmcounter3..31`, `hpmcounter3..31`, `mhpmevent3..31`) are mapped to hardwired `0` (no live event counters yet); **Bare + Sv39 virtual memory** (`satp` MODE `0`/`8`, `ASIDLEN = 0`, 16-entry FF TLB, `SFENCE.VMA`, `mstatus.{MPRV,MXR,SUM,TVM}`, delegated page faults `12`/`13`/`15`); see [Sv39 MMU](../core-overview/mmu-sv39.md), [PLIC](../features/plic.md), [S-Mode & M-Monitor](../features/s-mode-and-monitor.md), and [CSR & Traps](../core-overview/csr-and-traps.md) |
+| Core Bus | Single 64-bit Avalon-MM master, split in wrapper | Low valid windows (`0x0..0x7FFF`, `0x20000..0x203FF`, `0x0C00_0000..0x0C3F_FFFF` PLIC) → `avm`; DDR (`0x8000_0000..0x83FF_FFFF`) → `ingrid_cache_l1_v0` → 256-bit `avm_ddr`; unmapped 32-bit addresses intercepted locally (`ERR_UNMAPPED`) |
 | Shared BRAM | 32 KiB true dual-port `onchip_memory2_0` | Port `s1` on HPS LW bridge (`0xFF22_0000..0xFF22_7FFF`, UIO `ghrd-bram`); port `s2` on core `avm` (`0x0..0x7FFF`); holds Zig bootloader (16 KiB) + handoff/result/IPC v2 (16 KiB), uncached |
 | Main Memory (DDR3) | 64 MiB HPS SDRAM carveout (`f2h_sdram0`) | Core alias `0x8000_0000..0x83FF_FFFF` ↔ HPS physical `0x3000_0000..0x33FF_FFFF` (DT `/reserved-memory` `no-map` + UIO `ingrid-ddr`); accessed via 16 KiB direct-mapped write-through `ingrid_cache_l1_v0` and hardware-bounded 256-bit `avm_ddr` with Cyclone V `dirty_bank_mask[7:0]` ordering ([DDR3 & L1 Cache](../features/ddr3-and-l1-cache.md)) |
 | Core Clock | 50 MHz default (`core_pll.outclk0`) | Configured in one place via `PlatformMapConfig.core_clock_hz` in `build.py` (drives staged `soc_system.qsys` PLL, CLINT tick rate, and UART baud divisor); `core_pll` and CDC crossings remain in place for easy reconfiguration; reset release controlled by `ingrid_bringup` |
@@ -121,21 +125,25 @@ HPS↔core coherence contract, see
   kernel UIO/GIC/DTB driver path, QSys-generated `mm_interconnect_0`, board
   pins/electricals, Quartus timing closure, or FPGA programming — all of those
   remain hardware-only (or vendor-tool) checks.
-- **Hardware (DE10-Nano):** Live board verification has confirmed explicit
-  **JTAG** FPGA fabric programming (`quartus_pgm`), Rust `ingrid-hps` UIO BRAM
-  and mailbox access (both polled fallback on a legacy IRQ-less DTB and live
-  Linux `uio_pdrv_genirq` SPI `43` / `f2h_irq0[3]` interrupt delivery on the
-  patched DTB), bootloader `WFI` handoff, `BAD_ENTRY` and `PAYLOAD_ACTIVE`
-  rejections, repeatable HPS-requested **warm core restart** (`--hold` with
-  BRAM preservation and 5× consecutive `--auto-resume` payload-switching
-  cycles, distinct from JTAG FPGA reconfiguration), 50 MHz operation, and
-  fabric UART TX (`INGRID\r\n` on Arduino D0/D1 captured by Pi Zero 2 W)
-  ([2026-12-26 board evidence](../history/bringup-log/28-hps-uart-board-evidence.md),
-  [2026-12-30 50 MHz evidence](../history/bringup-log/30-50mhz-single-source-clock-bringup.md),
-  [2026-12-30 UIO IRQ & warm-restart evidence](../history/bringup-log/31-hps-uio-irq-and-warm-restart-bringup.md)).
-  Fabric UART **RX** board validation, dedicated live-board **RV64M** and
-  **CLINT** payload runs, and **Rust-controlled FPGA programming** (and runtime
-  configfs overlays) remain pending.
+- **Hardware (DE10-Nano):** Live board verification has confirmed zero-JTAG
+  U-Boot RBF programming (`boot.scr`, `bridge enable 2`), explicit JTAG
+  (`quartus_pgm`) flows, 50 MHz 4-corner PVT timing closure, 64 MiB HighMem
+  DDR3 (`f2h_sdram0`) + 16 KiB unified L1 cache execution, Rust `ingrid-hps`
+  UIO access across all 4 devices (`ghrd-bram`, `ingrid-mbox` with GIC SPI `43`
+  interrupts, `ingrid-cache`, `ingrid-ddr`), repeatable HPS-requested warm core
+  reboot (`ingrid_bringup`), **triple-stage OpenSBI v1.6 → S-mode Zig kernel
+  with live `frame_alloc` and hardware Sv39 virtual memory (`satp =
+  0x8000000000080040`)**, direct S-mode SiFive PLIC Context 1 `SEIP` interrupts
+  (bidirectional fabric UART TX & RX on Pi Zero 2 W plus Mailbox IPC v2), and
+  legacy `--mode m`/`--mode s` compatibility
+  ([Bring-Up Log 28](../history/bringup-log/28-hps-uart-board-evidence.md),
+  [Bring-Up Log 30](../history/bringup-log/30-50mhz-single-source-clock-bringup.md),
+  [Bring-Up Log 31](../history/bringup-log/31-hps-uio-irq-and-warm-restart-bringup.md),
+  [Bring-Up Log 32](../history/bringup-log/32-ddr3-smode-rv64imacsu-bringup.md),
+  [Experiment 34](../history/experiments/34-l1-cache-v0-board-results.md),
+  [Bring-Up Log 37](../history/bringup-log/37-sv39-plic-opensbi-board-bringup.md)).
+  **Rust-controlled FPGA programming** (and runtime configfs overlays) remain
+  pending.
 - **Explicit non-claims:** A passing lint check, simulation run, QSys
   generation, or static SD-image build is never evidence of a physical board
   run. Each milestone records the exact level verified.
@@ -144,14 +152,12 @@ HPS↔core coherence contract, see
 
 The following items remain out of scope until their architecture and
 verification contracts are agreed:
-- Core integration of virtual memory (`Sv39`/`Sv48`), `satp` / `SFENCE.VMA`
-  handling, S/U memory isolation, and RISC-V Linux execution on the soft core
-  (the standalone Sv39 MMU unit in `src/mmu.spade` is verified in Verilator
-  cocotb, while `ingrid_spade_core` remains `satp=Bare` until core integration
-  lands; see [Sv39 MMU (Standalone Unit)](../core-overview/mmu-sv39.md),
-  [ADR-35](../history/decisions/35-sv39-mmu-architecture-and-contract.md),
-  [Unified Memory Model & Coherence](./memory-model-and-coherence.md), and
-  [S-Mode & M-Monitor](../features/s-mode-and-monitor.md)).
+- Higher-half kernel virtual mappings, Sv39-isolated U-mode user processes,
+  preemptive multitasking, and booting RISC-V Linux on the soft core (the
+  hardware Sv39 MMU, SiFive PLIC, and OpenSBI v1.6 boot chain are integrated
+  and silicon-verified; see [Sv39 MMU](../core-overview/mmu-sv39.md),
+  [PLIC](../features/plic.md), and
+  [Bring-Up Log 37](../history/bringup-log/37-sv39-plic-opensbi-board-bringup.md)).
 - Set-associative / write-back L1 cache (`HAS_WRITEBACK = 1`) beyond `src/cache_l1_v0.spade`
   (currently 16 KiB direct-mapped write-through; see [DDR3 & L1 Cache](../features/ddr3-and-l1-cache.md)).
 - Floating-point (`F`, `D`, `C.FLD*`/`C.FSD*`), vector (`V`), `Zabha`, `Zacas`,

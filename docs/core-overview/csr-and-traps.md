@@ -3,10 +3,11 @@
 **Sources:** `src/csr.spade`, `src/pmp.spade`, `src/main.spade`, `src/common.spade`
 
 `ingrid_spade_core` supports **Machine mode (M, privilege 3)**, **Supervisor
-mode (S, privilege 1, `satp=Bare` only — no MMU)**, and **User mode (U,
-privilege 0)**, resetting into M-mode with `medeleg = mideleg = 0` and all PMP
-entries `OFF`. `SFENCE.VMA` is not implemented and traps as Illegal Instruction
-(cause 2). CSR storage, WARL masking, Zicsr read/write logic, `Zicntr` base
+mode (S, privilege 1, Bare + Sv39 MMU)**, and **User mode (U, privilege 0)**,
+resetting into M-mode with `medeleg = mideleg = 0`, `satp = 0` (`Bare`), and
+all PMP entries `OFF`. `SFENCE.VMA` invalidates the 16-entry unified FF TLB in
+1 cycle (trapping Illegal Instruction in U-mode or in S-mode when
+`mstatus.TVM == 1`). CSR storage, WARL masking, Zicsr read/write logic, `Zicntr` base
 counters (`mcycle`, `minstret`, `mcounteren`, `scounteren`, `mcountinhibit`,
 `cycle`, `time`, `instret`), `Zihpm` hardwired-zero v0 HPM CSRs
 (`mhpmevent3..31`, `mhpmcounter3..31`, `hpmcounter3..31`), current-privilege
@@ -28,7 +29,7 @@ delegation CSRs, counter-enable CSRs, and `mstatus.MPP`. See
 ## 1. Implemented CSRs (`src/csr.spade`, `src/pmp.spade`)
 
 The core implements **131 CSRs**: 14 machine trap/ISA/delegation/counter-control/envcfg
-CSRs, 11 supervisor CSRs (`satp=Bare` + `senvcfg`), 5 read-only Machine
+CSRs, 11 supervisor CSRs (`satp` Bare/Sv39 + `senvcfg`), 5 read-only Machine
 Information CSRs (`0xF11`–`0xF15`), 9 PMP CSRs (`pmpcfg0`, `pmpaddr0..7`), 5
 `Zicntr` base counter CSRs (`mcycle`, `minstret`, `cycle`, `time`, `instret`;
 note `mcounteren`/`scounteren`/`mcountinhibit` and `menvcfg`/`senvcfg` are
@@ -42,9 +43,9 @@ RV32 `*h` high-half counters (`0xB80..0xB9F`, `0xC80..0xC9F`), and `pmpcfg1..3`
 
 | Address | Name | Reset Value | Implemented Fields & Read Value | Write Mask / WARL Rule |
 |---:|---|---|---|---|
-| `0x300` | `mstatus` | `0x0000_000A_0000_1800` (`SXL=2, UXL=2, MPP=M`) | `SXL[35:34]=2` (RO), `UXL[33:32]=2` (RO), `MPP[12:11]` WARL (`M=3`, `S=1`, `U=0`; reserved `2` normalizes to `U=0`), `SPP[8]` RW, `MPIE[7]` RW, `SPIE[5]` RW, `MIE[3]` RW, `SIE[1]` RW; all other bits RAZ/WI (`TW=0`). | `SXL/UXL` stay `2`; `MPP` keeps `3`/`1`/`0` (`2 -> 0`); RW bits masked cleanly. |
+| `0x300` | `mstatus` | `0x0000_000A_0000_1800` (`SXL=2, UXL=2, MPP=M`) | `SXL[35:34]=2` (RO), `UXL[33:32]=2` (RO), `TVM[20]` RW, `MXR[19]` RW, `SUM[18]` RW, `MPRV[17]` RW, `MPP[12:11]` WARL (`M=3`, `S=1`, `U=0`; reserved `2` normalizes to `U=0`), `SPP[8]` RW, `MPIE[7]` RW, `SPIE[5]` RW, `MIE[3]` RW, `SIE[1]` RW; all other bits RAZ/WI (`TW=0`). | `SXL/UXL` stay `2`; `MPP` keeps `3`/`1`/`0` (`2 -> 0`); RW bits masked cleanly. |
 | `0x301` | `misa` | `0x8000_0000_0014_1105` | Fixed ISA bitmap: `MXL = 2` (RV64, bits `[63:62]`) \| `A` (bit 0) \| `C` (bit 2) \| `I` (bit 8) \| `M` (bit 12) \| `S` (bit 18) \| `U` (bit 20). | MRW with fixed ISA bits: M-mode writes are legally ignored (no trap, readback unchanged). |
-| `0x302` | `medeleg` | `0x0000_0000_0000_0000` | Exception delegation bits `[9:0]` (causes 0..9; M-mode `ECALL` cause 11 is never delegatable). | `val & 0x03FF` |
+| `0x302` | `medeleg` | `0x0000_0000_0000_0000` | Exception delegation bits `[9:0]` plus page-fault causes `{12, 13, 15}` (M-mode `ECALL` cause 11 is never delegatable). | `val & 0xB3FF` |
 | `0x303` | `mideleg` | `0x0000_0000_0000_0000` | Interrupt delegation bits `{9, 5, 1}` (`SEIP`, `STIP`, `SSIP`); M-mode IRQs never delegatable. | `val & 0x0222` |
 | `0x304` | `mie` | `0x0000_0000_0000_0000` | `MEIE[11]`, `SEIE[9]`, `MTIE[7]`, `STIE[5]`, `MSIE[3]`, `SSIE[1]` RW; others RAZ/WI. | `val & 0x0AAA` |
 | `0x305` | `mtvec` | `0x0000_0000_0000_0000` | `BASE[63:2]` RW; `MODE[1:0]` WARL: `0` = direct, `1` = vectored. | `(val & ~3) \| ((val & 3) == 1 ? 1 : 0)` |
@@ -57,11 +58,11 @@ RV32 `*h` high-half counters (`0xB80..0xB9F`, `0xC80..0xC9F`), and `pmpcfg1..3`
 | `0x343` | `mtval` | `0x0000_0000_0000_0000` | Full 64-bit RW trap value register. | `val` |
 | `0x344` | `mip` | Live inputs + `0` S-bits | Read-only live bits `[11, 7, 3]` (`MEIP`, `MTIP`, `MSIP`); software-writable latched bits `[9, 5, 1]` (`SEIP`, `STIP`, `SSIP`). | Writes update bits `{9, 5, 1}` only (`val & 0x0222`); M-bits ignored |
 
-### Supervisor CSRs (SRW, `csr[9:8] == 2'b01`, `satp=Bare`)
+### Supervisor CSRs (SRW, `csr[9:8] == 2'b01`, Bare + Sv39)
 
 | Address | Name | Reset Value | Implemented Fields & Alias / Write Rule |
 |---:|---|---|---|
-| `0x100` | `sstatus` | `0x0000_0002_0000_0000` (`UXL=2`) | Restricted view of `mstatus`: `UXL[33:32]=2` (RO), `SPP[8]`, `SPIE[5]`, `SIE[1]` RW. |
+| `0x100` | `sstatus` | `0x0000_0002_0000_0000` (`UXL=2`) | Restricted view of `mstatus`: `UXL[33:32]=2` (RO), `MXR[19]`, `SUM[18]`, `SPP[8]`, `SPIE[5]`, `SIE[1]` RW. |
 | `0x104` | `sie` | `0x0000_0000_0000_0000` | Restricted view of `mie & mideleg` (bits `{9, 5, 1}` when delegated). |
 | `0x105` | `stvec` | `0x0000_0000_0000_0000` | `BASE[63:2]` RW; `MODE[1:0]` WARL (`0` direct, `1` vectored; `2`/`3` coerce to `0`). |
 | `0x106` | `scounteren` | `0x0000_0000_0000_0000` | Enables U-mode reads of `cycle`/`time`/`instret` (when also enabled in `mcounteren`); mask `0x7`. |
@@ -71,7 +72,7 @@ RV32 `*h` high-half counters (`0xB80..0xB9F`, `0xC80..0xC9F`), and `pmpcfg1..3`
 | `0x142` | `scause` | `0x0000_0000_0000_0000` | Full 64-bit RW supervisor trap cause. |
 | `0x143` | `stval` | `0x0000_0000_0000_0000` | Full 64-bit RW supervisor trap value. |
 | `0x144` | `sip` | `0x0000_0000_0000_0000` | Restricted view of `mip & mideleg`; software writes update `SSIP` (bit 1) only when `mideleg[1]==1`. |
-| `0x180` | `satp` | `0x0000_0000_0000_0000` | **Hardwired `0` (`MODE = Bare`, no MMU).** All writes are legally ignored and read back `0`. |
+| `0x180` | `satp` | `0x0000_0000_0000_0000` | **Bare (`MODE=0`) and Sv39 (`MODE=8`)** with `ASIDLEN = 0` (`satp[59:44]` RAZ/WI) and 44-bit `PPN[43:0]`. Unsupported modes are ignored (previous `satp` retained); S-mode access traps Illegal (cause 2) when `mstatus.TVM == 1`. |
 
 ### `Zicntr` Base Counters & `Zihpm` Hardware Performance Monitor (Hardwired-Zero v0, NO RV32 `*h`)
 

@@ -2,29 +2,29 @@
 
 **Sources:** `src/mmu.spade`, `sim/test/test_spade_mmu.py`, `build.py`
 
-This page documents Ingrid's standalone **Bare + Sv39 Memory Management Unit**
+This page documents Ingrid's **Bare + Sv39 Memory Management Unit**
 (`ingrid_spade_mmu` in `src/mmu.spade`), covering its architectural translation
 contract, exact fault precedence, permission and privilege matrix, entity
 interface, 50 MHz Cyclone V microarchitecture (including the 16-entry unified
-FF TLB and 1-cycle `SFENCE.VMA`), standalone verification suite, and remaining
-core-integration seams.
+FF TLB and 1-cycle `SFENCE.VMA`), standalone + integrated verification suites,
+and core-integration architecture.
 
-> [!IMPORTANT]
-> **Scope & Current Integration Boundary (`master` / `1065b31`):**
-> - **Implemented and standalone-verified (`src/mmu.spade`):** `ingrid_spade_mmu`
->   (and its flattened simulation wrapper `ingrid_spade_mmu_dut`) compiles cleanly
->   with Swim (`uv run ingrid build spade`) and passes **`12/12`** contract and
->   randomized scoreboard tests in Verilator cocotb (`test_spade_mmu`).
-> - **Not yet integrated into `ingrid_spade_core`:** On `master`,
->   `ingrid_spade_core` remains **Bare-only** (`satp` hardwired to `0`,
->   `SFENCE.VMA` traps as Illegal Instruction cause 2, and all fetch/data
->   addresses bypass virtual-memory translation). `src/mmu.spade` has **not** yet
->   been wired into `ingrid_spade_core`, synthesized in Quartus, or executed on
->   DE10-Nano silicon.
+> [!NOTE]
+> **Integrated & Silicon-Verified (`master`):**
+> - **Integrated into `ingrid_spade_core`:** `src/mmu.spade` is wired into
+>   `src/main.spade` with writable `satp` (`MODE ∈ {Bare (0), Sv39 (8)}`,
+>   `ASIDLEN = 0`), `mstatus.{MPRV,MXR,SUM,TVM}`, `SFENCE.VMA`, delegated page
+>   faults (`12`/`13`/`15`), shared 30-bit PMP checking for PTW PTE loads and
+>   final PAs, and 2-beat RV64C cross-page fetch straddles.
+> - **Verified across all levels:** Passes standalone `test_spade_mmu` (`12/12`),
+>   integrated core `test_ingrid_spade_sv39` (`6/6`), end-to-end OpenSBI v1.6 →
+>   live Sv39 Zig kernel Verilator `hps-sim`, 4-corner 50 MHz Quartus STA
+>   (`TNS = 0.000 ns`, `720.8 ALMs` inside `ingrid_spade_core`), and live
+>   **DE10-Nano silicon** (`satp = 0x8000000000080040`, see
+>   [Bring-Up Log 37](../history/bringup-log/37-sv39-plic-opensbi-board-bringup.md)).
 >
-> For the current physical memory attributes, L1 cache coherence, and pre-bus
-> fault pipeline on `master`, see
-> [Memory Model & Coherence](../architecture/memory-model-and-coherence.md).
+> For physical memory attributes, L1 cache coherence, and the pre-bus fault
+> pipeline, see [Memory Model & Coherence](../architecture/memory-model-and-coherence.md).
 
 ---
 
@@ -418,11 +418,12 @@ stalls, and **zero bus reads to PMP-denied addresses**:
 | 11 | `test_tlb_sfence_vma_modes_and_global_bit` | M2 (TLB) | All 4 `SFENCE.VMA` modes, leaf and non-leaf-propagated `G=1` preservation, superpage targeted invalidation at alternate offset, and simultaneous `sfence_valid` priority over `req_valid`. |
 | 12 | `test_tlb_capacity_replacement_and_satp_switch` | M2 (TLB) | 24-page overflow across the 16-entry TLB, clean round-robin eviction, and proof that faulting PTEs (`V=0`) are never negative-cached. |
 
-### Core Integration Checklist (Future Milestone — Not Yet on `master`)
+### Core Integration Summary (Completed on `master`)
 
-Wiring `ingrid_spade_mmu` into `ingrid_spade_core` requires all of the following
-coordinated changes (to be planned, reviewed, and verified together in a
-dedicated integration PR):
+`ingrid_spade_mmu` is wired into `ingrid_spade_core` with all of the following
+coordinated components verified in Verilator cocotb (`test_ingrid_spade_sv39`),
+Quartus 4-corner 50 MHz STA, and live DE10-Nano hardware
+([Bring-Up Log 37](../history/bringup-log/37-sv39-plic-opensbi-board-bringup.md)):
 
 1. **CSR & decode updates (`src/csr.spade`, `src/decode.spade`):**
    - Make `satp` (`0x180`) writable with WARL `MODE ∈ {Bare (0), Sv39 (8)}`,

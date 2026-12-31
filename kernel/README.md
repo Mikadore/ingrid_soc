@@ -1,19 +1,28 @@
-# Ingrid S-Mode (`satp=Bare`) Zig Kernel
+# Ingrid S-Mode Zig Kernel (OpenSBI + Live Sv39 & Legacy M-Monitor)
 
 `kernel/` is a standalone freestanding **Zig `0.17.1`** **RV64IMAC + `Zbb` +
-`Zicntr`** Supervisor-mode (`satp=Bare`, no MMU) kernel built with
-`.code_model = .medium` (`medany` zero-extended addressing) and audited through
-Ingrid's typed Python + Ninja build graph (`ingrid-kernel` / `test-kernel-host`,
-statically enforcing `--privilege s`: zero `mret`, zero M-mode CSRs outside
-the 8 B `.text.smode_neg_test` probe section). It is staged into the **64 MiB
-DDR3 payload window** `[0x8000_0000, 0x8400_0000)` (HPS physical
-`0x3000_0000..0x33FF_FFFF` via UIO `ingrid-ddr`) by
-`ingrid-hps boot run --mode s` and launched in S-mode by the resident M-mode
-monitor in uncached BRAM `[0x0000_0000, 0x0000_4000)` after
-`CACHE_CTRL.CMD.INVAL_ALL`.
+`Zicntr`** Supervisor-mode kernel built with `.code_model = .medium` (`medany`
+zero-extended addressing) and audited through Ingrid's typed Python + Ninja
+build graph (`ingrid-kernel` / `test-kernel-host`, statically enforcing
+`--privilege s`: zero `mret`, zero M-mode CSRs outside the legacy 8 B
+`.text.smode_neg_test` probe section). It builds two DDR3-linked images:
 
-See [Supervisor Mode (`satp=Bare`), Resident M-Monitor & M→S Event Queue](../docs/features/s-mode-and-monitor.md)
-for the full privilege, PMP, SBI, and `m2s_events` contract.
+- **`build/kernel/kernel-opensbi.bin` (`0x8020_0000`, primary):** Booted via
+  triple-stage OpenSBI v1.6 (`ingrid-hps boot run --mode opensbi` /
+  `core reboot --mode opensbi`) with SBI v2.0 `DBCN`/`TIME`/`SRST`, dynamic FDT
+  discovery, live `frame_alloc` + hardware Sv39 `mmu` activation
+  (`satp = 0x8000000000080040`), direct S-mode SiFive PLIC Context 1 `SEIP`
+  interrupts (mailbox + UART RX), and bidirectional `INGRIPC1` v2 IPC. Verified
+  on live DE10-Nano silicon (see
+  [Bring-Up Log 37](../docs/history/bringup-log/37-sv39-plic-opensbi-board-bringup.md)).
+- **`build/kernel/kernel.bin` (`0x8000_0000`, legacy `--mode s`):** Staged into
+  the 64 MiB DDR3 payload window (`[0x8000_0000, 0x8400_0000)`) and launched in
+  `satp=Bare` S-mode behind the resident BRAM M-mode monitor (`0x0000..0x3FFF`).
+
+See [OpenSBI Board Runbook](../docs/getting-started/opensbi-board-runbook.md),
+[PLIC](../docs/features/plic.md), and
+[Supervisor Mode, Legacy M-Monitor & M→S Event Queue](../docs/features/s-mode-and-monitor.md)
+for the full privilege, Sv39, PLIC, SBI, and `m2s_events` contracts.
 
 ## Architecture, UML Class Diagram & Runtime Flows
 
@@ -215,11 +224,12 @@ flowchart TD
     SV39 -->|"Identity / Device map"| BRAM
 ```
 
-## Capabilities (S-Mode `satp=Bare` + `Zicntr`/`C`/`Zbb`/`A`)
+## Capabilities (OpenSBI + Live Sv39 & Legacy `satp=Bare`)
 
 | Subsystem | Scope | Module(s) |
 |---|---|---|
-| **S-Mode Boot & `satp=Bare` Verification** | Validates `a0`/`a1`/`a2` (`HANDOFF`/`MAILBOX`/`M2S_EVENTS`), verifies `satp == 0` and non-Bare writes ignored, clears `.bss`, runs boot self-tests (`SBI_FID_PING`, delegated U-mode `ECALL` cause 8 + `sscratch` swap + `sret`, negative M-CSR `mhartid` cause 2, negative PMP-denied `boot`/`mbox`/`clint` cause 5, negative MMIO `LR.D`/`AMOADD.D` cause 5/7, `Zicntr` `cycle`/`instret`/`time`, `C`, `Zbb`, and DDR3 `LR`/`SC`/`AMO`) | `main.zig`, `arch.zig`, `sbi.zig`, `handoff.zig`, `fmt.zig` |
+| **OpenSBI + Live Sv39 + PLIC (`kernel-opensbi.bin`)** | Early SBI v2.0 `DBCN` banner + extension probe (`DBCN`/`TIME`/`SRST`), dynamic FDT discovery (RAM, OpenSBI reserved regions, PLIC, UART, mailbox, `cache_ctrl`, shared BRAM), live `frame_alloc` (16,384 × 4 KiB frames) + hardware Sv39 `mmu` activation (`satp.MODE = 8`), direct S-mode PLIC Context 1 `SEIP` handling (mailbox Source 1, UART RX Source 2), OpenSBI `TIME` timer self-test, and `INGRIPC1` v2 IPC | `main_opensbi.zig`, `opensbi.zig`, `fdt.zig`, `frame_alloc.zig`, `mmu.zig`, `plic.zig` |
+| **Legacy S-Mode Boot & `satp=Bare` Verification (`kernel.bin`)** | Validates `a0`/`a1`/`a2` (`HANDOFF`/`MAILBOX`/`M2S_EVENTS`), verifies `satp == 0` and unsupported Sv48 (`MODE = 9`) write ignored, clears `.bss`, runs boot self-tests (`SBI_FID_PING`, delegated U-mode `ECALL` cause 8 + `sscratch` swap + `sret`, negative M-CSR `mhartid` cause 2, negative PMP-denied `boot`/`mbox`/`clint` cause 5, negative MMIO `LR.D`/`AMOADD.D` cause 5/7, `Zicntr` `cycle`/`instret`/`time`, `C`, `Zbb`, and DDR3 `LR`/`SC`/`AMO`) | `main.zig`, `arch.zig`, `sbi.zig`, `handoff.zig`, `fmt.zig` |
 | **Memory Ownership** | Top-of-DDR 8 KiB stack, 64 B canary stack guard, ~63.9 MiB `FixedBufferAllocator` DDR heap, single-init volatile handles (`HandoffView`, `ResultWriter`, `m2s_events`, `SharedRegion` with exclusive `split()`) | `link.ld`, `mem.zig` |
 | **Panic & Logging** | 50 MHz CLINT `MTIME` (via SBI) timestamps, `std.log` backend (`std_options.logFn`), custom `std.debug.FullPanic` handler with re-entrancy guard + headless `RESULT` BRAM crash evidence (`INGRIDER` + `ra` + `flags`/`sp`) + UART report | `clint.zig`, `log.zig`, `panic.zig` |
 | **S-Mode Traps & SBI Mediation** | Full 288 B 31-GPR + S-CSR `TrapFrame`, 4 B-aligned Direct-mode `stvec` (`trapEntry` with U↔S `sscratch` swap and `sret`), static handler table (`on_timer`, `on_software`, `on_external`, `on_ecall`, `on_exception`), S→M `ecall` SBI (`PING`, `GET_TIME`, `SET_TIMER`, `NOTIFY_HPS`, `GET_MONITOR_STATS`) | `trap.zig`, `sbi.zig`, `arch.zig`, `clint.zig`, `mailbox.zig` |
