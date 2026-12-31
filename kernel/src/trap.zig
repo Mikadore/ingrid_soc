@@ -34,6 +34,9 @@ pub const exc_store_misaligned: u64 = 6;
 pub const exc_store_access_fault: u64 = 7;
 pub const exc_ecall_u: u64 = 8;
 pub const exc_ecall_s: u64 = 9;
+pub const exc_instr_page_fault: u64 = 12;
+pub const exc_load_page_fault: u64 = 13;
+pub const exc_store_page_fault: u64 = 15;
 
 /// Full architectural register + S-mode CSR snapshot saved on the kernel stack
 /// by `trapEntry` (36 x 8 B = 288 B, 16-byte aligned).

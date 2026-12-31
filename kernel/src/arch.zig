@@ -9,6 +9,11 @@ const builtin = @import("builtin");
 pub const sstatus_sie_mask: u64 = 1 << 1;
 pub const sstatus_spie_mask: u64 = 1 << 5;
 pub const sstatus_spp_mask: u64 = 1 << 8;
+pub const sstatus_sum_mask: u64 = 1 << 18;
+pub const sstatus_mxr_mask: u64 = 1 << 19;
+
+pub const satp_mode_bare: u64 = 0;
+pub const satp_mode_sv39: u64 = 8;
 
 pub const sie_ssie_mask: u64 = 1 << 1;
 pub const sie_stie_mask: u64 = 1 << 5;
@@ -151,6 +156,38 @@ pub inline fn writeSatp(val: u64) void {
         asm volatile ("csrw satp, %[val]"
             :
             : [val] "r" (val),
+            : .{ .memory = true }
+        );
+    }
+}
+
+/// Flush all TLB entries (global + non-global) via `sfence.vma zero, zero`.
+pub inline fn sfenceVmaAll() void {
+    if (builtin.cpu.arch == .riscv64) {
+        asm volatile ("sfence.vma zero, zero" ::: .{ .memory = true });
+    }
+}
+
+/// Flush TLB entries matching `vaddr` (`sfence.vma rs1, zero`).
+pub inline fn sfenceVmaAddr(vaddr: u64) void {
+    if (builtin.cpu.arch == .riscv64) {
+        asm volatile ("sfence.vma %[va], zero"
+            :
+            : [va] "r" (vaddr),
+            : .{ .memory = true }
+        );
+    }
+}
+
+/// Flush only non-global (`G == 0`) TLB entries (`sfence.vma zero, rs2 != x0`).
+/// On Ingrid (`ASIDLEN = 0`), passing a non-zero `rs2` preserves `G == 1`
+/// kernel mappings in the 16-entry TLB across user context switches.
+pub inline fn sfenceVmaNonGlobal() void {
+    if (builtin.cpu.arch == .riscv64) {
+        const tag: u64 = 1;
+        asm volatile ("sfence.vma zero, %[t]"
+            :
+            : [t] "r" (tag),
             : .{ .memory = true }
         );
     }
