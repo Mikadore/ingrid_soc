@@ -425,6 +425,7 @@ class RealInterconnectBench:
         d.fault_uart_waitreq.value = 0
         d.fault_clint_waitreq.value = 0
         d.fault_cache_ctrl_waitreq.value = 0
+        d.fault_plic_waitreq.value = 0
         d.dbg_addr.value = 0
 
     def start_monitors(self):
@@ -1179,6 +1180,15 @@ async def test_stalled_target_timeout_all_fault_stages_and_recovery(dut):
             lambda: setattr(dut.fault_cache_ctrl_waitreq, "value", 0),
         )
 
+        # 8b. FAULT_STAGE = BARRIER_PLIC (11): stall real PLIC s0 port!
+        epoch = await bench.restart_and_wait(auto_resume=False)
+        dut.fault_plic_waitreq.value = 1
+        await bench.bu_write(BU_REG["RESTART_CTRL"], RCTRL_REQ | RCTRL_AUTO_RESUME)
+        await verify_timeout_and_recover(
+            DRAIN_STAGE["BARRIER_PLIC"],
+            lambda: setattr(dut.fault_plic_waitreq, "value", 0),
+        )
+
         # 9. FAULT_STAGE = DRAIN_DDR (8): dirty a DDR bank, then stall avm_ddr barrier read!
         # Tiny BRAM program: write 1 word to DDR 0x8000_2000 (bank 2), then park in WFI.
         ddr_dirty_prog = _pack_insns([
@@ -1217,6 +1227,7 @@ async def test_stalled_target_timeout_all_fault_stages_and_recovery(dut):
         dut.fault_uart_waitreq.value = 0
         dut.fault_clint_waitreq.value = 0
         dut.fault_cache_ctrl_waitreq.value = 0
+        dut.fault_plic_waitreq.value = 0
         bench.fault_ddr_waitreq = False
         bench.fault_ddr_hold_rdv = False
         bench.stop()

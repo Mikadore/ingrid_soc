@@ -964,3 +964,71 @@ async def sv39_pmp_on_ptw_reads_and_translated_pa(dut):
         assert slog["stval"] == va_pa_denied, f"{label}: stval must be VA {va_pa_denied:#x}, got {slog['stval']:#x}"
         assert res_pa.memory.word(PMP_DENIED_PA, 8) == 0xDEAD_DEAD_DEAD_DEAD
         assert_no_bus_at(res_pa, {PMP_DENIED_PA}, f"{label}: ")
+
+
+@cocotb.test()
+async def sv39_cbo_inval_read_only_and_clean_page(dut):
+    """Zicbom v1.0 §2.5.2: cbo.inval only requires load OR store (R), not W or D=1."""
+    tree = build_base_tree()
+    va_ro = 0xFFFF_FFFF_8006_0000
+    va_rw_clean = 0xFFFF_FFFF_8006_1000
+    va_x_only = 0xFFFF_FFFF_8006_2000
+    # R-only (W=0, D=0), RW clean (W=1, D=0), and X-only (R=0, W=0, X=1) leaf pages.
+    tree.map_4k(va_ro, DATA0_PA, PTE_V | PTE_R | PTE_A)
+    tree.map_4k(va_rw_clean, DATA1_PA, PTE_V | PTE_R | PTE_W | PTE_A)
+    tree.map_4k(va_x_only, DATA1_PA, PTE_V | PTE_X | PTE_A)
+
+    seed: dict[int, int] = {}
+    tree.seed_into(seed)
+
+    # Case 1: cbo.inval on R-only (W=0, D=0) and RW clean (W=1, D=0) pages must succeed
+    # without raising a Store Page Fault when CBIE=11 (menvcfg[5:4] = 11).
+    m_prog = (
+        mtvec_setup_words(M_HANDLER)
+        + pmp_allow_all()
+        + csr_write(CSR_MEDELEG, 0xB3FF)
+        + csr_write(CSR_MENVCFG, 0x70)  # CBIE=11 (inval), CBCFE=1
+        + csr_write(CSR_STVEC, S_HANDLER)
+        + csr_write(CSR_SATP, make_satp(tree.root_pa))
+        + [sfence_vma(0, 0)]
+        + enter_smode(S_CODE_PA)
+    )
+    s_ok = (
+        li_words(10, va_ro + 0x13)
+        + [cbo_inval(10)]
+        + li_words(11, va_rw_clean + 0x07)
+        + [cbo_inval(11), addi(0x42, 0, 1), mailbox_store()]
+    )
+    res_ok = await run_core(
+        dut,
+        m_prog,
+        extra_words=place_segments({
+            M_HANDLER: trap_log_handler_words(),
+            S_HANDLER: s_trap_log_handler(),
+            S_CODE_PA: s_ok,
+        }),
+        seed_memory=dict(seed),
+    )
+    res_ok.assert_completed()
+    assert read_trap_log(res_ok, M_LOG)["handler_pc"] == 0, "unexpected M-mode trap"
+    assert read_s_log(res_ok)["hit"] == 0, f"cbo.inval faulted on R-only/D=0 page: {read_s_log(res_ok)}"
+    assert res_ok.reg(1) == 0x42
+
+    # Case 2: cbo.inval on X-only (R=0, W=0) page with MXR=0 still raises Store Page Fault (15).
+    s_fault = li_words(10, va_x_only) + [cbo_inval(10), addi(0x99, 0, 1), mailbox_store()]
+    res_fault = await run_core(
+        dut,
+        m_prog,
+        extra_words=place_segments({
+            M_HANDLER: trap_log_handler_words(),
+            S_HANDLER: s_trap_log_handler(),
+            S_CODE_PA: s_fault,
+        }),
+        seed_memory=dict(seed),
+    )
+    res_fault.assert_completed()
+    slog = read_s_log(res_fault)
+    assert slog["hit"] == 1
+    assert slog["scause"] == CAUSE_STORE_PAGE_FAULT, f"expected Store Page Fault (15), got {slog}"
+    assert slog["stval"] == va_x_only
+    assert res_fault.reg(1) == 0

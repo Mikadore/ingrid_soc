@@ -713,6 +713,7 @@ class TestRealProjectMap:
         assert enums[("DRAIN_STAGE", "DRAIN_DDR")] == 8
         assert enums[("DRAIN_STAGE", "INVAL_CACHE")] == 9
         assert enums[("DRAIN_STAGE", "HOLD_RESET")] == 10
+        assert enums[("DRAIN_STAGE", "BARRIER_PLIC")] == 11
         assert enums[("FSM_STATE", "IDLE")] == 0
         assert enums[("FSM_STATE", "TIMEOUT")] == 6
         assert enums[("FSM_STATE", "PARKED")] == 7
@@ -976,6 +977,7 @@ class TestRealProjectMap:
         assert "pub const BRINGUP_DRAIN_STAGE_DRAIN_DDR: u32 = 8;" in rust
         assert "pub const BRINGUP_DRAIN_STAGE_INVAL_CACHE: u32 = 9;" in rust
         assert "pub const BRINGUP_DRAIN_STAGE_HOLD_RESET: u32 = 10;" in rust
+        assert "pub const BRINGUP_DRAIN_STAGE_BARRIER_PLIC: u32 = 11;" in rust
         assert "pub const BARRIER_ADDR_CLINT: u32 = 0x20200;" in rust
         assert "pub const BARRIER_ADDR_CACHE_CTRL: u32 = 0x20300;" in rust
 
@@ -1042,6 +1044,7 @@ class TestRealProjectMap:
         assert "INGRID_BRINGUP_DRAIN_STAGE_DRAIN_DDR = 4'd8;" in bringup_pkg
         assert "INGRID_BRINGUP_DRAIN_STAGE_INVAL_CACHE = 4'd9;" in bringup_pkg
         assert "INGRID_BRINGUP_DRAIN_STAGE_HOLD_RESET = 4'd10;" in bringup_pkg
+        assert "INGRID_BRINGUP_DRAIN_STAGE_BARRIER_PLIC = 4'd11;" in bringup_pkg
         assert "INGRID_BRINGUP_FSM_STATE_TIMEOUT = 3'd6;" in bringup_pkg
 
         cache_ctrl_pkg = render_cache_ctrl_pkg(pm)
@@ -1134,9 +1137,11 @@ class TestRealProjectMap:
             "UART": 0x0002_0108,
             "CLINT": 0x0002_0200,
             "CACHE_CTRL": 0x0002_0300,
+            "PLIC": 0x0C00_1000,
         }
         assert data["bringup"]["registers"]["RESTART_EPOCH"] == 0x20
         assert data["bringup"]["enums"]["DRAIN_STAGE"]["HOLD_RESET"] == 10
+        assert data["bringup"]["enums"]["DRAIN_STAGE"]["BARRIER_PLIC"] == 11
         assert data["handoff"]["magic"] == pm.handoff_magic
         assert data["m2s_events"]["base"] == 0x4800
         assert data["m2s_events"]["size"] == 0x800

@@ -5,18 +5,17 @@
 // width encoded in pmpaddr[29:0] (physical addr[31:2]). Upper pmpaddr bits
 // are WARL zero.
 //
-// Timing & area optimization for Cyclone V 50 MHz:
+// Timing & area optimization for Cyclone V >60 MHz (Experiment 39):
 //   - `pmp_napot_high_mask30` is precomputed and registered per entry inside
 //     `ingrid_machine_csr` on `pmpaddr` CSR writes (eliminating 8x 31-bit
 //     NAPOT adders from the critical PMP check path).
-//   - Multi-byte spans (1..8 bytes) evaluate distinct 30-bit granules g0,
-//     g0+1 (when offset+size > 4), and g0+2 (when offset+size > 8) using true
-//     31-bit +1/+2 increments (never `| 1` and avoiding 64-bit adders).
+//   - `pmp_access_allowed_pa32` shares 8x 29-bit carry-chain comparators
+//     across aligned `g0` and `g0 | 1` (covering 1..8-byte aligned spans with
+//     zero 30-bit granule adders); misaligned multi-granule accesses scan
+//     `g0+1` / `g0+2` sequentially in `CoreState::DataMisalignPmp`.
 //   - Entry priority (lowest-numbered match wins) uses a balanced 3-level
 //     binary tree instead of an 8-deep serial chain.
-//   - The core instantiates ONE shared `pmp_access_allowed_precomp` across
-//     FetchRequest, FetchResponse (registered pc+2), and DataRequest
-//     (registered data_addr_r).
+//   - `pmp_access_allowed_precomp` remains available for standalone unit tests.
 
 pub enum PmpAccess {
     Fetch,

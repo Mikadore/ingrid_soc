@@ -1,5 +1,6 @@
 // Platform Designer wrapper for the generated Spade CLINT entity
-// (mtime, mtimecmp, and msip software interrupt in the 40 MHz core domain).
+// (mtime, mtimecmp, and msip software interrupt in the core clock domain,
+// 50 MHz default `core_pll`).
 //
 // The generated entity `ingrid_clint` is emitted by Swim into the shared
 // Spade HDL compiled in the Platform Designer system. This wrapper adapts
@@ -23,7 +24,7 @@ module ingrid_clint_wrapper (
     output logic             s_waitrequest,
     output logic             s_readdatavalid,
 
-    // Synchronous active-high level interrupts in the 40 MHz core domain.
+    // Synchronous active-high level interrupts in the core clock domain.
     output logic             irq_software,
     output logic             irq_timer,
     // Live 64-bit mtime counter exported to ingrid_spade_core for Zicntr `time` CSR.

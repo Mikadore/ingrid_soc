@@ -6,7 +6,7 @@
 // soft core and the HPS without introducing QSys clock crossers onto the
 // HPS lightweight bridge (`mm_bridge_0` stays single-clock `clk_0`):
 //
-//   s0  core view (`clk_core` / `reset_core`, 40 MHz `core_pll`):
+//   s0  core view (`clk_core` / `reset_core`, 50 MHz default `core_pll`):
 //       64-bit data, SYMBOLS (byte) addressing on an 8-byte aligned grid,
 //       256-byte span (core base `0x0002_0300`), readLatency = 0, same-edge
 //       `s0_readdatavalid`, `s0_waitrequest = reset_core`.
@@ -46,10 +46,10 @@
 import ingrid_cache_ctrl_map_pkg::*;
 
 module ingrid_cache_ctrl #(
-    // Default maintenance watchdog in clk_core cycles (100 ms @ 40 MHz; 0 = disabled).
+    // Default maintenance watchdog in clk_core cycles (80 ms @ 50 MHz; 0 = disabled).
     parameter logic [31:0] MAINT_TIMEOUT_CYCLES = 32'd4_000_000
 ) (
-    // Core clock domain (`core_pll.outclk0`, 40 MHz).
+    // Core clock domain (`core_pll.outclk0`, 50 MHz default).
     input  wire logic        clk_core,
     input  wire logic        reset_core,
     // Synchronous warm-restart clear from ingrid_spade_core_wrapper (`clk_core`).

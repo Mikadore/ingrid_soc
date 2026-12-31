@@ -1,5 +1,6 @@
 // Core-local interruptor (CLINT): mtime, mtimecmp, and machine software
-// interrupt (msip) in the 40 MHz core clock domain (docs/29-clint-mtime-msip.md).
+// interrupt (msip) in the core clock domain (50 MHz default `core_pll`;
+// see `docs/features/clint.md`).
 //
 // Avalon-MM slave: 64-bit data, 8 byte lanes, 256-byte byte-addressed window
 // on an 8-byte aligned grid, read latency 0 (same-edge readdatavalid, no
@@ -7,7 +8,7 @@
 //
 //   0x00 MSIP      R/W: bit 0 drives irq_software (mip.MSIP, cause 3);
 //                       bits 63:1 read 0 and ignore writes; reset 0.
-//   0x08 MTIME     R/W: 64-bit free-running counter (+1 per 40 MHz clock);
+//   0x08 MTIME     R/W: 64-bit free-running counter (+1 per core clock);
 //                       reset 0; byte-enabled writes update written lanes
 //                       and take priority over +1 on the write edge.
 //   0x10 MTIMECMP  R/W: 64-bit compare register; reset 0xFFFFFFFFFFFFFFFF
@@ -48,7 +49,7 @@ entity ingrid_clint(
     s_waitrequest: inv bool,
     s_readdata: inv uint<64>,
     s_readdatavalid: inv bool,
-    // Synchronous active-high level interrupts in the 40 MHz core domain.
+    // Synchronous active-high level interrupts in the core clock domain.
     irq_software: inv bool,
     irq_timer: inv bool,
     // Live 64-bit mtime value exported to the core for Zicntr `time` CSR (0xC01).

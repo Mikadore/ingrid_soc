@@ -2751,7 +2751,10 @@ def _tests(
 
 
 def _hps_sim(
-    project: ProjectConfig, inv, flist_registry: set[str] | None = None
+    project: ProjectConfig,
+    inv,
+    flist_registry: set[str] | None = None,
+    produced_outputs: frozenset[PurePosixPath] = frozenset(),
 ) -> tuple[list[NinjaEdge], list[NinjaAlias], list[TargetResult]]:
     """Build the standalone Verilator fabric binary, C++20 lint edges, and Rust E2E tests."""
     sim_cfg = project.hps_sim
@@ -3190,12 +3193,18 @@ def _hps_sim(
             )
             for pkg, test_name in sim_cfg.test_targets
         ]
+        opensbi_test_inputs: list[PurePosixPath] = []
+        if project.opensbi is not None:
+            for candidate in (project.opensbi.dtb, project.opensbi.bin):
+                if candidate in produced_outputs:
+                    opensbi_test_inputs.append(candidate)
         test_inputs = tuple(
             dict.fromkeys(
                 (
                     sim_cfg.binary,
                     *sim_cfg.firmware_inputs,
                     *sim_cfg.extra_test_inputs,
+                    *opensbi_test_inputs,
                     hps.manifest,
                     hps.lockfile,
                     *hps.sources,
@@ -4158,7 +4167,8 @@ def build_graph(
     collect((_soc(project, inv, flist_registry),))
     collect((_spade(project, inv),))
     collect((_tests(project, inv, flist_registry),))
-    collect((_hps_sim(project, inv, flist_registry),))
+    produced_outputs = frozenset(out for edge in edges for out in edge.outputs)
+    collect((_hps_sim(project, inv, flist_registry, produced_outputs),))
     collect((_linux(project, inv),))
     collect((_sd_image(project, inv),))
     collect((_docs(project, inv),))
