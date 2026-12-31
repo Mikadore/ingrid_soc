@@ -144,6 +144,31 @@ pub fn platformDdrRange() PhysRange {
     };
 }
 
+const PageSizeU64: u64 = PageSize;
+
+fn bitPos(idx: u32) struct { byte: usize, mask: u8 } {
+    const bit: u3 = @truncate(idx); // low 3 bits (idx & 7)
+    return .{
+        .byte = @as(usize, idx >> 3),
+        .mask = @as(u8, 1) << bit,
+    };
+}
+
+fn isBitSet(bitmap: []const u8, idx: u32) bool {
+    const pos = bitPos(idx);
+    return (bitmap[pos.byte] & pos.mask) != 0;
+}
+
+fn setBit(bitmap: []u8, idx: u32) void {
+    const pos = bitPos(idx);
+    bitmap[pos.byte] |= pos.mask;
+}
+
+fn clearBit(bitmap: []u8, idx: u32) void {
+    const pos = bitPos(idx);
+    bitmap[pos.byte] &= ~pos.mask;
+}
+
 /// Freestanding physical page-frame allocator.
 ///
 /// NOTE: Methods are intentionally unimplemented stubs for the post-acceptance
@@ -151,13 +176,22 @@ pub fn platformDdrRange() PhysRange {
 /// preserving the public type names, error sets, and method signatures.
 pub const Allocator = struct {
     managed: PhysRange = .{ .start = 0, .end = 0 },
-    metadata: []u8 = &.{},
+    alloc_bitmap: []u8 = &.{},
+    reserved_bitmap: []u8 = &.{},
+    total_pages: u32 = 0,
+    reserved_pages: u32 = 0,
+    allocated_pages: u32 = 0,
 
     /// Compute the minimum number of metadata bytes required to manage
     /// `managed`. Validates `managed` according to the init range rules.
     pub fn requiredMetadataBytes(managed: PhysRange) InitError!usize {
-        _ = managed;
-        return error.Unimplemented;
+        if (managed.start >= managed.end) return error.InvalidRange;
+        if (managed.start % PageSize != 0 or managed.end % PageSize != 0) return error.UnalignedRange;
+        const total_pages = (managed.end - managed.start) / PageSizeU64;
+        if (total_pages > std.math.maxInt(u32)) return error.RangeTooLarge;
+
+        const byte_count: usize = @intCast((total_pages + 7) / 8);
+        return 2 * byte_count; // 2 bits per page (allocated + reserved)
     }
 
     /// Initialize an allocator over `managed` using caller-supplied `metadata`,
@@ -168,37 +202,150 @@ pub const Allocator = struct {
         managed: PhysRange,
         reserved: []const PhysRange,
     ) InitError!Allocator {
-        _ = metadata;
-        _ = managed;
-        _ = reserved;
-        return error.Unimplemented;
+        const required = try requiredMetadataBytes(managed);
+        if (metadata.len < required) return error.MetadataTooSmall;
+
+        const bitmap_bytes = required / 2;
+        const alloc_bitmap = metadata[0..bitmap_bytes];
+        const reserved_bitmap = metadata[bitmap_bytes..required];
+        @memset(alloc_bitmap, 0);
+        @memset(reserved_bitmap, 0);
+
+        const total_pages: u32 = @intCast((managed.end - managed.start) / PageSizeU64);
+        var reserved_pages: u32 = 0;
+
+        for (reserved) |r| {
+            if (r.start > r.end) return error.InvalidRange;
+            if (r.start == r.end) continue; // empty no-op
+
+            const intersect_start = @max(r.start, managed.start);
+            const intersect_end = @min(r.end, managed.end);
+            if (intersect_start >= intersect_end) continue; // outside managed
+
+            // Subtract managed.start first so page offsets are 0-based and
+            // cannot overflow u64 even near 0xFFFF_FFFF_FFFF_F000.
+            const offset_start = intersect_start - managed.start;
+            const offset_end = intersect_end - managed.start;
+            const first_idx: u32 = @intCast(offset_start / PageSizeU64);
+            const last_idx: u32 = @intCast((offset_end - 1) / PageSizeU64);
+
+            var idx: u32 = first_idx;
+            while (idx <= last_idx) : (idx += 1) {
+                if (!isBitSet(reserved_bitmap, idx)) {
+                    setBit(reserved_bitmap, idx);
+                    reserved_pages += 1;
+                }
+            }
+        }
+
+        return .{
+            .managed = managed,
+            .alloc_bitmap = alloc_bitmap,
+            .reserved_bitmap = reserved_bitmap,
+            .total_pages = total_pages,
+            .reserved_pages = reserved_pages,
+            .allocated_pages = 0,
+        };
     }
 
     /// Allocate the lowest-address (first-fit) contiguous run of `count` free
     /// pages whose physical `base` is aligned to `alignment_pages * PageSize`.
     pub fn allocRun(self: *Allocator, count: u32, alignment_pages: u32) AllocError!PageRun {
-        _ = self;
-        _ = count;
-        _ = alignment_pages;
-        return error.Unimplemented;
+        if (count == 0) return error.InvalidCount;
+        if (alignment_pages == 0 or !std.math.isPowerOfTwo(alignment_pages)) {
+            return error.InvalidAlignment;
+        }
+        const free_pages = self.total_pages - self.reserved_pages - self.allocated_pages;
+        if (count > free_pages) return error.OutOfMemory;
+
+        // Compute the lowest physical address >= managed.start aligned to
+        // alignment_pages * PageSize (power of two).
+        const align_bytes: u64 = @as(u64, alignment_pages) * PageSizeU64;
+        const rem: u64 = self.managed.start & (align_bytes - 1);
+        const first_aligned_addr: u64 = if (rem == 0)
+            self.managed.start
+        else
+            std.math.add(u64, self.managed.start, align_bytes - rem) catch return error.OutOfMemory;
+        if (first_aligned_addr >= self.managed.end) return error.OutOfMemory;
+
+        const first_idx: u64 = (first_aligned_addr - self.managed.start) / PageSizeU64;
+        const max_start_idx: u64 = @as(u64, self.total_pages - count);
+        const align_mask: u64 = @as(u64, alignment_pages) - 1;
+
+        var candidate: u64 = first_idx;
+        while (candidate <= max_start_idx) {
+            const start_idx: u32 = @intCast(candidate);
+            var blocked_offset: ?u32 = null;
+
+            var k: u32 = 0;
+            while (k < count) : (k += 1) {
+                const idx = start_idx + k;
+                if (isBitSet(self.reserved_bitmap, idx) or isBitSet(self.alloc_bitmap, idx)) {
+                    blocked_offset = k;
+                    break;
+                }
+            }
+
+            if (blocked_offset) |k_bad| {
+                // Skip past the blocked page to the next aligned candidate.
+                const step: u64 = (@as(u64, k_bad) + 1 + align_mask) & ~align_mask;
+                candidate += step;
+            } else {
+                k = 0;
+                while (k < count) : (k += 1) {
+                    setBit(self.alloc_bitmap, start_idx + k);
+                }
+                self.allocated_pages += count;
+                return .{
+                    .base = self.managed.start + candidate * PageSizeU64,
+                    .count = count,
+                };
+            }
+        }
+
+        return error.OutOfMemory;
     }
 
     /// Atomically validate and free a contiguous run of previously allocated
     /// pages. On any error, allocator state and `stats()` remain unchanged.
     pub fn freeRun(self: *Allocator, run: PageRun) FreeError!void {
-        _ = self;
-        _ = run;
-        return error.Unimplemented;
+        if (run.count == 0) return error.InvalidRun;
+        if (run.base % PageSizeU64 != 0) return error.UnalignedAddress;
+        if (run.base < self.managed.start or run.base >= self.managed.end) {
+            return error.OutOfRange;
+        }
+
+        const byte_len = std.math.mul(u64, @as(u64, run.count), PageSizeU64) catch return error.OutOfRange;
+        const end_addr = std.math.add(u64, run.base, byte_len) catch return error.OutOfRange;
+        if (end_addr > self.managed.end) return error.OutOfRange;
+
+        const start_idx: u32 = @intCast((run.base - self.managed.start) / PageSizeU64);
+
+        // Pass 1 & 2: validate the entire run before mutating anything (atomic).
+        var k: u32 = 0;
+        while (k < run.count) : (k += 1) {
+            if (isBitSet(self.reserved_bitmap, start_idx + k)) return error.ReservedPage;
+        }
+        k = 0;
+        while (k < run.count) : (k += 1) {
+            if (!isBitSet(self.alloc_bitmap, start_idx + k)) return error.NotAllocated;
+        }
+
+        // Pass 3: commit free.
+        k = 0;
+        while (k < run.count) : (k += 1) {
+            clearBit(self.alloc_bitmap, start_idx + k);
+        }
+        self.allocated_pages -= run.count;
     }
 
     /// Return current page accounting counters.
     pub fn stats(self: *const Allocator) Stats {
-        _ = self;
         return .{
-            .total_pages = 0,
-            .free_pages = 0,
-            .reserved_pages = 0,
-            .allocated_pages = 0,
+            .total_pages = self.total_pages,
+            .free_pages = self.total_pages - self.reserved_pages - self.allocated_pages,
+            .reserved_pages = self.reserved_pages,
+            .allocated_pages = self.allocated_pages,
         };
     }
 };
