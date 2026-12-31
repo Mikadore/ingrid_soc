@@ -20,7 +20,7 @@ from sim.test.uart_contract import (
     ASSUMPTIONS,  # noqa: F401 -- kept visible for the reader
     CONTRACT,
     UART_RTL_AVAILABLE,
-    bit_period_ns,
+    bit_period_ps,
     drive_rx_byte,
     sample_tx_byte,
 )
@@ -34,8 +34,8 @@ IRQ_CLEAR = CONTRACT["registers"]["IRQ_CLEAR"]
 SB = CONTRACT["status_bits"]
 IB = CONTRACT["irq_bits"]
 DIVISOR = CONTRACT["divisor"]
-CLK_NS = CONTRACT["clock_period_ns"]
-BIT_NS = bit_period_ns()
+CLK_PS = CONTRACT["clock_period_ps"]
+BIT_PS = bit_period_ps()
 
 
 async def _bench(dut, divisor: int = DIVISOR):
@@ -49,7 +49,7 @@ async def _bench(dut, divisor: int = DIVISOR):
         rst=CONTRACT["reset"],
         data_width=CONTRACT["data_width"],
     )
-    await m.start(CLK_NS)
+    await m.start(period_ps=CLK_PS)
     await m.assert_reset()
     return m
 
@@ -153,7 +153,7 @@ async def transmit_framing_and_idle_status(dut):
     await sample_tx_byte(dut, tx, 0xA5, DIVISOR)
 
     # After the frame the serializer and FIFO are both empty.
-    await Timer(0.6 * BIT_NS, unit="ns")
+    await Timer((6 * BIT_PS) // 10, unit="ps")
     status = await lane0_read(m, STATUS)
     assert status & SB["TX_IDLE"] and status & SB["TX_SPACE"]
     assert status & (SB["RX_OVERRUN"] | SB["FRAME_ERROR"]) == 0
@@ -161,7 +161,7 @@ async def transmit_framing_and_idle_status(dut):
     # A second byte with both polarities reversed verifies bit order again.
     await lane0_write(m, DATA, 0x5A)
     await sample_tx_byte(dut, tx, 0x5A, DIVISOR)
-    await Timer(0.6 * BIT_NS, unit="ns")
+    await Timer((6 * BIT_PS) // 10, unit="ps")
     assert await lane0_read(m, STATUS) & SB["TX_IDLE"]
 
 
@@ -213,7 +213,7 @@ async def tx_fifo_ordering_backpressure_and_reset(dut):
             break
     else:
         raise AssertionError("TX start bit never observed before reset")
-    await Timer(2 * BIT_NS, unit="ns")
+    await Timer(2 * BIT_PS, unit="ps")
     assert int(tx.value) == CONTRACT["start_bit"]
     await m.assert_reset()
     assert int(tx.value) == CONTRACT["idle_tx"], "TX must return idle on reset"
@@ -300,14 +300,14 @@ async def interrupt_enable_pending_and_clear(dut):
     assert await lane0_read(m, IRQ_PENDING) == IB["RX_READY"]
     assert int(irq.value) == 1
     await lane0_write(m, IRQ_ENABLE, 0)
-    await Timer(CLK_NS, unit="ns")
+    await Timer(CLK_PS, unit="ps")
     assert int(irq.value) == 0, "mask must deassert IRQ"
     assert await lane0_read(m, IRQ_PENDING) == IB["RX_READY"]
     await lane0_write(m, IRQ_ENABLE, IB["RX_READY"])
-    await Timer(CLK_NS, unit="ns")
+    await Timer(CLK_PS, unit="ps")
     assert int(irq.value) == 1
     assert await lane0_read(m, DATA) == 0x7E
-    await Timer(CLK_NS, unit="ns")
+    await Timer(CLK_PS, unit="ps")
     assert int(irq.value) == 0
     assert await lane0_read(m, IRQ_PENDING) == 0
 
@@ -323,7 +323,7 @@ async def interrupt_enable_pending_and_clear(dut):
     assert await lane0_read(m, IRQ_PENDING) & IB["RX_OVERRUN"]
     assert int(irq.value) == 1
     await lane0_write(m, IRQ_CLEAR, IB["RX_OVERRUN"])
-    await Timer(CLK_NS, unit="ns")
+    await Timer(CLK_PS, unit="ps")
     assert int(irq.value) == 0, "cleared overrun must deassert masked IRQ"
     assert await lane0_read(m, IRQ_PENDING) == IB["RX_READY"]
     for _ in range(8):
@@ -343,7 +343,7 @@ async def interrupt_enable_pending_and_clear(dut):
     await lane0_write(m, IRQ_CLEAR, IB["RX_OVERRUN"])
     assert await lane0_read(m, IRQ_PENDING) == IB["FRAME_ERROR"]
     await lane0_write(m, IRQ_CLEAR, IB["FRAME_ERROR"])
-    await Timer(CLK_NS, unit="ns")
+    await Timer(CLK_PS, unit="ps")
     assert int(irq.value) == 0
     assert await lane0_read(m, IRQ_PENDING) == 0
     assert not (await lane0_read(m, STATUS) & SB["FRAME_ERROR"])

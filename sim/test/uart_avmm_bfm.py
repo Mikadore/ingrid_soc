@@ -74,19 +74,36 @@ class AvmmMaster:
         self.data_width = data_width
         self.all_lanes = (1 << (data_width // 8)) - 1
 
-    async def start(self, period_ns: int = 25) -> None:
+    async def start(
+        self,
+        period_ns: int | float = 25,
+        *,
+        period_ps: int | None = None,
+    ) -> None:
         """Start the clock and drive the command bundle to its idle state.
 
-        The default period is 25 ns (40 MHz), the single fabric clock used by
-        the current timer work.
+        Accepts either an exact integer ``period_ps`` (preferred for non-integer
+        nanosecond periods such as 65 MHz / 15385 ps) or ``period_ns``.
         """
-        # A 25 ns (40 MHz) period is not evenly divisible at Questa's 1 ns
-        # time precision, so give an explicit 13 ns high phase (12 ns low).
-        # Both simulators then see the same 40 MHz average clock.
-        high = period_ns // 2 if period_ns % 2 == 0 else period_ns // 2 + 1
-        cocotb.start_soon(
-            Clock(self.clk, period_ns, unit="ns", period_high=high).start()
-        )
+        if period_ps is not None:
+            high = period_ps // 2 if period_ps % 2 == 0 else period_ps // 2 + 1
+            cocotb.start_soon(
+                Clock(self.clk, period_ps, unit="ps", period_high=high).start()
+            )
+        elif isinstance(period_ns, int):
+            # A 25 ns (40 MHz) period is not evenly divisible at Questa's 1 ns
+            # time precision, so give an explicit 13 ns high phase (12 ns low).
+            # Both simulators then see the same 40 MHz average clock.
+            high = period_ns // 2 if period_ns % 2 == 0 else period_ns // 2 + 1
+            cocotb.start_soon(
+                Clock(self.clk, period_ns, unit="ns", period_high=high).start()
+            )
+        else:
+            ps = round(period_ns * 1000)
+            high = ps // 2 if ps % 2 == 0 else ps // 2 + 1
+            cocotb.start_soon(
+                Clock(self.clk, ps, unit="ps", period_high=high).start()
+            )
         await self._idle()
 
     async def _idle(self) -> None:
