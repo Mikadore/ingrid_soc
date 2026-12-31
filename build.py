@@ -55,6 +55,7 @@ from pybuild.config.platform_map import (
     ClintRegister,
     MboxRegister,
     PlatformMapConfig,
+    PlicRegister,
     ReasonCode,
     Region,
     UartBitfield,
@@ -353,6 +354,12 @@ def project(root: Path) -> ProjectConfig:
             (_P("build/spade.sv"),),
             "ingrid_spade_core",
         ),
+        "ingrid_plic": FileSet(
+            "ingrid_plic",
+            "generated Spade Avalon-MM SiFive PLIC Cocotb top",
+            (_P("build/spade.sv"),),
+            "ingrid_spade_core",
+        ),
         "ingrid_cache_l1_v0": FileSet(
             "ingrid_cache_l1_v0",
             "generated Spade 16 KiB unified L1 cache Cocotb top",
@@ -619,6 +626,25 @@ def project(root: Path) -> ProjectConfig:
         ),
         clint_bitfields=(
             ClintBitfield("MSIP", "PENDING", 0),
+        ),
+        # Standard RISC-V / SiFive PLIC (`sifive,plic-1.0.0` / `riscv,plic0`)
+        # at 0x0C00_0000 (4 MiB NAPOT window, 22-bit local byte address).
+        plic_core_base=0x0C00_0000,
+        plic_core_span=0x0040_0000,
+        plic_num_sources=4,
+        plic_num_contexts=2,
+        plic_max_priority=7,
+        plic_irq_mailbox=1,
+        plic_irq_uart=2,
+        plic_regs=(
+            PlicRegister("PRIORITY_BASE", 0x00_0000, "rw"),
+            PlicRegister("PENDING", 0x00_1000, "ro"),
+            PlicRegister("ENABLE_M", 0x00_2000, "rw"),
+            PlicRegister("ENABLE_S", 0x00_2080, "rw"),
+            PlicRegister("THRESHOLD_M", 0x20_0000, "rw"),
+            PlicRegister("CLAIM_M", 0x20_0004, "rw"),
+            PlicRegister("THRESHOLD_S", 0x20_1000, "rw"),
+            PlicRegister("CLAIM_S", 0x20_1004, "rw"),
         ),
         # Dual-clock DDR/cache control peripheral (core 64-bit view at
         # 0x20300..0x203FF; HPS 32-bit LW page at 0x9000 / 0xFF20_9000).
@@ -960,6 +986,8 @@ def project(root: Path) -> ProjectConfig:
             "ip/ingrid_uart/ingrid_uart_wrapper.sv",
             "ip/ingrid_clint/ingrid_clint_hw.tcl",
             "ip/ingrid_clint/ingrid_clint_wrapper.sv",
+            "ip/ingrid_plic/ingrid_plic_hw.tcl",
+            "ip/ingrid_plic/ingrid_plic_wrapper.sv",
             "ip/ingrid_cache_ctrl/ingrid_cache_ctrl_hw.tcl",
             "ip/ingrid_cache_ctrl/ingrid_cache_ctrl.sv",
         )),
@@ -1038,6 +1066,7 @@ def project(root: Path) -> ProjectConfig:
             ("test_spade_memory", "ingrid_spade_memory_dut"),
             ("test_spade_timer", "ingrid_spade_timer"),
             ("test_spade_clint", "ingrid_clint"),
+            ("test_spade_plic", "ingrid_plic"),
             ("test_spade_sync_fifo", "ingrid_spade_sync_fifo_dut"),
             ("test_uart_avmm", "ingrid_uart"),
             ("test_ingrid_bringup_core", "ingrid_bringup_core_sim"),
@@ -1347,6 +1376,7 @@ def project(root: Path) -> ProjectConfig:
             _P("src/memory_unit.spade"),
             _P("src/mmu.spade"),
             _P("src/multiplier.spade"),
+            _P("src/plic.spade"),
             _P("src/pmp.spade"),
             _P("src/regfile.spade"),
             _P("src/timer.spade"),

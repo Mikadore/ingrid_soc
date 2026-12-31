@@ -1,0 +1,341 @@
+// Standard RISC-V / SiFive PLIC (`sifive,plic-1.0.0` / `riscv,plic0`) in the
+// core clock domain (`core_pll`).
+//
+// Avalon-MM slave: 64-bit data, 8 byte lanes, 22-bit local byte address
+// (4 MiB NAPOT window at 0x0C00_0000..0x0C3F_FFFF), 0-cycle read latency
+// (`s_readdatavalid = read_accepted`), zero wait states when `!rst && !soft_rst`.
+//
+// Both 32-bit halves per 8-byte Avalon word are decoded independently via
+// `s_byteenable` so 32-bit `lw`/`sw` accesses at 4-byte offsets (+0x0 / +0x4)
+// and 64-bit `ld`/`sd` accesses both work cleanly without spurious side effects
+// (e.g., a 32-bit read of THRESHOLD at +0x00 with byteenable=0x0F does NOT
+// trigger CLAIM at +0x04 in the upper lane):
+//   - Low 32-bit half  [31:0]  -> word at (s_address & ~7)     when byteenable[3:0] != 0
+//   - High 32-bit half [63:32] -> word at (s_address & ~7) + 4 when byteenable[7:4] != 0
+//
+// Interrupt sources (N = 4, active-high level-triggered in core_pll):
+//   - Source 0: reserved / hardwired 0
+//   - Source 1 (irq_in[0]): ingrid_mailbox
+//   - Source 2 (irq_in[1]): ingrid_uart
+//   - Source 3 (irq_in[2]): spare
+//   - Source 4 (irq_in[3]): spare
+//
+// Contexts (single hart):
+//   - Context 0 (Hart 0 M-mode) -> irq_m_external
+//   - Context 1 (Hart 0 S-mode) -> irq_s_external
+//
+// Register map (32-bit registers):
+//   0x00_0000          PRIORITY[0]      RO (hardwired 0)
+//   0x00_0004 + 4*(i-1) PRIORITY[i]     R/W [2:0] (i = 1..4; 0 = disabled, 1..7 active)
+//   0x00_1000          PENDING          RO  [4:1] (irq_in[i-1] && !claimed[i-1], bit 0 = 0)
+//   0x00_2000          ENABLE[0] (M)    R/W [4:1] (bit 0 = 0)
+//   0x00_2080          ENABLE[1] (S)    R/W [4:1] (bit 0 = 0)
+//   0x20_0000          THRESHOLD[0] (M) R/W [2:0]
+//   0x20_0004          CLAIM/COMPLETE[0] R = claim lowest-ID max-prio > thresh; W = complete
+//   0x20_1000          THRESHOLD[1] (S) R/W [2:0]
+//   0x20_1004          CLAIM/COMPLETE[1] R = claim lowest-ID max-prio > thresh; W = complete
+//
+// Unimplemented offsets read 0 and ignore writes without stalling.
+// `soft_rst` synchronously clears all priorities, enables, thresholds, and
+// `claimed` flops while gating commands and deasserting both IRQ outputs.
+
+use ingrid_spade::avalon_mm::{
+    AvalonMasterMM, AvalonSlaveMM, read_accepted, write_accepted, require_avalon_width,
+};
+
+fn mask_u32_by_be(val: uint<32>, be: uint<4>) -> uint<32> {
+    let m: uint<32> =
+        (if (be & 0x1u4) != 0u4 { 0x000000FFu32 } else { 0u32 })
+        | (if (be & 0x2u4) != 0u4 { 0x0000FF00u32 } else { 0u32 })
+        | (if (be & 0x4u4) != 0u4 { 0x00FF0000u32 } else { 0u32 })
+        | (if (be & 0x8u4) != 0u4 { 0xFF000000u32 } else { 0u32 });
+    val & m
+}
+
+fn source_bit_from_u3(id: uint<3>) -> uint<4> {
+    match id {
+        1u3 => 0b0001u4,
+        2u3 => 0b0010u4,
+        3u3 => 0b0100u4,
+        4u3 => 0b1000u4,
+        _ => 0b0000u4,
+    }
+}
+
+fn source_bit_from_u32(id: uint<32>) -> uint<4> {
+    match id {
+        1u32 => 0b0001u4,
+        2u32 => 0b0010u4,
+        3u32 => 0b0100u4,
+        4u32 => 0b1000u4,
+        _ => 0b0000u4,
+    }
+}
+
+// Balanced 2-level priority arbiter for 4 interrupt sources (IDs 1..4).
+// Selects the eligible source (pending && enabled && prio > thresh) with the
+// highest priority, breaking ties in favor of the lowest source ID.
+// Returns 0 when no source is eligible.
+fn select_best_irq(
+    p1: uint<3>,
+    p2: uint<3>,
+    p3: uint<3>,
+    p4: uint<3>,
+    pend: uint<4>,
+    en: uint<4>,
+    thresh: uint<3>,
+) -> uint<3> {
+    let e1 = ((pend & 0b0001u4) != 0u4) && ((en & 0b0001u4) != 0u4) && (p1 > thresh);
+    let e2 = ((pend & 0b0010u4) != 0u4) && ((en & 0b0010u4) != 0u4) && (p2 > thresh);
+    let e3 = ((pend & 0b0100u4) != 0u4) && ((en & 0b0100u4) != 0u4) && (p3 > thresh);
+    let e4 = ((pend & 0b1000u4) != 0u4) && ((en & 0b1000u4) != 0u4) && (p4 > thresh);
+
+    let (id12, pr12) = if e1 && (!e2 || p1 >= p2) {
+        (1u3, p1)
+    } else if e2 {
+        (2u3, p2)
+    } else {
+        (0u3, 0u3)
+    };
+
+    let (id34, pr34) = if e3 && (!e4 || p3 >= p4) {
+        (3u3, p3)
+    } else if e4 {
+        (4u3, p4)
+    } else {
+        (0u3, 0u3)
+    };
+
+    if id12 != 0u3 && (id34 == 0u3 || pr12 >= pr34) {
+        id12
+    } else {
+        id34
+    }
+}
+
+#[no_mangle(all)]
+entity ingrid_plic(
+    clk: clock,
+    rst: bool,
+    soft_rst: bool,
+    // Avalon-MM slave: 22-bit local byte address (4 MiB span), 64-bit data, 8 byte lanes.
+    s_address: uint<22>,
+    s_read: bool,
+    s_write: bool,
+    s_writedata: uint<64>,
+    s_byteenable: uint<8>,
+    s_waitrequest: inv bool,
+    s_readdata: inv uint<64>,
+    s_readdatavalid: inv bool,
+    // Active-high level-triggered interrupt sources in core_pll (bit i = Source i+1).
+    irq_in: uint<4>,
+    // Context 0 (Hart 0 M-mode) and Context 1 (Hart 0 S-mode) external interrupts.
+    irq_m_external: inv bool,
+    irq_s_external: inv bool,
+) {
+    require_avalon_width::<64, 8>();
+    // Local reversed bundle keeps the exported no_mangle(all) port names flat.
+    let bus: AvalonSlaveMM<64, 22> = inv AvalonMasterMM::<64, 22> {
+        address: s_address,
+        read: s_read,
+        write: s_write,
+        writedata: s_writedata,
+        byteenable: s_byteenable,
+        waitrequest: s_waitrequest,
+        readdata: s_readdata,
+        readdatavalid: s_readdatavalid,
+    };
+
+    // 8-byte aligned base address inside the 4 MiB PLIC window.
+    let word_addr: uint<22> = bus.address & 0x3FFFF8u22;
+
+    // Decode 32-bit halves independently via byte enables.
+    let lo_en: bool = (bus.byteenable & 0x0Fu8) != 0u8;
+    let hi_en: bool = (bus.byteenable & 0xF0u8) != 0u8;
+    let lo_b0: bool = (bus.byteenable & 0x01u8) != 0u8;
+    let hi_b0: bool = (bus.byteenable & 0x10u8) != 0u8;
+    let lo_wdata: uint<32> = trunc(bus.writedata);
+    let hi_wdata: uint<32> = trunc(bus.writedata >> 32u64);
+    let hi_be: uint<4> = trunc(bus.byteenable >> 4u8);
+
+    // Implemented 8-byte word addresses.
+    let is_prio_0_1 = word_addr == 0x000000u22;  // lo: prio[0]=0,   hi: prio[1]
+    let is_prio_2_3 = word_addr == 0x000008u22;  // lo: prio[2],     hi: prio[3]
+    let is_prio_4_5 = word_addr == 0x000010u22;  // lo: prio[4],     hi: unimpl
+    let is_pending  = word_addr == 0x001000u22;  // lo: pending[4:1], hi: unimpl
+    let is_enable_m = word_addr == 0x002000u22;  // lo: enable_m[4:1], hi: unimpl
+    let is_enable_s = word_addr == 0x002080u22;  // lo: enable_s[4:1], hi: unimpl
+    let is_ctx_m    = word_addr == 0x200000u22;  // lo: thresh_m,    hi: claim/complete_m
+    let is_ctx_s    = word_addr == 0x201000u22;  // lo: thresh_s,    hi: claim/complete_s
+
+    // Stall only during reset or warm soft_rst; zero wait states otherwise.
+    let eff_rst = rst || soft_rst;
+    let waitrequest_value = eff_rst;
+    let write_valid = write_accepted(bus.write, waitrequest_value, eff_rst);
+    let read_valid = read_accepted(bus.read, waitrequest_value, eff_rst);
+
+    // --- Priority registers (3-bit per source 1..4, reset 0) -----------
+    reg(clk) prio1: uint<3> reset(rst: 0u3) =
+        if soft_rst {
+            0u3
+        } else if write_valid && is_prio_0_1 && hi_b0 {
+            trunc(hi_wdata)
+        } else {
+            prio1
+        };
+
+    reg(clk) prio2: uint<3> reset(rst: 0u3) =
+        if soft_rst {
+            0u3
+        } else if write_valid && is_prio_2_3 && lo_b0 {
+            trunc(lo_wdata)
+        } else {
+            prio2
+        };
+
+    reg(clk) prio3: uint<3> reset(rst: 0u3) =
+        if soft_rst {
+            0u3
+        } else if write_valid && is_prio_2_3 && hi_b0 {
+            trunc(hi_wdata)
+        } else {
+            prio3
+        };
+
+    reg(clk) prio4: uint<3> reset(rst: 0u3) =
+        if soft_rst {
+            0u3
+        } else if write_valid && is_prio_4_5 && lo_b0 {
+            trunc(lo_wdata)
+        } else {
+            prio4
+        };
+
+    // --- Per-context enable bits (sources 1..4 stored in [3:0], bit 0 hardwired 0) ---
+    reg(clk) enable_m: uint<4> reset(rst: 0u4) =
+        if soft_rst {
+            0u4
+        } else if write_valid && is_enable_m && lo_b0 {
+            trunc(lo_wdata >> 1u32)
+        } else {
+            enable_m
+        };
+
+    reg(clk) enable_s: uint<4> reset(rst: 0u4) =
+        if soft_rst {
+            0u4
+        } else if write_valid && is_enable_s && lo_b0 {
+            trunc(lo_wdata >> 1u32)
+        } else {
+            enable_s
+        };
+
+    // --- Per-context priority thresholds (3-bit, reset 0) --------------
+    reg(clk) thresh_m: uint<3> reset(rst: 0u3) =
+        if soft_rst {
+            0u3
+        } else if write_valid && is_ctx_m && lo_b0 {
+            trunc(lo_wdata)
+        } else {
+            thresh_m
+        };
+
+    reg(clk) thresh_s: uint<3> reset(rst: 0u3) =
+        if soft_rst {
+            0u3
+        } else if write_valid && is_ctx_s && lo_b0 {
+            trunc(lo_wdata)
+        } else {
+            thresh_s
+        };
+
+    // --- Level-triggered gateway claimed state & arbitration -----------
+    decl claimed_next;
+    reg(clk) claimed: uint<4> reset(rst: 0u4) = claimed_next;
+
+    let pending: uint<4> = irq_in & (claimed ^ 0xFu4);
+
+    let best_id_m: uint<3> = select_best_irq(
+        prio1, prio2, prio3, prio4, pending, enable_m, thresh_m,
+    );
+    let best_id_s: uint<3> = select_best_irq(
+        prio1, prio2, prio3, prio4, pending, enable_s, thresh_s,
+    );
+
+    // Claim side effect: only fires on an accepted read with upper lane (+0x04) enabled.
+    let claim_set_m: uint<4> = if read_valid && is_ctx_m && hi_en {
+        source_bit_from_u3(best_id_m)
+    } else {
+        0u4
+    };
+    let claim_set_s: uint<4> = if read_valid && is_ctx_s && hi_en {
+        source_bit_from_u3(best_id_s)
+    } else {
+        0u4
+    };
+    let claim_set: uint<4> = claim_set_m | claim_set_s;
+
+    // Complete side effect: clears claimed[id] iff 1 <= id <= 4 and enabled in that context.
+    let comp_id: uint<32> = mask_u32_by_be(hi_wdata, hi_be);
+    let comp_bit: uint<4> = source_bit_from_u32(comp_id);
+    let complete_clr_m: uint<4> = if write_valid && is_ctx_m && hi_b0 {
+        comp_bit & enable_m
+    } else {
+        0u4
+    };
+    let complete_clr_s: uint<4> = if write_valid && is_ctx_s && hi_b0 {
+        comp_bit & enable_s
+    } else {
+        0u4
+    };
+    let complete_clr: uint<4> = complete_clr_m | complete_clr_s;
+
+    let claimed_next: uint<4> = if soft_rst {
+        0u4
+    } else {
+        (claimed | claim_set) & (complete_clr ^ 0xFu4)
+    };
+
+    // --- Read mux (0-cycle combinational latency, per-32-bit-lane) -----
+    let lo_word: uint<32> = if is_prio_0_1 {
+        0u32
+    } else if is_prio_2_3 {
+        zext(prio2)
+    } else if is_prio_4_5 {
+        zext(prio4)
+    } else if is_pending {
+        zext(pending) << 1u32
+    } else if is_enable_m {
+        zext(enable_m) << 1u32
+    } else if is_enable_s {
+        zext(enable_s) << 1u32
+    } else if is_ctx_m {
+        zext(thresh_m)
+    } else if is_ctx_s {
+        zext(thresh_s)
+    } else {
+        0u32
+    };
+
+    let hi_word: uint<32> = if is_prio_0_1 {
+        zext(prio1)
+    } else if is_prio_2_3 {
+        zext(prio3)
+    } else if is_ctx_m {
+        zext(best_id_m)
+    } else if is_ctx_s {
+        zext(best_id_s)
+    } else {
+        0u32
+    };
+
+    let lo_rdata: uint<32> = if lo_en { lo_word } else { 0u32 };
+    let hi_rdata: uint<32> = if hi_en { hi_word } else { 0u32 };
+    let read_value: uint<64> = concat(hi_rdata, lo_rdata);
+
+    set bus.waitrequest = waitrequest_value;
+    set bus.readdatavalid = read_valid;
+    set bus.readdata = if read_valid { read_value } else { 0u64 };
+    set irq_m_external = (best_id_m != 0u3) && !eff_rst;
+    set irq_s_external = (best_id_s != 0u3) && !eff_rst;
+}

@@ -36,6 +36,7 @@ mod divider;
 mod memory_unit;
 mod mmu;
 mod multiplier;
+mod plic;
 mod pmp;
 mod regfile;
 mod timer;
