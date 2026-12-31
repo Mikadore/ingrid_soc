@@ -52,6 +52,127 @@ proprietary Quartus simulation IP.
   lockfile providing `{fmt}` (`fmt/12.2.1`) via `CMakeDeps`, `CMakeToolchain`,
   and `cmake_layout`.
 
+## Architecture UML & Socket IPC Sequence
+
+### C++20 `ingrid_fabric_sim` ↔ Rust `SimBackend` Class Diagram
+
+```mermaid
+classDiagram
+    class SimBackend {
+        <<Rust ingrid-hps>>
+        -client SimClient
+        -clock_cfg SimClockConfig
+        +connect(socket_path) SimBackend
+        +open_bram() Mmio
+        +open_ddr() Ddr
+        +open_mailbox() Mailbox
+        +open_cache_ctrl() CacheCtrl
+        +open_bringup() BringupControl
+        +open_uio_irq(name) SimIrqWaiter
+    }
+
+    class SimClient {
+        <<AF_UNIX SOCK_STREAM>>
+        +ping() SimPingInfo
+        +read(space, off, width) u32
+        +write(space, off, width, val) void
+        +step_ns(ns) u64
+        +irq_set_enable(en) void
+        +irq_wait(timeout_ns) u32
+        +uart_take_tx() Vec~u8~
+        +uart_push_rx(bytes) void
+    }
+
+    class SimProtocol {
+        <<ISIM v1 LE wire framing>>
+        +RequestHeader req_32B
+        +ResponseHeader rsp_24B
+        +Opcode op_1_to_20
+        +Space BRAM_MBOX_BRINGUP_DDR_CACHE
+        +Status OK_INVALID_OOB_TIMEOUT_NA
+    }
+
+    class FabricSimulator {
+        <<C++20 ingrid_fabric_sim.cpp>>
+        -opts SimOptions
+        -ddr DdrMemoryModel
+        -dut Vingrid_fabric_sim_top
+        -irq_available bool
+        -irq_enabled bool
+        -irq_count u32
+        -uart_tx_buf Vec~u8~
+        -uart_rx_buf Deque~u8~
+        +serve_socket(path) void
+        +handle_request(req) Response
+        +step_ns(ns) void
+        +bus_read(space, off, width) u32
+        +bus_write(space, off, width, val) void
+    }
+
+    class DdrMemoryModel {
+        <<C++20 64 MiB SDRAM model>>
+        -wait_cycles u32
+        -read_latency u32
+        -pending PendingRead
+        -stats Stats
+        +read_bytes(off, out) void
+        +write_bytes(off, data) void
+        +tick_avm_ddr(dut) void
+    }
+
+    class Vingrid_fabric_sim_top {
+        <<Verilated RTL>>
+        +core_wrapper ingrid_spade_core_wrapper
+        +l1_cache ingrid_cache_l1_v0
+        +bringup ingrid_bringup
+        +mailbox ingrid_mailbox
+        +cache_ctrl ingrid_cache_ctrl
+        +periph uart_clint_plic
+        +bram dual_port_32KiB
+    }
+
+    SimBackend --> SimClient
+    SimClient ..> SimProtocol : encodes/decodes
+    FabricSimulator ..> SimProtocol : encodes/decodes
+    FabricSimulator --> DdrMemoryModel
+    FabricSimulator --> Vingrid_fabric_sim_top
+    DdrMemoryModel <--> Vingrid_fabric_sim_top : avm_ddr 256-bit WORDS
+```
+
+### Socket IPC, Dual-Clock Stepping, Level-IRQ & UART Flow
+
+```mermaid
+sequenceDiagram
+    participant RS as Rust SimBackend / SimClient
+    participant SIM as C++20 FabricSimulator
+    participant DDR as DdrMemoryModel (64 MiB)
+    participant RTL as Verilated ingrid_fabric_sim_top
+
+    RS->>SIM: OP_LOAD_DDR (offset, bytes)
+    SIM->>DDR: Write 64 MiB backing buffer directly
+    SIM-->>RS: STATUS_OK
+
+    RS->>SIM: OP_WRITE (Space::BRINGUP / MBOX, offset, val)
+    SIM->>RTL: Drive Avalon-MM s1 signals, tick clk_hps (50 MHz) + clk_core
+    SIM-->>RS: STATUS_OK
+
+    RS->>SIM: OP_IRQ_SET_ENABLE (1) + OP_IRQ_WAIT (deadline_ns)
+    loop Until mailbox_hps_irq == 1 or timeout
+        SIM->>RTL: Advance dual-clock scheduler (clk_hps 20 ns, clk_core phase-offset)
+        RTL->>DDR: 256-bit avm_ddr read/write beats (configurable wait & latency)
+        RTL-->>SIM: Serial uart_tx bit sampling -> uart_tx_buf
+    end
+    Note over SIM: Active-high mailbox_hps_irq -> irq_count++, mask irq_enabled (IRQ_DISABLE_UNLAZY)
+    SIM-->>RS: STATUS_OK (irq_count)
+
+    RS->>SIM: OP_WRITE (MBOX HPS_NOTIFY W1C) + OP_READ (readback)
+    SIM->>RTL: Clear hps_pending on clk_hps
+    SIM-->>RS: STATUS_OK
+
+    RS->>SIM: OP_UART_TAKE_TX / OP_UART_PUSH_RX
+    SIM-->>RS: Drained TX bytes / enqueued RX bytes
+```
+
 ## Build, Lint, and Test
 
 All Conan 2 dependency resolution, CMake configuration, Verilator code
