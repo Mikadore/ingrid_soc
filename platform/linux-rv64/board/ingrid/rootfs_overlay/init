@@ -1,0 +1,31 @@
+#!/bin/sh
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+
+mount -t proc proc /proc 2>/dev/null || true
+mount -t sysfs sysfs /sys 2>/dev/null || true
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+mkdir -p /dev/pts /tmp /run
+mount -t tmpfs tmpfs /tmp 2>/dev/null || true
+mount -t tmpfs tmpfs /run 2>/dev/null || true
+mount -t devpts devpts /dev/pts 2>/dev/null || true
+
+hostname ingrid-rv64 2>/dev/null || true
+
+echo ""
+echo "=== Ingrid RV64IMAC Linux (Buildroot + Linux 6.12 LTS) ==="
+echo "Console: /dev/hvc0 (OpenSBI v1.6 DBCN/legacy over fabric UART)"
+echo ""
+
+while true; do
+    if [ -c /dev/hvc0 ]; then
+        if command -v cttyhack >/dev/null 2>&1; then
+            setsid cttyhack /bin/sh -l </dev/hvc0 >/dev/hvc0 2>&1
+        else
+            setsid -c /bin/sh -l </dev/hvc0 >/dev/hvc0 2>&1 || /bin/sh -l </dev/hvc0 >/dev/hvc0 2>&1
+        fi
+    else
+        /bin/sh -l
+    fi
+    echo "Shell exited; respawning..."
+    sleep 1
+done

@@ -480,6 +480,48 @@ class OpenSbiConfig:
 
 
 @dataclass(frozen=True)
+class LinuxRv64Config:
+    """Pinned Buildroot LTS + Linux 6.12 LTS soft-float RV64IMAC build schema."""
+
+    source_name: str
+    external_dir: PurePosixPath
+    defconfig: str
+    build_script: PurePosixPath
+    dts_script: PurePosixPath
+    audit_script: PurePosixPath
+    inputs: tuple[PurePosixPath, ...]
+    build_dir: PurePosixPath
+    dl_dir: PurePosixPath
+    jump_addr: int
+    ddr_end: int
+    max_image_bytes: int = 16 * 1024 * 1024
+
+    @property
+    def dts(self) -> PurePosixPath:
+        return self.build_dir / "ingrid-linux.dts"
+
+    @property
+    def dtb(self) -> PurePosixPath:
+        return self.build_dir / "ingrid-linux.dtb"
+
+    @property
+    def image(self) -> PurePosixPath:
+        return self.build_dir / "Image"
+
+    @property
+    def vmlinux(self) -> PurePosixPath:
+        return self.build_dir / "vmlinux"
+
+    @property
+    def busybox(self) -> PurePosixPath:
+        return self.build_dir / "busybox"
+
+    @property
+    def audit(self) -> PurePosixPath:
+        return self.build_dir / "linux-rv64.audit.txt"
+
+
+@dataclass(frozen=True)
 class HpsToolConfig:
     """Rust HPS workspace library/CLI and its cross-build outputs."""
 
@@ -657,6 +699,8 @@ class ProjectConfig:
     ddr_proof: ZigImageConfig | None = None
     #: Optional pinned OpenSBI M-mode firmware + Ingrid DTB build flow.
     opensbi: OpenSbiConfig | None = None
+    #: Optional Buildroot LTS + Linux 6.12 LTS soft-float RV64IMAC soft-core build flow.
+    linux_rv64: LinuxRv64Config | None = None
     #: build-system policy records (pybuild.config.decisions); build.py
     #: passes them explicitly so the description dependency is visible.
     decisions: tuple[Decision, ...] = ALL_DECISIONS

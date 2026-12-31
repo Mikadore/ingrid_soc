@@ -54,6 +54,7 @@ pages = [
     "getting-started/build-system.md",
     "getting-started/ddr-acceptance-runbook.md",
     "getting-started/opensbi-board-runbook.md",
+    "getting-started/linux-rv64-bringup.md",
 ]
 
 [[sections]]
@@ -169,4 +170,5 @@ pages = [
     "history/bringup-log/31-hps-uio-irq-and-warm-restart-bringup.md",
     "history/bringup-log/32-ddr3-smode-rv64imacsu-bringup.md",
     "history/bringup-log/37-sv39-plic-opensbi-board-bringup.md",
+    "history/bringup-log/38-buildroot-linux-rv64-board-bringup.md",
 ]

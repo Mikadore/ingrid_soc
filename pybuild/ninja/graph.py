@@ -71,6 +71,7 @@ ALIAS_DDR_PROOF = "ddr-proof"
 ALIAS_INGRID_KERNEL = "ingrid-kernel"
 ALIAS_DTB = "dtb"
 ALIAS_OPENSBI = "opensbi"
+ALIAS_LINUX_RV64 = "linux-rv64"
 ALIAS_HPS = "hps"
 ALIAS_HPS_SIM = "hps-sim"
 ALIAS_TEST_HPS = "test-hps-rust"
@@ -802,6 +803,176 @@ def _firmware(
                     in_group_alias=False,
                     outputs=osbi_outputs,
                     ninja_target=ALIAS_OPENSBI,
+                )
+            )
+
+    if project.linux_rv64 is not None:
+        lcfg = project.linux_rv64
+        l_outputs = (
+            str(lcfg.dts),
+            str(lcfg.dtb),
+            str(lcfg.image),
+            str(lcfg.vmlinux),
+            str(lcfg.busybox),
+            str(lcfg.audit),
+        )
+        br_src = project.source(lcfg.source_name)
+        host_dtc = inv.resolve_host(ToolId.DTC)
+        container = inv.resolve(ToolId.CONTAINER_IMAGE)
+        l_blockers: list[Blocker] = []
+        if not host_dtc.found and not container.found:
+            b = _missing_tool_blocker(
+                inv,
+                ToolId.DTC,
+                "required to compile build/linux-rv64/ingrid-linux.dts -> ingrid-linux.dtb",
+            )
+            if b is not None:
+                l_blockers.append(b)
+        if not (project.root / str(br_src.dest)).is_dir():
+            l_blockers.append(
+                Blocker(
+                    kind=BlockerKind.SOURCE_NOT_FETCHED,
+                    message=(
+                        f"pinned Buildroot source ({br_src.ref}, {br_src.repo}) "
+                        f"is not fetched to {br_src.dest}"
+                    ),
+                    remedy="Run: uv run ingrid sources fetch --source buildroot",
+                )
+            )
+
+        if l_blockers:
+            results.append(
+                TargetResult(
+                    name=ALIAS_LINUX_RV64,
+                    group=TargetId.FIRMWARE,
+                    description=(
+                        "Buildroot LTS + Linux 6.12 LTS soft-float RV64IMAC "
+                        "(Image + embedded BusyBox initramfs + c44bfc2 DTB + audit)"
+                    ),
+                    ready=False,
+                    in_group_alias=False,
+                    outputs=l_outputs,
+                    blockers=tuple(l_blockers),
+                )
+            )
+        else:
+            edges.append(
+                NinjaEdge(
+                    rule="LINUX_RV64_DTS",
+                    outputs=(lcfg.dts,),
+                    inputs=(lcfg.dts_script, _P("build.py"), _P("pybuild/config/platform_map.py")),
+                    command=shjoin([
+                        py,
+                        str(lcfg.dts_script),
+                        "--root",
+                        ".",
+                        "--out",
+                        str(lcfg.dts),
+                    ]),
+                    description=f"render c44bfc2-compatible Linux DTS -> {lcfg.dts}",
+                )
+            )
+            if host_dtc.found:
+                edges.append(
+                    NinjaEdge(
+                        rule="DTC_COMPILE",
+                        outputs=(lcfg.dtb,),
+                        inputs=(lcfg.dts,),
+                        command=shjoin([
+                            *host_dtc.argv(),
+                            "-I", "dts",
+                            "-O", "dtb",
+                            "-o", str(lcfg.dtb),
+                            str(lcfg.dts),
+                        ]),
+                        description=f"dtc compile {lcfg.dts} -> {lcfg.dtb}",
+                    )
+                )
+            else:
+                edges.append(
+                    NinjaEdge(
+                        rule="DTC_COMPILE",
+                        outputs=(lcfg.dtb,),
+                        inputs=(lcfg.dts,),
+                        implicit=(project.image.container_stamp,),
+                        command=_container_run(
+                            project,
+                            inv,
+                            [
+                                "dtc",
+                                "-I", "dts",
+                                "-O", "dtb",
+                                "-o", f"/work/{lcfg.dtb}",
+                                f"/work/{lcfg.dts}",
+                            ],
+                        ),
+                        description=f"dtc compile (container) {lcfg.dts} -> {lcfg.dtb}",
+                    )
+                )
+
+            edges.append(
+                NinjaEdge(
+                    rule="LINUX_RV64_BUILD",
+                    outputs=(lcfg.image, lcfg.vmlinux, lcfg.busybox),
+                    inputs=(_source_stamp_path(br_src), lcfg.build_script, *lcfg.inputs),
+                    pool=POOL_KBUILD,
+                    command=shjoin([
+                        py,
+                        str(lcfg.build_script),
+                        "--buildroot-src", str(br_src.dest),
+                        "--external-dir", str(lcfg.external_dir),
+                        "--build-dir", str(lcfg.build_dir),
+                        "--dl-dir", str(lcfg.dl_dir),
+                        "--defconfig", lcfg.defconfig,
+                        "--out-image", str(lcfg.image),
+                        "--out-vmlinux", str(lcfg.vmlinux),
+                        "--out-busybox", str(lcfg.busybox),
+                    ]),
+                    description=(
+                        f"build Buildroot RV64IMAC Linux 6.12 + BusyBox initramfs -> {lcfg.image}"
+                    ),
+                )
+            )
+
+            audit_tmp = str(lcfg.audit) + ".tmp"
+            audit_cmd = shjoin([
+                py,
+                str(lcfg.audit_script),
+                "--image", str(lcfg.image),
+                "--vmlinux", str(lcfg.vmlinux),
+                "--busybox", str(lcfg.busybox),
+                "--dtb", str(lcfg.dtb),
+                "--max-image-bytes", str(lcfg.max_image_bytes),
+                "--jump-addr", hex(lcfg.jump_addr),
+                "--ddr-end", hex(lcfg.ddr_end),
+            ])
+            edges.append(
+                NinjaEdge(
+                    rule="LINUX_RV64_AUDIT",
+                    outputs=(lcfg.audit,),
+                    inputs=(lcfg.image, lcfg.vmlinux, lcfg.busybox, lcfg.dtb),
+                    implicit=(lcfg.audit_script,),
+                    command=(
+                        f"rm -f {shq(str(lcfg.audit))} {shq(audit_tmp)} && "
+                        f"{audit_cmd} > {shq(audit_tmp)} && "
+                        f"mv {shq(audit_tmp)} {shq(str(lcfg.audit))}"
+                    ),
+                    description=f"audit RV64IMAC Linux Image/vmlinux/BusyBox/DTB -> {lcfg.audit}",
+                )
+            )
+            aliases.append(NinjaAlias(ALIAS_LINUX_RV64, l_outputs))
+            results.append(
+                TargetResult(
+                    name=ALIAS_LINUX_RV64,
+                    group=TargetId.FIRMWARE,
+                    description=(
+                        "Buildroot LTS + Linux 6.12 LTS soft-float RV64IMAC "
+                        "(Image + embedded BusyBox initramfs + c44bfc2 DTB + audit)"
+                    ),
+                    ready=True,
+                    in_group_alias=False,
+                    outputs=l_outputs,
+                    ninja_target=ALIAS_LINUX_RV64,
                 )
             )
     return edges, aliases, results
@@ -3766,6 +3937,9 @@ _RULES: tuple[NinjaRule, ...] = (
     NinjaRule("DTC_COMPILE", "dtc compile device tree $out"),
     NinjaRule("OPENSBI_BUILD", "build OpenSBI platform/generic $out"),
     NinjaRule("OPENSBI_AUDIT", "audit OpenSBI ELF/sign-extension/PMP $out"),
+    NinjaRule("LINUX_RV64_DTS", "render c44bfc2 Linux DTS $out"),
+    NinjaRule("LINUX_RV64_BUILD", "build Buildroot RV64IMAC Linux 6.12 + initramfs $out"),
+    NinjaRule("LINUX_RV64_AUDIT", "audit RV64IMAC Linux Image/ELF/DTB $out"),
     NinjaRule("BIN2HEX", "$$readmemh image $out"),
     NinjaRule("CARGO_BUILD", "cargo cross-build $out"),
     NinjaRule("CARGO_CHECK", "cargo compile check $out"),

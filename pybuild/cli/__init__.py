@@ -91,6 +91,7 @@ class BuildTarget(enum.StrEnum):
     FIRMWARE = "firmware"
     DTB = "dtb"
     OPENSBI = "opensbi"
+    LINUX_RV64 = "linux-rv64"
     HPS = "hps"
     HPS_SIM = "hps-sim"
     LINUX = "linux"
@@ -342,11 +343,12 @@ def build(
     inv = _inventory(project, tool)
     result = _generate(project, inv)
 
-    if target in (BuildTarget.HPS_SIM, BuildTarget.DTB, BuildTarget.OPENSBI):
+    if target in (BuildTarget.HPS_SIM, BuildTarget.DTB, BuildTarget.OPENSBI, BuildTarget.LINUX_RV64):
         alias = {
             BuildTarget.HPS_SIM: graph_gen.ALIAS_HPS_SIM,
             BuildTarget.DTB: graph_gen.ALIAS_DTB,
             BuildTarget.OPENSBI: graph_gen.ALIAS_OPENSBI,
+            BuildTarget.LINUX_RV64: graph_gen.ALIAS_LINUX_RV64,
         }[target]
         single_target = result.targets.get(alias)
         if single_target is None or not single_target.ready:

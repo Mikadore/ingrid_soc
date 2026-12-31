@@ -1,0 +1,222 @@
+"""Host tests for Buildroot RV64IMAC Linux DTB generation, Ninja graph, and ELF audit."""
+
+from __future__ import annotations
+
+import importlib.util
+import shutil
+import struct
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from pybuild.config.project import load_project
+from pybuild.config.sources import RefKind
+from pybuild.ninja import graph as graph_gen
+from pybuild.ninja.model import BlockerKind
+from pybuild.tools.resolve import ToolInventory
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load_module(rel_path: str, mod_name: str):
+    script = REPO_ROOT / rel_path
+    spec = importlib.util.spec_from_file_location(mod_name, script)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _make_minimal_rv64_elf(code_bytes: bytes, e_flags: int = 0x1) -> bytes:
+    """Build a tiny valid little-endian ELF64 EM_RISCV binary with one .text section."""
+    shstrtab = b"\x00.text\x00.shstrtab\x00"
+    ehdr_size = 64
+    text_off = ehdr_size
+    shstr_off = text_off + len(code_bytes)
+    shoff = (shstr_off + len(shstrtab) + 7) & ~7
+    pad = b"\x00" * (shoff - (shstr_off + len(shstrtab)))
+
+    e_ident = bytes([
+        0x7F, ord("E"), ord("L"), ord("F"),
+        2,  # ELFCLASS64
+        1,  # ELFDATA2LSB
+        1,  # EV_CURRENT
+        0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ])
+    ehdr = e_ident + struct.pack(
+        "<HHIQQQIHHHHHH",
+        2,          # ET_EXEC
+        243,        # EM_RISCV
+        1,          # EV_CURRENT
+        0x80200000, # e_entry
+        0,          # e_phoff
+        shoff,      # e_shoff
+        e_flags,    # e_flags (soft-float = 0)
+        64,         # e_ehsize
+        0,          # e_phentsize
+        0,          # e_phnum
+        64,         # e_shentsize
+        3,          # e_shnum
+        2,          # e_shstrndx
+    )
+    sh_null = struct.pack("<IIQQQQIIQQ", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    sh_text = struct.pack(
+        "<IIQQQQIIQQ",
+        1,          # ".text"
+        1,          # SHT_PROGBITS
+        0x6,        # SHF_ALLOC | SHF_EXECINSTR
+        0x80200000,
+        text_off,
+        len(code_bytes),
+        0, 0, 4, 0,
+    )
+    sh_shstr = struct.pack(
+        "<IIQQQQIIQQ",
+        7,          # ".shstrtab"
+        3,          # SHT_STRTAB
+        0,
+        0,
+        shstr_off,
+        len(shstrtab),
+        0, 0, 1, 0,
+    )
+    return ehdr + code_bytes + shstrtab + pad + sh_null + sh_text + sh_shstr
+
+
+class TestLinuxRv64Dts:
+    def test_render_linux_dts_targets_c44bfc2_and_hvc0(self) -> None:
+        mod = _load_module("platform/linux-rv64/gen_linux_dts.py", "ingrid_gen_linux_dts")
+        project = load_project(REPO_ROOT)
+        dts = mod.render_linux_dts(project.platform_map)
+
+        assert 'bootargs = "earlycon=sbi console=hvc0 loglevel=7 rdinit=/init";' in dts
+        assert 'stdout-path = "/soc/uart@20100";' in dts
+        assert 'mmu-type = "riscv,sv39";' in dts
+        assert "riscv,cbom-block-size = <32>;" in dts
+        assert "reg = <0x0 0x80000000 0x0 0x04000000>;" in dts
+        assert 'compatible = "sifive,plic-1.0.0", "riscv,plic0";' in dts
+        # Critical c44bfc2 guard: never advertise Zicboz or Zicond to Linux on c44bfc2 silicon.
+        assert "zicboz" not in dts
+        assert "zicond" not in dts
+        assert "cboz-block-size" not in dts
+
+    def test_dtc_compiles_linux_dts_with_zero_warnings(self, tmp_path: Path) -> None:
+        dtc = shutil.which("dtc")
+        if dtc is None:
+            pytest.skip("host dtc not installed")
+
+        dts_mod = _load_module("platform/linux-rv64/gen_linux_dts.py", "ingrid_gen_linux_dts")
+        audit_mod = _load_module("platform/linux-rv64/audit_linux_rv64.py", "ingrid_audit_linux_rv64")
+        project = load_project(REPO_ROOT)
+        dts_path = tmp_path / "ingrid-linux.dts"
+        dtb_path = tmp_path / "ingrid-linux.dtb"
+        dts_path.write_text(dts_mod.render_linux_dts(project.platform_map))
+
+        proc = subprocess.run(
+            [dtc, "-I", "dts", "-O", "dtb", "-o", str(dtb_path), str(dts_path)],
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert proc.stderr.strip() == "", f"unexpected dtc warnings:\n{proc.stderr}"
+
+        issues, dtb_size = audit_mod.audit_dtb(dtb_path)
+        assert issues == []
+        assert 0 < dtb_size < 64 * 1024
+
+
+class TestLinuxRv64NinjaGraph:
+    def test_buildroot_source_is_pinned(self) -> None:
+        src = load_project(REPO_ROOT).source("buildroot")
+        assert src.repo == "https://github.com/buildroot/buildroot.git"
+        assert src.ref is not None and src.ref.kind is RefKind.COMMIT
+        assert src.ref.value == "679b9ead7620bbf193620d1ebf56f53c1764d37a"
+        assert src.tag == "2026.02.3"
+
+    def test_linux_rv64_blockers_and_ready_edges(self, fake_repo: Path, tool_env) -> None:
+        project = load_project(fake_repo)
+        inv = ToolInventory(root=fake_repo, env=dict(tool_env))
+        r1 = graph_gen.generate(project, inv)
+
+        # Without build/src/buildroot fetched, linux-rv64 reports SOURCE_NOT_FETCHED
+        # and never blocks the `firmware` group alias.
+        target = r1.targets["linux-rv64"]
+        assert not target.ready
+        assert not target.in_group_alias
+        assert any(b.kind is BlockerKind.SOURCE_NOT_FETCHED for b in target.blockers)
+        assert "firmware" in r1.aliases
+
+        # Once build/src/buildroot exists, DTS + DTB + Buildroot + Audit edges emit cleanly.
+        (fake_repo / "build" / "src" / "buildroot").mkdir(parents=True, exist_ok=True)
+        for rel in (
+            "platform/linux-rv64/build_linux_rv64.py",
+            "platform/linux-rv64/gen_linux_dts.py",
+            "platform/linux-rv64/audit_linux_rv64.py",
+            "platform/linux-rv64/external.desc",
+            "platform/linux-rv64/external.mk",
+            "platform/linux-rv64/Config.in",
+            "platform/linux-rv64/configs/ingrid_rv64imac_defconfig",
+            "platform/linux-rv64/board/ingrid/linux-6.12.config",
+            "platform/linux-rv64/board/ingrid/rootfs_overlay/init",
+            "platform/linux-rv64/board/ingrid/rootfs_overlay/etc/profile",
+        ):
+            p = fake_repo / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("# fixture\n")
+
+        r2 = graph_gen.generate(project, inv)
+        assert r2.targets["linux-rv64"].ready
+        assert "build build/linux-rv64/ingrid-linux.dts: LINUX_RV64_DTS" in r2.content
+        assert "build build/linux-rv64/ingrid-linux.dtb: DTC_COMPILE build/linux-rv64/ingrid-linux.dts" in r2.content
+        assert "build build/linux-rv64/Image build/linux-rv64/vmlinux build/linux-rv64/busybox: LINUX_RV64_BUILD" in r2.content
+        assert "build build/linux-rv64/linux-rv64.audit.txt: LINUX_RV64_AUDIT" in r2.content
+
+
+class TestLinuxRv64Audit:
+    def test_audit_catches_fp_zicboz_zicond_and_hardfloat_abi(self, tmp_path: Path) -> None:
+        audit_mod = _load_module("platform/linux-rv64/audit_linux_rv64.py", "ingrid_audit_linux_rv64")
+
+        # Clean RV64I NOP (addi x0, x0, 0 = 0x00000013) passes.
+        clean_elf = tmp_path / "clean.elf"
+        clean_elf.write_bytes(_make_minimal_rv64_elf(struct.pack("<I", 0x00000013)))
+        issues, stats = audit_mod.scan_elf_isa(clean_elf, "clean")
+        assert issues == []
+        assert stats["fp_vec"] == 0 and stats["zicboz"] == 0 and stats["zicond"] == 0
+
+        # Hard-float ABI flag (EF_RISCV_FLOAT_ABI_DOUBLE = 0x4) is rejected.
+        hf_elf = tmp_path / "hf.elf"
+        hf_elf.write_bytes(_make_minimal_rv64_elf(struct.pack("<I", 0x00000013), e_flags=0x5))
+        issues, _ = audit_mod.scan_elf_isa(hf_elf, "hf")
+        assert any("non-soft-float" in m for m in issues)
+
+        # Injected FLW (opcode 0x07), cbo.zero (0x0040200F), and czero.eqz (0x0E20D0B3) are caught.
+        bad_code = struct.pack("<III", 0x00002007, 0x0040200F, 0x0E20D0B3)
+        bad_elf = tmp_path / "bad.elf"
+        bad_elf.write_bytes(_make_minimal_rv64_elf(bad_code))
+        issues, stats = audit_mod.scan_elf_isa(bad_elf, "bad")
+        assert stats["fp_vec"] == 1
+        assert stats["zicboz"] == 1
+        assert stats["zicond"] == 1
+        assert any("FP/V" in m for m in issues)
+        assert any("Zicboz" in m for m in issues)
+        assert any("Zicond" in m for m in issues)
+
+    def test_real_built_linux_rv64_passes_audit(self) -> None:
+        base = REPO_ROOT / "build" / "linux-rv64"
+        paths = [base / n for n in ("Image", "vmlinux", "busybox", "ingrid-linux.dtb")]
+        if not all(p.is_file() for p in paths):
+            pytest.skip("run `uv run ingrid build linux-rv64` to generate Linux RV64 artifacts")
+
+        audit_mod = _load_module("platform/linux-rv64/audit_linux_rv64.py", "ingrid_audit_linux_rv64")
+        ok, issues, report = audit_mod.audit_linux_rv64(
+            image_path=paths[0],
+            vmlinux_path=paths[1],
+            busybox_path=paths[2],
+            dtb_path=paths[3],
+        )
+        assert ok, f"Linux RV64 audit failed:\n{report}"
+        assert issues == []
+        assert "fp_vec=0, zicboz=0, zicond=0" in report
