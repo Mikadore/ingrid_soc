@@ -125,10 +125,10 @@ set_false_path -from $ingrid_clk40 -to [get_registers {*ingrid_cache_ctrl*|hps_o
 set_false_path -from $ingrid_clk40 -to [get_registers {*ingrid_cache_ctrl*|hps_clr_ack_meta_h}]
 set_false_path -from $ingrid_clk40 -to [get_registers {*ingrid_cache_ctrl*|st_req_meta_h}]
 set ingrid_cache_cmd_bits [get_registers {*ingrid_cache_ctrl*|hps_cmd_bits_h*}]
-set_max_delay -from $ingrid_cache_cmd_bits -to $ingrid_clk40 20.000
+set_max_delay -from $ingrid_cache_cmd_bits -to $ingrid_clk40 12.000
 set_false_path -hold -from $ingrid_cache_cmd_bits -to $ingrid_clk40
 set ingrid_cache_clr_mask [get_registers {*ingrid_cache_ctrl*|hps_clr_mask_h*}]
-set_max_delay -from $ingrid_cache_clr_mask -to $ingrid_clk40 20.000
+set_max_delay -from $ingrid_cache_clr_mask -to $ingrid_clk40 12.000
 set_false_path -hold -from $ingrid_cache_clr_mask -to $ingrid_clk40
 set ingrid_cache_st_snap [get_registers {*ingrid_cache_ctrl*|st_snapshot_c*}]
 set ingrid_cache_st_shadow [get_registers {*ingrid_cache_ctrl*|st_shadow_h*}]
@@ -170,7 +170,7 @@ set_false_path -hold -from $ingrid_hdmi_snap -to $ingrid_hdmi_latch
 
 set ingrid_hdmi_i2c_cnt [get_registers {*ingrid_hdmi*|u_adv7513_i2c|init_count_r*}]
 set ingrid_hdmi_i2c_cap [get_registers {*ingrid_hdmi*|i2c_init_cnt_capture_c*}]
-set_max_delay -from $ingrid_hdmi_i2c_cnt -to $ingrid_hdmi_i2c_cap 18.000
+set_max_delay -from $ingrid_hdmi_i2c_cnt -to $ingrid_hdmi_i2c_cap 12.000
 set_false_path -hold -from $ingrid_hdmi_i2c_cnt -to $ingrid_hdmi_i2c_cap
 
 # Dual-clock Cell Framebuffer RAM (altsyncram): only the cross-clock Port A

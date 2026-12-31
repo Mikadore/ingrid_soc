@@ -1100,8 +1100,8 @@ class TestRealProjectMap:
         assert "INGRID_CLINT_MSIP_PENDING_BIT = 6'd0;" in clint_pkg
 
         data = json.loads(render_platform_json(pm))
-        assert data["core_clock_hz"] == pm.core_clock_hz == 50_000_000
-        assert data["core_pll_mhz"] == pm.core_pll_mhz_str == "50.0"
+        assert data["core_clock_hz"] == pm.core_clock_hz
+        assert data["core_pll_mhz"] == pm.core_pll_mhz_str
         assert data["bram"] == {
             "base": 0x0,
             "size": 0x8000,
@@ -1156,13 +1156,14 @@ class TestRealProjectMap:
         assert data["mailbox"]["commands"]["EVENT"] == 3
         assert data["mailbox"]["boot_flag_smode"] == 1
         assert data["uart"]["core_base"] == pm.uart_core_base
-        assert data["uart"]["baud_divisor"] == pm.uart_baud_divisor == 27
+        expected_div = round(pm.core_clock_hz / (pm.uart_oversample * pm.uart_target_baud))
+        assert data["uart"]["baud_divisor"] == pm.uart_baud_divisor == expected_div
         assert data["uart"]["oversample"] == pm.uart_oversample == 16
         assert data["uart"]["registers"]["DATA"] == 0x00
         assert data["uart"]["access"]["IRQ_CLEAR"] == "w1c"
         assert data["uart"]["bitfields"]["IRQ_PENDING"]["FRAME_ERROR"] == 2
         assert data["clint"]["core_base"] == pm.clint_core_base
-        assert data["clint"]["tick_hz"] == pm.core_clock_hz == 50_000_000
+        assert data["clint"]["tick_hz"] == pm.core_clock_hz
         assert data["clint"]["registers"] == {
             "MSIP": 0x00, "MTIME": 0x08, "MTIMECMP": 0x10,
         }

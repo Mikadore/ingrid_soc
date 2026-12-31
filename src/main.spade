@@ -50,19 +50,18 @@ mod timer;
 mod uart;
 mod util;
 
-use std::rv::Rv;
 use ingrid_spade::alu::ingrid_alu;
 use ingrid_spade::avalon_mm::{AvalonMasterMM, require_avalon_width};
 use ingrid_spade::bitmanip::ingrid_bitmanip;
 use ingrid_spade::common::{
-    AluOp, AluASource, AluBSource, MulOp, DivOp, BitManipOp, AtomicOp, CboOp,
+    AluOp, MulOp, DivOp, BitManipOp, AtomicOp, CboOp,
     BranchOp, HaltReason, SystemOp, MemoryOp,
 };
 use ingrid_spade::csr::ingrid_machine_csr;
 use ingrid_spade::decode::{DecodedInstruction, InstructionKind};
 use ingrid_spade::decompress::{FetchedInstruction, build_fetched_instruction};
 use ingrid_spade::divider::ingrid_divider;
-use ingrid_spade::memory_unit::{FetchRequest, DataRequest, ingrid_spade_memory};
+use ingrid_spade::memory_unit::ingrid_spade_memory_core;
 use ingrid_spade::mmu::{MmuAccess, MmuFault, ingrid_spade_mmu};
 use ingrid_spade::multiplier::ingrid_multiplier;
 use ingrid_spade::pmp::{pmp_access_allowed_pa32, PmpAccess};
@@ -152,6 +151,123 @@ fn amo_compute(op: AtomicOp, old: uint<64>, rs2: uint<64>) -> uint<64> {
         AtomicOp::AmoMinuD => if old < rs2 { old } else { rs2 },
         AtomicOp::AmoMaxuD => if old >= rs2 { old } else { rs2 },
         _ => old,
+    }
+}
+
+// Pure opcode-only immediate extractor for `Execute` operand preparation
+// (2 LUT levels from `fetched_r`, zero dependence on `decode_0` validity or
+// `bitmanip_op`). All OP-IMM / OP-IMM-32 shift & bitmanip-imm ops truncate
+// `b` to [5:0] or [4:0] (identical to `i_imm`), unary bitmanip ops ignore `b`,
+// and CSR*I ops read `csr_source_field` directly from `raw[19:15]`.
+fn fast_imm(raw: uint<32>) -> uint<64> {
+    let op5: uint<5> = trunc(raw >> 2);
+    let i_12: uint<12> = trunc(raw >> 20);
+    let i_imm: uint<64> = sext(i_12.as_int()).as_uint();
+
+    let s_hi: uint<7> = trunc(raw >> 25);
+    let s_lo: uint<5> = trunc(raw >> 7);
+    let s_12: uint<12> = concat(s_hi, s_lo);
+    let s_imm: uint<64> = sext(s_12.as_int()).as_uint();
+
+    let b12: uint<1> = trunc(raw >> 31);
+    let b11: uint<1> = trunc(raw >> 7);
+    let b10_5: uint<6> = trunc(raw >> 25);
+    let b4_1: uint<4> = trunc(raw >> 8);
+    let b_13: uint<13> = concat(concat(concat(concat(b12, b11), b10_5), b4_1), 0u1);
+    let b_imm: uint<64> = sext(b_13.as_int()).as_uint();
+
+    let u_20: uint<20> = trunc(raw >> 12);
+    let u_32: uint<32> = concat(u_20, 0u12);
+    let u_imm: uint<64> = sext(u_32.as_int()).as_uint();
+
+    let j20: uint<1> = trunc(raw >> 31);
+    let j19_12: uint<8> = trunc(raw >> 12);
+    let j11: uint<1> = trunc(raw >> 20);
+    let j10_1: uint<10> = trunc(raw >> 21);
+    let j_21: uint<21> = concat(concat(concat(concat(j20, j19_12), j11), j10_1), 0u1);
+    let j_imm: uint<64> = sext(j_21.as_int()).as_uint();
+
+    match op5 {
+        0b00100 => i_imm, // OP-IMM
+        0b00110 => i_imm, // OP-IMM-32
+        0b00000 => i_imm, // LOAD
+        0b11001 => i_imm, // JALR
+        0b01000 => s_imm, // STORE
+        0b11000 => b_imm, // BRANCH
+        0b01101 => u_imm, // LUI
+        0b00101 => u_imm, // AUIPC
+        0b11011 => j_imm, // JAL
+        _ => 0u64,        // ATOMIC, MISC-MEM, SYSTEM/Zimop
+    }
+}
+
+// Fast 2-3 LUT rs1/rs2 index extractors directly from un-gated `saved_fetch`
+// bypassing `decompress_halfword` for M10K `regfile_sync` reads and
+// `written_mask` valid lookups (exact for all RV64I/M/A/C/Zca/Zcb/Zcmop ops).
+fn fast_rf_rs1_addr(saved_word: uint<32>, awaiting_hi: bool, lo_half: uint<16>) -> uint<5> {
+    if awaiting_hi {
+        let hi_lo4: uint<4> = trunc(saved_word);
+        let lo_b15: uint<1> = trunc(lo_half >> 15);
+        concat(hi_lo4, lo_b15)
+    } else {
+        let half0: uint<16> = trunc(saved_word);
+        let quad: uint<2> = trunc(half0);
+        if quad == 0b11u2 {
+            trunc(saved_word >> 15)
+        } else {
+            let f3: uint<3> = trunc(half0 >> 13);
+            let b12: uint<1> = trunc(half0 >> 12);
+            let c_rd: uint<5> = trunc(half0 >> 7);
+            let c_rs2_raw: uint<5> = trunc(half0 >> 2);
+            let c_rs1p: uint<5> = concat(0b01u2, trunc::<uint<16>, uint<3>>(half0 >> 7));
+            match quad {
+                0b00 => if f3 == 0b000u3 { 2u5 } else { c_rs1p },
+                0b01 => if f3 == 0b010u3 {
+                    0u5
+                } else if (f3 & 0b100u3) != 0u3 {
+                    c_rs1p
+                } else {
+                    c_rd
+                },
+                _ => if (f3 & 0b010u3) != 0u3 {
+                    2u5
+                } else if f3 == 0b100u3 && b12 == 0u1 && c_rs2_raw != 0u5 {
+                    0u5
+                } else {
+                    c_rd
+                },
+            }
+        }
+    }
+}
+
+fn fast_rf_rs2_addr(saved_word: uint<32>, awaiting_hi: bool) -> uint<5> {
+    if awaiting_hi {
+        trunc(saved_word >> 4)
+    } else {
+        let half0: uint<16> = trunc(saved_word);
+        let quad: uint<2> = trunc(half0);
+        if quad == 0b11u2 {
+            trunc(saved_word >> 20)
+        } else {
+            let f3: uint<3> = trunc(half0 >> 13);
+            let b12: uint<1> = trunc(half0 >> 12);
+            let b11_10: uint<2> = trunc(half0 >> 10);
+            let b6_5: uint<2> = trunc(half0 >> 5);
+            let b4_2: uint<3> = trunc(half0 >> 2);
+            let c_rs2_raw: uint<5> = trunc(half0 >> 2);
+            let c_rs2p: uint<5> = concat(0b01u2, b4_2);
+            match quad {
+                0b00 => c_rs2p,
+                0b01 => {
+                    let is_c_branch = (f3 & 0b110u3) == 0b110u3;
+                    let is_c_zextw = f3 == 0b100u3 && b12 == 1u1
+                        && b11_10 == 0b11u2 && b6_5 == 0b11u2 && b4_2 == 0b100u3;
+                    if is_c_branch || is_c_zextw { 0u5 } else { c_rs2p }
+                },
+                _ => c_rs2_raw,
+            }
+        }
     }
 }
 
@@ -254,6 +370,8 @@ entity ingrid_spade_core(
     decl next_pc;
     decl next_pc_plus_2;
     decl next_pc_plus_2_in_range;
+    decl next_pc_plus_4;
+    decl next_pc_plus_4_in_range;
     decl next_fetched;
     decl next_fetch_lo_half;
     decl next_prepared;
@@ -305,10 +423,13 @@ entity ingrid_spade_core(
 
     reg(clk) state: CoreState reset(rst: CoreState::FetchRequest) = next_state;
     reg(clk) pc: uint<64> reset(rst: 0u64) = next_pc;
-    // Registered pc+2 captured on FetchRequest -> FetchResponse (0 extra cycles;
-    // removes the 64-bit Add0 adder from all FetchResponse PMP paths).
+    // Registered pc+2 and pc+4 captured in FetchRequest (0 extra cycles;
+    // eliminates the 64-bit pc+instr_len carry chain and upper-32 zero check
+    // from FetchResponse PMP, Execute, Compute, and MduRequest paths).
     reg(clk) pc_plus_2_r: uint<64> reset(rst: 0u64) = next_pc_plus_2;
     reg(clk) pc_plus_2_in_range_r: bool reset(rst: true) = next_pc_plus_2_in_range;
+    reg(clk) pc_plus_4_r: uint<64> reset(rst: 0u64) = next_pc_plus_4;
+    reg(clk) pc_plus_4_in_range_r: bool reset(rst: true) = next_pc_plus_4_in_range;
     reg(clk) fetched_r: FetchedInstruction reset(rst: FetchedInstruction {
         raw_instruction: 0u32,
         canonical_instruction: 0u32,
@@ -407,18 +528,26 @@ entity ingrid_spade_core(
     // cycles, parallel with `DecodedInstruction::decode`).
     let raw_canon = fetched_r.canonical_instruction;
     let raw_opcode: uint<7> = trunc(raw_canon);
+    let raw_op5: uint<5> = trunc(raw_canon >> 2);
     let raw_funct3: uint<3> = trunc(raw_canon >> 12);
+    let raw_rd: uint<5> = trunc(raw_canon >> 7);
+    let raw_rs1: uint<5> = trunc(raw_canon >> 15);
+    let raw_rs2: uint<5> = trunc(raw_canon >> 20);
+    let raw_csr_addr: uint<12> = trunc(raw_canon >> 20);
     let decoded = DecodedInstruction::decode(raw_canon);
     let (rs1_raw, rs2, dbg_read) = inst regfile::regfile_sync::<64>(
         clk:, rst:, rs1_addr: rf_rs1_addr, rs2_addr: rf_rs2_addr, dbg: dbg_addr, wr: writeback,
     );
-    // LUI and Zimop (SYSTEM funct3=100) zero operand A (a=0, b=imm); all other
-    // instructions use rs1_raw directly.
+    // Pure opcode-only operand selection (2-3 LUTs, completely decoupled from
+    // `decode_0` validity/bitmanip decode so DSP-packed `prepared.{a,b}` FFs
+    // have huge timing margin). LUI and Zimop (SYSTEM funct3=100) zero A.
     let zero_alu_a: bool = raw_opcode == 0b0110111u7
         || (raw_opcode == 0b1110011u7 && raw_funct3 == 0b100u3);
     let rs1_eff: uint<64> = if zero_alu_a { 0u64 } else { rs1_raw };
-    let prepare_a = match decoded.alu_a { AluASource::PC => pc, AluASource::RS1 => rs1_eff };
-    let prepare_b = match decoded.alu_b { AluBSource::IMM => decoded.immediate, AluBSource::RS2 => rs2 };
+    let fast_alu_a_is_pc: bool = (raw_op5 == 0b00101u5) || (raw_op5 == 0b11000u5) || (raw_op5 == 0b11011u5);
+    let fast_alu_b_is_rs2: bool = (raw_op5 == 0b01100u5) || (raw_op5 == 0b01110u5);
+    let prepare_a = if fast_alu_a_is_pc { pc } else { rs1_eff };
+    let prepare_b = if fast_alu_b_is_rs2 { rs2 } else { fast_imm(raw_canon) };
     // Branch comparison uses rs1_raw/rs2 directly from regfile (zero decode delay!).
     let branch_taken = match decoded.branch_op {
         BranchOp::Equal => rs1_raw == rs2,
@@ -527,13 +656,21 @@ entity ingrid_spade_core(
     let pc_plus_two_sum: uint<65> = pc + 2u64;
     let pc_plus_two_comb: uint<64> = trunc(pc_plus_two_sum);
     let pc_plus_two_in_range_comb = (pc_plus_two_sum >> 32) == 0;
+    let pc_plus_four_sum: uint<65> = pc + 4u64;
+    let pc_plus_four_comb: uint<64> = trunc(pc_plus_four_sum);
+    let pc_plus_four_in_range_comb = (pc_plus_four_sum >> 32) == 0;
 
-    let instr_len64: uint<64> = zext(fetched_r.length_bytes);
-    let pc_sum: uint<65> = pc + instr_len64;
-    let pc_plus_len: uint<64> = trunc(pc_sum);
-    let seq_ok = fetch_needs_mmu || ((pc_sum >> 32) == 0);
+    // Select pre-registered pc+2 vs pc+4 (1 LUT from pure FFs; zero 64-bit
+    // adder or upper-32 zero check in Execute/Compute/MduRequest!).
+    let fetched_len2: bool = fetched_r.length_bytes == 2u3;
+    let pc_plus_len: uint<64> = if fetched_len2 { pc_plus_2_r } else { pc_plus_4_r };
+    let seq_ok: bool = fetch_needs_mmu
+        || (if fetched_len2 { pc_plus_2_in_range_r } else { pc_plus_4_in_range_r });
 
-    let target: uint<64> = if prepared.is_jalr { alu.result & 0xfffffffffffffffeu64 } else { alu.result };
+    // Dedicated fast effective-address / branch-target adder bypassing
+    // `ingrid_alu`'s 17-op mux (Load/Store/Atomic/Branch/JAL/JALR all use ADD).
+    let addr_sum: uint<64> = trunc(prepared.a + prepared.b);
+    let target: uint<64> = if prepared.is_jalr { addr_sum & 0xfffffffffffffffeu64 } else { addr_sum };
     let target_aligned = (target & 1u64) == 0u64;
     let target_in_range = fetch_needs_mmu || ((target >> 32) == 0);
     let target_ok = target_aligned && target_in_range;
@@ -708,9 +845,6 @@ entity ingrid_spade_core(
         && atomic_order_ready && prepared.is_sc && !res_match;
 
     // --- Memory Adapter Requests & Responses ---
-    let (fetch_ready, fetch_ready_inv) = port();
-    let (data_ready, data_ready_inv) = port();
-
     let fetch_do_translate = fetching && !rst && !csr.interrupt_pending && pc_aligned
         && fetch_needs_mmu && !fetch_translated_r;
     let fetch_ready_to_check = !fetch_needs_mmu || fetch_translated_r;
@@ -725,10 +859,6 @@ entity ingrid_spade_core(
         trunc(pc_plus_2_r)
     } else {
         trunc(pc)
-    };
-    let fetch_request = Rv {
-        _payload: if fetch_req_valid { Some(FetchRequest { address: fetch_req_addr }) } else { None },
-        is_ready: fetch_ready_inv,
     };
 
     // AMO write data computed directly from registered `amo_old_r` and `prepared.write_data`.
@@ -759,12 +889,6 @@ entity ingrid_spade_core(
     } else {
         prepared.write_data
     };
-    let data_request = Rv {
-        _payload: if data_req_valid {
-            Some(DataRequest { address: data_req_addr, write_data: data_req_wdata, access_type: data_req_op_eff })
-        } else { None },
-        is_ready: data_ready_inv,
-    };
 
     let avm: AvalonMasterMM<64, 32> = AvalonMasterMM::<64, 32> {
         waitrequest: avm_waitrequest,
@@ -776,19 +900,40 @@ entity ingrid_spade_core(
         writedata: avm_writedata,
         byteenable: avm_byteenable,
     };
-    let (fetch_response, data_response) = inst ingrid_spade_memory(clk:, rst:, avm:, fetch_req: fetch_request, data_req: data_request);
-
-    let fetched = fetch_response.with_readiness(awaiting_fetch || awaiting_fetch_hi);
-    let loaded = data_response.with_readiness(
-        awaiting_data || awaiting_amo_read || awaiting_amo_write || awaiting_cbo_zero
-            || (in_mmu_translate && mmu.ptw_rsp_ready)
+    let mem_fetch_rsp_ready = awaiting_fetch || awaiting_fetch_hi;
+    let mem_data_rsp_ready = awaiting_data || awaiting_amo_read || awaiting_amo_write
+        || awaiting_cbo_zero || (in_mmu_translate && mmu.ptw_rsp_ready);
+    // Fetch and data request states are strictly mutually exclusive; using
+    // pure-FF `prefer_data` keeps `shared_pmp_ok` off all `pending` FFs.
+    let (
+        fetch_ready,
+        data_ready,
+        fetch_rsp_valid,
+        fetch_rsp_fault,
+        data_rsp_valid,
+        data_rsp_data,
+        data_rsp_fault,
+        saved_fetch_word,
+    ) = inst ingrid_spade_memory_core(
+        clk:,
+        rst:,
+        avm:,
+        fetch_valid: fetch_req_valid,
+        fetch_address: fetch_req_addr,
+        data_valid: data_req_valid,
+        data_address: data_req_addr,
+        data_write_data: data_req_wdata,
+        data_op: data_req_op_eff,
+        prefer_data: !(fetching || fetching_hi),
+        fetch_rsp_ready: mem_fetch_rsp_ready,
+        data_rsp_ready: mem_data_rsp_ready,
     );
-    let fetch_done = match fetched { Some(_) => true, None => false };
-    let fetch_fault = match fetched { Some(r) => r.fault, None => false };
-    let fetch_raw_word: uint<32> = match fetched { Some(r) => r.instruction, None => 0u32 };
-    let data_done = match loaded { Some(_) => true, None => false };
-    let data_fault = match loaded { Some(r) => r.fault, None => false };
-    let load_value = match loaded { Some(r) => r.data, None => 0u64 };
+
+    let fetch_done = fetch_rsp_valid && mem_fetch_rsp_ready;
+    let fetch_fault = fetch_rsp_fault;
+    let data_done = data_rsp_valid && mem_data_rsp_ready;
+    let data_fault = data_rsp_fault;
+    let load_value = data_rsp_data;
     let ptw_req_ready = in_mmu_translate && data_ready;
     let ptw_rsp_valid = in_mmu_translate && data_done;
     let ptw_rsp_rdata = load_value;
@@ -796,7 +941,7 @@ entity ingrid_spade_core(
     let illegal_tval: uint<64> = zext(fetched_r.raw_instruction);
 
     // --- 2-Beat Fetch Classification (uses registered pc_plus_2_r / pa_plus_2_r!) ---
-    let beat1_half0: uint<16> = trunc(fetch_raw_word);
+    let beat1_half0: uint<16> = trunc(saved_fetch_word);
     let beat1_is_compressed: bool = (beat1_half0 & 3u16) != 3u16;
     let beat1_needs_cont: bool = awaiting_fetch && !rst && fetch_done && !fetch_fault && !beat1_is_compressed;
     let beat1_straddles: bool = beat1_needs_cont && ((pc & 7u64) == 6u64);
@@ -866,12 +1011,16 @@ entity ingrid_spade_core(
     } else {
         0u64
     };
-    let execute_tval: uint<64> = if is_illegal || (is_wfi_op && wfi_priv_illegal) {
-        illegal_tval
-    } else if is_wfi_op {
+    // Match ECALL/EBREAK/WFI directly on `raw_canon` so `trap_tval_r` never
+    // waits on `decode_0`'s full `is_illegal` tree.
+    let raw_is_ecall_or_ebreak = raw_canon == 0x00000073u32 || raw_canon == 0x00100073u32;
+    let raw_is_wfi = raw_canon == 0x10500073u32;
+    let execute_tval: uint<64> = if raw_is_ecall_or_ebreak {
+        0u64
+    } else if raw_is_wfi && !wfi_priv_illegal {
         pc_plus_len
     } else {
-        0u64
+        illegal_tval
     };
 
     // Zicbom + Zicboz M/S/U privilege gating via registered menvcfg/senvcfg (Compute).
@@ -1078,23 +1227,20 @@ entity ingrid_spade_core(
         || sc_fail_commit || store_commit || amo_commit;
 
     // --- State Register Updates ---
-    // Unconditionally latch pc+2 in FetchRequest (decoupled from PMP/fetch_ready).
+    // Unconditionally latch pc+2 and pc+4 in FetchRequest (decoupled from PMP/fetch_ready).
     let next_pc_plus_2 = if fetching { pc_plus_two_comb } else { pc_plus_2_r };
     let next_pc_plus_2_in_range = if fetching { pc_plus_two_in_range_comb } else { pc_plus_2_in_range_r };
+    let next_pc_plus_4 = if fetching { pc_plus_four_comb } else { pc_plus_4_r };
+    let next_pc_plus_4_in_range = if fetching { pc_plus_four_in_range_comb } else { pc_plus_4_in_range_r };
 
-    let beat2_half1: uint<16> = trunc(fetch_raw_word);
+    let beat2_half1: uint<16> = trunc(saved_fetch_word);
     let assembled_hi_raw: uint<32> = concat(beat2_half1, fetch_lo_half_r);
-    let beat1_fetched = build_fetched_instruction(fetch_raw_word, false);
-    // Present the upcoming canonical instruction's rs1/rs2 indices directly
-    // from FF-backed fetch data into the synchronous M10K/MLAB regfile ports
-    // (zero dependency on `shared_pmp_ok` or `fetch_done`).
-    let next_canon_for_rf: uint<32> = if awaiting_fetch_hi {
-        assembled_hi_raw
-    } else {
-        beat1_fetched.canonical_instruction
-    };
-    let rf_rs1_addr: uint<5> = trunc(next_canon_for_rf >> 15);
-    let rf_rs2_addr: uint<5> = trunc(next_canon_for_rf >> 20);
+    let beat1_fetched = build_fetched_instruction(saved_fetch_word, false);
+    // Present the upcoming instruction's rs1/rs2 indices directly from un-gated
+    // `saved_fetch.instruction` via fast 2-3 LUT extractors (bypassing both
+    // `memory_unit.pending[100]` gating and full `decompress_halfword_0`).
+    let rf_rs1_addr: uint<5> = fast_rf_rs1_addr(saved_fetch_word, awaiting_fetch_hi, fetch_lo_half_r);
+    let rf_rs2_addr: uint<5> = fast_rf_rs2_addr(saved_fetch_word, awaiting_fetch_hi);
 
     let next_fetched = if awaiting_fetch && !rst && fetch_done && !fetch_fault
         && !beat1_cont_fault && !beat1_needs_hi_beat && !beat1_needs_hi_translate {
@@ -1111,16 +1257,15 @@ entity ingrid_spade_core(
     };
     let next_fetch_lo_half = if beat1_needs_hi_beat || beat1_needs_hi_translate { beat1_half0 } else { fetch_lo_half_r };
 
-    let next_prepared = if executing
-        && (is_alu || is_bitmanip || is_multiply || is_divide || is_load
-            || is_store || is_atomic || is_cbo || is_branch || is_jump || is_jalr || is_fence
-            || is_fence_i || is_csr_op || is_mret_op || is_sret_op || is_sfence_vma_op) {
+    // Enable `prepared` purely on 1-FF `executing` (Illegal/ECALL/EBREAK/WFI
+    // enter TrapEntry/Wait and never read `prepared` before the next Execute).
+    let next_prepared = if executing {
         PreparedExec {
             alu_op: decoded.alu_op,
             a: prepare_a,
             b: prepare_b,
             write_data: rs2,
-            rd: decoded.rd,
+            rd: raw_rd,
             is_alu,
             is_bitmanip,
             bitmanip_op: decoded.bitmanip_op,
@@ -1142,10 +1287,10 @@ entity ingrid_spade_core(
             is_mret: is_mret_op,
             is_sret: is_sret_op,
             is_sfence_vma: is_sfence_vma_op,
-            sfence_flush_global: decoded.rs2 == 0u5,
+            sfence_flush_global: raw_rs2 == 0u5,
             system_op: decoded.system_op,
-            csr_address: decoded.csr_address,
-            csr_source_field: decoded.rs1,
+            csr_address: raw_csr_addr,
+            csr_source_field: raw_rs1,
         }
     } else { prepared };
 
@@ -1158,7 +1303,7 @@ entity ingrid_spade_core(
         (pa_r & 0xffffffe0u32) | (zext(cbo_next_chunk) << 3);
     let next_data_addr = if computing && !compute_seq_trap
         && (prepared.is_load || prepared.is_store || prepared.is_atomic) {
-        alu.result
+        addr_sum
     } else if computing && !compute_cbo_trap && prepared.is_cbo {
         cbo_block_base
     } else if checking_cbo {
@@ -1285,7 +1430,9 @@ entity ingrid_spade_core(
         else if seq_advance { pc_plus_len }
         else { pc };
 
-    // Pre-register PMP inputs on state transitions (zero dependency on `shared_pmp_ok`).
+    // Pre-register PMP inputs on state transitions (zero dependency on
+    // `shared_pmp_ok`, `alu.result`, `target_ok`, `seq_ok`, or `next_pc`!).
+    // On any Compute trap, `TrapEntry` overwrites `pmp_*_r` on `trap_commit`.
     let entering_mmu_translate = fetch_do_translate
         || beat1_needs_hi_translate
         || (computing && !rst && !compute_trap
@@ -1293,12 +1440,13 @@ entity ingrid_spade_core(
             && data_needs_mmu);
     let next_in_mmu_translate = entering_mmu_translate || (in_mmu_translate_r && !mmu_done);
 
-    let entering_fetch_pc = trap_commit || mret_valid || sret_valid
-        || jump_commit || branch_taken_commit || seq_advance
-        || (atomic_order_after && !rst && order_ack);
-    let entering_data_compute = computing && !compute_seq_trap
-        && (prepared.is_load || prepared.is_store || prepared.is_atomic);
-    let entering_cbo_compute = computing && !compute_cbo_trap && prepared.is_cbo;
+    let compute_is_data_op = prepared.is_load || prepared.is_store || prepared.is_atomic;
+    let compute_uses_addr_pmp = compute_is_data_op || compute_taken_target;
+    let entering_fetch_seq_non_compute = csr_commit_done
+        || (wait_wake && !wait_wake_trap)
+        || mdu_commit || load_commit || lr_commit || sc_success_commit
+        || sc_fail_commit || store_commit || amo_commit || cbo_commit || cbo_zero_commit;
+    let atomic_after_done_ok = atomic_order_after && !rst && order_ack && !sc_failed_r;
     let pmp_g_plus_1: uint<31> = trunc(zext(pmp_core_g_r) + 1u31);
     let pmp_g_plus_1_carry: bool = (pmp_g_plus_1 >> 30) != 0u31;
     let next_pmp_core_g: uint<30> = if fetch_translate_ok || fetch_hi_translate_ok
@@ -1308,16 +1456,28 @@ entity ingrid_spade_core(
         // First cycle of FetchResponse always has fetch_done == false (memory_unit
         // takes Idle -> Issue -> Respond), so pc+2/pa+2 lands cleanly before beat-1 returns.
         if fetch_translated_r { trunc(pa_plus_2_r >> 2) } else { trunc(pc_plus_2_r >> 2) }
-    } else if entering_data_compute {
-        trunc(alu.result >> 2)
-    } else if entering_cbo_compute {
-        trunc(cbo_block_base >> 2)
+    } else if computing {
+        if compute_uses_addr_pmp {
+            trunc(addr_sum >> 2)
+        } else if prepared.is_cbo {
+            trunc(cbo_block_base >> 2)
+        } else if prepared.is_mret {
+            trunc(mret_target >> 2)
+        } else if prepared.is_sret {
+            trunc(sret_target >> 2)
+        } else {
+            trunc(pc_plus_len >> 2)
+        }
     } else if checking_cbo {
         if data_translated_r { trunc(cbo_next_chunk_pa >> 2) } else { trunc(cbo_next_chunk_addr >> 2) }
     } else if (requesting_data && data_misaligned_needs_more) || in_data_misalign_pmp {
         trunc(pmp_g_plus_1)
-    } else if entering_fetch_pc {
-        trunc(next_pc >> 2)
+    } else if trap_commit {
+        trunc(csr.trap_target >> 2)
+    } else if entering_fetch_seq_non_compute {
+        trunc(pc_plus_len >> 2)
+    } else if atomic_after_done_ok {
+        trunc(pc >> 2)
     } else {
         pmp_core_g_r
     };
@@ -1326,45 +1486,65 @@ entity ingrid_spade_core(
     } else if in_data_misalign_pmp {
         pmp_hi_one_r || pmp_g_plus_1_carry
     } else if fetch_translate_ok || fetch_hi_translate_ok || data_translate_ok
-        || cbo_translate_ok || awaiting_fetch || entering_data_compute
-        || entering_cbo_compute || checking_cbo || entering_fetch_pc {
+        || cbo_translate_ok || awaiting_fetch || computing || checking_cbo
+        || trap_commit || entering_fetch_seq_non_compute || atomic_after_done_ok {
         false
     } else {
         pmp_hi_one_r
     };
-    let next_pmp_two_g: bool = if cbo_translate_ok || entering_cbo_compute || checking_cbo {
+    let next_pmp_two_g: bool = if cbo_translate_ok || checking_cbo {
         true
     } else if data_translate_ok {
         (data_size == 8u4) && ((mmu.rsp_paddr & 7u32) == 0u32)
-    } else if entering_data_compute {
-        (data_size == 8u4) && ((alu.result & 7u64) == 0u64)
+    } else if computing {
+        if prepared.is_cbo {
+            true
+        } else if compute_is_data_op {
+            (data_size == 8u4) && ((addr_sum & 7u64) == 0u64)
+        } else {
+            false
+        }
     } else if fetch_translate_ok || fetch_hi_translate_ok || awaiting_fetch
         || (requesting_data && data_misaligned_needs_more) || in_data_misalign_pmp
-        || entering_fetch_pc {
+        || trap_commit || entering_fetch_seq_non_compute || atomic_after_done_ok {
         false
     } else {
         pmp_two_g_r
     };
     let next_pmp_is_m: bool = if data_translate_ok || cbo_translate_ok {
         mmu.rsp_eff_is_m_mode
-    } else if entering_data_compute || entering_cbo_compute {
-        data_eff_is_m
+    } else if computing {
+        if compute_is_data_op || prepared.is_cbo {
+            data_eff_is_m
+        } else if prepared.is_mret {
+            mstatus_mpp == 3u2
+        } else if prepared.is_sret {
+            false
+        } else {
+            csr.is_m_mode
+        }
     } else if trap_commit {
         !csr.trap_to_s
-    } else if mret_valid {
-        mstatus_mpp == 3u2
-    } else if sret_valid {
-        false
-    } else if fetch_translate_ok || fetch_hi_translate_ok || awaiting_fetch || entering_fetch_pc {
+    } else if fetch_translate_ok || fetch_hi_translate_ok || awaiting_fetch
+        || entering_fetch_seq_non_compute || atomic_after_done_ok {
         csr.is_m_mode
     } else {
         pmp_is_m_r
     };
-    let next_pmp_access = if cbo_translate_ok || entering_cbo_compute {
+    let next_pmp_access = if cbo_translate_ok {
         if cbo_is_zero { PmpAccess::Store } else { PmpAccess::Load }
-    } else if data_translate_ok || entering_data_compute {
+    } else if data_translate_ok {
         if prepared.is_load || prepared.is_lr { PmpAccess::Load } else { PmpAccess::Store }
-    } else if fetch_translate_ok || fetch_hi_translate_ok || awaiting_fetch || entering_fetch_pc {
+    } else if computing {
+        if prepared.is_cbo {
+            if cbo_is_zero { PmpAccess::Store } else { PmpAccess::Load }
+        } else if compute_is_data_op {
+            if prepared.is_load || prepared.is_lr { PmpAccess::Load } else { PmpAccess::Store }
+        } else {
+            PmpAccess::Fetch
+        }
+    } else if fetch_translate_ok || fetch_hi_translate_ok || awaiting_fetch
+        || trap_commit || entering_fetch_seq_non_compute || atomic_after_done_ok {
         PmpAccess::Fetch
     } else {
         pmp_access_r
