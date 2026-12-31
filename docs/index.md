@@ -31,6 +31,7 @@ typed **Python + Ninja** build system.
 - [Toolchain Setup](getting-started/toolchain-setup.md) — Open-source installs and manual Quartus/Questa setup.
 - [Build System](getting-started/build-system.md) — Typed Python config (`build.py` / `pybuild/`), Ninja graph, Bender, Swim, and SD-image builds.
 - [DE10-Nano DDR3 & S-Mode Acceptance Runbook](getting-started/ddr-acceptance-runbook.md) — Reproducible `/boot` backup/rollback, HighMem/UIO/F2SDRAM checks, 64 MiB `ddr-proof` diagnostic, S-mode kernel + `USB_TX_DATA` + warm-restart board acceptance, and 50 MHz timing margin gate.
+- [DE10-Nano Sv39 + PLIC + OpenSBI On-Board Verification Runbook](getting-started/opensbi-board-runbook.md) — Supervised 4-corner 50 MHz Quartus STA, `ingrid-hps boot run --mode opensbi` / `core reboot --mode opensbi` staging, Pi Zero UART banner checks, and PLIC `SEIP` / IPC v2 verification.
 
 ### Architecture & Ingrid Core
 - [System Overview](architecture/system-overview.md) — High-level RV64IM SoC architecture, ownership boundaries, and roadmap.

@@ -53,6 +53,7 @@ pages = [
     "getting-started/toolchain-setup.md",
     "getting-started/build-system.md",
     "getting-started/ddr-acceptance-runbook.md",
+    "getting-started/opensbi-board-runbook.md",
 ]
 
 [[sections]]
