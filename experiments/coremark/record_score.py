@@ -168,7 +168,8 @@ def main() -> int:
     analysis = json.loads(args.analysis.read_text(encoding="utf-8")) if args.analysis.is_file() else {}
     timing = json.loads(args.timing.read_text(encoding="utf-8")) if args.timing.is_file() else {}
 
-    observed_hz = analysis.get("derived", {}).get("observed_clock_hz_median", 50_000_000.0)
+    default_cfg_hz = float(bundle["runs"][0]["telemetry"]["ticks_per_sec_cfg"]) if bundle.get("runs") else 50_000_000.0
+    observed_hz = analysis.get("derived", {}).get("observed_clock_hz_median", default_cfg_hz)
     asm_checksum = timing.get("asm_checksum", "unknown")
     cm_tag = manifest.get("upstream", {}).get("tag", "v1.02")
     cm_commit = manifest.get("upstream", {}).get("commit", "96a71e474305e2ba177bcc5427a46f5429582bc8")
@@ -221,7 +222,7 @@ def main() -> int:
         print(
             f"  [{e['mode']}-mode] {e['label']}: "
             f"CoreMark={e['coremark_score_obs']:.4f} ({e['coremark_per_mhz_obs']:.6f} CM/MHz @ {e['observed_clock_mhz']:.6f} MHz) | "
-            f"cfg50MHz={e['coremark_score_cfg']:.4f} ({e['coremark_per_mhz_cfg']:.6f} CM/MHz) | "
+            f"cfg{e['configured_clock_mhz']:.1f}MHz={e['coremark_score_cfg']:.4f} ({e['coremark_per_mhz_cfg']:.6f} CM/MHz) | "
             f"iters={e['iterations']} in {e['median_elapsed_s_obs']:.3f}s | "
             f"CPI={e['median_cpi']:.4f} ({e['mips_obs']:.3f} MIPS) | "
             f"ins/iter={e['instret_per_iter']:.1f} | "

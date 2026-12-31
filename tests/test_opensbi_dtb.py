@@ -35,11 +35,12 @@ def _load_audit_module():
 class TestIngridDtsAndDtb:
     def test_render_platform_dts_matches_platform_map_and_fdt_contract(self) -> None:
         project = load_project(REPO_ROOT)
-        dts = render_platform_dts(project.platform_map)
+        pm = project.platform_map
+        dts = render_platform_dts(pm)
 
         assert "/dts-v1/;" in dts
         assert 'stdout-path = "/soc/uart@20100";' in dts
-        assert "timebase-frequency = <50000000>;" in dts
+        assert f"timebase-frequency = <{pm.core_clock_hz}>;" in dts
         assert 'compatible = "riscv";' in dts
         assert (
             'riscv,isa = "rv64imac_zifencei_zicsr_zicntr_zihpm_zba_zbb_zbs_'
@@ -64,7 +65,7 @@ class TestIngridDtsAndDtb:
         assert 'compatible = "ingrid,uart-v1";' in dts
         assert "reg = <0x0 0x00020100 0x0 0x00000100>;" in dts
         assert "interrupts = <2>;" in dts
-        assert "clock-frequency = <50000000>;" in dts
+        assert f"clock-frequency = <{pm.core_clock_hz}>;" in dts
 
         assert "clint0: clint@20200 {" in dts
         assert 'compatible = "ingrid,clint-v1";' in dts
@@ -135,13 +136,14 @@ class TestIngridDtsAndDtb:
         )
         platform_zig_path = tmp_path / "ingrid_platform.zig"
         platform_zig_path.write_text(render_platform_zig(project.platform_map))
+        expected_hz = project.platform_map.core_clock_hz
         harness.write_text(
             'const std = @import("std");\n'
             'const fdt = @import("fdt.zig");\n'
             'const dtb = @embedFile("ingrid.dtb");\n'
             'test "kernel/src/fdt.zig parses real dtc-compiled ingrid.dtb" {\n'
             "    const cfg = try fdt.parseBootConfig(dtb, 0x801F_0000);\n"
-            "    try std.testing.expectEqual(@as(u32, 50_000_000), cfg.timebase_hz);\n"
+            f"    try std.testing.expectEqual(@as(u32, {expected_hz}), cfg.timebase_hz);\n"
             "    try std.testing.expectEqual(@as(usize, 1), cfg.memoryRegions().len);\n"
             "    try std.testing.expectEqual(@as(u64, 0x8000_0000), cfg.memoryRegions()[0].start);\n"
             "    try std.testing.expectEqual(@as(u64, 0x8400_0000), cfg.memoryRegions()[0].end);\n"
@@ -153,7 +155,7 @@ class TestIngridDtsAndDtb:
             "    try std.testing.expectEqual(@as(u64, 0x0002_0100), uart.base);\n"
             "    try std.testing.expectEqual(@as(u64, 0x100), uart.size);\n"
             "    try std.testing.expectEqual(@as(u32, 2), uart.irq.?);\n"
-            "    try std.testing.expectEqual(@as(u32, 50_000_000), uart.clock_hz.?);\n"
+            f"    try std.testing.expectEqual(@as(u32, {expected_hz}), uart.clock_hz.?);\n"
             "    const mbox = cfg.mailbox.?;\n"
             "    try std.testing.expectEqual(@as(u64, 0x0002_0000), mbox.base);\n"
             "    try std.testing.expectEqual(@as(u32, 1), mbox.irq.?);\n"

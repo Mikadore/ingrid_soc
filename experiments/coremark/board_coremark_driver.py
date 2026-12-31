@@ -344,12 +344,13 @@ def main() -> int:
                     args.ingrid_hps, payload, mode, r, bram, mbox, ddr, args.timeout,
                 )
                 iters = res["parsed"]["iterations"]
-                secs = res["d_cycle"] / float(res["telemetry"]["ticks_per_sec_cfg"])
+                cfg_hz = float(res["telemetry"]["ticks_per_sec_cfg"])
+                secs = res["d_cycle"] / cfg_hz
                 score = iters / secs
                 cpi = res["d_cycle"] / float(res["d_instret"])
                 sys.stderr.write(
                     f"  -> VALID: iters={iters}, d_cycle={res['d_cycle']}, "
-                    f"time={secs:.3f}s, CoreMark={score:.4f} ({score/50.0:.5f} CM/MHz), "
+                    f"time={secs:.3f}s, CoreMark={score:.4f} ({score / (cfg_hz / 1e6):.5f} CM/MHz), "
                     f"CPI={cpi:.3f}, c-t={res['cycle_minus_time']}\n"
                 )
                 runs.append(res)

@@ -12,6 +12,15 @@
 //
 // Evaluated in parallel with ingrid_alu in the Compute state on registered
 // operands (prepared.a = rs1, prepared.b = rs2 or shamt).
+//
+// Fmax-optimized Cyclone V architecture:
+//   - 4-level parallel nibble-tree CLZ/CTZ with zero adders (`clzw`/`ctzw`
+//     reuse the lower 32-bit subtree directly).
+//   - Single 3-stage radix-4 cyclic 64-bit right-rotator serving ROL/ROR/RORI,
+//     ROLW/RORW/RORIW (on `{a_w, a_w}`), and BEXT/BEXTI (bit 0), plus a slim
+//     32-bit-input SLLIUW shifter (replaces 8 barrel shifters with 1.5).
+//   - Single 65-bit signed/unsigned subtractor for MIN/MAX/MINU/MAXU.
+//   - Unified bitwise/Zbs lane and balanced 2-level group output mux.
 
 use ingrid_spade::common::BitManipOp;
 
@@ -19,64 +28,72 @@ fn sext_w64(x: uint<32>) -> uint<64> {
     sext(x.as_int()).as_uint()
 }
 
-fn clz32(x: uint<32>) -> uint<6> {
-    if x == 0u32 {
-        32u6
+// 4-bit nibble CLZ: returns (any_bit_set, leading_zeros_in_nibble).
+fn clz4(n: uint<4>) -> (bool, uint<2>) {
+    let nz = n != 0u4;
+    let cnt: uint<2> = if (n & 8u4) != 0u4 {
+        0u2
+    } else if (n & 4u4) != 0u4 {
+        1u2
+    } else if (n & 2u4) != 0u4 {
+        2u2
     } else {
-        let hi16: uint<16> = trunc(x >> 16);
-        let (n16, v16): (uint<6>, uint<16>) = if hi16 == 0u16 { (16u6, trunc(x)) } else { (0u6, hi16) };
-        let hi8: uint<8> = trunc(v16 >> 8);
-        let (n8, v8): (uint<6>, uint<8>) = if hi8 == 0u8 { (trunc(n16 + 8u6), trunc(v16)) } else { (n16, hi8) };
-        let hi4: uint<4> = trunc(v8 >> 4);
-        let (n4, v4): (uint<6>, uint<4>) = if hi4 == 0u4 { (trunc(n8 + 4u6), trunc(v8)) } else { (n8, hi4) };
-        let hi2: uint<2> = trunc(v4 >> 2);
-        let (n2, v2): (uint<6>, uint<2>) = if hi2 == 0u2 { (trunc(n4 + 2u6), trunc(v4)) } else { (n4, hi2) };
-        if (v2 & 2u2) == 0u2 { trunc(n2 + 1u6) } else { n2 }
-    }
+        3u2
+    };
+    (nz, cnt)
 }
 
-fn clz64(x: uint<64>) -> uint<7> {
-    if x == 0u64 {
-        64u7
+// 16-bit chunk CLZ: 2 LUT levels from 4 parallel nibbles, zero adders.
+fn clz16(w: uint<16>) -> (bool, uint<4>) {
+    let (v3, c3) = clz4(trunc(w >> 12));
+    let (v2, c2) = clz4(trunc(w >> 8));
+    let (v1, c1) = clz4(trunc(w >> 4));
+    let (v0, c0) = clz4(trunc(w));
+    let nz = v3 || v2 || v1 || v0;
+    let cnt: uint<4> = if v3 {
+        concat(0u2, c3)
+    } else if v2 {
+        concat(1u2, c2)
+    } else if v1 {
+        concat(2u2, c1)
     } else {
-        let hi32: uint<32> = trunc(x >> 32);
-        if hi32 == 0u32 {
-            let lo_cnt: uint<7> = zext(clz32(trunc(x)));
-            trunc(32u7 + lo_cnt)
-        } else {
-            zext(clz32(hi32))
-        }
-    }
+        concat(3u2, c0)
+    };
+    (nz, cnt)
 }
 
-fn ctz32(x: uint<32>) -> uint<6> {
-    if x == 0u32 {
-        32u6
+// 4-bit nibble CTZ: returns (any_bit_set, trailing_zeros_in_nibble).
+fn ctz4(n: uint<4>) -> (bool, uint<2>) {
+    let nz = n != 0u4;
+    let cnt: uint<2> = if (n & 1u4) != 0u4 {
+        0u2
+    } else if (n & 2u4) != 0u4 {
+        1u2
+    } else if (n & 4u4) != 0u4 {
+        2u2
     } else {
-        let lo16: uint<16> = trunc(x);
-        let (n16, v16): (uint<6>, uint<16>) = if lo16 == 0u16 { (16u6, trunc(x >> 16)) } else { (0u6, lo16) };
-        let lo8: uint<8> = trunc(v16);
-        let (n8, v8): (uint<6>, uint<8>) = if lo8 == 0u8 { (trunc(n16 + 8u6), trunc(v16 >> 8)) } else { (n16, lo8) };
-        let lo4: uint<4> = trunc(v8);
-        let (n4, v4): (uint<6>, uint<4>) = if lo4 == 0u4 { (trunc(n8 + 4u6), trunc(v8 >> 4)) } else { (n8, lo4) };
-        let lo2: uint<2> = trunc(v4);
-        let (n2, v2): (uint<6>, uint<2>) = if lo2 == 0u2 { (trunc(n4 + 2u6), trunc(v4 >> 2)) } else { (n4, lo2) };
-        if (v2 & 1u2) == 0u2 { trunc(n2 + 1u6) } else { n2 }
-    }
+        3u2
+    };
+    (nz, cnt)
 }
 
-fn ctz64(x: uint<64>) -> uint<7> {
-    if x == 0u64 {
-        64u7
+// 16-bit chunk CTZ: 2 LUT levels from 4 parallel nibbles, zero adders.
+fn ctz16(w: uint<16>) -> (bool, uint<4>) {
+    let (v0, c0) = ctz4(trunc(w));
+    let (v1, c1) = ctz4(trunc(w >> 4));
+    let (v2, c2) = ctz4(trunc(w >> 8));
+    let (v3, c3) = ctz4(trunc(w >> 12));
+    let nz = v0 || v1 || v2 || v3;
+    let cnt: uint<4> = if v0 {
+        concat(0u2, c0)
+    } else if v1 {
+        concat(1u2, c1)
+    } else if v2 {
+        concat(2u2, c2)
     } else {
-        let lo32: uint<32> = trunc(x);
-        if lo32 == 0u32 {
-            let hi_cnt: uint<7> = zext(ctz32(trunc(x >> 32)));
-            trunc(32u7 + hi_cnt)
-        } else {
-            zext(ctz32(lo32))
-        }
-    }
+        concat(3u2, c3)
+    };
+    (nz, cnt)
 }
 
 fn cpop8(x: uint<8>) -> uint<4> {
@@ -101,12 +118,6 @@ fn cpop32(x: uint<32>) -> uint<6> {
     let p0: uint<5> = cpop8(trunc(x)) + cpop8(trunc(x >> 8));
     let p1: uint<5> = cpop8(trunc(x >> 16)) + cpop8(trunc(x >> 24));
     p0 + p1
-}
-
-fn cpop64(x: uint<64>) -> uint<7> {
-    let lo: uint<6> = cpop32(trunc(x));
-    let hi: uint<6> = cpop32(trunc(x >> 32));
-    lo + hi
 }
 
 fn orc_byte(b: uint<8>) -> uint<8> {
@@ -137,6 +148,59 @@ fn rev8_64(x: uint<64>) -> uint<64> {
     concat(concat(concat(b0, b1), concat(b2, b3)), concat(concat(b4, b5), concat(b6, b7)))
 }
 
+// Explicit 3-stage radix-4 cyclic 64-bit right-rotator (3 LUT levels total,
+// zero `sh == 0` bypass, serves ROL/ROR/RORI, ROLW/RORW/RORIW, and BEXT/BEXTI).
+fn rot_r64_r4(x: uint<64>, sh: uint<6>) -> uint<64> {
+    let s16: uint<2> = trunc(sh >> 4);
+    let s4: uint<2> = trunc(sh >> 2);
+    let s1: uint<2> = trunc(sh);
+
+    let st0: uint<64> = match s16 {
+        0u2 => x,
+        1u2 => concat(trunc::<uint<64>, uint<16>>(x), trunc::<uint<64>, uint<48>>(x >> 16)),
+        2u2 => concat(trunc::<uint<64>, uint<32>>(x), trunc::<uint<64>, uint<32>>(x >> 32)),
+        _ => concat(trunc::<uint<64>, uint<48>>(x), trunc::<uint<64>, uint<16>>(x >> 48)),
+    };
+    let st1: uint<64> = match s4 {
+        0u2 => st0,
+        1u2 => concat(trunc::<uint<64>, uint<4>>(st0), trunc::<uint<64>, uint<60>>(st0 >> 4)),
+        2u2 => concat(trunc::<uint<64>, uint<8>>(st0), trunc::<uint<64>, uint<56>>(st0 >> 8)),
+        _ => concat(trunc::<uint<64>, uint<12>>(st0), trunc::<uint<64>, uint<52>>(st0 >> 12)),
+    };
+    match s1 {
+        0u2 => st1,
+        1u2 => concat(trunc::<uint<64>, uint<1>>(st1), trunc::<uint<64>, uint<63>>(st1 >> 1)),
+        2u2 => concat(trunc::<uint<64>, uint<2>>(st1), trunc::<uint<64>, uint<62>>(st1 >> 2)),
+        _ => concat(trunc::<uint<64>, uint<3>>(st1), trunc::<uint<64>, uint<61>>(st1 >> 3)),
+    }
+}
+
+// Slim 3-stage radix-4 left-shifter for Zba SLLI.UW (zero-extended 32-bit input).
+fn slliuw_r4(a_w: uint<32>, sh: uint<6>) -> uint<64> {
+    let s16: uint<2> = trunc(sh >> 4);
+    let s4: uint<2> = trunc(sh >> 2);
+    let s1: uint<2> = trunc(sh);
+
+    let st0: uint<64> = match s16 {
+        0u2 => zext(a_w),
+        1u2 => concat(concat(0u16, a_w), 0u16),
+        2u2 => concat(a_w, 0u32),
+        _ => concat(trunc::<uint<32>, uint<16>>(a_w), 0u48),
+    };
+    let st1: uint<64> = match s4 {
+        0u2 => st0,
+        1u2 => concat(trunc::<uint<64>, uint<60>>(st0), 0u4),
+        2u2 => concat(trunc::<uint<64>, uint<56>>(st0), 0u8),
+        _ => concat(trunc::<uint<64>, uint<52>>(st0), 0u12),
+    };
+    match s1 {
+        0u2 => st1,
+        1u2 => concat(trunc::<uint<64>, uint<63>>(st1), 0u1),
+        2u2 => concat(trunc::<uint<64>, uint<62>>(st1), 0u2),
+        _ => concat(trunc::<uint<64>, uint<61>>(st1), 0u3),
+    }
+}
+
 pub entity ingrid_bitmanip(
     op: BitManipOp,
     a: uint<64>,
@@ -144,28 +208,102 @@ pub entity ingrid_bitmanip(
 ) -> uint<64> {
     let a_w: uint<32> = trunc(a);
     let a_uw: uint<64> = zext(a_w);
+    let a_b: uint<8> = trunc(a);
+    let a_h: uint<16> = trunc(a);
     let sh6: uint<6> = trunc(b);
     let sh5: uint<5> = trunc(b);
-    let sh6_7: uint<7> = zext(sh6);
-    let inv_sh6_wide: uint<7> = trunc(64u7 - sh6_7);
-    let inv_sh6: uint<6> = trunc(inv_sh6_wide);
-    let sh5_6: uint<6> = zext(sh5);
-    let inv_sh5_wide: uint<6> = trunc(32u6 - sh5_6);
-    let inv_sh5: uint<5> = trunc(inv_sh5_wide);
 
-    // Share the 64-bit left shifter between ROL and Zba SLLI.UW, and share
-    // the 64-bit right shifter between ROR/RORI and Zbs BEXT/BEXTI.
-    let is_slliuw = match op { BitManipOp::SLLIUW => true, _ => false };
-    let lshift_in: uint<64> = if is_slliuw { a_uw } else { a };
-    let lshift64: uint<64> = lshift_in << zext(sh6);
-    let rshift64: uint<64> = a >> zext(sh6);
+    // 1. Unified 3-stage radix-4 cyclic rotator for ROL/ROR/RORI/ROLW/RORW/RORIW/BEXT/BEXTI.
+    let is_rot_w = match op {
+        BitManipOp::ROLW => true,
+        BitManipOp::RORW => true,
+        BitManipOp::RORIW => true,
+        _ => false,
+    };
+    let neg_sh6: uint<6> = trunc(0u6 - sh6);
+    let neg_sh5: uint<5> = trunc(0u5 - sh5);
+    let rot_in: uint<64> = if is_rot_w { concat(a_w, a_w) } else { a };
+    let rot_sh: uint<6> = match op {
+        BitManipOp::ROL => neg_sh6,
+        BitManipOp::ROLW => zext(neg_sh5),
+        BitManipOp::RORW => zext(sh5),
+        BitManipOp::RORIW => zext(sh5),
+        _ => sh6,
+    };
+    let rot_out: uint<64> = rot_r64_r4(rot_in, rot_sh);
+    let rot_w_out: uint<64> = sext_w64(trunc(rot_out));
+    let slliuw_res: uint<64> = slliuw_r4(a_w, sh6);
 
-    let rol64 = if sh6 == 0u6 { a } else { lshift64 | (a >> zext(inv_sh6)) };
-    let ror64 = if sh6 == 0u6 { a } else { rshift64 | (a << zext(inv_sh6)) };
-    let rol32: uint<32> = if sh5 == 0u5 { a_w } else { (a_w << zext(sh5)) | (a_w >> zext(inv_sh5)) };
-    let ror32: uint<32> = if sh5 == 0u5 { a_w } else { (a_w >> zext(sh5)) | (a_w << zext(inv_sh5)) };
+    // 2. Shared 4-level parallel nibble-tree CLZ/CTZ & shared CPOP32/CPOP64.
+    let w0: uint<16> = trunc(a);
+    let w1: uint<16> = trunc(a >> 16);
+    let w2: uint<16> = trunc(a >> 32);
+    let w3: uint<16> = trunc(a >> 48);
 
-    // Single shared 64-bit shift-and-add datapath for all 7 Zba add ops.
+    let (z3, l3) = clz16(w3);
+    let (z2, l2) = clz16(w2);
+    let (z1, l1) = clz16(w1);
+    let (z0, l0) = clz16(w0);
+    let clz32_cnt: uint<7> = if z1 {
+        concat(0b000u3, l1)
+    } else if z0 {
+        concat(0b001u3, l0)
+    } else {
+        32u7
+    };
+    let clz64_cnt: uint<7> = if z3 {
+        concat(0b000u3, l3)
+    } else if z2 {
+        concat(0b001u3, l2)
+    } else if z1 {
+        concat(0b010u3, l1)
+    } else if z0 {
+        concat(0b011u3, l0)
+    } else {
+        64u7
+    };
+
+    let (t0, r0) = ctz16(w0);
+    let (t1, r1) = ctz16(w1);
+    let (t2, r2) = ctz16(w2);
+    let (t3, r3) = ctz16(w3);
+    let ctz32_cnt: uint<7> = if t0 {
+        concat(0b000u3, r0)
+    } else if t1 {
+        concat(0b001u3, r1)
+    } else {
+        32u7
+    };
+    let ctz64_cnt: uint<7> = if t0 {
+        concat(0b000u3, r0)
+    } else if t1 {
+        concat(0b001u3, r1)
+    } else if t2 {
+        concat(0b010u3, r2)
+    } else if t3 {
+        concat(0b011u3, r3)
+    } else {
+        64u7
+    };
+
+    let cpop_lo: uint<6> = cpop32(a_w);
+    let cpop_hi: uint<6> = cpop32(trunc(a >> 32));
+    let cpop64_cnt: uint<7> = cpop_lo + cpop_hi;
+    let cpop32_cnt: uint<7> = zext(cpop_lo);
+    let bext_cnt: uint<7> = zext(trunc::<uint<64>, uint<1>>(rot_out));
+
+    // Narrow 7-bit mux for all count + single-bit extract ops.
+    let count7: uint<7> = match op {
+        BitManipOp::CLZ => clz64_cnt,
+        BitManipOp::CLZW => clz32_cnt,
+        BitManipOp::CTZ => ctz64_cnt,
+        BitManipOp::CTZW => ctz32_cnt,
+        BitManipOp::CPOP => cpop64_cnt,
+        BitManipOp::CPOPW => cpop32_cnt,
+        _ => bext_cnt,
+    };
+
+    // 3. Single shared 64-bit shift-and-add datapath for all 7 Zba add ops.
     let zba_base: uint<64> = match op {
         BitManipOp::ADDUW => a_uw,
         BitManipOp::SH1ADDUW => a_uw,
@@ -184,41 +322,70 @@ pub entity ingrid_bitmanip(
     };
     let zba_sum: uint<64> = trunc(zba_lhs + b);
 
-    // Zbs single-bit one-hot mask and bit extract.
+    // 4. Single 65-bit signed/unsigned comparator for MAX/MAXU/MIN/MINU.
+    let a65: uint<65> = zext(a);
+    let b65: uint<65> = zext(b);
+    let diff65: uint<65> = trunc(a65 - b65);
+    let a_ltu_b: bool = (diff65 >> 64) != 0u65;
+    let a_msb: bool = (a >> 63) != 0u64;
+    let b_msb: bool = (b >> 63) != 0u64;
+    let is_signed_mm = match op {
+        BitManipOp::MAX => true,
+        BitManipOp::MIN => true,
+        _ => false,
+    };
+    let a_lt_b: bool = if is_signed_mm && (a_msb != b_msb) { a_msb } else { a_ltu_b };
+    let want_min = match op {
+        BitManipOp::MIN => true,
+        BitManipOp::MINU => true,
+        _ => false,
+    };
+    let minmax_res: uint<64> = if want_min == a_lt_b { a } else { b };
+
+    // 5. Unified bitwise + Zbs single-bit mask lane.
+    let is_zbs_mask = match op {
+        BitManipOp::BCLR => true,
+        BitManipOp::BCLRI => true,
+        BitManipOp::BINV => true,
+        BitManipOp::BINVI => true,
+        BitManipOp::BSET => true,
+        BitManipOp::BSETI => true,
+        _ => false,
+    };
     let bit_mask: uint<64> = 1u64 << zext(sh6);
-    let bclr_res: uint<64> = a & (bit_mask ^ 0xFFFFFFFFFFFFFFFFu64);
-    let binv_res: uint<64> = a ^ bit_mask;
-    let bset_res: uint<64> = a | bit_mask;
-    let bext_res: uint<64> = rshift64 & 1u64;
+    let bw_rhs: uint<64> = if is_zbs_mask { bit_mask } else { b };
+    let bitwise_res: uint<64> = match op {
+        BitManipOp::ANDN => a & (bw_rhs ^ 0xFFFFFFFFFFFFFFFFu64),
+        BitManipOp::BCLR => a & (bw_rhs ^ 0xFFFFFFFFFFFFFFFFu64),
+        BitManipOp::BCLRI => a & (bw_rhs ^ 0xFFFFFFFFFFFFFFFFu64),
+        BitManipOp::ORN => a | (bw_rhs ^ 0xFFFFFFFFFFFFFFFFu64),
+        BitManipOp::XNOR => (a ^ bw_rhs) ^ 0xFFFFFFFFFFFFFFFFu64,
+        BitManipOp::BINV => a ^ bw_rhs,
+        BitManipOp::BINVI => a ^ bw_rhs,
+        _ => a | bw_rhs,
+    };
 
-    let a_b: uint<8> = trunc(a);
-    let a_h: uint<16> = trunc(a);
-
-    match op {
-        BitManipOp::ANDN => a & (b ^ 0xFFFFFFFFFFFFFFFFu64),
-        BitManipOp::ORN => a | (b ^ 0xFFFFFFFFFFFFFFFFu64),
-        BitManipOp::XNOR => (a ^ b) ^ 0xFFFFFFFFFFFFFFFFu64,
-        BitManipOp::CLZ => zext(clz64(a)),
-        BitManipOp::CLZW => zext(clz32(a_w)),
-        BitManipOp::CTZ => zext(ctz64(a)),
-        BitManipOp::CTZW => zext(ctz32(a_w)),
-        BitManipOp::CPOP => zext(cpop64(a)),
-        BitManipOp::CPOPW => zext(cpop32(a_w)),
-        BitManipOp::MAX => if a.as_int() >= b.as_int() { a } else { b },
-        BitManipOp::MAXU => if a >= b { a } else { b },
-        BitManipOp::MIN => if a.as_int() < b.as_int() { a } else { b },
-        BitManipOp::MINU => if a < b { a } else { b },
+    // 6. Balanced 2-level group output mux.
+    let fast_grp: uint<64> = match op {
         BitManipOp::SEXTB => sext(a_b.as_int()).as_uint(),
         BitManipOp::SEXTH => sext(a_h.as_int()).as_uint(),
         BitManipOp::ZEXTH => zext(a_h),
-        BitManipOp::ROL => rol64,
-        BitManipOp::ROLW => sext_w64(rol32),
-        BitManipOp::ROR => ror64,
-        BitManipOp::RORW => sext_w64(ror32),
-        BitManipOp::RORI => ror64,
-        BitManipOp::RORIW => sext_w64(ror32),
         BitManipOp::ORCB => orcb64(a),
         BitManipOp::REV8 => rev8_64(a),
+        BitManipOp::MAX => minmax_res,
+        BitManipOp::MAXU => minmax_res,
+        BitManipOp::MIN => minmax_res,
+        BitManipOp::MINU => minmax_res,
+        _ => bitwise_res,
+    };
+    let slow_grp: uint<64> = match op {
+        BitManipOp::ROL => rot_out,
+        BitManipOp::ROR => rot_out,
+        BitManipOp::RORI => rot_out,
+        BitManipOp::ROLW => rot_w_out,
+        BitManipOp::RORW => rot_w_out,
+        BitManipOp::RORIW => rot_w_out,
+        BitManipOp::SLLIUW => slliuw_res,
         BitManipOp::ADDUW => zba_sum,
         BitManipOp::SH1ADD => zba_sum,
         BitManipOp::SH2ADD => zba_sum,
@@ -226,16 +393,36 @@ pub entity ingrid_bitmanip(
         BitManipOp::SH1ADDUW => zba_sum,
         BitManipOp::SH2ADDUW => zba_sum,
         BitManipOp::SH3ADDUW => zba_sum,
-        BitManipOp::SLLIUW => lshift64,
-        BitManipOp::BCLR => bclr_res,
-        BitManipOp::BCLRI => bclr_res,
-        BitManipOp::BEXT => bext_res,
-        BitManipOp::BEXTI => bext_res,
-        BitManipOp::BINV => binv_res,
-        BitManipOp::BINVI => binv_res,
-        BitManipOp::BSET => bset_res,
-        BitManipOp::BSETI => bset_res,
-        BitManipOp::None => 0u64,
+        _ => zext(count7),
+    };
+    let use_fast = match op {
+        BitManipOp::ANDN => true,
+        BitManipOp::ORN => true,
+        BitManipOp::XNOR => true,
+        BitManipOp::BCLR => true,
+        BitManipOp::BCLRI => true,
+        BitManipOp::BINV => true,
+        BitManipOp::BINVI => true,
+        BitManipOp::BSET => true,
+        BitManipOp::BSETI => true,
+        BitManipOp::SEXTB => true,
+        BitManipOp::SEXTH => true,
+        BitManipOp::ZEXTH => true,
+        BitManipOp::ORCB => true,
+        BitManipOp::REV8 => true,
+        BitManipOp::MAX => true,
+        BitManipOp::MAXU => true,
+        BitManipOp::MIN => true,
+        BitManipOp::MINU => true,
+        _ => false,
+    };
+    let is_none = match op { BitManipOp::None => true, _ => false };
+    if is_none {
+        0u64
+    } else if use_fast {
+        fast_grp
+    } else {
+        slow_grp
     }
 }
 

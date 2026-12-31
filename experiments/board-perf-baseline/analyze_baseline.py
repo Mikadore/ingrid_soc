@@ -15,7 +15,21 @@ import math
 import statistics
 from pathlib import Path
 
-CONFIGURED_CLOCK_HZ = 50_000_000.0
+REPO_ROOT = Path(__file__).resolve().parents[2]
+PLATFORM_JSON = REPO_ROOT / "build" / "generated" / "ingrid_platform.json"
+
+
+def _load_configured_clock_hz(bundle: dict) -> float:
+    for key in ("configured_clock_hz", "core_clock_hz"):
+        val = bundle.get("board", {}).get(key)
+        if isinstance(val, (int, float)) and val > 0:
+            return float(val)
+    if PLATFORM_JSON.is_file():
+        meta = json.loads(PLATFORM_JSON.read_text(encoding="utf-8"))
+        val = meta.get("core_clock_hz")
+        if isinstance(val, (int, float)) and val > 0:
+            return float(val)
+    return 50_000_000.0
 
 CASE_META: dict[int, tuple[str, str, str]] = {
     0: ("empty_direct", "0_envelope", "Back-to-back csrr cycle/instret/time"),
@@ -293,12 +307,13 @@ def main() -> int:
     s_by_name = {r["name"]: r for r in smode_summary}
     m_by_name = {r["name"]: r for r in mmode_summary}
 
+    configured_clock_hz = _load_configured_clock_hz(bundle)
     derived = {
-        "configured_clock_hz": CONFIGURED_CLOCK_HZ,
+        "configured_clock_hz": configured_clock_hz,
         "observed_clock_hz_median": observed_clock_hz,
         "observed_clock_hz_stats_time": cal_hz_time,
         "observed_clock_hz_stats_cycle": cal_hz_cyc,
-        "clock_error_ppm": ((observed_clock_hz - CONFIGURED_CLOCK_HZ) / CONFIGURED_CLOCK_HZ) * 1e6,
+        "clock_error_ppm": ((observed_clock_hz - configured_clock_hz) / configured_clock_hz) * 1e6,
         "ordering_decomposition_smode": {
             "fence_noop_cyc_per_op": s_by_name["fence_noop"]["adj_cycles_median"] / 64.0,
             "fence_clean_cyc_per_op": s_by_name["fence_clean"]["adj_cycles_median"] / 64.0,
@@ -371,7 +386,7 @@ def main() -> int:
     (out_dir / "analysis.json").write_text(json.dumps(analysis_json, indent=2) + "\n", encoding="utf-8")
 
     # Print concise stdout digest
-    print(f"Observed core clock (median of {len(cal)}x 0.5s): {observed_clock_hz / 1e6:.6f} MHz ({derived['clock_error_ppm']:+.1f} ppm vs 50.000 MHz)")
+    print(f"Observed core clock (median of {len(cal)}x 0.5s): {observed_clock_hz / 1e6:.6f} MHz ({derived['clock_error_ppm']:+.1f} ppm vs {configured_clock_hz / 1e6:.3f} MHz)")
     print(f"S-mode cases: {len(smode_summary)}, M-mode cases: {len(mmode_summary)}")
     print("\n=== S-MODE SUMMARY (median adj cycles / instret / CPI / elapsed us / throughput) ===")
     for r in smode_summary:
