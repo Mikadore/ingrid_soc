@@ -1153,6 +1153,7 @@ pub(crate) mod test_support {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn raw_write_slot(
         mem: &SharedMem,
         ring_offset: u64,

@@ -386,6 +386,7 @@ fn platform_constants_match_the_docs19_contract() {
     assert_eq!(platform::BRINGUP_DRAIN_STAGE_DRAIN_DDR, 8);
     assert_eq!(platform::BRINGUP_DRAIN_STAGE_INVAL_CACHE, 9);
     assert_eq!(platform::BRINGUP_DRAIN_STAGE_HOLD_RESET, 10);
+    assert_eq!(platform::BRINGUP_DRAIN_STAGE_BARRIER_PLIC, 11);
 }
 
 // ---------------------------------------------------------------------------
@@ -1405,7 +1406,7 @@ fn irq_and_core_status_decode_all_documented_fields() {
     assert_eq!(weird.result, CoreResult::Unknown(3));
     assert_eq!(weird.result_name(), "unknown");
     assert_eq!(Caps::decode(0).version, 0);
-    assert_eq!(IrqStatus::decode(0).pending, false);
+    assert!(!IrqStatus::decode(0).pending);
     assert_eq!(CoreStatus::decode(0).result, CoreResult::None);
 }
 
@@ -2452,10 +2453,7 @@ fn cache_ctrl_protocol_commands_status_and_error_clear() {
     )
     .unwrap();
     assert!(matches!(cache.drain(false, 10), Err(CacheCtrlError::Busy)));
-    assert_eq!(
-        CacheStatus::decode(platform::CACHE_CTRL_STATUS_BUSY_MASK).busy,
-        true
-    );
+    assert!(CacheStatus::decode(platform::CACHE_CTRL_STATUS_BUSY_MASK).busy);
 
     // Bad ID fails identity check.
     mmio.write64(platform::CACHE_CTRL_ID as usize, 0xBAD0_CACE)
@@ -2477,7 +2475,8 @@ fn bringup_four_bit_drain_stage_decodes_all_ddr_and_cache_stages() {
         (8, DrainStage::DrainDdr, "drain_ddr"),
         (9, DrainStage::InvalCache, "inval_cache"),
         (10, DrainStage::HoldReset, "hold_reset"),
-        (11, DrainStage::Unknown(11), "unknown"),
+        (11, DrainStage::BarrierPlic, "barrier_plic"),
+        (12, DrainStage::Unknown(12), "unknown"),
         (15, DrainStage::Unknown(15), "unknown"),
     ];
     for (raw, expected, name) in cases {
@@ -3027,14 +3026,17 @@ mod mbox_hps_irq {
             | (1u64 << platform::MBOX_CORE_STATUS_READY_BIT)
     }
 
+    type EnableHook = RefCell<Box<dyn FnMut(u32) -> Result<(), UioError>>>;
+    type WaitHook = RefCell<Box<dyn FnMut(u32, Option<Duration>) -> Result<u32, UioError>>>;
+
     /// Scriptable `IrqWaiter` that lets each test inject exact race
     /// interleavings around `enable_irq()` and `wait_irq()` against a shared
     /// mailbox MMIO buffer.
     struct ScriptedWaiter {
         enable_calls: AtomicU32,
         wait_calls: AtomicU32,
-        on_enable: RefCell<Box<dyn FnMut(u32) -> Result<(), UioError>>>,
-        on_wait: RefCell<Box<dyn FnMut(u32, Option<Duration>) -> Result<u32, UioError>>>,
+        on_enable: EnableHook,
+        on_wait: WaitHook,
     }
 
     impl ScriptedWaiter {
@@ -4288,7 +4290,7 @@ mod hal_and_sim {
                 SimOpcode::Read => {
                     let width = req.width_or_len as usize;
                     let off = req.arg0 as usize;
-                    if !matches!(width, 1 | 2 | 4) || off % width != 0 {
+                    if !matches!(width, 1 | 2 | 4) || !off.is_multiple_of(width) {
                         return (ResponseHeader::error(SimStatus::InvalidArg), Vec::new(), false);
                     }
                     let Some(mem) = self.mem_mut(req.space) else {
@@ -4307,7 +4309,7 @@ mod hal_and_sim {
                 SimOpcode::Write => {
                     let width = req.width_or_len as usize;
                     let off = req.arg0 as usize;
-                    if !matches!(width, 1 | 2 | 4) || off % width != 0 {
+                    if !matches!(width, 1 | 2 | 4) || !off.is_multiple_of(width) {
                         return (ResponseHeader::error(SimStatus::InvalidArg), Vec::new(), false);
                     }
                     let Some(mem) = self.mem_mut(req.space) else {

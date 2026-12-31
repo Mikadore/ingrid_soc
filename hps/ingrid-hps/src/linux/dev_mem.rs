@@ -58,7 +58,7 @@ impl DevMem {
             ));
         }
         let page_size = Self::page_size();
-        if physical_base % (page_size as u64) != 0 {
+        if !physical_base.is_multiple_of(page_size as u64) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(

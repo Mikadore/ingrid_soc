@@ -1431,7 +1431,7 @@ fn run_mbox(hps: &IngridHps, cmd: MboxCommand) -> i32 {
     match cmd {
         MboxCommand::Info { device } => match hps.mbox_info(&device) {
             Ok(info) => {
-                print_mbox_info(&hps, &info);
+                print_mbox_info(hps, &info);
                 if info.id_ok && info.caps_ok { 0 } else { 1 }
             }
             Err(err) => {

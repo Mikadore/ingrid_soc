@@ -475,7 +475,7 @@ fn e2e_ddr_proof_gt_128kib_with_wait_states_latency_and_stalled_warm_restart() {
     };
     let proof_len = fs::metadata(&env.ddr_proof).unwrap().len();
     assert!(
-        proof_len > 96 * 1024 && proof_len > 128 * 1024,
+        proof_len > 128 * 1024,
         "ddr-proof.bin must exceed legacy 96 KiB payload & 128 KiB BRAM limits (got {proof_len} B)"
     );
 
@@ -537,11 +537,11 @@ fn e2e_ddr_proof_gt_128kib_with_wait_states_latency_and_stalled_warm_restart() {
         "low_pc outside DDR: 0x{low_pc:016x}"
     );
     assert!(
-        high_pc >= platform::DDR_CORE_BASE + 0x22000 && high_pc < platform::DDR_CORE_END,
+        (platform::DDR_CORE_BASE + 0x22000..platform::DDR_CORE_END).contains(&high_pc),
         "high_pc did not execute past +136 KiB in DDR: 0x{high_pc:016x}"
     );
     assert!(
-        live_sp >= platform::DDR_CORE_BASE + 0x20000 && live_sp <= platform::DDR_CORE_END,
+        (platform::DDR_CORE_BASE + 0x20000..=platform::DDR_CORE_END).contains(&live_sp),
         "live_sp not on DDR stack: 0x{live_sp:016x}"
     );
     assert_ne!(rodata_sum, 0, "rodata checksum unexpectedly zero");
@@ -1261,7 +1261,7 @@ fn e2e_smode_monitor_ssip_usb_tx_data_malformed_wrap_and_overflow() {
         let bad_events: &[(u32, u64, u64, u64)] = &[
             (0, 0, 16, 0xBAD0),                                           // zero event_id
             (u32::from(platform::M2S_EVENT_UART_RX), 0, 1, 0xBAD1),       // M-internal UART_RX rejected from HPS
-            (0x00BE_EF, 0, 16, 0xBAD2),                                   // unknown event_id
+            (0x0000_BEEF, 0, 16, 0xBAD2),                                 // unknown event_id
             (u32::from(platform::M2S_EVENT_USB_TX_DATA), 0, 0, 0xBAD3),   // zero len
             (u32::from(platform::M2S_EVENT_USB_TX_DATA), 800, 200, 0xBAD4), // offset + len > 896
             (
@@ -1359,9 +1359,9 @@ fn e2e_smode_monitor_ssip_usb_tx_data_malformed_wrap_and_overflow() {
 
     // Step tiny slices (400 ns = 20 core cycles) between doorbells so M-monitor
     // immediately preempts S-mode on every MEI and saturates the 16-slot ring.
-    let mut seq = mbox_direct.doorbell_count().unwrap() + 1;
+    let seq_base = mbox_direct.doorbell_count().unwrap() + 1;
     let burst_total = 24u64;
-    for k in 0..burst_total {
+    for (k, seq) in (0..burst_total).zip(seq_base..) {
         // Wait for M-monitor ACK (clears IRQ_STATUS.PENDING in ~40 cycles).
         for _ in 0..500 {
             if !mbox_direct.irq_status().unwrap().pending {
@@ -1383,7 +1383,6 @@ fn e2e_smode_monitor_ssip_usb_tx_data_malformed_wrap_and_overflow() {
             )
             .unwrap();
         assert!(sent, "doorbell unexpectedly busy on burst #{k}");
-        seq += 1;
         ctrl.step_ns(400).unwrap();
     }
 

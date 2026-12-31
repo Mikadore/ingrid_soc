@@ -669,6 +669,7 @@ impl Mailbox {
 
     /// Waits for `IRQ_STATUS.PENDING == 0`, stages and rings `MBOX_CMD_EVENT`,
     /// and optionally waits for the M-mode monitor to acknowledge the doorbell.
+    #[allow(clippy::too_many_arguments)]
     pub fn send_event(
         &self,
         event_id: u32,
@@ -1031,10 +1032,10 @@ impl Mailbox {
                     waited_on_irq,
                 });
             }
-            if let Some(d) = deadline_ns {
-                if self.clock.now_ns() >= d {
-                    return Err(WaitError::Timeout);
-                }
+            if let Some(d) = deadline_ns
+                && self.clock.now_ns() >= d
+            {
+                return Err(WaitError::Timeout);
             }
             waiter.enable_irq().map_err(WaitError::Irq)?;
             let remaining =

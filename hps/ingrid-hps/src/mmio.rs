@@ -399,12 +399,12 @@ impl Mmio {
         if offset > len || end > len {
             return Err(AccessError::AccessOutOfBounds);
         }
-        if offset % alignment != 0 {
+        if !offset.is_multiple_of(alignment) {
             return Err(AccessError::AccessMisaligned);
         }
         if let MmioInner::Mapped { base, .. } = &self.inner {
             let address = *base as usize;
-            if address % alignment != 0 {
+            if !address.is_multiple_of(alignment) {
                 return Err(AccessError::AccessMisaligned);
             }
         }

@@ -69,10 +69,10 @@ impl CliSimHarness {
 
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
-            if let Ok(client) = SimClient::connect(&socket_path) {
-                if client.ping().is_ok() {
-                    break;
-                }
+            if let Ok(client) = SimClient::connect(&socket_path)
+                && client.ping().is_ok()
+            {
+                break;
             }
             if let Some(status) = child.try_wait().expect("try_wait failed") {
                 let out = child.wait_with_output().expect("wait_with_output failed");
@@ -321,7 +321,7 @@ fn cli_e2e_sequential_commands_against_persistent_verilator_simulator() {
     );
     assert!(ddr_ver.contains("DDR verify OK"), "{ddr_ver}");
 
-    let client = SimClient::connect(&self_socket(&sim)).unwrap();
+    let client = SimClient::connect(self_socket(&sim)).unwrap();
     let mut tx = client.uart_take_tx(0).unwrap();
     for _ in 0..40 {
         if tx.len() >= 8 {
