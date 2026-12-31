@@ -340,6 +340,26 @@ class ZigImageConfig:
         return self.build_dir / f"{self.artifact}.audit.txt"
 
     @property
+    def opensbi_elf(self) -> PurePosixPath | None:
+        return None if self.opensbi_artifact is None else self.build_dir / f"{self.opensbi_artifact}.elf"
+
+    @property
+    def opensbi_dis(self) -> PurePosixPath | None:
+        return None if self.opensbi_artifact is None else self.build_dir / f"{self.opensbi_artifact}.dis"
+
+    @property
+    def opensbi_bin(self) -> PurePosixPath | None:
+        return None if self.opensbi_artifact is None else self.build_dir / f"{self.opensbi_artifact}.bin"
+
+    @property
+    def opensbi_map(self) -> PurePosixPath | None:
+        return None if self.opensbi_artifact is None else self.build_dir / f"{self.opensbi_artifact}.map"
+
+    @property
+    def opensbi_audit(self) -> PurePosixPath | None:
+        return None if self.opensbi_artifact is None else self.build_dir / f"{self.opensbi_artifact}.audit.txt"
+
+    @property
     def hex(self) -> PurePosixPath:
         return self.build_dir / f"{self.artifact}.hex"
 
@@ -365,6 +385,10 @@ class ZigKernelConfig:
     region_name: str
     region_base: int
     region_size: int
+    opensbi_artifact: str | None = None
+    opensbi_linker_script: PurePosixPath | None = None
+    opensbi_region_base: int | None = None
+    opensbi_region_size: int | None = None
 
     @property
     def zig_cache_dir(self) -> PurePosixPath:
@@ -401,6 +425,26 @@ class ZigKernelConfig:
     @property
     def audit(self) -> PurePosixPath:
         return self.build_dir / f"{self.artifact}.audit.txt"
+
+    @property
+    def opensbi_elf(self) -> PurePosixPath | None:
+        return None if self.opensbi_artifact is None else self.build_dir / f"{self.opensbi_artifact}.elf"
+
+    @property
+    def opensbi_dis(self) -> PurePosixPath | None:
+        return None if self.opensbi_artifact is None else self.build_dir / f"{self.opensbi_artifact}.dis"
+
+    @property
+    def opensbi_bin(self) -> PurePosixPath | None:
+        return None if self.opensbi_artifact is None else self.build_dir / f"{self.opensbi_artifact}.bin"
+
+    @property
+    def opensbi_map(self) -> PurePosixPath | None:
+        return None if self.opensbi_artifact is None else self.build_dir / f"{self.opensbi_artifact}.map"
+
+    @property
+    def opensbi_audit(self) -> PurePosixPath | None:
+        return None if self.opensbi_artifact is None else self.build_dir / f"{self.opensbi_artifact}.audit.txt"
 
 
 @dataclass(frozen=True)

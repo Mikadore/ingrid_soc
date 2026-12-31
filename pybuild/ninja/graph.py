@@ -386,13 +386,31 @@ def _firmware(
 
     if project.kernel is not None:
         kcfg = project.kernel
-        k_outputs = (
+        has_opensbi_kernel = (
+            kcfg.opensbi_elf is not None
+            and kcfg.opensbi_dis is not None
+            and kcfg.opensbi_bin is not None
+            and kcfg.opensbi_map is not None
+            and kcfg.opensbi_audit is not None
+            and kcfg.opensbi_region_base is not None
+            and kcfg.opensbi_region_size is not None
+        )
+        k_outputs_list = [
             str(kcfg.elf),
             str(kcfg.dis),
             str(kcfg.bin),
             str(kcfg.map),
             str(kcfg.audit),
-        )
+        ]
+        if has_opensbi_kernel:
+            k_outputs_list.extend([
+                str(kcfg.opensbi_elf),
+                str(kcfg.opensbi_dis),
+                str(kcfg.opensbi_bin),
+                str(kcfg.opensbi_map),
+                str(kcfg.opensbi_audit),
+            ])
+        k_outputs = tuple(k_outputs_list)
         if not zig_ready:
             results.append(
                 TargetResult(
@@ -408,10 +426,16 @@ def _firmware(
                 )
             )
         else:
+            extra_kernel_inputs = (
+                (kcfg.opensbi_linker_script,)
+                if kcfg.opensbi_linker_script is not None
+                else ()
+            )
             kernel_inputs = tuple(dict.fromkeys((
                 kcfg.build_zig,
                 kcfg.build_zon,
                 kcfg.linker_script,
+                *extra_kernel_inputs,
                 *kcfg.sources,
                 *kcfg.generated_inputs,
             )))
@@ -423,16 +447,29 @@ def _firmware(
                 f"-Doptimize={kcfg.optimize}",
                 "-Dplatform_zig=../build/generated/ingrid_platform.zig",
             ])
+            elf_outputs = (
+                (kcfg.elf, kcfg.opensbi_elf)
+                if has_opensbi_kernel and kcfg.opensbi_elf is not None
+                else (kcfg.elf,)
+            )
+            copy_cmds = [
+                f"cp {shq(str(kcfg.zig_prefix_dir / 'bin' / f'{kcfg.artifact}.elf'))} "
+                f"{shq(str(kcfg.elf))}"
+            ]
+            if has_opensbi_kernel and kcfg.opensbi_elf is not None:
+                copy_cmds.append(
+                    f"cp {shq(str(kcfg.zig_prefix_dir / 'bin' / f'{kcfg.opensbi_artifact}.elf'))} "
+                    f"{shq(str(kcfg.opensbi_elf))}"
+                )
             edges.append(
                 NinjaEdge(
                     rule="ZIG_KERNEL",
-                    outputs=(kcfg.elf,),
+                    outputs=elf_outputs,
                     inputs=kernel_inputs,
                     command=(
                         f"mkdir -p {shq(str(kcfg.build_dir))} && "
                         f"(cd {shq(str(kcfg.project_dir))} && {zig_build_cmd}) && "
-                        f"cp {shq(str(kcfg.zig_prefix_dir / 'bin' / f'{kcfg.artifact}.elf'))} "
-                        f"{shq(str(kcfg.elf))}"
+                        + " && ".join(copy_cmds)
                     ),
                     description=(
                         f"zig build {kcfg.name} ({kcfg.target}, {kcfg.isa}, "
@@ -494,6 +531,70 @@ def _firmware(
                     description=f"ISA audit ({kcfg.isa}) {kcfg.audit}",
                 )
             )
+            if (
+                has_opensbi_kernel
+                and kcfg.opensbi_elf is not None
+                and kcfg.opensbi_dis is not None
+                and kcfg.opensbi_bin is not None
+                and kcfg.opensbi_map is not None
+                and kcfg.opensbi_audit is not None
+                and kcfg.opensbi_region_base is not None
+                and kcfg.opensbi_region_size is not None
+            ):
+                edges.append(
+                    NinjaEdge(
+                        rule="ELF_VIEWS",
+                        outputs=(kcfg.opensbi_dis, kcfg.opensbi_map),
+                        inputs=(kcfg.opensbi_elf,),
+                        implicit=(views_script, check_script),
+                        command=shjoin([
+                            py, str(views_script),
+                            "--elf", str(kcfg.opensbi_elf),
+                            "--dis", str(kcfg.opensbi_dis),
+                            "--map", str(kcfg.opensbi_map),
+                            "--region-name", kcfg.region_name,
+                            "--region-base", hex(kcfg.opensbi_region_base),
+                            "--region-size", hex(kcfg.opensbi_region_size),
+                            "--end-symbol", "_kernel_end",
+                            "--isa", kcfg.isa,
+                        ]),
+                        description=f"ELF dis/map views + region check for {kcfg.name} (opensbi)",
+                    )
+                )
+                edges.append(
+                    NinjaEdge(
+                        rule="ZIG_OBJCOPY",
+                        outputs=(kcfg.opensbi_bin,),
+                        inputs=(kcfg.opensbi_elf,),
+                        command=shjoin([
+                            str(zig.path), "objcopy", "-O", "binary",
+                            str(kcfg.opensbi_elf), str(kcfg.opensbi_bin),
+                        ]),
+                        description=f"zig objcopy binary image {kcfg.opensbi_bin}",
+                    )
+                )
+                opensbi_audit_tmp = str(kcfg.opensbi_audit) + ".tmp"
+                edges.append(
+                    NinjaEdge(
+                        rule="RV64_AUDIT",
+                        outputs=(kcfg.opensbi_audit,),
+                        inputs=(kcfg.opensbi_elf, kcfg.opensbi_bin, platform_json),
+                        implicit=(check_script,),
+                        command=(
+                            f"rm -f {shq(str(kcfg.opensbi_audit))} {shq(opensbi_audit_tmp)} && "
+                            + shjoin([
+                                py, str(check_script),
+                                "--elf", str(kcfg.opensbi_elf),
+                                "--bin", str(kcfg.opensbi_bin),
+                                "--platform-json", str(platform_json),
+                                "--kind", "kernel-opensbi",
+                                "--isa", kcfg.isa,
+                            ])
+                            + f" > {shq(opensbi_audit_tmp)} && mv {shq(opensbi_audit_tmp)} {shq(str(kcfg.opensbi_audit))}"
+                        ),
+                        description=f"ISA audit ({kcfg.isa}, opensbi) {kcfg.opensbi_audit}",
+                    )
+                )
             aliases.append(NinjaAlias(ALIAS_INGRID_KERNEL, k_outputs))
             results.append(
                 TargetResult(

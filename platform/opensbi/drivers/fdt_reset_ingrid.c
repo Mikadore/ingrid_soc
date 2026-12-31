@@ -56,9 +56,11 @@ static void ingrid_system_reset(u32 type, u32 reason)
 	u64 payload = ((u64)reason << 32) | (u64)type;
 
 	if (ingrid_result_base) {
-		writeq(magic, ingrid_result_base + INGRID_RESULT_MAGIC_OFFSET);
+		/* Publish payload/status before magic (publish-last convention). */
 		writeq(payload,
 		       ingrid_result_base + INGRID_RESULT_STATUS_OFFSET);
+		wmb();
+		writeq(magic, ingrid_result_base + INGRID_RESULT_MAGIC_OFFSET);
 	}
 
 	mb();
