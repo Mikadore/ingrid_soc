@@ -12,7 +12,7 @@ The top-level entity `ingrid_spade_core` orchestrates variable-length 16-bit/32-
 
 | Port | Direction | Spade Type | Width | Domain / Timing | Description |
 |---|---|---|---:|---|---|
-| `clk` | Input | `clock` | 1 | Core clock (`50 MHz` default) | Rising-edge synchronous clock (`core_pll.outclk0` in GHRD, configured via `build.py`). |
+| `clk` | Input | `clock` | 1 | Core clock (`80 MHz` default) | Rising-edge synchronous clock (`core_pll.outclk0` in GHRD, configured via `build.py`). |
 | `rst` | Input | `bool` | 1 | Synchronous, active-high | Clears FSM, `pc`, `fetched_r`, `prepared`, reservation, `sc_failed_r`, trap/CSR latches, regfile, CSRs, MDU, and memory adapter. |
 | `avm_waitrequest` | Input | `bool` | 1 | Core clock | Avalon-MM stall signal (`waitrequestAllowance = 0`). |
 | `avm_readdata` | Input | `uint<64>` | 64 | Core clock | 64-bit little-endian Avalon-MM read data bus. |
@@ -54,7 +54,7 @@ The top-level entity `ingrid_spade_core` orchestrates variable-length 16-bit/32-
 |---|---|---|---|
 | `state` | `CoreState` | `CoreState::FetchRequest` | Current top-level FSM state (27 variants, including `FetchTranslate`..`CboTranslate`, `CboZeroRequest`/`CboZeroResponse`, and `DataMisalignPmp`). |
 | `pc` | `uint<64>` | `0u64` | Architectural 64-bit program counter; held constant during multi-cycle execution until commit or `TrapEntry`. |
-| `pc_plus_2_r` / `pc_plus_2_in_range_r` | `uint<64>` / `bool` | `0u64` / `true` | Registered `pc + 2` and 32-bit range flag captured in `FetchRequest` so Beat-2 continuation PMP checks in `FetchResponse` never pay a 64-bit adder. |
+| `pc_plus_2_r` / `pc_plus_4_r` / `*_in_range_r` | `uint<64>` / `bool` | `0u64` / `true` | Registered `pc + 2`, `pc + 4`, and 32-bit range flags captured in `FetchRequest` so Beat-2 continuation PMP checks and `seq_ok` in `Execute`/`Compute`/`MduRequest` reduce to 1-LUT FF muxes with zero 64-bit adders. |
 | `fetched_r` / `fetch_lo_half_r` | `FetchedInstruction` / `uint<16>` | Zeroed (`length_bytes = 4`) / `0u16` | Registered raw/canonical instruction word and length (`2` or `4` bytes), plus Beat-1 low halfword for `(pc & 7) == 6` 2-beat straddles. |
 | `prepared` | `PreparedExec` | Zeroed / `AluOp::ADD` / `None` / `false` | Execution context captured at the end of `Execute` and held stable through `Compute`, `CsrCommit`, `Data*`, `Cbo*`, and `Mdu*`. |
 | `data_addr_r` | `uint<64>` | `0u64` | Effective data/atomic/CBO address registered on `Compute -> DataRequest` / `CboCheck`, decoupling `ingrid_alu` from the shared 30-bit PMP checker and `amo_allowed`. |
@@ -63,13 +63,13 @@ The top-level entity `ingrid_spade_core` orchestrates variable-length 16-bit/32-
 | `cbo_chunk_r` / `cbo_eff_op_r` | `uint<2>` / `uint<2>` | `0u2` / `0u2` | `Zicbom`/`Zicboz` 4 × 8-byte block chunk counter (used both for the 8 × 4-byte PMP granule scan in `CboCheck` and the 4 × 64-bit aligned `SD 0` stores in `CboZeroRequest`/`CboZeroResponse`) and resolved `Zicbom` effective op (`1 = Inval`, `2 = Clean`, `3 = Flush`). |
 | `trap_cause_r` / `trap_tval_r` / `trap_epc_r` | `uint<64>` × 3 | `0u64` | Latched trap descriptor applied in the 1-cycle `TrapEntry` state, decoupling PMP/ALU/IRQ from CSR delegation and 64-bit `mtvec`/`stvec` vector addition. |
 | `csr_old_r` / `csr_wdata_r` / `csr_wen_r` | `uint<64>` / `uint<64>` / `bool` | `0u64` / `0u64` / `false` | Latched CSR readback, RMW write value, and write-enable applied in `CsrCommit` (`direct_write_valid`). |
-| `in_mmu_translate_r` / `pmp_core_g_r` / `pmp_hi_one_r` / `pmp_two_g_r` / `pmp_is_m_r` / `pmp_access_r` / `pmp_misalign_step_r` | `bool` / `uint<30>` / `bool` × 3 / `PmpAccess` / `bool` | `false` / `0` / `false` / `false` / `true` / `Fetch` / `false` | Pre-registered PMP inputs updated on state transitions so `pmp_access_allowed_pa32` sits behind a single 1-LUT 2:1 mux against `mmu.ptw_addr_raw` (0 extra cycles on aligned accesses); `pmp_misalign_step_r` drives sequential multi-granule scans in `DataMisalignPmp`. |
+| `in_mmu_translate_r` / `pmp_core_g_r` / `pmp_hi_one_r` / `pmp_two_g_r` / `pmp_is_m_r` / `pmp_access_r` / `pmp_misalign_step_r` | `bool` / `uint<30>` / `bool` × 3 / `PmpAccess` / `bool` | `false` / `0` / `false` / `false` / `true` / `Fetch` / `false` | Pre-registered PMP inputs updated on state transitions; `pmp_core_g_r` directly shadows `mmu.ptw_addr_next` on `mmu.ptw_addr_update_en` so `pmp_access_allowed_pa32` reads pure FFs with **zero** combinational mux ahead of the PMP matcher (0 extra cycles on aligned accesses); `pmp_misalign_step_r` drives sequential multi-granule scans in `DataMisalignPmp`. |
 
 `ingrid_machine_csr` (`src/csr.spade`) holds the architectural current-privilege register `priv_r` (`M=3`, `S=1`, `U=0`, reset `M`), `mstatus`/`sstatus` (including `TSR`/`TW`/`TVM`/`MXR`/`SUM`/`MPRV`), `misa`, `medeleg`/`mideleg`, `mie`/`sie`/`mip`/`sip`, `mtvec`/`stvec`, `mscratch`/`sscratch`, `mepc`/`sepc`, `mcause`/`scause`, `mtval`/`stval`, `satp` (`Bare`/`Sv39`, `ASIDLEN = 0`, 44-bit `PPN`), `mcounteren`/`scounteren`/`mcountinhibit`, `menvcfg`/`senvcfg`, `Zicntr` (`mcycle`/`minstret`/`cycle`/`time`/`instret`) and hardwired-zero `Zihpm` v0 CSRs, read-only Machine Information CSRs (`mvendorid`, `marchid`, `mimpid`, `mhartid`, `mconfigptr`), `pmpcfg0`/`pmpaddr0..7`, and pre-registered 30-bit NAPOT high masks (`pmp_hm0_r..pmp_hm7_r`). `src/pmp.spade` implements PMP WARL/lock helpers and the single shared 29-bit precomputed matcher (`pmp_access_allowed_pa32`).
 
 ### `PreparedExec` Struct
 
-Splitting `Execute` (decode + parallel regfile read) from `Compute` (ALU/`BitManip`/CSR evaluation + target/range validation) and `CsrCommit`/`TrapEntry` closes the **50 MHz** Cyclone V timing target by isolating combinational decode, ALU, PMP, and CSR paths behind registers. `prepared` captures:
+Splitting `Execute` (decode + parallel M10K regfile read + opcode-fast operand/shift prep) from `Compute` (ALU/`BitManip`/fast `addr_sum`/CSR evaluation + target/range validation) and `CsrCommit`/`TrapEntry` closes the **80 MHz** Cyclone V timing target (`81.87 / 82.22 MHz` 4-corner STA) by isolating combinational decode, ALU, PMP, and CSR paths behind registers. `prepared` captures:
 
 - **Operands and write data:** `a: uint<64>` (`pc` or `rs1`), `b: uint<64>` (`immediate` or `rs2`), `write_data: uint<64>` (`rs2` for stores/`AMO`/`SC`), `rd: uint<5>`.
 - **Operation selectors:** `alu_op: AluOp`, `bitmanip_op: BitManipOp`, `mul_op: MulOp`, `div_op: DivOp`, `memory_op: MemoryOp`, `atomic_op: AtomicOp`, `atomic_is_d: bool`, `cbo_op: CboOp`, `system_op: SystemOp`, `csr_address: uint<12>`, `csr_source_field: uint<5>`.
@@ -249,10 +249,10 @@ PMP is evaluated in `FetchRequest`, `FetchResponse`, `DataRequest`,
 (`pmp_access_allowed_pa32` with pre-registered NAPOT masks across the 8
 entries):
 
-- **Zero-latency 50 MHz timing break:** `Compute` registers
-  `data_addr_r <= alu.result` and `pmp_core_*_r` on the `Compute -> DataRequest`
+- **Zero-latency 80 MHz timing break:** `Compute` registers
+  `data_addr_r <= addr_sum` and `pmp_core_*_r` on the `Compute -> DataRequest`
   edge (adding zero extra cycles to normal loads/stores), severing both
-  `ingrid_alu` and FSM state muxes from the single shared 29-bit carry-chain
+  `ingrid_alu_core` and FSM state muxes from the single shared 29-bit carry-chain
   PMP checker (`pmp_access_allowed_pa32`, checking `g0` and `g0 | 1` with zero
   30-bit granule adders for naturally aligned 1/2/4/8-byte accesses).
   Naturally misaligned data accesses spanning multiple 4-byte PMP granules

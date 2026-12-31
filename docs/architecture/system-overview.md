@@ -81,7 +81,7 @@ HPS↔core coherence contract, see
 | Core Bus | Single 64-bit Avalon-MM master, split in wrapper | Low valid windows (`0x0..0x7FFF`, `0x20000..0x203FF`, `0x0C00_0000..0x0C3F_FFFF` PLIC) → `avm`; DDR (`0x8000_0000..0x83FF_FFFF`) → `ingrid_cache_l1_v0` → 256-bit `avm_ddr`; unmapped 32-bit addresses intercepted locally (`ERR_UNMAPPED`) |
 | Shared BRAM | 32 KiB true dual-port `onchip_memory2_0` | Port `s1` on HPS LW bridge (`0xFF22_0000..0xFF22_7FFF`, UIO `ghrd-bram`); port `s2` on core `avm` (`0x0..0x7FFF`); holds Zig bootloader (16 KiB) + handoff/result/IPC v2 (16 KiB), uncached |
 | Main Memory (DDR3) | 64 MiB HPS SDRAM carveout (`f2h_sdram0`) | Core alias `0x8000_0000..0x83FF_FFFF` ↔ HPS physical `0x3000_0000..0x33FF_FFFF` (DT `/reserved-memory` `no-map` + UIO `ingrid-ddr`); accessed via 16 KiB direct-mapped write-through `ingrid_cache_l1_v0` and hardware-bounded 256-bit `avm_ddr` with Cyclone V `dirty_bank_mask[7:0]` ordering ([DDR3 & L1 Cache](../features/ddr3-and-l1-cache.md)) |
-| Core Clock | 50 MHz default (`core_pll.outclk0`) | Configured in one place via `PlatformMapConfig.core_clock_hz` in `build.py` (drives staged `soc_system.qsys` PLL, CLINT tick rate, and UART baud divisor); `core_pll` and CDC crossings remain in place for easy reconfiguration; reset release controlled by `ingrid_bringup` |
+| Core Clock | 80 MHz default (`core_pll.outclk0`) | Configured in one place via `PlatformMapConfig.core_clock_hz` in `build.py` (drives staged `soc_system.qsys` PLL, CLINT tick rate, and UART baud divisor; `80 MHz` closed at `81.87 / 82.22 MHz` across all 4 Cyclone V corners); `core_pll` and CDC crossings remain in place for easy reconfiguration; reset release controlled by `ingrid_bringup` |
 
 ## Subsystem Ownership Boundaries
 
@@ -127,7 +127,9 @@ HPS↔core coherence contract, see
   remain hardware-only (or vendor-tool) checks.
 - **Hardware (DE10-Nano):** Live board verification has confirmed zero-JTAG
   U-Boot RBF programming (`boot.scr`, `bridge enable 2`), explicit JTAG
-  (`quartus_pgm`) flows, 50 MHz 4-corner PVT timing closure, 64 MiB HighMem
+  (`quartus_pgm`) flows, 80 MHz 4-corner PVT timing closure (`81.87 / 82.22 MHz`
+  Slow corners, `79.99 MHz` calibrated silicon, `25.70` S-mode / `25.95` M-mode
+  CoreMark `v1.02`), 64 MiB HighMem
   DDR3 (`f2h_sdram0`) + 16 KiB unified L1 cache execution, Rust `ingrid-hps`
   UIO access across all 4 devices (`ghrd-bram`, `ingrid-mbox` with GIC SPI `43`
   interrupts, `ingrid-cache`, `ingrid-ddr`), repeatable HPS-requested warm core
@@ -141,7 +143,9 @@ HPS↔core coherence contract, see
   [Bring-Up Log 31](../history/bringup-log/31-hps-uio-irq-and-warm-restart-bringup.md),
   [Bring-Up Log 32](../history/bringup-log/32-ddr3-smode-rv64imacsu-bringup.md),
   [Experiment 34](../history/experiments/34-l1-cache-v0-board-results.md),
-  [Bring-Up Log 37](../history/bringup-log/37-sv39-plic-opensbi-board-bringup.md)).
+  [Bring-Up Log 37](../history/bringup-log/37-sv39-plic-opensbi-board-bringup.md),
+  [Bring-Up Log 38](../history/bringup-log/38-buildroot-linux-rv64-board-bringup.md),
+  [Experiment 40](../history/experiments/40-80mhz-fmax-pll-and-live-board-bench.md)).
   **Rust-controlled FPGA programming** (and runtime configfs overlays) remain
   pending.
 - **Explicit non-claims:** A passing lint check, simulation run, QSys

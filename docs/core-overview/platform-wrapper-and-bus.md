@@ -16,7 +16,7 @@ The Swim-generated `build/spade.quartus.sv` is compiled ahead of `ingrid_spade_c
 
 | Interface Name | QSys Type | Direction / Width | Associated Clock / Reset | Role |
 |---|---|---|---|---|
-| `clk` | `clock end` | `clk` In 1 | — | `core_pll.outclk0` (50 MHz default, configured via `build.py`) |
+| `clk` | `clock end` | `clk` In 1 | — | `core_pll.outclk0` (80 MHz default, configured via `build.py`) |
 | `reset` | `reset sink` | `rst` In 1 | `clk` (`synchronousEdges DEASSERT`) | `core_reset_controller.reset_out` |
 | `avm` | `avalon start` | `address[31:0]`, `read`, `write`, `writedata[63:0]`, `byteenable[7:0]`, `waitrequest`, `readdata[63:0]`, `readdatavalid` | `clk` / `reset` | 64-bit SYMBOLS low-bus master (`readLatency=0`, `maximumPendingReadTransactions=1`) for BRAM `0x0..0x7FFF`, low MMIO `0x20000..0x203FF`, and PLIC `0x0C00_0000..0x0C3F_FFFF` |
 | `avm_ddr` | `avalon start` | `address[26:0]`, `burstcount[7:0]` (`8'd1`), `read`, `write`, `writedata[255:0]`, `byteenable[31:0]`, `waitrequest`, `readdata[255:0]`, `readdatavalid` | `clk` / `reset` | Direct 1:1 256-bit WORDS master to `hps_0.f2h_sdram0_data`, hardware-bounded to `27'h180_0000..27'h19F_FFFF` (phys `0x3000_0000..0x33FF_FFFF`) |
@@ -64,7 +64,7 @@ The Swim-generated `build/spade.quartus.sv` is compiled ahead of `ingrid_spade_c
 flowchart LR
     CLK50["clk_0<br/>50 MHz FPGA_CLK1_50"]
     RST50["clk_0.clk_reset<br/>from hps_0.h2f_reset"]
-    PLL["core_pll (altera_pll)<br/>50 MHz default via build.py"]
+    PLL["core_pll (altera_pll)<br/>80 MHz default via build.py"]
     LOCK["core_pll_reset_from_locked_signal"]
     CRST["core_reset_controller<br/>SYNC_DEPTH=2 · MIN_RST=3"]
 
@@ -81,12 +81,12 @@ flowchart LR
 
 ### SDC CDC Constraints (`platform/ghrd/DE10_NANO_SOC_GHRD.sdc`)
 
-Every asynchronous crossing between `FPGA_CLK1_50` (`ingrid_clk50`) and `*core_pll*PLL_OUTPUT_COUNTER*divclk` (`ingrid_clk40`) is explicitly constrained:
+Every asynchronous crossing between `FPGA_CLK1_50` (`ingrid_clk50`), `*core_pll*PLL_OUTPUT_COUNTER*divclk` (`ingrid_clk40`, 80 MHz default), and Fractional-N `*hdmi_pll*divclk` (`ingrid_clk_pix`, 74.25 MHz default) is explicitly constrained:
 
 - `set_false_path` from `ingrid_clk50` → `*ingrid_spade_core_wrapper*release_meta*`, `*restart_req_meta*`, `*reset_phase_meta0*` (core release & warm-restart control crossings)
 - `set_false_path` from `ingrid_clk50` → `*mailbox_irq_crosser*` (mailbox external IRQ)
 - `set_false_path` from `ingrid_clk40` → `*ingrid_bringup*|halt_meta`, `released_meta`, `drain_ack_meta`, `reset_ack_meta`
-- `set_max_delay 20.000` (plus `set_false_path -hold`) from `ingrid_clk40` → `*ingrid_bringup*|*capture*` and `*drain_stage_gray_meta*` (bounds multi-bit payload & Gray-coded stage skew well inside one 50 MHz period)
+- `set_max_delay 12.000` (plus `set_false_path -hold`) on `drain_stage_gray_meta*` (`core_pll` → `clk_0`), `ingrid_cache_ctrl` `hps_cmd_bits_h*`/`hps_clr_mask_h*` (`clk_0` → `core_pll`), and `ingrid_hdmi` `init_count_r*` (`clk_0` → `core_pll`), bounding multi-bit payload and Gray-coded stage skew strictly within `< 1 × T_core` up to `83 MHz`; `set_max_delay 20.000` on `core_pll` → `clk_0` static capture/shadow payloads (`*capture*`, `st_snapshot_c*`); and `set_max_delay 6.000` on `core_pll` → `hdmi_pll` shadow bundles (`snap_*_r*` → `latched_*_p*`).
 
 > [!IMPORTANT]
 > **Why `mm_interconnect_0` is never reset on warm restart:** Cocotb simulation of QSys's generated `altera_avalon_st_handshake_clock_crosser` (`sim/test/test_ghrd_clock_crosser_reset.py`) proves that resetting only one side of the `core_pll`↔`clk_0` Avalon-MM clock crosser leaves stale or phantom tokens behind. Repeatable warm core restart therefore leaves `mm_interconnect_0`, `onchip_memory2_0`, `ingrid_cache_l1_v0`, and `f2h_sdram0` continuously out of reset, relying on the wrapper's Avalon quiesce + 6-slave low-bus sequential write-commit barrier reads + DDR dirty-bank drain + L1 cache invalidation to drain every path cleanly before resetting the core, `ingrid_uart`, `ingrid_clint`, `ingrid_plic`, `ingrid_mailbox`, and `ingrid_cache_ctrl` (`soft_reset`).
@@ -140,14 +140,14 @@ Memory partitioning (authoritative in `build.py`):
 ### C. Fabric Avalon-MM UART (`ingrid_uart`)
 
 - **Files:** `src/uart.spade`, `src/avalon_mm.spade`, `src/util.spade`, `platform/ghrd/ip/ingrid_uart/ingrid_uart_wrapper.sv`, `ingrid_uart_hw.tcl`
-- **Clock / Bus:** Native `core_pll.outclk0` (50 MHz default), core-only 64-bit SYMBOLS Avalon-MM slave (256 B span, `readLatency = 0` same-edge `s_readdatavalid`, backpressures `s_waitrequest` only on `DATA` lane-0 write when TX FIFO is full or during `rst`), core base `0x0002_0100`. Accepts synchronous `soft_reset` from `ingrid_spade_core.uart_soft_reset` (`rst = reset | soft_reset`). The Spade side uses the shared reversed `AvalonSlaveMM` bundle locally and keeps its exported flat `s_*` ports unchanged (including `baud_divisor`); the QSys wrapper continues to zero-extend the local 8-bit address to the Spade-side 32-bit `s_address` and bind `baud_divisor`.
+- **Clock / Bus:** Native `core_pll.outclk0` (80 MHz default), core-only 64-bit SYMBOLS Avalon-MM slave (256 B span, `readLatency = 0` same-edge `s_readdatavalid`, backpressures `s_waitrequest` only on `DATA` lane-0 write when TX FIFO is full or during `rst`), core base `0x0002_0100`. Accepts synchronous `soft_reset` from `ingrid_spade_core.uart_soft_reset` (`rst = reset | soft_reset`). The Spade side uses the shared reversed `AvalonSlaveMM` bundle locally and keeps its exported flat `s_*` ports unchanged (including `baud_divisor`); the QSys wrapper continues to zero-extend the local 8-bit address to the Spade-side 32-bit `s_address` and bind `baud_divisor`.
 - **Registers (lane 0):** `0x00 DATA` (RW TX push / RX pop), `0x08 STATUS` (RO `RX_READY`, `TX_SPACE`, `TX_IDLE`, sticky `RX_OVERRUN`, sticky `FRAME_ERROR`), `0x10 IRQ_ENABLE`, `0x18 IRQ_PENDING`, `0x20 IRQ_CLEAR` (W1C bits 1/2).
-- **Serial & IRQ:** Depth-8 TX/RX FIFOs (`sync_fifo::<uint<8>, 8>`), fixed 8N1 LSB-first, 16× RX oversampling with `baud_divisor` bound at `ingrid_uart_wrapper` from `ingrid_uart_map_pkg::INGRID_UART_BAUD_DIVISOR` (27 at 50 MHz → ~115,741 baud). Exported on DE10-Nano Arduino pins `FABRIC_UART_TX = PIN_AG13` (D0/RX) and `FABRIC_UART_RX = PIN_AG10` (D2, weak pull-up ON). `irq_sender` connects directly to `ingrid_plic` Source 2 (`irq_sources[1]`). See [Fabric Avalon-MM UART](../features/fabric-uart.md).
+- **Serial & IRQ:** Depth-8 TX/RX FIFOs (`sync_fifo::<uint<8>, 8>`), fixed 8N1 LSB-first, 16× RX oversampling with `baud_divisor` bound at `ingrid_uart_wrapper` from `ingrid_uart_map_pkg::INGRID_UART_BAUD_DIVISOR` (43 at 80 MHz → ~116,279 baud, +0.94% error). Exported on DE10-Nano Arduino pins `FABRIC_UART_TX = PIN_AG13` (D0/RX) and `FABRIC_UART_RX = PIN_AG10` (D2, weak pull-up ON). `irq_sender` connects directly to `ingrid_plic` Source 2 (`irq_sources[1]`). See [Fabric Avalon-MM UART](../features/fabric-uart.md).
 
 ### D. Core-Local Interruptor (`ingrid_clint`)
 
 - **Files:** `src/clint.spade`, `src/avalon_mm.spade`, `platform/ghrd/ip/ingrid_clint/ingrid_clint_wrapper.sv`, `ingrid_clint_hw.tcl`
-- **Clock / Bus:** Native `core_pll.outclk0` (50 MHz default), core-only 64-bit SYMBOLS Avalon-MM slave (256 B span, `readLatency = 0` same-edge `s_readdatavalid`, zero stalls after reset), core base `0x0002_0200`. Accepts synchronous `soft_reset` from `ingrid_spade_core.clint_soft_reset` (`rst = reset | soft_reset`). The Spade side uses the shared reversed `AvalonSlaveMM` bundle locally without changing the exported flat `s_*` ports; the QSys wrapper continues to zero-extend the local 8-bit address to the Spade-side 32-bit `s_address`.
+- **Clock / Bus:** Native `core_pll.outclk0` (80 MHz default), core-only 64-bit SYMBOLS Avalon-MM slave (256 B span, `readLatency = 0` same-edge `s_readdatavalid`, zero stalls after reset), core base `0x0002_0200`. Accepts synchronous `soft_reset` from `ingrid_spade_core.clint_soft_reset` (`rst = reset | soft_reset`). The Spade side uses the shared reversed `AvalonSlaveMM` bundle locally without changing the exported flat `s_*` ports; the QSys wrapper continues to zero-extend the local 8-bit address to the Spade-side 32-bit `s_address`.
 - **Registers:** `0x00 MSIP` (RW bit 0, reset `0`), `0x08 MTIME` (RW 64-bit counter incrementing `+1` per `core_pll` tick; byte-enabled writes take priority over `+1`), `0x10 MTIMECMP` (RW 64-bit threshold, reset `0xFFFF_FFFF_FFFF_FFFF`).
 - **IRQs:** Synchronous `core_pll` conduits `irq_software = msip && !rst` and `irq_timer = (mtime >= mtimecmp) && !rst` wired directly to `ingrid_spade_core`. See [Core-Local Interruptor (CLINT)](../features/clint.md).
 
