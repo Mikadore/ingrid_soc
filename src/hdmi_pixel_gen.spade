@@ -1,0 +1,220 @@
+// ===========================================================================
+// USER CHARACTER-RENDERING HOOK (`ingrid_hdmi_pixel_gen`)
+// ===========================================================================
+// Pixel-domain (74.25 MHz, 1280x720 @ 60 Hz) renderer hooked between:
+//   - `ingrid_hdmi_timing` (CEA-861 720p60 timing: x, y, de, hs, vs)
+//   - Port B of the 32 KiB dual-clock Cell Framebuffer RAM (8192+ -> 16384 x 16b)
+//     addressed by `cell_addr[13:0] = { ring_row[5:0], col[7:0] }` with
+//     1-cycle synchronous read latency returning `cell_rdata[15:0]`:
+//       [7:0]   CHAR (ASCII / CP437 glyph code)
+//       [11:8]  FG   (foreground palette index 0..15)
+//       [15:12] BG   (background palette index 0..15)
+//   - The 16-color palette mux in `ingrid_hdmi_wrapper` (`pal_idx -> pal_rgb`)
+//
+// CURRENT BEHAVIOR (placeholder until you implement character/font graphics):
+//   1. `test_pattern == true` (power-on default out of FPGA reset):
+//      Outputs a crisp 1280x720 test pattern so you can verify HDMI-to-VGA
+//      monitor lock, overscan, color bit order, and 60 Hz refresh immediately:
+//        - 2 px white frame border around exact 1280x720 active edges
+//        - y =   0..543 : 8 vertical 160 px SMPTE/RGB color bars
+//        - y = 544..559 : 8x16 cell-pitch checker strip (160 cells wide)
+//        - y = 560..719 : R, G, B, Grayscale 0..255 ramps + 60 Hz moving tick
+//   2. `test_pattern == false`:
+//      Reads the 32 KiB dual-clock Cell RAM (`160 x 45` grid of 8x16 cells)
+//      and renders each cell as a placeholder solid block (BG outer 1 px frame,
+//      FG inner fill when CHAR != 0, pure BG when CHAR == 0, inverted on cursor)
+//      to prove end-to-end core -> Cell RAM -> CDC -> HDMI plumbing before you
+//      drop in your Font ROM and glyph bitmap renderer!
+//
+// HOW TO PLUG IN YOUR CHARACTER RENDERER:
+//   - Keep the entity port list identical (or add a font ROM inside this file).
+//   - Stage 0 already computes `cell_addr` from `(x, y, scroll_row)`.
+//   - Stage 1 receives `cell_rdata` (1 cycle after `cell_addr`).
+//   - If your font ROM adds 1 cycle of synchronous M10K read latency, add one
+//     more pipeline register stage for `(de, hs, vs, fg, bg, glyph_x, cursor_hit)`
+//     so `vid_de`, `vid_hs`, and `vid_vs` stay cycle-aligned with `vid_r/g/b`.
+
+fn test_pattern_rgb(x: uint<11>, y: uint<10>, frame_cnt_lo: uint<8>) -> uint<24> {
+    // 2 px bright white outer border to check monitor overscan / centering.
+    let on_border = (x < 2u11) || (x >= 1278u11) || (y < 2u10) || (y >= 718u10);
+
+    // 8 vertical 160 px color bars: White, Yellow, Cyan, Green, Magenta, Red, Blue, Black.
+    let bar_rgb: uint<24> = if x < 160u11 {
+        0xFFFFFFu24
+    } else if x < 320u11 {
+        0xFFFF00u24
+    } else if x < 480u11 {
+        0x00FFFFu24
+    } else if x < 640u11 {
+        0x00FF00u24
+    } else if x < 800u11 {
+        0xFF00FFu24
+    } else if x < 960u11 {
+        0xFF0000u24
+    } else if x < 1120u11 {
+        0x0000FFu24
+    } else {
+        0x000000u24
+    };
+
+    // 8x16 cell-pitch checker strip (y = 544..559) showing 160-column grid alignment.
+    let y_wide: uint<11> = zext(y);
+    let cell_checker = (((x >> 3u11) ^ (y_wide >> 3u11)) & 1u11) != 0u11;
+    let strip_rgb: uint<24> = if cell_checker { 0xD0D0D0u24 } else { 0x303030u24 };
+
+    // 0..255 horizontal ramp across 1024 px (x = 128..1151) in 4 bands: R, G, B, Gray.
+    let x_ramp: uint<11> = trunc(x - 128u11);
+    let ramp: uint<8> = if x < 128u11 {
+        0u8
+    } else if x >= 1152u11 {
+        0xFFu8
+    } else {
+        trunc(x_ramp >> 2u11)
+    };
+    let ramp_rgb: uint<24> = if y < 600u10 {
+        ramp `concat` 0u8 `concat` 0u8
+    } else if y < 640u10 {
+        0u8 `concat` ramp `concat` 0u8
+    } else if y < 680u10 {
+        0u8 `concat` 0u8 `concat` ramp
+    } else {
+        ramp `concat` ramp `concat` ramp
+    };
+
+    // Animated 60 Hz heartbeat bar in the bottom grayscale band (confirms live clock).
+    let anim_off: uint<11> = trunc(zext(frame_cnt_lo) << 2u11);
+    let anim_x: uint<11> = trunc(anim_off + 128u11);
+    let anim_x_end: uint<11> = trunc(anim_x + 16u11);
+    let on_anim = (y >= 688u10) && (y < 710u10) && (x >= anim_x) && (x < anim_x_end);
+
+    if on_border {
+        0xFFFFFFu24
+    } else if on_anim {
+        0x00FF80u24
+    } else if y < 544u10 {
+        bar_rgb
+    } else if y < 560u10 {
+        strip_rgb
+    } else {
+        ramp_rgb
+    }
+}
+
+#[no_mangle(all)]
+entity ingrid_hdmi_pixel_gen(
+    clk: clock,
+    rst: bool,
+    // Timing inputs from ingrid_hdmi_timing (Stage 0).
+    x: uint<11>,
+    y: uint<10>,
+    de: bool,
+    hs: bool,
+    vs: bool,
+    // VSYNC-latched display configuration (pixel domain).
+    enable: bool,
+    blank: bool,
+    test_pattern: bool,
+    blink_en: bool,
+    scroll_row: uint<6>,
+    cursor_col: uint<8>,
+    cursor_row: uint<6>,
+    cursor_start: uint<4>,
+    cursor_end: uint<4>,
+    cursor_en: bool,
+    cursor_blink: bool,
+    border_rgb: uint<24>,
+    frame_cnt_lo: uint<8>,
+    // Dual-clock 32 KiB Cell Framebuffer RAM Port B (1-cycle read latency).
+    cell_addr: inv uint<14>,
+    cell_rdata: uint<16>,
+    // 16-color VGA palette lookup (combinational in wrapper).
+    pal_idx: inv uint<4>,
+    pal_rgb: uint<24>,
+    // Registered video outputs to I/O flops -> ADV7513.
+    vid_r: inv uint<8>,
+    vid_g: inv uint<8>,
+    vid_b: inv uint<8>,
+    vid_de: inv bool,
+    vid_hs: inv bool,
+    vid_vs: inv bool,
+) {
+    // ------------------------------------------------------------------
+    // Stage 0: Compute 8x16 cell coordinates and issue Cell RAM read.
+    //   1280 / 8 = 160 columns (x[10:3])
+    //    720 / 16 = 45 rows    (y[9:4])
+    //   Ring address = { (row + scroll_row)[5:0], col[7:0] }
+    // ------------------------------------------------------------------
+    let col_s0: uint<8> = trunc(x >> 3u11);
+    let row_s0: uint<6> = trunc(y >> 4u10);
+    let ring_row_s0: uint<6> = trunc(row_s0 + scroll_row);
+    let cell_addr_s0: uint<14> = ring_row_s0 `concat` col_s0;
+
+    // ------------------------------------------------------------------
+    // Stage 1: Cell RAM returns `cell_rdata` matching Stage 0 address.
+    // Pipeline Stage 0 coordinates and sync signals by 1 cycle.
+    // ------------------------------------------------------------------
+    reg(clk) x_s1: uint<11> reset(rst: 0u11) = x;
+    reg(clk) y_s1: uint<10> reset(rst: 0u10) = y;
+    reg(clk) de_s1: bool reset(rst: false) = de;
+    reg(clk) hs_s1: bool reset(rst: false) = hs;
+    reg(clk) vs_s1: bool reset(rst: false) = vs;
+
+    let col_s1: uint<8> = trunc(x_s1 >> 3u11);
+    let row_s1: uint<6> = trunc(y_s1 >> 4u10);
+    let glyph_x_s1: uint<3> = trunc(x_s1 & 0x07u11);
+    let glyph_y_s1: uint<4> = trunc(y_s1 & 0x0Fu10);
+
+    // Unpack 16-bit VGA cell: { BG[3:0], FG[3:0], CHAR[7:0] }.
+    let ch_s1: uint<8> = trunc(cell_rdata & 0x00FFu16);
+    let fg_s1: uint<4> = trunc((cell_rdata >> 8u16) & 0x000Fu16);
+    let bg_raw_s1: uint<4> = trunc((cell_rdata >> 12u16) & 0x000Fu16);
+    let bg_s1: uint<4> = if blink_en { bg_raw_s1 & 0x07u4 } else { bg_raw_s1 };
+
+    // TODO(user): Replace this placeholder block selector with your Font ROM
+    //             lookup (`glyph_bits[7 - glyph_x]`) and character renderer!
+    let in_inner_box = (glyph_x_s1 >= 1u3) && (glyph_x_s1 <= 6u3)
+                    && (glyph_y_s1 >= 1u4) && (glyph_y_s1 <= 14u4);
+    let blink_phase = (frame_cnt_lo & 0x20u8) != 0u8;
+    let char_blink_hide = blink_en && ((bg_raw_s1 & 0x08u4) != 0u4) && blink_phase;
+    let placeholder_fg = (ch_s1 != 0u8) && (ch_s1 != 0x20u8) && in_inner_box && !char_blink_hide;
+
+    let cursor_visible = cursor_en && (!cursor_blink || !blink_phase);
+    let cursor_hit = cursor_visible
+        && (col_s1 == cursor_col)
+        && (row_s1 == cursor_row)
+        && (glyph_y_s1 >= cursor_start)
+        && (glyph_y_s1 <= cursor_end);
+
+    let use_fg_s1 = placeholder_fg ^^ cursor_hit;
+    let sel_pal_idx_s1: uint<4> = if use_fg_s1 { fg_s1 } else { bg_s1 };
+
+    // Select final pixel color (Stage 1 -> registered into Stage 2 outputs).
+    let active_rgb_s1: uint<24> = if !enable || blank {
+        0u24
+    } else if test_pattern {
+        test_pattern_rgb(x_s1, y_s1, frame_cnt_lo)
+    } else if (col_s1 < 160u8) && (row_s1 < 45u6) {
+        pal_rgb
+    } else {
+        border_rgb
+    };
+
+    let out_rgb_s1: uint<24> = if de_s1 { active_rgb_s1 } else { 0u24 };
+
+    // ------------------------------------------------------------------
+    // Stage 2: Registered video output stage (drives I/O flops cleanly).
+    // ------------------------------------------------------------------
+    reg(clk) vid_rgb_r: uint<24> reset(rst: 0u24) = out_rgb_s1;
+    reg(clk) vid_de_r: bool reset(rst: false) = enable && de_s1;
+    reg(clk) vid_hs_r: bool reset(rst: false) = enable && hs_s1;
+    reg(clk) vid_vs_r: bool reset(rst: false) = enable && vs_s1;
+
+    set cell_addr = cell_addr_s0;
+    set pal_idx = sel_pal_idx_s1;
+    set vid_r = trunc((vid_rgb_r >> 16u24) & 0xFFu24);
+    set vid_g = trunc((vid_rgb_r >> 8u24) & 0xFFu24);
+    set vid_b = trunc(vid_rgb_r & 0xFFu24);
+    set vid_de = vid_de_r;
+    set vid_hs = vid_hs_r;
+    set vid_vs = vid_vs_r;
+}

@@ -1,0 +1,446 @@
+// Autonomous I2C master & ADV7513 initialization FSM for the Terasic DE10-Nano
+// (`clk_0` = 50 MHz always-on domain, independent of RISC-V warm soft reset).
+//
+// Targets the DE10-Nano ADV7513 main register map at 7-bit address 0x39
+// (8-bit write opcode 0x72, read opcode 0x73; PD/AD is tied low on DE10-Nano).
+//
+// Key bring-up choices for DE10-Nano + HDMI-to-VGA monitors:
+//   - Runs conservative open-drain I2C (default 50 kHz when quarter_cycles=250
+//     at 50 MHz) for reliable pull-up rise times.
+//   - Writes soft HPD override (`0xD6 = 0xC0`) and powers up (`0x41 = 0x10`)
+//     unconditionally after `boot_wait_cycles` so cheap HDMI-to-VGA dongles
+//     without active HPD pull-up still lock immediately.
+//   - Defaults to DVI mode (`0xAF = 0x04` when `hdmi_mode == false`, ideal for
+//     HDMI-to-VGA adapters) and supports runtime switch to HDMI+AVI mode
+//     (`0xAF = 0x06`, CEA VIC 4 = 720p60) via `reinit_req_tog`.
+//   - Polls ADV7513 `0x42` (HPD bit 6) periodically and re-runs the init table
+//     on HPD rising edge, `hdmi_tx_int_n` assertion, or software `reinit_req_tog`.
+
+enum FsmState {
+    BootWait,
+    InitLoad,
+    InitWaitByte,
+    PollDelay,
+    PollReadReg,
+    PollReadData,
+    PollCheck,
+}
+
+enum I2cState {
+    Idle,
+    StartA,
+    StartB,
+    SendBit0,
+    SendBit1,
+    SendBit2,
+    SendBit3,
+    AckBit0,
+    AckBit1,
+    AckBit2,
+    AckBit3,
+    ReadBit0,
+    ReadBit1,
+    ReadBit2,
+    ReadBit3,
+    SendNack0,
+    SendNack1,
+    SendNack2,
+    SendNack3,
+    RepStartA,
+    RepStartB,
+    RepStartC,
+    StopA,
+    StopB,
+    StopC,
+}
+
+fn adv7513_init_entry(idx: uint<5>, hdmi_mode: bool) -> (uint<8>, uint<8>) {
+    match idx {
+        // 0: Soft HPD override (forces ADV7513 active even on passive HDMI-to-VGA dongles)
+        0u5  => (0xD6u8, 0xC0u8),
+        // 1: Power up ADV7513 (bit 6 = 0)
+        1u5  => (0x41u8, 0x10u8),
+        // 2..9: Mandatory Analog Devices fixed registers (ADV7513 Programming Guide)
+        2u5  => (0x98u8, 0x03u8),
+        3u5  => (0x9Au8, 0xE0u8),
+        4u5  => (0x9Cu8, 0x30u8),
+        5u5  => (0x9Du8, 0x61u8),
+        6u5  => (0xA2u8, 0xA4u8),
+        7u5  => (0xA3u8, 0xA4u8),
+        8u5  => (0xE0u8, 0xD0u8),
+        9u5  => (0xF9u8, 0x00u8),
+        // 10: Input video format = ID 0 (24-bit RGB 4:4:4, separate syncs)
+        10u5 => (0x15u8, 0x00u8),
+        // 11: Output 4:4:4, 8-bit color depth, style 1, rising edge
+        11u5 => (0x16u8, 0x30u8),
+        // 12: Aspect ratio 16:9, positive HSYNC/VSYNC, external DE
+        12u5 => (0x17u8, 0x02u8),
+        // 13: Disable CSC (RGB in -> RGB out)
+        13u5 => (0x18u8, 0x46u8),
+        // 14: AVI InfoFrame RGB full-range (used in HDMI mode)
+        14u5 => (0x55u8, 0x00u8),
+        // 15: AVI InfoFrame 16:9 picture aspect, same as active
+        15u5 => (0x56u8, 0x28u8),
+        // 16: AVI InfoFrame VIC 4 (1280x720p60)
+        16u5 => (0x3Cu8, 0x04u8),
+        // 17: Input clock delay = 0 ns (HDMI_TX_CLK already centered via altddio_out)
+        17u5 => (0xBAu8, 0x60u8),
+        // 18: Operating mode: 0x04 = DVI (default), 0x06 = HDMI (no HDCP)
+        18u5 => (0xAFu8, if hdmi_mode { 0x06u8 } else { 0x04u8 }),
+        // 19: Clear all pending ADV7513 interrupts
+        19u5 => (0x96u8, 0xFFu8),
+        // 20: Enable HPD + Monitor Sense interrupts on HDMI_TX_INT
+        _    => (0x94u8, 0xC0u8),
+    }
+}
+
+#[no_mangle(all)]
+entity ingrid_adv7513_i2c(
+    clk: clock,
+    rst: bool,
+    // Configurable timing parameters (small values in simulation, 50 MHz values in HW).
+    quarter_cycles: uint<16>,
+    boot_wait_cycles: uint<24>,
+    poll_wait_cycles: uint<24>,
+    // Mode & trigger inputs (already synced to clk_0 in wrapper).
+    hdmi_mode: bool,
+    reinit_req_tog: bool,
+    hdmi_tx_int_n: bool,
+    // Open-drain I2C pin interface.
+    sda_in: bool,
+    scl_drive_low: inv bool,
+    sda_drive_low: inv bool,
+    // Diagnostic status outputs (to core_pll via 2-FF sync in wrapper).
+    i2c_done: inv bool,
+    hpd_detected: inv bool,
+    i2c_nack_err: inv bool,
+    init_count: inv uint<16>,
+) {
+    let eff_quarter: uint<16> = if quarter_cycles == 0u16 { 1u16 } else { quarter_cycles };
+    let quarter_last: uint<16> = trunc(eff_quarter - 1u16);
+
+    // Track software re-init toggle & falling edge of active-low HDMI_TX_INT.
+    reg(clk) prev_reinit_tog: bool reset(rst: false) = reinit_req_tog;
+    let reinit_edge = reinit_req_tog != prev_reinit_tog;
+    reg(clk) prev_int_n: bool reset(rst: true) = hdmi_tx_int_n;
+    let int_falling = prev_int_n && !hdmi_tx_int_n;
+
+    // ------------------------------------------------------------------
+    // Low-level single-transaction I2C engine:
+    //   - `tx_is_read == false`: START -> 0x72 -> reg_addr -> reg_data -> STOP
+    //   - `tx_is_read == true` : START -> 0x72 -> reg_addr -> RSTART -> 0x73 -> read_byte -> NACK -> STOP
+    // ------------------------------------------------------------------
+    decl i2c_start;
+    decl i2c_is_read;
+    decl i2c_reg_addr;
+    decl i2c_reg_data;
+
+    decl i2c_state;
+    decl i2c_phase_cnt;
+    decl i2c_bit_idx;
+    decl i2c_byte_phase; // 0 = dev_wr, 1 = reg_addr, 2 = reg_data / dev_rd
+    decl i2c_shift;
+    decl i2c_read_val;
+    decl i2c_nack_seen;
+
+    let tick = i2c_phase_cnt >= quarter_last;
+    let i2c_idle = match i2c_state {
+        I2cState::Idle => true,
+        _ => false,
+    };
+    let i2c_finish = match i2c_state {
+        I2cState::StopC => tick,
+        _ => false,
+    };
+
+    reg(clk) i2c_phase_cnt: uint<16> reset(rst: 0u16) =
+        if i2c_idle || tick { 0u16 } else { trunc(i2c_phase_cnt + 1u16) };
+
+    reg(clk) i2c_is_read_r: bool reset(rst: false) =
+        if i2c_idle && i2c_start { i2c_is_read } else { i2c_is_read_r };
+    reg(clk) i2c_reg_addr_r: uint<8> reset(rst: 0u8) =
+        if i2c_idle && i2c_start { i2c_reg_addr } else { i2c_reg_addr_r };
+    reg(clk) i2c_reg_data_r: uint<8> reset(rst: 0u8) =
+        if i2c_idle && i2c_start { i2c_reg_data } else { i2c_reg_data_r };
+
+    reg(clk) i2c_state: I2cState reset(rst: I2cState::Idle) = match i2c_state {
+        I2cState::Idle => if i2c_start { I2cState::StartA } else { I2cState::Idle },
+        I2cState::StartA => if tick { I2cState::StartB } else { I2cState::StartA },
+        I2cState::StartB => if tick { I2cState::SendBit0 } else { I2cState::StartB },
+        I2cState::SendBit0 => if tick { I2cState::SendBit1 } else { I2cState::SendBit0 },
+        I2cState::SendBit1 => if tick { I2cState::SendBit2 } else { I2cState::SendBit1 },
+        I2cState::SendBit2 => if tick { I2cState::SendBit3 } else { I2cState::SendBit2 },
+        I2cState::SendBit3 => if tick {
+            if i2c_bit_idx == 7u3 { I2cState::AckBit0 } else { I2cState::SendBit0 }
+        } else {
+            I2cState::SendBit3
+        },
+        I2cState::AckBit0 => if tick { I2cState::AckBit1 } else { I2cState::AckBit0 },
+        I2cState::AckBit1 => if tick { I2cState::AckBit2 } else { I2cState::AckBit1 },
+        I2cState::AckBit2 => if tick { I2cState::AckBit3 } else { I2cState::AckBit2 },
+        I2cState::AckBit3 => if tick {
+            if i2c_byte_phase == 0u2 {
+                I2cState::SendBit0
+            } else if i2c_byte_phase == 1u2 {
+                if i2c_is_read_r { I2cState::RepStartA } else { I2cState::SendBit0 }
+            } else if i2c_is_read_r {
+                I2cState::ReadBit0
+            } else {
+                I2cState::StopA
+            }
+        } else {
+            I2cState::AckBit3
+        },
+        I2cState::RepStartA => if tick { I2cState::RepStartB } else { I2cState::RepStartA },
+        I2cState::RepStartB => if tick { I2cState::RepStartC } else { I2cState::RepStartB },
+        I2cState::RepStartC => if tick { I2cState::SendBit0 } else { I2cState::RepStartC },
+        I2cState::ReadBit0 => if tick { I2cState::ReadBit1 } else { I2cState::ReadBit0 },
+        I2cState::ReadBit1 => if tick { I2cState::ReadBit2 } else { I2cState::ReadBit1 },
+        I2cState::ReadBit2 => if tick { I2cState::ReadBit3 } else { I2cState::ReadBit2 },
+        I2cState::ReadBit3 => if tick {
+            if i2c_bit_idx == 7u3 { I2cState::SendNack0 } else { I2cState::ReadBit0 }
+        } else {
+            I2cState::ReadBit3
+        },
+        I2cState::SendNack0 => if tick { I2cState::SendNack1 } else { I2cState::SendNack0 },
+        I2cState::SendNack1 => if tick { I2cState::SendNack2 } else { I2cState::SendNack1 },
+        I2cState::SendNack2 => if tick { I2cState::SendNack3 } else { I2cState::SendNack2 },
+        I2cState::SendNack3 => if tick { I2cState::StopA } else { I2cState::SendNack3 },
+        I2cState::StopA => if tick { I2cState::StopB } else { I2cState::StopA },
+        I2cState::StopB => if tick { I2cState::StopC } else { I2cState::StopB },
+        I2cState::StopC => if tick { I2cState::Idle } else { I2cState::StopC },
+    };
+
+    reg(clk) i2c_bit_idx: uint<3> reset(rst: 0u3) = match i2c_state {
+        I2cState::SendBit3 => if tick { trunc(i2c_bit_idx + 1u3) } else { i2c_bit_idx },
+        I2cState::ReadBit3 => if tick { trunc(i2c_bit_idx + 1u3) } else { i2c_bit_idx },
+        I2cState::Idle => 0u3,
+        I2cState::StartB => 0u3,
+        I2cState::AckBit3 => 0u3,
+        I2cState::RepStartC => 0u3,
+        _ => i2c_bit_idx,
+    };
+
+    reg(clk) i2c_byte_phase: uint<2> reset(rst: 0u2) = match i2c_state {
+        I2cState::Idle => 0u2,
+        I2cState::AckBit3 => if tick { trunc(i2c_byte_phase + 1u2) } else { i2c_byte_phase },
+        _ => i2c_byte_phase,
+    };
+
+    reg(clk) i2c_shift: uint<8> reset(rst: 0u8) = match i2c_state {
+        I2cState::Idle => if i2c_start { 0x72u8 } else { i2c_shift },
+        I2cState::SendBit3 => if tick { i2c_shift << 1u8 } else { i2c_shift },
+        I2cState::AckBit3 => if tick {
+            if i2c_byte_phase == 0u2 {
+                i2c_reg_addr_r
+            } else if i2c_byte_phase == 1u2 {
+                if i2c_is_read_r { 0x73u8 } else { i2c_reg_data_r }
+            } else {
+                i2c_shift
+            }
+        } else {
+            i2c_shift
+        },
+        _ => i2c_shift,
+    };
+
+    reg(clk) i2c_read_val: uint<8> reset(rst: 0u8) = match i2c_state {
+        I2cState::ReadBit1 => if tick {
+            (i2c_read_val << 1u8) | (if sda_in { 1u8 } else { 0u8 })
+        } else {
+            i2c_read_val
+        },
+        _ => i2c_read_val,
+    };
+
+    reg(clk) i2c_nack_seen: bool reset(rst: false) = match i2c_state {
+        I2cState::Idle => if i2c_start { false } else { i2c_nack_seen },
+        I2cState::AckBit1 => if tick && sda_in { true } else { i2c_nack_seen },
+        _ => i2c_nack_seen,
+    };
+
+    let scl_low = match i2c_state {
+        I2cState::Idle => false,
+        I2cState::StartA => false,
+        I2cState::StartB => true,
+        I2cState::SendBit0 => true,
+        I2cState::SendBit1 => false,
+        I2cState::SendBit2 => false,
+        I2cState::SendBit3 => true,
+        I2cState::AckBit0 => true,
+        I2cState::AckBit1 => false,
+        I2cState::AckBit2 => false,
+        I2cState::AckBit3 => true,
+        I2cState::RepStartA => false,
+        I2cState::RepStartB => false,
+        I2cState::RepStartC => true,
+        I2cState::ReadBit0 => true,
+        I2cState::ReadBit1 => false,
+        I2cState::ReadBit2 => false,
+        I2cState::ReadBit3 => true,
+        I2cState::SendNack0 => true,
+        I2cState::SendNack1 => false,
+        I2cState::SendNack2 => false,
+        I2cState::SendNack3 => true,
+        I2cState::StopA => true,
+        I2cState::StopB => false,
+        I2cState::StopC => false,
+    };
+
+    let cur_tx_bit_low = (i2c_shift & 0x80u8) == 0u8;
+    let sda_low = match i2c_state {
+        I2cState::Idle => false,
+        I2cState::StartA => true,
+        I2cState::StartB => true,
+        I2cState::SendBit0 => cur_tx_bit_low,
+        I2cState::SendBit1 => cur_tx_bit_low,
+        I2cState::SendBit2 => cur_tx_bit_low,
+        I2cState::SendBit3 => cur_tx_bit_low,
+        I2cState::AckBit0 => false,
+        I2cState::AckBit1 => false,
+        I2cState::AckBit2 => false,
+        I2cState::AckBit3 => false,
+        I2cState::RepStartA => false,
+        I2cState::RepStartB => true,
+        I2cState::RepStartC => true,
+        I2cState::ReadBit0 => false,
+        I2cState::ReadBit1 => false,
+        I2cState::ReadBit2 => false,
+        I2cState::ReadBit3 => false,
+        I2cState::SendNack0 => false, // NACK = SDA high
+        I2cState::SendNack1 => false,
+        I2cState::SendNack2 => false,
+        I2cState::SendNack3 => false,
+        I2cState::StopA => true,
+        I2cState::StopB => true,
+        I2cState::StopC => false,
+    };
+
+    // ------------------------------------------------------------------
+    // High-level ADV7513 initialization & hot-plug monitor FSM
+    // ------------------------------------------------------------------
+    decl fsm_state;
+    decl wait_cnt;
+    decl init_idx;
+    decl reinit_pending_r;
+    decl hpd_detected_r;
+
+    let init_last_idx: uint<5> = 20u5;
+    let boot_done = wait_cnt >= boot_wait_cycles;
+    let poll_done = wait_cnt >= poll_wait_cycles;
+
+    let init_finished_now = match fsm_state {
+        FsmState::InitWaitByte => i2c_finish && (init_idx == init_last_idx),
+        _ => false,
+    };
+    let init_starting_now = match fsm_state {
+        FsmState::InitLoad => init_idx == 0u5,
+        _ => false,
+    };
+
+    // Clear `reinit_pending_r` only when a full init pass actually begins at
+    // `init_idx == 0`, so a reinit/INT edge arriving mid-pass still triggers a
+    // clean fresh pass from entry 0 instead of being dropped.
+    reg(clk) reinit_pending_r: bool reset(rst: false) =
+        if reinit_edge || int_falling {
+            true
+        } else if init_starting_now {
+            false
+        } else {
+            reinit_pending_r
+        };
+
+    reg(clk) wait_cnt: uint<24> reset(rst: 0u24) = match fsm_state {
+        FsmState::BootWait => if boot_done { 0u24 } else { trunc(wait_cnt + 1u24) },
+        FsmState::PollDelay => if poll_done || reinit_pending_r { 0u24 } else { trunc(wait_cnt + 1u24) },
+        _ => 0u24,
+    };
+
+    reg(clk) init_idx: uint<5> reset(rst: 0u5) = match fsm_state {
+        FsmState::InitWaitByte => if i2c_finish {
+            if init_idx == init_last_idx { 0u5 } else { trunc(init_idx + 1u5) }
+        } else {
+            init_idx
+        },
+        FsmState::BootWait => 0u5,
+        FsmState::PollDelay => 0u5,
+        _ => init_idx,
+    };
+
+    let hpd_now_bit = (i2c_read_val & 0x40u8) != 0u8;
+    let hpd_rose = !hpd_detected_r && hpd_now_bit;
+
+    reg(clk) fsm_state: FsmState reset(rst: FsmState::BootWait) = match fsm_state {
+        FsmState::BootWait => if boot_done { FsmState::InitLoad } else { FsmState::BootWait },
+        FsmState::InitLoad => FsmState::InitWaitByte,
+        FsmState::InitWaitByte => if i2c_finish {
+            if init_idx == init_last_idx { FsmState::PollDelay } else { FsmState::InitLoad }
+        } else {
+            FsmState::InitWaitByte
+        },
+        FsmState::PollDelay => if reinit_pending_r {
+            FsmState::InitLoad
+        } else if poll_done {
+            FsmState::PollReadReg
+        } else {
+            FsmState::PollDelay
+        },
+        FsmState::PollReadReg => FsmState::PollReadData,
+        FsmState::PollReadData => if i2c_finish { FsmState::PollCheck } else { FsmState::PollReadData },
+        FsmState::PollCheck => if reinit_pending_r || (!i2c_nack_seen && hpd_rose) {
+            FsmState::InitLoad
+        } else {
+            FsmState::PollDelay
+        },
+    };
+
+    let (entry_reg, entry_val) = adv7513_init_entry(init_idx, hdmi_mode);
+
+    let i2c_start = match fsm_state {
+        FsmState::InitLoad => true,
+        FsmState::PollReadReg => true,
+        _ => false,
+    };
+    let i2c_is_read = match fsm_state {
+        FsmState::PollReadReg => true,
+        _ => false,
+    };
+    let i2c_reg_addr = match fsm_state {
+        FsmState::PollReadReg => 0x42u8, // ADV7513 HPD / Monitor Sense status register
+        _ => entry_reg,
+    };
+    let i2c_reg_data = entry_val;
+
+    reg(clk) i2c_done_r: bool reset(rst: false) =
+        if init_starting_now {
+            false
+        } else if init_finished_now {
+            true
+        } else {
+            i2c_done_r
+        };
+
+    reg(clk) i2c_nack_err_r: bool reset(rst: false) =
+        if init_starting_now {
+            false
+        } else if i2c_finish && i2c_nack_seen {
+            true
+        } else {
+            i2c_nack_err_r
+        };
+
+    reg(clk) hpd_detected_r: bool reset(rst: false) = match fsm_state {
+        FsmState::PollCheck => if !i2c_nack_seen { hpd_now_bit } else { hpd_detected_r },
+        _ => hpd_detected_r,
+    };
+
+    reg(clk) init_count_r: uint<16> reset(rst: 0u16) =
+        if init_finished_now { trunc(init_count_r + 1u16) } else { init_count_r };
+
+    set scl_drive_low = scl_low;
+    set sda_drive_low = sda_low;
+    set i2c_done = i2c_done_r;
+    set hpd_detected = hpd_detected_r;
+    set i2c_nack_err = i2c_nack_err_r;
+    set init_count = init_count_r;
+}

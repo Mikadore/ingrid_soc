@@ -195,6 +195,7 @@ module ingrid_boot_slice_sim #(
         .clint_soft_rst        (clint_soft_rst),
         .cache_ctrl_soft_rst   (cache_ctrl_soft_rst),
         .plic_soft_rst         (),
+        .hdmi_soft_rst         (),
         .maint_drain_req       (maint_drain_req),
         .maint_drain_force     (maint_drain_force),
         .maint_inval_req       (maint_inval_req),

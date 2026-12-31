@@ -152,6 +152,12 @@ proc elaborate {} {
     set_interface_property plic_soft_reset ENABLED true
     add_interface_port plic_soft_reset plic_soft_rst soft_reset Output 1
 
+    add_interface hdmi_soft_reset conduit end
+    set_interface_property hdmi_soft_reset associatedClock clk
+    set_interface_property hdmi_soft_reset associatedReset reset
+    set_interface_property hdmi_soft_reset ENABLED true
+    add_interface_port hdmi_soft_reset hdmi_soft_rst soft_reset Output 1
+
     # Maintenance & diagnostic conduit to/from ingrid_cache_ctrl (core clock).
     add_interface cache_maint conduit end
     set_interface_property cache_maint associatedClock clk

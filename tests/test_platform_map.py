@@ -714,6 +714,7 @@ class TestRealProjectMap:
         assert enums[("DRAIN_STAGE", "INVAL_CACHE")] == 9
         assert enums[("DRAIN_STAGE", "HOLD_RESET")] == 10
         assert enums[("DRAIN_STAGE", "BARRIER_PLIC")] == 11
+        assert enums[("DRAIN_STAGE", "BARRIER_HDMI")] == 12
         assert enums[("FSM_STATE", "IDLE")] == 0
         assert enums[("FSM_STATE", "TIMEOUT")] == 6
         assert enums[("FSM_STATE", "PARKED")] == 7
@@ -978,6 +979,7 @@ class TestRealProjectMap:
         assert "pub const BRINGUP_DRAIN_STAGE_INVAL_CACHE: u32 = 9;" in rust
         assert "pub const BRINGUP_DRAIN_STAGE_HOLD_RESET: u32 = 10;" in rust
         assert "pub const BRINGUP_DRAIN_STAGE_BARRIER_PLIC: u32 = 11;" in rust
+        assert "pub const BRINGUP_DRAIN_STAGE_BARRIER_HDMI: u32 = 12;" in rust
         assert "pub const BARRIER_ADDR_CLINT: u32 = 0x20200;" in rust
         assert "pub const BARRIER_ADDR_CACHE_CTRL: u32 = 0x20300;" in rust
 
@@ -1045,6 +1047,7 @@ class TestRealProjectMap:
         assert "INGRID_BRINGUP_DRAIN_STAGE_INVAL_CACHE = 4'd9;" in bringup_pkg
         assert "INGRID_BRINGUP_DRAIN_STAGE_HOLD_RESET = 4'd10;" in bringup_pkg
         assert "INGRID_BRINGUP_DRAIN_STAGE_BARRIER_PLIC = 4'd11;" in bringup_pkg
+        assert "INGRID_BRINGUP_DRAIN_STAGE_BARRIER_HDMI = 4'd12;" in bringup_pkg
         assert "INGRID_BRINGUP_FSM_STATE_TIMEOUT = 3'd6;" in bringup_pkg
 
         cache_ctrl_pkg = render_cache_ctrl_pkg(pm)
@@ -1138,10 +1141,12 @@ class TestRealProjectMap:
             "CLINT": 0x0002_0200,
             "CACHE_CTRL": 0x0002_0300,
             "PLIC": 0x0C00_1000,
+            "HDMI": 0x0002_0400,
         }
         assert data["bringup"]["registers"]["RESTART_EPOCH"] == 0x20
         assert data["bringup"]["enums"]["DRAIN_STAGE"]["HOLD_RESET"] == 10
         assert data["bringup"]["enums"]["DRAIN_STAGE"]["BARRIER_PLIC"] == 11
+        assert data["bringup"]["enums"]["DRAIN_STAGE"]["BARRIER_HDMI"] == 12
         assert data["handoff"]["magic"] == pm.handoff_magic
         assert data["m2s_events"]["base"] == 0x4800
         assert data["m2s_events"]["size"] == 0x800
@@ -1324,6 +1329,38 @@ class TestQsysAndIpWiring:
         assert ("ingrid_bringup.mbox_soft_reset", "ingrid_mailbox.soft_reset") in conduits
         assert ("ingrid_spade_core.uart_soft_reset", "ingrid_uart.soft_reset") in conduits
         assert ("ingrid_spade_core.clint_soft_reset", "ingrid_clint.soft_reset") in conduits
+        assert ("ingrid_spade_core.hdmi_soft_reset", "ingrid_hdmi.soft_reset") in conduits
+        assert ("hdmi_pll.locked", "hdmi_pll_reset_from_locked_signal.locked") in conduits
+
+        # HDMI PLIC IRQ (Source 3 -> QSys irqNumber 2) and Avalon base addresses.
+        hdmi_irqs = [
+            [
+                p.attrib["value"]
+                for p in c.findall("parameter")
+                if p.attrib.get("name") == "irqNumber"
+            ]
+            for c in conns
+            if c.attrib.get("kind") == "interrupt"
+            and c.attrib.get("start") == "ingrid_plic.irq_receiver"
+            and c.attrib.get("end") == "ingrid_hdmi.irq_sender"
+        ]
+        assert hdmi_irqs == [["2"]]
+
+        hdmi_avmm = {
+            c.attrib.get("end"): next(
+                p.attrib["value"]
+                for p in c.findall("parameter")
+                if p.attrib.get("name") == "baseAddress"
+            )
+            for c in conns
+            if c.attrib.get("kind") == "avalon"
+            and c.attrib.get("start") == "ingrid_spade_core.avm"
+            and str(c.attrib.get("end", "")).startswith("ingrid_hdmi.")
+        }
+        assert hdmi_avmm == {
+            "ingrid_hdmi.s_ctrl": "0x00020400",
+            "ingrid_hdmi.s_fb": "0x00028000",
+        }
 
     def test_hw_tcl_files_declare_new_interfaces_and_packages(self) -> None:
         mbox_tcl = (REPO_ROOT / "platform/ghrd/ip/ingrid_mailbox/ingrid_mailbox_hw.tcl").read_text()
@@ -1345,6 +1382,13 @@ class TestQsysAndIpWiring:
 
         clint_tcl = (REPO_ROOT / "platform/ghrd/ip/ingrid_clint/ingrid_clint_hw.tcl").read_text()
         assert "add_interface soft_reset conduit end" in clint_tcl
+
+        hdmi_tcl = (REPO_ROOT / "platform/ghrd/ip/ingrid_hdmi/ingrid_hdmi_hw.tcl").read_text()
+        assert "add_interface s_ctrl avalon end" in hdmi_tcl
+        assert "add_interface s_fb avalon end" in hdmi_tcl
+        assert "add_interface irq_sender interrupt end" in hdmi_tcl
+        assert "add_interface soft_reset conduit end" in hdmi_tcl
+        assert "ingrid_hdmi_map_pkg.sv" in hdmi_tcl
 
     def test_converter_cli_rejects_oversized_images(self, tmp_path: Path) -> None:
         import subprocess

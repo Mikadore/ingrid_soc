@@ -412,6 +412,7 @@
  <interface name="memory" internal="hps_0.memory" type="conduit" dir="end" />
  <interface name="reset" internal="clk_0.clk_in_reset" type="reset" dir="end" />
  <interface name="uart" internal="ingrid_uart.serial" type="conduit" dir="end" />
+ <interface name="hdmi" internal="ingrid_hdmi.hdmi" type="conduit" dir="end" />
  <module
    name="ILC"
    kind="interrupt_latency_counter"
@@ -1266,6 +1267,78 @@
    kind="ingrid_cache_ctrl"
    version="1.0"
    enabled="1" />
+ <module name="hdmi_pll" kind="altera_pll" version="25.1" enabled="1">
+  <parameter name="debug_print_output" value="false" />
+  <parameter name="debug_use_rbc_taf_method" value="false" />
+  <parameter name="device" value="5CSEBA6U23I7" />
+  <parameter name="device_family" value="Cyclone V" />
+  <parameter name="gui_active_clk" value="false" />
+  <parameter name="gui_actual_output_clock_frequency0" value="0 MHz" />
+  <parameter name="gui_actual_phase_shift0" value="0" />
+  <parameter name="gui_cascade_counter0" value="false" />
+  <parameter name="gui_cascade_outclk_index" value="0" />
+  <parameter name="gui_channel_spacing" value="0.0" />
+  <parameter name="gui_clk_bad" value="false" />
+  <parameter name="gui_device_speed_grade" value="1" />
+  <parameter name="gui_divide_factor_c0" value="1" />
+  <parameter name="gui_divide_factor_n" value="1" />
+  <parameter name="gui_dps_cntr" value="C0" />
+  <parameter name="gui_dps_dir" value="Positive" />
+  <parameter name="gui_dps_num" value="1" />
+  <parameter name="gui_dsm_out_sel" value="1st_order" />
+  <parameter name="gui_duty_cycle0" value="50" />
+  <parameter name="gui_en_adv_params" value="false" />
+  <parameter name="gui_en_dps_ports" value="false" />
+  <parameter name="gui_en_phout_ports" value="false" />
+  <parameter name="gui_en_reconf" value="false" />
+  <parameter name="gui_enable_cascade_in" value="false" />
+  <parameter name="gui_enable_cascade_out" value="false" />
+  <parameter name="gui_enable_mif_dps" value="false" />
+  <parameter name="gui_feedback_clock" value="Global Clock" />
+  <parameter name="gui_frac_multiply_factor" value="1" />
+  <parameter name="gui_fractional_cout" value="32" />
+  <parameter name="gui_mif_generate" value="false" />
+  <parameter name="gui_multiply_factor" value="1" />
+  <parameter name="gui_number_of_clocks" value="1" />
+  <parameter name="gui_operation_mode" value="direct" />
+  <parameter name="gui_output_clock_frequency0" value="74.25" />
+  <parameter name="gui_phase_shift0" value="0" />
+  <parameter name="gui_phase_shift_deg0" value="0.0" />
+  <parameter name="gui_phout_division" value="1" />
+  <parameter name="gui_pll_auto_reset" value="Off" />
+  <parameter name="gui_pll_bandwidth_preset" value="Auto" />
+  <parameter name="gui_pll_cascading_mode">Create an adjpllin signal to connect with an upstream PLL</parameter>
+  <parameter name="gui_pll_mode" value="Integer-N PLL" />
+  <parameter name="gui_ps_units0" value="ps" />
+  <parameter name="gui_refclk1_frequency" value="100.0" />
+  <parameter name="gui_refclk_switch" value="false" />
+  <parameter name="gui_reference_clock_frequency" value="50.0" />
+  <parameter name="gui_switchover_delay" value="0" />
+  <parameter name="gui_switchover_mode">Automatic Switchover</parameter>
+  <parameter name="gui_use_locked" value="true" />
+ </module>
+ <module
+   name="hdmi_pll_reset_from_locked_signal"
+   kind="altera_up_avalon_reset_from_locked_signal"
+   version="18.0"
+   enabled="1" />
+ <module
+   name="hdmi_reset_controller"
+   kind="altera_reset_controller"
+   version="25.1"
+   enabled="1">
+  <parameter name="MIN_RST_ASSERTION_TIME" value="3" />
+  <parameter name="NUM_RESET_INPUTS" value="2" />
+  <parameter name="OUTPUT_RESET_SYNC_EDGES" value="deassert" />
+  <parameter name="RESET_REQUEST_PRESENT" value="0" />
+  <parameter name="RESET_REQ_EARLY_DSRT_TIME" value="1" />
+  <parameter name="RESET_REQ_WAIT_TIME" value="1" />
+  <parameter name="SYNC_DEPTH" value="2" />
+  <parameter name="USE_RESET_REQUEST_IN0" value="0" />
+  <parameter name="USE_RESET_REQUEST_IN1" value="0" />
+  <parameter name="USE_RESET_REQUEST_INPUT" value="0" />
+ </module>
+ <module name="ingrid_hdmi" kind="ingrid_hdmi" version="1.0" enabled="1" />
  <module
    name="jtag_uart"
    kind="altera_avalon_jtag_uart"
@@ -1408,6 +1481,24 @@
    end="ingrid_cache_ctrl.s0">
   <parameter name="arbitrationPriority" value="1" />
   <parameter name="baseAddress" value="0x00020300" />
+  <parameter name="defaultConnection" value="false" />
+ </connection>
+ <connection
+   kind="avalon"
+   version="25.1"
+   start="ingrid_spade_core.avm"
+   end="ingrid_hdmi.s_ctrl">
+  <parameter name="arbitrationPriority" value="1" />
+  <parameter name="baseAddress" value="0x00020400" />
+  <parameter name="defaultConnection" value="false" />
+ </connection>
+ <connection
+   kind="avalon"
+   version="25.1"
+   start="ingrid_spade_core.avm"
+   end="ingrid_hdmi.s_fb">
+  <parameter name="arbitrationPriority" value="1" />
+  <parameter name="baseAddress" value="0x00028000" />
   <parameter name="defaultConnection" value="false" />
  </connection>
  <connection
@@ -1644,6 +1735,18 @@
    start="clk_0.clk"
    end="mailbox_irq_crosser.receiver_clk" />
  <connection kind="clock" version="25.1" start="clk_0.clk" end="core_pll.refclk" />
+ <connection kind="clock" version="25.1" start="clk_0.clk" end="hdmi_pll.refclk" />
+ <connection kind="clock" version="25.1" start="clk_0.clk" end="ingrid_hdmi.i2c_clk" />
+ <connection
+   kind="clock"
+   version="25.1"
+   start="hdmi_pll.outclk0"
+   end="hdmi_reset_controller.clk" />
+ <connection
+   kind="clock"
+   version="25.1"
+   start="hdmi_pll.outclk0"
+   end="ingrid_hdmi.pix_clk" />
  <connection
    kind="clock"
    version="25.1"
@@ -1674,6 +1777,11 @@
    version="25.1"
    start="core_pll.outclk0"
    end="ingrid_cache_ctrl.clk_core" />
+ <connection
+   kind="clock"
+   version="25.1"
+   start="core_pll.outclk0"
+   end="ingrid_hdmi.clk" />
  <connection
    kind="clock"
    version="25.1"
@@ -1733,6 +1841,28 @@
    version="25.1"
    start="ingrid_spade_core.plic_soft_reset"
    end="ingrid_plic.soft_reset">
+  <parameter name="endPort" value="" />
+  <parameter name="endPortLSB" value="0" />
+  <parameter name="startPort" value="" />
+  <parameter name="startPortLSB" value="0" />
+  <parameter name="width" value="0" />
+ </connection>
+ <connection
+   kind="conduit"
+   version="25.1"
+   start="ingrid_spade_core.hdmi_soft_reset"
+   end="ingrid_hdmi.soft_reset">
+  <parameter name="endPort" value="" />
+  <parameter name="endPortLSB" value="0" />
+  <parameter name="startPort" value="" />
+  <parameter name="startPortLSB" value="0" />
+  <parameter name="width" value="0" />
+ </connection>
+ <connection
+   kind="conduit"
+   version="25.1"
+   start="hdmi_pll.locked"
+   end="hdmi_pll_reset_from_locked_signal.locked">
   <parameter name="endPort" value="" />
   <parameter name="endPortLSB" value="0" />
   <parameter name="startPort" value="" />
@@ -1886,6 +2016,13 @@
    kind="interrupt"
    version="25.1"
    start="ingrid_plic.irq_receiver"
+   end="ingrid_hdmi.irq_sender">
+  <parameter name="irqNumber" value="2" />
+ </connection>
+ <connection
+   kind="interrupt"
+   version="25.1"
+   start="ingrid_plic.irq_receiver"
    end="mailbox_irq_crosser.sender">
   <parameter name="irqNumber" value="0" />
  </connection>
@@ -1950,6 +2087,21 @@
    kind="reset"
    version="25.1"
    start="clk_0.clk_reset"
+   end="hdmi_pll.reset" />
+ <connection
+   kind="reset"
+   version="25.1"
+   start="clk_0.clk_reset"
+   end="hdmi_reset_controller.reset_in0" />
+ <connection
+   kind="reset"
+   version="25.1"
+   start="clk_0.clk_reset"
+   end="ingrid_hdmi.i2c_reset" />
+ <connection
+   kind="reset"
+   version="25.1"
+   start="clk_0.clk_reset"
    end="ingrid_bringup.reset" />
  <connection
    kind="reset"
@@ -1997,6 +2149,21 @@
    version="25.1"
    start="core_reset_controller.reset_out"
    end="ingrid_cache_ctrl.reset_core" />
+ <connection
+   kind="reset"
+   version="25.1"
+   start="core_reset_controller.reset_out"
+   end="ingrid_hdmi.reset" />
+ <connection
+   kind="reset"
+   version="25.1"
+   start="hdmi_reset_controller.reset_out"
+   end="ingrid_hdmi.pix_reset" />
+ <connection
+   kind="reset"
+   version="25.1"
+   start="hdmi_pll_reset_from_locked_signal.reset_source"
+   end="hdmi_reset_controller.reset_in1" />
  <connection
    kind="reset"
    version="25.1"

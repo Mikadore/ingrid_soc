@@ -60,6 +60,7 @@ pub enum DrainStage {
     DrainDdr,
     InvalCache,
     HoldReset,
+    BarrierHdmi,
     Unknown(u8),
 }
 
@@ -78,6 +79,7 @@ impl DrainStage {
             platform::BRINGUP_DRAIN_STAGE_DRAIN_DDR => DrainStage::DrainDdr,
             platform::BRINGUP_DRAIN_STAGE_INVAL_CACHE => DrainStage::InvalCache,
             platform::BRINGUP_DRAIN_STAGE_HOLD_RESET => DrainStage::HoldReset,
+            platform::BRINGUP_DRAIN_STAGE_BARRIER_HDMI => DrainStage::BarrierHdmi,
             other => DrainStage::Unknown(other as u8),
         }
     }
@@ -96,6 +98,7 @@ impl DrainStage {
             DrainStage::DrainDdr => platform::BRINGUP_DRAIN_STAGE_DRAIN_DDR as u8,
             DrainStage::InvalCache => platform::BRINGUP_DRAIN_STAGE_INVAL_CACHE as u8,
             DrainStage::HoldReset => platform::BRINGUP_DRAIN_STAGE_HOLD_RESET as u8,
+            DrainStage::BarrierHdmi => platform::BRINGUP_DRAIN_STAGE_BARRIER_HDMI as u8,
             DrainStage::Unknown(code) => code,
         }
     }
@@ -114,6 +117,7 @@ impl DrainStage {
             DrainStage::DrainDdr => "drain_ddr",
             DrainStage::InvalCache => "inval_cache",
             DrainStage::HoldReset => "hold_reset",
+            DrainStage::BarrierHdmi => "barrier_hdmi",
             DrainStage::Unknown(_) => "unknown",
         }
     }

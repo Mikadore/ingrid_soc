@@ -131,7 +131,8 @@ async def test_out_of_window_isolation_and_err_unmapped(dut):
     unmapped_addrs = [
         0x0000_8000,  # former 32..128 KiB BRAM (now unmapped!)
         0x0001_FFF8,  # top of former 128 KiB BRAM
-        0x0002_0400,  # just above ingrid_cache_ctrl
+        0x0002_0500,  # just above ingrid_hdmi.s_ctrl
+        0x0003_0000,  # just above ingrid_hdmi.s_fb
         0x7FFF_FFF8,  # just below DDR window
         0x8400_0000,  # just above 64 MiB DDR window
         0xFFFF_FFF8,  # top of 32-bit physical space

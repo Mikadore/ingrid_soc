@@ -25,6 +25,7 @@
 //     into CSR FFs or regfile!).
 //   - `AmoReadResponse` latches `amo_old_r` only; `AmoWriteRequest` computes
 //     `amo_compute(atomic_op, amo_old_r, write_data)` directly from FFs.
+mod adv7513_i2c;
 mod alu;
 mod avalon_mm;
 mod bitmanip;
@@ -35,6 +36,9 @@ mod csr;
 mod decode;
 mod decompress;
 mod divider;
+mod hdmi_ctrl;
+mod hdmi_pixel_gen;
+mod hdmi_timing;
 mod memory_unit;
 mod mmu;
 mod multiplier;

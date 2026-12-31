@@ -83,6 +83,14 @@ class TestIngridDtsAndDtb:
         assert 'compatible = "ingrid,shared-bram-v1";' in dts
         assert "reg = <0x0 0x00004000 0x0 0x00004000>;" in dts
 
+        assert "hdmi_text0: display-console@20400 {" in dts
+        assert 'compatible = "ingrid,hdmi-text-v1";' in dts
+        assert "reg = <0x0 0x00020400 0x0 0x00000100>," in dts
+        assert "<0x0 0x00028000 0x0 0x00008000>;" in dts
+        assert "interrupts = <3>;" in dts
+        assert "ingrid,cols = <160>;" in dts
+        assert "ingrid,rows = <45>;" in dts
+
     def test_dtc_compiles_ingrid_dts_with_zero_warnings_and_fdt_zig_parses_it(
         self, tmp_path: Path
     ) -> None:

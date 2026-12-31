@@ -117,6 +117,8 @@ class TestFilesetsAgainstRealRepo:
             "build/generated/ingrid_clint_map_pkg.sv",
             "platform/ghrd/ip/ingrid_clint/ingrid_clint_wrapper.sv",
             "platform/ghrd/ip/ingrid_plic/ingrid_plic_wrapper.sv",
+            "build/generated/ingrid_hdmi_map_pkg.sv",
+            "platform/ghrd/ip/ingrid_hdmi/ingrid_hdmi_wrapper.sv",
             "sim/verilator/ingrid_fabric_sim_top.sv",
         )
         assert fs.bender_target == "ingrid_fabric_sim_top"

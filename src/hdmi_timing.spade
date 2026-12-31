@@ -1,0 +1,71 @@
+// CEA-861 VIC 4 (1280x720 @ 60 Hz, 74.25 MHz pixel clock) HDMI timing generator.
+//
+// Horizontal timing (1650 pixels total):
+//   Active      :    0 .. 1279  (1280 px)
+//   Front porch : 1280 .. 1389  ( 110 px)
+//   Sync pulse  : 1390 .. 1429  (  40 px, active high)
+//   Back porch  : 1430 .. 1649  ( 220 px)
+//
+// Vertical timing (750 lines total):
+//   Active      :    0 ..  719  ( 720 lines)
+//   Front porch :  720 ..  724  (   5 lines)
+//   Sync pulse  :  725 ..  729  (   5 lines, active high)
+//   Back porch  :  730 ..  749  (  20 lines)
+//
+// Exact frame rate at 74.25 MHz: 74,250,000 / (1650 * 750) = 60.000 Hz.
+
+#[no_mangle(all)]
+entity ingrid_hdmi_timing(
+    clk: clock,
+    rst: bool,
+    enable: bool,
+    x: inv uint<11>,
+    y: inv uint<10>,
+    de: inv bool,
+    hs: inv bool,
+    vs: inv bool,
+    vblank: inv bool,
+    frame_start: inv bool,
+    vsync_rise: inv bool,
+) {
+    let h_total_last: uint<11> = 1649u11;
+    let v_total_last: uint<10> = 749u10;
+
+    decl h_cnt;
+    decl v_cnt;
+
+    let h_last = h_cnt == h_total_last;
+    let v_last = v_cnt == v_total_last;
+
+    reg(clk) h_cnt: uint<11> reset(rst: 0u11) =
+        if !enable {
+            0u11
+        } else if h_last {
+            0u11
+        } else {
+            trunc(h_cnt + 1u11)
+        };
+
+    reg(clk) v_cnt: uint<10> reset(rst: 0u10) =
+        if !enable {
+            0u10
+        } else if h_last {
+            if v_last { 0u10 } else { trunc(v_cnt + 1u10) }
+        } else {
+            v_cnt
+        };
+
+    let active_h = h_cnt < 1280u11;
+    let active_v = v_cnt < 720u10;
+    let hsync_now = (h_cnt >= 1390u11) && (h_cnt < 1430u11);
+    let vsync_now = (v_cnt >= 725u10) && (v_cnt < 730u10);
+
+    set x = h_cnt;
+    set y = v_cnt;
+    set de = enable && active_h && active_v;
+    set hs = enable && hsync_now;
+    set vs = enable && vsync_now;
+    set vblank = !enable || !active_v;
+    set frame_start = enable && (h_cnt == 0u11) && (v_cnt == 0u10);
+    set vsync_rise = enable && (h_cnt == 0u11) && (v_cnt == 725u10);
+}

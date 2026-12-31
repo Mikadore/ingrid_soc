@@ -1861,3 +1861,258 @@ fn e2e_opensbi_triple_stage_boot_plic_ipc_and_warm_reboot() {
     });
     assert_eq!(ctrl.ddr_stats(false).unwrap().violation_count, 0);
 }
+
+fn rv_addi(rd: u32, rs1: u32, imm12: i32) -> u32 {
+    (((imm12 as u32) & 0xFFF) << 20) | ((rs1 & 0x1F) << 15) | ((rd & 0x1F) << 7) | 0x13
+}
+
+fn rv_ori(rd: u32, rs1: u32, imm12: i32) -> u32 {
+    (((imm12 as u32) & 0xFFF) << 20) | ((rs1 & 0x1F) << 15) | (6 << 12) | ((rd & 0x1F) << 7) | 0x13
+}
+
+fn rv_slli(rd: u32, rs1: u32, shamt: u32) -> u32 {
+    ((shamt & 0x3F) << 20) | ((rs1 & 0x1F) << 15) | (1 << 12) | ((rd & 0x1F) << 7) | 0x13
+}
+
+fn rv_ld(rd: u32, rs1: u32, imm12: i32) -> u32 {
+    (((imm12 as u32) & 0xFFF) << 20) | ((rs1 & 0x1F) << 15) | (3 << 12) | ((rd & 0x1F) << 7) | 0x03
+}
+
+fn rv_store(funct3: u32, rs2: u32, rs1: u32, imm12: i32) -> u32 {
+    let u = (imm12 as u32) & 0xFFF;
+    ((u >> 5) << 25)
+        | ((rs2 & 0x1F) << 20)
+        | ((rs1 & 0x1F) << 15)
+        | ((funct3 & 0x7) << 12)
+        | ((u & 0x1F) << 7)
+        | 0x23
+}
+
+fn rv_li_u64(out: &mut Vec<u32>, rd: u32, val: u64) {
+    out.push(rv_addi(rd, 0, ((val >> 55) & 0x1FF) as i32));
+    for shift in [44u32, 33, 22, 11, 0] {
+        out.push(rv_slli(rd, rd, 11));
+        let chunk = ((val >> shift) & 0x7FF) as i32;
+        if chunk != 0 {
+            out.push(rv_ori(rd, rd, chunk));
+        }
+    }
+}
+
+fn pack_rv_words(words: &[u32]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(words.len() * 4);
+    for &w in words {
+        bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    bytes
+}
+
+#[test]
+fn e2e_hdmi_video_pattern_mmio_cell_ram_and_warm_restart_preservation() {
+    let Some(env) = require_sim_env() else {
+        return;
+    };
+    let sim = RunningSim::spawn(&env, "hdmi-e2e");
+    let hps = &sim.hps;
+    let ctrl = sim.control();
+    let bram_sel = BramSelector::default();
+
+    hps.core_release().unwrap();
+    assert!(hps.mbox_status(mailbox::DEVICE_NAME).unwrap().core.ready);
+
+    // Scratch area inside uncached shared BRAM (`0x4200..0x42FF`) for probe outputs.
+    const OUT_BASE: u64 = 0x4200;
+    const FB_WORD0_INIT: u64 = 0x4D44_3C43_2F42_1E41;
+    const FB_WORD0_EXPECTED: u64 = 0x4D44_995A_2F42_7E41;
+    const FB_WORD_TOP: u64 = 0xCAFE_BABE_1234_5678;
+
+    // Probe 1: inspect power-on HDMI CSR defaults (video pattern generator active),
+    // exercise 32 KiB Cell Framebuffer RAM byte enables (sd/sh/sb), reconfigure
+    // display CSRs + palette + IRQ_ENABLE, commit, and publish RESULT_MAGIC.
+    let mut p1: Vec<u32> = Vec::new();
+    rv_li_u64(&mut p1, 10, platform::HDMI_CTRL_BASE); // x10 = 0x20400
+    rv_li_u64(&mut p1, 11, platform::HDMI_FB_BASE); // x11 = 0x28000
+    rv_li_u64(&mut p1, 12, OUT_BASE); // x12 = 0x4200
+    rv_li_u64(&mut p1, 13, platform::RESULT_BASE); // x13 = 0x4040
+
+    // Capture reset CSR state: ID, CAPS, GEOMETRY, CTRL, STATUS, PALETTE[0], PALETTE[15].
+    for (idx, reg_off) in [0x00, 0x08, 0x10, 0x18, 0x48, 0x80, 0xF8]
+        .into_iter()
+        .enumerate()
+    {
+        p1.push(rv_ld(5, 10, reg_off));
+        p1.push(rv_store(3, 5, 12, (idx * 8) as i32));
+    }
+
+    // Exercise 32 KiB Cell Framebuffer RAM (64-bit sd, 16-bit sh, 8-bit sb, and top word 0x7FF8).
+    rv_li_u64(&mut p1, 6, FB_WORD0_INIT);
+    p1.push(rv_store(3, 6, 11, 0)); // sd word0 @ 0x28000
+    rv_li_u64(&mut p1, 6, 0x995A);
+    p1.push(rv_store(1, 6, 11, 4)); // sh cell 2 @ 0x28004
+    rv_li_u64(&mut p1, 6, 0x7E);
+    p1.push(rv_store(0, 6, 11, 1)); // sb cell 0 attr @ 0x28001
+    p1.push(rv_ld(5, 11, 0));
+    p1.push(rv_store(3, 5, 12, 7 * 8)); // OUT[7] = FB[0]
+
+    rv_li_u64(&mut p1, 14, platform::HDMI_FB_BASE + platform::HDMI_FB_SPAN - 8);
+    rv_li_u64(&mut p1, 6, FB_WORD_TOP);
+    p1.push(rv_store(3, 6, 14, 0)); // sd top word @ 0x2FFF8
+    p1.push(rv_ld(5, 14, 0));
+    p1.push(rv_store(3, 5, 12, 8 * 8)); // OUT[8] = FB[0x7FF8]
+
+    // Reconfigure HDMI CSRs (clear TEST_PATTERN, set HDMI_MODE, scroll, cursor, border, palette[4], IRQ_ENABLE).
+    rv_li_u64(&mut p1, 6, 0x25); // ENABLE=1, AUTO_COMMIT=1, TEST_PATTERN=0, HDMI_MODE=1
+    p1.push(rv_store(3, 6, 10, 0x18));
+    rv_li_u64(&mut p1, 6, 13);
+    p1.push(rv_store(3, 6, 10, 0x20)); // SCROLL_ROW = 13
+    rv_li_u64(&mut p1, 6, (22 << 8) | 77);
+    p1.push(rv_store(3, 6, 10, 0x28)); // CURSOR_POS = (row=22, col=77)
+    rv_li_u64(&mut p1, 6, 0x112233);
+    p1.push(rv_store(3, 6, 10, 0x38)); // BORDER_RGB
+    rv_li_u64(&mut p1, 6, 0xDEADBE);
+    p1.push(rv_store(3, 6, 10, 0x80 + 4 * 8)); // PALETTE[4]
+    rv_li_u64(&mut p1, 6, 0x07);
+    p1.push(rv_store(3, 6, 10, 0x58)); // IRQ_ENABLE = all 3 bits
+    rv_li_u64(&mut p1, 6, 0x01);
+    p1.push(rv_store(3, 6, 10, 0x40)); // COMMIT.LATCH
+
+    // Publish RESULT.counter = 1 and RESULT.magic = INGRIDOK, then park in WFI.
+    rv_li_u64(&mut p1, 6, 1);
+    p1.push(rv_store(3, 6, 13, 8));
+    rv_li_u64(&mut p1, 6, platform::RESULT_MAGIC);
+    p1.push(rv_store(3, 6, 13, 0));
+    p1.push(0x1050_0073); // wfi
+    p1.push(0x0000_006F); // jal x0, 0
+
+    let pid = std::process::id();
+    let seq = SOCKET_SEQ.fetch_add(1, Ordering::Relaxed);
+    let p1_path = env::temp_dir().join(format!("ingrid-hdmi-p1-{pid}-{seq}.bin"));
+    fs::write(&p1_path, pack_rv_words(&p1)).unwrap();
+
+    let boot1 = hps
+        .boot_run(&BootRunOptions {
+            payload_path: path_string(&p1_path),
+            wait_mode: WaitMode::Irq,
+            ..Default::default()
+        })
+        .unwrap();
+    let _ = fs::remove_file(&p1_path);
+    assert_eq!(boot1.status.result, CoreResult::Accepted);
+
+    let bram = hps.open_bram(&bram_sel).unwrap();
+    let mut p1_done = false;
+    for _ in 0..40 {
+        if bram.result_area().unwrap().magic == platform::RESULT_MAGIC {
+            p1_done = true;
+            break;
+        }
+        ctrl.step_ns(100_000).unwrap();
+    }
+    assert!(p1_done, "HDMI Probe 1 did not publish RESULT_MAGIC");
+
+    let out = OUT_BASE as usize;
+    assert_eq!(bram.mmio.read64(out).unwrap(), platform::HDMI_ID_VALUE);
+    assert_eq!(
+        bram.mmio.read64(out + 8).unwrap(),
+        platform::HDMI_CAPS_VALUE
+    );
+    assert_eq!(
+        bram.mmio.read64(out + 16).unwrap(),
+        platform::HDMI_GEOMETRY_VALUE
+    );
+    assert_eq!(
+        bram.mmio.read64(out + 24).unwrap(),
+        0x0D,
+        "expected power-on CTRL = ENABLE|AUTO_COMMIT|TEST_PATTERN (0x0D)"
+    );
+    let status = bram.mmio.read64(out + 32).unwrap();
+    assert_ne!(
+        status & (1 << 5),
+        0,
+        "expected HDMI STATUS.PLL_LOCKED=1 from live 74.25 MHz clk_pix, got 0x{status:x}"
+    );
+    assert_eq!(bram.mmio.read64(out + 40).unwrap(), 0x000000);
+    assert_eq!(bram.mmio.read64(out + 48).unwrap(), 0xFFFFFF);
+    assert_eq!(bram.mmio.read64(out + 56).unwrap(), FB_WORD0_EXPECTED);
+    assert_eq!(bram.mmio.read64(out + 64).unwrap(), FB_WORD_TOP);
+
+    // Warm core restart exercises the 7th low-bus barrier (INGRID_BARRIER_ADDR_HDMI)
+    // and hdmi_soft_rst (which must preserve display CSRs + 32 KiB Cell RAM while
+    // clearing IRQ_ENABLE and IRQ_PENDING).
+    let restarted = hps
+        .core_restart(&CoreRestartOptions {
+            auto_resume: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(restarted.epoch_after, 1);
+    assert!(hps.mbox_status(mailbox::DEVICE_NAME).unwrap().core.ready);
+
+    // Clear RESULT.magic before Probe 2.
+    bram.mmio.write64(platform::RESULT_BASE as usize, 0).unwrap();
+
+    // Probe 2: read back HDMI CSRs, IRQ regs, and Cell RAM after warm restart.
+    let mut p2: Vec<u32> = Vec::new();
+    rv_li_u64(&mut p2, 10, platform::HDMI_CTRL_BASE);
+    rv_li_u64(&mut p2, 11, platform::HDMI_FB_BASE);
+    rv_li_u64(&mut p2, 12, OUT_BASE + 0x80);
+    rv_li_u64(&mut p2, 13, platform::RESULT_BASE);
+    rv_li_u64(&mut p2, 14, platform::HDMI_FB_BASE + platform::HDMI_FB_SPAN - 8);
+
+    for (idx, reg_off) in [0x18, 0x20, 0x28, 0x38, 0x80 + 4 * 8, 0x58, 0x60]
+        .into_iter()
+        .enumerate()
+    {
+        p2.push(rv_ld(5, 10, reg_off));
+        p2.push(rv_store(3, 5, 12, (idx * 8) as i32));
+    }
+    p2.push(rv_ld(5, 11, 0));
+    p2.push(rv_store(3, 5, 12, 7 * 8));
+    p2.push(rv_ld(5, 14, 0));
+    p2.push(rv_store(3, 5, 12, 8 * 8));
+
+    rv_li_u64(&mut p2, 6, 2);
+    p2.push(rv_store(3, 6, 13, 8));
+    rv_li_u64(&mut p2, 6, platform::RESULT_MAGIC);
+    p2.push(rv_store(3, 6, 13, 0));
+    p2.push(0x1050_0073); // wfi
+    p2.push(0x0000_006F); // jal x0, 0
+
+    let p2_path = env::temp_dir().join(format!("ingrid-hdmi-p2-{pid}-{seq}.bin"));
+    fs::write(&p2_path, pack_rv_words(&p2)).unwrap();
+
+    let boot2 = hps
+        .boot_run(&BootRunOptions {
+            payload_path: path_string(&p2_path),
+            wait_mode: WaitMode::Irq,
+            ..Default::default()
+        })
+        .unwrap();
+    let _ = fs::remove_file(&p2_path);
+    assert_eq!(boot2.status.result, CoreResult::Accepted);
+
+    let mut p2_done = false;
+    for _ in 0..40 {
+        if bram.result_area().unwrap().magic == platform::RESULT_MAGIC {
+            p2_done = true;
+            break;
+        }
+        ctrl.step_ns(100_000).unwrap();
+    }
+    assert!(p2_done, "HDMI Probe 2 did not publish RESULT_MAGIC");
+
+    let out2 = (OUT_BASE + 0x80) as usize;
+    assert_eq!(bram.mmio.read64(out2).unwrap(), 0x25); // CTRL preserved
+    assert_eq!(bram.mmio.read64(out2 + 8).unwrap(), 13); // SCROLL_ROW preserved
+    assert_eq!(bram.mmio.read64(out2 + 16).unwrap(), (22 << 8) | 77); // CURSOR_POS preserved
+    assert_eq!(bram.mmio.read64(out2 + 24).unwrap(), 0x112233); // BORDER_RGB preserved
+    assert_eq!(bram.mmio.read64(out2 + 32).unwrap(), 0xDEADBE); // PALETTE[4] preserved
+    assert_eq!(bram.mmio.read64(out2 + 40).unwrap(), 0); // IRQ_ENABLE cleared on soft_rst
+    assert_eq!(bram.mmio.read64(out2 + 48).unwrap(), 0); // IRQ_PENDING cleared on soft_rst
+    assert_eq!(bram.mmio.read64(out2 + 56).unwrap(), FB_WORD0_EXPECTED); // Cell RAM preserved
+    assert_eq!(bram.mmio.read64(out2 + 64).unwrap(), FB_WORD_TOP); // Cell RAM top preserved
+
+    let cache_st = hps.cache_status(cache_ctrl::DEVICE_NAME).unwrap();
+    assert!(!cache_st.has_errors(), "unexpected cache_ctrl errors: {cache_st:?}");
+    assert_eq!(ctrl.ddr_stats(false).unwrap().violation_count, 0);
+}

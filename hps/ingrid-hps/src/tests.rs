@@ -387,6 +387,17 @@ fn platform_constants_match_the_docs19_contract() {
     assert_eq!(platform::BRINGUP_DRAIN_STAGE_INVAL_CACHE, 9);
     assert_eq!(platform::BRINGUP_DRAIN_STAGE_HOLD_RESET, 10);
     assert_eq!(platform::BRINGUP_DRAIN_STAGE_BARRIER_PLIC, 11);
+    assert_eq!(platform::BRINGUP_DRAIN_STAGE_BARRIER_HDMI, 12);
+    assert_eq!(
+        DrainStage::decode(platform::BRINGUP_DRAIN_STAGE_BARRIER_HDMI),
+        DrainStage::BarrierHdmi
+    );
+    assert_eq!(DrainStage::BarrierHdmi.code(), 12);
+    assert_eq!(DrainStage::BarrierHdmi.name(), "barrier_hdmi");
+    assert_eq!(platform::HDMI_CTRL_BASE, 0x20400);
+    assert_eq!(platform::HDMI_FB_BASE, 0x28000);
+    assert_eq!(platform::HDMI_ID_VALUE, 0x494e475248444d49);
+    assert_eq!(platform::PLIC_IRQ_HDMI, 3);
 }
 
 // ---------------------------------------------------------------------------
@@ -2476,7 +2487,8 @@ fn bringup_four_bit_drain_stage_decodes_all_ddr_and_cache_stages() {
         (9, DrainStage::InvalCache, "inval_cache"),
         (10, DrainStage::HoldReset, "hold_reset"),
         (11, DrainStage::BarrierPlic, "barrier_plic"),
-        (12, DrainStage::Unknown(12), "unknown"),
+        (12, DrainStage::BarrierHdmi, "barrier_hdmi"),
+        (13, DrainStage::Unknown(13), "unknown"),
         (15, DrainStage::Unknown(15), "unknown"),
     ];
     for (raw, expected, name) in cases {

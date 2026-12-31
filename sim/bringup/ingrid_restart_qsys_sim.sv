@@ -4,10 +4,11 @@
 // Instantiates the ACTUAL QSys-generated `soc_system_mm_interconnect_0`
 // (including its 4 `altera_avalon_st_handshake_clock_crosser` instances for
 // `ingrid_mailbox` and `onchip_memory2_0.s2`, plus core-domain `ingrid_uart`,
-// `ingrid_clint`, `ingrid_cache_ctrl`, and `ingrid_plic`) and the real
-// `altera_irq_clock_crosser` (depth 3), alongside `ingrid_spade_core_wrapper`
-// (including Spade `ingrid_cache_l1_v0`), `ingrid_bringup`, `ingrid_mailbox`,
-// `ingrid_uart_wrapper`, `ingrid_clint_wrapper`, `ingrid_plic_wrapper`,
+// `ingrid_clint`, `ingrid_cache_ctrl`, `ingrid_plic`, and `ingrid_hdmi`) and
+// the real `altera_irq_clock_crosser` (depth 3), alongside
+// `ingrid_spade_core_wrapper` (including Spade `ingrid_cache_l1_v0`),
+// `ingrid_bringup`, `ingrid_mailbox`, `ingrid_uart_wrapper`,
+// `ingrid_clint_wrapper`, `ingrid_plic_wrapper`, `ingrid_hdmi_wrapper`,
 // `ingrid_cache_ctrl`, and a 32 KiB dual-port BRAM model matching
 // `onchip_memory2_0` (4096 x 64-bit s2 core side + 32-bit s1 HPS side, both
 // on `clk_hps`).
@@ -15,7 +16,7 @@
 // The direct 256-bit DDR master (`avm_ddr_*`, WORDS addressing) is exported
 // to Cocotb alongside optional lossless `fault_*` stall hooks covering core
 // commands, each low-bus barrier slave (BRAM, MBOX, UART, CLINT, CACHE_CTRL,
-// PLIC), and DDR drain/quiesce stalls.
+// PLIC, HDMI), and DDR drain/quiesce stalls.
 `default_nettype none
 
 module ingrid_restart_qsys_sim (
@@ -77,6 +78,7 @@ module ingrid_restart_qsys_sim (
     input  wire logic         fault_clint_waitreq,
     input  wire logic         fault_cache_ctrl_waitreq,
     input  wire logic         fault_plic_waitreq,
+    input  wire logic         fault_hdmi_waitreq,
 
     // Architectural register debug port on ingrid_spade_core.
     input  wire logic [4:0]   dbg_addr,
@@ -118,6 +120,7 @@ module ingrid_restart_qsys_sim (
     output logic              clint_soft_rst,
     output logic              cache_ctrl_soft_rst,
     output logic              plic_soft_rst,
+    output logic              hdmi_soft_rst,
     output logic              core_released,
     output logic              drain_ack,
     output logic              reset_ack,
@@ -132,7 +135,8 @@ module ingrid_restart_qsys_sim (
     logic [2:0]  core_halt_reason;
     logic [63:0] core_halt_pc;
     logic        mbox_irq_sync;
-    wire [3:0]   plic_irq_sources = {2'b00, uart_irq, mbox_irq_sync};
+    logic        hdmi_irq;
+    wire [3:0]   plic_irq_sources = {1'b0, hdmi_irq, uart_irq, mbox_irq_sync};
     logic        plic_irq_m_external;
     logic        plic_irq_s_external;
     logic [63:0] clint_mtime_value;
@@ -268,6 +272,28 @@ module ingrid_restart_qsys_sim (
     wire plic_write_gated     = fault_plic_waitreq ? 1'b0 : ic_plic_write;
     wire plic_waitrequest_eff = fault_plic_waitreq ? 1'b1 : plic_waitrequest_raw;
 
+    logic [7:0]  ic_hdmi_ctrl_address;
+    logic        ic_hdmi_ctrl_write;
+    logic        ic_hdmi_ctrl_read;
+    logic [63:0] ic_hdmi_ctrl_writedata;
+    logic [7:0]  ic_hdmi_ctrl_byteenable;
+    logic [63:0] hdmi_ctrl_readdata;
+    logic        hdmi_ctrl_readdatavalid;
+    logic        hdmi_ctrl_waitrequest_raw;
+
+    wire hdmi_ctrl_read_gated      = fault_hdmi_waitreq ? 1'b0 : ic_hdmi_ctrl_read;
+    wire hdmi_ctrl_write_gated     = fault_hdmi_waitreq ? 1'b0 : ic_hdmi_ctrl_write;
+    wire hdmi_ctrl_waitrequest_eff = fault_hdmi_waitreq ? 1'b1 : hdmi_ctrl_waitrequest_raw;
+
+    logic [14:0] ic_hdmi_fb_address;
+    logic        ic_hdmi_fb_write;
+    logic        ic_hdmi_fb_read;
+    logic [63:0] ic_hdmi_fb_writedata;
+    logic [7:0]  ic_hdmi_fb_byteenable;
+    logic [63:0] hdmi_fb_readdata;
+    logic        hdmi_fb_readdatavalid;
+    logic        hdmi_fb_waitrequest;
+
     logic [4:0]  ic_mbox_s0_address;
     logic        ic_mbox_s0_write;
     logic        ic_mbox_s0_read;
@@ -392,6 +418,24 @@ module ingrid_restart_qsys_sim (
         .ingrid_clint_s0_readdatavalid                       (clint_readdatavalid),
         .ingrid_clint_s0_waitrequest                         (clint_waitrequest_eff),
 
+        .ingrid_hdmi_s_ctrl_address                          (ic_hdmi_ctrl_address),
+        .ingrid_hdmi_s_ctrl_write                            (ic_hdmi_ctrl_write),
+        .ingrid_hdmi_s_ctrl_read                             (ic_hdmi_ctrl_read),
+        .ingrid_hdmi_s_ctrl_readdata                         (hdmi_ctrl_readdata),
+        .ingrid_hdmi_s_ctrl_writedata                        (ic_hdmi_ctrl_writedata),
+        .ingrid_hdmi_s_ctrl_byteenable                       (ic_hdmi_ctrl_byteenable),
+        .ingrid_hdmi_s_ctrl_readdatavalid                    (hdmi_ctrl_readdatavalid),
+        .ingrid_hdmi_s_ctrl_waitrequest                      (hdmi_ctrl_waitrequest_eff),
+
+        .ingrid_hdmi_s_fb_address                            (ic_hdmi_fb_address),
+        .ingrid_hdmi_s_fb_write                              (ic_hdmi_fb_write),
+        .ingrid_hdmi_s_fb_read                               (ic_hdmi_fb_read),
+        .ingrid_hdmi_s_fb_readdata                           (hdmi_fb_readdata),
+        .ingrid_hdmi_s_fb_writedata                          (ic_hdmi_fb_writedata),
+        .ingrid_hdmi_s_fb_byteenable                         (ic_hdmi_fb_byteenable),
+        .ingrid_hdmi_s_fb_readdatavalid                      (hdmi_fb_readdatavalid),
+        .ingrid_hdmi_s_fb_waitrequest                        (hdmi_fb_waitrequest),
+
         .ingrid_mailbox_s0_address                           (ic_mbox_s0_address),
         .ingrid_mailbox_s0_write                             (ic_mbox_s0_write),
         .ingrid_mailbox_s0_read                              (ic_mbox_s0_read),
@@ -483,6 +527,7 @@ module ingrid_restart_qsys_sim (
         .clint_soft_rst        (clint_soft_rst),
         .cache_ctrl_soft_rst   (cache_ctrl_soft_rst),
         .plic_soft_rst         (plic_soft_rst),
+        .hdmi_soft_rst         (hdmi_soft_rst),
         .maint_drain_req       (maint_drain_req),
         .maint_drain_force     (maint_drain_force),
         .maint_inval_req       (maint_inval_req),
@@ -620,6 +665,42 @@ module ingrid_restart_qsys_sim (
         .irq_sources     (plic_irq_sources),
         .irq_m_external  (plic_irq_m_external),
         .irq_s_external  (plic_irq_s_external)
+    );
+
+    ingrid_hdmi_wrapper u_hdmi (
+        .clk                  (clk_core),
+        .reset                (base_reset),
+        .soft_reset           (hdmi_soft_rst),
+        .pix_clk              (clk_core),
+        .pix_reset            (base_reset),
+        .i2c_clk              (clk_hps),
+        .i2c_reset            (base_reset),
+        .s_ctrl_address       (ic_hdmi_ctrl_address),
+        .s_ctrl_read          (hdmi_ctrl_read_gated),
+        .s_ctrl_write         (hdmi_ctrl_write_gated),
+        .s_ctrl_writedata     (ic_hdmi_ctrl_writedata),
+        .s_ctrl_byteenable    (ic_hdmi_ctrl_byteenable),
+        .s_ctrl_readdata      (hdmi_ctrl_readdata),
+        .s_ctrl_waitrequest   (hdmi_ctrl_waitrequest_raw),
+        .s_ctrl_readdatavalid (hdmi_ctrl_readdatavalid),
+        .s_fb_address         (ic_hdmi_fb_address),
+        .s_fb_read            (ic_hdmi_fb_read),
+        .s_fb_write           (ic_hdmi_fb_write),
+        .s_fb_writedata       (ic_hdmi_fb_writedata),
+        .s_fb_byteenable      (ic_hdmi_fb_byteenable),
+        .s_fb_readdata        (hdmi_fb_readdata),
+        .s_fb_waitrequest     (hdmi_fb_waitrequest),
+        .s_fb_readdatavalid   (hdmi_fb_readdatavalid),
+        .irq                  (hdmi_irq),
+        .hdmi_tx_clk          (),
+        .hdmi_tx_d            (),
+        .hdmi_tx_de           (),
+        .hdmi_tx_hs           (),
+        .hdmi_tx_vs           (),
+        .hdmi_tx_int          (1'b1),
+        .hdmi_i2c_scl_oe      (),
+        .hdmi_i2c_sda_oe      (),
+        .hdmi_i2c_sda_in      (1'b1)
     );
 endmodule
 
