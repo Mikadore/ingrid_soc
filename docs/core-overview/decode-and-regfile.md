@@ -2,7 +2,36 @@
 
 **Sources:** `src/decompress.spade`, `src/decode.spade`, `src/bitmanip.spade`, `src/regfile.spade`, `src/common.spade`
 
-Fetched instructions pass through the combinational RV64C (`Zca` + `Zcb` + `Zcmop`) decompressor (`src/decompress.spade`) before decoding in `src/decode.spade` (`RawInstruction = uint<32>`). The architectural register file provides synchronous single-port writeback and three asynchronous read ports (two architectural operands plus one live debug observer).
+Fetched instructions pass through the combinational RV64C (`Zca` + `Zcb` + `Zcmop`) decompressor (`src/decompress.spade`) before latching into `fetched_r` and feeding `src/decode.spade` (`RawInstruction = uint<32>`) in parallel with `src/regfile.spade`. The architectural register file provides synchronous single-port writeback and three asynchronous read ports (two architectural operands plus one live debug observer).
+
+```mermaid
+flowchart LR
+    MEM["ingrid_spade_memory\nfetch_raw_word[31:0]\n(Beat 1 at pc, optional Beat 2 at pc+2)"]
+    DECOMP["build_fetched_instruction\nsrc/decompress.spade\nZca + Zcb + Zcmop\n16b->32b or 32b pass-through"]
+    FETCHFF["fetched_r FFs\nraw_instruction[31:0]\ncanonical_instruction[31:0]\nlength_bytes (2 or 4)"]
+
+    DEC["DecodedInstruction::decode\nsrc/decode.spade\nInstructionKind, Alu/BitManip/Mul/Div/\nMem/Atomic/Cbo/SystemOp, 64b imm"]
+    RF["regfile XLEN=64 (src/regfile.spade)\n32x64 FFs, x0=0, sync wr\nparallel reads: rs1[19:15], rs2[24:20]\nasync dbg_addr -> dbg_value"]
+
+    OPMUX["Operand & Branch Prep (Execute)\nzero_alu_a (LUI/Zimop)\nAluASource (PC/RS1), AluBSource (IMM/RS2)\nbranch_taken directly on rs1_raw, rs2"]
+    PREP["prepared: PreparedExec FFs\na[63:0], b[63:0], write_data[63:0], rd[4:0]\nops, flags, csr_address, branch_taken"]
+
+    MEM --> DECOMP
+    DECOMP --> FETCHFF
+    FETCHFF -->|"canonical_instruction[31:0]"| DEC
+    FETCHFF -->|"raw_rs1_idx, raw_rs2_idx (parallel)"| RF
+    DEC --> OPMUX
+    RF -->|"rs1_raw, rs2"| OPMUX
+    OPMUX --> PREP
+```
+
+> [!NOTE]
+> **50 MHz timing separation:** `ingrid_spade_core` drives `regfile` read
+> indices (`raw_rs1_idx = canonical_instruction[19:15]`,
+> `raw_rs2_idx = canonical_instruction[24:20]`) directly from the registered
+> `fetched_r` flip-flops so the 32×64 register read runs **in parallel** with
+> `DecodedInstruction::decode`, and evaluates `branch_taken` directly on
+> `rs1_raw` / `rs2` before capturing `PreparedExec` on the `Execute` clock edge.
 
 ---
 

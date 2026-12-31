@@ -67,6 +67,110 @@ stateDiagram-v2
 
 Because Avalon-MM has no response-side backpressure signal, `ingrid_spade_memory` captures every completed read, store acknowledgment, or local fault into registered buffers (`saved_fetch` / `saved_data`) in `Respond` and refuses new requests until the consumer asserts readiness.
 
+### End-to-End Core Memory Path & Wrapper Address Decode (`ingrid_spade_memory` + `ingrid_spade_core_wrapper`)
+
+Inside the SoC, `ingrid_spade_memory` drives `ingrid_spade_core`'s single
+64-bit `avm` master into `ingrid_spade_core_wrapper`, which performs
+pre-interconnect address isolation, tracks Cyclone V DDR3 dirty SDRAM banks
+(`dirty_bank_mask[7:0]` on `cache_ddr_address[14:12]`), and serializes ordering
+and warm-restart barriers:
+
+```mermaid
+flowchart TD
+    CORE["ingrid_spade_core\nfetch_req (Rv 32b) & data_req (Rv 64b/32b)\npre-bus PMP + range + amo_allowed checks"]
+    MEMU["ingrid_spade_memory (src/memory_unit.spade)\nData > Fetch arbitration, pending FF\n8B word align, lane shift, local alignment fault"]
+    DEC["ingrid_spade_core_wrapper Address Decode\n(strict pre-interconnect isolation)"]
+
+    LOW["Low-Bus avm (64-bit -> mm_interconnect_0)\nBRAM 0x0000_0000..0x0000_7FFF\nMailbox/UART/CLINT/CacheCtrl 0x0002_0000..0x0002_03FF\nPLIC 0x0C00_0000..0x0C3F_FFFF (PR #81)"]
+    L1["ingrid_cache_l1_v0 (src/cache_l1_v0.spade)\n16 KiB DM WT/NWA unified L1\n64-bit core <-> 256-bit DDR (0x8000_0000..0x83FF_FFFF)"]
+    UNMAP["Local Unmapped Sink\nread=0, write dropped, zero bus traffic\nerr_unmapped_pulse -> CACHE_CTRL.STATUS"]
+    BANK["Cyclone V dirty_bank_mask[7:0]\nsets bit addr[14:12] on ddr_write\nauto-drain before BRAM/Mailbox write"]
+    DDR["avm_ddr (256-bit WORDS, burst=1)\n{6'b001100, addr[25:5]} -> hps_0.f2h_sdram0\nPhys 0x3000_0000..0x33FF_FFFF"]
+
+    CORE --> MEMU
+    MEMU -->|"64-bit AvalonMasterMM"| DEC
+    DEC -->|"BRAM / MMIO / PLIC"| LOW
+    DEC -->|"64 MiB DDR3"| L1
+    DEC -->|"other 32-bit addr"| UNMAP
+    L1 --> BANK
+    BANK --> DDR
+    BANK -. "auto_drain_needed holds core_avm_waitrequest" .-> LOW
+```
+
+### Wrapper Ordering, Maintenance & Warm-Restart Barrier FSM (`shim_state`)
+
+`ingrid_spade_core_wrapper.sv` coordinates five operation owners
+(`OWNER_AUTO`, `OWNER_MAINT`, `OWNER_RESTART`, `OWNER_CORE`, `OWNER_CBO`)
+through a single registered sequencer (`shim_state`), keeping `avm` and
+`avm_ddr` command-stable across every stall:
+
+```mermaid
+stateDiagram-v2
+    [*] --> C_HELD : rst = 1 (core_soft_rst=1, bus_gated=1)
+
+    C_HELD --> C_RUN : release_sync
+    C_HELD --> C_BARRIER_ISSUE : restart_req_sync
+    C_HELD --> C_DDR_DRAIN_CACHE : maint_drain_req
+    C_HELD --> C_INVAL_CACHE : maint_inval_req
+
+    C_RUN --> C_QUIESCE_CMD : (restart or maint) & any_cmd_stalled
+    C_RUN --> C_WAIT_CORE_RD : (restart or maint) & outstanding_low_read
+    C_RUN --> C_BARRIER_ISSUE : restart_req, core_order_req, or BRAM cbo.clean/flush
+    C_RUN --> C_DDR_DRAIN_CACHE : auto_drain_needed, maint_drain, or DDR cbo.clean/flush
+    C_RUN --> C_INVAL_CACHE : maint_inval_req
+    C_RUN --> C_INVAL_LINE_CACHE : DDR cbo.inval
+    C_RUN --> C_CORE_CBO_ACK : BRAM cbo.inval (no-op)
+
+    C_QUIESCE_CMD --> C_WAIT_CORE_RD : !any_cmd_stalled & outstanding_low_read
+    C_QUIESCE_CMD --> C_BARRIER_ISSUE : !any_cmd_stalled & OWNER_RESTART
+    C_QUIESCE_CMD --> C_DDR_DRAIN_CACHE : !any_cmd_stalled & maint_drain
+    C_QUIESCE_CMD --> C_INVAL_CACHE : !any_cmd_stalled & maint_inval
+
+    C_WAIT_CORE_RD --> C_BARRIER_ISSUE : avm_readdatavalid & OWNER_RESTART
+    C_WAIT_CORE_RD --> C_DDR_DRAIN_CACHE : avm_readdatavalid & maint_drain
+    C_WAIT_CORE_RD --> C_INVAL_CACHE : avm_readdatavalid & maint_inval
+
+    C_BARRIER_ISSUE --> C_BARRIER_WAIT : !avm_waitrequest & !avm_readdatavalid
+    C_BARRIER_WAIT --> C_BARRIER_ISSUE : avm_readdatavalid & more low-bus slaves
+    C_BARRIER_ISSUE --> C_DDR_DRAIN_CACHE : last slave barrier done
+    C_BARRIER_WAIT --> C_DDR_DRAIN_CACHE : last slave barrier done
+
+    C_DDR_DRAIN_CACHE --> C_DDR_DRAIN_DROP : cache_drain_ack
+    C_DDR_DRAIN_DROP --> C_DDR_BANK_ISSUE : !cache_drain_ack & bank_todo != 0
+    C_DDR_BANK_ISSUE --> C_DDR_BANK_WAIT : !avm_ddr_waitrequest & !avm_ddr_readdatavalid
+    C_DDR_BANK_WAIT --> C_DDR_BANK_ISSUE : avm_ddr_readdatavalid & more dirty banks
+
+    C_DDR_DRAIN_DROP --> C_INVAL_CACHE : no dirty banks & (RESTART or FENCE.I)
+    C_DDR_BANK_WAIT --> C_INVAL_CACHE : last bank done & (RESTART or FENCE.I)
+    C_DDR_DRAIN_DROP --> C_INVAL_LINE_CACHE : no dirty banks & DDR cbo.flush
+    C_DDR_BANK_WAIT --> C_INVAL_LINE_CACHE : last bank done & DDR cbo.flush
+    C_DDR_DRAIN_DROP --> C_CORE_ORDER_ACK : no dirty banks & FENCE/atomic
+    C_DDR_BANK_WAIT --> C_CORE_ORDER_ACK : last bank done & FENCE/atomic
+    C_DDR_DRAIN_DROP --> C_CORE_CBO_ACK : no dirty banks & cbo.clean
+    C_DDR_BANK_WAIT --> C_CORE_CBO_ACK : last bank done & cbo.clean
+    C_DDR_DRAIN_DROP --> C_MAINT_ACK : no dirty banks & OWNER_MAINT
+    C_DDR_BANK_WAIT --> C_MAINT_ACK : last bank done & OWNER_MAINT
+    C_DDR_DRAIN_DROP --> C_RUN : no dirty banks & OWNER_AUTO
+    C_DDR_BANK_WAIT --> C_RUN : last bank done & OWNER_AUTO
+
+    C_INVAL_CACHE --> C_INVAL_DROP : cache_inval_ack
+    C_INVAL_DROP --> C_HOLD_RESET : !cache_inval_ack & OWNER_RESTART
+    C_INVAL_DROP --> C_CORE_ORDER_ACK : !cache_inval_ack & FENCE.I
+    C_INVAL_DROP --> C_MAINT_ACK : !cache_inval_ack & OWNER_MAINT
+
+    C_INVAL_LINE_CACHE --> C_INVAL_LINE_DROP : cache_inval_line_ack
+    C_INVAL_LINE_DROP --> C_CORE_CBO_ACK : !cache_inval_line_ack
+
+    C_CORE_ORDER_ACK --> C_RUN : !core_order_req
+    C_CORE_CBO_ACK --> C_RUN : !core_cbo_req
+    C_MAINT_ACK --> C_RUN : !maint_req & !maint_from_held
+    C_MAINT_ACK --> C_HELD : !maint_req & maint_from_held
+
+    C_HOLD_RESET --> C_WAIT_COMPLETE : reset_phase_sync & flush_cnt == 2
+    C_WAIT_COMPLETE --> C_RUN : !restart_req & !reset_phase & release_sync
+    C_WAIT_COMPLETE --> C_HELD : !restart_req & !reset_phase & !release_sync
+```
+
 ---
 
 ## 2. Sub-Word Alignment, Byte Enables, and Lane Steering
