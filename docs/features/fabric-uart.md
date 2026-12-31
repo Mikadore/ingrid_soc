@@ -6,6 +6,50 @@ Platform Designer system (`platform/ghrd/soc_system.qsys`).
 
 ## 1. Register map and software contract
 
+### Hardware RTL Block Diagram (`src/uart.spade`)
+
+```mermaid
+flowchart LR
+    subgraph AVM["Avalon-MM Slave (64-bit, lane 0, core_pll)"]
+        BUS["AvalonSlaveMM (64b data, 32b addr)\nregister_grid_word(s_address)\nwaitrequest = rst || (tx_wr && tx_full)\n0-cycle s_readdatavalid"]
+    end
+
+    subgraph TXPATH["Transmit Path (8N1 LSB-First)"]
+        TXF["TX sync_fifo\n8 x 8-bit"]
+        TXFSM["TxState FSM\nTxIdle -> TxStart -> TxData -> TxStop\ntx_count vs baud_divisor * 16\ntx_shift[7:0]"]
+        TXPIN["tx output (FF)\nPIN_AG13 (Arduino_IO0)"]
+    end
+
+    subgraph RXPATH["Receive Path (16x Oversampling)"]
+        RXPIN["rx input\nPIN_AG10 (Arduino_IO2)\nweak pull-up ON"]
+        RXSYNC["2-FF Sync\nrx_meta -> rx_sync"]
+        RXFSM["RxState FSM\nRxIdle -> RxStart -> RxData -> RxStop\nrx_baud_count vs baud_divisor\nsample at rx_tick_idx == 7"]
+        RXF["RX sync_fifo\n8 x 8-bit"]
+    end
+
+    subgraph IRQBLK["Status, Sticky Errors & Interrupt"]
+        BAUD["baud_divisor[15:0]\n(27 @ 50 MHz -> ~115,741 baud;\n0 clamped to 1)"]
+        ERR["Sticky Errors\nrx_overrun, frame_error\n(new event beats W1C IRQ_CLEAR)"]
+        IRQ["irq_enable[2:0] & irq_pending[2:0]\n(rx_ready, rx_overrun, frame_error)\n-> irq_uart = !rst && |(en & pend)"]
+    end
+
+    BUS -->|"DATA wr (lane 0)"| TXF
+    TXF --> TXFSM
+    BAUD --> TXFSM
+    TXFSM --> TXPIN
+
+    RXPIN --> RXSYNC
+    RXSYNC --> RXFSM
+    BAUD --> RXFSM
+    RXFSM -->|"valid stop bit & !rx_full"| RXF
+    RXFSM -->|"low stop bit / rx_full"| ERR
+    RXF -->|"DATA rd (pop)"| BUS
+    RXF -->|"rx_ready"| IRQ
+    ERR --> IRQ
+    BUS <-->|"STATUS / IRQ_ENABLE / IRQ_CLEAR"| IRQ
+    BUS <-->|"W1C bits 1,2"| ERR
+```
+
 The UART is an Avalon-MM slave on the `core_pll.outclk0` core clock/reset
 (50 MHz default, configured via `PlatformMapConfig.core_clock_hz` in `build.py`)
 with 64-bit data and 8 byte enables, byte-addressed on an 8-byte-aligned grid. All

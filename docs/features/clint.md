@@ -7,6 +7,43 @@ integration (`platform/ghrd/ip/ingrid_clint/`), and the Zig firmware helpers
 
 ## 1. Address map and registers
 
+### Hardware RTL Block Diagram (`src/clint.spade`)
+
+```mermaid
+flowchart LR
+    subgraph AVM["Avalon-MM Slave (64-bit, 256 B, core_pll)"]
+        BUS["AvalonSlaveMM (64b data, 32b addr)\nregister_grid_word(s_address)\ns_waitrequest = rst (0 wait states)\n0-cycle s_readdatavalid"]
+        MERGE["merge_bytes(old, writedata, byteenable)\npartial-lane 64-bit byte merge"]
+    end
+
+    subgraph REGS["CLINT Registers (core_pll, soft_reset clears)"]
+        MSIP["0x00 MSIP (msip_reg: bool)\nreset 0, lane-0 bit 0 R/W"]
+        MTIME["0x08 MTIME (mtime_reg[63:0])\nreset 0, +1 per core_pll tick\n(SW write beats +1 on write edge)"]
+        MCMP["0x10 MTIMECMP (mtimecmp_reg[63:0])\nreset 0xFFFF_FFFF_FFFF_FFFF"]
+    end
+
+    subgraph OUTS["Direct core_pll Conduits (No CDC)"]
+        SWIRQ["irq_software = msip_reg && !rst\n-> ingrid_spade_core -> mip.MSIP (cause 3)"]
+        CMP["Unsigned 64-bit Comparator\n(mtime_reg >= mtimecmp_reg) && !rst"]
+        TMRIRQ["irq_timer\n-> ingrid_spade_core -> mip.MTIP (cause 7)"]
+        TIMECOND["mtime_value[63:0] conduit\n-> ingrid_machine_csr time CSR (0xC01)"]
+    end
+
+    BUS -->|"0x00 lane 0"| MSIP
+    BUS --> MERGE
+    MERGE -->|"0x08 any lane"| MTIME
+    MERGE -->|"0x10 any lane"| MCMP
+    MSIP -->|"read mux"| BUS
+    MTIME -->|"read mux"| BUS
+    MCMP -->|"read mux"| BUS
+
+    MSIP --> SWIRQ
+    MTIME --> CMP
+    MCMP --> CMP
+    CMP --> TMRIRQ
+    MTIME --> TIMECOND
+```
+
 The CLINT lives in the `core_pll.outclk0` core clock domain (50 MHz default,
 configured via `PlatformMapConfig.core_clock_hz` in `build.py`; reset by
 `core_reset_controller.reset_out`) as a core-only Avalon-MM slave on

@@ -40,6 +40,54 @@ edges. Synthesis-inference experiment: `experiments/dpram-synth/`.
 
 ## Collision rule and reset policy
 
+### Dual-Port RAM Architecture & `OLD_DATA` / Collision Boundaries
+
+Both the GHRD production 32 KiB shared BRAM (`onchip_memory2_0`, Cyclone V
+M10K `readDuringWriteMode = OLD_DATA`) and the portable reference wrapper
+(`ingrid_shared_ram` + `ingrid_dpram`) expose two ports — one to HPS and one
+to the soft core — with strict rules for same-word concurrent accesses:
+
+```mermaid
+flowchart LR
+    subgraph GHRD["Production GHRD Shared BRAM (onchip_memory2_0, 32 KiB M10K)"]
+        HPS1["HPS LW Bridge (mm_bridge_0)\n32-bit -> 64-bit adapted, 50 MHz clk_0\nLW 0x20000..0x27FFF (ghrd-bram)"]
+        CORE2["ingrid_spade_core.avm\n64-bit via core_pll <-> clk_0\nhandshake clock crosser\nCore 0x0000..0x7FFF"]
+        M10K["onchip_memory2_0 (dualPort=true)\nsingleClockOperation (clk_0)\ns1Latency=1, s2Latency=1\nreadDuringWriteMode = OLD_DATA\n(never reset on warm core restart)"]
+        HPS1 -->|"s1"| M10K
+        CORE2 -->|"s2"| M10K
+    end
+
+    subgraph REF["Reference RTL (rtl/ingrid/ingrid_shared_ram.sv + ingrid_dpram.sv)"]
+        REFA["Core Agent (64-bit Avalon-MM)\nPort A (a_en, a_addr, a_wen, a_byte_en)"]
+        REFB["HPS Agent (32-bit Avalon-MM)\nPort B (b_en, b_addr, b_wen, b_byte_en)"]
+        ARB["Collision Arbiter (ingrid_shared_ram)\ndifferent word / dual read -> both proceed\nHPS wr vs Core r/w -> HPS wins (Core stalls)\nCore wr vs HPS rd -> Core wins (HPS stalls)"]
+        DPRAM["ingrid_dpram (inferred SV)\n1-cycle sync read-first (OLD_DATA)\nsim-only $error INGRID_DPRAM_COLLISION\nif a_en & b_en & same word & (a_wen || b_wen)"]
+        REFA --> ARB
+        REFB --> ARB
+        ARB -->|"a_*"| DPRAM
+        ARB -->|"b_*"| DPRAM
+    end
+```
+
+```mermaid
+sequenceDiagram
+    participant PortA as "Port A (Core)"
+    participant Arb as "Shared Wrapper / Arbiter"
+    participant RAM as "Dual-Port RAM (OLD_DATA)"
+    participant PortB as "Port B (HPS)"
+
+    Note over PortA,PortB: 1. Own-Port Same-Edge Read-During-Write (read-first / OLD_DATA)
+    PortA->>RAM: a_en=1, a_wen=1, a_addr=W, a_wdata=NEW (old word = OLD)
+    RAM-->>PortA: next cycle a_rdata = OLD (mem[W] now holds NEW)
+
+    Note over PortA,PortB: 2. Cross-Port Same-Word Write Collision (ingrid_shared_ram priority)
+    PortB->>Arb: HPS write word W (b_wen=1)
+    PortA->>Arb: Core read/write word W (same edge)
+    Arb->>RAM: Forward HPS write only (Port A waitrequest=1, a_en=0)
+    Note right of RAM: Zero cross-port collision on ingrid_dpram
+    Arb->>RAM: Next cycle forward stalled Core op (sees committed HPS data)
+```
+
 - **Same-word cross-port write collision**: when both ports are enabled on
   the same word on the same edge with a write on either port (including
   disjoint byte writes), the result is **undefined** — an unsupported input

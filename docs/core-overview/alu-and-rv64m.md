@@ -1,14 +1,56 @@
-# ALU and RV64M Multiply/Divide Units
+# ALU, Bit-Manipulation (`Zba`/`Zbb`/`Zbs`), and RV64M Multiply/Divide Units
 
-**Sources:** `src/alu.spade`, `src/multiplier.spade`, `src/divider.spade`, `src/main.spade`, `src/common.spade`
+**Sources:** `src/alu.spade`, `src/bitmanip.spade`, `src/multiplier.spade`, `src/divider.spade`, `src/main.spade`, `src/common.spade`
 
-Integer arithmetic in `ingrid_spade_core` is divided into a combinational **RV64I ALU** fed by registered operands (`PreparedExec`) and two dedicated **RV64M** execution units (`ingrid_multiplier` and `ingrid_divider`) sharing a uniform request/response handshake protocol.
+Integer execution in `ingrid_spade_core` fans out from the registered
+`PreparedExec` operands (`prepared.a`, `prepared.b`, and decoded op selectors)
+into two 0-cycle combinational units evaluated in `Compute` — the **RV64I ALU**
+(`ingrid_alu`) and the 40-op **RV64 `Zba`/`Zbb`/`Zbs` bit-manipulation unit**
+(`ingrid_bitmanip`) — plus two dedicated **RV64M** sequential units
+(`ingrid_multiplier` and `ingrid_divider`) sharing a uniform request/response
+handshake in `MduRequest` / `MduResponse`.
+
+```mermaid
+flowchart LR
+    PREP["prepared: PreparedExec FFs\na[63:0], b[63:0], rd[4:0]\nalu_op, bitmanip_op, mul_op, div_op"]
+
+    subgraph COMB["0-Cycle Combinational Units (Compute)"]
+        ALU["ingrid_alu (src/alu.spade)\n64b ADD/SUB/SLL/SRL/SRA/SLT/logic\n32b *W ops with sext_w"]
+        BM["ingrid_bitmanip (src/bitmanip.spade)\nZba: 1x 64b shift-add + shared L-shifter\nZbb: CLZ/CTZ/CPOP/min/max/rot/ORC.B/REV8\nZbs: 1-bit mask + shared R-shifter"]
+    end
+
+    subgraph MDU["Sequential RV64M Units (MduRequest -> MduResponse)"]
+        MUL["ingrid_multiplier (src/multiplier.spade)\n64x64->128b unsigned product FF (9 DSPs)\n1-cycle + signed high/MULW mux"]
+        DIV["ingrid_divider (src/divider.spade)\nnormalize_operand + div-by-0 fast path\n64-step restoring loop (65b rem)"]
+    end
+
+    OUT["ingrid_spade_core Commit\nregfile writeback (rd)\ndata_addr_r (load/store/AMO)\nbranch/jump target"]
+
+    PREP --> ALU
+    PREP --> BM
+    PREP -->|"request_valid (seq_ok)"| MUL
+    PREP -->|"request_valid (seq_ok)"| DIV
+    ALU -->|"alu.result"| OUT
+    BM -->|"bitmanip_result"| OUT
+    MUL -->|"response_result (1 cyc)"| OUT
+    DIV -->|"response_result (1 or 65 cyc)"| OUT
+```
 
 ---
 
-## 1. Registered ALU Boundary (`src/alu.spade`)
+## 1. Registered ALU & Bit-Manipulation Boundaries (`src/alu.spade`, `src/bitmanip.spade`)
 
-`ingrid_alu` is purely combinational (`(op: AluOp, a: uint<64>, b: uint<64>) -> AluResult`), instantiated with `prepared.alu_op`, `prepared.a`, and `prepared.b`. Capturing the register-file outputs and immediate muxes into `prepared` during `Execute` ensures the ALU path starts from flip-flops in `Compute` (and holds effective load/store addresses stable across `DataRequest` and `DataResponse`).
+`ingrid_alu` (`(op: AluOp, a: uint<64>, b: uint<64>) -> AluResult`) and
+`ingrid_bitmanip` (`(op: BitManipOp, a: uint<64>, b: uint<64>) -> uint<64>`)
+are purely combinational units instantiated in parallel on registered
+`prepared.a` and `prepared.b`. Capturing register-file outputs and immediate
+muxes into `prepared` during `Execute` ensures both paths start from
+flip-flops in `Compute` (and holds effective load/store addresses stable across
+`DataRequest` and `DataResponse`). Inside `ingrid_bitmanip`, resource sharing
+keeps Cyclone V ALM overhead compact: all 7 `Zba` address-add instructions
+share one 64-bit shift-and-add adder (`zba_sum`), `SLLI.UW` shares the 64-bit
+left shifter with `ROL`, and `BEXT`/`BEXTI` share the 64-bit right shifter with
+`ROR`/`RORI`.
 
 ### `AluOp` Operations
 
@@ -66,6 +108,16 @@ Both `ingrid_multiplier` and `ingrid_divider` expose an identical one-outstandin
    - `MULHSU`: signed-by-unsigned correction `product_high - (a[63] ? b : 0)` (mod `2^64`)
    - `MULW`: `sext(product[31:0])` (low 32 bits sign-extended to 64 bits)
 3. **Back-to-back readiness:** `request_ready = !rst && (!valid || response_ready)` allows a standalone consumer to stream back-to-back multiplies while stalling cleanly when `valid && !response_ready`. Inside the sequential core, the unit drains to idle (`valid <= false`) on every `MduResponse` commit.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Empty : rst = 1 (valid = 0)
+    Empty --> Empty : !request_valid
+    Empty --> Valid : request_valid & request_ready (latch product[127:0], op, a, b)
+    Valid --> Valid : !response_ready (hold response_result stable)
+    Valid --> Valid : response_ready & request_valid (back-to-back pipeline latch)
+    Valid --> Empty : response_ready & !request_valid (valid <= 0)
+```
 
 ---
 

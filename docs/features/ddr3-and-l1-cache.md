@@ -120,6 +120,101 @@ entity ingrid_cache_l1_v0(
 | Data & Tag storage | `4 × [uint<64>; 512]` lane RAMs + `1 × [uint<12>; 512]` tag RAM | Portable `std::mem::simple_dual_port_ram` (1-cycle synchronous read, no byte enables → clean Cyclone V M10K `altsyncram` inference: `17` M10Ks total) |
 | Valid tracking | `512`-bit FF bitmask (`valid: uint<512>`) | Hard `rst` and `InvalAck` clear all 512 sets in **1 cycle** with zero DDR traffic |
 
+### Internal RTL Datapath (`src/cache_l1_v0.spade`)
+
+```mermaid
+flowchart LR
+    subgraph COREIN["Core Slave & Maintenance Priority"]
+        CADDR["core_address[25:0]\ntag[25:14] 12b | index[13:5] 9b | lane[4:3] 2b"]
+        PRIO["Priority Arbiter (Idle / Ack)\ndrain_req > inval_req > inval_line_req > core cmd"]
+        CAP["Registered Request FFs\nreq_tag, req_index, req_lane\nreq_is_write, req_wdata, req_be"]
+    end
+
+    subgraph STORAGE["17-M10K Portable Storage + 512b Valid FFs"]
+        TAG["tag_ram (1 M10K)\nsimple_dual_port_ram (512 x 12-bit)\n1-cycle sync read, refill write only"]
+        DATA["d0..d3 lane RAMs (4 x 4 = 16 M10Ks)\n4 x simple_dual_port_ram (512 x 64-bit)\nno byte enables (Cyclone V M10K safe)"]
+        VALID["valid[511:0] FFs\n1-cycle clear on rst / InvalAck\n1-bit clear on InvalLineLookup tag_match"]
+    end
+
+    subgraph HITPATH["Lookup, Byte-Merge & Refill"]
+        CMP["Hit Check (Lookup)\ntag_match = (tag_rdata == req_tag)\ncache_hit = valid[req_index] && tag_match"]
+        MERGE["Write-Hit Lane Merge\nmerge_u64(lookup_word, req_wdata, req_be)\nwrites target lane RAM only"]
+        RDATA["saved_rdata[63:0] FF\nReadAckRespond (latency-0 to core)\ncore_waitrequest=0 only in Ack states"]
+    end
+
+    subgraph DDROUT["DDR Master & Wrapper Bank Tracker"]
+        DDRM["AvalonMasterMM (256b data, 26b addr, FF-driven)\nddr_address = {req_tag, req_index, 5'b0}\nexpand_writedata/byteenable | unpack_line"]
+        BANK["Wrapper dirty_bank_mask[7:0]\nsets bit ddr_address[14:12] on write\nclears on 256b bank readback barrier"]
+    end
+
+    CADDR --> PRIO
+    PRIO --> CAP
+    CAP -->|"rd_idx (Option::Some)"| TAG
+    CAP -->|"rd_idx (Option::Some)"| DATA
+    CAP -->|"req_index_mask"| VALID
+
+    TAG --> CMP
+    VALID --> CMP
+    DATA -->|"select_lane -> lookup_word"| RDATA
+    DATA -->|"lookup_word"| MERGE
+    CMP -->|"do_write_hit"| MERGE
+    MERGE -->|"target lane wr"| DATA
+    CMP -->|"do_read_hit"| RDATA
+    CMP -->|"read miss or write"| DDRM
+    DDRM -->|"ddr_read_arrived (4 lanes + tag + valid)"| DATA
+    DDRM -->|"tag_wr"| TAG
+    DDRM -->|"set valid[req_index]"| VALID
+    DDRM -->|"extract_lane"| RDATA
+    DDRM --> BANK
+```
+
+### `CacheState` Finite State Machine (11 States)
+
+```mermaid
+stateDiagram-v2
+    [*] --> Idle : rst = 1 (hard reset only, clears valid[511:0])
+
+    Idle --> DrainAck : drain_req (highest priority)
+    Idle --> InvalAck : !drain_req & inval_req
+    Idle --> InvalLineLookup : !drain_req & !inval_req & inval_line_req
+    Idle --> WriteAck : core_write & !core_read & byteenable == 0 (local no-op)
+    Idle --> Lookup : valid core_read or non-zero-BE core_write (starts M10K read)
+
+    Lookup --> ReadAckRespond : !req_is_write & cache_hit (latches lookup_word, 0 DDR ops)
+    Lookup --> IssueRead : !req_is_write & !cache_hit
+    Lookup --> IssueWrite : req_is_write (if cache_hit: byte-merges lane RAM; always WT)
+
+    IssueWrite --> IssueWrite : ddr_waitrequest == 1 (holds ddr_* bit-stable)
+    IssueWrite --> WriteAck : ddr_write_done (zero posted write buffer)
+
+    IssueRead --> IssueRead : ddr_waitrequest == 1 (holds ddr_* bit-stable)
+    IssueRead --> ReadAckRespond : ddr_read_done & ddr_readdatavalid (latency-0 refill)
+    IssueRead --> WaitRead : ddr_read_done & !ddr_readdatavalid (latency >= 1)
+
+    WaitRead --> WaitRead : !ddr_readdatavalid
+    WaitRead --> ReadAckRespond : ddr_readdatavalid (refills tag + 4 lanes + valid[idx])
+
+    WriteAck --> DrainAck : drain_req
+    WriteAck --> InvalAck : !drain_req & inval_req
+    WriteAck --> InvalLineLookup : !drain_req & !inval_req & inval_line_req
+    WriteAck --> Idle : no maintenance pending
+
+    ReadAckRespond --> DrainAck : drain_req
+    ReadAckRespond --> InvalAck : !drain_req & inval_req
+    ReadAckRespond --> InvalLineLookup : !drain_req & !inval_req & inval_line_req
+    ReadAckRespond --> Idle : no maintenance pending
+
+    DrainAck --> DrainAck : drain_req
+    DrainAck --> Idle : !drain_req
+
+    InvalAck --> InvalAck : inval_req (clears valid[511:0] <= 0)
+    InvalAck --> Idle : !inval_req
+
+    InvalLineLookup --> InvalLineAck : clears valid[idx] iff tag_rdata == req_tag (0 DDR ops)
+    InvalLineAck --> InvalLineAck : inval_line_req
+    InvalLineAck --> Idle : !inval_line_req
+```
+
 ### Signal Specification
 
 | Group | Signal | Dir | Width | Contract |
