@@ -429,10 +429,14 @@ pub entity ingrid_machine_csr(
     let legacy_commit_allowed = !trap_valid && !mret_valid && !sret_valid && csr_commit
         && csr_check && !csr_illegal_internal && write_enabled;
     let commit_allowed = direct_commit_allowed || legacy_commit_allowed;
-    let commit_value: uint<64> = if direct_commit_allowed {
-        direct_write_value
-    } else {
+    // Select `write_base_value` only when `legacy_commit_allowed` can fire;
+    // when `csr_commit` is constant `false` (`ingrid_spade_core`), synthesis
+    // constant-folds `commit_value = direct_write_value`, keeping the 131-CSR
+    // read mux completely out of `pmp_napot_high_mask30` and CSR write cones.
+    let commit_value: uint<64> = if legacy_commit_allowed {
         write_base_value
+    } else {
+        direct_write_value
     };
 
     let commit_sstatus = commit_allowed && csr_address == 0x100u12;

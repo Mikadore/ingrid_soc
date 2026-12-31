@@ -21,6 +21,7 @@ from sim.ref.reference import (
     CAUSE_ILLEGAL,
     CAUSE_INSN_ACCESS,
     CAUSE_LOAD_ACCESS,
+    CAUSE_LOAD_MISALIGNED,
     CAUSE_STORE_ACCESS,
     CAUSE_STORE_MISALIGNED,
     CSR_MARCHID,
@@ -677,3 +678,83 @@ async def u_mode_machine_info_and_misa_csrs_trap_illegal(dut):
             assert log["mtval"] == csr_op, (label, log)
             assert result.reg(10) == 0x7777, f"{label}: U-mode trap modified rd"
             assert (log["mstatus"] >> 11) & 3 == MSTATUS_MPP_U, (label, log)
+
+
+@cocotb.test()
+async def pmp_misaligned_multi_granule_access_fault_precedence(dut):
+    """DataMisalignPmp preserves Access Fault > Misaligned precedence across 2- and 3-granule spans."""
+    # Entry 0 OFF sets TOR lower bound U_DATA (0x900);
+    # Entry 1 TOR [0x900, 0x908) allows RW (covers g0=0x900 and g1=0x904);
+    # Entry 2 TOR [0x908, 0x90C) denies (g2=0x908);
+    # Entry 3 NA4 at U_CODE allows U-mode fetch.
+    pmp_addrs_deny_g2 = {
+        CSR_PMPADDR0: pmp_addr(U_DATA >> 2),
+        CSR_PMPADDR1: pmp_addr((U_DATA + 8) >> 2),
+        CSR_PMPADDR2: pmp_addr((U_DATA + 12) >> 2),
+        CSR_PMPADDR3: pmp_addr(U_CODE >> 2),
+    }
+    cfg_deny_g2 = (
+        (pmp_byte(OFF) << 0)
+        | (pmp_byte(TOR, r=1, w=1) << 8)
+        | (pmp_byte(TOR, r=0, w=0) << 16)
+        | (pmp_byte(NA4, x=1) << 24)
+    )
+    # 3-granule misaligned LD/SD at U_DATA+1 (0x901..0x908 hits denied g2=0x908)
+    # and 2-granule misaligned LD at U_DATA+4 (0x904..0x90B hits denied g1=0x908)
+    # must trap Access Fault (5/7), never Misaligned (4/6), with zero bus activity.
+    for op_name, addr, op_word, expected_cause in (
+        ("LD 3-granule deny g2", U_DATA + 1, ld(1, 2, 0), CAUSE_LOAD_ACCESS),
+        ("SD 3-granule deny g2", U_DATA + 1, sd(1, 2, 0), CAUSE_STORE_ACCESS),
+        ("LD 2-granule +4 deny g1", U_DATA + 4, ld(1, 2, 0), CAUSE_LOAD_ACCESS),
+    ):
+        words = setup_words(
+            pmp_addrs=pmp_addrs_deny_g2,
+            cfg0=cfg_deny_g2,
+            pre=li_words(2, addr) + li_words(1, 0xCAFEBABE),
+        )
+        words += drop_to_user_words(U_CODE)
+        seed: dict[int, int] = {}
+        seed_word(seed, U_DATA, 0x1122334455667788)
+        seed_word(seed, U_DATA + 8, 0x99AABBCCDDEEFF00)
+        result = await run_core(
+            dut,
+            words,
+            extra_words=extra_words_for(words, u_words=[op_word, ecall()]),
+            seed_memory=seed,
+        )
+        result.assert_completed()
+        log = read_trap_log(result, LOG_BASE)
+        assert log["mcause"] == expected_cause, (op_name, log)
+        assert log["mepc"] == U_CODE, (op_name, log)
+        assert log["mtval"] == addr, (op_name, log)
+        assert_no_bus_activity(result, {U_DATA, U_DATA + 8}, f"{op_name}: ")
+
+    # Positive control: when [0x900, 0x90C) is all RW, the same misaligned
+    # 3-granule LD/SD at U_DATA+1 must trap Misaligned (4/6), with zero bus activity.
+    cfg_allow_all = (
+        (pmp_byte(OFF) << 0)
+        | (pmp_byte(TOR, r=1, w=1) << 8)
+        | (pmp_byte(TOR, r=1, w=1) << 16)
+        | (pmp_byte(NA4, x=1) << 24)
+    )
+    for op_name, op_word, expected_cause in (
+        ("LD 3-granule allow -> misaligned", ld(1, 2, 0), CAUSE_LOAD_MISALIGNED),
+        ("SD 3-granule allow -> misaligned", sd(1, 2, 0), CAUSE_STORE_MISALIGNED),
+    ):
+        words = setup_words(
+            pmp_addrs=pmp_addrs_deny_g2,
+            cfg0=cfg_allow_all,
+            pre=li_words(2, U_DATA + 1) + li_words(1, 0xCAFEBABE),
+        )
+        words += drop_to_user_words(U_CODE)
+        result = await run_core(
+            dut,
+            words,
+            extra_words=extra_words_for(words, u_words=[op_word, ecall()]),
+        )
+        result.assert_completed()
+        log = read_trap_log(result, LOG_BASE)
+        assert log["mcause"] == expected_cause, (op_name, log)
+        assert log["mepc"] == U_CODE, (op_name, log)
+        assert log["mtval"] == U_DATA + 1, (op_name, log)
+        assert_no_bus_activity(result, {U_DATA, U_DATA + 8}, f"{op_name}: ")

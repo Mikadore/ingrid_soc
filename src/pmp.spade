@@ -283,6 +283,139 @@ fn check_span_with_table(
     }
 }
 
+// Fast 32-bit physical-address PMP matcher sharing ONE set of 8x 29-bit
+// comparators across both `g0` and `g1 = g0 | 1` (exact for every naturally
+// aligned 1/2/4/8-byte access, with `hi_one` supporting 4 GiB wrap-around
+// granules scanned sequentially by `DataMisalignPmp`).
+//   - Zero 30-bit granule adders (`Add1`/`Add2` eliminated from the hot path).
+//   - 29-bit unsigned `<` uses explicit borrow of 30-bit subtraction so
+//     Cyclone V maps it to dedicated ALM carry chains (~1.8 ns vs 5-LUT tree).
+//   - Adjacent TOR entries share `lt[i]` (`g >= pmpaddr[i]` == `!lt[i]`),
+//     cutting 48 x 30-bit comparators down to 8 x 29-bit comparators.
+fn cmp29_entry(e: PmpEntryPrecomp, g_hi: uint<29>) -> (bool, bool, bool) {
+    let a_hi: uint<29> = trunc(e.addr >> 1);
+    let hm_hi: uint<29> = trunc(e.napot_hm >> 1);
+    let g30: uint<30> = zext(g_hi);
+    let a30: uint<30> = zext(a_hi);
+    let diff: uint<30> = trunc(g30 - a30);
+    let lt_hi: bool = (diff >> 29) != 0u30;
+    let eq_hi: bool = g_hi == a_hi;
+    let napot_hi: bool = ((g_hi ^ a_hi) & hm_hi) == 0u29;
+    (lt_hi, eq_hi, napot_hi)
+}
+
+fn match_g0_from_cmp(
+    e: PmpEntryPrecomp,
+    lt_hi: bool,
+    eq_hi: bool,
+    napot_hi: bool,
+    prev_lt0: bool,
+    g_lsb: bool,
+    hi_zero: bool,
+    hi_one: bool,
+) -> (bool, bool) {
+    let a_lsb: bool = (e.addr & 1u30) != 0u30;
+    let hm_lsb: bool = (e.napot_hm & 1u30) != 0u30;
+    let lt0: bool = lt_hi || (eq_hi && !g_lsb && a_lsb);
+    let matched: bool = match e.mode {
+        0 => false,
+        1 => hi_zero && !prev_lt0 && lt0,
+        2 => hi_zero && eq_hi && (g_lsb == a_lsb),
+        3 => (hi_zero && napot_hi && (!hm_lsb || (g_lsb == a_lsb))) || (hi_one && e.napot_all32),
+        _ => false,
+    };
+    (lt0, matched)
+}
+
+fn match_g1_from_cmp(
+    e: PmpEntryPrecomp,
+    lt_hi: bool,
+    eq_hi: bool,
+    napot_hi: bool,
+    prev_lt1: bool,
+) -> bool {
+    let a_lsb: bool = (e.addr & 1u30) != 0u30;
+    let hm_lsb: bool = (e.napot_hm & 1u30) != 0u30;
+    match e.mode {
+        0 => false,
+        1 => !prev_lt1 && lt_hi,
+        2 => eq_hi && a_lsb,
+        3 => napot_hi && (!hm_lsb || a_lsb),
+        _ => false,
+    }
+}
+
+fn prio8_allow(
+    table: PmpTable,
+    m0: bool, m1: bool, m2: bool, m3: bool,
+    m4: bool, m5: bool, m6: bool, m7: bool,
+    is_m_mode: bool,
+) -> bool {
+    let (m01, a01) = prio_merge(m0, table.e0.allow, m1, table.e1.allow);
+    let (m23, a23) = prio_merge(m2, table.e2.allow, m3, table.e3.allow);
+    let (m45, a45) = prio_merge(m4, table.e4.allow, m5, table.e5.allow);
+    let (m67, a67) = prio_merge(m6, table.e6.allow, m7, table.e7.allow);
+    let (m03, a03) = prio_merge(m01, a01, m23, a23);
+    let (m47, a47) = prio_merge(m45, a45, m67, a67);
+    let (found, allow) = prio_merge(m03, a03, m47, a47);
+    if found { allow } else { is_m_mode }
+}
+
+pub fn pmp_access_allowed_pa32(
+    cfg0: uint<64>,
+    pmpaddr0: uint<64>, pmpaddr1: uint<64>, pmpaddr2: uint<64>, pmpaddr3: uint<64>,
+    pmpaddr4: uint<64>, pmpaddr5: uint<64>, pmpaddr6: uint<64>, pmpaddr7: uint<64>,
+    hm0: uint<30>, hm1: uint<30>, hm2: uint<30>, hm3: uint<30>,
+    hm4: uint<30>, hm5: uint<30>, hm6: uint<30>, hm7: uint<30>,
+    g0: uint<30>,
+    hi_one: bool,
+    check_g1_or1: bool,
+    is_m_mode: bool,
+    access: PmpAccess,
+) -> bool {
+    let table = build_table(
+        cfg0,
+        pmpaddr0, pmpaddr1, pmpaddr2, pmpaddr3,
+        pmpaddr4, pmpaddr5, pmpaddr6, pmpaddr7,
+        hm0, hm1, hm2, hm3, hm4, hm5, hm6, hm7,
+        is_m_mode, access,
+    );
+    let g_hi: uint<29> = trunc(g0 >> 1);
+    let g_lsb: bool = (g0 & 1u30) != 0u30;
+    let hi_zero: bool = !hi_one;
+
+    let (lt_hi0, eq_hi0, nap_hi0) = cmp29_entry(table.e0, g_hi);
+    let (lt_hi1, eq_hi1, nap_hi1) = cmp29_entry(table.e1, g_hi);
+    let (lt_hi2, eq_hi2, nap_hi2) = cmp29_entry(table.e2, g_hi);
+    let (lt_hi3, eq_hi3, nap_hi3) = cmp29_entry(table.e3, g_hi);
+    let (lt_hi4, eq_hi4, nap_hi4) = cmp29_entry(table.e4, g_hi);
+    let (lt_hi5, eq_hi5, nap_hi5) = cmp29_entry(table.e5, g_hi);
+    let (lt_hi6, eq_hi6, nap_hi6) = cmp29_entry(table.e6, g_hi);
+    let (lt_hi7, eq_hi7, nap_hi7) = cmp29_entry(table.e7, g_hi);
+
+    let (lt0_0, m0_0) = match_g0_from_cmp(table.e0, lt_hi0, eq_hi0, nap_hi0, false, g_lsb, hi_zero, hi_one);
+    let (lt0_1, m0_1) = match_g0_from_cmp(table.e1, lt_hi1, eq_hi1, nap_hi1, lt0_0, g_lsb, hi_zero, hi_one);
+    let (lt0_2, m0_2) = match_g0_from_cmp(table.e2, lt_hi2, eq_hi2, nap_hi2, lt0_1, g_lsb, hi_zero, hi_one);
+    let (lt0_3, m0_3) = match_g0_from_cmp(table.e3, lt_hi3, eq_hi3, nap_hi3, lt0_2, g_lsb, hi_zero, hi_one);
+    let (lt0_4, m0_4) = match_g0_from_cmp(table.e4, lt_hi4, eq_hi4, nap_hi4, lt0_3, g_lsb, hi_zero, hi_one);
+    let (lt0_5, m0_5) = match_g0_from_cmp(table.e5, lt_hi5, eq_hi5, nap_hi5, lt0_4, g_lsb, hi_zero, hi_one);
+    let (lt0_6, m0_6) = match_g0_from_cmp(table.e6, lt_hi6, eq_hi6, nap_hi6, lt0_5, g_lsb, hi_zero, hi_one);
+    let (_,     m0_7) = match_g0_from_cmp(table.e7, lt_hi7, eq_hi7, nap_hi7, lt0_6, g_lsb, hi_zero, hi_one);
+
+    let m1_0 = match_g1_from_cmp(table.e0, lt_hi0, eq_hi0, nap_hi0, false);
+    let m1_1 = match_g1_from_cmp(table.e1, lt_hi1, eq_hi1, nap_hi1, lt_hi0);
+    let m1_2 = match_g1_from_cmp(table.e2, lt_hi2, eq_hi2, nap_hi2, lt_hi1);
+    let m1_3 = match_g1_from_cmp(table.e3, lt_hi3, eq_hi3, nap_hi3, lt_hi2);
+    let m1_4 = match_g1_from_cmp(table.e4, lt_hi4, eq_hi4, nap_hi4, lt_hi3);
+    let m1_5 = match_g1_from_cmp(table.e5, lt_hi5, eq_hi5, nap_hi5, lt_hi4);
+    let m1_6 = match_g1_from_cmp(table.e6, lt_hi6, eq_hi6, nap_hi6, lt_hi5);
+    let m1_7 = match_g1_from_cmp(table.e7, lt_hi7, eq_hi7, nap_hi7, lt_hi6);
+
+    let g0_ok = prio8_allow(table, m0_0, m0_1, m0_2, m0_3, m0_4, m0_5, m0_6, m0_7, is_m_mode);
+    let g1_ok = prio8_allow(table, m1_0, m1_1, m1_2, m1_3, m1_4, m1_5, m1_6, m1_7, is_m_mode);
+    g0_ok && (!check_g1_or1 || g1_ok)
+}
+
 // Fast production entry point using NAPOT masks pre-registered in ingrid_machine_csr.
 pub fn pmp_access_allowed_precomp(
     cfg0: uint<64>,
