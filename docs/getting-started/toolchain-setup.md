@@ -101,6 +101,8 @@ for Lite.
 ## 3. Nothing else
 
 - Verilator 5.054 — installed (brew / `/usr/local/bin/verilator`). ✅
+  Optional `ccache` is auto-detected on `PATH` and used through Verilator's
+  `OBJCACHE` hook for faster model rebuilds (`INGRID_CCACHE=0` disables). ✅
 - Host C++20 toolchain + linters — `g++` (fallback `clang++`), `cmake` (Ninja generator), `clang-tidy`, `clang-format`, plus optional `cppcheck`; Conan 2.36.0 installed into ignored `build/tools/conan` via `toolchain/install-conan.sh` (manages pinned `{fmt}` via `sim/verilator/conan.lock`). ✅
 - Ninja 1.13 — installed (distro). ✅ (executes the generated graph)
 - cocotb 2.0.1 / cocotbext-axi 0.1.28 — installed (`uv sync`). ✅

@@ -43,6 +43,7 @@ _P = PurePosixPath
 POOL_QUARTUS = "quartus"
 POOL_QUESTA = "questa"
 POOL_KBUILD = "kbuild"  # one O= tree per kernel/U-Boot: edges must not race
+POOL_VERILATOR_BUILD = "verilator_build"  # bounded C++ compile concurrency
 
 # Simulation-only marker the ingrid_dpram boundary check prefixes to its
 # $error message when an unsupported cross-port same-word write collision
@@ -603,14 +604,30 @@ def _spade(
     output = cfg.generated_verilog
 
     if swim.found:
+        spade_ops_src = project.root / "pybuild" / "spade_ops.py"
+        spade_ops_dep = (
+            (_P("pybuild/spade_ops.py"),) if spade_ops_src.is_file() else ()
+        )
         edges.append(
             NinjaEdge(
                 rule="SPADE_BUILD",
                 outputs=(output,),
                 inputs=(cfg.swim_config, cfg.compiler_lock, *cfg.sources),
+                implicit=spade_ops_dep,
                 # The repository root IS the Swim project: run swim there so
                 # it builds into the root build/ directory (build/spade.sv).
-                command=shjoin([str(swim.path), "build"]),
+                # The wrapper adds a portable spadec compiler cache when
+                # available; without a cache it is a transparent swim build.
+                command=shjoin([
+                    *(
+                        [str(python.path), "-m", "pybuild.spade_ops", "--root", str(project.root)]
+                        if python.found
+                        else []
+                    ),
+                    "--swim",
+                    str(swim.path),
+                    "build",
+                ]) if python.found else shjoin([str(swim.path), "build"]),
                 description=f"swim build {cfg.top} -> {output}",
             )
         )
@@ -980,10 +997,15 @@ def _soc(
         # QIP SOURCE_FILE under `submodules/`. Staging the HEX to both paths
         # keeps full compiles and fast MIF updates in lockstep.
         root_init_hex = bd / init_hex_name
-        qsys_structural_outputs = (
-            qip, sopc, *staged_sources,
+        qsys_stage_dests = (
+            *staged_sources,
             *(dest for _, dest in extra_staged_pairs),
-            *pd_generated_outputs,
+        )
+        if not baseline and override_staged is not None:
+            qsys_stage_dests = (*qsys_stage_dests, override_staged)
+        qsys_generated_outputs = (qip, sopc, *pd_generated_outputs)
+        qsys_structural_outputs = (
+            qip, sopc, *qsys_stage_dests, *pd_generated_outputs,
         )
         qsys_variant_outputs = (
             *qsys_structural_outputs,
@@ -993,54 +1015,76 @@ def _soc(
         )
         if (qsys_generate.found and swim.found and python.found
                 and bootloader_ready):
-            # Stage only declared sources, not arbitrary local files or stale vendor outputs.
-            # Patch the staged .qsys copy's core_pll output frequency from the generated
-            # platform JSON so changing core_clock_hz in build.py drives QSys/Quartus
-            # automatically without editing platform/ghrd/soc_system.qsys.
+            # Content-preserving staging: every QSys input (tracked
+            # platform/ghrd sources, generated register-map packages and the
+            # platform JSON) is copied/patched only when its bytes changed;
+            # the digest stamp changes only when an input's content changed.
+            # Git checkout/rebase mtime churn therefore no longer re-runs the
+            # ~90s qsys-generate step, while any real content edit still does.
             qsys_source = pd.baseline_source_dir / f"{pd.baseline_system}.qsys"
             platform_json = _P("build/generated/ingrid_platform.json")
+            qsys_ops_src = project.root / "pybuild" / "qsys_ops.py"
             qsys_stage_src = project.root / "pybuild" / "qsys_stage.py"
-            qsys_stage_dep = (_P("pybuild/qsys_stage.py"),) if qsys_stage_src.is_file() else ()
-            stage_parts = []
+            qsys_ops_dep = tuple(
+                p for p in (
+                    _P("pybuild/qsys_ops.py"),
+                    _P("pybuild/qsys_stage.py"),
+                )
+                if (project.root / str(p)).is_file()
+            )
+            digest_stamp = bd / ".qsys-inputs.sha256"
+            stage_inputs = (
+                *pd.baseline_sources,
+                *(src for src, _ in extra_staged_pairs),
+                platform_json,
+            )
+            stage_cmd_parts = [
+                str(python.path), "-m", "pybuild.qsys_ops",
+                "--root", str(project.root),
+                "--qsys-src", str(qsys_source),
+                "--qsys-dest", str(bd / qsys_source.relative_to(pd.baseline_source_dir)),
+                "--platform-json", str(platform_json),
+                "--digest-stamp", str(digest_stamp),
+            ]
             for source in pd.baseline_sources:
-                dest = bd / source.relative_to(pd.baseline_source_dir)
-                stage_parts.append(shjoin(["mkdir", "-p", str(dest.parent)]))
                 if source == qsys_source:
-                    stage_parts.append(shjoin([
-                        str(python.path), "-m", "pybuild.qsys_stage",
-                        "--src", str(source),
-                        "--dest", str(dest),
-                        "--platform-json", str(platform_json),
-                    ]))
-                else:
-                    stage_parts.append(shjoin(["cp", str(source), str(dest)]))
+                    continue
+                dest = bd / source.relative_to(pd.baseline_source_dir)
+                stage_cmd_parts += ["--copy", str(source), str(dest)]
             for source, dest in extra_staged_pairs:
-                stage_parts.append(shjoin(["mkdir", "-p", str(dest.parent)]))
-                stage_parts.append(shjoin(["cp", str(source), str(dest)]))
+                stage_cmd_parts += ["--copy", str(source), str(dest)]
             if not baseline and override_output is not None and override_staged is not None:
-                stage_parts.append(shjoin(["mkdir", "-p", str(override_staged.parent)]))
-                stage_parts.append(shjoin(["cp", str(override_output), str(override_staged)]))
-            stage = " && ".join(stage_parts)
+                stage_inputs = (*stage_inputs, override_output)
+                stage_cmd_parts += [
+                    "--copy", str(override_output), str(override_staged)
+                ]
+            stage_cmd = shjoin(stage_cmd_parts)
+            stage_outputs = (*qsys_stage_dests, digest_stamp)
+            edges.append(NinjaEdge(
+                rule="QSYS_STAGE",
+                outputs=stage_outputs,
+                inputs=stage_inputs,
+                implicit=qsys_ops_dep,
+                command=stage_cmd,
+                description=(
+                    "stage QSys inputs (content-preserving via pybuild.qsys_ops "
+                    f"+ pybuild.qsys_stage, {suffix or '-baseline'})"
+                ),
+                restat=True,
+            ))
             generate = shjoin([str(qsys_generate.path), str(bd / f"{pd.baseline_system}.qsys"), "--synthesis=VERILOG"])
-            remove_targets = (qip, sopc, *pd_generated_outputs)
+            remove_targets = qsys_generated_outputs
             remove_outputs = "rm -f " + " ".join(
                 shq(str(p)) for p in remove_targets
             )
-            qsys_outputs = qsys_structural_outputs
-            qsys_inputs = (
-                *pd.baseline_sources,
-                *(src for src, _ in extra_staged_pairs),
-                platform_json, *qsys_stage_dep,
-            )
+            qsys_outputs = qsys_generated_outputs
+            qsys_inputs = stage_outputs
             qsys_order_only: tuple[PurePosixPath, ...] = (core_verilog,) if baseline else ()
-            if not baseline:
-                qsys_outputs = (*qsys_outputs, override_staged)
-                qsys_inputs = (*qsys_inputs, override_output)
             edges.append(NinjaEdge(
                 rule="QSYS_BASELINE", outputs=qsys_outputs,
                 inputs=qsys_inputs,
                 order_only=qsys_order_only,
-                command=(f"{stage} && {remove_outputs} && "
+                command=(f"{remove_outputs} && "
                          f"{{ {generate} && test -s {shq(str(qip))} && test -s {shq(str(sopc))}; }} "
                          f"|| {{ {remove_outputs}; exit 1; }}"),
                 pool=POOL_QUARTUS,
@@ -1058,9 +1102,11 @@ def _soc(
                 inputs=(spade_stage_src, qip),
                 command=(
                     f"{shjoin(['mkdir', '-p', str(staged_spade_submod.parent)])} && "
-                    f"{shjoin(['cp', str(spade_stage_src), str(staged_spade_submod)])}"
+                    f"(cmp -s {shq(str(spade_stage_src))} {shq(str(staged_spade_submod))} "
+                    f"|| cp {shq(str(spade_stage_src))} {shq(str(staged_spade_submod))})"
                 ),
                 description=f"stage Quartus Spade HDL -> {staged_spade_submod}",
+                restat=True,
             ))
             edges.append(NinjaEdge(
                 rule="GHRD_STAGE_INIT_HEX",
@@ -1068,10 +1114,13 @@ def _soc(
                 inputs=(project.bootloader.hex, qip),
                 command=(
                     f"{shjoin(['mkdir', '-p', str(init_hex.parent)])} && "
-                    f"{shjoin(['cp', str(project.bootloader.hex), str(init_hex)])} && "
-                    f"{shjoin(['cp', str(project.bootloader.hex), str(root_init_hex)])}"
+                    f"(cmp -s {shq(str(project.bootloader.hex))} {shq(str(init_hex))} "
+                    f"|| cp {shq(str(project.bootloader.hex))} {shq(str(init_hex))}) && "
+                    f"(cmp -s {shq(str(project.bootloader.hex))} {shq(str(root_init_hex))} "
+                    f"|| cp {shq(str(project.bootloader.hex))} {shq(str(root_init_hex))})"
                 ),
                 description=f"stage bootloader HEX -> {init_hex} (+ project root for --update_mif)",
+                restat=True,
             ))
             gen_target = f"platform-generate{suffix}"
             gen_alias_deps = (
@@ -1570,6 +1619,233 @@ def _tests(
             )
 
     sim_tools = (("verilator", ToolId.VERILATOR), ("questa", ToolId.VSIM))
+    verilator_builds: dict[str, PurePosixPath] = {}
+
+    def _param_args(test_module: str) -> list[str]:
+        return [
+            arg
+            for k, v in project.sim.test_param_map(test_module).items()
+            for arg in ("--param", f"{k}={v}")
+        ]
+
+    def _verilator_binary(
+        *,
+        dut: str,
+        flist: PurePosixPath,
+        source_files: tuple[PurePosixPath, ...],
+        resolved_sources: list[Path],
+        test_module: str,
+    ) -> PurePosixPath:
+        """Return (emitting once) the shared Verilator DUT binary for a config."""
+        params = project.sim.test_param_map(test_module)
+        build_args = list(project.sim.verilator_build_args(dut))
+        build_dir = project.sim.verilator_build_path(
+            dut, params, resolved_sources, build_args
+        )
+        binary = build_dir / dut
+        key = str(binary)
+        if key not in verilator_builds:
+            verilator_builds[key] = binary
+            param_args = [
+                arg
+                for k, v in sorted(params.items())
+                for arg in ("--param", f"{k}={v}")
+            ]
+            implicit = [
+                *source_files,
+                *([runner_dep] if runner_dep else []),
+            ]
+            build_cmd = shjoin(
+                [
+                    py,
+                    "-m",
+                    "pybuild.sim.runner",
+                    "--root",
+                    str(project.root),
+                    "--dut",
+                    dut,
+                    "--sources-file",
+                    str(flist),
+                    "--sim",
+                    "verilator",
+                    "--test-module",
+                    test_module,
+                    *param_args,
+                    "--build-only",
+                ]
+            )
+            edges.append(
+                NinjaEdge(
+                    rule="VERILATOR_BUILD",
+                    outputs=(binary,),
+                    inputs=(flist,),
+                    implicit=tuple(dict.fromkeys(implicit)),
+                    pool=POOL_VERILATOR_BUILD,
+                    command=build_cmd,
+                    description=f"verilator build {dut} -> {binary} [pool: {POOL_VERILATOR_BUILD}]",
+                    restat=True,
+                )
+            )
+        return binary
+
+    def _emit_cocotb_run(
+        *,
+        dut: str,
+        test_module: str,
+        sim_name: str,
+        flist: PurePosixPath,
+        source_files: tuple[PurePosixPath, ...],
+        resolved_sources: list[Path],
+        stamp_base: PurePosixPath,
+        implicit_extra: list[PurePosixPath],
+    ) -> list[str]:
+        """Emit one COCOTB_RUN per test case (or one combined edge)."""
+        cases = project.sim.test_cases_for(test_module)
+        variants: list[str | None] = list(cases) if cases else [None]
+        stamps: list[str] = []
+        param_args = _param_args(test_module)
+        tb = project.sim.test_path(test_module)
+        for case in variants:
+            if case is None:
+                stamp = stamp_base
+            else:
+                safe_case = re.sub(r"[^A-Za-z0-9_.-]", "_", case)
+                stamp = stamp_base.with_name(
+                    f"{stamp_base.stem}-{safe_case}.stamp"
+                )
+            work_dir = project.sim.test_work_path(dut, test_module, sim_name, case)
+            results_xml = work_dir / project.sim.results_name
+            implicit = [
+                *source_files,
+                tb,
+                *implicit_extra,
+                *([runner_dep] if runner_dep else []),
+            ]
+            if sim_name == "verilator":
+                binary = _verilator_binary(
+                    dut=dut,
+                    flist=flist,
+                    source_files=source_files,
+                    resolved_sources=resolved_sources,
+                    test_module=test_module,
+                )
+                inputs = (flist, binary)
+                phase_args = ["--run-only"]
+                pool = None
+            else:
+                inputs = (flist,)
+                phase_args = []
+                pool = POOL_QUESTA
+            case_args = ["--test-case", case] if case is not None else []
+            run_cmd = shjoin(
+                [
+                    py,
+                    "-m",
+                    "pybuild.sim.runner",
+                    "--root",
+                    str(project.root),
+                    "--dut",
+                    dut,
+                    "--sources-file",
+                    str(flist),
+                    "--sim",
+                    sim_name,
+                    "--test-module",
+                    test_module,
+                    *param_args,
+                    *case_args,
+                    *phase_args,
+                    "--stamp",
+                    str(stamp),
+                ]
+            )
+            desc = f"cocotb {sim_name}: {test_module}"
+            if case is not None:
+                desc += f"::{case}"
+            desc += f" [{dut}] -> {results_xml}"
+            edges.append(
+                NinjaEdge(
+                    rule="COCOTB_RUN",
+                    outputs=(stamp,),
+                    inputs=inputs,
+                    implicit=tuple(dict.fromkeys(implicit)),
+                    pool=pool,
+                    command=run_cmd,
+                    description=desc,
+                )
+            )
+            stamps.append(str(stamp))
+        return stamps
+
+    def _emit_expected_failure(
+        *,
+        test_module: str,
+        dut: str,
+        sim_name: str,
+        flist: PurePosixPath,
+        source_files: tuple[PurePosixPath, ...],
+        resolved_sources: list[Path],
+    ) -> str:
+        xfail_stamp = _P(f"build/test/{dut}-{sim_name}-xfail.stamp")
+        xfail_log = _P(f"build/test/{dut}-{sim_name}-xfail.log")
+        tb = project.sim.test_path(test_module)
+        implicit = [*source_files, tb, *([runner_dep] if runner_dep else [])]
+        param_args = _param_args(test_module)
+        if sim_name == "verilator":
+            binary = _verilator_binary(
+                dut=dut,
+                flist=flist,
+                source_files=source_files,
+                resolved_sources=resolved_sources,
+                test_module=test_module,
+            )
+            inputs = (flist, binary)
+            phase_args = ["--run-only"]
+            pool = None
+        else:
+            inputs = (flist,)
+            phase_args = []
+            pool = POOL_QUESTA
+        run_cmd = shjoin(
+            [
+                py,
+                "-m",
+                "pybuild.sim.runner",
+                "--root",
+                str(project.root),
+                "--dut",
+                dut,
+                "--sources-file",
+                str(flist),
+                "--sim",
+                sim_name,
+                "--test-module",
+                test_module,
+                *param_args,
+                *phase_args,
+            ]
+        )
+        edges.append(
+            NinjaEdge(
+                rule="COCOTB_EXPECTED_FAILURE",
+                outputs=(xfail_stamp,),
+                inputs=inputs,
+                implicit=tuple(dict.fromkeys(implicit)),
+                pool=pool,
+                command=(
+                    f"{run_cmd} > {shq(str(xfail_log))} 2>&1; "
+                    f"if grep -q {shq(DPRAM_COLLISION_MARKER)} {shq(str(xfail_log))}; "
+                    f"then touch {shq(str(xfail_stamp))}; "
+                    f'else echo "expected-failure run did not fail with {DPRAM_COLLISION_MARKER}" >&2; exit 1; fi'
+                ),
+                description=(
+                    f"cocotb {sim_name} expected-failure: {test_module} [{dut}]"
+                    f" (boundary check must flag; log {xfail_log})"
+                ),
+            )
+        )
+        return str(xfail_stamp)
+
     for sim_name, tool_id in sim_tools:
         tool = inv.resolve(tool_id)
         stamps: list[str] = []
@@ -1578,46 +1854,20 @@ def _tests(
             for test_module, dut in project.sim.tests:
                 fs = project.filesets[dut]
                 flist = flist_by_dut[dut]
-                stamp = _P(f"build/test/{dut}-{sim_name}.stamp")
-                results_xml = (
-                    project.sim.build_path(dut, test_module, sim_name)
-                    / project.sim.results_name
-                )
-                tb = project.sim.test_path(test_module)
-                implicit = [*fs.files, tb, *([runner_dep] if runner_dep else [])]
-                pool = POOL_QUESTA if sim_name == "questa" else None
-                edges.append(
-                    NinjaEdge(
-                        rule="COCOTB_RUN",
-                        # The stamp is the tracked output: it is unique per
-                        # (DUT, test module, simulator). results.xml lives in
-                        # the runner's matching per-edge build directory, so
-                        # it is a byproduct, not a tracked output.
-                        outputs=(stamp,),
-                        inputs=(flist,),
-                        implicit=tuple(implicit),
-                        pool=pool,
-                        command=shjoin(
-                            [
-                                py,
-                                "-m",
-                                "pybuild.sim.runner",
-                                "--root",
-                                str(project.root),
-                                "--dut",
-                                dut,
-                                "--sources-file",
-                                str(flist),
-                                "--sim",
-                                sim_name,
-                                "--stamp",
-                                str(stamp),
-                            ]
-                        ),
-                        description=f"cocotb {sim_name}: {test_module} [{dut}] -> {results_xml}",
+                source_files = tuple(fs.files)
+                resolved_sources = [project.root / str(p) for p in source_files]
+                stamps.extend(
+                    _emit_cocotb_run(
+                        dut=dut,
+                        test_module=test_module,
+                        sim_name=sim_name,
+                        flist=flist,
+                        source_files=source_files,
+                        resolved_sources=resolved_sources,
+                        stamp_base=_P(f"build/test/{dut}-{sim_name}.stamp"),
+                        implicit_extra=[],
                     )
                 )
-                stamps.append(str(stamp))
             alias = f"test-smoke-{sim_name}"
             aliases.append(NinjaAlias(alias, tuple(stamps)))
             results.append(
@@ -1641,48 +1891,18 @@ def _tests(
             for test_module, dut in project.sim.expected_failures:
                 fs = project.filesets[dut]
                 flist = flist_by_dut[dut]
-                xfail_stamp = _P(f"build/test/{dut}-{sim_name}-xfail.stamp")
-                xfail_log = _P(f"build/test/{dut}-{sim_name}-xfail.log")
-                tb = project.sim.test_path(test_module)
-                implicit = [*fs.files, tb, *([runner_dep] if runner_dep else [])]
-                pool = POOL_QUESTA if sim_name == "questa" else None
-                run_cmd = shjoin(
-                    [
-                        py,
-                        "-m",
-                        "pybuild.sim.runner",
-                        "--root",
-                        str(project.root),
-                        "--dut",
-                        dut,
-                        "--sources-file",
-                        str(flist),
-                        "--sim",
-                        sim_name,
-                        "--test-module",
-                        test_module,
-                    ]
-                )
-                edges.append(
-                    NinjaEdge(
-                        rule="COCOTB_EXPECTED_FAILURE",
-                        outputs=(xfail_stamp,),
-                        inputs=(flist,),
-                        implicit=tuple(implicit),
-                        pool=pool,
-                        command=(
-                            f"{run_cmd} > {shq(str(xfail_log))} 2>&1; "
-                            f"if grep -q {shq(DPRAM_COLLISION_MARKER)} {shq(str(xfail_log))}; "
-                            f"then touch {shq(str(xfail_stamp))}; "
-                            f'else echo "expected-failure run did not fail with {DPRAM_COLLISION_MARKER}" >&2; exit 1; fi'
-                        ),
-                        description=(
-                            f"cocotb {sim_name} expected-failure: {test_module} [{dut}]"
-                            f" (boundary check must flag; log {xfail_log})"
-                        ),
+                source_files = tuple(fs.files)
+                resolved_sources = [project.root / str(p) for p in source_files]
+                xfail_stamps.append(
+                    _emit_expected_failure(
+                        test_module=test_module,
+                        dut=dut,
+                        sim_name=sim_name,
+                        flist=flist,
+                        source_files=source_files,
+                        resolved_sources=resolved_sources,
                     )
                 )
-                xfail_stamps.append(str(xfail_stamp))
             alias = f"test-xfail-{sim_name}"
             aliases.append(NinjaAlias(alias, tuple(xfail_stamps)))
             results.append(
@@ -1791,53 +2011,28 @@ def _tests(
                             flist_registry.add(target)
                         spade_flists.add(target)
                     # Several test modules may share one DUT (core + reference
-                    # suite), so the stamp is per test module.
-                    stamp = _P(f"build/test/{dut}-{sim_name}-{test_module}.stamp")
-                    tb = project.sim.test_path(test_module)
-                    implicit = [
-                        *dut_fs.files,
-                        tb,
+                    # suite), so the stamp is per test module (or per split
+                    # test case inside _emit_cocotb_run).
+                    source_files = tuple(dut_fs.files)
+                    resolved_sources = [project.root / str(p) for p in source_files]
+                    implicit_extra = [
                         *project.sim.spade_test_support_files,
                         *project.sim.test_input_files(test_module),
-                        *([runner_dep] if runner_dep else []),
                     ]
-                    param_args = [
-                        arg
-                        for k, v in project.sim.test_param_map(test_module).items()
-                        for arg in ("--param", f"{k}={v}")
-                    ]
-                    run_cmd = shjoin(
-                        [
-                            py,
-                            "-m",
-                            "pybuild.sim.runner",
-                            "--root",
-                            str(project.root),
-                            "--dut",
-                            dut,
-                            "--sources-file",
-                            str(flist),
-                            "--sim",
-                            sim_name,
-                            "--test-module",
-                            test_module,
-                            *param_args,
-                            "--stamp",
-                            str(stamp),
-                        ]
-                    )
-                    edges.append(
-                        NinjaEdge(
-                            rule="COCOTB_RUN",
-                            outputs=(stamp,),
-                            inputs=(flist,),
-                            implicit=tuple(implicit),
-                            pool=POOL_QUESTA if sim_name == "questa" else None,
-                            command=run_cmd,
-                            description=f"cocotb {sim_name}: {test_module} [{dut}]",
+                    stamps.extend(
+                        _emit_cocotb_run(
+                            dut=dut,
+                            test_module=test_module,
+                            sim_name=sim_name,
+                            flist=flist,
+                            source_files=source_files,
+                            resolved_sources=resolved_sources,
+                            stamp_base=_P(
+                                f"build/test/{dut}-{sim_name}-{test_module}.stamp"
+                            ),
+                            implicit_extra=implicit_extra,
                         )
                     )
-                    stamps.append(str(stamp))
                 aliases.append(NinjaAlias(alias, tuple(stamps)))
                 results.append(
                     TargetResult(
@@ -1875,7 +2070,7 @@ def _tests(
 
     # Opt-in vendor-IP cocotb suites (SimConfig.ip_tests, IpTestConfig):
     # each DUT combines a simulation-only wrapper (sim/ip/ or sim/bringup/)
-    # with generated vendor HDL from another edge (for the GHRD on-chip RAM
+    # with generated vendor HDL from another edge (the GHRD on-chip RAM
     # and soc_system_mm_interconnect_0: platform-generate byproducts). The
     # generated sources are explicit outputs of the QSYS_BASELINE edge (see
     # _soc), so they have a producer on a clean checkout and suites rerun when
@@ -1913,16 +2108,20 @@ def _tests(
             else None
         )
 
+        def _ip_resolved_sources(cfg) -> list[Path]:
+            resolved: list[Path] = []
+            if cfg.quartus_ip_sources and quartus_install_root is not None:
+                for qp in cfg.quartus_ip_sources:
+                    resolved.append(quartus_install_root / str(qp))
+            for p in cfg.sources:
+                resolved.append(project.root / str(p))
+            return resolved
+
         def _ensure_ip_flist(cfg) -> PurePosixPath:
             flist = _P(f"build/hdl/{cfg.dut}.f")
             if cfg.dut not in flist_emitted:
                 flist_emitted.add(cfg.dut)
-                resolved_paths: list[str] = []
-                if cfg.quartus_ip_sources and quartus_install_root is not None:
-                    for qp in cfg.quartus_ip_sources:
-                        resolved_paths.append(str(quartus_install_root / str(qp)))
-                for p in cfg.sources:
-                    resolved_paths.append(str(project.root / str(p)))
+                resolved_paths = [str(p) for p in _ip_resolved_sources(cfg)]
                 listing = " ".join(shq(item) for item in resolved_paths)
                 edges.append(
                     NinjaEdge(
@@ -1961,62 +2160,29 @@ def _tests(
                     cfg_blockers.extend(_ip_gen_blockers(needs_zig=True))
                 if not cfg_blockers:
                     flist = _ensure_ip_flist(cfg)
-                    stamp = _P(f"build/test/{cfg.dut}-{sim_name}.stamp")
-                    results_xml = (
-                        project.sim.build_path(cfg.dut, cfg.test_module, sim_name)
-                        / project.sim.results_name
+                    source_files = tuple(cfg.sources)
+                    resolved_sources = _ip_resolved_sources(cfg)
+                    cfg_stamps = _emit_cocotb_run(
+                        dut=cfg.dut,
+                        test_module=cfg.test_module,
+                        sim_name=sim_name,
+                        flist=flist,
+                        source_files=source_files,
+                        resolved_sources=resolved_sources,
+                        stamp_base=_P(f"build/test/{cfg.dut}-{sim_name}.stamp"),
+                        implicit_extra=list(cfg.extra_inputs),
                     )
-                    tb = project.sim.test_path(cfg.test_module)
-                    implicit = [
-                        *cfg.sources,
-                        *cfg.extra_inputs,
-                        tb,
-                        *([runner_dep] if runner_dep else []),
-                    ]
-                    run_cmd = shjoin(
-                        [
-                            py,
-                            "-m",
-                            "pybuild.sim.runner",
-                            "--root",
-                            str(project.root),
-                            "--dut",
-                            cfg.dut,
-                            "--sources-file",
-                            str(flist),
-                            "--sim",
-                            sim_name,
-                            "--test-module",
-                            cfg.test_module,
-                            *chain.from_iterable(
-                                ("--vsim-lib", lib) for lib in cfg.vsim_libs
-                            ),
-                            "--stamp",
-                            str(stamp),
-                        ]
-                    )
-                    edges.append(
-                        NinjaEdge(
-                            rule="COCOTB_RUN",
-                            outputs=(stamp,),
-                            inputs=(flist,),
-                            implicit=tuple(implicit),
-                            pool=pool_name,
-                            command=run_cmd,
-                            description=f"cocotb {sim_name}: {cfg.test_module} [{cfg.dut}] -> {results_xml}",
-                        )
-                    )
-                    ip_stamps.append(str(stamp))
+                    ip_stamps.extend(cfg_stamps)
                     if cfg.alias_stem:
                         cfg_alias = f"{cfg.alias_stem}-{sim_name}"
-                        aliases.append(NinjaAlias(cfg_alias, (str(stamp),)))
+                        aliases.append(NinjaAlias(cfg_alias, tuple(cfg_stamps)))
                         results.append(
                             TargetResult(
                                 name=cfg_alias,
                                 group=None,
                                 description=f"cocotb {cfg.test_module} [{cfg.dut}] under {sim_name}",
                                 ready=True,
-                                outputs=(str(stamp),),
+                                outputs=tuple(cfg_stamps),
                                 ninja_target=cfg_alias,
                             )
                         )
@@ -3313,9 +3479,11 @@ _RULES: tuple[NinjaRule, ...] = (
     NinjaRule("QUARTUS_COMPILE_FAST", "quartus fast dev compile (FAST FIT, no STA) [pool: quartus]"),
     NinjaRule("QUARTUS_UPDATE_MIF", "quartus_cdb --update_mif + quartus_asm [pool: quartus]"),
     NinjaRule("QUARTUS_RBF", "quartus_cpf rbf $out"),
+    NinjaRule("QSYS_STAGE", "stage QSys inputs (content-preserving) $out"),
     NinjaRule("QSYS_BASELINE", "generate reviewed GHRD Platform Designer system"),
     NinjaRule("GHRD_STAGE_SPADE", "stage Quartus Spade HDL $out"),
     NinjaRule("GHRD_STAGE_INIT_HEX", "stage bootloader HEX $out"),
+    NinjaRule("VERILATOR_BUILD", "verilator build $out"),
     NinjaRule("COCOTB_RUN", "cocotb run $out"),
     NinjaRule("COCOTB_EXPECTED_FAILURE", "cocotb expected-failure run $out"),
     NinjaRule("SIM_SOURCES", "simulation source list $out"),
@@ -3343,6 +3511,7 @@ _POOLS: tuple[NinjaPool, ...] = (
     NinjaPool(POOL_QUARTUS, 1),
     NinjaPool(POOL_QUESTA, 1),
     NinjaPool(POOL_KBUILD, 1),
+    NinjaPool(POOL_VERILATOR_BUILD, 2),
 )
 
 
@@ -3550,7 +3719,8 @@ def build_graph(
             "Generated by pybuild " + __version__ + " -- DO NOT EDIT.",
             "Regenerate with: uv run ingrid graph   (or: python -m pybuild _regenerate)",
             "All build outputs are disposable; this file is git-ignored.",
-            "Pools: 'quartus' (synthesis) and 'questa' (licensed sim) are single-slot.",
+            "Pools: 'quartus' (synthesis), 'questa' (licensed sim), and 'kbuild' are single-slot;",
+            "'verilator_build' caps concurrent Verilator C++ builds (depth 2).",
             "Blocked targets are excluded on purpose and reported by 'ingrid graph'.",
         ),
         build_dir=_P("build"),

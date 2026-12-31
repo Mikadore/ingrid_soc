@@ -14,9 +14,12 @@ pybuild/                 the reusable build-system implementation (see build-sys
   cpp_ops.py               Conan 2 + CMake (Ninja) helper invoked by Ninja for C++20 targets
   mapgen.py                generated SV/C/Zig/Rust/ld/JSON/Markdown views of the platform map
   docs_stage.py            pure-Markdown -> Sphinx staging helper (invoked by Ninja)
+  qsys_stage.py            patch staged .qsys core PLL frequency from platform JSON
+  qsys_ops.py              content-preserving QSys/GHRD staging + input digest stamp
+  spade_ops.py             Swim runner with portable cached spadec compiler
   tools/                   tool specs + resolution order + version probing
-  ninja/                   manifest model, emitter, graph generator
-  sim/runner.py            cocotb runner
+  ninja/                   manifest model, emitter, graph generator, bounded Ninja jobs
+  sim/runner.py            cocotb runner (shared Verilator build + isolated test runs)
 swim.toml / swim.lock    the root Swim project: pinned Spade compiler revision
 src/                     Spade sources (Swim treats every subdirectory as a Spade module)
   main.spade               active RV64IM M-mode core (`ingrid_spade_core`)
@@ -101,13 +104,33 @@ uv run ingrid graph soc           # shows the QSys/HPS platform target and its b
 
 ## cocotb/Verilator flow notes (hard-won API details)
 
-- Ninja asks Bender for each ordered HDL fileset; the cocotb runner builds
-  each test and simulator pair in its own
-  `sim_build/<dut>__<test_module>__<simulator>/` directory and always
-  rebuilds (cheap, avoids staleness and lets simulator aliases run together).
-- Verilator build args: `-Wno-fatal --timing` (timing is needed for
-  `always @(posedge)` style RTL; -Wno-fatal keeps lint noise non-fatal until
-  the code is cleaned deliberately).
+- Ninja asks Bender for each ordered HDL fileset. Verilator DUTs are built
+  once per `(dut, parameters, source set, build flags)` in
+  `sim_build/<dut>__<param_hash>__verilator/` by a `VERILATOR_BUILD` edge
+  (bounded by the `verilator_build` pool, depth 2) and reused by every
+  `COCOTB_RUN` edge via `--run-only`; each run uses its own isolated
+  `sim_build/<dut>__<test_module>[__<case>]__<simulator>/` work directory
+  for `results.xml` and trace output. Questa keeps the per-test
+  `sim_build/<dut>__<test_module>__questa/` build/run directory (serialized
+  by the `questa` pool). Direct `python -m pybuild.sim.runner ...` builds
+  the shared Verilator binary only when absent/stale and otherwise reuses it.
+- Verilator build args: `-Wno-fatal --timing --threads 1 -CFLAGS <opt>`
+  (`-O1` for short unit/core DUTs, `-O2` for the long SoC DUTs declared in
+  `SimConfig.verilator_slow_duts`; timing is needed for `always @(posedge)`
+  style RTL; -Wno-fatal keeps lint noise non-fatal until the code is cleaned
+  deliberately). `ccache` is detected on `PATH` and passed through
+  Verilator's `OBJCACHE` hook; it is optional and cleanly disabled when
+  absent or with `INGRID_CCACHE=0`.
+- Slow test modules can be split case-by-case through
+  `SimConfig.test_case_splits` (`COCOTB_TEST_FILTER` via `--test-case`);
+  UART-heavy boot-slice benches use the simulation-only
+  `UART_BAUD_DIVISOR=1` parameter override and derive their bit period from
+  `INGRID_PARAM_UART_BAUD_DIVISOR`. The boot-slice and restart-torture benches
+  use cocotb's GPI `Clock` and event-driven idle-waiting BFMs instead of
+  Python timer/edge polling loops. The multi-ms soak flows remain on the RTL
+  Verilator+cocotb benches (same assertions, full RTL coverage); the standalone
+  C++20 `ingrid_fabric_sim` harness stays focused on Rust HPS end-to-end tests
+  rather than duplicating RTL bench coverage.
 - cocotbext-axi buses: `AxiLiteBus.from_prefix(dut, "s_axil")` — **no trailing
   underscore** in the prefix (the library adds `_`). AXI4 requires
   `awid/arid/bid/rid` present in the DUT or the bus constructor crashes.

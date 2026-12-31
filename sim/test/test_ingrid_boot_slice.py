@@ -33,12 +33,14 @@ from __future__ import annotations
 
 from collections import deque
 import json
+import os
 import struct
 from pathlib import Path
 from typing import Callable
 
 import cocotb
-from cocotb.triggers import FallingEdge, RisingEdge, Timer
+from cocotb.clock import Clock
+from cocotb.triggers import FallingEdge, First, RisingEdge, Timer
 from cocotb.utils import get_sim_time
 
 from sw.tools.check_rv64i import decode_instruction
@@ -72,7 +74,12 @@ UART_SPAN = PLATFORM["uart"]["core_span"]
 UART_REGS = PLATFORM["uart"]["registers"]
 UART_BAUD_DIVISOR = int(PLATFORM["uart"]["baud_divisor"])
 UART_OVERSAMPLE = int(PLATFORM["uart"]["oversample"])
-UART_BIT_PERIOD_PS = UART_OVERSAMPLE * UART_BAUD_DIVISOR * CORE_CLOCK_PERIOD_PS
+# Respect the simulation-only UART_BAUD_DIVISOR parameter override set by
+# SimConfig.test_params (keeps synthesis/contract default unchanged).
+SIM_UART_BAUD_DIVISOR = int(
+    os.environ.get("INGRID_PARAM_UART_BAUD_DIVISOR", str(UART_BAUD_DIVISOR))
+)
+UART_BIT_PERIOD_PS = UART_OVERSAMPLE * SIM_UART_BAUD_DIVISOR * CORE_CLOCK_PERIOD_PS
 CLINT_BASE = PLATFORM["clint"]["core_base"]
 CLINT_SPAN = PLATFORM["clint"]["core_span"]
 CLINT_REGS = PLATFORM["clint"]["registers"]
@@ -280,8 +287,8 @@ class DdrResponder:
         stall_remaining: int | None = None
         stalled_cmd: tuple[int, int, int, int, int, int] | None = None
         pending_reads: deque[list[int]] = deque()
+        await Timer(1, unit="ns")
         while True:
-            await Timer(1, unit="ns")
             rst = _known_int(d.base_reset.value)
             if rst is None or rst == 1:
                 stall_remaining = None
@@ -290,72 +297,90 @@ class DdrResponder:
                 d.avm_ddr_waitrequest.value = 0
                 d.avm_ddr_readdatavalid.value = 0
                 d.avm_ddr_readdata.value = 0
-                await RisingEdge(d.clk40)
-                continue
-
-            rd = _known_int(d.avm_ddr_read.value) or 0
-            wr = _known_int(d.avm_ddr_write.value) or 0
-            addr = _known_int(d.avm_ddr_address.value) or 0
-            burst = _known_int(d.avm_ddr_burstcount.value) or 0
-            wdata = _known_int(d.avm_ddr_writedata.value) or 0
-            be = _known_int(d.avm_ddr_byteenable.value) or 0
-            assert not (rd and wr), "avm_ddr asserted read and write together"
-
-            rdv_out = 0
-            rdata_out = 0
-            if pending_reads and not self.hold_readdatavalid:
-                pending_reads[0][0] -= 1
-                if pending_reads[0][0] <= 0:
-                    _, rdata_out = pending_reads.popleft()
-                    rdv_out = 1
-
-            if rd or wr:
-                assert burst == 1, f"avm_ddr_burstcount={burst} != 1"
-                assert (
-                    DDR_F2SDRAM_WORD_BASE
-                    <= addr
-                    < DDR_F2SDRAM_WORD_BASE + DDR_F2SDRAM_WORD_COUNT
-                ), f"avm_ddr_address={addr:#x} escaped 64 MiB carveout!"
-                sig = (rd, wr, addr, burst, wdata, be)
-                if stalled_cmd is not None:
-                    assert sig == stalled_cmd, (
-                        f"avm_ddr Avalon stability violation: prev={stalled_cmd} now={sig}"
-                    )
-                else:
-                    stall_remaining = max(0, int(self.wait_fn("read" if rd else "write", addr)))
-                assert stall_remaining is not None
-                if self.force_waitrequest or stall_remaining > 0:
-                    d.avm_ddr_waitrequest.value = 1
-                    stalled_cmd = sig
-                    if stall_remaining > 0:
-                        stall_remaining -= 1
-                else:
-                    d.avm_ddr_waitrequest.value = 0
-                    stalled_cmd = None
-                    stall_remaining = None
-                    now_ns = int(get_sim_time("ns"))
-                    phys_byte = addr << 5
-                    if wr:
-                        self.ddr.write_line_by_word_addr(addr, wdata, be)
-                        self.write_count += 1
-                        self.trace.append((now_ns, "write", addr, phys_byte, be, wdata))
-                    else:
-                        line_val = self.ddr.read_line_by_word_addr(addr)
-                        self.read_count += 1
-                        self.trace.append((now_ns, "read", addr, phys_byte, be, 0))
-                        lat = max(0, int(self.latency_fn(addr)))
-                        if lat == 0 and not self.hold_readdatavalid and rdv_out == 0:
-                            rdv_out = 1
-                            rdata_out = line_val
-                        else:
-                            pending_reads.append([max(1, lat), line_val])
+                idle = True
             else:
-                assert stalled_cmd is None, "stalled avm_ddr command dropped before acceptance"
-                d.avm_ddr_waitrequest.value = 0
+                rd = _known_int(d.avm_ddr_read.value) or 0
+                wr = _known_int(d.avm_ddr_write.value) or 0
+                addr = _known_int(d.avm_ddr_address.value) or 0
+                burst = _known_int(d.avm_ddr_burstcount.value) or 0
+                wdata = _known_int(d.avm_ddr_writedata.value) or 0
+                be = _known_int(d.avm_ddr_byteenable.value) or 0
+                assert not (rd and wr), "avm_ddr asserted read and write together"
 
-            d.avm_ddr_readdatavalid.value = rdv_out
-            d.avm_ddr_readdata.value = rdata_out
-            await RisingEdge(d.clk40)
+                rdv_out = 0
+                rdata_out = 0
+                if pending_reads and not self.hold_readdatavalid:
+                    pending_reads[0][0] -= 1
+                    if pending_reads[0][0] <= 0:
+                        _, rdata_out = pending_reads.popleft()
+                        rdv_out = 1
+
+                if rd or wr:
+                    assert burst == 1, f"avm_ddr_burstcount={burst} != 1"
+                    assert (
+                        DDR_F2SDRAM_WORD_BASE
+                        <= addr
+                        < DDR_F2SDRAM_WORD_BASE + DDR_F2SDRAM_WORD_COUNT
+                    ), f"avm_ddr_address={addr:#x} escaped 64 MiB carveout!"
+                    sig = (rd, wr, addr, burst, wdata, be)
+                    if stalled_cmd is not None:
+                        assert sig == stalled_cmd, (
+                            f"avm_ddr Avalon stability violation: prev={stalled_cmd} now={sig}"
+                        )
+                    else:
+                        stall_remaining = max(0, int(self.wait_fn("read" if rd else "write", addr)))
+                    assert stall_remaining is not None
+                    if self.force_waitrequest or stall_remaining > 0:
+                        d.avm_ddr_waitrequest.value = 1
+                        stalled_cmd = sig
+                        if stall_remaining > 0:
+                            stall_remaining -= 1
+                    else:
+                        d.avm_ddr_waitrequest.value = 0
+                        stalled_cmd = None
+                        stall_remaining = None
+                        now_ns = int(get_sim_time("ns"))
+                        phys_byte = addr << 5
+                        if wr:
+                            self.ddr.write_line_by_word_addr(addr, wdata, be)
+                            self.write_count += 1
+                            self.trace.append((now_ns, "write", addr, phys_byte, be, wdata))
+                        else:
+                            line_val = self.ddr.read_line_by_word_addr(addr)
+                            self.read_count += 1
+                            self.trace.append((now_ns, "read", addr, phys_byte, be, 0))
+                            lat = max(0, int(self.latency_fn(addr)))
+                            if lat == 0 and not self.hold_readdatavalid and rdv_out == 0:
+                                rdv_out = 1
+                                rdata_out = line_val
+                            else:
+                                pending_reads.append([max(1, lat), line_val])
+                else:
+                    assert stalled_cmd is None, "stalled avm_ddr command dropped before acceptance"
+                    d.avm_ddr_waitrequest.value = 0
+
+                d.avm_ddr_readdatavalid.value = rdv_out
+                d.avm_ddr_readdata.value = rdata_out
+                # Only sleep the Python coroutine while the DDR port is idle;
+                # active commands/pending reads still sample every clk40 cycle.
+                idle = (
+                    rd == 0
+                    and wr == 0
+                    and not pending_reads
+                    and stalled_cmd is None
+                    and rdv_out == 0
+                    and not self.hold_readdatavalid
+                )
+
+            if idle:
+                await First(
+                    d.avm_ddr_read.value_change,
+                    d.avm_ddr_write.value_change,
+                    d.base_reset.value_change,
+                )
+            else:
+                await RisingEdge(d.clk40)
+            await Timer(1, unit="ns")
 
 
 class BootResponder:
@@ -541,6 +566,8 @@ class BootResponder:
                 continue
             assert not (read and write), "core asserted read and write together"
             if not (read or write):
+                # Idle until the core asserts its next Avalon command.
+                await First(d.avm_read.value_change, d.avm_write.value_change)
                 continue
             address = _known_int(d.avm_address.value)
             byteenable = _known_int(d.avm_byteenable.value)
@@ -643,25 +670,36 @@ class BootSliceBench:
         self.bringup = RegisterBus(dut, "bu")
         self.mbox = RegisterBus(dut, "mbox")
         self.cache_ctrl = RegisterBus(dut, "cache")
-        cocotb.start_soon(self._clock_ps(dut.clk50, 10_000, 10_000, 0))
+        # Clock drivers use cocotb's GPI clock implementation when available
+        # (Verilator sets COCOTB_TRUST_INERTIAL_WRITES): toggling happens in C
+        # instead of one Python coroutine wake-up per clock edge.
+        self._clk50 = Clock(dut.clk50, 20_000, unit="ps", period_high=10_000)
+        self._clk50.start(start_high=False)
         # Core clock derived from build.py PlatformMapConfig.core_clock_hz;
         # offsets exercise CDC phase relative to the 50 MHz clk_0 domain.
         low_ps = CORE_CLOCK_PERIOD_PS // 2
         high_ps = CORE_CLOCK_PERIOD_PS - low_ps
-        cocotb.start_soon(
-            self._clock_ps(dut.clk40, high_ps, low_ps, clk40_offset_ns * 1000)
-        )
-
-    @staticmethod
-    async def _clock_ps(signal, high_ps: int, low_ps: int, offset_ps: int):
-        signal.value = 0
+        offset_ps = clk40_offset_ns * 1000
         if offset_ps:
-            await Timer(offset_ps, unit="ps")
-        while True:
-            await Timer(low_ps, unit="ps")
-            signal.value = 1
-            await Timer(high_ps, unit="ps")
-            signal.value = 0
+            async def _start_core_clock() -> None:
+                await Timer(offset_ps, unit="ps")
+                self._clk40 = Clock(
+                    dut.clk40,
+                    CORE_CLOCK_PERIOD_PS,
+                    unit="ps",
+                    period_high=high_ps,
+                )
+                self._clk40.start(start_high=False)
+
+            cocotb.start_soon(_start_core_clock())
+        else:
+            self._clk40 = Clock(
+                dut.clk40,
+                CORE_CLOCK_PERIOD_PS,
+                unit="ps",
+                period_high=high_ps,
+            )
+            self._clk40.start(start_high=False)
 
     async def reset(self, cycles: int = 4) -> None:
         d = self.dut
@@ -787,7 +825,7 @@ class BootSliceBench:
             got = self.responder.mem.read_word64(RESULT["base"] + RESULT["fields"]["MAGIC"])
             if got == magic:
                 return
-            await Timer(20, unit="ns")
+            await Timer(1, unit="us")
         raise AssertionError("payload result magic never appeared")
 
     async def submit(

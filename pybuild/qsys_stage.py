@@ -84,10 +84,15 @@ def patch_qsys_core_pll_mhz(qsys_text: str, core_pll_mhz: str, *, module_name: s
 
 
 def stage_qsys(src: Path, dest: Path, *, core_pll_mhz: str) -> Path:
-    """Read ``src``, patch ``core_pll`` output frequency, and write ``dest``."""
+    """Read ``src``, patch ``core_pll`` output frequency, and write ``dest``.
+
+    The destination is only rewritten when the patched content actually
+    changes, preserving mtime for unchanged git checkout/rebase inputs.
+    """
     patched = patch_qsys_core_pll_mhz(src.read_text(), core_pll_mhz)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text(patched)
+    from pybuild.ninja.emitter import write_if_changed
+
+    write_if_changed(dest, patched)
     return dest
 
 
