@@ -2,7 +2,7 @@
 
 **Sources:** `src/decompress.spade`, `src/decode.spade`, `src/bitmanip.spade`, `src/regfile.spade`, `src/common.spade`
 
-Fetched instructions pass through the combinational RV64C (`Zca` + `Zcb` + `Zcmop`) decompressor (`src/decompress.spade`) before latching into `fetched_r` and feeding `src/decode.spade` (`RawInstruction = uint<32>`) in parallel with `src/regfile.spade`. The architectural register file provides synchronous single-port writeback and three asynchronous read ports (two architectural operands plus one live debug observer).
+Fetched instructions pass through the combinational RV64C (`Zca` + `Zcb` + `Zcmop`) decompressor (`src/decompress.spade`) before latching into `fetched_r` and feeding `src/decode.spade` (`RawInstruction = uint<32>`) in parallel with the synchronous M10K-backed register file (`regfile_sync` in `src/regfile.spade`). The register file presents `rs1`/`rs2` read addresses during `FetchResponse`/`FetchHiResponse` so operands arrive from M10K outputs at the start of `Execute` with zero extra cycles, alongside an asynchronous debug shadow port for simulation harnesses.
 
 ```mermaid
 flowchart LR
@@ -11,27 +11,28 @@ flowchart LR
     FETCHFF["fetched_r FFs\nraw_instruction[31:0]\ncanonical_instruction[31:0]\nlength_bytes (2 or 4)"]
 
     DEC["DecodedInstruction::decode\nsrc/decode.spade\nInstructionKind, Alu/BitManip/Mul/Div/\nMem/Atomic/Cbo/SystemOp, 64b imm"]
-    RF["regfile XLEN=64 (src/regfile.spade)\n32x64 FFs, x0=0, sync wr\nparallel reads: rs1[19:15], rs2[24:20]\nasync dbg_addr -> dbg_value"]
+    RF["regfile_sync XLEN=64 (src/regfile.spade)\n2x 32x64 SDP M10K RAMs + 32b written_mask FF\nsync 1-cycle read aligned with FetchResponse->Execute\nasync dbg_regs shadow (pruned on FPGA)"]
 
     OPMUX["Operand & Branch Prep (Execute)\nzero_alu_a (LUI/Zimop)\nAluASource (PC/RS1), AluBSource (IMM/RS2)\nbranch_taken directly on rs1_raw, rs2"]
     PREP["prepared: PreparedExec FFs\na[63:0], b[63:0], write_data[63:0], rd[4:0]\nops, flags, csr_address, branch_taken"]
 
     MEM --> DECOMP
     DECOMP --> FETCHFF
+    DECOMP -->|"rf_rs1_addr, rf_rs2_addr (FetchResponse->Execute)"| RF
     FETCHFF -->|"canonical_instruction[31:0]"| DEC
-    FETCHFF -->|"raw_rs1_idx, raw_rs2_idx (parallel)"| RF
     DEC --> OPMUX
-    RF -->|"rs1_raw, rs2"| OPMUX
+    RF -->|"rs1_raw, rs2 (M10K outputs)"| OPMUX
     OPMUX --> PREP
 ```
 
 > [!NOTE]
-> **50 MHz timing separation:** `ingrid_spade_core` drives `regfile` read
-> indices (`raw_rs1_idx = canonical_instruction[19:15]`,
-> `raw_rs2_idx = canonical_instruction[24:20]`) directly from the registered
-> `fetched_r` flip-flops so the 32×64 register read runs **in parallel** with
-> `DecodedInstruction::decode`, and evaluates `branch_taken` directly on
-> `rs1_raw` / `rs2` before capturing `PreparedExec` on the `Execute` clock edge.
+> **> 60 MHz M10K timing separation:** `ingrid_spade_core` drives
+> `regfile_sync` read indices (`rf_rs1_addr`, `rf_rs2_addr`) from the
+> decompressed fetch word on the `FetchResponse` / `FetchHiResponse` → `Execute`
+> transition so the synchronous 1-cycle M10K reads complete right as `Execute`
+> begins, running **in parallel** with `DecodedInstruction::decode` with zero
+> extra cycles, zero 32:1 FF read muxes, and zero read-during-write hazards
+> (`writeback` is always `None` during fetch states).
 
 ---
 
@@ -189,20 +190,39 @@ All standard RISC-V immediates are sign-extended to 64 bits (`uint<64>`), except
 
 ## 4. Register File (`src/regfile.spade`)
 
-The generic entity `regfile<#uint XLEN>` is instantiated as `regfile::<64>` inside `ingrid_spade_core`:
+`ingrid_spade_core` instantiates the synchronous M10K-backed entity
+`regfile_sync::<64>` (while the FF-based asynchronous `regfile::<64>` remains
+for the standalone `ingrid_spade_regfile_dut` unit test):
 
 ```text
-Inputs:  clk, rst, rs1[4:0], rs2[4:0], dbg[4:0], wr: Option<(uint<5>, uint<64>)>
+Inputs:  clk, rst, rs1_addr[4:0], rs2_addr[4:0], dbg[4:0], wr: Option<(uint<5>, uint<64>)>
 Outputs: (rs1_data: uint<64>, rs2_data: uint<64>, dbg_data: uint<64>)
 ```
 
 ### Semantics
 
-- **Storage:** 32 × 64-bit flip-flop array (`regs: [uint<64>; 32]`), synchronously reset to all zeros (`[0; 32]`).
-- **Write port (synchronous):** on a rising clock edge when `wr == Some((rd, data))`, entry `i` updates to `data` if and only if `i == rd && rd != 0`. Because `regs[0]` resets to `0` and writes with `rd == 0` are ignored, `x0` is permanently `0`.
-- **Read ports (asynchronous / combinational):** `regs[rs1]`, `regs[rs2]`, and `regs[dbg]` return the current register values combinationally in the same cycle.
-- **No forwarding needed:** because `ingrid_spade_core` executes one instruction at a time and writes back only on the commit edge transitioning to `FetchRequest`, the subsequent instruction always reads already-committed register values in its `Execute` state.
-- **Debug port:** `dbg` is wired directly to the top-level `dbg_addr` input and returns `dbg_value` combinationally every cycle, allowing Cocotb benches and probe wrappers to inspect all 32 architectural registers without disturbing core state.
+- **Storage (4 M10Ks, 33 FFs on Cyclone V):** two mirrored portable
+  `std::mem::simple_dual_port_ram::<uint<64>, 32>` banks (`rf1`, `rf2`, `4,096`
+  total block-memory bits, `0` MLABs) store `x1`–`x31`, paired with a 32-bit
+  `written_mask` FF (synchronously cleared to `0` on `rst`; bit `0` never sets)
+  and two 1-bit registered read-valid flags (`rs1_valid_r`, `rs2_valid_r`).
+- **Write port (synchronous):** on a rising clock edge when `wr == Some((rd, data))`
+  and `!rst && rd != 0`, both RAM banks write `data` at `rd` and set
+  `written_mask[rd]`. Because bit `0` never sets, `x0` always reads `0`, and a
+  1-cycle synchronous `rst` clears all 32 architectural registers logically
+  without needing a multi-cycle M10K scrub.
+- **Read ports (synchronous 1-cycle, zero extra core cycles):** `rf_rs1_addr`
+  and `rf_rs2_addr` are presented unconditionally (`Option::Some(addr)`) during
+  `FetchResponse` / `FetchHiResponse` so `rs1_data` and `rs2_data` emerge from
+  the M10K output registers at the start of `Execute` (masked to `0` whenever
+  `!rs*_valid_r`).
+- **No forwarding or mixed-port hazards:** because `ingrid_spade_core` executes
+  one instruction at a time and `writeback` is always `None` during fetch
+  states, reads and writes never collide on the same clock edge.
+- **Debug port:** `dbg` reads an asynchronous shadow array `dbg_regs` driving
+  `dbg_value` combinationally every cycle for Cocotb harnesses; because
+  `dbg_value` is unconnected in `DE10_NANO_SoC_GHRD`, Quartus synthesis prunes
+  `dbg_regs` completely (`0` ALMs, `0` FFs on FPGA).
 
 ### Standalone Verification Tops
 
