@@ -134,7 +134,7 @@ def run_reference_bytes(
     text: bytes,
     first_dump_pc: int,
     *,
-    cpu: str = "rv64,c=true,zba=true,zbb=true,zbs=true,a=true",
+    cpu: str = "rv64,c=true,zba=true,zbb=true,zbs=true,a=true,zicond=true,zicboz=true,cboz_blocksize=32",
 ) -> list[int]:
     """Execute raw instruction bytes (16/32-bit mixed) under QEMU and return x0..x31."""
     usable, reason = qemu_available()

@@ -238,6 +238,7 @@ CBO_OP = {
     "Inval": 1,
     "Clean": 2,
     "Flush": 3,
+    "Zero": 4,
 }
 
 BITMANIP_OP = {
@@ -268,7 +269,7 @@ ATOMIC_OP = {
 ALU_OP = {
     "ADD": 0, "SUB": 1, "SLL": 2, "SLT": 3, "SLTU": 4, "XOR": 5, "SRL": 6,
     "SRA": 7, "OR": 8, "AND": 9, "ADDW": 10, "SUBW": 11, "SLLW": 12,
-    "SRLW": 13, "SRAW": 14,
+    "SRLW": 13, "SRAW": 14, "CZERO_EQZ": 15, "CZERO_NEZ": 16,
 }
 
 MUL_OP = {
@@ -1022,11 +1023,11 @@ def csr_mie_warl(value: int) -> int:
 
 
 def csr_envcfg_warl(value: int) -> int:
-    """Zicbom menvcfg/senvcfg WARL: CBIE[5:4] in {00,01,11} (10->00), CBCFE[6] RW, rest 0."""
+    """Zicbom + Zicboz menvcfg/senvcfg WARL: CBIE[5:4] in {00,01,11} (10->00), CBCFE[6] RW, CBZE[7] RW, rest 0."""
     cbie = value & 0x30
     if cbie == 0x20:
         cbie = 0
-    return cbie | (value & 0x40)
+    return cbie | (value & 0xC0)
 
 
 def csr_mip_read(

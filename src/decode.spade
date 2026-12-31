@@ -133,11 +133,11 @@ impl RawInstruction {
 
 impl DecodedInstruction {
     // Decode a canonical 32-bit RV64IMACSU + Zicsr + Zicntr + Zihpm(0-mapped) +
-    // Zifencei + Zba + Zbb + Zbs + Zicbom + Zicbop + Zihintntl + Zihintpause +
-    // Zimop instruction into control information (compressed 16-bit RV64C
-    // Zca + Zcb + Zcmop / Zihintntl c.ntl.* instructions are expanded upstream
-    // in src/decompress.spade). CSR storage, privilege checks, and traps live
-    // in src/csr.spade and src/main.spade.
+    // Zifencei + Zba + Zbb + Zbs + Zicbom + Zicbop + Zicboz + Zicond +
+    // Zihintntl + Zihintpause + Zimop instruction into control information
+    // (compressed 16-bit RV64C Zca + Zcb + Zcmop / Zihintntl c.ntl.*
+    // instructions are expanded upstream in src/decompress.spade). CSR storage,
+    // privilege checks, and traps live in src/csr.spade and src/main.spade.
     pub fn decode(raw: RawInstruction) -> DecodedInstruction {
         let opcode = raw.opcode();
         let funct3 = raw.funct3();
@@ -302,13 +302,15 @@ impl DecodedInstruction {
             AtomicOp::None
         };
 
-        // Zicbom (v1.0): MISC-MEM (0001111), funct3=010, rd=0, imm12 in {0,1,2}.
-        // cbo.zero (imm12=0x004, Zicboz), any other imm12, and rd!=0 stay Illegal.
+        // Zicbom + Zicboz (v1.0): MISC-MEM (0001111), funct3=010, rd=0,
+        // imm12 in {0 (inval), 1 (clean), 2 (flush), 4 (zero)}.
+        // Any other imm12 and rd!=0 stay Illegal.
         let cbo_op = if opcode == 0b0001111 && funct3 == 0b010 && raw.rd_addr() == 0u5 {
             match imm12_raw {
                 0x000 => CboOp::Inval,
                 0x001 => CboOp::Clean,
                 0x002 => CboOp::Flush,
+                0x004 => CboOp::Zero,
                 _ => CboOp::None,
             }
         } else {
@@ -359,6 +361,10 @@ impl DecodedInstruction {
                     (0b0100000, 0b101) => Some(AluOp::SRA),
                     (0b0000000, 0b110) => Some(AluOp::OR),
                     (0b0000000, 0b111) => Some(AluOp::AND),
+                    // Zicond (v1.0): czero.eqz (funct7=0000111, funct3=101)
+                    // and czero.nez (funct7=0000111, funct3=111).
+                    (0b0000111, 0b101) => Some(AluOp::CZERO_EQZ),
+                    (0b0000111, 0b111) => Some(AluOp::CZERO_NEZ),
                     _ => None,
                 };
                 if is_mul_op {
@@ -477,8 +483,9 @@ impl DecodedInstruction {
             // MISC-MEM: Zihintpause `PAUSE` (0x0100000F -> non-ordering ALU NOP
             // so spinlocks do not assert order_req), FENCE (other funct3=000),
             // Zifencei FENCE.I (funct3=001, imm12/rs1/rd ignored per v2.0), and
-            // Zicbom cbo.{inval,clean,flush} (funct3=010, rd=0, imm12 in {0..2}).
-            // cbo.zero (Zicboz), reserved CBO imm12, rd!=0 CBO, and funct3>=3 stay Illegal.
+            // Zicbom/Zicboz cbo.{inval,clean,flush,zero} (funct3=010, rd=0,
+            // imm12 in {0,1,2,4}). Reserved CBO imm12, rd!=0 CBO, and funct3>=3
+            // stay Illegal.
             0b0001111 => if raw == 0x0100000Fu32 {
                 (InstructionKind::Alu, AluOp::ADD, MemoryOp::None, BranchOp::None, SystemOp::None)
             } else if funct3 == 0b000 {

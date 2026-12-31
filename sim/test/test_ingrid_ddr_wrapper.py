@@ -36,11 +36,13 @@ from pathlib import Path
 import cocotb
 from cocotb.triggers import RisingEdge, Timer
 
+from sim.ref.reference import CSR_MCAUSE, CSR_MEPC, CSR_MTVAL, CSR_MTVEC
 from sim.test.spade_core_harness import (
     addi,
     cbo_clean,
     cbo_flush,
     cbo_inval,
+    cbo_zero,
     csrrs,
     csrrw,
     fence_i,
@@ -1103,3 +1105,174 @@ async def test_fence_i_self_modifying_code_bram_and_ddr_with_l1_inval_and_bank_d
     assert int(dut.dirty_bank_mask.value) == 0
     st = await bench.cache_ctrl.read64(CACHE_CTRL_REGS["STATUS"])
     assert (st & (ST_ERR_PROTOCOL | ST_ERR_UNMAPPED)) == 0
+
+
+@cocotb.test()
+async def test_zicboz_ddr3_l1_hit_miss_bram_and_mmio_faults(dut):
+    """End-to-end Zicboz cbo.zero on real wrapper + L1 cache: DDR hit, DDR miss (NWA), BRAM auto-drain, MMIO/unmapped faults."""
+    bench = BootSliceBench(dut, clk40_offset_ns=3)
+    # DDR addresses:
+    #   line_hit      @ +0x10000 (bank 0, set 0): warmed in L1 before cbo.zero (+19 unaligned)
+    #   line_neighbor @ +0x10020 (bank 0, set 1): adjacent line must stay intact
+    #   line_alias    @ +0x14000 (bank 4, set 0, different tag from line_miss @ +0x18000):
+    #                             warmed in L1; cbo.zero on line_miss MUST NOT evict line_alias!
+    #   line_miss     @ +0x18000 (bank 0, set 0, same set as line_alias!): uncached in L1
+    #   bram_blk      @ 0x4500   (BRAM, 32B aligned; dirty DDR bank triggers auto-drain!)
+    line_hit = DDR_CORE_BASE + 0x10000
+    line_neighbor = DDR_CORE_BASE + 0x10020
+    line_alias = DDR_CORE_BASE + 0x14000
+    line_miss = DDR_CORE_BASE + 0x18000
+    bram_blk = 0x4500
+    cache_ctrl_status = 0x20318
+    trap_handler_pc = PAYLOAD_BASE + 0x300
+    magic = 0x5A4F4243  # "CBOZ"
+
+    # Pre-seed DDR lines with non-zero 64-bit patterns.
+    for off in (0, 8, 16, 24):
+        bench.ddr.write_word(line_hit + off, 0xAAAA_0000_1111_0000 | off)
+        bench.ddr.write_word(line_neighbor + off, 0xBBBB_0000_2222_0000 | off)
+        bench.ddr.write_word(line_alias + off, 0xCCCC_0000_3333_0000 | off)
+        bench.ddr.write_word(line_miss + off, 0xDDDD_0000_4444_0000 | off)
+
+    insns: list[int] = []
+    # Install M-mode trap handler at PAYLOAD_BASE + 0x300 (logs cause into x22 packed bytes,
+    # count in x21, last mtval in x23, skips 4 bytes).
+    insns.extend(_li_u32(20, trap_handler_pc))
+    insns.append(csrrw(0, CSR_MTVEC, 20))
+    insns.append(addi(0, 0, 21))
+    insns.append(addi(0, 0, 22))
+    insns.append(addi(0, 0, 23))
+
+    # 1. Warm line_hit and line_neighbor into L1 cache, then cbo.zero(line_hit + 19).
+    insns.extend(_li_u32(5, line_hit))
+    insns.append(_ld(0, 5, 10))         # fill L1 for line_hit
+    insns.extend(_li_u32(6, line_neighbor))
+    insns.append(_ld(0, 6, 11))         # fill L1 for line_neighbor
+    insns.append(addi(19, 5, 7))
+    insns.append(cbo_zero(7))           # L1 HIT cbo.zero! Updates all 4 L1 lanes + writes through to DDR!
+    # Read back all 4 doublewords of line_hit (from L1 hit!) and line_neighbor[0].
+    insns.append(_ld(0, 5, 12))
+    insns.append(_ld(8, 5, 13))
+    insns.append(_ld(16, 5, 14))
+    insns.append(_ld(24, 5, 15))
+    insns.append(_ld(0, 6, 16))
+    # Sample CACHE_CTRL.STATUS (dirty_bank_mask bit 0 MUST be set!).
+    insns.extend(_li_u32(17, cache_ctrl_status))
+    insns.append(_ld(0, 17, 18))
+
+    # 2. Warm line_alias (set 0, bank 4) into L1, then cbo.zero(line_miss + 5) (set 0, L1 MISS).
+    #    Because L1 is no-write-allocate, line_alias MUST stay cached; then read line_miss[0,3]!
+    insns.extend(_li_u32(8, line_alias))
+    insns.append(_ld(0, 8, 19))         # fills L1 set 0 with line_alias
+    insns.extend(_li_u32(9, line_miss))
+    insns.append(addi(5, 9, 7))
+    insns.append(cbo_zero(7))           # L1 MISS cbo.zero! Zeroes DDR without evicting line_alias!
+    insns.append(_ld(0, 8, 24))         # MUST hit L1 (line_alias == 0xCCCC_0000_3333_0000)!
+    insns.append(_ld(0, 9, 25))         # refills line_miss[0] == 0
+    insns.append(_ld(24, 9, 26))        # line_miss[3] == 0
+
+    # 3. Seed BRAM block + guards, dirty DDR bank 4 via store to line_alias, then cbo.zero(bram_blk + 13).
+    #    First BRAM write triggers automatic DDR bank drain!
+    insns.extend(_li_u32(10, bram_blk))
+    insns.extend(_li_u32(11, 0x55AA_1234))
+    insns.append(_sd(-8, 11, 10))       # guard before
+    insns.append(_sd(0, 11, 10))
+    insns.append(_sd(8, 11, 10))
+    insns.append(_sd(16, 11, 10))
+    insns.append(_sd(24, 11, 10))
+    insns.append(_sd(32, 11, 10))       # guard after
+    # Dirty bank 4 explicitly, then cbo.zero(bram_blk + 13) -> auto-drains bank 4 & zeroes BRAM!
+    insns.append(_sd(0, 19, 8))         # write to line_alias (bank 4 dirty!)
+    insns.append(addi(13, 10, 7))
+    insns.append(cbo_zero(7))
+    insns.append(_ld(0, 17, 27))        # CACHE_CTRL.STATUS after BRAM cbo.zero (dirty_bank_mask MUST be 0!)
+
+    # 4. MMIO (UART, CLINT) and unmapped (0x8400_0005) cbo.zero MUST trap cause 7!
+    insns.extend(_li_u32(7, 0x0002_0104))  # UART MMIO
+    insns.append(cbo_zero(7))
+    insns.extend(_li_u32(7, 0x0002_0208))  # CLINT MMIO
+    insns.append(cbo_zero(7))
+    insns.extend(_li_u32(7, 0x8400_0005))  # unmapped past DDR window
+    insns.append(cbo_zero(7))
+
+    # 5. Publish summary to RESULT area and park.
+    insns.extend(_li_u32(5, RESULT["base"]))
+    # Combine line_hit[0..3] OR into x12
+    insns.append((0 << 25) | (13 << 20) | (12 << 15) | (6 << 12) | (12 << 7) | 0x33)
+    insns.append((0 << 25) | (14 << 20) | (12 << 15) | (6 << 12) | (12 << 7) | 0x33)
+    insns.append((0 << 25) | (15 << 20) | (12 << 15) | (6 << 12) | (12 << 7) | 0x33)
+    insns.append(_sd(0x08, 12, 5))      # OR of line_hit[0..3] (must be 0)
+    insns.append(_sd(0x10, 16, 5))      # line_neighbor[0] (must be 0xBBBB_0000_2222_0000)
+    insns.append(_sd(0x18, 18, 5))      # STATUS after line_hit cbo.zero (bank 0 dirty!)
+    insns.append(_sd(0x20, 24, 5))      # line_alias[0] (must be 0xCCCC_0000_3333_0000)
+    insns.append(_sd(0x28, 25, 5))      # line_miss[0] (must be 0)
+    insns.append(_sd(0x30, 26, 5))      # line_miss[3] (must be 0)
+    insns.append(_sd(0x38, 27, 5))      # STATUS after BRAM cbo.zero (dirty_bank_mask == 0!)
+    insns.extend(_li_u32(6, 0x4100))
+    insns.append(_sd(0x00, 21, 6))      # trap_count (3)
+    insns.append(_sd(0x08, 22, 6))      # packed causes (7 | 7<<8 | 7<<16)
+    insns.append(_sd(0x10, 23, 6))      # last mtval (0x8400_0005)
+    insns.extend(_li_u32(10, magic))
+    insns.append(_sd(0x00, 10, 5))
+    insns.append(wfi())
+    insns.append(jal(-4, 0))
+
+    assert len(insns) * 4 <= 0x300
+    while len(insns) * 4 < 0x300:
+        insns.append(addi(0, 0, 0))
+
+    # M-mode trap handler at +0x300: pack cause into x22, save mtval in x23, x21++, mepc+=4, mret.
+    insns.extend([
+        csrrs(28, CSR_MCAUSE, 0),
+        csrrs(23, CSR_MTVAL, 0),
+        i_type(3, 21, 0b001, 29, 0x13),        # slli x29, x21, 3
+        (0 << 25) | (29 << 20) | (28 << 15) | (1 << 12) | (28 << 7) | 0x33,  # sll x28, x28, x29
+        (0 << 25) | (28 << 20) | (22 << 15) | (6 << 12) | (22 << 7) | 0x33,  # or x22, x22, x28
+        addi(1, 21, 21),
+        csrrs(28, CSR_MEPC, 0),
+        addi(4, 28, 28),
+        csrrw(0, CSR_MEPC, 28),
+        mret(),
+    ])
+
+    blob = _pack(insns)
+    bench.load_images(payload_bytes=blob)
+    await bench.reset()
+    await bench.release_core()
+    await bench.submit(PAYLOAD_BASE, PAYLOAD_BASE, len(blob), seq=1)
+    assert (await bench.wait_result(1))["result"] == RESULT_ACCEPTED
+
+    for _ in range(30000):
+        if bench.responder.mem.read_word64(RESULT["base"]) == magic:
+            break
+        await RisingEdge(dut.clk40)
+    assert bench.responder.mem.read_word64(RESULT["base"]) == magic
+
+    # Verify DDR backing memory for line_hit, line_neighbor, and line_miss.
+    for off in (0, 8, 16, 24):
+        assert bench.ddr.read_word64(line_hit + off) == 0, f"DDR line_hit+{off} not zeroed!"
+        assert bench.ddr.read_word64(line_miss + off) == 0, f"DDR line_miss+{off} not zeroed!"
+        assert bench.ddr.read_word64(line_neighbor + off) == (0xBBBB_0000_2222_0000 | off)
+    # Verify core-observed L1 & status values.
+    assert bench.responder.mem.read_word64(RESULT["base"] + 0x08) == 0
+    assert bench.responder.mem.read_word64(RESULT["base"] + 0x10) == 0xBBBB_0000_2222_0000
+    st_after_hit = bench.responder.mem.read_word64(RESULT["base"] + 0x18)
+    assert (((st_after_hit >> 8) & 0xFF) & (1 << 0)) != 0, f"bank 0 not dirty after DDR cbo.zero: {st_after_hit:#x}"
+    assert bench.responder.mem.read_word64(RESULT["base"] + 0x20) == 0xCCCC_0000_3333_0000
+    assert bench.responder.mem.read_word64(RESULT["base"] + 0x28) == 0
+    assert bench.responder.mem.read_word64(RESULT["base"] + 0x30) == 0
+    st_after_bram = bench.responder.mem.read_word64(RESULT["base"] + 0x38)
+    assert ((st_after_bram >> 8) & 0xFF) == 0, f"BRAM cbo.zero did not auto-drain DDR banks: {st_after_bram:#x}"
+
+    # Verify BRAM block zeroed & guards intact.
+    assert bench.responder.mem.read_word64(bram_blk - 8) == 0x55AA_1234
+    for off in (0, 8, 16, 24):
+        assert bench.responder.mem.read_word64(bram_blk + off) == 0
+    assert bench.responder.mem.read_word64(bram_blk + 32) == 0x55AA_1234
+
+    # Verify MMIO + unmapped traps and zero cache_ctrl error flags!
+    assert bench.responder.mem.read_word64(0x4100) == 3
+    assert bench.responder.mem.read_word64(0x4108) == (7 | (7 << 8) | (7 << 16))
+    assert bench.responder.mem.read_word64(0x4110) == 0x8400_0005
+    st = await bench.cache_ctrl.read64(CACHE_CTRL_REGS["STATUS"])
+    assert (st & (ST_ERR_PROTOCOL | ST_ERR_UNMAPPED)) == 0, f"unexpected cache_ctrl errors: {st:#x}"

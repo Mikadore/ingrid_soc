@@ -209,7 +209,7 @@ DDR master (`AvalonMasterMM<256, 26>` → `hps_0.f2h_sdram0_data`).
 | **`cbo.inval (rs1)`** (`Zicbom` v1.0) | `MISC-MEM`, `funct3=010`, `rd=0`, `imm12=0x000` | M: always; S: `menvcfg.CBIE != 00`; U: `menvcfg.CBIE != 00 && senvcfg.CBIE != 00` | DDR (`CBIE=11`/M): targeted L1 inval only (zero DDR); DDR (`CBIE=01`): upgraded to `cbo.flush`; BRAM (`CBIE=11`/M): no-op; BRAM (`CBIE=01`): 5 low-bus + DDR drain | Targeted `inval_line_req` on DDR (tag-checked, zero DDR traffic) | **Yes** (`cbo_commit`) | Disallowed S/U → cause `2`; `>32b`/PMP/MMIO → cause `7` (`tval = rs1`) |
 | **`cbo.clean (rs1)`** (`Zicbom` v1.0) | `MISC-MEM`, `funct3=010`, `rd=0`, `imm12=0x001` | M: always; S: `menvcfg.CBCFE=1`; U: `menvcfg.CBCFE && senvcfg.CBCFE` | DDR: Platform DDR Drain; BRAM: 5 low-bus barrier reads + Platform DDR Drain | `cache.drain_req/ack` only (**keeps L1 line valid / hit**) | **Yes** (`cbo_commit`) | Same fault & unmasked `rs1` `tval` rules |
 | **`cbo.flush (rs1)`** (`Zicbom` v1.0) | `MISC-MEM`, `funct3=010`, `rd=0`, `imm12=0x002` | Same as `cbo.clean` (`CBCFE`) | DDR: Platform DDR Drain + targeted L1 line inval; BRAM: 5 low-bus barrier reads + Platform DDR Drain | `cache.drain_req/ack` + targeted `inval_line_req` on DDR | **Yes** (`cbo_commit`) | Same fault & unmasked `rs1` `tval` rules |
-| **`cbo.zero (rs1)`** (`Zicboz`, unimplemented) | `MISC-MEM`, `funct3=010`, `rd=0`, `imm12=0x004` | **Always Illegal** (`CBZE` hardwired `0`) | **None** | None | **Yes** (via `TrapEntry`) | Always traps Illegal Instruction (cause `2`) |
+| **`cbo.zero (rs1)`** (`Zicboz` v1.0) | `MISC-MEM`, `funct3=010`, `rd=0`, `imm12=0x004` | M: always; S: `menvcfg.CBZE=1`; U: `menvcfg.CBZE && senvcfg.CBZE` | Pre-bus Sv39 Store (`W+A+D`) + 8 × 4 B PMP `W` scan + `amo_allowed` RAM check, then 4 sequential 64-bit aligned `SD 0` (`byteenable = 0xFF`) writes to `[pa & ~31, (pa & ~31) + 32)` (BRAM auto-drains dirty DDR banks; DDR marks `dirty_bank_mask`) | Write-through on DDR: updates all 4 L1 lanes on hit, no-write-allocate on miss (preserves conflicting set tags) | **Yes** (`cbo_zero_commit`) | Disallowed S/U → cause `2`; Sv39 R-only/`D=0`/U-violation/non-canonical → cause `15`; `>32b`/PMP-W/MMIO → cause `7` (`tval = exact unmasked rs1`, zero bytes modified) |
 | **`Zihintntl`** (`ntl.*`, `c.ntl.*`) | `ADD x0, x0, x2..x5` / `C.ADD x0, x2..x5` | M, S, U (always legal) | **None** (pure ALU NOP, zero bus traffic) | None | No | Non-faulting |
 | **`Zicbop`** (`prefetch.{i,r,w}`) | `ORI x0, rs1, (off[11:5] << 5) \| {0,1,3}` | M, S, U (always legal) | **None** (pure ALU NOP, zero bus traffic) | None | No | Never faults even on `>32b`, unmapped, MMIO, or PMP-denied `rs1` |
 | **`LR.W` / `LR.D`** (`Zalrsc`) | `AMO` (`0x2F`), `funct5=00010`, `rs2=0` | M, S, U (RAM-only `amo_allowed`) | `AtomicOrderBefore` (`order_req`) → 64-bit Avalon read → `AtomicOrderAfter` (`order_req`) | Normal L1 read (DDR) / uncached read (BRAM) | **Sets** `(res_valid=1, res_addr, res_is_d)` on commit | Pre-bus access/PMP/`!amo_allowed` (5) > misalign (4) |
@@ -226,8 +226,8 @@ DDR master (`AvalonMasterMM<256, 26>` → `hps_0.f2h_sdram0_data`).
    - any `SC` commit (both `sc_success_commit` and `sc_fail_commit`),
    - any retired core store (`SB`/`SH`/`SW`/`SD` via `store_commit`) or `AMO`
      (`amo_commit`),
-   - any retired `Zicbom` instruction (`cbo_commit`) or `FENCE.I`
-     (`fence_i_commit`),
+   - any retired `Zicbom` or `Zicboz` instruction (`cbo_commit` /
+     `cbo_zero_commit`) or `FENCE.I` (`fence_i_commit`),
    - any trap or interrupt entry (`trap_commit` in `TrapEntry`), `MRET`
      (`mret_valid`), `SRET` (`sret_valid`), or synchronous `rst`.
 2. **Failed `SC` Registered Commit Path (`sc_failed_r`, commit `1065b31`):**

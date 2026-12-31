@@ -43,8 +43,10 @@ class TestIngridDtsAndDtb:
         assert 'compatible = "riscv";' in dts
         assert (
             'riscv,isa = "rv64imac_zifencei_zicsr_zicntr_zihpm_zba_zbb_zbs_'
-            'zcb_zicbom_zicbop_zihintntl_zihintpause_zimop_zcmop";'
+            'zcb_zicbom_zicbop_zicboz_zicond_zihintntl_zihintpause_zimop_zcmop";'
         ) in dts
+        assert "riscv,cbom-block-size = <32>;" in dts
+        assert "riscv,cboz-block-size = <32>;" in dts
         assert 'mmu-type = "riscv,sv39";' in dts
         assert 'compatible = "riscv,cpu-intc";' in dts
 

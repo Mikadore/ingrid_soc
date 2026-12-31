@@ -495,7 +495,7 @@ over the existing 64-bit Avalon-MM master, with **zero changes to
   `AtomicOrderAfter`, and commits `rd = 1`, `pc + length_bytes`, `minstret`,
   and reservation clear on `order_ack` (0 extra cycles). The reservation clears
   on **every** `SC` (success or fail), every retired core store (`SB`/`SH`/
-  `SW`/`SD`/`AMO`), every retired `Zicbom` instruction (`cbo.*`), `FENCE.I`,
+  `SW`/`SD`/`AMO`), every retired `Zicbom` / `Zicboz` instruction (`cbo.*`), `FENCE.I`,
   every trap or interrupt entry (`TrapEntry`), `MRET`/`SRET`, and reset.
 - **Non-interruptible read-modify-write (`Zaamo`):** every `AMO*.{W,D}`
   executes as one architectural instruction (`read -> compute -> write`) with
@@ -508,8 +508,8 @@ over the existing 64-bit Avalon-MM master, with **zero changes to
 
 ### RAM-Only (`amo_allowed`) Restriction vs. Peripheral MMIO
 
-Atomic instructions and `Zicbom` cache-block management instructions
-(`cbo.{inval,clean,flush}`) are permitted **only on RAM regions** (32 KiB
+Atomic instructions and `Zicbom`/`Zicboz` cache-block management/zero instructions
+(`cbo.{inval,clean,flush,zero}`) are permitted **only on RAM regions** (32 KiB
 shared BRAM `0x0000_0000..0x0000_7FFF` and 64 MiB DDR3
 `0x8000_0000..0x83FF_FFFF`). `ingrid_spade_core_wrapper` drives a 1-bit
 combinational `amo_allowed` input (`is_bram || is_ddr`) purely from the core's
@@ -522,39 +522,48 @@ Fault (cause 5)** for `LR` and **Store/AMO Access Fault (cause 7)** for `SC`,
 
 ---
 
-## 8. RISC-V `Zicbom` (v1.0) Cache-Block Management
+## 8. RISC-V `Zicbom` & `Zicboz` (v1.0) Cache-Block Management and Zeroing
 
 `ingrid_spade_core` + `ingrid_spade_core_wrapper` + `ingrid_cache_l1_v0`
-implement the ratified **RISC-V `Zicbom` v1.0** extension with a fixed
-**32-byte cache-block size** matching `ingrid_cache_l1_v0` and `f2h_sdram0`
-(`Zicboz` / `cbo.zero` is **not** implemented and traps Illegal Instruction
-cause 2).
+implement both ratified **RISC-V `Zicbom` v1.0** (`cbo.{inval,clean,flush}`)
+and **RISC-V `Zicboz` v1.0** (`cbo.zero`) extensions with a fixed **32-byte
+cache-block size** matching `ingrid_cache_l1_v0` and `f2h_sdram0` (advertised
+in `ingrid.dts` via `riscv,cbom-block-size = <32>` and
+`riscv,cboz-block-size = <32>`).
 
 | Instruction | Encoding (`MISC-MEM` `0x0F`, `funct3=010`, `rd=0`) | DDR3 (`0x8000_0000..0x83FF_FFFF`) | Uncached BRAM (`0x0..0x7FFF`) | MMIO / Unmapped |
 |---|---|---|---|---|
 | `cbo.inval (rs1)` | `imm12 = 0x000` | Targeted single-line L1 invalidate (zero DDR traffic); upgrades to `cbo.flush` in S/U when effective `CBIE = 01` | L1 no-op (or ordering barrier when upgraded to flush via `CBIE = 01`) | Store/AMO Access Fault (cause 7, pre-bus, unmasked `tval = rs1`) |
-| `cbo.clean (rs1)` | `imm12 = 0x001` | Platform DDR dirty-bank drain barrier; **keeps line valid in L1** (synchronous write-through has zero dirty lines) | 5 low-bus ordering readbacks + Platform DDR dirty-bank drain | Store/AMO Access Fault (cause 7, pre-bus, unmasked `tval = rs1`) |
-| `cbo.flush (rs1)` | `imm12 = 0x002` | Platform DDR dirty-bank drain barrier + targeted single-line L1 invalidate | 5 low-bus ordering readbacks + Platform DDR dirty-bank drain | Store/AMO Access Fault (cause 7, pre-bus, unmasked `tval = rs1`) |
+| `cbo.clean (rs1)` | `imm12 = 0x001` | Platform DDR dirty-bank drain barrier; **keeps line valid in L1** (synchronous write-through has zero dirty lines) | 6 low-bus ordering readbacks + Platform DDR dirty-bank drain | Store/AMO Access Fault (cause 7, pre-bus, unmasked `tval = rs1`) |
+| `cbo.flush (rs1)` | `imm12 = 0x002` | Platform DDR dirty-bank drain barrier + targeted single-line L1 invalidate | 6 low-bus ordering readbacks + Platform DDR dirty-bank drain | Store/AMO Access Fault (cause 7, pre-bus, unmasked `tval = rs1`) |
+| `cbo.zero (rs1)` | `imm12 = 0x004` | Core issues 4 sequential 64-bit aligned `SD 0` (`byteenable = 0xFF`) writes across `[pa & ~31, (pa & ~31) + 32)`: updates all 4 L1 lanes on hit, no-write-allocate on miss (preserves conflicting set tags), writes through to DDR3 and marks `dirty_bank_mask` | Auto-drains dirty DDR banks first if any, then writes 4 × 64-bit aligned zeros directly into BRAM | Store/AMO Access Fault (cause 7, pre-bus, unmasked `tval = rs1`, zero bytes modified) |
 
 - **Environment CSR gating (`menvcfg` `0x30A`, `senvcfg` `0x10A`):** Reset `0`.
   `CBIE[5:4]` is 2-bit WARL (`00` illegal in lower priv, `01` execute
   `cbo.inval` as flush, `11` execute as inval; reserved `10` normalizes to
   `00`); `CBCFE[6]` enables `cbo.clean`/`cbo.flush` in lower priv; `CBZE[7]`
-  and all other bits are hardwired `0`. M-mode is always permitted; S-mode is
-  gated by `menvcfg`; U-mode is gated by both `menvcfg` and `senvcfg` (`01`
-  overrides `11` to flush). Disallowed executions trap Illegal Instruction
-  (cause 2).
-- **Address, PMP & reservation semantics:** `rs1` has no alignment restriction
-  (any `rs1[4:0]` operates on `rs1 & ~31`). `CboCheck` validates 32-bit range
-  (`rs1[63:32] == 0`), shared 30-bit PMP `R || W` permission across all
-  8 × 4-byte PMP granules covering `[rs1 & ~31, (rs1 & ~31) + 32)`, and
-  `amo_allowed`; any failure traps Store/AMO Access Fault (cause 7) with exact
-  unmasked `rs1` in `mtval`/`stval`. Every retiring `cbo.*` clears any
-  core-local `Zalrsc` (`LR`/`SC`) reservation and increments `minstret` once.
+  enables `cbo.zero` in lower priv; all other bits are hardwired `0`. M-mode is
+  always permitted; S-mode is gated by `menvcfg`; U-mode is gated by both
+  `menvcfg` and `senvcfg` (`01` overrides `11` to flush; `CBCFE` and `CBZE`
+  require both `menvcfg` and `senvcfg` bits set). Disallowed executions trap
+  Illegal Instruction (cause 2).
+- **Address, Sv39, PMP & reservation semantics:** `rs1` has no alignment
+  restriction (any `rs1[4:0]` operates on `rs1 & ~31`). Under Sv39, `cbo.zero`
+  translates as `MmuAccess::Store` (requiring `W=1`, `A=1`, `D=1`, and U/S +
+  `SUM` permission; failures trap Store/AMO Page Fault cause 15 with exact
+  unmasked `rs1` in `mtval`/`stval` and zero writes). `CboCheck` validates
+  32-bit range, shared 30-bit PMP permission across all 8 × 4-byte PMP granules
+  covering `[pa & ~31, (pa & ~31) + 32)` (`R || W` for `Zicbom`; `W` for
+  `Zicboz`), and `amo_allowed`; any failure traps Store/AMO Access Fault
+  (cause 7) with exact unmasked `rs1` in `mtval`/`stval` and zero writes.
+  Every retiring `cbo.*` clears any core-local `Zalrsc` (`LR`/`SC`)
+  reservation, is non-interruptible mid-block, and increments `minstret` once.
 - **Verification:** Covered by `sim/test/test_spade_decode.py`,
   `sim/test/test_spade_csr.py`, `sim/test/test_spade_cache_l1_v0.py` (`12/12`),
-  `sim/test/test_ingrid_spade_zicbom.py` (`5/5`), and end-to-end wrapper + L1 +
-  DDR3 coherence in `sim/test/test_ingrid_ddr_wrapper.py` (`7/7`).
+  `sim/test/test_ingrid_spade_zicbom.py` (`5/5`),
+  `sim/test/test_ingrid_spade_zicboz.py` (`6/6`, including Sv39, PMP, CBZE,
+  Zalrsc/IRQ, and QEMU differential), and end-to-end wrapper + L1 + DDR3
+  coherence in `sim/test/test_ingrid_ddr_wrapper.py`.
 
 ### HPS / DMA Ownership Boundary & Future Multi-Hart Note
 

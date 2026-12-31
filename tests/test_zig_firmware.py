@@ -130,10 +130,14 @@ class TestIngridIsaWhitelist:
             (0x0000000F, "fence"),
             (0x0000100F, "fence.i"),
             (0xFFF1908F, "fence.i"),
-            # Zicbom v1.0 (`cbo.inval`, `cbo.clean`, `cbo.flush`, rd=0).
+            # Zicbom + Zicboz v1.0 (`cbo.inval`, `cbo.clean`, `cbo.flush`, `cbo.zero`, rd=0).
             (0x0005200F, "cbo.inval"),
             (0x0015200F, "cbo.clean"),
             (0x0025200F, "cbo.flush"),
+            (0x0045200F, "cbo.zero"),
+            # Zicond v1.0 (`czero.eqz`, `czero.nez`).
+            (0x0EC5D533, "czero.eqz"),
+            (0x0EC5F533, "czero.nez"),
             (0x30001573, "csrrw"),
             (0x30002573, "csrrs"),
             # S-mode CSRs (`sstatus=0x100`, `stvec=0x105`, `senvcfg=0x10A`, `satp=0x180`).
@@ -189,14 +193,20 @@ class TestIngridIsaWhitelist:
             0x0000002F,
             # F/D floating-point opcode.
             0x00000053,
-            # Reserved MISC-MEM funct3=3 (only FENCE=0, FENCE.I=1, and Zicbom CBO=2 are supported).
+            # Reserved MISC-MEM funct3=3 (only FENCE=0, FENCE.I=1, and Zicbom/Zicboz CBO=2 are supported).
             0x0000300F,
-            # Zicboz (`cbo.zero`, imm12=0x004), reserved CBO imm12, and rd!=0 CBO are rejected.
-            0x0045200F,
+            # Reserved CBO imm12 and rd!=0 CBO (including cbo.zero rd!=0) are rejected.
             0x0035200F,
+            0x0055200F,
             0x0005208F,
             0x0015208F,
             0x0025208F,
+            0x0045208F,
+            # Zicond reserved funct3 under OP funct7=0x07 and OP-32 funct7=0x07 are rejected.
+            0x0EC58533,
+            0x0EC5E533,
+            0x0EC5D53B,
+            0x0EC5F53B,
             # SFENCE.VMA requires rd=0; rd!=0 and SINVAL.VMA stay rejected.
             0x120000F3,
             0x16000073,
@@ -855,7 +865,10 @@ class TestStandaloneZigKernel:
         assert decode_instruction(0x0000200F, allow_m=True) == "cbo.inval"
         assert decode_instruction(0x0010200F, allow_m=True) == "cbo.clean"
         assert decode_instruction(0x0020200F, allow_m=True) == "cbo.flush"
-        for word in (0x00000001, 0x0000002F, 0x00000053, 0x0040200F, 0x0000300F):
+        assert decode_instruction(0x0040200F, allow_m=True) == "cbo.zero"
+        assert decode_instruction(0x0EC5D533, allow_m=True) == "czero.eqz"
+        assert decode_instruction(0x0EC5F533, allow_m=True) == "czero.nez"
+        for word in (0x00000001, 0x0000002F, 0x00000053, 0x0030200F, 0x0040208F, 0x0000300F):
             with pytest.raises(UnsupportedInstruction):
                 decode_instruction(word, allow_m=True)
 
@@ -1001,6 +1014,9 @@ class TestStandaloneZigKernel:
                     0x0005200F,  # cbo.inval (a0)
                     0x0015200F,  # cbo.clean (a0)
                     0x0025200F,  # cbo.flush (a0)
+                    0x0045200F,  # cbo.zero (a0)
+                    0x0EC5D533,  # czero.eqz a0, a1, a2
+                    0x0EC5F533,  # czero.nez a0, a1, a2
                 ),
                 extra_symbols=kernel_syms,
             )
@@ -1429,3 +1445,51 @@ class TestStep2IsaExtensionsAudit:
         assert "prefetch.r=1" in report
         assert "pause=1" in report
         assert "Zihintntl + Zicbop + Zihintpause" in report
+
+
+class TestZicbozZicondAuditAndDisassembly:
+    def test_zicboz_and_zicond_mapping_symbols_audit_and_disassembly(
+        self, tmp_path: Path
+    ) -> None:
+        from sw.tools.elf_views import _format_instruction
+
+        platform = {
+            "bram": {"base": 0x0, "size": 0x8000},
+            "ram": {"base": 0x0, "size": 0x8000},
+            "boot": {"base": 0x0, "size": 0x4000},
+            "boot_stack_top": 0x4000,
+            "payload": {"base": 0x8000_0000, "size": 0x0400_0000},
+            "result": {"base": 0x4040, "magic": 0x494E475249444F4B},
+        }
+        kernel_syms = (
+            ("_kernel_stack_bottom", 0x83FF_E000, 0xFFF1),
+            ("_kernel_stack_top", 0x8400_0000, 0xFFF1),
+            ("_kernel_end", 0x8400_0000, 0xFFF1),
+            (
+                "$xrv64i2p1_m2p0_a2p1_c2p0_zicsr2p0_zicntr2p0_zicbom1p0_zicboz1p0_zicond1p0_zbb1p0_zca1p0",
+                0x8000_0000,
+                1,
+            ),
+        )
+        words = (
+            0x0045200F,  # cbo.zero 0(a0)
+            0x0EC5D533,  # czero.eqz a0, a1, a2
+            0x0EC5F533,  # czero.nez a0, a1, a2
+            0x10A52573,  # csrrs a0, senvcfg, a0
+            0x0000006F,  # jal zero, 0
+        )
+        elf = tmp_path / "zicboz_zicond.elf"
+        elf.write_bytes(
+            _build_synthetic_ddr_payload_elf(insns=words, extra_symbols=kernel_syms)
+        )
+        report = audit_elf(elf, platform, kind="kernel", isa="rv64imac_zba_zbb_zbs")
+        assert "ISA audit: PASS" in report
+        assert "cbo.zero=1" in report
+        assert "czero.eqz=1" in report
+        assert "czero.nez=1" in report
+        assert "Zicboz + Zicond" in report
+        assert _format_instruction(0x0045200F, 0) == "cbo.zero\t0(a0)"
+        assert _format_instruction(0x0EC5D533, 0) == "czero.eqz\ta0, a1, a2"
+        assert _format_instruction(0x0EC5F533, 0) == "czero.nez\ta0, a1, a2"
+        assert _format_instruction(0x30A51073, 0) == "csrrw\tzero, menvcfg, a0"
+        assert _format_instruction(0x10A52573, 0) == "csrrs\ta0, senvcfg, a0"

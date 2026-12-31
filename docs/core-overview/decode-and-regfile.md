@@ -37,13 +37,14 @@ flowchart LR
 
 ## 1. Supported ISA Matrix (`src/decompress.spade`, `src/decode.spade`)
 
-The core implements **RV64IMACSU + `Zicsr` + `Zicntr` + `Zihpm` (0-mapped) + `Zifencei` + `Zba` + `Zbb` + `Zbs` + `Zcb` + `Zicbom` + `Zicbop` + `Zihintntl` + `Zihintpause` + `Zimop` + `Zcmop`** (`FENCE`, `FENCE.I`, `ECALL`, `EBREAK`, `MRET`, `SRET`, `WFI`; `misa = 0x8000_0000_0014_1105`). Every encoding not listed below decodes to `InstructionKind::Illegal` and raises an illegal-instruction trap (cause 2, `tval = zext(raw16)` for compressed illegals or `zext(raw32)` for 32-bit illegals).
+The core implements **RV64IMACSU + `Zicsr` + `Zicntr` + `Zihpm` (0-mapped) + `Zifencei` + `Zba` + `Zbb` + `Zbs` + `Zcb` + `Zicbom` + `Zicbop` + `Zicboz` + `Zicond` + `Zihintntl` + `Zihintpause` + `Zimop` + `Zcmop`** (`FENCE`, `FENCE.I`, `ECALL`, `EBREAK`, `MRET`, `SRET`, `WFI`, `SFENCE.VMA`; `misa = 0x8000_0000_0014_1105`). Every encoding not listed below decodes to `InstructionKind::Illegal` and raises an illegal-instruction trap (cause 2, `tval = zext(raw16)` for compressed illegals or `zext(raw32)` for 32-bit illegals).
 
 ### Base Integer RV64I
 
 | Opcode (`[6:0]`) | Format | `funct3` | `funct7` / `funct6` | Mnemonics | `InstructionKind` | Operation Enum |
 |---|---|---|---|---|---|---|
 | `0b0110011` (`OP`) | R | `000`–`111` | `0000000`, `0100000` (`SUB`, `SRA`) | `ADD`, `SUB`, `SLL`, `SLT`, `SLTU`, `XOR`, `SRL`, `SRA`, `OR`, `AND` | `Alu` | `AluOp::*` |
+| `0b0110011` (`OP`) | R | `101`, `111` | `0000111` | `CZERO.EQZ`, `CZERO.NEZ` (`Zicond` v1.0) | `Alu` | `AluOp::CZERO_EQZ`, `AluOp::CZERO_NEZ` |
 | `0b0111011` (`OP-32`) | R | `000`, `001`, `101` | `0000000`, `0100000` (`SUBW`, `SRAW`) | `ADDW`, `SUBW`, `SLLW`, `SRLW`, `SRAW` | `Alu` | `AluOp::*W` |
 | `0b0010011` (`OP-IMM`) | I | `000`, `010`, `011`, `100`, `110`, `111` | any | `ADDI`, `SLTI`, `SLTIU`, `XORI`, `ORI`, `ANDI` | `Alu` | `AluOp::*` |
 | `0b0010011` (`OP-IMM`) | I (6-bit shamt) | `001`, `101` | `funct6 = 000000` (`SLLI`, `SRLI`), `010000` (`SRAI`) | `SLLI`, `SRLI`, `SRAI` | `Alu` | `AluOp::SLL`/`SRL`/`SRA` |
@@ -59,7 +60,7 @@ The core implements **RV64IMACSU + `Zicsr` + `Zicntr` + `Zihpm` (0-mapped) + `Zi
 | `0b0001111` (`MISC-MEM`) | I | `000` | exact `0x0100000F` | `PAUSE` (`Zihintpause`) | `Alu` | Non-ordering ALU NOP (`0 + 0 -> x0`, no `order_req`) |
 | `0b0001111` (`MISC-MEM`) | I | `000` | other `fm`/`pred`/`succ`/`rs1`/`rd` | `FENCE` | `Fence` | Waits for the platform ordering barrier (`order_req`) |
 | `0b0001111` (`MISC-MEM`) | I | `001` | — | `FENCE.I` (`Zifencei` v2.0) | `FenceI` | Waits for platform barrier + 1-cycle L1 `inval_all`, clears `Zalrsc` reservation (`imm12`/`rs1`/`rd` ignored; legal in M/S/U) |
-| `0b0001111` (`MISC-MEM`) | I (`rd = 0`) | `010` | `imm[11:0] = 0x000 / 0x001 / 0x002` | `CBO.INVAL`, `CBO.CLEAN`, `CBO.FLUSH` | `Cbo` | `CboOp::{Inval, Clean, Flush}` (Zicbom v1.0; 32 B block `rs1 & ~31`) |
+| `0b0001111` (`MISC-MEM`) | I (`rd = 0`) | `010` | `imm[11:0] = 0x000 / 0x001 / 0x002 / 0x004` | `CBO.INVAL`, `CBO.CLEAN`, `CBO.FLUSH`, `CBO.ZERO` | `Cbo` | `CboOp::{Inval, Clean, Flush, Zero}` (`Zicbom` + `Zicboz` v1.0; 32 B block `rs1 & ~31`) |
 
 ### RV64M Multiply and Divide
 
@@ -150,7 +151,8 @@ Evaluated combinationally in `Compute` (`InstructionKind::BitManip`) on register
 An instruction decodes to `InstructionKind::Illegal` whenever:
 
 - **Unsupported extensions:** any floating-point (`F`/`D`, including `C.FLD*`/`C.FSD*`), vector (`V`), `Zabha`, `Zacas`, `Zbc` (`CLMUL*`), or custom opcode is encountered.
-- **`MISC-MEM` with unsupported `funct3` or CBO fields:** `funct3 >= 011`, `CBO.ZERO` (`Zicboz`, `funct3 = 010`, `imm[11:0] = 0x004`), reserved `funct3 = 010` `imm[11:0]` values, and any `CBO.*` with `rd != 0` decode as `Illegal`.
+- **`MISC-MEM` with unsupported `funct3` or CBO fields:** `funct3 >= 011`, reserved `funct3 = 010` `imm[11:0]` values outside `{0x000, 0x001, 0x002, 0x004}`, and any `CBO.*` (including `CBO.ZERO`) with `rd != 0` decode as `Illegal`.
+- **Reserved `Zicond` neighbors:** `OP` (`0b0110011`) with `funct7 = 0000111` and `funct3` not in `{101, 111}`, and any `OP-32` (`0b0111011`) with `funct7 = 0000111`, decode as `Illegal`.
 - **`JALR` with `funct3 != 000`** or **`BRANCH` with `funct3 = 010`/`011`** or **`LOAD` with `funct3 = 111`** or **`STORE` with `funct3 >= 100`**.
 - **Reserved `OP-32` M encodings:** `opcode = 0b0111011`, `funct7 = 0000001`, and `funct3` in `{001, 010, 011}` are explicitly rejected.
 - **Invalid shift / bitmanip / AMO encodings:** `ZEXT.H` with `rs2 != 0`, RV32 `REV8`/`ZEXT.H`, non-matching `Zba`/`Zbs` `funct7`/`funct6`/`funct3` neighbors, `LR` with `rs2 != 0`, AMO with `funct3` not in `{010, 011}`, or invalid shift `funct6`/`funct7`.

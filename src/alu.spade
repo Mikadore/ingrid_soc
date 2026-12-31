@@ -44,6 +44,8 @@ pub entity ingrid_alu(
             let shifted: uint<32> = trunc(wide >> zext(shamt_w));
             sext_w(shifted)
         },
+        AluOp::CZERO_EQZ => if b == 0u64 { 0u64 } else { a },
+        AluOp::CZERO_NEZ => if b != 0u64 { 0u64 } else { a },
     };
 
     let a_eq_b = a == b;

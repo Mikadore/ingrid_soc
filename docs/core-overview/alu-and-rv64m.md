@@ -1,10 +1,10 @@
-# ALU, Bit-Manipulation (`Zba`/`Zbb`/`Zbs`), and RV64M Multiply/Divide Units
+# ALU (`RV64I` + `Zicond`), Bit-Manipulation (`Zba`/`Zbb`/`Zbs`), and RV64M Multiply/Divide Units
 
 **Sources:** `src/alu.spade`, `src/bitmanip.spade`, `src/multiplier.spade`, `src/divider.spade`, `src/main.spade`, `src/common.spade`
 
 Integer execution in `ingrid_spade_core` fans out from the registered
 `PreparedExec` operands (`prepared.a`, `prepared.b`, and decoded op selectors)
-into two 0-cycle combinational units evaluated in `Compute` — the **RV64I ALU**
+into two 0-cycle combinational units evaluated in `Compute` — the **RV64I + `Zicond` ALU**
 (`ingrid_alu`) and the 40-op **RV64 `Zba`/`Zbb`/`Zbs` bit-manipulation unit**
 (`ingrid_bitmanip`) — plus two dedicated **RV64M** sequential units
 (`ingrid_multiplier` and `ingrid_divider`) sharing a uniform request/response
@@ -64,6 +64,8 @@ left shifter with `ROL`, and `BEXT`/`BEXTI` share the 64-bit right shifter with
 | `ADDW`, `SUBW` | 32-bit (`OP-32`) | `sext_w(trunc(a[31:0] ± b[31:0]))` | 32-bit wrapping arithmetic, sign-extended to 64 bits |
 | `SLLW`, `SRLW` | 32-bit (`OP-32`) | `sext_w(a[31:0] << / >> shamt_w)` | `shamt_w = b[4:0]` (5 bits), result sign-extended to 64 bits |
 | `SRAW` | 32-bit (`OP-32`) | `sext_w(trunc(sext_w(a[31:0]) >> shamt_w))` | 32-bit sign-extended operand shifted by `b[4:0]`, sign-extended to 64 bits |
+| `CZERO_EQZ` (`Zicond`) | 64-bit (`OP`) | `(b == 0) ? 0 : a` | Full 64-bit zero check on `rs2`; conditional zero of `rs1` |
+| `CZERO_NEZ` (`Zicond`) | 64-bit (`OP`) | `(b != 0) ? 0 : a` | Full 64-bit non-zero check on `rs2`; conditional zero of `rs1` |
 
 `ingrid_alu` also computes `a_eq_b`, `a_lt_b`, and `a_ltu_b` (verified by `ingrid_spade_alu_dut`). Inside `ingrid_spade_core`, branch decisions are evaluated directly on `rs1` and `rs2` in `Execute` (stored in `prepared.branch_taken`) because `prepared.a`/`b` carry `pc` and `b_imm` for branch target addition in `Compute`.
 

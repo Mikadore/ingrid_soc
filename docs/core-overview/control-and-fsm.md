@@ -2,7 +2,7 @@
 
 **Sources:** `src/main.spade`, `src/common.spade`
 
-The top-level entity `ingrid_spade_core` orchestrates variable-length 16-bit/32-bit instruction fetch (`RV64C`/`Zca`+`Zcb`+`Zcmop`), decompression and decode, register-file access, ALU/`Zba`/`Zbb`/`Zbs`/MDU/atomic (`Zaamo`+`Zalrsc`) execution, `Zifencei` (`FENCE.I`) instruction coherence, `Zicbom` cache-block management, non-faulting hints (`Zihintntl`/`Zicbop`/`Zihintpause`) and `Zimop`/`Zcmop` may-be-operations, memory transactions, M/S/U privilege with **integrated Bare/Sv39 virtual memory** (`src/mmu.spade`, `satp`, `SFENCE.VMA`) and `Zicntr`/`Zihpm` (0-mapped)/trap CSR updates, shared pre-bus PMP checks (for Sv39 PTW PTE loads as well as final-PA fetch/data/CBO requests), trap/interrupt delegation and redirection, and M/S-mode `WFI` sleep as a single-instruction, non-pipelined, in-order state machine. PMP state and the single shared 30-bit matcher are implemented in `src/pmp.spade` and consumed through `ingrid_machine_csr` outputs (`src/csr.spade`).
+The top-level entity `ingrid_spade_core` orchestrates variable-length 16-bit/32-bit instruction fetch (`RV64C`/`Zca`+`Zcb`+`Zcmop`), decompression and decode, register-file access, ALU/`Zicond`/`Zba`/`Zbb`/`Zbs`/MDU/atomic (`Zaamo`+`Zalrsc`) execution, `Zifencei` (`FENCE.I`) instruction coherence, `Zicbom` + `Zicboz` cache-block management/zeroing, non-faulting hints (`Zihintntl`/`Zicbop`/`Zihintpause`) and `Zimop`/`Zcmop` may-be-operations, memory transactions, M/S/U privilege with **integrated Bare/Sv39 virtual memory** (`src/mmu.spade`, `satp`, `SFENCE.VMA`) and `Zicntr`/`Zihpm` (0-mapped)/trap CSR updates, shared pre-bus PMP checks (for Sv39 PTW PTE loads as well as final-PA `FetchRequest`, `DataRequest`, and `CboCheck`), trap/interrupt delegation and redirection, and M/S-mode `WFI` sleep as a single-instruction, non-pipelined, in-order state machine. PMP state and the single shared 30-bit matcher are implemented in `src/pmp.spade` and consumed through `ingrid_machine_csr` outputs (`src/csr.spade`).
 
 ---
 
@@ -51,7 +51,7 @@ The top-level entity `ingrid_spade_core` orchestrates variable-length 16-bit/32-
 
 | Register | Type | Reset Value | Purpose |
 |---|---|---|---|
-| `state` | `CoreState` | `CoreState::FetchRequest` | Current top-level FSM state (20 variants). |
+| `state` | `CoreState` | `CoreState::FetchRequest` | Current top-level FSM state (26 variants, including `FetchTranslate`..`CboTranslate` and `CboZeroRequest`/`CboZeroResponse`). |
 | `pc` | `uint<64>` | `0u64` | Architectural 64-bit program counter; held constant during multi-cycle execution until commit or `TrapEntry`. |
 | `pc_plus_2_r` / `pc_plus_2_in_range_r` | `uint<64>` / `bool` | `0u64` / `true` | Registered `pc + 2` and 32-bit range flag captured in `FetchRequest` so Beat-2 continuation PMP checks in `FetchResponse` never pay a 64-bit adder. |
 | `fetched_r` / `fetch_lo_half_r` | `FetchedInstruction` / `uint<16>` | Zeroed (`length_bytes = 4`) / `0u16` | Registered raw/canonical instruction word and length (`2` or `4` bytes), plus Beat-1 low halfword for `(pc & 7) == 6` 2-beat straddles. |
@@ -59,7 +59,7 @@ The top-level entity `ingrid_spade_core` orchestrates variable-length 16-bit/32-
 | `data_addr_r` | `uint<64>` | `0u64` | Effective data/atomic/CBO address registered on `Compute -> DataRequest` / `CboCheck`, decoupling `ingrid_alu` from the shared 30-bit PMP checker and `amo_allowed`. |
 | `res_valid_r` / `res_addr_r` / `res_is_d_r` | `bool` / `uint<32>` / `bool` | `false` / `0u32` / `false` | Single-hart core-local `Zalrsc` (`LR`/`SC`) reservation state. |
 | `amo_old_r` / `atomic_order_ready` / `sc_failed_r` | `uint<64>` / `bool` / `bool` | `0u64` / `false` / `false` | Latched `AMO` read value, pre-atomic barrier status, and registered failed-`SC` flag latched in `DataRequest` and committed in `AtomicOrderAfter` on `order_ack` (0 extra cycles; decouples `shared_pmp_ok` from `regfile`/`pc`/`minstret`). |
-| `cbo_chunk_r` / `cbo_eff_op_r` | `uint<2>` / `uint<2>` | `0u2` / `0u2` | `Zicbom` 4 × 8-byte block PMP scan counter (`CboCheck`) and resolved effective op (`1 = Inval`, `2 = Clean`, `3 = Flush`). |
+| `cbo_chunk_r` / `cbo_eff_op_r` | `uint<2>` / `uint<2>` | `0u2` / `0u2` | `Zicbom`/`Zicboz` 4 × 8-byte block chunk counter (used both for the 8 × 4-byte PMP granule scan in `CboCheck` and the 4 × 64-bit aligned `SD 0` stores in `CboZeroRequest`/`CboZeroResponse`) and resolved `Zicbom` effective op (`1 = Inval`, `2 = Clean`, `3 = Flush`). |
 | `trap_cause_r` / `trap_tval_r` / `trap_epc_r` | `uint<64>` × 3 | `0u64` | Latched trap descriptor applied in the 1-cycle `TrapEntry` state, decoupling PMP/ALU/IRQ from CSR delegation and 64-bit `mtvec`/`stvec` vector addition. |
 | `csr_old_r` / `csr_wdata_r` / `csr_wen_r` | `uint<64>` / `uint<64>` / `bool` | `0u64` / `0u64` / `false` | Latched CSR readback, RMW write value, and write-enable applied in `CsrCommit` (`direct_write_valid`). |
 
@@ -101,6 +101,12 @@ Verification harnesses and probe tooling read the declaration-order indices of `
 | 17 | `AtomicOrderAfter` | — | — |
 | 18 | `CboCheck` | — | — |
 | 19 | `CboExecute` | — | — |
+| 20 | `FetchTranslate` | — | — |
+| 21 | `FetchHiTranslate` | — | — |
+| 22 | `DataTranslate` | — | — |
+| 23 | `CboTranslate` | — | — |
+| 24 | `CboZeroRequest` | — | — |
+| 25 | `CboZeroResponse` | — | — |
 
 ---
 
@@ -134,9 +140,13 @@ stateDiagram-v2
     Compute --> CboCheck : permitted CBO (data_addr_r <= rs1 & ~31)
     CboCheck --> CboCheck : scanning 4x8B chunks (PMP + RAM)
     CboCheck --> TrapEntry : range / PMP / !amo_allowed fault (cause 7)
-    CboCheck --> CboExecute : all 32B block checks passed
+    CboCheck --> CboExecute : Zicbom 32B block checks passed
+    CboCheck --> CboZeroRequest : Zicboz (cbo.zero) 32B W-PMP & RAM checks passed
     CboExecute --> CboExecute : !cbo_ack
     CboExecute --> FetchRequest : cbo_ack (clears reservation, retires)
+    CboZeroRequest --> CboZeroResponse : aligned SD 0 handshake (chunk 0..3)
+    CboZeroResponse --> CboZeroRequest : chunk < 3 (advance +8B)
+    CboZeroResponse --> FetchRequest : chunk == 3 (clears reservation, retires)
     Compute --> DataRequest : (Load / Store / Atomic) & seq_ok (data_addr_r <= alu.result)
     Compute --> FetchRequest : ALU / BitManip / Branch / Jump / MRET / SRET commit or Fence/Fence.I acked
     Compute --> Compute : Fence / Fence.I waiting for order_ack

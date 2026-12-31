@@ -304,7 +304,7 @@ class PlatformMapConfig:
     #: Full RISC-V ISA string advertised in ``/cpus/cpu@0`` of ``ingrid.dts``.
     cpu_isa_string: str = (
         "rv64imac_zifencei_zicsr_zicntr_zihpm_zba_zbb_zbs_zcb_"
-        "zicbom_zicbop_zihintntl_zihintpause_zimop_zcmop"
+        "zicbom_zicbop_zicboz_zicond_zihintntl_zihintpause_zimop_zcmop"
     )
 
     def __post_init__(self) -> None:

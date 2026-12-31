@@ -1512,6 +1512,8 @@ def render_platform_dts(cfg: PlatformMapConfig) -> str:
         "\t\t\treg = <0>;",
         '\t\t\tstatus = "okay";',
         f'\t\t\triscv,isa = "{cfg.cpu_isa_string}";',
+        f"\t\t\triscv,cbom-block-size = <{1 << cfg.cache_ctrl_line_log2}>;",
+        f"\t\t\triscv,cboz-block-size = <{1 << cfg.cache_ctrl_line_log2}>;",
         '\t\t\tmmu-type = "riscv,sv39";',
         "",
         "\t\t\tcpu0_intc: interrupt-controller {",

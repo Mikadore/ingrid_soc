@@ -261,10 +261,10 @@ async def test_zicbom_m_mode_exec_stall_unaligned_and_minstret(dut):
 
 
 @cocotb.test()
-async def test_zicbom_cbo_zero_and_illegal_encodings_trap_cause2(dut):
-    """cbo.zero (Zicboz), reserved imm12, and rd!=0 trap Illegal Instruction (cause 2) with zero cbo_req."""
+async def test_zicbom_illegal_encodings_trap_cause2(dut):
+    """Reserved CBO imm12 and rd!=0 (including cbo.zero rd!=0) trap Illegal Instruction (cause 2) with zero cbo_req."""
     bad_insns = [
-        cbo_zero(5),                                           # imm12=0x004 (Zicboz)
+        i_type(0x004, 5, 2, 1, 0x0F),                          # cbo.zero with rd=x1
         i_type(0x003, 5, 2, 0, 0x0F),                          # reserved imm12=0x003
         i_type(0x005, 5, 2, 0, 0x0F),                          # reserved imm12=0x005
         i_type(0x000, 5, 2, 1, 0x0F),                          # cbo.inval with rd=x1
@@ -303,7 +303,7 @@ async def test_zicbom_menvcfg_senvcfg_smode_and_umode_gating_matrix(dut):
         # (menvcfg_raw, senvcfg_raw, exp_menvcfg, exp_senvcfg, exp_ops_or_None)
         (0x00, 0x70, 0x00, 0x70, (None, None, None)),
         (0x20, 0x70, 0x00, 0x70, (None, None, None)),  # CBIE=10 -> 00!
-        (0x80, 0x70, 0x00, 0x70, (None, None, None)),  # CBZE=1 -> 0!
+        (0x80, 0x70, 0x80, 0x70, (None, None, None)),  # CBZE=1 RW (Zicboz), does not enable Zicbom!
         (0x10, 0x00, 0x10, 0x00, (CBO_OP_FLUSH, None, None)),  # CBIE=01 -> flush even with CBCFE=0!
         (0x30, 0x00, 0x30, 0x00, (CBO_OP_INVAL, None, None)),
         (0x40, 0x00, 0x40, 0x00, (None, CBO_OP_CLEAN, CBO_OP_FLUSH)),
