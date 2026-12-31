@@ -51,7 +51,7 @@ The top-level entity `ingrid_spade_core` orchestrates variable-length 16-bit/32-
 
 | Register | Type | Reset Value | Purpose |
 |---|---|---|---|
-| `state` | `CoreState` | `CoreState::FetchRequest` | Current top-level FSM state (26 variants, including `FetchTranslate`..`CboTranslate` and `CboZeroRequest`/`CboZeroResponse`). |
+| `state` | `CoreState` | `CoreState::FetchRequest` | Current top-level FSM state (27 variants, including `FetchTranslate`..`CboTranslate`, `CboZeroRequest`/`CboZeroResponse`, and `DataMisalignPmp`). |
 | `pc` | `uint<64>` | `0u64` | Architectural 64-bit program counter; held constant during multi-cycle execution until commit or `TrapEntry`. |
 | `pc_plus_2_r` / `pc_plus_2_in_range_r` | `uint<64>` / `bool` | `0u64` / `true` | Registered `pc + 2` and 32-bit range flag captured in `FetchRequest` so Beat-2 continuation PMP checks in `FetchResponse` never pay a 64-bit adder. |
 | `fetched_r` / `fetch_lo_half_r` | `FetchedInstruction` / `uint<16>` | Zeroed (`length_bytes = 4`) / `0u16` | Registered raw/canonical instruction word and length (`2` or `4` bytes), plus Beat-1 low halfword for `(pc & 7) == 6` 2-beat straddles. |
@@ -62,6 +62,7 @@ The top-level entity `ingrid_spade_core` orchestrates variable-length 16-bit/32-
 | `cbo_chunk_r` / `cbo_eff_op_r` | `uint<2>` / `uint<2>` | `0u2` / `0u2` | `Zicbom`/`Zicboz` 4 × 8-byte block chunk counter (used both for the 8 × 4-byte PMP granule scan in `CboCheck` and the 4 × 64-bit aligned `SD 0` stores in `CboZeroRequest`/`CboZeroResponse`) and resolved `Zicbom` effective op (`1 = Inval`, `2 = Clean`, `3 = Flush`). |
 | `trap_cause_r` / `trap_tval_r` / `trap_epc_r` | `uint<64>` × 3 | `0u64` | Latched trap descriptor applied in the 1-cycle `TrapEntry` state, decoupling PMP/ALU/IRQ from CSR delegation and 64-bit `mtvec`/`stvec` vector addition. |
 | `csr_old_r` / `csr_wdata_r` / `csr_wen_r` | `uint<64>` / `uint<64>` / `bool` | `0u64` / `0u64` / `false` | Latched CSR readback, RMW write value, and write-enable applied in `CsrCommit` (`direct_write_valid`). |
+| `in_mmu_translate_r` / `pmp_core_g_r` / `pmp_hi_one_r` / `pmp_two_g_r` / `pmp_is_m_r` / `pmp_access_r` / `pmp_misalign_step_r` | `bool` / `uint<30>` / `bool` × 3 / `PmpAccess` / `bool` | `false` / `0` / `false` / `false` / `true` / `Fetch` / `false` | Pre-registered PMP inputs updated on state transitions so `pmp_access_allowed_pa32` sits behind a single 1-LUT 2:1 mux against `mmu.ptw_addr_raw` (0 extra cycles on aligned accesses); `pmp_misalign_step_r` drives sequential multi-granule scans in `DataMisalignPmp`. |
 
 `ingrid_machine_csr` (`src/csr.spade`) holds the architectural current-privilege register `priv_r` (`M=3`, `S=1`, `U=0`, reset `M`), `mstatus`/`sstatus`, `misa`, `medeleg`/`mideleg`, `mie`/`sie`/`mip`/`sip`, `mtvec`/`stvec`, `mscratch`/`sscratch`, `mepc`/`sepc`, `mcause`/`scause`, `mtval`/`stval`, `satp` (hardwired `0` / `Bare`), `mcounteren`/`scounteren`/`mcountinhibit`, `menvcfg`/`senvcfg`, `Zicntr` (`mcycle`/`minstret`/`cycle`/`time`/`instret`) and hardwired-zero `Zihpm` v0 CSRs, read-only Machine Information CSRs (`mvendorid`, `marchid`, `mimpid`, `mhartid`, `mconfigptr`), `pmpcfg0`/`pmpaddr0..7`, and pre-registered 30-bit NAPOT high masks (`pmp_hm0_r..pmp_hm7_r`). `src/pmp.spade` implements PMP WARL/lock helpers and the single shared 30-bit precomputed matcher.
 
@@ -107,6 +108,7 @@ Verification harnesses and probe tooling read the declaration-order indices of `
 | 23 | `CboTranslate` | — | — |
 | 24 | `CboZeroRequest` | — | — |
 | 25 | `CboZeroResponse` | — | — |
+| 26 | `DataMisalignPmp` | — | — |
 
 ---
 
@@ -228,12 +230,17 @@ and atomics)** — never inside `src/memory_unit.spade` — using **one shared
 entries and real `+1` granule span checks):
 
 - **Zero-latency 50 MHz timing break:** `Compute` registers
-  `data_addr_r <= alu.result` on the `Compute -> DataRequest` edge (adding zero
-  extra cycles to normal loads/stores), severing the combinational
-  `ingrid_alu -> pmp -> mtvec -> pc` path. `DataRequest` checks `data_in_range`,
-  `data_pmp_ok`, and `amo_allowed` strictly **before** asserting `avm_read` or
-  `avm_write`, so no denied load, store, or atomic can cause a bus or MMIO side
-  effect.
+  `data_addr_r <= alu.result` and `pmp_core_*_r` on the `Compute -> DataRequest`
+  edge (adding zero extra cycles to normal loads/stores), severing both
+  `ingrid_alu` and FSM state muxes from the single shared 29-bit carry-chain
+  PMP checker (`pmp_access_allowed_pa32`, checking `g0` and `g0 | 1` with zero
+  30-bit granule adders for naturally aligned 1/2/4/8-byte accesses).
+  Naturally misaligned data accesses spanning multiple 4-byte PMP granules
+  enter `DataMisalignPmp` to scan `g0+1` / `g0+2` sequentially before trapping,
+  preserving exact `Access Fault > Misaligned` precedence with zero bus side
+  effects. `DataRequest` checks `data_in_range`, `data_pmp_ok`, and
+  `amo_allowed` strictly **before** asserting `avm_read` or `avm_write`, so no
+  denied load, store, or atomic can cause a bus or MMIO side effect.
 - **2-beat RV64C (`Zca`) halfword fetch:** `FetchRequest` always checks 2-byte PMP at `pc` and latches `pc_plus_2_r <= pc + 2`. For any 32-bit instruction (`half0[1:0] == 2'b11`), `FetchResponse` validates `pc_plus_2_in_range_r` and 2-byte PMP at registered `pc_plus_2_r` (recording `tval = pc_plus_2_r` on continuation fault). When `(pc & 7) == 6` (8-byte Avalon word straddle), a second bus beat (`FetchHiRequest` → `FetchHiResponse`) fetches the upper halfword at `pc_plus_2_r` and merges it before `Execute`. Sequential PC advances by `zext(length_bytes)` (`+2` or `+4`).
 - **Non-interruptible single-hart `AMO` RMW & registered failed-`SC` commit:** `AMO*.{W,D}` runs `read -> compute -> write` over the single 64-bit Avalon-MM master with interrupt entry suppressed between the read and write phases, committing `rd = amo_old_r` and `minstret` only once the write completes. On a failed `SC`, `DataRequest` latches `sc_failed_r <= true` with zero bus traffic and transitions to `AtomicOrderAfter`, where `order_ack` commits `rd = 1`, `pc + length_bytes`, `minstret`, and reservation clear (`0` extra cycles, decoupling `shared_pmp_ok` from `regfile`/`pc`/`minstret`).
 - PMP confines only the core's Avalon-MM master, not the HPS's separate

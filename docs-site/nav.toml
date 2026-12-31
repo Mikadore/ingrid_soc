@@ -157,6 +157,7 @@ pages = [
     "history/experiments/33-board-performance-baseline.md",
     "history/experiments/34-l1-cache-v0-board-results.md",
     "history/experiments/36-memory-cache-and-50mhz-timing-lessons.md",
+    "history/experiments/39-sv39-fmax-optimization.md",
 ]
 
 [[sections]]

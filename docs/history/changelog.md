@@ -476,6 +476,37 @@ records**. For current behavior, always consult the living docs under
   ([linux-rv64-bringup](../getting-started/linux-rv64-bringup.md),
   [38-buildroot-linux-rv64-board-bringup](bringup-log/38-buildroot-linux-rv64-board-bringup.md)).
 
+### Phase 19 — Cyclone V Sv39 Core Fmax Optimization (`> 60 MHz` All Slow Corners, Zero CPI Penalty) (2026-12-31)
+- **Unified 29-bit shared-comparator PMP, pre-registered PMP inputs, `DataMisalignPmp`, `trap_*_r` decoupling, and CSR `commit_value` constant-folding (`src/pmp.spade`, `src/mmu.spade`, `src/csr.spade`, `src/main.spade`):**
+  Replaced the 3× duplicated 30-bit PMP matcher (`1,428.8 ALMs`) with
+  `pmp_access_allowed_pa32` (`529.9 ALMs`, `8 × 29-bit` carry-chain `<`/shared
+  TOR comparators covering aligned `g0` and `g0 | 1` with zero 30-bit granule
+  adders), added `CoreState::DataMisalignPmp` (index `26`) for trap-only
+  misaligned multi-granule PMP scans, pre-registered PMP inputs behind a 1-LUT
+  `in_mmu_translate_r` mux, decoupled `trap_{cause,tval,epc}_r` from
+  `shared_pmp_ok`, and fixed `src/csr.spade`'s dead `commit_value` `else`
+  branch so `csr_commit = false` constant-folds out the 131-CSR read mux from
+  `pmp_napot_high_mask30`.
+- **Synchronous M10K register file & 2-level balanced writeback (`src/regfile.spade`, `src/main.spade`):**
+  Added `regfile_sync` using two mirrored `32 × 64` `simple_dual_port_ram`
+  banks (`+4 M10Ks`, `4,096` bits, `0` MLABs), a 32-bit `written_mask` FF for
+  1-cycle reset and `x0 == 0`, read addresses driven during
+  `FetchResponse`/`FetchHiResponse` (zero extra cycles), a Quartus-pruned
+  async debug shadow array, and a 2-level balanced writeback mux replacing the
+  9-deep serial priority chain.
+- **Measured Cyclone V 4-corner 50 MHz STA & verification:** Raised `divclk`
+  Fmax from `51.79` → **`62.13 MHz`** (`+3.904 ns` setup slack) at Slow
+  `−40 °C` and `52.22` → **`60.76 MHz`** (`+3.542 ns`) at Slow `100 °C`
+  (`TNS = 0.000 ns` all 4 corners, ASM `0x03A1C93A`), while cutting design
+  resources by **`−1,967 ALMs`** (`14,310 -> 12,343`, `29%`) and
+  **`−2,056` registers** (`13,758 -> 11,702`) with **`0.00%` CPI penalty**.
+  Verified via full Verilator cocotb (`80/80` + `12/12` U-mode/PMP), `pytest`
+  (`527` passed), Verilator ↔ Rust `hps-sim` E2E (`10/10` incl. OpenSBI v1.6 →
+  Sv39 Zig kernel + `2/2` CLI), 4-corner Quartus STA, and 0-warning Sphinx
+  docs build ([39-sv39-fmax-optimization](experiments/39-sv39-fmax-optimization.md)).
+  *(Simulation and Quartus STA verification; live DE10-Nano silicon run
+  remains a separate supervised hardware step.)*
+
 ---
 
 ## Legacy Document ID Lookup (`docs/01`–`docs/29`)
