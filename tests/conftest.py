@@ -96,6 +96,7 @@ def fake_repo(tmp_path: Path) -> Path:
         "test_ingrid_boot_slice_umode",
         "test_ingrid_spade_umode_pmp",
         "test_ingrid_spade_smode",
+        "test_ingrid_spade_sv39",
         "test_ingrid_spade_zicntr",
         "test_ingrid_spade_zimop_zcmop_zihpm",
         "test_ingrid_spade_czbb",

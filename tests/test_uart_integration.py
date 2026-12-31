@@ -123,14 +123,14 @@ class TestQsysUartIntegration:
         uart_irq = _find_connection(
             connections,
             "interrupt",
-            "ingrid_spade_core.irq_external",
+            "ingrid_plic.irq_receiver",
             "ingrid_uart.irq_sender",
         )
         assert uart_irq["irqNumber"] == "1"
         mbox_irq = _find_connection(
             connections,
             "interrupt",
-            "ingrid_spade_core.irq_external",
+            "ingrid_plic.irq_receiver",
             "mailbox_irq_crosser.sender",
         )
         assert mbox_irq["irqNumber"] == "0"
@@ -141,16 +141,28 @@ class TestQsysUartIntegration:
             "ingrid_mailbox.irq",
         )
         assert crosser_in["irqNumber"] == "0"
+        _find_connection(
+            connections,
+            "conduit",
+            "ingrid_plic.irq_m_external",
+            "ingrid_spade_core.irq_m_external",
+        )
+        _find_connection(
+            connections,
+            "conduit",
+            "ingrid_plic.irq_s_external",
+            "ingrid_spade_core.irq_s_external",
+        )
         # The old conduit connection must be gone; no second CDC path exists.
         assert not any(
             c["kind"] == "conduit" and c["end"] == "ingrid_spade_core.irq"
             for c in connections
         )
 
-        crosser = CORE_HW.read_text()
-        assert "add_interface irq_external interrupt start" in crosser
-        assert "add_interface_port irq_external irq_external irq Input 2" in crosser
-        assert "add_interface irq conduit" not in crosser
+        core_hw = CORE_HW.read_text()
+        assert "add_interface irq_m_external conduit end" in core_hw
+        assert "add_interface irq_s_external conduit end" in core_hw
+        assert "add_interface irq conduit" not in core_hw
 
         mailbox_hw = MBOX_HW.read_text()
         assert "add_interface irq interrupt end" in mailbox_hw
@@ -158,13 +170,14 @@ class TestQsysUartIntegration:
         assert "set_interface_property irq associatedReset reset" in mailbox_hw
 
         wrapper = CORE_WRAPPER.read_text()
-        assert re.search(r"input\s+wire\s+logic\s+\[1:0\]\s+irq_external,", wrapper)
-        assert "wire core_irq_external = |irq_external;" in wrapper
-        assert ".irq_external      (core_irq_external)," in wrapper
+        assert re.search(r"input\s+wire\s+logic\s+irq_m_external,", wrapper)
+        assert re.search(r"input\s+wire\s+logic\s+irq_s_external,", wrapper)
+        assert ".irq_m_external    (irq_m_external)," in wrapper
+        assert ".irq_s_external    (irq_s_external)," in wrapper
         assert "irq_meta" not in wrapper
         assert "irq_sync" not in wrapper
         # Timer and software interrupts arrive synchronously from ingrid_clint
-        # in the same 40 MHz core domain (no wrapper CDC flops).
+        # in the same core domain (no wrapper CDC flops).
         assert "irq_timer_meta" not in wrapper
         assert ".irq_timer         (irq_timer)," in wrapper
         assert ".irq_software      (irq_software)," in wrapper

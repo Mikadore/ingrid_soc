@@ -120,6 +120,25 @@ inline fn zeroRegion64(base: u64, size: u64) void {
     }
 }
 
+fn initBootPlicContextM() void {
+    // Route mailbox (source 1) and UART (source 2) to Context 0 (M-mode MEIP)
+    // so stage-0 WFI and the legacy resident M-mode monitor wake on doorbells/RX.
+    const base = platform.plic.base;
+    mmio.write32(base + platform.plic.priority_base + @as(u64, platform.plic.irq_mailbox) * 4, 1);
+    mmio.write32(base + platform.plic.priority_base + @as(u64, platform.plic.irq_uart) * 4, 1);
+    const mask: u32 = (@as(u32, 1) << @intCast(platform.plic.irq_mailbox))
+        | (@as(u32, 1) << @intCast(platform.plic.irq_uart));
+    mmio.write32(base + platform.plic.enable_m, mask);
+    mmio.write32(base + platform.plic.threshold_m, 0);
+}
+
+fn clearBootPlicContextM() void {
+    const base = platform.plic.base;
+    mmio.write32(base + platform.plic.enable_m, 0);
+    mmio.write32(base + platform.plic.priority_base + @as(u64, platform.plic.irq_mailbox) * 4, 0);
+    mmio.write32(base + platform.plic.priority_base + @as(u64, platform.plic.irq_uart) * 4, 0);
+}
+
 export fn bootMain() callconv(.c) noreturn {
     zeroRegion64(@as(u64, platform.handoff.base), @as(u64, platform.handoff.size));
     zeroRegion64(@as(u64, platform.result.base), @as(u64, platform.result.size));
@@ -127,6 +146,7 @@ export fn bootMain() callconv(.c) noreturn {
     // queues or rings across warm restarts before the new kernel initializes them.
     mmio.write64(m2s.base + m2s.hdr_magic, 0);
     mmio.write64(platform.ipc.base, 0);
+    initBootPlicContextM();
     mailbox.publishReady();
     arch.enableMieMeie();
     while (true) {
@@ -324,6 +344,7 @@ fn handoffToOpenSbi(entry: u64, dtb_addr: u64) noreturn {
 }
 
 fn launchOpenSbi(req: mailbox.BootRequest, reason: u64, dtb_addr: u64) noreturn {
+    clearBootPlicContextM();
     clint.disarmTimer();
     clint.clearSoftwareInterrupt();
     pmp.writePmpcfg0(0);

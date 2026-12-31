@@ -245,6 +245,7 @@ def project(root: Path) -> ProjectConfig:
                 _P("platform/ghrd/ip/ingrid_uart/ingrid_uart_wrapper.sv"),
                 _P("build/generated/ingrid_clint_map_pkg.sv"),
                 _P("platform/ghrd/ip/ingrid_clint/ingrid_clint_wrapper.sv"),
+                _P("platform/ghrd/ip/ingrid_plic/ingrid_plic_wrapper.sv"),
                 _P("sim/verilator/ingrid_fabric_sim_top.sv"),
             ),
             "ingrid_fabric_sim_top",

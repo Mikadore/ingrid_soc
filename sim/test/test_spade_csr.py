@@ -204,7 +204,8 @@ class CsrBench:
             sret_valid=0,
             irq_software=0,
             irq_timer=0,
-            irq_external=0,
+            irq_m_external=0,
+            irq_s_external=0,
             mtime_value=0,
             instret_retire=0,
         )
@@ -327,11 +328,18 @@ class CsrBench:
         self.drive(sret_valid=0)
         await _settle()
 
-    async def set_irqs(self, software: int = 0, timer: int = 0, external: int = 0) -> None:
+    async def set_irqs(
+        self,
+        software: int = 0,
+        timer: int = 0,
+        external: int = 0,
+        s_external: int = 0,
+    ) -> None:
         self.drive(
             irq_software=software,
             irq_timer=timer,
-            irq_external=external,
+            irq_m_external=external,
+            irq_s_external=s_external,
         )
         await _settle()
 
