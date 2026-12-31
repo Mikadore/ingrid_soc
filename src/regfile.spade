@@ -19,6 +19,67 @@ pub entity regfile<#uint XLEN>(
     (regs[rs1], regs[rs2], regs[dbg])
 }
 
+// Synchronous 1-cycle read, synchronous write register file backed by two
+// mirrored portable `simple_dual_port_ram` arrays (Cyclone V M10K/MLAB
+// inference) plus a 32-bit `written_mask` FF for 1-cycle synchronous reset
+// and hardwired `x0 == 0`.
+//
+// In `ingrid_spade_core`, read addresses are presented on the `FetchResponse`
+// / `FetchHiResponse` -> `Execute` transition so operands arrive at the start
+// of `Execute` with zero extra cycles and zero read-during-write hazards.
+//
+// `dbg_regs` provides an asynchronous combinational debug port for cocotb
+// harnesses; `dbg_value` is unconnected in `DE10_NANO_SoC_GHRD`, so Quartus
+// synthesis prunes `dbg_regs` completely (0 ALMs / 0 FFs on FPGA).
+pub entity regfile_sync<#uint XLEN>(
+    clk: clock,
+    rst: bool,
+    rs1_addr: uint<5>,
+    rs2_addr: uint<5>,
+    dbg: uint<5>,
+    wr: Option<(uint<5>, uint<XLEN>)>,
+) -> (uint<XLEN>, uint<XLEN>, uint<XLEN>) {
+    let (rf1_rd, rf1_wr) = inst std::mem::simple_dual_port_ram::<uint<XLEN>, 32>(clk, clk);
+    let (rf2_rd, rf2_wr) = inst std::mem::simple_dual_port_ram::<uint<XLEN>, 32>(clk, clk);
+
+    let (wr_en, wr_rd, wr_data) = match wr {
+        Some((rd, data)) => (!rst && rd != 0u5, rd, data),
+        None => (false, 0u5, 0),
+    };
+    let ram_wr = if wr_en { Option::Some((wr_rd, wr_data)) } else { Option::None };
+    rf1_wr.write(ram_wr);
+    rf2_wr.write(ram_wr);
+
+    // 32-bit valid bitmask: cleared in 1 cycle on `rst`; bit 0 (`x0`) never sets.
+    let wr_bit: uint<32> = 1u32 << zext(wr_rd);
+    reg(clk) written_mask: uint<32> reset(rst: 0u32) =
+        if wr_en { written_mask | wr_bit } else { written_mask };
+
+    // Always pass `Option::Some(addr)` to the synchronous 1-cycle RAM reads
+    // (`None` drives `'bx` in generated SV).
+    let rs1_mem = rf1_rd.inst(1) read(clk, Option::Some(rs1_addr)).unwrap_or_undef();
+    let rs2_mem = rf2_rd.inst(1) read(clk, Option::Some(rs2_addr)).unwrap_or_undef();
+
+    let rs1_valid_in: bool = (written_mask & (1u32 << zext(rs1_addr))) != 0u32;
+    let rs2_valid_in: bool = (written_mask & (1u32 << zext(rs2_addr))) != 0u32;
+    reg(clk) rs1_valid_r: bool reset(rst: false) = rs1_valid_in;
+    reg(clk) rs2_valid_r: bool reset(rst: false) = rs2_valid_in;
+
+    let rs1_out = if rs1_valid_r { rs1_mem } else { 0 };
+    let rs2_out = if rs2_valid_r { rs2_mem } else { 0 };
+
+    // Simulation/debug-only asynchronous shadow array (pruned when `dbg_value` is unused).
+    reg(clk) dbg_regs: [uint<XLEN>; 32] reset(rst: [0; 32]) = if wr_en {
+        dbg_regs.enumerate().map(fn |(i, old)| {
+            if i == wr_rd { wr_data } else { old }
+        })
+    } else {
+        dbg_regs
+    };
+
+    (rs1_out, rs2_out, dbg_regs[dbg])
+}
+
 // Concrete, flattened test top for the RV64 specialization of the generic
 // register file. Keeping the Option write port inside Spade lets Cocotb drive
 // ordinary valid/address/data signals without changing the register file.

@@ -132,6 +132,8 @@ pub struct MmuResult {
     ptw_pmp_valid: bool,
     // Registered 8-byte-aligned 32-bit PTE physical address checked against PMP.
     ptw_pmp_addr: uint<32>,
+    // Un-gated registered `ptw_addr_r` so `ingrid_spade_core` can mux PMP inputs directly from FFs.
+    ptw_addr_raw: uint<32>,
     // High during `PtwIssueReq` to issue a 64-bit physical PTE read at `ptw_req_addr`.
     ptw_req_valid: bool,
     // Registered 8-byte-aligned 32-bit PTE physical address for the memory read (held across stalls).
@@ -772,6 +774,7 @@ pub entity ingrid_spade_mmu(
         sfence_ready: !rst && is_idle,
         ptw_pmp_valid: !rst && is_ptw_pmp,
         ptw_pmp_addr: if !rst && is_ptw_pmp { ptw_addr_r } else { 0u32 },
+        ptw_addr_raw: ptw_addr_r,
         ptw_req_valid: !rst && is_ptw_issue,
         ptw_req_addr: if !rst && is_ptw_issue { ptw_addr_r } else { 0u32 },
         ptw_rsp_ready: !rst && (is_ptw_issue || is_ptw_wait),
