@@ -3,14 +3,15 @@
 The repository root is the Swim project. `ingrid_spade_core` is a sequential
 **RV64IMACSU + `Zicsr` + `Zicntr` + `Zihpm` (0-mapped) + `Zifencei` + `Zba` +
 `Zbb` + `Zbs` + `Zcb` + `Zicbom` + `Zicbop` + `Zihintntl` + `Zihintpause` +
-`Zimop` + `Zcmop`** M/S/U-mode core (`satp=Bare`, no MMU) connecting fetch,
+`Zimop` + `Zcmop`** M/S/U-mode core with **integrated Bare/Sv39 MMU**
+(`src/mmu.spade`, 16-entry TLB, `SFENCE.VMA`) connecting fetch,
 decompressor (`src/decompress.spade`), decoder (`src/decode.spade`), register
 file, registered ALU (`src/alu.spade`), bitmanip unit (`src/bitmanip.spade`),
 RV64M multiplier/divider (`src/multiplier.spade`, `src/divider.spade`),
 M/S/U/PMP/counter CSR block (`src/csr.spade`, `src/pmp.spade`), and the Avalon
 memory adapter (`src/memory_unit.spade`), alongside core-domain peripherals
-`src/uart.spade`, `src/clint.spade`, and the 16 KiB DDR3 unified L1 cache
-`src/cache_l1_v0.spade`. The shared Avalon-MM signal bundles and helpers for
+`src/uart.spade`, `src/clint.spade`, `src/plic.spade`, and the 16 KiB DDR3
+unified L1 cache `src/cache_l1_v0.spade`. The shared Avalon-MM signal bundles and helpers for
 Ingrid's current single-beat, byte-enabled, explicit-`readdatavalid`,
 `waitrequestAllowance = 0` traffic subset live in `src/avalon_mm.spade`; the
 memory adapter, core, UART, CLINT, L1 cache, and adapter test top all use it

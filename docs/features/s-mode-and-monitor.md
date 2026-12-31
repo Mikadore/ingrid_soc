@@ -1,30 +1,34 @@
-# Supervisor Mode (`satp=Bare`), Resident M-Mode Monitor & M→S Event Queue
+# Supervisor Mode, Legacy M-Mode Monitor & M→S Event Queue
 
 **Sources:** `src/csr.spade`, `src/pmp.spade`, `src/main.spade`,
 `sw/bootloader/bootloader.zig`, `kernel/src/{main,arch,trap,sbi,m2s_events,ipc_v2}.zig`,
 `hps/ingrid-hps/src/protocol/m2s.rs`, `build.py`
 
-Ingrid implements single-hart RISC-V **Supervisor mode (S-mode)** with
-**`satp=Bare` only (no MMU / no virtual memory)** behind a resident
-**M-mode monitor** in uncached BRAM (`0x0000_0000..0x0000_3FFF`).
+Ingrid implements single-hart RISC-V **Supervisor mode (S-mode)** with two
+supported boot paths:
 
-> [!WARNING]
-> **Explicit `satp=Bare` No-MMU Scope Boundary:**
-> On current `master`, `satp` (`0x180`) on `ingrid_spade_core` is hardwired to
-> `0` (`MODE = Bare`); writes to `satp` are ignored and read back `0`, and
-> `SFENCE.VMA` traps as Illegal Instruction (cause 2). The standalone Sv39 MMU
-> unit (`src/mmu.spade`) is verified in Verilator cocotb (see
-> [Sv39 Memory Management Unit (Standalone Unit)](../core-overview/mmu-sv39.md))
-> but is **not yet integrated into `ingrid_spade_core`**; this milestone is
-> **not** Linux-ready.
->
-> **PMP Does Not Isolate S-Mode From U-Mode:**
+1. **Primary OpenSBI v1.6 + SiFive PLIC + live Sv39 path (`--mode opensbi`):**
+   Stage-0 BRAM bootloader launches upstream **OpenSBI v1.6** (`fw_jump.bin`
+   @ `0x8000_0000`, DTB @ `0x801F_0000`), which boots `kernel-opensbi.bin`
+   (`0x8020_0000`) with hardware Sv39 virtual memory (`src/mmu.spade`,
+   `SFENCE.VMA`, delegated page faults `12`/`13`/`15`) and direct S-mode PLIC
+   Context 1 `SEIP` interrupts. See [Sv39 MMU](../core-overview/mmu-sv39.md),
+   [PLIC](../features/plic.md),
+   [OpenSBI Board Runbook](../getting-started/opensbi-board-runbook.md), and
+   [Bring-Up Log 37](../history/bringup-log/37-sv39-plic-opensbi-board-bringup.md).
+2. **Legacy resident M-mode monitor path (`--mode s`, documented below):**
+   Runs `kernel.bin` (`0x8000_0000`) in **`satp=Bare`** behind the resident
+   M-mode monitor in uncached BRAM (`0x0000_0000..0x0000_3FFF`), using custom
+   SBI `ECALL`s and the `m2s_events` ring (`0x4800..0x4FFF`).
+
+> [!NOTE]
+> **PMP vs. Sv39 S/U Isolation:**
 > The 8-entry PMP applies identically to both S-mode and U-mode
-> (`!is_m_mode`). PMP isolates the M-mode monitor, mailbox, and CLINT from
-> S/U-mode, but it does **not** isolate S-mode kernel memory from U-mode tasks.
-> Any U-mode code launched under `satp=Bare` shares S-mode's PMP permissions
-> unless/until Sv39 MMU core integration or a dynamic PMP reprogramming policy
-> lands.
+> (`!is_m_mode`). Under the legacy `--mode s` (`satp=Bare`) monitor path, PMP
+> isolates the M-mode monitor, mailbox, and CLINT from S/U-mode, but does not
+> isolate S-mode kernel memory from U-mode tasks. Full S/U virtual-memory
+> isolation uses the integrated **Sv39 MMU** (`satp.MODE = 8`, `U` leaf bit,
+> `sstatus.SUM`).
 
 ---
 
@@ -41,7 +45,7 @@ compatible.
 | `MRET` | Restores `MPP`, `MPIE -> MIE`, `MPP <- U` | Illegal Instruction (cause 2) | Illegal Instruction (cause 2) |
 | `SRET` | Restores `SPP`, `SPIE -> SIE`, `SPP <- U` | Restores `SPP`, `SPIE -> SIE`, `SPP <- U` | Illegal Instruction (cause 2) |
 | `WFI` | Legal (`CoreState::Wait`) | Legal (`CoreState::Wait`, `mstatus.TW == 0`) | Illegal Instruction (cause 2) |
-| `SFENCE.VMA` | Illegal Instruction (cause 2) | Illegal Instruction (cause 2) | Illegal Instruction (cause 2) |
+| `SFENCE.VMA` | Legal (1-cycle TLB inval) | Legal iff `mstatus.TVM == 0` (else cause 2) | Illegal Instruction (cause 2) |
 | M-mode CSRs (`csr[9:8] == 2'b11`) | Legal (RO write traps) | Illegal Instruction (cause 2) | Illegal Instruction (cause 2) |
 | S-mode CSRs (`csr[9:8] == 2'b01`) | Legal | Legal | Illegal Instruction (cause 2) |
 | `Zicntr` URO (`cycle`/`time`/`instret`) | Legal | Legal iff `mcounteren[bit] == 1` | Legal iff `mcounteren[bit] && scounteren[bit]` |
@@ -53,11 +57,12 @@ compatible.
 
 ### Hardware Delegation Masks & Resident Monitor Configuration
 
-- **`medeleg` (`0x302`, MRW):** hardware implements bits `[9:0]` (mask `0x03FF`;
-  M-mode `ECALL` cause 11 is never delegatable). The resident M-monitor writes
-  **`medeleg = 0x01FF`** before entering S-mode, delegating exceptions `0..8`
-  (including U-mode `ECALL` = 8) directly to S-mode `stvec` while keeping
-  S-mode `ECALL` (cause 9) in M-mode for the SBI monitor.
+- **`medeleg` (`0x302`, MRW):** hardware implements bits `[9:0]` plus page-fault
+  causes `{12, 13, 15}` (mask `0xB3FF`; M-mode `ECALL` cause 11 is never
+  delegatable). The legacy resident M-monitor writes **`medeleg = 0x01FF`**
+  before entering S-mode (delegating causes `0..8` while keeping S-mode `ECALL`
+  cause 9 in M-mode); OpenSBI v1.6 configures **`medeleg = 0xB109`** (also
+  delegating Sv39 page faults `12`, `13`, `15`).
 - **`mideleg` (`0x303`, MRW):** hardware implements bits `{9, 5, 1}` (mask
   `0x0222`: `SEIP`, `STIP`, `SSIP`). M-mode interrupts (`MEIP`, `MTIP`, `MSIP`)
   are never delegatable. The resident M-monitor writes **`mideleg = 0x0222`**.

@@ -87,7 +87,7 @@ overrun). Kernel-to-HPS notifications pulse `HPS_NOTIFY` / GIC SPI 43.
 Legacy kernels expose the v1 layout (`version = 1`, 64-byte header, two rings,
 64-bit owner); the Rust HPS transport detects and reports this explicitly.
 
-### Core PMP Boundary (M/S/U Modes, `satp=Bare`)
+### Core PMP Boundary (M/S/U Modes, Shared with Sv39 PTW)
 
 The core implements eight PMP entries (`pmpcfg0` at `0x3A0`,
 `pmpaddr0..7` at `0x3B0..0x3B7`) with 4-byte minimum granule (`G=0`) and
@@ -111,12 +111,15 @@ cause UART/mailbox/CLINT side effects. PMP confines **only the core's single
 Avalon-MM master** — HPS's separate path into shared BRAM and peripherals is
 outside PMP scope. In addition, PMP applies identically to S-mode and U-mode
 (`!is_m_mode`), so it isolates M-mode from S/U-mode rather than S-mode from
-U-mode. On current `master`, `satp` is hardwired `0` (`Bare`, no MMU) and
-`SFENCE.VMA` traps as Illegal Instruction while the standalone Sv39 MMU unit
-(`src/mmu.spade`) is verified separately in Verilator cocotb. See
-[Unified Memory Model, PMAs, Ordering & Coherence](./memory-model-and-coherence.md),
-[Sv39 Memory Management Unit (Standalone Unit)](../core-overview/mmu-sv39.md),
-and [Supervisor Mode & Resident M-Monitor](../features/s-mode-and-monitor.md).
+U-mode. For S/U isolation and virtual addressing, `ingrid_spade_core`
+integrates the **Bare + Sv39 MMU** (`src/mmu.spade`, writable `satp` MODE
+`0`/`8`, 16-entry FF TLB, `SFENCE.VMA`); every Sv39 PTW PTE load shares this
+same 30-bit PMP checker (`8-byte non-M Load`) before hitting memory, and the
+translated final physical address is checked again with `rsp_eff_is_m_mode`.
+See [Unified Memory Model, PMAs, Ordering & Coherence](./memory-model-and-coherence.md),
+[Sv39 Memory Management Unit](../core-overview/mmu-sv39.md),
+[PLIC](../features/plic.md), and
+[Supervisor Mode & Resident M-Monitor](../features/s-mode-and-monitor.md).
 
 ## HPS Address Space (ARM Cortex-A9)
 

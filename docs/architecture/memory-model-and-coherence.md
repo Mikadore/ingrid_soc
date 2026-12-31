@@ -11,15 +11,17 @@ memory attributes (PMAs), fault precedence, unified L1 caching, ISA ordering
 and atomic instructions, Cyclone V SDRAM inter-bank ordering, and HPS↔core
 coherence work together on Ingrid's current `master` RTL.
 
-> [!IMPORTANT]
-> **Current Virtual-Memory Boundary (`satp=Bare` on `ingrid_spade_core`):**
-> On current `master`, `ingrid_spade_core` operates strictly in **`satp=Bare`**
-> physical addressing (`satp` hardwired `0`, `SFENCE.VMA` traps Illegal
-> Instruction cause 2). The standalone Sv39 MMU unit (`src/mmu.spade`) is
-> verified in Verilator cocotb against its locked interface but is **not yet
-> wired into `ingrid_spade_core`**. See
-> [Sv39 MMU (Standalone Unit)](../core-overview/mmu-sv39.md) and
-> [ADR-35: Sv39 MMU Architecture & Contract](../history/decisions/35-sv39-mmu-architecture-and-contract.md).
+> [!NOTE]
+> **Integrated Virtual Memory (Bare + Sv39 on `ingrid_spade_core`):**
+> `ingrid_spade_core` integrates `src/mmu.spade` (**Bare** `MODE=0` and
+> **Sv39** `MODE=8`, read-only `Svade`, 16-entry unified FF TLB, `SFENCE.VMA`,
+> `mstatus.{MPRV,MXR,SUM,TVM}`, and delegated page faults `12`/`13`/`15`),
+> closed at 50 MHz across all 4 Cyclone V corners and verified on live
+> DE10-Nano silicon with OpenSBI v1.6 and the S-mode Zig kernel
+> (`satp = 0x8000000000080040`). See
+> [Sv39 MMU](../core-overview/mmu-sv39.md),
+> [ADR-35: Sv39 MMU Architecture & Contract](../history/decisions/35-sv39-mmu-architecture-and-contract.md),
+> and [Bring-Up Log 37](../history/bringup-log/37-sv39-plic-opensbi-board-bringup.md).
 
 ---
 
@@ -59,7 +61,7 @@ instruction can emit a bus transaction or cause an MMIO/memory side effect**.
 ```mermaid
 flowchart TD
     S1["1. Decode, Privilege & CSR Gating (Execute/Compute: illegal, SFENCE.VMA, cbo.zero, menvcfg/senvcfg)"]
-    S2["2. Canonical VA & Sv39 Translation (master: satp=Bare bypass; future integrated src/mmu.spade)"]
+    S2["2. Canonical VA & Sv39 Translation (src/mmu.spade: Bare bypass or Sv39 PTW + 16-entry TLB)"]
     S3["3. Physical 32-Bit Range Check (addr[63:32] == 0: pc_in_range, pc_plus_2_in_range_r, data_in_range)"]
     S4["4. Shared 30-Bit PMP Granule Span (FetchRequest 2B / FetchResponse pc+2 2B / DataRequest 1..8B / CboCheck 4x8B)"]
     S5["5. RAM-Only PMA Check (amo_allowed = is_bram || is_ddr on registered data_addr_r for RV64A & Zicbom)"]
@@ -70,7 +72,7 @@ flowchart TD
     S1 -->|"OK"| S2
     S1 -->|"Illegal (cause 2) / seq_ok (1)"| TRAP
     S2 -->|"OK (PA)"| S3
-    S2 -->|"Page/Access Fault (when integrated)"| TRAP
+    S2 -->|"Page/Access Fault (12 / 13 / 15 or 1 / 5 / 7)"| TRAP
     S3 -->|"OK"| S4
     S3 -->|"Access Fault (1 / 5 / 7)"| TRAP
     S4 -->|"OK"| S5
@@ -373,19 +375,15 @@ sequenceDiagram
 
 ## 6. Future Evolution Contract
 
-1. **Sv39 MMU & Page-Table Walker Integration (`src/mmu.spade`):**
-   - The standalone Sv39 MMU (`src/mmu.spade`) performs read-only **Svade**
-     3-level page-table walks (`Bare` / `Sv39`, 4 KiB / 2 MiB / 1 GiB, 16-entry
-     unified FF TLB, `ASIDLEN = 0`).
-   - When wired into `ingrid_spade_core`, PTW PTE reads will arbitrate over the
-     existing 64-bit `ingrid_spade_memory` path (benefiting transparently from
-     `ingrid_cache_l1_v0` when page tables reside in DDR3) and share the
-     core's single 30-bit PMP checker (`ptw_pmp_valid/addr/ok`, always an
-     8-byte non-M `Load`).
-   - `SFENCE.VMA` will invalidate the 16-entry FF TLB in 1 cycle without
-     requiring L1 cache invalidation or altering the `avm`/`avm_ddr` coherence
-     contract. Full details live in
-     [Sv39 MMU (Standalone Unit)](../core-overview/mmu-sv39.md) and
+1. **Sv39 MMU & Page-Table Walker (Integrated):**
+   - `ingrid_spade_mmu` (`src/mmu.spade`) is integrated into `ingrid_spade_core`:
+     PTW PTE reads arbitrate over the 64-bit `ingrid_spade_memory` path
+     (benefiting transparently from `ingrid_cache_l1_v0` when page tables
+     reside in DDR3) and share the core's single 30-bit PMP checker
+     (`ptw_pmp_valid/addr/ok`, always an 8-byte non-M `Load`).
+   - `SFENCE.VMA` invalidates the 16-entry FF TLB in 1 cycle without requiring
+     L1 cache invalidation or altering the `avm`/`avm_ddr` coherence contract.
+     Full details live in [Sv39 MMU](../core-overview/mmu-sv39.md) and
      [ADR-35](../history/decisions/35-sv39-mmu-architecture-and-contract.md).
 2. **Future Write-Back L1 Cache (`HAS_WRITEBACK = 1`):**
    - Must preserve `ingrid_cache_l1_v0`'s exact port list (`core_*`, `ddr_*`,
@@ -410,9 +408,9 @@ sequenceDiagram
 
 | Level | Suites / Artifacts | What Is Verified | What Is **Not** Claimed |
 |---|---|---|---|
-| **Verilator & Questa Cocotb (Unit & Wrapper)** | `test_spade_memory.py`, `test_spade_cache_l1_v0.py` (`12/12`), `test_ingrid_cache_ctrl.py`, `test_ingrid_spade_zicbom.py` (`5/5`), `test_ingrid_spade_hints.py`, `test_ingrid_ddr_wrapper.py` (`7/7`), `test_spade_mmu.py` (standalone `src/mmu.spade`) | Exact PMA routing, pre-bus fault precedence, 2-beat RV64C fetches, 16 KiB L1 hit/miss/WT/NWA/`inval_line`, `dirty_bank_mask` auto-drain, `FENCE`/`PAUSE`/`FENCE.I`/`Zicbom`/`RV64A` (`sc_failed_r`), dual-clock `ingrid_cache_ctrl` CDC, stalled DDR warm restart, standalone Sv39 MMU | Not physical Cyclone V SDRAM timing or integrated Sv39 core execution |
-| **Standalone Verilator ↔ Rust HPS E2E** | `uv run ingrid test hps-sim` (`sim/verilator/ingrid_fabric_sim_top.sv`) | Real Spade core + L1 + wrapper + peripherals driven by unmodified Rust `ingrid-hps` CLI over Unix socket (BRAM, 64 MiB behavioral DDR3, `cache_ctrl`, IPC v2, warm restart) | Not hard ARM Cortex-A9 HPS, real `f2h_sdram0` arbiter, or Linux UIO/GIC driver |
-| **Live DE10-Nano Hardware** | [Bring-Up Log 31](../history/bringup-log/31-hps-uio-irq-and-warm-restart-bringup.md), [Bring-Up Log 32](../history/bringup-log/32-ddr3-smode-rv64imacsu-bringup.md), [Experiment 34](../history/experiments/34-l1-cache-v0-board-results.md) | 50 MHz timing closure, live 64 MiB `f2h_sdram0` DDR3 + 16 KiB L1 cache execution, S-mode kernel behind resident M-monitor, UIO SPI 43 interrupts, repeatable warm restart | Sv39 MMU is not yet integrated into `ingrid_spade_core` or board bitstreams |
+| **Verilator & Questa Cocotb (Unit & Wrapper)** | `test_spade_memory.py`, `test_spade_cache_l1_v0.py` (`12/12`), `test_ingrid_cache_ctrl.py`, `test_ingrid_spade_zicbom.py` (`5/5`), `test_ingrid_spade_hints.py`, `test_ingrid_ddr_wrapper.py` (`7/7`), `test_spade_mmu.py`, `test_ingrid_spade_sv39.py`, `test_ingrid_plic.py` | Exact PMA routing, pre-bus fault precedence, 2-beat RV64C fetches, 16 KiB L1 hit/miss/WT/NWA/`inval_line`, `dirty_bank_mask` auto-drain, `FENCE`/`PAUSE`/`FENCE.I`/`Zicbom`/`RV64A` (`sc_failed_r`), dual-clock `ingrid_cache_ctrl` CDC, stalled DDR warm restart, standalone + integrated Sv39 MMU, SiFive PLIC | Not physical Cyclone V SDRAM timing |
+| **Standalone Verilator ↔ Rust HPS E2E** | `uv run ingrid test hps-sim` (`sim/verilator/ingrid_fabric_sim_top.sv`) | Real Spade core + Sv39 MMU + L1 + wrapper + PLIC + peripherals driven by unmodified Rust `ingrid-hps` CLI over Unix socket (BRAM, 64 MiB behavioral DDR3, `cache_ctrl`, OpenSBI v1.6 → Sv39 Zig kernel, PLIC `SEIP`, IPC v2, warm restart) | Not hard ARM Cortex-A9 HPS, real `f2h_sdram0` arbiter, or Linux UIO/GIC driver |
+| **Live DE10-Nano Hardware** | [Bring-Up Log 31](../history/bringup-log/31-hps-uio-irq-and-warm-restart-bringup.md), [Bring-Up Log 32](../history/bringup-log/32-ddr3-smode-rv64imacsu-bringup.md), [Experiment 34](../history/experiments/34-l1-cache-v0-board-results.md), [Bring-Up Log 37](../history/bringup-log/37-sv39-plic-opensbi-board-bringup.md) | 50 MHz 4-corner timing closure, live 64 MiB `f2h_sdram0` DDR3 + 16 KiB L1 cache execution, triple-stage OpenSBI v1.6 → S-mode Zig kernel with live Sv39 `satp`, direct S-mode PLIC `SEIP` UART RX + Mailbox IPC v2, UIO SPI 43 interrupts, repeatable warm reboot | Higher-half U-mode isolation, write-back L1, and RISC-V Linux boot remain future work |
 
 ---
 
@@ -423,8 +421,9 @@ sequenceDiagram
 - [Generated Platform Map Reference](./generated-platform-map.md)
 - [Control Unit and Top-Level FSM](../core-overview/control-and-fsm.md)
 - [Avalon-MM Memory Unit and Bus Contract](../core-overview/avalon-memory-unit.md)
-- [Sv39 Memory Management Unit (Standalone Unit)](../core-overview/mmu-sv39.md)
+- [Sv39 Memory Management Unit](../core-overview/mmu-sv39.md)
+- [Platform-Level Interrupt Controller (PLIC)](../features/plic.md)
 - [DDR3 Main Memory & Unified L1 Cache](../features/ddr3-and-l1-cache.md)
-- [Supervisor Mode (`satp=Bare`) & Resident M-Monitor](../features/s-mode-and-monitor.md)
+- [Supervisor Mode, Legacy M-Monitor & M→S Event Queue](../features/s-mode-and-monitor.md)
 - [ADR-35: Sv39 MMU Architecture & Contract](../history/decisions/35-sv39-mmu-architecture-and-contract.md)
 - [Experiment 36: Memory, Cache & 50 MHz Timing Lessons](../history/experiments/36-memory-cache-and-50mhz-timing-lessons.md)
