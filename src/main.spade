@@ -50,7 +50,7 @@ mod timer;
 mod uart;
 mod util;
 
-use ingrid_spade::alu::ingrid_alu;
+use ingrid_spade::alu::ingrid_alu_core;
 use ingrid_spade::avalon_mm::{AvalonMasterMM, require_avalon_width};
 use ingrid_spade::bitmanip::ingrid_bitmanip_core;
 use ingrid_spade::common::{
@@ -306,6 +306,9 @@ enum CoreState {
 
 struct PreparedExec {
     alu_op: AluOp,
+    alu_shamt: uint<6>,
+    alu_rshift_is_w: bool,
+    alu_rshift_sign: bool,
     a: uint<64>,
     b: uint<64>,
     write_data: uint<64>,
@@ -398,7 +401,6 @@ entity ingrid_spade_core(
     decl next_data_translated;
     decl next_mmu_req_sent;
     decl next_in_mmu_translate;
-    decl next_pmp_use_ptw_g;
     decl next_pmp_core_g;
     decl next_pmp_hi_one;
     decl next_pmp_two_g;
@@ -441,7 +443,8 @@ entity ingrid_spade_core(
     }) = next_fetched;
     reg(clk) fetch_lo_half_r: uint<16> reset(rst: 0u16) = next_fetch_lo_half;
     reg(clk) prepared: PreparedExec reset(rst: PreparedExec {
-        alu_op: AluOp::ADD, a: 0, b: 0, write_data: 0, rd: 0,
+        alu_op: AluOp::ADD, alu_shamt: 0u6, alu_rshift_is_w: false, alu_rshift_sign: false,
+        a: 0, b: 0, write_data: 0, rd: 0,
         is_alu: false, is_bitmanip: false, bitmanip_op: BitManipOp::None,
         bitmanip_rot_sh: 0u6,
         is_multiply: false, is_divide: false,
@@ -490,9 +493,6 @@ entity ingrid_spade_core(
     // Pre-registered PMP check inputs (decouples FSM state/translation muxes
     // from `pmp_access_allowed_pa32` with zero extra cycles on aligned accesses).
     reg(clk) in_mmu_translate_r: bool reset(rst: false) = next_in_mmu_translate;
-    // Dedicated low-fanout copy of `in_mmu_translate_r` driving only the 30-bit
-    // PMP granule mux (avoids FO=764 bloat on shared PMP paths).
-    reg(clk) pmp_use_ptw_g_r: bool reset(rst: false) = next_pmp_use_ptw_g;
     reg(clk) pmp_core_g_r: uint<30> reset(rst: 0u30) = next_pmp_core_g;
     reg(clk) pmp_hi_one_r: bool reset(rst: false) = next_pmp_hi_one;
     reg(clk) pmp_two_g_r: bool reset(rst: false) = next_pmp_two_g;
@@ -641,7 +641,14 @@ entity ingrid_spade_core(
         instret_retire: instret_retire,
     );
 
-    let alu = inst ingrid_alu(op: prepared.alu_op, a: prepared.a, b: prepared.b);
+    let alu = inst ingrid_alu_core(
+        op: prepared.alu_op,
+        a: prepared.a,
+        b: prepared.b,
+        shamt: prepared.alu_shamt,
+        rshift_is_w: prepared.alu_rshift_is_w,
+        rshift_sign: prepared.alu_rshift_sign,
+    );
     let bitmanip_result = inst ingrid_bitmanip_core(
         op: prepared.bitmanip_op, a: prepared.a, b: prepared.b, rot_sh: prepared.bitmanip_rot_sh,
     );
@@ -794,11 +801,10 @@ entity ingrid_spade_core(
     } else {
         memory_access_size(prepared.memory_op)
     };
-    let pmp_check_g: uint<30> = if pmp_use_ptw_g_r {
-        trunc(mmu.ptw_addr_raw >> 2)
-    } else {
-        pmp_core_g_r
-    };
+    // All PMP inputs launch straight from pure FFs (`pmp_core_g_r` directly
+    // shadows `mmu.ptw_addr_r` via `mmu.ptw_addr_update_en`/`ptw_addr_next`,
+    // completely removing `in_mmu_translate_r` from the PMP cone!).
+    let pmp_check_g: uint<30> = pmp_core_g_r;
     let pmp_check_hi_one: bool = pmp_hi_one_r;
     let pmp_check_two_g: bool = pmp_two_g_r;
     let pmp_check_is_m: bool = pmp_is_m_r;
@@ -1265,11 +1271,27 @@ entity ingrid_spade_core(
     // is only ever read in `FetchHiResponse` after PMP succeeded).
     let next_fetch_lo_half = if awaiting_fetch { beat1_half0 } else { fetch_lo_half_r };
 
-    // Precompute bitmanip rotator shift amount in `Execute` so `rot_r64_r4`
-    // launches directly from pure FFs in `Compute` (removes 6-bit subtractor
-    // and FO=64 select ahead of the rotator).
+    // Precompute ALU and bitmanip shift controls in `Execute` so both radix-4
+    // barrel shifters launch directly from pure FFs in `Compute`.
     let prep_sh6: uint<6> = trunc(prepare_b);
     let prep_sh5: uint<5> = trunc(prepare_b);
+    let prep_alu_is_word_shift = match decoded.alu_op {
+        AluOp::SLLW => true,
+        AluOp::SRLW => true,
+        AluOp::SRAW => true,
+        _ => false,
+    };
+    let prep_alu_rshift_is_w = match decoded.alu_op {
+        AluOp::SRLW => true,
+        AluOp::SRAW => true,
+        _ => false,
+    };
+    let prep_alu_shamt: uint<6> = if prep_alu_is_word_shift { zext(prep_sh5) } else { prep_sh6 };
+    let prep_alu_rshift_sign: bool = match decoded.alu_op {
+        AluOp::SRA => (prepare_a >> 63) != 0u64,
+        AluOp::SRAW => ((prepare_a >> 31) & 1u64) != 0u64,
+        _ => false,
+    };
     let prep_neg_sh6: uint<6> = trunc(0u6 - prep_sh6);
     let prep_neg_sh5: uint<5> = trunc(0u5 - prep_sh5);
     let prep_rot_sh: uint<6> = match decoded.bitmanip_op {
@@ -1285,6 +1307,9 @@ entity ingrid_spade_core(
     let next_prepared = if executing {
         PreparedExec {
             alu_op: decoded.alu_op,
+            alu_shamt: prep_alu_shamt,
+            alu_rshift_is_w: prep_alu_rshift_is_w,
+            alu_rshift_sign: prep_alu_rshift_sign,
             a: prepare_a,
             b: prepare_b,
             write_data: rs2,
@@ -1471,7 +1496,6 @@ entity ingrid_spade_core(
         || beat1_needs_hi_translate
         || (computing && (compute_is_data_op || prepared.is_cbo) && data_needs_mmu);
     let next_in_mmu_translate = entering_mmu_translate || (in_mmu_translate_r && !mmu_done);
-    let next_pmp_use_ptw_g = next_in_mmu_translate;
 
     let compute_uses_addr_pmp = compute_is_data_op || compute_taken_target;
     let entering_fetch_seq_non_compute = csr_commit_done
@@ -1481,7 +1505,9 @@ entity ingrid_spade_core(
     let atomic_after_done_ok = atomic_order_after && !rst && order_ack && !sc_failed_r;
     let pmp_g_plus_1: uint<31> = trunc(zext(pmp_core_g_r) + 1u31);
     let pmp_g_plus_1_carry: bool = (pmp_g_plus_1 >> 30) != 0u31;
-    let next_pmp_core_g: uint<30> = if fetch_translate_ok || fetch_hi_translate_ok
+    let next_pmp_core_g: uint<30> = if mmu.ptw_addr_update_en {
+        trunc(mmu.ptw_addr_next >> 2)
+    } else if fetch_translate_ok || fetch_hi_translate_ok
         || data_translate_ok || cbo_translate_ok {
         trunc(mmu.rsp_paddr >> 2)
     } else if awaiting_fetch {
