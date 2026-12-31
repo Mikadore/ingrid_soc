@@ -28,11 +28,13 @@ const std = @import("std");
 const kernel = @import("kernel");
 const arch = kernel.arch;
 const fdt = kernel.fdt;
+const frame_alloc = kernel.frame_alloc;
 const ipc = kernel.ipc_v2;
 const log_mod = kernel.log;
 const m2s_events = kernel.m2s_events;
 const mem = kernel.mem;
 const mmio = kernel.mmio;
+const mmu = kernel.mmu;
 const opensbi = kernel.opensbi;
 const panic_mod = kernel.panic;
 const platform = kernel.platform;
@@ -51,6 +53,7 @@ const boot_log = std.log.scoped(.boot);
 const fdt_log = std.log.scoped(.fdt);
 const plic_log = std.log.scoped(.plic);
 const mem_log = std.log.scoped(.mem);
+const vm_log = std.log.scoped(.vm);
 const timer_log = std.log.scoped(.timer);
 const ipc_log = std.log.scoped(.ipc);
 const irq_log = std.log.scoped(.irq);
@@ -83,6 +86,11 @@ var mbox_irq_count: u64 = 0;
 var uart_irq_count: u64 = 0;
 var timer_queue: timer.DefaultQueue = undefined;
 var result_writer: ?mem.ResultWriter = null;
+
+// 4 KiB two-bitmap metadata page for 64 MiB DDR3 (16,384 x 4 KiB frames) in .bss.
+var frame_alloc_meta: [frame_alloc.PageSize]u8 align(frame_alloc.PageSize) = @splat(0);
+var phys_alloc: frame_alloc.Allocator = undefined;
+var kernel_as: mmu.AddressSpace = .{};
 
 var uart_rx_ring: [32]u8 = @splat(0);
 var uart_rx_head: usize = 0;
@@ -533,6 +541,123 @@ export fn kernelMain(hartid: u64, dtb_addr: u64) callconv(.c) noreturn {
         },
     );
     if (!handles.stack_guard.isIntact()) @panic("stack guard corrupted");
+
+    // 4b. Initialize physical frame allocator (user's `frame_alloc.Allocator`)
+    //     over FDT RAM, reserving OpenSBI, DTB, kernel image, metadata, and stack.
+    const ram_range = if (cfg.memoryRegions().len > 0)
+        cfg.memoryRegions()[0]
+    else
+        frame_alloc.platformDdrRange();
+
+    var reserved_buf: [fdt.max_reserved_regions + 4]frame_alloc.PhysRange = undefined;
+    var reserved_len: usize = 0;
+    for (cfg.reservedRegions()) |r| {
+        reserved_buf[reserved_len] = r;
+        reserved_len += 1;
+    }
+    reserved_buf[reserved_len] = .{
+        .start = handles.layout.image.base,
+        .end = handles.layout.image.end(),
+    };
+    reserved_len += 1;
+    reserved_buf[reserved_len] = .{
+        .start = handles.layout.stack_guard.base,
+        .end = handles.layout.stack.end(),
+    };
+    reserved_len += 1;
+    const meta_base: u64 = @intFromPtr(&frame_alloc_meta);
+    reserved_buf[reserved_len] = .{
+        .start = meta_base,
+        .end = meta_base + frame_alloc_meta.len,
+    };
+    reserved_len += 1;
+
+    phys_alloc = frame_alloc.Allocator.init(
+        &frame_alloc_meta,
+        ram_range,
+        reserved_buf[0..reserved_len],
+    ) catch @panic("frame_alloc init failed");
+
+    const fa_stats = phys_alloc.stats();
+    vm_log.info(
+        "frame_alloc total={d} free={d} reserved={d} alloc={d}",
+        .{ fa_stats.total_pages, fa_stats.free_pages, fa_stats.reserved_pages, fa_stats.allocated_pages },
+    );
+
+    // 4c. Build identity-mapped Sv39 page tables via user's `mmu.AddressSpace`
+    //     and activate live hardware Sv39 virtual memory (`satp.MODE = 8`).
+    const frames = mmu.FrameSource.fromFrameAllocator(&phys_alloc);
+    const phys_map = mmu.PhysMap{ .offset = 0 };
+    kernel_as = mmu.AddressSpace.init(frames, phys_map) catch @panic("mmu AddressSpace init failed");
+
+    // DDR3 main memory (`0x8000_0000..0x8400_0000`) as 2 MiB megapages:
+    // megapage(s) containing the kernel image get RWX (text+rodata+bss share
+    // the 0x8020_0000 megapage); all remaining DDR3 megapages stay RW (W^X).
+    const kernel_rwx = mmu.MapFlags{
+        .r = true,
+        .w = true,
+        .x = true,
+        .g = true,
+        .a = true,
+        .d = true,
+    };
+    var ddr_va = ram_range.start & ~(mmu.MegapageSize - 1);
+    while (ddr_va < ram_range.end) : (ddr_va += mmu.MegapageSize) {
+        const seg_end = ddr_va + mmu.MegapageSize;
+        const overlaps_img = ddr_va < handles.layout.image.end() and handles.layout.image.base < seg_end;
+        const flags = if (overlaps_img) kernel_rwx else mmu.MapFlags.kernel_rw;
+        kernel_as.map(ddr_va, ddr_va, .mib2, flags, frames) catch @panic("mmu map DDR3 failed");
+    }
+
+    // Shared BRAM (`cfg.shared_bram`, `0x4000..0x8000`) as 4 KiB `mmio_rw` pages.
+    var bram_va = bram_info.base & ~(mmu.PageSize - 1);
+    const bram_end = (bram_info.base + bram_info.size + mmu.PageSize - 1) & ~(mmu.PageSize - 1);
+    while (bram_va < bram_end) : (bram_va += mmu.PageSize) {
+        kernel_as.map(bram_va, bram_va, .kib4, mmu.MapFlags.mmio_rw, frames) catch @panic("mmu map shared BRAM failed");
+    }
+
+    // Low MMIO page(s) covering UART (`0x20100`), mailbox (`0x20000`), cache_ctrl (`0x20300`).
+    const mmio_addrs = [_]u64{
+        uart_info.base,
+        mbox_info.base,
+        if (cfg.cache_ctrl) |cc| cc.base else platform.cache_ctrl.base,
+    };
+    for (mmio_addrs) |raw_addr| {
+        const page = raw_addr & ~(mmu.PageSize - 1);
+        kernel_as.map(page, page, .kib4, mmu.MapFlags.mmio_rw, frames) catch |err| switch (err) {
+            error.AlreadyMapped => {},
+            else => @panic("mmu map low MMIO failed"),
+        };
+    }
+
+    // SiFive PLIC (`0x0C00_0000..0x0C40_0000`) as 2 MiB `mmio_rw` megapages.
+    var plic_va = plic_info.base & ~(mmu.MegapageSize - 1);
+    const plic_end = (plic_info.base + plic_info.size + mmu.MegapageSize - 1) & ~(mmu.MegapageSize - 1);
+    while (plic_va < plic_end) : (plic_va += mmu.MegapageSize) {
+        kernel_as.map(plic_va, plic_va, .mib2, mmu.MapFlags.mmio_rw, frames) catch @panic("mmu map PLIC failed");
+    }
+
+    // Sanity-check software walk before turning on hardware Sv39 translation.
+    const live_pc = arch.currentPc();
+    const plic_claim_addr = plic_info.base + plic.claimCompleteOffset(plic.default_s_context);
+    const pc_tr = kernel_as.translate(live_pc) catch @panic("mmu walk PC failed");
+    const plic_tr = kernel_as.translate(plic_claim_addr) catch @panic("mmu walk PLIC failed");
+    if (pc_tr.phys != live_pc or plic_tr.phys != plic_claim_addr) {
+        @panic("mmu identity walk mismatch");
+    }
+
+    const satp_val = kernel_as.satpValue() catch @panic("mmu satpValue failed");
+    arch.writeSatp(satp_val);
+    arch.sfenceVmaAll();
+    const live_satp = arch.readSatp();
+    if ((live_satp >> 60) != arch.satp_mode_sv39 or live_satp != satp_val) {
+        @panic("sv39 satp activation failed");
+    }
+    const post_vm_stats = phys_alloc.stats();
+    vm_log.info(
+        "sv39=on satp=0x{x} root=0x{x} pt_frames={d} free={d}",
+        .{ live_satp, kernel_as.rootPhys(), post_vm_stats.allocated_pages, post_vm_stats.free_pages },
+    );
 
     // 5. Initialize IPC v2 in `cfg.shared_bram` (`0x5000..0x7FFF`).
     var ipc_channel = ipc.Channel.init(&dyn_ipc) catch @panic("ipc init failed");
