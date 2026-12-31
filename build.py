@@ -66,6 +66,7 @@ from pybuild.config.project import (
     HpsToolConfig,
     IpTestConfig,
     LinuxFlowConfig,
+    LinuxRv64Config,
     OpenSbiConfig,
     PlatformDesignerConfig,
     ProjectConfig,
@@ -1743,6 +1744,38 @@ def project(root: Path) -> ProjectConfig:
         platform_isa="rv64imac_zicsr_zifencei",
     )
 
+    buildroot_source = SourceCheckout(
+        name="buildroot",
+        repo="https://github.com/buildroot/buildroot.git",
+        # Upstream 2026.02.3 LTS tag, verified against the peeled commit object.
+        ref=commit_ref("679b9ead7620bbf193620d1ebf56f53c1764d37a"),
+        tag="2026.02.3",
+        dest=_P("build/src/buildroot"),
+        description="Buildroot 2026.02.3 LTS for minimal RV64IMAC soft-float Linux 6.12 + BusyBox initramfs",
+    )
+    linux_rv64 = LinuxRv64Config(
+        source_name="buildroot",
+        external_dir=_P("platform/linux-rv64"),
+        defconfig="ingrid_rv64imac_defconfig",
+        build_script=_P("platform/linux-rv64/build_linux_rv64.py"),
+        dts_script=_P("platform/linux-rv64/gen_linux_dts.py"),
+        audit_script=_P("platform/linux-rv64/audit_linux_rv64.py"),
+        inputs=(
+            _P("platform/linux-rv64/external.desc"),
+            _P("platform/linux-rv64/external.mk"),
+            _P("platform/linux-rv64/Config.in"),
+            _P("platform/linux-rv64/configs/ingrid_rv64imac_defconfig"),
+            _P("platform/linux-rv64/board/ingrid/linux-6.12.config"),
+            _P("platform/linux-rv64/board/ingrid/rootfs_overlay/init"),
+            _P("platform/linux-rv64/board/ingrid/rootfs_overlay/etc/profile"),
+        ),
+        build_dir=_P("build/linux-rv64"),
+        dl_dir=_P("build/linux-rv64/dl"),
+        jump_addr=platform_map.opensbi_jump_addr,
+        ddr_end=platform_map.ddr_core.end,
+        max_image_bytes=16 * 1024 * 1024,
+    )
+
     return ProjectConfig(
         root=root,
         name="ingrid_soc_reborn",
@@ -1762,6 +1795,7 @@ def project(root: Path) -> ProjectConfig:
         uart_rx_probe=uart_rx_probe,
         ddr_proof=ddr_proof,
         opensbi=opensbi,
+        linux_rv64=linux_rv64,
         sim=sim,
         hello=hello,
         rv64_bringup=rv64_bringup,
@@ -1770,6 +1804,6 @@ def project(root: Path) -> ProjectConfig:
         spade=spade,
         linux=linux,
         image=image,
-        sources=(uboot, linux_source, opensbi_source),
+        sources=(uboot, linux_source, opensbi_source, buildroot_source),
         decisions=ALL_DECISIONS,
     )

@@ -1,0 +1,49 @@
+# Ingrid SoC RV64IMAC (soft-float lp64) minimal Linux 6.12 LTS + BusyBox initramfs
+# Target bitstream: c44bfc2 (RV64IMACSU, Sv39 Svade, SiFive PLIC, 64 MiB DDR3, 50 MHz)
+
+# Architecture: strict soft-float RV64IMAC / lp64 (NO F, NO D, NO V)
+BR2_riscv=y
+BR2_riscv_custom=y
+BR2_RISCV_ISA_RVI=y
+BR2_RISCV_ISA_RVM=y
+BR2_RISCV_ISA_RVA=y
+BR2_RISCV_ISA_RVC=y
+# BR2_RISCV_ISA_RVF is not set
+# BR2_RISCV_ISA_RVD is not set
+# BR2_RISCV_ISA_RVV is not set
+BR2_RISCV_64=y
+BR2_RISCV_ABI_LP64=y
+
+# Build options: compact static musl userspace
+BR2_OPTIMIZE_S=y
+BR2_STATIC_LIBS=y
+
+# Internal Buildroot toolchain: musl + Linux 6.12 LTS headers + GCC 14.x (C-only)
+BR2_TOOLCHAIN_BUILDROOT_MUSL=y
+BR2_KERNEL_HEADERS_6_12=y
+BR2_GCC_VERSION_14_X=y
+# BR2_TOOLCHAIN_BUILDROOT_CXX is not set
+
+# System configuration
+BR2_TARGET_GENERIC_HOSTNAME="ingrid-rv64"
+BR2_TARGET_GENERIC_ISSUE="Welcome to Ingrid RV64IMAC Linux (DE10-Nano)"
+BR2_INIT_NONE=y
+BR2_ROOTFS_DEVICE_CREATION_STATIC=y
+BR2_ROOTFS_OVERLAY="$(BR2_EXTERNAL_INGRID_RV64_PATH)/board/ingrid/rootfs_overlay"
+# BR2_TARGET_GENERIC_GETTY is not set
+
+# BusyBox userspace
+BR2_PACKAGE_BUSYBOX=y
+
+# Linux 6.12 LTS kernel (uncompressed Image with embedded initramfs)
+BR2_LINUX_KERNEL=y
+BR2_LINUX_KERNEL_CUSTOM_VERSION=y
+BR2_LINUX_KERNEL_CUSTOM_VERSION_VALUE="6.12.91"
+BR2_LINUX_KERNEL_USE_CUSTOM_CONFIG=y
+BR2_LINUX_KERNEL_CUSTOM_CONFIG_FILE="$(BR2_EXTERNAL_INGRID_RV64_PATH)/board/ingrid/linux-6.12.config"
+BR2_LINUX_KERNEL_IMAGE=y
+# BR2_LINUX_KERNEL_DTS_SUPPORT is not set
+
+# Rootfs packaging: embedded initramfs inside Linux Image (zero HPS boot-format change)
+BR2_TARGET_ROOTFS_INITRAMFS=y
+# BR2_TARGET_ROOTFS_TAR is not set

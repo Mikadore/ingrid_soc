@@ -452,6 +452,30 @@ records**. For current behavior, always consult the living docs under
   and clean `ingrid build docs`. (Simulation and host verification; no DE10-Nano
   hardware run in this change.)
 
+### Phase 18 — Buildroot RV64IMAC Linux 6.12 LTS Live DE10-Nano Bring-Up (2026-12-31)
+- **Buildroot `2026.02.3` LTS + Linux `6.12.91` LTS external tree
+  (`platform/linux-rv64/`, `build.py`, `pybuild/`):** Added pinned Buildroot
+  source checkout (`679b9ead7620`), `br2-external` configuration targeting
+  strict soft-float `RV64IMAC`/`lp64` static `musl` BusyBox + embedded gzip
+  initramfs (`CONFIG_FPU=n`, `CONFIG_VECTOR=n`, `CONFIG_SMP=n`,
+  `CONFIG_HZ_100=y`, `CONFIG_NONPORTABLE=y`, `CONFIG_HVC_RISCV_SBI=y`,
+  `CONFIG_SERIAL_EARLYCON_RISCV_SBI=y`, `CONFIG_STRICT_KERNEL_RWX=n`),
+  dedicated `c44bfc2`-safe Linux DTB generator (`gen_linux_dts.py` omitting
+  `zicboz`/`zicond`), static ELF/DTB/Image auditor (`audit_linux_rv64.py`), and
+  Ninja target `uv run ingrid build linux-rv64`.
+- **Verified across static audit, Verilator `hps-sim`, and live DE10-Nano +
+  Pi Zero 2 W silicon (`c44bfc2` bitstream, zero Quartus recompile):**
+  Produced a `2.59 MiB` (`2,712,552 B`) `Image` with `0` FP/V/`Zicboz`/`Zicond`
+  instructions across `vmlinux` (`495,853` insns) and `busybox` (`216,544`
+  insns), verified OpenSBI v1.6 → Linux `earlycon: sbi0` handoff in Verilator
+  `ingrid_fabric_sim` (`0` DDR violations), and booted live DE10-Nano hardware
+  to an interactive U-mode BusyBox `/bin/sh` prompt over `/dev/serial0` in
+  `20.1 s` (`57 MiB` free RAM, zero `ingrid_cache_ctrl` errors, verbatim
+  `uname -a`, `/proc/cpuinfo`, `free -m`, `/proc/interrupts`, `/proc/cmdline`,
+  `ls /`)
+  ([linux-rv64-bringup](../getting-started/linux-rv64-bringup.md),
+  [38-buildroot-linux-rv64-board-bringup](bringup-log/38-buildroot-linux-rv64-board-bringup.md)).
+
 ---
 
 ## Legacy Document ID Lookup (`docs/01`–`docs/29`)

@@ -1,0 +1,140 @@
+# Buildroot RV64IMAC Linux 6.12 LTS Bring-Up (`linux-rv64`)
+
+This guide documents Ingrid's **soft-float RV64IMAC Linux 6.12 LTS + embedded
+BusyBox initramfs** build flow (`platform/linux-rv64/`) and supervised live
+DE10-Nano + Raspberry Pi Zero 2 W hardware boot over OpenSBI v1.6.
+
+> [!NOTE]
+> **Verified on live DE10-Nano silicon (`c44bfc2` bitstream, 2026-12-31):**
+> The Buildroot `2026.02.3` LTS + Linux `6.12.91` LTS `Image` (`2,712,552 B` /
+> `2.59 MiB`) boots on the unmodified 50 MHz timing-closed `c44bfc2` FPGA
+> bitstream (`/boot/soc_system.rbf`, SHA-256 `cfd1440e…`, ASM `0x03DE433E`)
+> through OpenSBI v1.6 (`earlycon=sbi` + `console=hvc0`) to an interactive
+> U-mode BusyBox `/bin/sh` prompt in `20.1 s` with `57 MiB` free RAM and zero
+> `ingrid_cache_ctrl` errors. See
+> [Bring-Up Log 38](../history/bringup-log/38-buildroot-linux-rv64-board-bringup.md).
+
+---
+
+## 1. Architecture & Boot Chain
+
+Linux runs on `ingrid_spade_core` using the exact same 3-segment DDR3 handoff
+as the OpenSBI Zig kernel (zero `ingrid-hps` boot-format changes and zero
+custom Linux serial driver required):
+
+```text
+BRAM stage-0 bootloader (0x0000, BOOT_FLAG_OPENSBI)
+  -> OpenSBI v1.6 fw_jump.bin @ 0x8000_0000 (135,656 B; ingrid_uart + ingrid_clint + ingrid_srst + PLIC)
+  -> c44bfc2 Linux DTB (ingrid-linux.dtb) @ 0x801F_0000 (2,001 B; chosen bootargs + c44bfc2 ISA)
+  -> Linux 6.12.91 LTS Image + embedded BusyBox initramfs @ 0x8020_0000 (2.59 MiB)
+       - Higher-half Sv39 paging (Svade read-only PTW, ASIDLEN=0, 32-bit PA)
+       - Console: earlycon=sbi -> console=hvc0 (CONFIG_HVC_RISCV_SBI via OpenSBI DBCN/legacy)
+       - Timer: SBI TIME (CLINT @ 50 MHz, CONFIG_HZ_100=y, NO_HZ_IDLE=y)
+       - Userspace: static musl BusyBox (/init -> setsid -c /bin/sh -l on /dev/hvc0)
+```
+
+### Key Hardware Constraints Enforced by the Build
+
+| Constraint (`c44bfc2` silicon) | Enforcement in `platform/linux-rv64/` |
+|---|---|
+| **No FPU (`F`/`D`) or Vector (`V`)** | Buildroot `BR2_riscv_custom=y`, `RV64IMAC`, `BR2_RISCV_ABI_LP64=y`, `BR2_TOOLCHAIN_BUILDROOT_MUSL=y`, `BR2_STATIC_LIBS=y`; Linux `CONFIG_FPU=n`, `CONFIG_VECTOR=n`, `CONFIG_SMP=n`. Audited to `0` FP/V instructions across `vmlinux` and `busybox`. |
+| **No `Zicboz` / `Zicond` on `c44bfc2` bitstream** | `platform/linux-rv64/gen_linux_dts.py` renders a dedicated `build/linux-rv64/ingrid-linux.dtb` from `build.py`'s `PlatformMapConfig` omitting `zicboz`, `zicond`, and `riscv,cboz-block-size`; Linux disables `CONFIG_RISCV_ISA_ZICBOZ`, `CONFIG_RISCV_ISA_ZICOND`, `CONFIG_RISCV_ISA_ZICBOM`, `CONFIG_RISCV_ISA_SVPBMT`, `CONFIG_RISCV_DMA_NONCOHERENT`. Audited to `0` `cbo.zero`/`czero.*` instructions. |
+| **64 MiB DDR3 budget (`0x8000_0000..0x83FF_FFFF`)** | Unneeded subsystems (`MODULES`, `BLOCK`, `NET`, `PCI`, `USB`, `DRM`, `DEBUG_INFO`, `STRICT_KERNEL_RWX`) disabled; `CC_OPTIMIZE_FOR_SIZE=y` + gzipped embedded initramfs yields a `2.59 MiB` `Image` leaving `~57 MiB` free RAM at runtime. |
+| **50 MHz sequential core (~5.6 MIPS)** | `CONFIG_HZ_100=y`, `CONFIG_NO_HZ_IDLE=y`, `CONFIG_RISCV_EMULATED_UNALIGNED_ACCESS=y` (avoiding boot-time probing overhead). |
+| **SBI console (`hvc0`)** | `CONFIG_NONPORTABLE=y` (required by `CONFIG_HVC_RISCV_SBI`), `CONFIG_SERIAL_EARLYCON_RISCV_SBI=y`, `CONFIG_HVC_RISCV_SBI=y`, `CONFIG_RISCV_SBI_V01=y`. |
+
+---
+
+## 2. Repository Layout (`platform/linux-rv64/`)
+
+All Buildroot external-tree files live under `platform/linux-rv64/` (never under
+`src/`, which Swim reserves exclusively for Spade modules):
+
+- `platform/linux-rv64/external.desc`, `external.mk`, `Config.in` — Buildroot
+  `br2-external` metadata (`INGRID_RV64`).
+- `platform/linux-rv64/configs/ingrid_rv64imac_defconfig` — strict soft-float
+  `RV64IMAC`/`lp64` musl + static BusyBox + Linux `6.12.91` LTS + embedded
+  initramfs configuration.
+- `platform/linux-rv64/board/ingrid/linux-6.12.config` — minimal UP Sv39 Linux
+  6.12 kernel configuration.
+- `platform/linux-rv64/board/ingrid/rootfs_overlay/init` & `etc/profile` — PID 1
+  `/init` mounting `/proc`, `/sys`, `/dev`, `/tmp`, `/run`, `/dev/pts` and
+  launching a respawning interactive BusyBox shell on `/dev/hvc0`.
+- `platform/linux-rv64/gen_linux_dts.py` — renders `build/linux-rv64/ingrid-linux.dts`
+  from `PlatformMapConfig` in `build.py`.
+- `platform/linux-rv64/build_linux_rv64.py` — out-of-tree Buildroot runner
+  (sanitizes `PATH`/env, handles minimal host Perl via complete Perl shim when
+  present on `PATH`, uses `BR2_JLEVEL=<cpus>` and `mold` for host linking when
+  available, and supports fast incremental kernel/overlay rebuilds).
+- `platform/linux-rv64/audit_linux_rv64.py` — static ABI, ISA, `Image` header,
+  DDR3 budget, and DTB gate producing `build/linux-rv64/linux-rv64.audit.txt`.
+
+---
+
+## 3. Host Build & Static Audit (via Ninja)
+
+Fetch the pinned Buildroot `2026.02.3` LTS checkout (explicit, one-time) and
+build the Linux `Image`, DTB, and static audit through the Ninja graph:
+
+```sh
+# 1. Fetch pinned Buildroot 2026.02.3 LTS source (commit 679b9ead7620)
+uv run ingrid sources fetch --source buildroot
+
+# 2. Build c44bfc2 Linux DTB, soft-float RV64IMAC toolchain + BusyBox + Linux 6.12.91 Image, and run static audit
+uv run ingrid build linux-rv64
+
+# 3. Inspect the static ABI / ISA / DTB audit report
+cat build/linux-rv64/linux-rv64.audit.txt
+```
+
+Host prerequisites for Buildroot: GNU `make`, `gcc`, `g++`, GNU `patch` (`>= 2.7`),
+`perl` (with core modules `English`, `ExtUtils::MakeMaker`, `Thread::Queue`,
+`FindBin`, `IPC::Cmd`), `bison`, `flex`, `bc`, `cpio`, `rsync`, `unzip`, `file`,
+`wget`, `dtc` (and optionally `mold` for faster host linking).
+
+Produced artifacts under `build/linux-rv64/`:
+
+- `build/linux-rv64/Image` — uncompressed Linux 6.12.91 LTS + embedded BusyBox initramfs (`0x8020_0000`)
+- `build/linux-rv64/ingrid-linux.dtb` — `c44bfc2`-compatible Device Tree Blob (`0x801F_0000`)
+- `build/linux-rv64/vmlinux` — ELF64 kernel image (for symbol/ISA inspection)
+- `build/linux-rv64/busybox` — static musl ELF64 BusyBox binary (for ISA inspection)
+- `build/linux-rv64/linux-rv64.audit.txt` — static audit report (`PASS`)
+
+---
+
+## 4. Supervised Live DE10-Nano + Pi Zero 2 W Boot
+
+Ensure the `c44bfc2` FPGA bitstream (`/boot/soc_system.rbf`, SHA-256
+`cfd1440e…`, ASM `0x03DE433E`) is loaded on the DE10-Nano and OpenSBI v1.6
+(`fw_jump.bin`) + `ingrid-hps` are staged under `/root/opensbi-mvp/` per
+[opensbi-board-runbook.md](opensbi-board-runbook.md).
+
+1. **Copy the Linux `Image` and `ingrid-linux.dtb` to the DE10-Nano HPS:**
+   ```sh
+   ssh de10nano 'mkdir -p /root/linux-rv64'
+   scp build/linux-rv64/Image build/linux-rv64/ingrid-linux.dtb de10nano:/root/linux-rv64/
+   ```
+2. **Attach to the Pi Zero 2 W fabric UART (`115200 8N1`):**
+   ```sh
+   ssh pi-zero 'picocom -b 115200 /dev/serial0'
+   ```
+   *(When automating scripted commands over `/dev/serial0`, pace TX bytes at
+   ~20–25 ms/byte so polled `hvc0` never overruns `ingrid_uart`'s 16-byte RX FIFO.)*
+3. **Stage and launch Linux via OpenSBI v1.6 warm reboot from the DE10-Nano HPS:**
+   ```sh
+   ssh de10nano '/root/opensbi-mvp/ingrid-hps core reboot \
+     --mode opensbi \
+     --opensbi /root/opensbi-mvp/fw_jump.bin \
+     --dtb /root/linux-rv64/ingrid-linux.dtb \
+     --payload /root/linux-rv64/Image \
+     --timeout-ms 15000'
+   ```
+4. **Confirm the interactive BusyBox prompt (`ingrid-rv64:~#`) on `/dev/serial0`:**
+   - OpenSBI v1.6 prints its banner and jumps to `0x8020_0000` (`S-mode`, `a1 = 0x801f_0000`).
+   - Linux `6.12.91-ingrid` brings up `earlycon: sbi0`, parses OpenSBI `/reserved-memory`, enables Sv39 (`ASID allocator disabled (0 bits)`), reports `Memory: 60500K/65536K available`, maps `riscv-plic`, switches console to `hvc0` (`~7.6 s`), and runs `/init` (`~20.1 s`).
+   - At `ingrid-rv64:~#`, run `uname -a`, `cat /proc/cpuinfo`, `free -m`, `cat /proc/interrupts`, `cat /proc/cmdline`, and `ls /`.
+5. **Verify post-boot cache/bus health on the DE10-Nano HPS:**
+   ```sh
+   ssh de10nano '/root/opensbi-mvp/ingrid-hps cache status'
+   ```
+   Confirm `ERRORS: OVERLAP clear, TIMEOUT clear, PROTOCOL clear, UNMAPPED clear`.
