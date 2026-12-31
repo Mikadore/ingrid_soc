@@ -160,7 +160,10 @@ With the S-mode kernel running:
    ```
    Verify `epoch` increments cleanly and a second
    `./ingrid-hps ipc smoke --echo "opensbi-board-reboot-ok"` succeeds after
-   reboot.
+   reboot. Note: `--mode opensbi` always requires re-staging `--opensbi`,
+   `--dtb`, and `--payload` (`--no-stage` is intentionally rejected because
+   upstream OpenSBI `fw_jump.bin` mutates `.data` boot-lottery globals and
+   patches the DTB in place on first boot).
 
 ## 6. Post-Bring-Up Record
 

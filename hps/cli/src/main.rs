@@ -505,10 +505,10 @@ enum CoreCommand {
         /// Payload binary (or S-mode kernel.bin in --mode opensbi) to stage into DDR while held in reset.
         #[arg(long, value_name = "FILE", conflicts_with = "no_stage")]
         payload: Option<String>,
-        /// OpenSBI fw_jump.bin staged at --opensbi-addr (required when staging in --mode opensbi).
+        /// OpenSBI fw_jump.bin staged at --opensbi-addr (required in --mode opensbi).
         #[arg(long, value_name = "FILE", conflicts_with = "no_stage")]
         opensbi: Option<String>,
-        /// Flattened Device Tree (.dtb) staged at --dtb-addr (required when staging in --mode opensbi).
+        /// Flattened Device Tree (.dtb) staged at --dtb-addr (required in --mode opensbi).
         #[arg(long, value_name = "FILE", conflicts_with = "no_stage")]
         dtb: Option<String>,
         /// Core DDR address for OpenSBI fw_jump.bin (default: 0x80000000).
@@ -520,7 +520,7 @@ enum CoreCommand {
         /// Core DDR address for kernel.bin in --mode opensbi (default: 0x80200000).
         #[arg(long, value_parser = parse_u64_auto)]
         kernel_addr: Option<u64>,
-        /// Reuse an image already present in DDR (zero DDR writes; requires --img-len).
+        /// Reuse an image already present in DDR for --mode m or --mode s (zero DDR writes; requires --img-len; unsupported with --mode opensbi).
         #[arg(long, conflicts_with = "payload")]
         no_stage: bool,
         /// Image byte length in DDR when using --no-stage.
@@ -2354,25 +2354,24 @@ fn run_core(hps: &IngridHps, cmd: CoreCommand) -> i32 {
             dev_mem,
         } => {
             let (source, resolved_base, resolved_entry, resolved_dtb_addr) = if no_stage {
+                if mode == BootMode::OpenSbi {
+                    eprintln!(
+                        "Error: --no-stage is not supported with --mode opensbi \
+                         (OpenSBI fw_jump mutates .data and patches the DTB in place; \
+                         re-stage --opensbi, --dtb, and --payload instead)"
+                    );
+                    return 2;
+                }
                 let Some(len) = img_len else {
                     eprintln!("Error: --no-stage requires --img-len <BYTES>");
                     return 2;
                 };
-                let b = if mode == BootMode::OpenSbi {
-                    opensbi_addr.or(base).unwrap_or(OPENSBI_DEFAULT_FW_ADDR)
-                } else {
-                    base.unwrap_or(platform::PAYLOAD_BASE)
-                };
+                let b = base.unwrap_or(platform::PAYLOAD_BASE);
                 let e = entry_pc.unwrap_or(b);
-                (
-                    RebootPayloadSource::ReuseDdr { img_len: len },
-                    b,
-                    e,
-                    dtb_addr,
-                )
+                (RebootPayloadSource::ReuseDdr { img_len: len }, b, e, None)
             } else if mode == BootMode::OpenSbi {
                 let Some(opensbi_path) = opensbi else {
-                    eprintln!("Error: --mode opensbi requires --opensbi <fw_jump.bin> (or --no-stage --img-len <BYTES>)");
+                    eprintln!("Error: --mode opensbi requires --opensbi <fw_jump.bin>");
                     return 2;
                 };
                 let Some(dtb_path) = dtb else {
@@ -2515,5 +2514,38 @@ fn run_core(hps: &IngridHps, cmd: CoreCommand) -> i32 {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ingrid_hps::BoundaryConfig;
+
+    #[test]
+    fn core_reboot_rejects_no_stage_in_opensbi_mode() {
+        let hps = IngridHps::new(BoundaryConfig::default());
+        let rc = run_core(
+            &hps,
+            CoreCommand::Reboot {
+                payload: None,
+                opensbi: None,
+                dtb: None,
+                opensbi_addr: None,
+                dtb_addr: None,
+                kernel_addr: None,
+                no_stage: true,
+                img_len: Some(135_656),
+                base: None,
+                entry_pc: None,
+                mode: BootMode::OpenSbi,
+                wait_mode: WaitMode::Poll,
+                seq: None,
+                timeout_ms: Some(1000),
+                hw_timeout_cycles: None,
+                dev_mem: false,
+            },
+        );
+        assert_eq!(rc, 2);
     }
 }

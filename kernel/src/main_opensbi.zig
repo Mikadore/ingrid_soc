@@ -159,7 +159,12 @@ fn consoleWriteBytes(bytes: []const u8) void {
             uartWriteByteDynamic(b);
         }
     } else {
-        opensbi.dbcnWriteBytes(bytes);
+        // OpenSBI DBCN (`sbi_putc`) automatically translates `\n` into `\r\n`,
+        // so strip `\r` immediately preceding `\n` to avoid `\r\r\n` on UART.
+        for (bytes, 0..) |b, i| {
+            if (b == '\r' and i + 1 < bytes.len and bytes[i + 1] == '\n') continue;
+            opensbi.dbcnWriteByte(b) catch return;
+        }
     }
 }
 
@@ -427,7 +432,8 @@ export fn kernelMain(hartid: u64, dtb_addr: u64) callconv(.c) noreturn {
     opensbi.setTimer(std.math.maxInt(u64)) catch {};
 
     // 1. Immediate early console banner via OpenSBI DBCN (before DTB/UART init).
-    opensbi.dbcnWriteBytes("INGRID KERNEL OPENSBI S-MODE\r\n");
+    // OpenSBI `sbi_putc` translates `\n` -> `\r\n`, so pass LF only.
+    opensbi.dbcnWriteBytes("INGRID KERNEL OPENSBI S-MODE\n");
 
     const spec = opensbi.getSpecVersion() catch opensbi.SpecVersion{ .major = 0, .minor = 0 };
     const impl_id = opensbi.getImplId() catch 0;
@@ -435,7 +441,7 @@ export fn kernelMain(hartid: u64, dtb_addr: u64) callconv(.c) noreturn {
     const has_time = opensbi.probeExtension(opensbi.eid_time);
     const has_srst = opensbi.probeExtension(opensbi.eid_srst);
     dbcnPrintFmt(
-        "SBI spec={d}.{d} impl_id={d} hart={d} dtb=0x{x} ext[dbcn={d} time={d} srst={d}]\r\n",
+        "SBI spec={d}.{d} impl_id={d} hart={d} dtb=0x{x} ext[dbcn={d} time={d} srst={d}]\n",
         .{
             spec.major,
             spec.minor,
