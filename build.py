@@ -66,6 +66,7 @@ from pybuild.config.project import (
     HpsToolConfig,
     IpTestConfig,
     LinuxFlowConfig,
+    OpenSbiConfig,
     PlatformDesignerConfig,
     ProjectConfig,
     QuartusFlowConfig,
@@ -1696,6 +1697,37 @@ def project(root: Path) -> ProjectConfig:
         shallow=False,  # worktree from the local mirror carries full history
     )
 
+    opensbi_source = SourceCheckout(
+        name="opensbi",
+        repo="https://github.com/riscv-software-src/opensbi.git",
+        # Upstream v1.6 tag, verified against the annotated tag object.
+        ref=commit_ref("bd613dd92113f683052acfb23d9dc8ba60029e0a"),
+        tag="v1.6",
+        dest=_P("build/src/opensbi"),
+        description="OpenSBI v1.6 M-mode SBI v2.0 firmware (platform/generic + Ingrid FDT drivers)",
+    )
+    opensbi = OpenSbiConfig(
+        source_name="opensbi",
+        overlay_dir=_P("platform/opensbi"),
+        build_script=_P("platform/opensbi/build_opensbi.py"),
+        audit_script=_P("platform/opensbi/audit_opensbi.py"),
+        patch_file=_P("platform/opensbi/opensbi-ingrid-kbuild.patch"),
+        defconfig=_P("platform/opensbi/configs/ingrid_defconfig"),
+        drivers=(
+            _P("platform/opensbi/drivers/fdt_serial_ingrid.c"),
+            _P("platform/opensbi/drivers/fdt_timer_ingrid.c"),
+            _P("platform/opensbi/drivers/fdt_ipi_ingrid.c"),
+            _P("platform/opensbi/drivers/fdt_reset_ingrid.c"),
+        ),
+        build_dir=_P("build/opensbi"),
+        dts=_P("build/generated/ingrid.dts"),
+        dtb=_P("build/generated/ingrid.dtb"),
+        fw_text_start=platform_map.opensbi_fw_text_start,
+        fw_jump_addr=platform_map.opensbi_jump_addr,
+        fw_jump_fdt_addr=platform_map.opensbi_dtb_addr,
+        platform_isa="rv64imac_zicsr_zifencei",
+    )
+
     return ProjectConfig(
         root=root,
         name="ingrid_soc_reborn",
@@ -1714,6 +1746,7 @@ def project(root: Path) -> ProjectConfig:
         kernel=ingrid_kernel,
         uart_rx_probe=uart_rx_probe,
         ddr_proof=ddr_proof,
+        opensbi=opensbi,
         sim=sim,
         hello=hello,
         rv64_bringup=rv64_bringup,
@@ -1722,6 +1755,6 @@ def project(root: Path) -> ProjectConfig:
         spade=spade,
         linux=linux,
         image=image,
-        sources=(uboot, linux_source),
+        sources=(uboot, linux_source, opensbi_source),
         decisions=ALL_DECISIONS,
     )

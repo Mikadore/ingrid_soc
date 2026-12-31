@@ -404,6 +404,38 @@ class ZigKernelConfig:
 
 
 @dataclass(frozen=True)
+class OpenSbiConfig:
+    """Pinned OpenSBI platform/generic + Ingrid FDT drivers + DTB build schema."""
+
+    source_name: str
+    overlay_dir: PurePosixPath
+    build_script: PurePosixPath
+    audit_script: PurePosixPath
+    patch_file: PurePosixPath
+    defconfig: PurePosixPath
+    drivers: tuple[PurePosixPath, ...]
+    build_dir: PurePosixPath
+    dts: PurePosixPath
+    dtb: PurePosixPath
+    fw_text_start: int
+    fw_jump_addr: int
+    fw_jump_fdt_addr: int
+    platform_isa: str = "rv64imac_zicsr_zifencei"
+
+    @property
+    def elf(self) -> PurePosixPath:
+        return self.build_dir / "fw_jump.elf"
+
+    @property
+    def bin(self) -> PurePosixPath:
+        return self.build_dir / "fw_jump.bin"
+
+    @property
+    def audit(self) -> PurePosixPath:
+        return self.build_dir / "fw_jump.audit.txt"
+
+
+@dataclass(frozen=True)
 class HpsToolConfig:
     """Rust HPS workspace library/CLI and its cross-build outputs."""
 
@@ -579,6 +611,8 @@ class ProjectConfig:
     uart_rx_probe: ZigImageConfig | None = None
     #: Optional >128 KiB DDR3 proof payload (verifies code/stack/data in DDR3).
     ddr_proof: ZigImageConfig | None = None
+    #: Optional pinned OpenSBI M-mode firmware + Ingrid DTB build flow.
+    opensbi: OpenSbiConfig | None = None
     #: build-system policy records (pybuild.config.decisions); build.py
     #: passes them explicitly so the description dependency is visible.
     decisions: tuple[Decision, ...] = ALL_DECISIONS

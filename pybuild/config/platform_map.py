@@ -297,6 +297,15 @@ class PlatformMapConfig:
     mailbox_cmd_event: int = 3
     #: Boot mode flag bit inside ``REQ_META[31:8]`` (0 = legacy M-mode, 1 = S-mode).
     boot_flag_smode: int = 1
+    #: OpenSBI M-mode firmware + DTB + S-mode kernel DDR3 handoff addresses.
+    opensbi_fw_text_start: int = 0x8000_0000
+    opensbi_dtb_addr: int = 0x801F_0000
+    opensbi_jump_addr: int = 0x8020_0000
+    #: Full RISC-V ISA string advertised in ``/cpus/cpu@0`` of ``ingrid.dts``.
+    cpu_isa_string: str = (
+        "rv64imac_zifencei_zicsr_zicntr_zihpm_zba_zbb_zbs_zcb_"
+        "zicbom_zicbop_zihintntl_zihintpause_zimop_zcmop"
+    )
 
     def __post_init__(self) -> None:
         validate_platform_map(self)

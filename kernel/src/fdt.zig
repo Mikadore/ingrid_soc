@@ -186,6 +186,7 @@ pub fn sliceFromAddr(dtb_addr: u64) Error![]const u8 {
 
 fn readCells(bytes: []const u8, off: usize, cells: u32) Error!u64 {
     return switch (cells) {
+        0 => 0,
         1 => @as(u64, try readBe32(bytes, off)),
         2 => try readBe64(bytes, off),
         else => error.CorruptHeader,
@@ -247,6 +248,13 @@ fn finalizeNode(cfg: *BootConfig, frame: *const NodeFrame) Error!void {
     }
 
     const compat = frame.compatible orelse return;
+    const is_plic = compatibleContains(compat, "sifive,plic-1.0.0") or compatibleContains(compat, "riscv,plic0");
+    const is_uart = !is_plic and compatibleContains(compat, "ingrid,uart-v1");
+    const is_mailbox = !is_plic and !is_uart and compatibleContains(compat, "ingrid,mailbox-v1");
+    const is_cache_ctrl = !is_plic and !is_uart and !is_mailbox and compatibleContains(compat, "ingrid,cache-ctrl-v1");
+    const is_shared_bram = !is_plic and !is_uart and !is_mailbox and !is_cache_ctrl and compatibleContains(compat, "ingrid,shared-bram-v1");
+    if (!is_plic and !is_uart and !is_mailbox and !is_cache_ctrl and !is_shared_bram) return;
+
     const reg_bytes = frame.reg orelse return;
     const reg = (try parseFirstReg(reg_bytes, frame.parent_addr_cells, frame.parent_size_cells)) orelse return;
     const info = DeviceInfo{
@@ -257,15 +265,15 @@ fn finalizeNode(cfg: *BootConfig, frame: *const NodeFrame) Error!void {
         .ndev = frame.ndev,
     };
 
-    if (compatibleContains(compat, "sifive,plic-1.0.0") or compatibleContains(compat, "riscv,plic0")) {
+    if (is_plic) {
         if (cfg.plic == null) cfg.plic = info;
-    } else if (compatibleContains(compat, "ingrid,uart-v1")) {
+    } else if (is_uart) {
         if (cfg.uart == null) cfg.uart = info;
-    } else if (compatibleContains(compat, "ingrid,mailbox-v1")) {
+    } else if (is_mailbox) {
         if (cfg.mailbox == null) cfg.mailbox = info;
-    } else if (compatibleContains(compat, "ingrid,cache-ctrl-v1")) {
+    } else if (is_cache_ctrl) {
         if (cfg.cache_ctrl == null) cfg.cache_ctrl = info;
-    } else if (compatibleContains(compat, "ingrid,shared-bram-v1")) {
+    } else if (is_shared_bram) {
         if (cfg.shared_bram == null) cfg.shared_bram = info;
     }
 }

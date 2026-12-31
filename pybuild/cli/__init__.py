@@ -89,6 +89,8 @@ class BuildTarget(enum.StrEnum):
     SOC = "soc"
     SPADE = "spade"
     FIRMWARE = "firmware"
+    DTB = "dtb"
+    OPENSBI = "opensbi"
     HPS = "hps"
     HPS_SIM = "hps-sim"
     LINUX = "linux"
@@ -340,11 +342,15 @@ def build(
     inv = _inventory(project, tool)
     result = _generate(project, inv)
 
-    if target is BuildTarget.HPS_SIM:
-        alias = graph_gen.ALIAS_HPS_SIM
-        sim_target = result.targets.get(alias)
-        if sim_target is None or not sim_target.ready:
-            blockers = sim_target.blockers if sim_target is not None else ()
+    if target in (BuildTarget.HPS_SIM, BuildTarget.DTB, BuildTarget.OPENSBI):
+        alias = {
+            BuildTarget.HPS_SIM: graph_gen.ALIAS_HPS_SIM,
+            BuildTarget.DTB: graph_gen.ALIAS_DTB,
+            BuildTarget.OPENSBI: graph_gen.ALIAS_OPENSBI,
+        }[target]
+        single_target = result.targets.get(alias)
+        if single_target is None or not single_target.ready:
+            blockers = single_target.blockers if single_target is not None else ()
             build_blockers_report(console, target.value, blockers)
             raise typer.Exit(code=1)
     else:
