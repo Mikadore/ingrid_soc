@@ -917,9 +917,13 @@ def project(root: Path) -> ProjectConfig:
         sources=tuple(
             _P(path) for path in (
                 "kernel/src/main.zig",
+                "kernel/src/main_opensbi.zig",
                 "kernel/src/lib.zig",
                 "kernel/src/arch.zig",
                 "kernel/src/sbi.zig",
+                "kernel/src/opensbi.zig",
+                "kernel/src/fdt.zig",
+                "kernel/src/plic.zig",
                 "kernel/src/m2s_events.zig",
                 "kernel/src/clint.zig",
                 "kernel/src/mmio.zig",
@@ -928,6 +932,8 @@ def project(root: Path) -> ProjectConfig:
                 "kernel/src/mem.zig",
                 "kernel/src/frame_alloc.zig",
                 "kernel/src/frame_alloc_test.zig",
+                "kernel/src/mmu.zig",
+                "kernel/src/mmu_test.zig",
                 "kernel/src/fmt.zig",
                 "kernel/src/log.zig",
                 "kernel/src/panic.zig",
@@ -948,6 +954,10 @@ def project(root: Path) -> ProjectConfig:
         region_name="payload",
         region_base=platform_map.payload.base,
         region_size=platform_map.payload.size,
+        opensbi_artifact="kernel-opensbi",
+        opensbi_linker_script=_P("kernel/link_opensbi.ld"),
+        opensbi_region_base=platform_map.opensbi_jump_addr,
+        opensbi_region_size=platform_map.ddr_core.end - platform_map.opensbi_jump_addr,
     )
 
     # --------------------------------------------------------------------

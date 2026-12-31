@@ -659,6 +659,11 @@ def _audit_regions(platform: dict, kind: str) -> tuple[int, int, str]:
         base = int(platform["payload"]["base"])
         size = int(platform["payload"]["size"])
         return base, size, "payload"
+    if kind == "kernel-opensbi":
+        ddr_end = int(platform["payload"]["base"]) + int(platform["payload"]["size"])
+        base = int(platform["opensbi"]["jump_addr"])
+        size = ddr_end - base
+        return base, size, "payload"
     if kind == "bootloader":
         base = int(platform["boot"]["base"])
         size = int(platform["boot"]["size"])
@@ -844,7 +849,7 @@ def audit_elf(
     if isa not in ("rv64i", "rv64im", "rv64imac_zbb", "rv64imac_zba_zbb_zbs"):
         raise ValueError(f"unknown ISA profile '{isa}'")
     if privilege is None:
-        privilege = "s" if kind == "kernel" else "m"
+        privilege = "s" if kind in ("kernel", "kernel-opensbi") else "m"
     if privilege not in ("m", "s", "any"):
         raise ValueError(f"unknown privilege audit mode '{privilege}'")
     allow_m = isa in ("rv64im", "rv64imac_zbb", "rv64imac_zba_zbb_zbs")
@@ -1061,7 +1066,7 @@ def audit_elf(
                         f".bss end {bss['addr'] + bss['size']:#x} "
                         f"!= __bss_end {bss_end:#x}"
                     )
-    elif kind == "kernel":
+    elif kind in ("kernel", "kernel-opensbi"):
         kernel_end_sym = symbols.get("_kernel_end")
         if kernel_end_sym is None:
             errors.append("missing _kernel_end symbol")
@@ -1302,7 +1307,7 @@ def audit_elf(
             f"raw image: {len(expected_bin)} bytes (region limit {size} bytes, "
             f"end {limit_end:#x})",
         ]
-    elif kind == "kernel":
+    elif kind in ("kernel", "kernel-opensbi"):
         lines += [
             _section_summary(".text.entry"),
             _section_summary(".text"),
@@ -1402,7 +1407,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--kind",
         default="payload",
-        choices=("payload", "kernel", "bootloader", "bringup", "hello"),
+        choices=("payload", "kernel", "kernel-opensbi", "bootloader", "bringup", "hello"),
     )
     ap.add_argument(
         "--isa",
