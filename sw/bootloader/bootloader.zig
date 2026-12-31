@@ -5,10 +5,15 @@
 //   1. Publish CORE_READY, enable MEIE, sleep in WFI.
 //   2. On mailbox doorbell: validate CMD_BOOT in DDR3 [0x8000_0000, 0x8400_0000),
 //      issue CACHE_CTRL.CMD.INVAL_ALL.
-//   3. If REQ_META[31:8] & BOOT_FLAG_SMODE == 0 (legacy M-mode payload):
+//   3. If REQ_META[31:8] & BOOT_FLAG_OPENSBI != 0 (OpenSBI triple-stage):
+//        clear CLINT/PMP/delegations/MIE/SATP, publish HANDOFF / CORE_STATUS /
+//        ACK / HPS_NOTIFY, execute FENCE.I, and jump in M-mode to entry_pc
+//        (0x8000_0000) with a0 = 0 (hartid) and a1 = dtb_addr (0x801F_0000 by
+//        default, or 0x8000_0000 + ((flags >> 2) << 12) when specified).
+//   4. If REQ_META[31:8] & BOOT_FLAG_SMODE == 0 (legacy M-mode payload):
 //        publish HANDOFF / CORE_STATUS / ACK / HPS_NOTIFY, jump to entry_pc
 //        in M-mode (100% backward compatible with all legacy payloads).
-//   4. If REQ_META[31:8] & BOOT_FLAG_SMODE != 0 (S-mode kernel):
+//   5. If REQ_META[31:8] & BOOT_FLAG_SMODE != 0 (legacy S-mode kernel):
 //        initialize M->S SPSC event queue in BRAM [0x4800, 0x5000), configure
 //        8-entry NAPOT PMP (M-only BRAM boot/monitor, mailbox, CLINT; S/U RW
 //        no-X shared BRAM + UART + CACHE_CTRL; S/U RWX 64 MiB DDR3), configure
@@ -40,6 +45,13 @@ const uart = firmware.uart;
 
 const m2s = platform.m2s_events;
 const sbi = platform.sbi;
+
+/// Boot mode flag bit 1 in REQ_META[31:8]: clean M-mode jump to OpenSBI
+/// (`a0 = 0` hartid, `a1 = dtb_addr`, `a2 = 0`).
+/// Optional upper bits `flags >> 2` encode a 4 KiB-aligned DDR3 page offset
+/// for the DTB (`0` => default `0x801F_0000`).
+const boot_flag_opensbi: u64 = 1 << 1;
+const opensbi_default_dtb_addr: u64 = platform.ddr_core_base + 0x001F_0000;
 
 // ---------------------------------------------------------------------------
 // Resident M-mode monitor state (.bss only -- zeroed on every warm restart)
@@ -282,6 +294,57 @@ fn launchSupervisorMode(req: mailbox.BootRequest, reason: u64) noreturn {
     // Publish HANDOFF, CORE_STATUS=Accepted, ACK, and HPS_NOTIFY before MRET.
     mailbox.publishBootResult(req, true, reason);
     arch.enterSupervisorMode(req.entry_pc);
+}
+
+// ---------------------------------------------------------------------------
+// OpenSBI M-Mode Handoff (BOOT_FLAG_OPENSBI)
+// ---------------------------------------------------------------------------
+
+fn resolveOpenSbiDtbAddr(flags: u64) ?u64 {
+    const page_off = flags >> 2;
+    if (page_off == 0) return opensbi_default_dtb_addr;
+    // 64 MiB DDR3 = 0x4000 4 KiB pages (14 bits); reject out-of-window offsets.
+    if (page_off >= (platform.ddr_size >> 12)) return null;
+    return platform.ddr_core_base + (page_off << 12);
+}
+
+fn handoffToOpenSbi(entry: u64, dtb_addr: u64) noreturn {
+    asm volatile (
+        std.fmt.comptimePrint("li sp, {d}\n", .{@as(u64, platform.boot_stack_top)})
+            ++ "fence.i\n"
+            ++ "jr t0"
+        :
+        : [entry] "{x5}" (entry),
+          [_a0] "{x10}" (@as(u64, 0)),
+          [_a1] "{x11}" (dtb_addr),
+          [_a2] "{x12}" (@as(u64, 0)),
+        : .{ .sp = true, .memory = true }
+    );
+    unreachable;
+}
+
+fn launchOpenSbi(req: mailbox.BootRequest, reason: u64, dtb_addr: u64) noreturn {
+    clint.disarmTimer();
+    clint.clearSoftwareInterrupt();
+    pmp.writePmpcfg0(0);
+    arch.writeMedeleg(0);
+    arch.writeMideleg(0);
+    arch.writeMie(0);
+    arch.writeMip(0);
+    arch.writeMscratch(0);
+    arch.writeStvec(0);
+    arch.writeSscratch(0);
+    arch.writeSepc(0);
+    arch.writeScause(0);
+    arch.writeStval(0);
+    arch.writeSie(0);
+    arch.writeSatp(0);
+    arch.writeMstatus(0);
+
+    // Publish HANDOFF, CORE_STATUS=Accepted, ACK, and HPS_NOTIFY before jumping
+    // into OpenSBI in M-mode (`a0 = 0` hartid, `a1 = dtb_addr`).
+    mailbox.publishBootResult(req, true, reason);
+    handoffToOpenSbi(req.entry_pc, dtb_addr);
 }
 
 // ---------------------------------------------------------------------------
@@ -550,10 +613,22 @@ export fn trap_handler() linksection(".text.handler") callconv(.c) noreturn {
                 const reason = mailbox.validateRequest(req);
                 const accepted = reason == @as(u64, platform.boot_reason.none);
                 if (accepted) {
+                    const flags = mailbox.requestFlags(req.req_meta);
+                    if ((flags & boot_flag_opensbi) != 0) {
+                        if ((flags & platform.mbox.boot_flag_smode) != 0) {
+                            mailbox.publishBootResult(req, false, @as(u64, platform.boot_reason.bad_command));
+                            continue;
+                        }
+                        const dtb_addr = resolveOpenSbiDtbAddr(flags) orelse {
+                            mailbox.publishBootResult(req, false, @as(u64, platform.boot_reason.bad_image));
+                            continue;
+                        };
+                        cache_ctrl.invalidateAll();
+                        launchOpenSbi(req, reason, dtb_addr);
+                    }
                     // Invalidate L1 cache before jumping to newly staged DDR
                     // payload (clears valid mask with zero DDR traffic).
                     cache_ctrl.invalidateAll();
-                    const flags = mailbox.requestFlags(req.req_meta);
                     if ((flags & platform.mbox.boot_flag_smode) != 0) {
                         launchSupervisorMode(req, reason);
                     }

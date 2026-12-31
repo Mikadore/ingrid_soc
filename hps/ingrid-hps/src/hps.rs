@@ -185,6 +185,28 @@ pub struct MboxStatus {
     pub hps_notify: Option<HpsNotifyStatus>,
 }
 
+/// Multi-segment OpenSBI boot inputs staged into DDR3 for `BootMode::OpenSbi`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenSbiImages {
+    pub opensbi_path: String,
+    pub dtb_path: String,
+    pub opensbi_addr: u64,
+    pub dtb_addr: u64,
+    pub kernel_addr: u64,
+}
+
+impl OpenSbiImages {
+    pub fn new(opensbi_path: impl Into<String>, dtb_path: impl Into<String>) -> Self {
+        Self {
+            opensbi_path: opensbi_path.into(),
+            dtb_path: dtb_path.into(),
+            opensbi_addr: boot::OPENSBI_DEFAULT_FW_ADDR,
+            dtb_addr: boot::OPENSBI_DEFAULT_DTB_ADDR,
+            kernel_addr: boot::OPENSBI_DEFAULT_KERNEL_ADDR,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BootRunOptions {
     pub payload_path: String,
@@ -194,6 +216,8 @@ pub struct BootRunOptions {
     pub timeout_ms: u64,
     pub wait_mode: WaitMode,
     pub mode: BootMode,
+    /// Multi-segment OpenSBI firmware + DTB inputs (required when `mode == BootMode::OpenSbi`).
+    pub opensbi: Option<OpenSbiImages>,
 }
 
 impl Default for BootRunOptions {
@@ -206,6 +230,7 @@ impl Default for BootRunOptions {
             timeout_ms: BOOT_DEFAULT_TIMEOUT_MS,
             wait_mode: WaitMode::Auto,
             mode: BootMode::Machine,
+            opensbi: None,
         }
     }
 }
@@ -272,6 +297,26 @@ pub enum RebootPayloadSource {
     /// writes, verify DDR readability at `[base, base + img_len)`, and boot
     /// directly from preserved DDR.
     ReuseDdr { img_len: u64 },
+    /// Triple-stage OpenSBI boot from files: stage `fw_jump.bin` @ `opensbi_addr`
+    /// (`0x8000_0000`), `ingrid.dtb` @ `dtb_addr` (`0x801F_0000`), and `kernel.bin`
+    /// @ `kernel_addr` (`0x8020_0000`) while the core is held in reset.
+    StageOpenSbiFiles {
+        opensbi_path: String,
+        dtb_path: String,
+        kernel_path: String,
+        opensbi_addr: u64,
+        dtb_addr: u64,
+        kernel_addr: u64,
+    },
+    /// Triple-stage OpenSBI boot from in-memory byte buffers.
+    StageOpenSbiBytes {
+        opensbi_bytes: Vec<u8>,
+        dtb_bytes: Vec<u8>,
+        kernel_bytes: Vec<u8>,
+        opensbi_addr: u64,
+        dtb_addr: u64,
+        kernel_addr: u64,
+    },
 }
 
 /// Options for the unified, idempotent [`IngridHps::core_reboot`] workflow.
@@ -286,6 +331,8 @@ pub struct CoreRebootOptions {
     pub timeout_ms: u64,
     pub hw_timeout_cycles: Option<u32>,
     pub ddr_selector: DdrSelector,
+    /// Optional explicit DTB address when `mode == BootMode::OpenSbi` (used by `ReuseDdr`).
+    pub dtb_addr: Option<u64>,
 }
 
 impl Default for CoreRebootOptions {
@@ -300,6 +347,7 @@ impl Default for CoreRebootOptions {
             timeout_ms: BOOT_DEFAULT_TIMEOUT_MS,
             hw_timeout_cycles: None,
             ddr_selector: DdrSelector::default(),
+            dtb_addr: None,
         }
     }
 }
@@ -907,6 +955,18 @@ impl IngridHps {
         }
     }
 
+    fn read_ddr_file(path: &str) -> Result<Vec<u8>, HpsError> {
+        let metadata = fs::metadata(path)
+            .map_err(|err| HpsError::Boot(BootError::PayloadRead(err.kind(), err.to_string())))?;
+        if metadata.len() > platform::PAYLOAD_SIZE {
+            return Err(HpsError::Boot(BootError::PayloadTooLarge(
+                platform::PAYLOAD_SIZE,
+            )));
+        }
+        fs::read(path)
+            .map_err(|err| HpsError::Boot(BootError::PayloadRead(err.kind(), err.to_string())))
+    }
+
     pub fn boot_run(&self, options: &BootRunOptions) -> Result<BootRunOutcome, HpsError> {
         let mbox = self.open_mailbox(mailbox::DEVICE_NAME)?;
         mbox.id()?;
@@ -915,16 +975,7 @@ impl IngridHps {
         let bringup = self.sample_bringup_for_boot_guard()?;
         boot::check_staging_ownership(&mbox, bringup.as_ref())?;
 
-        let metadata = fs::metadata(&options.payload_path)
-            .map_err(|err| HpsError::Boot(BootError::PayloadRead(err.kind(), err.to_string())))?;
-        if metadata.len() > platform::PAYLOAD_SIZE {
-            return Err(HpsError::Boot(BootError::PayloadTooLarge(
-                platform::PAYLOAD_SIZE,
-            )));
-        }
-        let payload = fs::read(&options.payload_path)
-            .map_err(|err| HpsError::Boot(BootError::PayloadRead(err.kind(), err.to_string())))?;
-
+        let payload = Self::read_ddr_file(&options.payload_path)?;
         let bram = self.open_bram(&BramSelector::default())?;
         let ddr = self.open_ddr(&DdrSelector::default())?;
 
@@ -937,14 +988,6 @@ impl IngridHps {
                     .ok_or(HpsError::Wait(WaitError::SequenceOutOfRange))?
             }
         };
-        let boot_options = BootOptions {
-            base: options.base,
-            entry: options.entry,
-            seq,
-            timeout_ms: options.timeout_ms,
-            cmd: platform::MBOX_CMD_BOOT,
-            mode: options.mode,
-        };
         // Open the UIO IRQ handle *before* ringing the doorbell so the kernel
         // listener event counter snapshots prior to any core response.
         let irq_handle = match options.wait_mode {
@@ -953,15 +996,76 @@ impl IngridHps {
             WaitMode::Auto => self.open_uio_irq(mailbox::DEVICE_NAME).ok(),
         };
         let waiter: Option<&dyn IrqWaiter> = irq_handle.as_deref();
-        let (status, wait_strategy) = boot::execute_with_guard(
-            &mbox,
-            &ddr,
-            &payload,
-            &boot_options,
-            options.wait_mode,
-            waiter,
-            bringup.as_ref(),
-        )?;
+
+        let (staged_len, staged_base, staged_entry, status, wait_strategy) =
+            if options.mode == BootMode::OpenSbi {
+                let Some(sbi) = &options.opensbi else {
+                    return Err(HpsError::Boot(BootError::InvalidBootRange {
+                        base: options.base,
+                        entry: options.entry,
+                        img_len: payload.len() as u64,
+                        reason: "BootMode::OpenSbi requires OpenSbiImages (--opensbi and --dtb)",
+                    }));
+                };
+                let fw_bytes = Self::read_ddr_file(&sbi.opensbi_path)?;
+                let dtb_bytes = Self::read_ddr_file(&sbi.dtb_path)?;
+                let boot_options = BootOptions {
+                    base: sbi.opensbi_addr,
+                    entry: options.entry,
+                    seq,
+                    timeout_ms: options.timeout_ms,
+                    cmd: platform::MBOX_CMD_BOOT,
+                    mode: BootMode::OpenSbi,
+                    dtb_addr: Some(sbi.dtb_addr),
+                };
+                let (status, wait_strategy) = boot::execute_opensbi_with_guard(
+                    &mbox,
+                    &ddr,
+                    &fw_bytes,
+                    sbi.opensbi_addr,
+                    &dtb_bytes,
+                    sbi.dtb_addr,
+                    &payload,
+                    sbi.kernel_addr,
+                    &boot_options,
+                    options.wait_mode,
+                    waiter,
+                    bringup.as_ref(),
+                )?;
+                (
+                    fw_bytes.len(),
+                    sbi.opensbi_addr,
+                    options.entry,
+                    status,
+                    wait_strategy,
+                )
+            } else {
+                let boot_options = BootOptions {
+                    base: options.base,
+                    entry: options.entry,
+                    seq,
+                    timeout_ms: options.timeout_ms,
+                    cmd: platform::MBOX_CMD_BOOT,
+                    mode: options.mode,
+                    dtb_addr: None,
+                };
+                let (status, wait_strategy) = boot::execute_with_guard(
+                    &mbox,
+                    &ddr,
+                    &payload,
+                    &boot_options,
+                    options.wait_mode,
+                    waiter,
+                    bringup.as_ref(),
+                )?;
+                (
+                    payload.len(),
+                    options.base,
+                    options.entry,
+                    status,
+                    wait_strategy,
+                )
+            };
         let mut handoff = None;
         let mut evidence = None;
         if status.result != CoreResult::Rejected {
@@ -985,9 +1089,9 @@ impl IngridHps {
             });
         }
         Ok(BootRunOutcome {
-            payload_len: payload.len(),
-            base: options.base,
-            entry: options.entry,
+            payload_len: staged_len,
+            base: staged_base,
+            entry: staged_entry,
             seq,
             timeout_ms: options.timeout_ms,
             mode: options.mode,
@@ -1362,6 +1466,7 @@ impl IngridHps {
             timeout_ms,
             cmd: platform::MBOX_CMD_BOOT,
             mode: BootMode::Machine,
+            dtb_addr: None,
         };
         let irq_handle = match wait_mode {
             WaitMode::Poll => None,
@@ -1461,30 +1566,172 @@ impl IngridHps {
     ///    `BootMode::Supervisor`), waits for the sequence-matched boot result,
     ///    and collects the BRAM `HANDOFF` record + `RESULT` evidence.
     pub fn core_reboot(&self, options: &CoreRebootOptions) -> Result<CoreRebootReport, HpsError> {
-        // 1. Pre-resolve payload and pre-validate DDR boot range BEFORE resetting.
-        let (staged_bytes, img_len): (Option<Vec<u8>>, u64) = match &options.payload {
+        enum ResolvedStaging {
+            Single(Vec<u8>),
+            OpenSbi {
+                fw_bytes: Vec<u8>,
+                fw_addr: u64,
+                dtb_bytes: Vec<u8>,
+                dtb_addr: u64,
+                kernel_bytes: Vec<u8>,
+                kernel_addr: u64,
+            },
+            Reuse,
+        }
+
+        // 1. Pre-resolve payload(s) and pre-validate DDR boot ranges BEFORE resetting.
+        let (staging, boot_base, boot_entry, img_len, dtb_addr): (
+            ResolvedStaging,
+            u64,
+            u64,
+            u64,
+            Option<u64>,
+        ) = match &options.payload {
             RebootPayloadSource::StageFile(path) => {
-                let metadata = fs::metadata(path).map_err(|err| {
-                    HpsError::Boot(BootError::PayloadRead(err.kind(), err.to_string()))
-                })?;
-                if metadata.len() > platform::PAYLOAD_SIZE {
-                    return Err(HpsError::Boot(BootError::PayloadTooLarge(
-                        platform::PAYLOAD_SIZE,
-                    )));
-                }
-                let bytes = fs::read(path).map_err(|err| {
-                    HpsError::Boot(BootError::PayloadRead(err.kind(), err.to_string()))
-                })?;
+                let bytes = Self::read_ddr_file(path)?;
                 let len = bytes.len() as u64;
-                (Some(bytes), len)
+                boot::validate_boot_range(options.base, options.entry, len)?;
+                (
+                    ResolvedStaging::Single(bytes),
+                    options.base,
+                    options.entry,
+                    len,
+                    options.dtb_addr,
+                )
             }
             RebootPayloadSource::StageBytes(bytes) => {
                 let len = bytes.len() as u64;
-                (Some(bytes.clone()), len)
+                boot::validate_boot_range(options.base, options.entry, len)?;
+                (
+                    ResolvedStaging::Single(bytes.clone()),
+                    options.base,
+                    options.entry,
+                    len,
+                    options.dtb_addr,
+                )
             }
-            RebootPayloadSource::ReuseDdr { img_len } => (None, *img_len),
+            RebootPayloadSource::ReuseDdr { img_len } => {
+                boot::validate_boot_range(options.base, options.entry, *img_len)?;
+                if options.mode == BootMode::OpenSbi {
+                    let dtb = options.dtb_addr.unwrap_or(boot::OPENSBI_DEFAULT_DTB_ADDR);
+                    BootMode::opensbi_flags_for_dtb(dtb)?;
+                }
+                (
+                    ResolvedStaging::Reuse,
+                    options.base,
+                    options.entry,
+                    *img_len,
+                    options.dtb_addr,
+                )
+            }
+            RebootPayloadSource::StageOpenSbiFiles {
+                opensbi_path,
+                dtb_path,
+                kernel_path,
+                opensbi_addr,
+                dtb_addr,
+                kernel_addr,
+            } => {
+                let fw_bytes = Self::read_ddr_file(opensbi_path)?;
+                let dtb_bytes = Self::read_ddr_file(dtb_path)?;
+                let kernel_bytes = Self::read_ddr_file(kernel_path)?;
+                let fw_len = fw_bytes.len() as u64;
+                let entry = options.entry;
+                boot::validate_boot_range(*opensbi_addr, entry, fw_len)?;
+                BootMode::opensbi_flags_for_dtb(*dtb_addr)?;
+                if (*kernel_addr & 0x3) != 0 {
+                    return Err(HpsError::Boot(BootError::InvalidBootRange {
+                        base: *kernel_addr,
+                        entry: *kernel_addr,
+                        img_len: kernel_bytes.len() as u64,
+                        reason: "OpenSBI kernel staging address must be 4-byte aligned",
+                    }));
+                }
+                boot::validate_ddr_segments(&[
+                    boot::DdrSegment {
+                        name: "opensbi",
+                        addr: *opensbi_addr,
+                        bytes: &fw_bytes,
+                    },
+                    boot::DdrSegment {
+                        name: "dtb",
+                        addr: *dtb_addr,
+                        bytes: &dtb_bytes,
+                    },
+                    boot::DdrSegment {
+                        name: "kernel",
+                        addr: *kernel_addr,
+                        bytes: &kernel_bytes,
+                    },
+                ])?;
+                (
+                    ResolvedStaging::OpenSbi {
+                        fw_bytes,
+                        fw_addr: *opensbi_addr,
+                        dtb_bytes,
+                        dtb_addr: *dtb_addr,
+                        kernel_bytes,
+                        kernel_addr: *kernel_addr,
+                    },
+                    *opensbi_addr,
+                    entry,
+                    fw_len,
+                    Some(*dtb_addr),
+                )
+            }
+            RebootPayloadSource::StageOpenSbiBytes {
+                opensbi_bytes,
+                dtb_bytes,
+                kernel_bytes,
+                opensbi_addr,
+                dtb_addr,
+                kernel_addr,
+            } => {
+                let fw_len = opensbi_bytes.len() as u64;
+                let entry = options.entry;
+                boot::validate_boot_range(*opensbi_addr, entry, fw_len)?;
+                BootMode::opensbi_flags_for_dtb(*dtb_addr)?;
+                if (*kernel_addr & 0x3) != 0 {
+                    return Err(HpsError::Boot(BootError::InvalidBootRange {
+                        base: *kernel_addr,
+                        entry: *kernel_addr,
+                        img_len: kernel_bytes.len() as u64,
+                        reason: "OpenSBI kernel staging address must be 4-byte aligned",
+                    }));
+                }
+                boot::validate_ddr_segments(&[
+                    boot::DdrSegment {
+                        name: "opensbi",
+                        addr: *opensbi_addr,
+                        bytes: opensbi_bytes,
+                    },
+                    boot::DdrSegment {
+                        name: "dtb",
+                        addr: *dtb_addr,
+                        bytes: dtb_bytes,
+                    },
+                    boot::DdrSegment {
+                        name: "kernel",
+                        addr: *kernel_addr,
+                        bytes: kernel_bytes,
+                    },
+                ])?;
+                (
+                    ResolvedStaging::OpenSbi {
+                        fw_bytes: opensbi_bytes.clone(),
+                        fw_addr: *opensbi_addr,
+                        dtb_bytes: dtb_bytes.clone(),
+                        dtb_addr: *dtb_addr,
+                        kernel_bytes: kernel_bytes.clone(),
+                        kernel_addr: *kernel_addr,
+                    },
+                    *opensbi_addr,
+                    entry,
+                    fw_len,
+                    Some(*dtb_addr),
+                )
+            }
         };
-        boot::validate_boot_range(options.base, options.entry, img_len)?;
 
         // Verify device access, mailbox identity, and IRQ mode BEFORE resetting.
         let mbox = self.open_mailbox(mailbox::DEVICE_NAME)?;
@@ -1505,18 +1752,36 @@ impl IngridHps {
         })?;
 
         // 3. Stage or validate DDR while core is held in reset (zero core DDR traffic).
-        let staged_to_ddr = match staged_bytes {
-            Some(bytes) => {
-                ddr.load_image(&bytes, options.base)
-                    .map_err(BootError::Ddr)?;
+        let staged_to_ddr = match staging {
+            ResolvedStaging::Single(bytes) => {
+                ddr.load_image(&bytes, boot_base).map_err(BootError::Ddr)?;
                 true
             }
-            None => {
+            ResolvedStaging::OpenSbi {
+                fw_bytes,
+                fw_addr,
+                dtb_bytes,
+                dtb_addr,
+                kernel_bytes,
+                kernel_addr,
+            } => {
+                boot::stage_opensbi_segments(
+                    &ddr,
+                    &fw_bytes,
+                    fw_addr,
+                    &dtb_bytes,
+                    dtb_addr,
+                    &kernel_bytes,
+                    kernel_addr,
+                )?;
+                true
+            }
+            ResolvedStaging::Reuse => {
                 // Zero DDR writes: confirm entry & range endpoints are readable.
-                let base_off = options.base - platform::PAYLOAD_BASE;
-                let entry_off = options.entry - platform::PAYLOAD_BASE;
+                let base_off = boot_base - platform::PAYLOAD_BASE;
+                let entry_off = boot_entry - platform::PAYLOAD_BASE;
                 let mut probe = [0u8; 4];
-                let entry_probe_len = (options.base + img_len - options.entry).min(4) as usize;
+                let entry_probe_len = (boot_base + img_len - boot_entry).min(4) as usize;
                 ddr.read_payload(entry_off, &mut probe[..entry_probe_len])
                     .map_err(|err| BootError::Ddr(DdrError::Access(err)))?;
                 let mut edge = [0u8; 1];
@@ -1558,13 +1823,19 @@ impl IngridHps {
                     .ok_or(HpsError::Wait(WaitError::SequenceOutOfRange))?
             }
         };
+        let effective_mode = match &options.payload {
+            RebootPayloadSource::StageOpenSbiFiles { .. }
+            | RebootPayloadSource::StageOpenSbiBytes { .. } => BootMode::OpenSbi,
+            _ => options.mode,
+        };
         let boot_options = BootOptions {
-            base: options.base,
-            entry: options.entry,
+            base: boot_base,
+            entry: boot_entry,
             seq,
             timeout_ms: options.timeout_ms,
             cmd: platform::MBOX_CMD_BOOT,
-            mode: options.mode,
+            mode: effective_mode,
+            dtb_addr,
         };
         let (status, wait_strategy) = boot::send_request_without_staging(
             &mbox,
@@ -1597,11 +1868,11 @@ impl IngridHps {
         }
         let boot = BootRunOutcome {
             payload_len: usize::try_from(img_len).unwrap_or(usize::MAX),
-            base: options.base,
-            entry: options.entry,
+            base: boot_base,
+            entry: boot_entry,
             seq,
             timeout_ms: options.timeout_ms,
-            mode: options.mode,
+            mode: effective_mode,
             wait_strategy,
             status,
             handoff,
@@ -1612,9 +1883,9 @@ impl IngridHps {
             staged_to_ddr,
             ddr_preserved_outside_image: true,
             payload_len: img_len,
-            base: options.base,
-            entry: options.entry,
-            mode: options.mode,
+            base: boot_base,
+            entry: boot_entry,
+            mode: effective_mode,
             ready_status,
             ready_wait_strategy,
             boot,

@@ -16,8 +16,9 @@ use ingrid_hps::platform;
 use ingrid_hps::{
     AccessWidth, BootMode, BootRunOptions, BoundaryConfig, BramSelector, CacheErrorMask,
     CacheStatus, CoreRebootOptions, CoreRestartOptions, CoreResult, DdrAccessMode, DdrSelector,
-    DdrTransport, IngridHps, KernelIpcVersion, M2sHeader, MboxInfo, RebootPayloadSource,
-    RestartStatus, UioIrqControlResult, WaitMode,
+    DdrTransport, IngridHps, KernelIpcVersion, M2sHeader, MboxInfo, OpenSbiImages,
+    RebootPayloadSource, RestartStatus, UioIrqControlResult, WaitMode, OPENSBI_DEFAULT_DTB_ADDR,
+    OPENSBI_DEFAULT_FW_ADDR, OPENSBI_DEFAULT_KERNEL_ADDR,
 };
 
 #[derive(Parser, Debug)]
@@ -409,6 +410,21 @@ enum BootCommand {
     Run {
         #[arg(long, value_name = "FILE")]
         payload: String,
+        /// OpenSBI fw_jump.bin staged at --opensbi-addr (required when --mode opensbi).
+        #[arg(long, value_name = "FILE")]
+        opensbi: Option<String>,
+        /// Flattened Device Tree (.dtb) staged at --dtb-addr (required when --mode opensbi).
+        #[arg(long, value_name = "FILE")]
+        dtb: Option<String>,
+        /// Core DDR address for OpenSBI fw_jump.bin (default: 0x80000000).
+        #[arg(long, value_parser = parse_u64_auto)]
+        opensbi_addr: Option<u64>,
+        /// Core DDR address for the DTB blob (default: 0x801F0000, 4 KiB aligned).
+        #[arg(long, value_parser = parse_u64_auto)]
+        dtb_addr: Option<u64>,
+        /// Core DDR address for kernel.bin in --mode opensbi (default: 0x80200000).
+        #[arg(long, value_parser = parse_u64_auto)]
+        kernel_addr: Option<u64>,
         #[arg(long, value_parser = parse_u64_auto)]
         base: Option<u64>,
         #[arg(long, value_parser = parse_u64_auto)]
@@ -420,7 +436,7 @@ enum BootCommand {
         /// Result wait strategy: auto (IRQ with polling fallback), irq, or poll.
         #[arg(long, default_value = "auto", value_parser = parse_wait_mode)]
         wait_mode: WaitMode,
-        /// Target privilege mode: m (legacy M-mode, default) or s (S-mode via resident M-monitor).
+        /// Target boot mode: m (legacy M-mode, default), s (legacy S-mode M-monitor), or opensbi (triple-stage OpenSBI -> S-mode kernel).
         #[arg(long, default_value = "m", value_parser = parse_boot_mode)]
         mode: BootMode,
     },
@@ -486,9 +502,24 @@ enum CoreCommand {
     },
     /// Unified, idempotent DDR-safe warm core reset + DDR stage/verify + boot handoff.
     Reboot {
-        /// Payload binary to stage into DDR while the core is held in reset.
+        /// Payload binary (or S-mode kernel.bin in --mode opensbi) to stage into DDR while held in reset.
         #[arg(long, value_name = "FILE", conflicts_with = "no_stage")]
         payload: Option<String>,
+        /// OpenSBI fw_jump.bin staged at --opensbi-addr (required when staging in --mode opensbi).
+        #[arg(long, value_name = "FILE", conflicts_with = "no_stage")]
+        opensbi: Option<String>,
+        /// Flattened Device Tree (.dtb) staged at --dtb-addr (required when staging in --mode opensbi).
+        #[arg(long, value_name = "FILE", conflicts_with = "no_stage")]
+        dtb: Option<String>,
+        /// Core DDR address for OpenSBI fw_jump.bin (default: 0x80000000).
+        #[arg(long, value_parser = parse_u64_auto)]
+        opensbi_addr: Option<u64>,
+        /// Core DDR address for the DTB blob (default: 0x801F0000, 4 KiB aligned).
+        #[arg(long, value_parser = parse_u64_auto)]
+        dtb_addr: Option<u64>,
+        /// Core DDR address for kernel.bin in --mode opensbi (default: 0x80200000).
+        #[arg(long, value_parser = parse_u64_auto)]
+        kernel_addr: Option<u64>,
         /// Reuse an image already present in DDR (zero DDR writes; requires --img-len).
         #[arg(long, conflicts_with = "payload")]
         no_stage: bool,
@@ -501,7 +532,7 @@ enum CoreCommand {
         /// Core DDR entry point (default: --base; must be 4-byte aligned inside image).
         #[arg(long = "entry-pc", alias = "entry", value_parser = parse_u64_auto)]
         entry_pc: Option<u64>,
-        /// Target privilege mode: m (legacy M-mode, default) or s (S-mode via resident M-monitor).
+        /// Target boot mode: m (legacy M-mode, default), s (legacy S-mode M-monitor), or opensbi (triple-stage OpenSBI -> S-mode kernel).
         #[arg(long, default_value = "m", value_parser = parse_boot_mode)]
         mode: BootMode,
         /// Wait strategy for CORE_READY and boot result: auto, irq, or poll.
@@ -541,7 +572,8 @@ fn parse_boot_mode(raw: &str) -> Result<BootMode, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "m" | "machine" | "m-mode" => Ok(BootMode::Machine),
         "s" | "supervisor" | "s-mode" | "smode" => Ok(BootMode::Supervisor),
-        _ => Err("--mode must be one of: m, s".to_string()),
+        "opensbi" | "sbi" => Ok(BootMode::OpenSbi),
+        _ => Err("--mode must be one of: m, s, opensbi".to_string()),
     }
 }
 
@@ -1852,6 +1884,11 @@ fn print_mbox_info(hps: &IngridHps, info: &MboxInfo) {
 fn run_boot(hps: &IngridHps, cmd: BootCommand) -> i32 {
     let BootCommand::Run {
         payload,
+        opensbi,
+        dtb,
+        opensbi_addr,
+        dtb_addr,
+        kernel_addr,
         base,
         entry,
         seq,
@@ -1859,21 +1896,66 @@ fn run_boot(hps: &IngridHps, cmd: BootCommand) -> i32 {
         wait_mode,
         mode,
     } = cmd;
-    let base = base.unwrap_or(platform::PAYLOAD_BASE);
-    let entry = entry.unwrap_or(base);
     let timeout_ms = timeout.unwrap_or(ingrid_hps::protocol::boot::DEFAULT_TIMEOUT_MS);
+    let (resolved_base, resolved_entry, opensbi_cfg) = if mode == BootMode::OpenSbi {
+        let Some(opensbi_path) = opensbi else {
+            eprintln!("Error: --mode opensbi requires --opensbi <fw_jump.bin>");
+            return 2;
+        };
+        let Some(dtb_path) = dtb else {
+            eprintln!("Error: --mode opensbi requires --dtb <ingrid.dtb>");
+            return 2;
+        };
+        let fw_addr = opensbi_addr.unwrap_or(OPENSBI_DEFAULT_FW_ADDR);
+        let dtb_a = dtb_addr.unwrap_or(OPENSBI_DEFAULT_DTB_ADDR);
+        let kern_addr = kernel_addr.or(base).unwrap_or(OPENSBI_DEFAULT_KERNEL_ADDR);
+        let entry_pc = entry.unwrap_or(fw_addr);
+        (
+            fw_addr,
+            entry_pc,
+            Some(OpenSbiImages {
+                opensbi_path,
+                dtb_path,
+                opensbi_addr: fw_addr,
+                dtb_addr: dtb_a,
+                kernel_addr: kern_addr,
+            }),
+        )
+    } else {
+        if opensbi.is_some() || dtb.is_some() {
+            eprintln!("Error: --opensbi and --dtb are only valid with --mode opensbi");
+            return 2;
+        }
+        let b = base.unwrap_or(platform::PAYLOAD_BASE);
+        let e = entry.unwrap_or(b);
+        (b, e, None)
+    };
     let options = BootRunOptions {
         payload_path: payload.clone(),
-        base,
-        entry,
+        base: resolved_base,
+        entry: resolved_entry,
         seq,
         timeout_ms,
         wait_mode,
         mode,
+        opensbi: opensbi_cfg.clone(),
     };
     match hps.boot_run(&options) {
         Ok(outcome) => {
-            println!("Payload: {} ({} bytes)", payload, outcome.payload_len);
+            if let Some(sbi) = &opensbi_cfg {
+                println!(
+                    "OpenSBI triple-stage: fw {} @ 0x{:x} ({} bytes), dtb {} @ 0x{:x}, kernel {} @ 0x{:x}",
+                    sbi.opensbi_path,
+                    sbi.opensbi_addr,
+                    outcome.payload_len,
+                    sbi.dtb_path,
+                    sbi.dtb_addr,
+                    payload,
+                    sbi.kernel_addr
+                );
+            } else {
+                println!("Payload: {} ({} bytes)", payload, outcome.payload_len);
+            }
             println!(
                 "Staging: base 0x{:x}, entry 0x{:x}, seq {}, mode {}, timeout {} ms",
                 outcome.base,
@@ -2255,6 +2337,11 @@ fn run_core(hps: &IngridHps, cmd: CoreCommand) -> i32 {
         },
         CoreCommand::Reboot {
             payload,
+            opensbi,
+            dtb,
+            opensbi_addr,
+            dtb_addr,
+            kernel_addr,
             no_stage,
             img_len,
             base,
@@ -2266,32 +2353,78 @@ fn run_core(hps: &IngridHps, cmd: CoreCommand) -> i32 {
             hw_timeout_cycles,
             dev_mem,
         } => {
-            let source = if no_stage {
+            let (source, resolved_base, resolved_entry, resolved_dtb_addr) = if no_stage {
                 let Some(len) = img_len else {
                     eprintln!("Error: --no-stage requires --img-len <BYTES>");
                     return 2;
                 };
-                RebootPayloadSource::ReuseDdr { img_len: len }
+                let b = if mode == BootMode::OpenSbi {
+                    opensbi_addr.or(base).unwrap_or(OPENSBI_DEFAULT_FW_ADDR)
+                } else {
+                    base.unwrap_or(platform::PAYLOAD_BASE)
+                };
+                let e = entry_pc.unwrap_or(b);
+                (
+                    RebootPayloadSource::ReuseDdr { img_len: len },
+                    b,
+                    e,
+                    dtb_addr,
+                )
+            } else if mode == BootMode::OpenSbi {
+                let Some(opensbi_path) = opensbi else {
+                    eprintln!("Error: --mode opensbi requires --opensbi <fw_jump.bin> (or --no-stage --img-len <BYTES>)");
+                    return 2;
+                };
+                let Some(dtb_path) = dtb else {
+                    eprintln!("Error: --mode opensbi requires --dtb <ingrid.dtb>");
+                    return 2;
+                };
+                let Some(kernel_path) = payload else {
+                    eprintln!("Error: --mode opensbi requires --payload <kernel.bin>");
+                    return 2;
+                };
+                let fw_addr = opensbi_addr.unwrap_or(OPENSBI_DEFAULT_FW_ADDR);
+                let dtb_a = dtb_addr.unwrap_or(OPENSBI_DEFAULT_DTB_ADDR);
+                let kern_addr = kernel_addr.or(base).unwrap_or(OPENSBI_DEFAULT_KERNEL_ADDR);
+                let e = entry_pc.unwrap_or(fw_addr);
+                (
+                    RebootPayloadSource::StageOpenSbiFiles {
+                        opensbi_path,
+                        dtb_path,
+                        kernel_path,
+                        opensbi_addr: fw_addr,
+                        dtb_addr: dtb_a,
+                        kernel_addr: kern_addr,
+                    },
+                    fw_addr,
+                    e,
+                    Some(dtb_a),
+                )
             } else if let Some(path) = payload {
-                RebootPayloadSource::StageFile(path)
+                if opensbi.is_some() || dtb.is_some() {
+                    eprintln!("Error: --opensbi and --dtb are only valid with --mode opensbi");
+                    return 2;
+                }
+                let b = base.unwrap_or(platform::PAYLOAD_BASE);
+                let e = entry_pc.unwrap_or(b);
+                (RebootPayloadSource::StageFile(path), b, e, None)
             } else {
                 eprintln!("Error: specify either --payload <FILE> or --no-stage --img-len <BYTES>");
                 return 2;
             };
-            let base = base.unwrap_or(platform::PAYLOAD_BASE);
-            let entry = entry_pc.unwrap_or(base);
             let timeout_ms = timeout_ms.unwrap_or(ingrid_hps::protocol::boot::DEFAULT_TIMEOUT_MS);
             let ddr_sel = ddr_selector("ingrid-ddr".to_string(), 0, dev_mem);
             let opts = CoreRebootOptions {
                 payload: source,
-                base,
-                entry,
+                base: resolved_base,
+                entry: resolved_entry,
                 mode,
                 wait_mode,
                 seq,
                 timeout_ms,
                 hw_timeout_cycles,
                 ddr_selector: ddr_sel,
+                dtb_addr: resolved_dtb_addr,
             };
             match hps.core_reboot(&opts) {
                 Ok(report) => {

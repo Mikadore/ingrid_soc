@@ -50,7 +50,7 @@ pub use hps::{
     BramWriteResult, CacheCtrlInfo, CoreRebootOptions, CoreRebootReport, DdrInfo, DdrSample,
     DdrVerifyResult, DdrWriteResult, FpgaManagerInfo, GhrdStatusOutcome, IngridHps,
     IpcSmokeOutcome, IpcStatusSnapshot, IpcUsbTxOutcome, MboxEventReceipt, MboxInfo, MboxStatus,
-    RebootPayloadSource, ResultEvidence, SysIdOutcome, UioPlanInfo,
+    OpenSbiImages, RebootPayloadSource, ResultEvidence, SysIdOutcome, UioPlanInfo,
 };
 pub use irq::{IrqWaiter, UioIrqControlResult, UioIrqInfo, UioIrqWaitResult};
 /// Opaque UIO interrupt handle; its file descriptor never leaves the library.
@@ -58,15 +58,17 @@ pub use linux::uio::UioIrq;
 pub use mapping::{mmap_file_offset_for_map, plan_map, MapPlan, UioDevice, UioMap};
 pub use mmio::{AccessWidth, Mmio, MmioBackend};
 pub use protocol::{
-    boot_execute, boot_execute_with_mode, boot_reason_name, boot_send_request_without_staging,
-    check_staging_ownership, fnv1a_64, handoff_state_name, m2s_event_name, validate_boot_range,
-    validate_usb_tx_bounds, BootMode, BootOptions, Bram, CacheCaps, CacheCtrl, CacheErrorMask,
-    CacheMaintOutcome, CacheStatus, CacheWindowInfo, Caps, CoreResult, CoreStatus, Ddr,
-    DdrAccessMode, DdrSelector, DdrTransport, Handoff, HostCallDone, HpsNotifyEvent,
-    HpsNotifyStatus, IpcCounters, IpcHeader, IpcMessage, IpcStatus, IpcTransport, IrqStatus,
-    KernelIpcVersion, KernelStats, M2sEventQueue, M2sHeader, M2sSlot, Mailbox, MessageKind,
-    ResultArea, UsbTxDoneEvent, WaitMode, WaitStrategyUsed, FNV1A_64_OFFSET, FNV1A_64_PRIME,
-    OP_EVT_USB_TX_DONE,
+    boot_execute, boot_execute_opensbi_with_guard, boot_execute_with_mode,
+    boot_send_request_without_staging, boot_reason_name, check_staging_ownership, fnv1a_64,
+    handoff_state_name, m2s_event_name, stage_opensbi_segments, validate_boot_range,
+    validate_ddr_segments, validate_usb_tx_bounds, BootMode, BootOptions, Bram, CacheCaps,
+    CacheCtrl, CacheErrorMask, CacheMaintOutcome, CacheStatus, CacheWindowInfo, Caps, CoreResult,
+    CoreStatus, Ddr, DdrAccessMode, DdrSegment, DdrSelector, DdrTransport, Handoff, HostCallDone,
+    HpsNotifyEvent, HpsNotifyStatus, IpcCounters, IpcHeader, IpcMessage, IpcStatus, IpcTransport,
+    IrqStatus, KernelIpcVersion, KernelStats, M2sEventQueue, M2sHeader, M2sSlot, Mailbox,
+    MessageKind, ResultArea, UsbTxDoneEvent, WaitMode, WaitStrategyUsed, BOOT_FLAG_OPENSBI,
+    FNV1A_64_OFFSET, FNV1A_64_PRIME, OPENSBI_DEFAULT_DTB_ADDR, OPENSBI_DEFAULT_FW_ADDR,
+    OPENSBI_DEFAULT_KERNEL_ADDR, OP_EVT_USB_TX_DONE,
 };
 pub use sim::{
     SimBackend, SimClient, SimClockConfig, SimControl, SimDdrConfig, SimDdrStats, SimIrqWaiter,
