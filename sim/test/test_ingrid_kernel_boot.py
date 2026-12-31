@@ -575,10 +575,20 @@ async def kernel_m6_boots_runs_timers_wfi_uart_irq_and_ipc_protocol(dut):
     assert obs_heap_base == heap_base, f"heap base mismatch: {obs_heap_base:#x} != {heap_base:#x}"
     assert obs_heap_size == STACK_GUARD_BOTTOM - heap_base
 
+    # Poll x2 (sp) briefly so we wait out any active M-mode SBI `ecall` trap
+    # frame on the BRAM monitor stack (`0x4000 - 288 = 0x3EE0`) before checking
+    # that S-mode execution rests cleanly on its 16-byte-aligned DDR stack.
     dut.dbg_addr.value = 2  # x2 = sp
-    await Timer(1, unit="ns")
-    sp_val = int(dut.dbg_value.value)
-    assert STACK_BOTTOM <= sp_val <= PAYLOAD_END and (sp_val % 16) == 0
+    sp_val = 0
+    for _ in range(512):
+        await Timer(1, unit="ns")
+        sp_val = int(dut.dbg_value.value)
+        if STACK_BOTTOM <= sp_val <= PAYLOAD_END:
+            break
+        await RisingEdge(dut.clk40)
+    assert STACK_BOTTOM <= sp_val <= PAYLOAD_END and (sp_val % 16) == 0, (
+        f"kernel sp outside DDR stack or misaligned after polling: {sp_val:#x}"
+    )
     assert bytes(bench.responder.mem.data[0:len(boot_code_snapshot)]) == boot_code_snapshot
 
 
