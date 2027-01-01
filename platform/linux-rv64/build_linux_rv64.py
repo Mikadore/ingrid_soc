@@ -9,6 +9,7 @@ the upstream checkout completely pristine.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import shutil
 import subprocess
@@ -98,6 +99,22 @@ def _find_single(parent: Path, pattern: str) -> Path:
     return matches[-1]
 
 
+def compute_kernel_patch_hash(external_dir: Path) -> str:
+    """Return a deterministic SHA-256 digest of all Linux kernel patches."""
+    patch_dir = external_dir / "board" / "ingrid" / "patches" / "linux"
+    h = hashlib.sha256()
+    if patch_dir.is_dir():
+        for p in sorted(patch_dir.rglob("*")):
+            if not p.is_file():
+                continue
+            rel = p.relative_to(patch_dir).as_posix()
+            h.update(rel.encode("utf-8"))
+            h.update(b"\x00")
+            h.update(p.read_bytes())
+            h.update(b"\x00")
+    return h.hexdigest()
+
+
 def build_linux_rv64(
     buildroot_src: Path,
     external_dir: Path,
@@ -147,10 +164,28 @@ def build_linux_rv64(
     if proc.returncode != 0:
         raise RuntimeError(f"Buildroot defconfig '{defconfig}' failed (rc={proc.returncode})")
 
+    # Track Linux kernel patch directory content hash so edits to
+    # board/ingrid/patches/linux/* force a clean kernel re-extract + re-patch
+    # (`linux-dirclean`) without touching the cross-compiler toolchain or
+    # userspace packages.
+    patch_hash_file = build_dir / "linux-patches.sha256"
+    current_patch_hash = compute_kernel_patch_hash(external_dir)
+    prev_patch_hash = (
+        patch_hash_file.read_text(encoding="utf-8").strip()
+        if patch_hash_file.is_file()
+        else None
+    )
+
+    linux_build_dirs = sorted((out_dir / "build").glob("linux-[0-9]*"))
+    if linux_build_dirs and prev_patch_hash != current_patch_hash:
+        proc = subprocess.run([*base_make, "linux-dirclean"], env=env)
+        if proc.returncode != 0:
+            raise RuntimeError(f"Buildroot linux-dirclean failed (rc={proc.returncode})")
+        linux_build_dirs = []
+
     # If a previous kernel build exists, drop its configure/build stamps so any
     # changes to linux-6.12.config or rootfs_overlay are guaranteed to be picked up
     # without invalidating the cross-compiler toolchain.
-    linux_build_dirs = sorted((out_dir / "build").glob("linux-[0-9]*"))
     for ldir in linux_build_dirs:
         for stamp in (
             ".stamp_configured",
@@ -166,6 +201,8 @@ def build_linux_rv64(
     proc = subprocess.run(base_make, env=env)
     if proc.returncode != 0:
         raise RuntimeError(f"Buildroot build failed (rc={proc.returncode})")
+
+    patch_hash_file.write_text(f"{current_patch_hash}\n", encoding="utf-8")
 
     built_image = out_dir / "images" / "Image"
     if not built_image.is_file():

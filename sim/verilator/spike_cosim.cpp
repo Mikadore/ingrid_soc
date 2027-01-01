@@ -184,7 +184,7 @@ constexpr std::uint64_t kMcountinhibitIrBit = 0x4ULL;
 
 constexpr std::string_view kIsaString =
     "rv64imac_zicsr_zicntr_zbb_zba_zbs_zcb_zicbom_zicboz_zicond_zifencei_zihintntl_zicbop_"
-    "zihintpause_zimop_zcmop_zihpm_svpbmt_sstc";
+    "zihintpause_zimop_zcmop_zihpm_svpbmt_sstc_svvptc";
 constexpr std::string_view kPrivString = "MSU";
 
 constexpr int kCsrSstatus = 0x100;

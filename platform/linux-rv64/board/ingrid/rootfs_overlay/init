@@ -11,17 +11,48 @@ mount -t devpts devpts /dev/pts 2>/dev/null || true
 
 hostname ingrid-rv64 2>/dev/null || true
 
-echo ""
-echo "=== Ingrid RV64IMAC Linux (Buildroot + Linux 6.12 LTS) ==="
-echo "Console: /dev/hvc0 (OpenSBI v1.6 DBCN/legacy over fabric UART)"
-echo ""
+CONSOLE_DEV=""
+for arg in $(cat /proc/cmdline 2>/dev/null); do
+    case "$arg" in
+        console=*)
+            dev="${arg#console=}"
+            dev="${dev%%,*}"
+            CONSOLE_DEV="/dev/${dev}"
+            ;;
+    esac
+done
+
+if [ -z "$CONSOLE_DEV" ] || [ ! -c "$CONSOLE_DEV" ]; then
+    if [ -c /dev/ttyING0 ]; then
+        CONSOLE_DEV="/dev/ttyING0"
+    elif [ -c /dev/hvc0 ]; then
+        CONSOLE_DEV="/dev/hvc0"
+    else
+        CONSOLE_DEV="/dev/console"
+    fi
+fi
+
+echo "" >"$CONSOLE_DEV"
+echo "=== Ingrid RV64IMAC Linux (Buildroot + Linux 6.12 LTS) ===" >"$CONSOLE_DEV"
+case "$CONSOLE_DEV" in
+    /dev/ttyING0)
+        echo "Console: /dev/ttyING0 (native ingrid_uart, PLIC IRQ 2)" >"$CONSOLE_DEV"
+        ;;
+    /dev/hvc0)
+        echo "Console: /dev/hvc0 (OpenSBI v1.6 DBCN/legacy over fabric UART/BRAM)" >"$CONSOLE_DEV"
+        ;;
+    *)
+        echo "Console: $CONSOLE_DEV" >"$CONSOLE_DEV"
+        ;;
+esac
+echo "" >"$CONSOLE_DEV"
 
 while true; do
-    if [ -c /dev/hvc0 ]; then
+    if [ -c "$CONSOLE_DEV" ]; then
         if command -v cttyhack >/dev/null 2>&1; then
-            setsid cttyhack /bin/sh -l </dev/hvc0 >/dev/hvc0 2>&1
+            setsid cttyhack /bin/sh -l <"$CONSOLE_DEV" >"$CONSOLE_DEV" 2>&1
         else
-            setsid -c /bin/sh -l </dev/hvc0 >/dev/hvc0 2>&1 || /bin/sh -l </dev/hvc0 >/dev/hvc0 2>&1
+            setsid -c /bin/sh -l <"$CONSOLE_DEV" >"$CONSOLE_DEV" 2>&1 || /bin/sh -l <"$CONSOLE_DEV" >"$CONSOLE_DEV" 2>&1
         fi
     else
         /bin/sh -l

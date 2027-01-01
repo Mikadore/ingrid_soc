@@ -6,13 +6,16 @@ canonical RISC-V ISA extension list is sourced from ``build.py``
 (``PlatformMapConfig``) so there is a single declarative source of truth.
 
 Key differences from ``build/generated/ingrid.dts``:
-- ``/chosen/bootargs`` sets ``earlycon=sbi console=hvc0 loglevel=7 rdinit=/init``
-  while keeping ``stdout-path = "/soc/uart@20100"`` for OpenSBI v1.6's
-  ``fdt_serial_ingrid`` console driver.
+- ``/chosen/bootargs`` defaults to ``earlycon console=ttyING0 loglevel=7 rdinit=/init``
+  (native interrupt-driven ``ingrid_uart`` on PLIC Source 2) with
+  ``stdout-path = "/soc/uart@20100"`` serving both OpenSBI v1.6's
+  ``fdt_serial_ingrid`` and Linux ``OF_EARLYCON_DECLARE(ingrid_uart, "ingrid,uart-v1", ...)``.
+  Pass ``--console hvc0`` to render ``earlycon=sbi console=hvc0 loglevel=7 rdinit=/init``
+  for the HPS shared-BRAM console without rebuilding the kernel ``Image``.
 - Advertises the full current Ingrid RTL ISA from ``PlatformMapConfig``
-  (including ``zicboz``, ``zicond``, ``sstc``, ``svpbmt``,
-  ``riscv,cbom-block-size``, and ``riscv,cboz-block-size``) using canonical
-  Linux 6.12 DT bindings (``riscv,isa``, ``riscv,isa-base``, and
+  (including ``zba``, ``zbb``, ``zbs``, ``zicbom``, ``zicboz``, ``zicond``,
+  ``sstc``, ``svpbmt``, ``riscv,cbom-block-size``, and ``riscv,cboz-block-size``)
+  using canonical Linux 6.12 DT bindings (``riscv,isa``, ``riscv,isa-base``, and
   ``riscv,isa-extensions``).
 """
 
@@ -25,7 +28,12 @@ from pathlib import Path
 from pybuild.config.platform_map import PlatformMapConfig
 from pybuild.config.project import load_project
 
-DEFAULT_LINUX_BOOTARGS = "earlycon=sbi console=hvc0 loglevel=7 rdinit=/init"
+CONSOLE_BOOTARGS: dict[str, str] = {
+    "ttyING0": "earlycon console=ttyING0 loglevel=7 rdinit=/init",
+    "hvc0": "earlycon=sbi console=hvc0 loglevel=7 rdinit=/init",
+}
+DEFAULT_CONSOLE = "ttyING0"
+DEFAULT_LINUX_BOOTARGS = CONSOLE_BOOTARGS[DEFAULT_CONSOLE]
 
 
 def _reg64(base: int, size: int) -> str:
@@ -37,9 +45,16 @@ def _reg64(base: int, size: int) -> str:
 
 def render_linux_dts(
     cfg: PlatformMapConfig,
-    bootargs: str = DEFAULT_LINUX_BOOTARGS,
+    bootargs: str | None = None,
+    console: str = DEFAULT_CONSOLE,
 ) -> str:
     """Render the Linux 6.12 DTS from ``PlatformMapConfig``."""
+    if bootargs is None:
+        if console not in CONSOLE_BOOTARGS:
+            raise ValueError(
+                f"unsupported console {console!r}; expected one of {sorted(CONSOLE_BOOTARGS)}"
+            )
+        bootargs = CONSOLE_BOOTARGS[console]
     ext_list = ", ".join(f'"{ext}"' for ext in cfg.cpu_isa_extensions)
     block_bytes = 1 << cfg.cache_ctrl_line_log2
     lines = [
@@ -146,11 +161,25 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("--root", type=Path, required=True, help="Repository root containing build.py")
     ap.add_argument("--out", type=Path, required=True, help="Output .dts path")
-    ap.add_argument("--bootargs", default=DEFAULT_LINUX_BOOTARGS)
+    ap.add_argument(
+        "--console",
+        choices=tuple(CONSOLE_BOOTARGS.keys()),
+        default=DEFAULT_CONSOLE,
+        help="Console preset for /chosen/bootargs (default: ttyING0; use hvc0 for HPS BRAM console)",
+    )
+    ap.add_argument(
+        "--bootargs",
+        default=None,
+        help="Explicit /chosen/bootargs string (overrides --console)",
+    )
     args = ap.parse_args(argv)
 
     project = load_project(args.root.resolve())
-    dts = render_linux_dts(project.platform_map, bootargs=args.bootargs)
+    dts = render_linux_dts(
+        project.platform_map,
+        bootargs=args.bootargs,
+        console=args.console,
+    )
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(dts, encoding="utf-8")
     return 0

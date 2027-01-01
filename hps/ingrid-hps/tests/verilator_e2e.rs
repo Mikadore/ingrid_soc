@@ -66,6 +66,8 @@ struct SimEnv {
     kernel_opensbi: PathBuf,
     opensbi_fw: PathBuf,
     opensbi_dtb: PathBuf,
+    linux_image: PathBuf,
+    linux_dtb: PathBuf,
 }
 
 fn require_sim_env() -> Option<SimEnv> {
@@ -88,6 +90,8 @@ fn require_sim_env() -> Option<SimEnv> {
     let kernel_opensbi = root.join("build/kernel/kernel-opensbi.bin");
     let opensbi_fw = root.join("build/opensbi/fw_jump.bin");
     let opensbi_dtb = root.join("build/generated/ingrid.dtb");
+    let linux_image = root.join("build/linux-rv64/Image");
+    let linux_dtb = root.join("build/linux-rv64/ingrid-linux.dtb");
     assert!(
         sim_bin.is_file(),
         "INGRID_SIM_BIN does not exist: {}",
@@ -128,6 +132,8 @@ fn require_sim_env() -> Option<SimEnv> {
         kernel_opensbi,
         opensbi_fw,
         opensbi_dtb,
+        linux_image,
+        linux_dtb,
     })
 }
 
@@ -2611,4 +2617,356 @@ fn e2e_cosim_detects_injected_architectural_divergence() {
         );
         let _ = fs::remove_file(&socket_path);
     }
+}
+
+/// Fast S-mode Sv39 Svvptc lockstep verification:
+/// Initially leaves `L0[0]` invalid (`V=0`), executes a Load to `VA_SVVPTC`
+/// (taking Load Page Fault cause 13), has the S-mode trap handler write a valid
+/// `V=1` leaf PTE into DDR3 and return via `sret` with **zero `sfence.vma`**,
+/// then verifies the re-executed Load and a Store+Load round-trip succeed with
+/// zero Spike cosim divergence and zero DDR/cache errors.
+#[test]
+fn e2e_svvptc_v0_to_v1_no_sfence_smode_lockstep() {
+    let Some(env) = require_sim_env() else {
+        return;
+    };
+    let sim = RunningSim::spawn(&env, "svvptc-e2e");
+    let hps = &sim.hps;
+    let ctrl = sim.control();
+    let bram_sel = BramSelector::default();
+    let ddr_sel = DdrSelector::default();
+
+    hps.core_release().unwrap();
+    assert!(hps.mbox_status(mailbox::DEVICE_NAME).unwrap().core.ready);
+
+    const OUT_BASE: u64 = 0x4200;
+    const PT_L2_PA: u64 = 0x8020_0000;
+    const PT_L1_PA: u64 = 0x8020_1000;
+    const PT_L0_PA: u64 = 0x8020_2000;
+    const VA_SVVPTC: u64 = 0x4000_0000;
+    const PA_SVVPTC: u64 = 0x8010_4000;
+    const INIT_VAL: u64 = 0x5656_5054_435F_4F4B; // "VVPTC_OK"
+    const NEW_VAL: u64 = 0x1357_9BDF_2468_ACE0;
+    // Valid 4 KiB leaf PTE: V|R|W|A|D (0xC7), PMA=0
+    const VALID_LEAF_PTE: u64 = ((PA_SVVPTC >> 12) << 10) | 0xC7;
+
+    let ddr = hps.open_ddr(&ddr_sel).unwrap();
+    let mut pt_pages = vec![0u8; 3 * 4096];
+    let put_pte = |buf: &mut [u8], page_idx: usize, entry_idx: usize, val: u64| {
+        let off = page_idx * 4096 + entry_idx * 8;
+        buf[off..off + 8].copy_from_slice(&val.to_le_bytes());
+    };
+    // L2[0]: 1 GiB gigapage VA 0x0000_0000 -> PA 0x0000_0000 (BRAM/MMIO)
+    put_pte(&mut pt_pages, 0, 0, 0xCF);
+    // L2[1]: non-leaf -> L1 PT (VA 0x4000_0000..0x7FFF_FFFF)
+    put_pte(&mut pt_pages, 0, 1, ((PT_L1_PA >> 12) << 10) | 0x01);
+    // L2[2]: 1 GiB gigapage VA 0x8000_0000 -> PA 0x8000_0000 (DDR3 identity)
+    put_pte(&mut pt_pages, 0, 2, ((0x8000_0000u64 >> 12) << 10) | 0xCF);
+    // L1[0]: non-leaf -> L0 PT; L0[0] stays 0 (V=0!) until S-mode fault handler populates it.
+    put_pte(&mut pt_pages, 1, 0, ((PT_L0_PA >> 12) << 10) | 0x01);
+    ddr.mmio
+        .write_bytes((PT_L2_PA - platform::DDR_CORE_BASE) as usize, &pt_pages)
+        .unwrap();
+    ddr.mmio
+        .write64((PA_SVVPTC - platform::DDR_CORE_BASE) as usize, INIT_VAL)
+        .unwrap();
+
+    let mut p: Vec<u32> = Vec::new();
+    rv_li_u64(&mut p, 12, OUT_BASE);
+    rv_li_u64(&mut p, 13, platform::RESULT_BASE);
+
+    // PMP0 NAPOT all 4 GiB RWX.
+    rv_li_u64(&mut p, 5, 0x1FFF_FFFF);
+    p.push(rv_csrrw(0, 0x3B0, 5));
+    rv_li_u64(&mut p, 5, 0x1F);
+    p.push(rv_csrrw(0, 0x3A0, 5));
+
+    // Delegate exceptions (incl. Load Page Fault 13) to S-mode.
+    rv_li_u64(&mut p, 5, 0xB3FF);
+    p.push(rv_csrrw(0, 0x302, 5));
+
+    let stvec_auipc_idx = p.len();
+    p.push(rv_auipc(5, 0));
+    let stvec_addi_idx = p.len();
+    p.push(rv_addi(5, 5, 0));
+    p.push(rv_csrrw(0, 0x105, 5)); // stvec = trap_handler
+
+    let mepc_auipc_idx = p.len();
+    p.push(rv_auipc(6, 0));
+    let mepc_addi_idx = p.len();
+    p.push(rv_addi(6, 6, 0));
+    p.push(rv_csrrw(0, 0x341, 6)); // mepc = s_mode_entry
+
+    // Activate Sv39 + initial sfence.vma, enter S-mode via MRET.
+    rv_li_u64(&mut p, 5, (8u64 << 60) | (PT_L2_PA >> 12));
+    p.push(rv_csrrw(0, 0x180, 5)); // satp
+    p.push(0x1200_0073); // sfence.vma x0, x0 (initial setup only)
+    rv_li_u64(&mut p, 5, 0x1800);
+    p.push(rv_csrrc(0, 0x300, 5)); // clear mstatus.MPP
+    rv_li_u64(&mut p, 5, 0x0800);
+    p.push(rv_csrrs(0, 0x300, 5)); // set mstatus.MPP = S-mode (01)
+    p.push(0x3020_0073); // mret
+
+    // --- S-mode entry ---
+    let s_mode_entry_idx = p.len();
+    rv_li_u64(&mut p, 14, VA_SVVPTC);
+    rv_li_u64(&mut p, 15, NEW_VAL);
+    // First execution faults (L0[0].V == 0); S-mode handler populates L0[0] and
+    // returns to THIS exact instruction with ZERO sfence.vma!
+    p.push(rv_ld(16, 14, 0)); // ld a6, 0(VA_SVVPTC)
+    p.push(rv_store(3, 16, 12, 0)); // OUT[0] = INIT_VAL
+    p.push(rv_store(3, 15, 14, 0)); // sd NEW_VAL, 0(VA_SVVPTC)
+    p.push(rv_ld(17, 14, 0)); // ld a7, 0(VA_SVVPTC)
+    p.push(rv_store(3, 17, 12, 8)); // OUT[1] = NEW_VAL
+
+    rv_li_u64(&mut p, 6, 1);
+    p.push(rv_store(3, 6, 13, 8));
+    rv_li_u64(&mut p, 6, platform::RESULT_MAGIC);
+    p.push(rv_store(3, 6, 13, 0));
+    p.push(0x1050_0073); // wfi
+    p.push(0x0000_006F); // jal x0, 0
+
+    // --- S-mode Trap Handler (demand-paging V=0 -> V=1 with ZERO sfence.vma) ---
+    let trap_handler_idx = p.len();
+    p.push(rv_csrrs(28, 0x142, 0)); // csrr t3, scause
+    p.push(rv_store(3, 28, 12, 16)); // OUT[2] = scause (13)
+    p.push(rv_csrrs(29, 0x143, 0)); // csrr t4, stval
+    p.push(rv_store(3, 29, 12, 24)); // OUT[3] = stval (VA_SVVPTC)
+    rv_li_u64(&mut p, 30, PT_L0_PA);
+    rv_li_u64(&mut p, 31, VALID_LEAF_PTE);
+    p.push(rv_store(3, 31, 30, 0)); // write V=1 leaf PTE into L0[0]
+    // Intentionally NO sfence.vma! Return to faulting sepc via SRET (Svvptc).
+    p.push(0x1020_0073); // sret
+
+    p[stvec_addi_idx] = rv_addi(5, 5, ((trap_handler_idx - stvec_auipc_idx) * 4) as i32);
+    p[mepc_addi_idx] = rv_addi(6, 6, ((s_mode_entry_idx - mepc_auipc_idx) * 4) as i32);
+
+    let pid = std::process::id();
+    let seq = SOCKET_SEQ.fetch_add(1, Ordering::Relaxed);
+    let bin_path = env::temp_dir().join(format!("ingrid-svvptc-{pid}-{seq}.bin"));
+    fs::write(&bin_path, pack_rv_words(&p)).unwrap();
+
+    let boot = hps
+        .boot_run(&BootRunOptions {
+            payload_path: path_string(&bin_path),
+            wait_mode: WaitMode::Irq,
+            ..Default::default()
+        })
+        .unwrap();
+    let _ = fs::remove_file(&bin_path);
+    assert_eq!(boot.status.result, CoreResult::Accepted);
+
+    let bram = hps.open_bram(&bram_sel).unwrap();
+    let mut done = false;
+    for _ in 0..40 {
+        if bram.result_area().unwrap().magic == platform::RESULT_MAGIC {
+            done = true;
+            break;
+        }
+        ctrl.step_ns(100_000).unwrap();
+    }
+    assert!(done, "Svvptc payload did not publish RESULT_MAGIC");
+
+    let out = OUT_BASE as usize;
+    assert_eq!(bram.mmio.read64(out).unwrap(), INIT_VAL);
+    assert_eq!(bram.mmio.read64(out + 8).unwrap(), NEW_VAL);
+    assert_eq!(
+        bram.mmio.read64(out + 16).unwrap(),
+        13,
+        "expected Load Page Fault (13) on initial V=0 PTE"
+    );
+    assert_eq!(
+        bram.mmio.read64(out + 24).unwrap(),
+        VA_SVVPTC,
+        "expected stval == VA_SVVPTC on initial V=0 fault"
+    );
+
+    let cache_st = hps.cache_status(cache_ctrl::DEVICE_NAME).unwrap();
+    assert!(!cache_st.has_errors(), "unexpected cache_ctrl errors: {cache_st:?}");
+    assert_eq!(ctrl.ddr_stats(false).unwrap().violation_count, 0);
+}
+
+#[test]
+fn e2e_linux_rv64_tty_ing0_earlycon_console_and_rx_irq() {
+    let Some(env) = require_sim_env() else {
+        return;
+    };
+    let linux_image = env::var_os("INGRID_LINUX_IMAGE_OVERRIDE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| env.linux_image.clone());
+
+    if !linux_image.is_file() || !env.linux_dtb.is_file() || !env.opensbi_fw.is_file() {
+        eprintln!(
+            "skipping e2e_linux_rv64_tty_ing0_earlycon_console_and_rx_irq: missing Linux RV64 or OpenSBI build artifacts"
+        );
+        return;
+    }
+
+    // Opt-in in default CI runs because booting full Linux 6.12 in Verilator
+    // RTL simulation takes several minutes. Set INGRID_LINUX_E2E=1 for earlycon
+    // + ISA boot check, or INGRID_LINUX_E2E_FULL=1 for full /init + PLIC IRQ 2.
+    let run_full = env::var("INGRID_LINUX_E2E_FULL")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let run_linux = run_full
+        || env::var("INGRID_LINUX_E2E")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+    if !run_linux {
+        eprintln!(
+            "skipping e2e_linux_rv64_tty_ing0_earlycon_console_and_rx_irq: set INGRID_LINUX_E2E=1 or INGRID_LINUX_E2E_FULL=1"
+        );
+        return;
+    }
+
+    let sim = RunningSim::spawn(&env, "linux-tty-ing0");
+    let hps = &sim.hps;
+    let ctrl = sim.control();
+    let t0 = Instant::now();
+
+    let r1 = hps
+        .core_reboot(&CoreRebootOptions {
+            payload: RebootPayloadSource::StageOpenSbiFiles {
+                opensbi_path: path_string(&env.opensbi_fw),
+                dtb_path: path_string(&env.linux_dtb),
+                kernel_path: path_string(&linux_image),
+                opensbi_addr: 0x8000_0000,
+                dtb_addr: 0x801F_0000,
+                kernel_addr: 0x8020_0000,
+            },
+            mode: BootMode::OpenSbi,
+            wait_mode: WaitMode::Irq,
+            timeout_ms: 15_000,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(r1.staged_to_ddr);
+    assert_eq!(r1.boot.status.result, CoreResult::Accepted);
+
+    let mut uart_log = String::new();
+    let mut saw_earlycon = false;
+    let mut saw_isa = false;
+    let mut saw_tty_console = false;
+    let mut saw_init_banner = false;
+    let mut sent_cmd = false;
+    let mut saw_cmd_done = false;
+
+    // Step in 2 ms simulated chunks (160,000 core cycles @ 80 MHz per chunk).
+    let max_steps: usize = if run_full { 15_000 } else { 1_500 };
+    for step in 0..max_steps {
+        ctrl.step_ns(2_000_000).unwrap();
+        let chunk = ctrl.uart_take_tx(0).unwrap();
+        if !chunk.is_empty() {
+            let text = String::from_utf8_lossy(&chunk);
+            eprint!("{text}");
+            uart_log.push_str(&text);
+        }
+
+        if !saw_earlycon && uart_log.contains("earlycon: ingrid_uart0") {
+            saw_earlycon = true;
+            eprintln!(
+                "\n[linux-e2e] earlycon: ingrid_uart0 at step={step} wall={:.1}s",
+                t0.elapsed().as_secs_f64()
+            );
+        }
+        if !saw_isa && uart_log.contains("riscv: base ISA extensions") {
+            saw_isa = true;
+            eprintln!(
+                "\n[linux-e2e] riscv ISA probe at step={step} wall={:.1}s",
+                t0.elapsed().as_secs_f64()
+            );
+        }
+        if !saw_tty_console && uart_log.contains("console [ttyING0] enabled") {
+            saw_tty_console = true;
+            eprintln!(
+                "\n[linux-e2e] console [ttyING0] enabled at step={step} wall={:.1}s",
+                t0.elapsed().as_secs_f64()
+            );
+        }
+        if !saw_init_banner && uart_log.contains("Console: /dev/ttyING0") {
+            saw_init_banner = true;
+            eprintln!(
+                "\n[linux-e2e] /init on /dev/ttyING0 at step={step} wall={:.1}s",
+                t0.elapsed().as_secs_f64()
+            );
+        }
+
+        if !run_full && saw_earlycon && saw_isa {
+            break;
+        }
+
+        if run_full
+            && saw_tty_console
+            && !sent_cmd
+            && (uart_log.contains("ingrid-rv64:") && uart_log.contains("# "))
+        {
+            // Inject interactive shell command over UART RX -> triggers PLIC Source 2 IRQ!
+            ctrl.uart_push_rx(b"cat /proc/interrupts; echo INGRID_UART_IRQ_DONE\n")
+                .unwrap();
+            sent_cmd = true;
+            eprintln!(
+                "\n[linux-e2e] injected UART RX command at step={step} wall={:.1}s",
+                t0.elapsed().as_secs_f64()
+            );
+        }
+
+        if sent_cmd && uart_log.contains("\nINGRID_UART_IRQ_DONE") {
+            saw_cmd_done = true;
+            eprintln!(
+                "\n[linux-e2e] received INGRID_UART_IRQ_DONE at step={step} wall={:.1}s",
+                t0.elapsed().as_secs_f64()
+            );
+            break;
+        }
+
+        assert!(
+            !uart_log.contains("Kernel panic") && !uart_log.contains("Oops -"),
+            "Linux kernel panic/oops during boot (step={step}); UART log:\n{uart_log}"
+        );
+    }
+
+    assert!(
+        uart_log.contains("OpenSBI"),
+        "expected OpenSBI banner in UART log:\n{uart_log}"
+    );
+    assert!(
+        saw_earlycon,
+        "expected 'earlycon: ingrid_uart0' in UART log:\n{uart_log}"
+    );
+    assert!(
+        saw_isa,
+        "expected 'riscv: base ISA extensions' in UART log:\n{uart_log}"
+    );
+
+    if run_full {
+        assert!(
+            saw_tty_console,
+            "expected 'console [ttyING0] enabled' in UART log:\n{uart_log}"
+        );
+        assert!(
+            saw_init_banner && sent_cmd && saw_cmd_done,
+            "expected /init prompt and interactive UART RX command completion; UART log:\n{uart_log}"
+        );
+        // Verify /proc/interrupts shows ingrid_uart with a non-zero PLIC IRQ count.
+        let uart_irq_line = uart_log
+            .lines()
+            .find(|l| l.contains("SiFive PLIC") && l.contains("ingrid_uart"));
+        let irq_line = uart_irq_line.unwrap_or_else(|| {
+            panic!("expected ingrid_uart line in /proc/interrupts; UART log:\n{uart_log}")
+        });
+        let fields: Vec<&str> = irq_line.split_whitespace().collect();
+        let count: u64 = fields
+            .get(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        assert!(
+            count > 0,
+            "expected non-zero ingrid_uart PLIC IRQ count in line {irq_line:?}"
+        );
+    }
+
+    let cache_st = hps.cache_status(cache_ctrl::DEVICE_NAME).unwrap();
+    assert!(!cache_st.has_errors(), "unexpected cache_ctrl errors: {cache_st:?}");
+    assert_eq!(ctrl.ddr_stats(false).unwrap().violation_count, 0);
 }

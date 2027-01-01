@@ -624,6 +624,69 @@ records**. For current behavior, always consult the living docs under
   *(Simulation and host verification only; no Quartus synthesis/Fmax run,
   DE10-Nano hardware boot, or SD-card write is claimed.)*
 
+### Phase 23 — Linux 6.12 ISA Sync, Native Interrupt-Driven `ingrid_uart` (`/dev/ttyING0`, PLIC Source 2) & Spike `Svvptc` Lockstep Verification (2027-01-01)
+- **Linux 6.12 Kconfig ISA sync (`platform/linux-rv64/board/ingrid/linux-6.12.config`):**
+  Enabled all Linux 6.12 Kconfig toggles matching the implemented Ingrid RTL
+  ISA (`CONFIG_RISCV_ISA_ZBA=y`, `CONFIG_RISCV_ISA_ZBB=y`,
+  `CONFIG_RISCV_ISA_ZICBOM=y` with `CONFIG_RISCV_DMA_NONCOHERENT=y`,
+  `CONFIG_RISCV_ISA_ZICBOZ=y`, `CONFIG_RISCV_ISA_SVPBMT=y`) while keeping
+  `F`/`D`/`V`/`SMP`/`Zbc`/`Svnapot`/`Zawrs`/`VENDOR_EXT_ANDES` off and
+  documenting that `Svvptc`, `Zicond`, `Sstc`, `Zbs`, and `Zcb` have no
+  separate Linux 6.12 Kconfig symbol and are auto-detected at boot from DT
+  `riscv,isa-extensions`.
+- **Native interrupt-driven `ingrid_uart` Linux serial driver (`platform/linux-rv64/board/ingrid/patches/linux/0001-tty-serial-add-ingrid-uart.patch`):**
+  Added built-in `drivers/tty/serial/ingrid_uart.c` (`CONFIG_SERIAL_INGRID_UART=y`,
+  `CONFIG_SERIAL_INGRID_UART_CONSOLE=y`, `/dev/ttyING0`, matching existing
+  `compatible = "ingrid,uart-v1"` and `"ingrid,uart"` with zero RTL or OpenSBI
+  changes). Implements `OF_EARLYCON_DECLARE` / `EARLYCON_DECLARE`,
+  level-sensitive PLIC Source 2 RX/error interrupt handling (W1C `IRQ_CLEAR`
+  followed by bounded RX FIFO drain before PLIC complete), and `hrtimer`-paced
+  (`500 µs`) depth-8 TX refill using Linux 6.12 `tport->xmit_fifo`
+  (`uart_fifo_get`) while always checking `STATUS.TX_SPACE` before writing
+  `DATA` (avoiding Avalon `s_waitrequest` bus stalls). Retained
+  `CONFIG_HVC_RISCV_SBI=y` + `CONFIG_SERIAL_EARLYCON_RISCV_SBI=y` so
+  `console=hvc0` (HPS shared-BRAM console) remains selectable via DTB
+  (`gen_linux_dts.py --console hvc0`) without rebuilding `Image`.
+- **Buildroot patch wiring, incremental patch-hash invalidation, DTS/init & audit
+  (`platform/linux-rv64/`, `build.py`, `tests/test_linux_rv64.py`):**
+  Wired `BR2_LINUX_KERNEL_PATCH` in `ingrid_rv64imac_defconfig`, declared the
+  patch in `build.py` `linux_rv64.inputs`, added SHA-256 patch-hash tracking
+  in `build_linux_rv64.py` (`linux-dirclean` when `patches/linux/*` changes),
+  updated `gen_linux_dts.py` (`--console ttyING0` default, `--console hvc0`
+  alternate) and `rootfs_overlay/init` (auto-attaches to active `console=`
+  device), and extended `audit_linux_rv64.py` (`audit_dtb()` checks `zba`,
+  `zbb`, `zbs`, `zicbom`, `zicboz`, `zicond`, `sstc`, `svpbmt`, `svvptc`,
+  `riscv,cbom-block-size`, `riscv,cboz-block-size`; `scan_elf_isa()` counts
+  `zba`/`zbb`/`zbs` alongside `zicboz`/`zicond`/`zicbom`/`sstc`).
+- **Spike `Svvptc` & full Linux `ttyING0` PLIC Source 2 lockstep verification
+  (`sim/verilator/spike_cosim.cpp`, `hps/ingrid-hps/tests/verilator_e2e.rs`):**
+  Appended `_svvptc` to Spike's `kIsaString` (accepted by pinned Spike
+  `7d673bdd2582`), added fast `e2e_svvptc_v0_to_v1_no_sfence_smode_lockstep`
+  (S-mode `V=0 -> V=1` fault recovery with zero `sfence.vma`), and added
+  artifact/env-gated `e2e_linux_rv64_tty_ing0_earlycon_console_and_rx_irq`.
+- **Verified results (static audit + host tests + Verilator baseline & Spike
+  lockstep cosim; zero RTL edits; live DE10-Nano silicon re-bring-up remains
+  an explicit operator step):**
+  - `uv run ingrid build linux-rv64`: **`Linux RV64IMAC audit: PASS`** —
+    `Image` `11,986,584 B` (`11.43 MiB`, `50.37 MiB` free DDR3),
+    `ingrid-linux.dtb` `2,142 B` (incl. `svvptc` + `console=ttyING0`),
+    `vmlinux` `fp_vec=0` (`zbb=178`, `zicboz=16`, `zicbom=5`, `sstc=2`),
+    `busybox` + `58` target ELFs incl. `python3` all soft-float with
+    `fp_vec=0`; `ingrid_uart.c` compiled with 0 warnings.
+  - `uv run ingrid lint cpp`: **PASS**; `uv run pytest`: **PASS**;
+    `uv run --group docs ingrid build docs`: **PASS (0 warnings)**.
+  - `uv run ingrid test hps-sim` & `uv run ingrid test hps-sim-cosim`:
+    **15/15 `verilator_e2e` + 2/2 `verilator_cli_e2e` PASS** (0 Spike
+    mismatches, incl. `e2e_svvptc_v0_to_v1_no_sfence_smode_lockstep`).
+  - Live Linux 6.12 `ttyING0` + PLIC Source 2 RX IRQ boot under Spike lockstep
+    `ingrid_fabric_sim --cosim`: verified verbatim `OpenSBI v1.6` →
+    `earlycon: ingrid_uart0 at MMIO 0x0000000000020100` →
+    `riscv-timer: Timer interrupt in S-mode is available via sstc extension` →
+    `20100.uart: ttyING0 at MMIO 0x20100 (irq = 1, base_baud = 5000000) is a Ingrid UART` →
+    `printk: legacy console [ttyING0] enabled` → `/init` on `/dev/ttyING0` →
+    interactive `ingrid-rv64:~# cat /proc/interrupts` reporting
+    `1: 24 SiFive PLIC 2 Edge ingrid_uart` with **0 Spike mismatches**.
+
 ---
 
 ## Legacy Document ID lookup (`docs/01`–`docs/29`)
