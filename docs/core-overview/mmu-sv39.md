@@ -12,7 +12,7 @@ FF TLB with flat 4×4 lookup mux, direct `pmp_core_g_r` PTW shadow, and 1-cycle
 architecture.
 
 > [!NOTE]
-> **Integrated & Silicon-Verified (`master`):**
+> **Integrated & Verified (`master`):**
 > - **Integrated into `ingrid_spade_core`:** `src/mmu.spade` is wired into
 >   `src/main.spade` with writable `satp` (`MODE ∈ {Bare (0), Sv39 (8)}`,
 >   `ASIDLEN = 0`), `mstatus.{MPRV,MXR,SUM,TVM}`, **`Svpbmt` v1.0**
@@ -20,15 +20,25 @@ architecture.
 >   registered core sideband `avm_pbmt[1:0]`), `SFENCE.VMA`, delegated page
 >   faults (`12`/`13`/`15`), shared 30-bit PMP checking for PTW PTE loads and
 >   final PAs, and 2-beat RV64C cross-page fetch straddles.
-> - **Verified across all levels:** Passes standalone `test_spade_mmu` (`13/13`,
->   including `Svpbmt` leaf/non-leaf/TLB/priority checks), integrated core
->   `test_ingrid_spade_sv39` (`7/7`) and `test_ingrid_spade_svpbmt` (`2/2`),
->   end-to-end OpenSBI v1.6 → live Sv39 Zig kernel Verilator `hps-sim`, 4-corner
->   80 MHz Quartus STA (`TNS = 0.000 ns`, `85.3 / 88.0 MHz` MMU implied Fmax,
+> - **Baseline Bare + Sv39 verification (simulation, STA & live silicon):**
+>   Verified via `test_ingrid_spade_sv39` (`7/7`), pre-`Svpbmt` 80 MHz 4-corner
+>   Quartus STA ([Experiment 40](../history/experiments/40-80mhz-fmax-pll-and-live-board-bench.md):
+>   `81.87 / 82.22 MHz` top-level, `85.3 / 88.0 MHz` MMU implied Fmax,
 >   `739.7 ALMs` inside `ingrid_spade_core`), and live **DE10-Nano silicon**
->   (`satp = 0x8000000000080040`, see
+>   (`c44bfc2` 50 MHz OpenSBI v1.6 → Sv39 Zig kernel `satp = 0x8000000000080040`
+>   and Buildroot Linux 6.12 LTS in
 >   [Bring-Up Log 37](../history/bringup-log/37-sv39-plic-opensbi-board-bringup.md)
->   and [Experiment 40](../history/experiments/40-80mhz-fmax-pll-and-live-board-bench.md)).
+>   and [Bring-Up Log 38](../history/bringup-log/38-buildroot-linux-rv64-board-bringup.md);
+>   `1ddc25e` 80 MHz CoreMark and custom S/M-mode benchmarks in
+>   [Experiment 40](../history/experiments/40-80mhz-fmax-pll-and-live-board-bench.md)).
+> - **`Svpbmt` v1.0 verification (simulation, QSys torture & 4-corner 80 MHz STA):**
+>   Passes standalone `test_spade_mmu` (`13/13`), standalone L1 `test_spade_cache_l1_v0`
+>   (`13/13`), integrated core+wrapper `test_ingrid_spade_svpbmt` (`2/2`),
+>   Verilator ↔ Rust `hps-sim` E2E (`11/11`, live OpenSBI v1.6 + `sstc`/`svpbmt`
+>   DTB → Sv39 Zig kernel), `10/10` QSys restart torture, and 4-corner 80 MHz
+>   Cyclone V Quartus STA (**`82.39 / 83.09 MHz`**, `TNS = 0.000 ns` all 4
+>   corners). Live DE10-Nano silicon bring-up of `Svpbmt` + `Sstc` remains an
+>   explicit operator step.
 >
 > For physical memory attributes, L1 cache coherence, and the pre-bus fault
 > pipeline, see [Memory Model & Coherence](../architecture/memory-model-and-coherence.md).
@@ -236,7 +246,7 @@ Each 64-bit Sv39 PTE is decoded by `decode_pte` (`RSW = pte[9:8]` ignored):
 | **Response** | `rsp_paddr` | `uint<32>` | 32 | Registered `rsp_paddr_r` (valid when `rsp_fault == None`; unspecified on fault); held stable across `rsp_ready == 0`. |
 | **Response** | `rsp_fault` | `MmuFault` | enum (`2b` in DUT) | Registered `rsp_fault_r` (`None`, `PageFault`, or `AccessFault`); held stable across `rsp_ready == 0`. |
 | **Response** | `rsp_eff_is_m_mode` | `bool` | 1 | Registered `rsp_eff_is_m_r` (`eff_priv == 3` for the accepted request); held stable across `rsp_ready == 0`. |
-| **Response** | `rsp_pbmt` | `uint<2>` | 2 | Registered `rsp_pbmt_r` (`00` = `PMA` / Bare / M-bypass / fault, `01` = `NC`, `10` = `IO`); held stable across `rsp_ready == 0` and latched into `ingrid_spade_core`'s `pa_pbmt_r` → `avm_pbmt`. |
+| **Response** | `rsp_pbmt` | `uint<2>` | 2 | Registered `rsp_pbmt_r` (`00` = `PMA` / Bare / M-bypass, `01` = `NC`, `10` = `IO`; valid when `rsp_fault == None`, unspecified on fault); held stable across `rsp_ready == 0` and latched into `ingrid_spade_core`'s `pa_pbmt_r` → `avm_pbmt` only on non-faulting translations. |
 | **SFENCE.VMA** | `sfence_ready` | `bool` | 1 | `!rst && is_idle`. Strictly takes priority over `req_valid` when both assert in `Idle`. |
 | **Shared PMP** | `ptw_pmp_valid` | `bool` | 1 | `!rst && is_ptw_pmp`. Active for 1 cycle before every PTW bus read. |
 | **Shared PMP** | `ptw_pmp_addr` | `uint<32>` | 32 | Driven directly from registered `ptw_addr_r` during `PtwPmpCheck` (`0` otherwise); always 8-byte aligned (`[2:0] == 0`). |
@@ -459,8 +469,8 @@ Quartus 4-corner 80 MHz STA, and live DE10-Nano hardware
      Fault (cause 12)**, **Load Page Fault (cause 13)**, and **Store/AMO Page
      Fault (cause 15)**.
 2. **Core FSM, shared PMP, and Avalon PTW arbitration (`src/main.spade`):**
-   - Drive the single shared precomputed 29-bit PMP checker
-     (`pmp_access_allowed_pa32`) directly from `pmp_core_g_r`, which shadows
+   - Drive the single shared precomputed PMP checker
+     (`pmp_access_allowed_pa32`, `cmp30_entry`) directly from `pmp_core_g_r`, which shadows
      `mmu.ptw_addr_next[31:2]` whenever `mmu.ptw_addr_update_en` asserts
      (eliminating the combinational `in_mmu_translate_r` mux ahead of PMP) to
      serve PTW PTE loads as an 8-byte non-M `Load` while the MMU is active, then
@@ -480,20 +490,27 @@ Quartus 4-corner 80 MHz STA, and live DE10-Nano hardware
      PTW reads through `ingrid_cache_l1_v0`, so core-written PTEs are visible
      to PTW reads without extra DDR drains; HPS-written PTEs still follow the
      explicit cache-invalidation protocol).
-3. **End-to-end verification (completed):**
-   - Verified via Verilator cocotb (`sim/test/test_ingrid_spade_sv39.py`,
-     `test_ingrid_spade_svpbmt.py`, `test_spade_mmu.py`, and QEMU differential
-     tests), Verilator ↔ Rust `hps-sim` E2E (`OpenSBI v1.6 -> Sv39 Zig kernel`), 4-corner 80 MHz Cyclone
-     V STA (`81.87 / 82.22 MHz` top-level, `85.3 / 88.0 MHz` MMU in
-     [Experiment 40](../history/experiments/40-80mhz-fmax-pll-and-live-board-bench.md)),
-     and live DE10-Nano silicon bring-up running OpenSBI v1.6 → Sv39 Zig kernel
-     and Buildroot Linux 6.12 LTS to interactive BusyBox `/bin/sh` at 50 MHz
-     ([Bring-Up Log 37](../history/bringup-log/37-sv39-plic-opensbi-board-bringup.md),
+3. **End-to-end verification:**
+   - **`Svpbmt` v1.0 + `Sstc` v1.0 (simulation, QSys torture & 4-corner STA):**
+     Verified via Verilator cocotb (`sim/test/test_ingrid_spade_sv39.py` `7/7`,
+     `test_ingrid_spade_svpbmt.py` `2/2`, `test_spade_mmu.py` `13/13`,
+     `test_spade_cache_l1_v0.py` `13/13`, and QEMU differential tests),
+     Verilator ↔ Rust `hps-sim` E2E (`11/11`, live OpenSBI v1.6 +
+     `sstc`/`svpbmt` DTB → Sv39 Zig kernel), `10/10` QSys restart torture, and
+     4-corner 80 MHz Cyclone V Quartus STA (**`82.39 MHz` Slow 100 °C /
+     `83.09 MHz` Slow −40 °C**, `TNS = 0.000 ns` all 4 corners). Live
+     DE10-Nano silicon bring-up of `Svpbmt` + `Sstc` remains an explicit
+     operator step.
+   - **Baseline Bare + Sv39 (historical pre-`Svpbmt`/pre-`Sstc` silicon runs):**
+     Live DE10-Nano silicon bring-up ran OpenSBI v1.6 → Sv39 Zig kernel and
+     Buildroot Linux 6.12 LTS to interactive BusyBox `/bin/sh` at 50 MHz on
+     `c44bfc2` ([Bring-Up Log 37](../history/bringup-log/37-sv39-plic-opensbi-board-bringup.md),
      [Bring-Up Log 38](../history/bringup-log/38-buildroot-linux-rv64-board-bringup.md)),
-     plus live 80 MHz DE10-Nano silicon CoreMark and custom S/M-mode benchmarks
-     ([Experiment 40](../history/experiments/40-80mhz-fmax-pll-and-live-board-bench.md);
-     fresh 80 MHz OpenSBI/Linux board re-bring-up remains an explicit operator
-     step).
+     and live 80 MHz DE10-Nano silicon CoreMark + custom S/M-mode benchmarks on
+     `1ddc25e` ([Experiment 40](../history/experiments/40-80mhz-fmax-pll-and-live-board-bench.md),
+     pre-`Svpbmt` baseline STA `81.87 / 82.22 MHz` top-level and `85.3 / 88.0 MHz`
+     MMU; fresh 80 MHz OpenSBI/Linux board re-bring-up remains an explicit
+     operator step).
 
 ---
 
