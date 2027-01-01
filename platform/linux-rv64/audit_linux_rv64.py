@@ -330,11 +330,57 @@ def audit_dtb(dtb_path: Path) -> tuple[list[str], int]:
     return issues, len(dtb_bytes)
 
 
+def scan_target_dir_elfs(target_dir: Path) -> tuple[list[str], dict]:
+    """Scan every regular ELF binary and shared library in a Buildroot target/ tree."""
+    issues: list[str] = []
+    totals = {
+        "files": 0,
+        "exec_bytes": 0,
+        "insn_16": 0,
+        "insn_32": 0,
+        "fp_vec": 0,
+        "zicboz": 0,
+        "zicond": 0,
+        "zicbom": 0,
+        "sstc": 0,
+        "has_python3": False,
+    }
+    if not target_dir.is_dir():
+        return [f"target_dir: directory not found: {target_dir}"], totals
+
+    seen_inodes: set[tuple[int, int]] = set()
+    for p in sorted(target_dir.rglob("*")):
+        if p.is_symlink() or not p.is_file():
+            continue
+        st = p.stat()
+        key = (st.st_dev, st.st_ino)
+        if key in seen_inodes or st.st_size < 64:
+            continue
+        with p.open("rb") as f:
+            hdr = f.read(4)
+        if hdr != ELF_MAGIC:
+            continue
+        seen_inodes.add(key)
+        rel = str(p.relative_to(target_dir))
+        if rel in ("usr/bin/python3",) or rel.startswith("usr/bin/python3."):
+            totals["has_python3"] = True
+        elf_issues, stats = scan_elf_isa(p, f"target/{rel}")
+        issues.extend(elf_issues)
+        totals["files"] += 1
+        for k in ("exec_bytes", "insn_16", "insn_32", "fp_vec", "zicboz", "zicond", "zicbom", "sstc"):
+            totals[k] += stats[k]
+
+    if totals["files"] == 0:
+        issues.append(f"target_dir: no ELF files found under {target_dir}")
+    return issues, totals
+
+
 def audit_linux_rv64(
     image_path: Path,
     vmlinux_path: Path,
     busybox_path: Path,
     dtb_path: Path,
+    target_dir: Path | None = None,
     max_image_bytes: int = DEFAULT_MAX_IMAGE_BYTES,
     ddr_end: int = 0x8400_0000,
     jump_addr: int = 0x8020_0000,
@@ -377,6 +423,11 @@ def audit_linux_rv64(
     issues.extend(bb_issues)
     issues.extend(dtb_issues)
 
+    tgt_stats: dict | None = None
+    if target_dir is not None:
+        tgt_issues, tgt_stats = scan_target_dir_elfs(target_dir)
+        issues.extend(tgt_issues)
+
     lines = [
         f"Linux RV64IMAC audit: {'PASS' if not issues else 'FAIL'}",
         f"image: {image_path} ({image_size} bytes / {image_size / (1024 * 1024):.2f} MiB)",
@@ -396,6 +447,15 @@ def audit_linux_rv64(
         f"zicond={bb_stats['zicond']}, zicbom={bb_stats['zicbom']}, "
         f"sstc={bb_stats['sstc']})",
     ]
+    if tgt_stats is not None:
+        lines.append(
+            f"target_elfs: {target_dir} (files={tgt_stats['files']}, "
+            f"python3={tgt_stats['has_python3']}, exec={tgt_stats['exec_bytes']} B, "
+            f"insns={tgt_stats['insn_16']}+{tgt_stats['insn_32']}, "
+            f"fp_vec={tgt_stats['fp_vec']}, zicboz={tgt_stats['zicboz']}, "
+            f"zicond={tgt_stats['zicond']}, zicbom={tgt_stats['zicbom']}, "
+            f"sstc={tgt_stats['sstc']})"
+        )
     for issue in issues:
         lines.append(f"ERROR: {issue}")
     return (not issues), issues, "\n".join(lines) + "\n"
@@ -403,12 +463,13 @@ def audit_linux_rv64(
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
-        description="Audit Ingrid RV64IMAC Linux Image, vmlinux, BusyBox, and DTB."
+        description="Audit Ingrid RV64IMAC Linux Image, vmlinux, BusyBox, target ELFs, and DTB."
     )
     ap.add_argument("--image", type=Path, required=True)
     ap.add_argument("--vmlinux", type=Path, required=True)
     ap.add_argument("--busybox", type=Path, required=True)
     ap.add_argument("--dtb", type=Path, required=True)
+    ap.add_argument("--target-dir", type=Path, default=None)
     ap.add_argument("--max-image-bytes", type=int, default=DEFAULT_MAX_IMAGE_BYTES)
     ap.add_argument("--jump-addr", default="0x80200000")
     ap.add_argument("--ddr-end", default="0x84000000")
@@ -419,6 +480,7 @@ def main(argv: list[str] | None = None) -> int:
         vmlinux_path=args.vmlinux.resolve(),
         busybox_path=args.busybox.resolve(),
         dtb_path=args.dtb.resolve(),
+        target_dir=args.target_dir.resolve() if args.target_dir is not None else None,
         max_image_bytes=args.max_image_bytes,
         ddr_end=int(args.ddr_end, 0),
         jump_addr=int(args.jump_addr, 0),

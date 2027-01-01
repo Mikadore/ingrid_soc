@@ -942,6 +942,7 @@ def _firmware(
                 "--vmlinux", str(lcfg.vmlinux),
                 "--busybox", str(lcfg.busybox),
                 "--dtb", str(lcfg.dtb),
+                "--target-dir", str(lcfg.build_dir / "out" / "target"),
                 "--max-image-bytes", str(lcfg.max_image_bytes),
                 "--jump-addr", hex(lcfg.jump_addr),
                 "--ddr-end", hex(lcfg.ddr_end),

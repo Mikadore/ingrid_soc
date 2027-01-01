@@ -1,8 +1,8 @@
 # Buildroot RV64IMAC Linux 6.12 LTS Bring-Up (`linux-rv64`)
 
 This guide documents Ingrid's **soft-float RV64IMAC Linux 6.12 LTS + embedded
-BusyBox initramfs** build flow (`platform/linux-rv64/`) and supervised live
-DE10-Nano + Raspberry Pi Zero 2 W hardware boot over OpenSBI v1.6.
+BusyBox & CPython 3 initramfs** build flow (`platform/linux-rv64/`) and
+supervised live DE10-Nano hardware boot over OpenSBI v1.6.
 
 > [!NOTE]
 > **Historical 50 MHz live DE10-Nano silicon run (`c44bfc2`, 2026-12-31) vs.
@@ -34,20 +34,20 @@ custom Linux serial driver required):
 BRAM stage-0 bootloader (0x0000, BOOT_FLAG_OPENSBI)
   -> OpenSBI v1.6 fw_jump.bin @ 0x8000_0000 (135,656 B; ingrid_uart + ingrid_clint + ingrid_srst + PLIC; enables menvcfg.{STCE,PBMTE,CBZE,CBCFE,CBIE})
   -> Ingrid Linux DTB (ingrid-linux.dtb) @ 0x801F_0000 (chosen bootargs + canonical PlatformMapConfig ISA incl. zicboz, zicond, sstc, svpbmt)
-  -> Linux 6.12.91 LTS Image + embedded BusyBox initramfs @ 0x8020_0000
+  -> Linux 6.12.91 LTS Image + embedded BusyBox & Python 3.14 initramfs @ 0x8020_0000
        - Higher-half Sv39 paging (Svade read-only PTW + Svpbmt via CONFIG_RISCV_ISA_SVPBMT=y, ASIDLEN=0, 32-bit PA)
        - Console: earlycon=sbi -> console=hvc0 (CONFIG_HVC_RISCV_SBI via OpenSBI DBCN/legacy)
        - Timer: Sstc direct S-mode stimecmp (auto-detected by CONFIG_RISCV_TIMER; falls back to SBI TIME when absent; CONFIG_HZ_100=y, NO_HZ_IDLE=y)
-       - Userspace: static musl BusyBox (/init -> setsid -c /bin/sh -l on /dev/hvc0)
+       - Userspace: shared musl BusyBox + CPython 3.14 (.pyc-only, readline, zlib; /init -> setsid -c /bin/sh -l on /dev/hvc0)
 ```
 
 ### Key Hardware Constraints Enforced by the Build
 
 | Constraint | Enforcement in `platform/linux-rv64/` |
 |---|---|
-| **No FPU (`F`/`D`) or Vector (`V`)** | Buildroot `BR2_riscv_custom=y`, `RV64IMAC`, `BR2_RISCV_ABI_LP64=y`, `BR2_TOOLCHAIN_BUILDROOT_MUSL=y`, `BR2_STATIC_LIBS=y`; Linux `CONFIG_FPU=n`, `CONFIG_VECTOR=n`, `CONFIG_SMP=n`. Audited to `0` FP/V instructions across `vmlinux` and `busybox`. |
+| **No FPU (`F`/`D`) or Vector (`V`)** | Buildroot `BR2_riscv_custom=y`, `RV64IMAC`, `BR2_RISCV_ABI_LP64=y`, `BR2_TOOLCHAIN_BUILDROOT_MUSL=y`, `BR2_SHARED_LIBS=y`; Linux `CONFIG_FPU=n`, `CONFIG_VECTOR=n`, `CONFIG_SMP=n`. Audited to `0` FP/V instructions across `vmlinux`, `busybox`, and every target ELF/shared library (`python3`, `libpython3.14.so`, `libc.so`, `libffi.so`, and all C extension `.so` modules). |
 | **Canonical ISA & `Svpbmt` + `Sstc` enablement** | `platform/linux-rv64/gen_linux_dts.py` renders `build/linux-rv64/ingrid-linux.dtb` directly from `build.py`'s `PlatformMapConfig` (`riscv,isa`, `riscv,isa-base = "rv64i"`, `riscv,isa-extensions` including `zicboz`, `zicond`, `sstc`, `svpbmt`, plus `riscv,cbom-block-size` and `riscv,cboz-block-size`). Linux enables `CONFIG_RISCV_ISA_SVPBMT=y` (runtime-patched via `RISCV_ALTERNATIVE`) and `CONFIG_RISCV_TIMER=y` (which auto-detects `sstc` with no separate Kconfig toggle). `audit_linux_rv64.py` permits `Zicboz`, `Zicond`, and `Sstc` (`stimecmp` `0x14D`) while rejecting any FP/V or non-soft-float binary. |
-| **64 MiB DDR3 budget (`0x8000_0000..0x83FF_FFFF`)** | Unneeded subsystems (`MODULES`, `BLOCK`, `NET`, `PCI`, `USB`, `DRM`, `DEBUG_INFO`, `STRICT_KERNEL_RWX`) disabled; `CC_OPTIMIZE_FOR_SIZE=y` + gzipped embedded initramfs yields a `~2.6 MiB` `Image` leaving `~57 MiB` free RAM at runtime. |
+| **64 MiB DDR3 budget (`0x8000_0000..0x83FF_FFFF`)** | Unneeded subsystems (`MODULES`, `BLOCK`, `NET`, `PCI`, `USB`, `DRM`, `DEBUG_INFO`, `STRICT_KERNEL_RWX`) disabled; `CC_OPTIMIZE_FOR_SIZE=y` + gzipped `.pyc`-only embedded initramfs yields an `11.40 MiB` `Image` (within the 16 MiB audit cap) leaving `~50 MiB` above the kernel image before rootfs extraction. |
 | **Sequential soft core (80 MHz default `core_pll`)** | `CONFIG_HZ_100=y`, `CONFIG_NO_HZ_IDLE=y`, `CONFIG_RISCV_EMULATED_UNALIGNED_ACCESS=y` (avoiding boot-time probing overhead). |
 | **SBI console (`hvc0`)** | `CONFIG_NONPORTABLE=y` (required by `CONFIG_HVC_RISCV_SBI`), `CONFIG_SERIAL_EARLYCON_RISCV_SBI=y`, `CONFIG_HVC_RISCV_SBI=y`, `CONFIG_RISCV_SBI_V01=y`. |
 
@@ -61,8 +61,8 @@ All Buildroot external-tree files live under `platform/linux-rv64/` (never under
 - `platform/linux-rv64/external.desc`, `external.mk`, `Config.in` — Buildroot
   `br2-external` metadata (`INGRID_RV64`).
 - `platform/linux-rv64/configs/ingrid_rv64imac_defconfig` — strict soft-float
-  `RV64IMAC`/`lp64` musl + static BusyBox + Linux `6.12.91` LTS + embedded
-  initramfs configuration.
+  `RV64IMAC`/`lp64` shared musl + BusyBox + CPython 3.14 (`.pyc`-only,
+  `readline`, `zlib`) + Linux `6.12.91` LTS + embedded initramfs configuration.
 - `platform/linux-rv64/board/ingrid/linux-6.12.config` — minimal UP Sv39 Linux
   6.12 kernel configuration.
 - `platform/linux-rv64/board/ingrid/rootfs_overlay/init` & `etc/profile` — PID 1
@@ -106,11 +106,11 @@ Host prerequisites for Buildroot: GNU `make`, `gcc`, `g++`, GNU `patch` (`>= 2.7
 
 Produced artifacts under `build/linux-rv64/`:
 
-- `build/linux-rv64/Image` — uncompressed Linux 6.12.91 LTS + embedded BusyBox initramfs (`0x8020_0000`)
+- `build/linux-rv64/Image` — uncompressed Linux 6.12.91 LTS + embedded BusyBox & Python 3.14 initramfs (`0x8020_0000`)
 - `build/linux-rv64/ingrid-linux.dtb` — Linux 6.12 Device Tree Blob rendered from `PlatformMapConfig` (`0x801F_0000`)
 - `build/linux-rv64/vmlinux` — ELF64 kernel image (for symbol/ISA inspection)
-- `build/linux-rv64/busybox` — static musl ELF64 BusyBox binary (for ISA inspection)
-- `build/linux-rv64/linux-rv64.audit.txt` — static audit report (`PASS`)
+- `build/linux-rv64/busybox` — musl ELF64 BusyBox binary (for ISA inspection)
+- `build/linux-rv64/linux-rv64.audit.txt` — static audit report (`PASS`, covering `vmlinux`, `busybox`, and all target ELFs/shared libraries including `python3`)
 
 ---
 

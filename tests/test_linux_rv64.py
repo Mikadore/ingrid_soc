@@ -116,6 +116,18 @@ class TestLinuxRv64Dts:
         assert "# CONFIG_VECTOR is not set" in cfg_text
         assert "# CONFIG_SMP is not set" in cfg_text
 
+    def test_buildroot_defconfig_bundles_softfloat_python3(self) -> None:
+        defcfg = (
+            REPO_ROOT / "platform" / "linux-rv64" / "configs" / "ingrid_rv64imac_defconfig"
+        ).read_text(encoding="utf-8")
+        assert "BR2_RISCV_ABI_LP64=y" in defcfg
+        assert "# BR2_RISCV_ISA_RVF is not set" in defcfg
+        assert "# BR2_RISCV_ISA_RVD is not set" in defcfg
+        assert "# BR2_RISCV_ISA_RVV is not set" in defcfg
+        assert "BR2_SHARED_LIBS=y" in defcfg
+        assert "BR2_PACKAGE_PYTHON3=y" in defcfg
+        assert "BR2_PACKAGE_PYTHON3_PYC_ONLY=y" in defcfg
+
     def test_dtc_compiles_linux_dts_with_zero_warnings(self, tmp_path: Path) -> None:
         dtc = shutil.which("dtc")
         if dtc is None:
@@ -225,6 +237,32 @@ class TestLinuxRv64Audit:
         assert stats["fp_vec"] == 1
         assert any("FP/V" in m for m in issues)
 
+    def test_target_dir_audit_scans_python3_and_shared_libs(self, tmp_path: Path) -> None:
+        audit_mod = _load_module("platform/linux-rv64/audit_linux_rv64.py", "ingrid_audit_linux_rv64")
+        tdir = tmp_path / "target"
+        (tdir / "usr" / "bin").mkdir(parents=True)
+        (tdir / "usr" / "lib").mkdir(parents=True)
+
+        clean_bytes = _make_minimal_rv64_elf(struct.pack("<I", 0x00000013))
+        (tdir / "usr" / "bin" / "python3.14").write_bytes(clean_bytes)
+        (tdir / "usr" / "lib" / "libpython3.14.so").write_bytes(clean_bytes)
+        (tdir / "usr" / "bin" / "python3").symlink_to("python3.14")
+
+        issues, totals = audit_mod.scan_target_dir_elfs(tdir)
+        assert issues == []
+        assert totals["files"] == 2
+        assert totals["has_python3"] is True
+        assert totals["fp_vec"] == 0
+
+        # A hard-float/FP shared library inside target/ must fail the audit.
+        (tdir / "usr" / "lib" / "bad_ext.so").write_bytes(
+            _make_minimal_rv64_elf(struct.pack("<I", 0x00002007))
+        )
+        bad_issues, bad_totals = audit_mod.scan_target_dir_elfs(tdir)
+        assert bad_totals["files"] == 3
+        assert bad_totals["fp_vec"] == 1
+        assert any("bad_ext.so" in m for m in bad_issues)
+
     def test_real_built_linux_rv64_passes_audit(self) -> None:
         base = REPO_ROOT / "build" / "linux-rv64"
         paths = [base / n for n in ("Image", "vmlinux", "busybox", "ingrid-linux.dtb")]
@@ -232,15 +270,19 @@ class TestLinuxRv64Audit:
             pytest.skip("run `uv run ingrid build linux-rv64` to generate Linux RV64 artifacts")
 
         audit_mod = _load_module("platform/linux-rv64/audit_linux_rv64.py", "ingrid_audit_linux_rv64")
+        target_dir = base / "out" / "target"
         ok, issues, report = audit_mod.audit_linux_rv64(
             image_path=paths[0],
             vmlinux_path=paths[1],
             busybox_path=paths[2],
             dtb_path=paths[3],
+            target_dir=target_dir if target_dir.is_dir() else None,
         )
         assert ok, f"Linux RV64 audit failed:\n{report}"
         assert issues == []
         assert "fp_vec=0" in report
+        if target_dir.is_dir():
+            assert "python3=True" in report
 
 
 class TestHpsBramConsole:
