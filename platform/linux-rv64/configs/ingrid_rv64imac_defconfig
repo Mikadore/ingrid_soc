@@ -1,5 +1,5 @@
 # Ingrid SoC RV64IMAC (soft-float lp64) Linux 6.12 LTS + BusyBox + Python 3 initramfs
-# Target: Ingrid RV64IMACSU (Sv39 + Svpbmt + Sstc, SiFive PLIC, 64 MiB DDR3, 80 MHz)
+# Target: Ingrid RV64IMACSU (Sv39 + Svpbmt + Svvptc + Sstc + Zba/Zbb/Zbs + Zicbom/Zicboz + Zicond, SiFive PLIC, ingrid_uart, 64 MiB DDR3, 80 MHz)
 
 # Architecture: strict soft-float RV64IMAC / lp64 (NO F, NO D, NO V)
 BR2_riscv=y
@@ -43,6 +43,7 @@ BR2_PACKAGE_PYTHON3_ZLIB=y
 BR2_LINUX_KERNEL=y
 BR2_LINUX_KERNEL_CUSTOM_VERSION=y
 BR2_LINUX_KERNEL_CUSTOM_VERSION_VALUE="6.12.91"
+BR2_LINUX_KERNEL_PATCH="$(BR2_EXTERNAL_INGRID_RV64_PATH)/board/ingrid/patches/linux"
 BR2_LINUX_KERNEL_USE_CUSTOM_CONFIG=y
 BR2_LINUX_KERNEL_CUSTOM_CONFIG_FILE="$(BR2_EXTERNAL_INGRID_RV64_PATH)/board/ingrid/linux-6.12.config"
 BR2_LINUX_KERNEL_IMAGE=y

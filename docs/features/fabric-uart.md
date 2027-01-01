@@ -163,6 +163,16 @@ The single source of truth is `build.py`'s `PlatformMapConfig`:
   replaces `mtvec`, its handler drains UART RX, clears sticky errors, and
   rejects any later mailbox request with `PAYLOAD_ACTIVE`, publishing the
   handoff and `CORE_STATUS` before ACK.
+- **Linux 6.12 native driver (`/dev/ttyING0`, PLIC Source 2):**
+  `platform/linux-rv64/board/ingrid/patches/linux/0001-tty-serial-add-ingrid-uart.patch`
+  adds built-in `drivers/tty/serial/ingrid_uart.c` (`CONFIG_SERIAL_INGRID_UART`,
+  `CONFIG_SERIAL_INGRID_UART_CONSOLE`), matching `compatible = "ingrid,uart-v1"`
+  (and `"ingrid,uart"`). It provides `OF_EARLYCON_DECLARE` / `EARLYCON_DECLARE`,
+  level-triggered PLIC Source 2 RX/error interrupt handling (W1C `IRQ_CLEAR`
+  followed by full RX FIFO drain before PLIC complete), and `hrtimer`-paced
+  depth-8 TX refill that always checks `STATUS.TX_SPACE` before writing `DATA`
+  so Avalon `s_waitrequest` never stalls the soft core (see
+  [RV64 Linux Bring-Up](../getting-started/linux-rv64-bringup.md)).
 - Existing HPS IRQ assignments (`dipsw_pio=0`, `button_pio=1`,
   `jtag_uart=2` on `f2h_irq0`/`ILC.irq`) are unchanged; the new UART/core
   external vector is core-only and does not add an HPS IRQ.

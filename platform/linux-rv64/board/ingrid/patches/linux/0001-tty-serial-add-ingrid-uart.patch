@@ -1,0 +1,738 @@
+From: Ingrid SoC <ingrid@localhost>
+Subject: [PATCH] tty: serial: add native interrupt-driven ingrid_uart driver
+
+Add a built-in serial, console (/dev/ttyING0), and earlycon driver for the
+Ingrid SoC Avalon-MM fabric UART (compatible = "ingrid,uart-v1", PLIC IRQ 2).
+
+---
+--- a/drivers/tty/serial/Kconfig
++++ b/drivers/tty/serial/Kconfig
+@@ -1600,6 +1600,24 @@
+ 	  snippet may be used:
+ 	    earlycon=esp32s3acm,mmio32,0x60038000
+ 
++config SERIAL_INGRID_UART
++	tristate "Ingrid SoC Avalon-MM fabric UART support"
++	depends on RISCV || COMPILE_TEST
++	select SERIAL_CORE
++	select SERIAL_EARLYCON
++	help
++	  Native interrupt-driven serial driver for the Ingrid SoC Avalon-MM
++	  fabric UART (compatible = "ingrid,uart-v1", /dev/ttyING0, PLIC IRQ 2).
++	  Supports earlycon via OF stdout-path or earlycon=ingrid_uart,mmio,0x20100.
++
++config SERIAL_INGRID_UART_CONSOLE
++	bool "Console on Ingrid SoC Avalon-MM fabric UART"
++	depends on SERIAL_INGRID_UART=y
++	select SERIAL_CORE_CONSOLE
++	select SERIAL_EARLYCON
++	help
++	  Enable kernel console support on /dev/ttyING0 (console=ttyING0).
++
+ endmenu
+ 
+ config SERIAL_MCTRL_GPIO
+--- a/drivers/tty/serial/Makefile
++++ b/drivers/tty/serial/Makefile
+@@ -99,3 +99,4 @@
+ obj-$(CONFIG_SERIAL_KGDB_NMI) += kgdb_nmi.o
+ obj-$(CONFIG_KGDB_SERIAL_CONSOLE) += kgdboc.o
+ obj-$(CONFIG_SERIAL_NUVOTON_MA35D1) += ma35d1_serial.o
++obj-$(CONFIG_SERIAL_INGRID_UART)	+= ingrid_uart.o
+--- /dev/null
++++ b/drivers/tty/serial/ingrid_uart.c
+@@ -0,0 +1,694 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Ingrid SoC Avalon-MM fabric UART serial driver (/dev/ttyING0).
++ *
++ * Hardware contract (src/uart.spade, 64-bit Avalon-MM slave, 8-byte register
++ * stride, byte lane 0 active; upper lanes read zero / ignored on write):
++ *   +0x00 DATA        (RW: W enqueues TX byte into depth-8 TX FIFO;
++ *                          R pops 1 byte from depth-8 RX FIFO, 0 if empty)
++ *   +0x08 STATUS      (RO: bit0 RX_READY, bit1 TX_SPACE, bit2 TX_IDLE,
++ *                          bit3 RX_OVERRUN sticky, bit4 FRAME_ERROR sticky)
++ *   +0x10 IRQ_ENABLE  (RW: bit0 RX_READY, bit1 RX_OVERRUN, bit2 FRAME_ERROR)
++ *   +0x18 IRQ_PENDING (RO: raw unmasked bits 0..2)
++ *   +0x20 IRQ_CLEAR   (W1C: bit1 RX_OVERRUN, bit2 FRAME_ERROR; bit0 ignored)
++ *
++ * Notes:
++ * - Writing DATA when STATUS.TX_SPACE == 0 asserts Avalon s_waitrequest and
++ *   stalls the single-bus soft core until a serial frame shifts out (~86 us).
++ *   This driver NEVER writes DATA without checking STATUS.TX_SPACE first.
++ * - RTL has no TX-empty/TX-space IRQ; TX drains depth-8 bursts immediately
++ *   and schedules a 500 us hrtimer refill whenever xmit_fifo still has bytes.
++ * - RX and sticky error events drive active-high level IRQ (PLIC Source 2).
++ *   The ISR clears W1C error bits and drains the RX FIFO before returning so
++ *   irq_uart deasserts cleanly before PLIC complete.
++ * - Serial format is fixed 8N1 at 115200 nominal (no software baud divisor).
++ */
++
++#include <linux/console.h>
++#include <linux/hrtimer.h>
++#include <linux/init.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/kfifo.h>
++#include <linux/ktime.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/serial.h>
++#include <linux/serial_core.h>
++#include <linux/slab.h>
++#include <linux/tty.h>
++#include <linux/tty_flip.h>
++
++#define INGRID_UART_DRV_NAME		"ingrid_uart"
++#define INGRID_UART_TTY_NAME		"ttyING"
++#define INGRID_UART_MAX_PORTS		1
++#define INGRID_UART_FIFO_DEPTH		8
++#define INGRID_UART_DEFAULT_CLK_HZ	80000000U
++#define INGRID_UART_FIXED_BAUD		115200U
++
++/* 500 us ~= 5.8 byte times at 115200 8N1 (< 694 us depth-8 TX FIFO drain). */
++#define INGRID_UART_TX_POLL_NS		(500U * NSEC_PER_USEC)
++#define INGRID_UART_RX_DRAIN_LIMIT	64U
++
++/* 8-byte aligned register offsets (byte lane 0). */
++#define INGRID_UART_DATA		0x00
++#define INGRID_UART_STATUS		0x08
++#define INGRID_UART_IRQ_ENABLE		0x10
++#define INGRID_UART_IRQ_PENDING		0x18
++#define INGRID_UART_IRQ_CLEAR		0x20
++
++/* STATUS bits (+0x08). */
++#define INGRID_UART_STATUS_RX_READY	BIT(0)
++#define INGRID_UART_STATUS_TX_SPACE	BIT(1)
++#define INGRID_UART_STATUS_TX_IDLE	BIT(2)
++#define INGRID_UART_STATUS_RX_OVERRUN	BIT(3)
++#define INGRID_UART_STATUS_FRAME_ERROR	BIT(4)
++
++/* IRQ_ENABLE (+0x10), IRQ_PENDING (+0x18), IRQ_CLEAR (+0x20) bits. */
++#define INGRID_UART_IRQ_RX_READY	BIT(0)
++#define INGRID_UART_IRQ_RX_OVERRUN	BIT(1)
++#define INGRID_UART_IRQ_FRAME_ERROR	BIT(2)
++#define INGRID_UART_IRQ_ERR_MASK	(INGRID_UART_IRQ_RX_OVERRUN | \
++					 INGRID_UART_IRQ_FRAME_ERROR)
++#define INGRID_UART_IRQ_ALL		(INGRID_UART_IRQ_RX_READY | \
++					 INGRID_UART_IRQ_ERR_MASK)
++
++struct ingrid_uart_port {
++	struct uart_port	port;
++	struct hrtimer		tx_timer;
++	u32			ier;
++	bool			tx_active;
++};
++
++static inline struct ingrid_uart_port *to_ingrid_port(struct uart_port *port)
++{
++	return container_of(port, struct ingrid_uart_port, port);
++}
++
++static inline u32 ingrid_uart_readl(struct uart_port *port, unsigned int reg)
++{
++	return readl(port->membase + reg);
++}
++
++static inline void ingrid_uart_writel(struct uart_port *port, u32 val,
++				      unsigned int reg)
++{
++	writel(val, port->membase + reg);
++}
++
++static inline bool ingrid_uart_tx_has_space(struct uart_port *port)
++{
++	return !!(ingrid_uart_readl(port, INGRID_UART_STATUS) &
++		  INGRID_UART_STATUS_TX_SPACE);
++}
++
++/*
++ * Drain as many TX bytes as fit in the depth-8 TX FIFO without ever writing
++ * DATA when TX_SPACE == 0 (which would stall Avalon waitrequest).
++ * Caller must hold port->lock with IRQs disabled.
++ * Returns true if more TX bytes remain queued in xmit_fifo or x_char.
++ */
++static bool ingrid_uart_tx_chars(struct ingrid_uart_port *iup)
++{
++	struct uart_port *port = &iup->port;
++	struct tty_port *tport = &port->state->port;
++	unsigned int pending;
++	u8 ch;
++
++	if (port->x_char) {
++		if (!ingrid_uart_tx_has_space(port))
++			return true;
++		ingrid_uart_writel(port, port->x_char, INGRID_UART_DATA);
++		port->icount.tx++;
++		port->x_char = 0;
++	}
++
++	if (uart_tx_stopped(port))
++		return false;
++
++	while (ingrid_uart_tx_has_space(port)) {
++		if (!uart_fifo_get(port, &ch))
++			break;
++		ingrid_uart_writel(port, ch, INGRID_UART_DATA);
++	}
++
++	pending = kfifo_len(&tport->xmit_fifo);
++	if (pending < WAKEUP_CHARS)
++		uart_write_wakeup(port);
++
++	return (pending > 0 || port->x_char) && !uart_tx_stopped(port);
++}
++
++static enum hrtimer_restart ingrid_uart_tx_timer(struct hrtimer *timer)
++{
++	struct ingrid_uart_port *iup =
++		container_of(timer, struct ingrid_uart_port, tx_timer);
++	struct uart_port *port = &iup->port;
++	unsigned long flags;
++	bool more;
++
++	uart_port_lock_irqsave(port, &flags);
++	if (!iup->tx_active) {
++		uart_port_unlock_irqrestore(port, flags);
++		return HRTIMER_NORESTART;
++	}
++
++	more = ingrid_uart_tx_chars(iup);
++	if (more) {
++		hrtimer_forward_now(timer, ns_to_ktime(INGRID_UART_TX_POLL_NS));
++		uart_port_unlock_irqrestore(port, flags);
++		return HRTIMER_RESTART;
++	}
++
++	iup->tx_active = false;
++	uart_port_unlock_irqrestore(port, flags);
++	return HRTIMER_NORESTART;
++}
++
++static unsigned int ingrid_uart_tx_empty(struct uart_port *port)
++{
++	return (ingrid_uart_readl(port, INGRID_UART_STATUS) &
++		INGRID_UART_STATUS_TX_IDLE) ? TIOCSER_TEMT : 0;
++}
++
++static unsigned int ingrid_uart_get_mctrl(struct uart_port *port)
++{
++	return TIOCM_CAR | TIOCM_DSR | TIOCM_CTS;
++}
++
++static void ingrid_uart_set_mctrl(struct uart_port *port, unsigned int mctrl)
++{
++}
++
++static void ingrid_uart_start_tx(struct uart_port *port)
++{
++	struct ingrid_uart_port *iup = to_ingrid_port(port);
++
++	iup->tx_active = true;
++	if (ingrid_uart_tx_chars(iup)) {
++		if (!hrtimer_active(&iup->tx_timer))
++			hrtimer_start(&iup->tx_timer,
++				      ns_to_ktime(INGRID_UART_TX_POLL_NS),
++				      HRTIMER_MODE_REL);
++	} else {
++		iup->tx_active = false;
++	}
++}
++
++static void ingrid_uart_stop_tx(struct uart_port *port)
++{
++	struct ingrid_uart_port *iup = to_ingrid_port(port);
++
++	iup->tx_active = false;
++	hrtimer_try_to_cancel(&iup->tx_timer);
++}
++
++static void ingrid_uart_stop_rx(struct uart_port *port)
++{
++	struct ingrid_uart_port *iup = to_ingrid_port(port);
++
++	iup->ier = 0;
++	ingrid_uart_writel(port, 0, INGRID_UART_IRQ_ENABLE);
++}
++
++static void ingrid_uart_rx_chars(struct uart_port *port, u32 pending)
++{
++	struct tty_port *tport = &port->state->port;
++	unsigned int budget = INGRID_UART_RX_DRAIN_LIMIT;
++	bool pushed = false;
++	u32 status;
++
++	if (pending & INGRID_UART_IRQ_RX_OVERRUN) {
++		port->icount.overrun++;
++		if (!(port->ignore_status_mask & INGRID_UART_STATUS_RX_OVERRUN)) {
++			if (tty_insert_flip_char(tport, 0, TTY_OVERRUN) == 0)
++				port->icount.buf_overrun++;
++			pushed = true;
++		}
++	}
++
++	if (pending & INGRID_UART_IRQ_FRAME_ERROR) {
++		port->icount.frame++;
++		if (!(port->ignore_status_mask & INGRID_UART_STATUS_FRAME_ERROR)) {
++			if (tty_insert_flip_char(tport, 0, TTY_FRAME) == 0)
++				port->icount.buf_overrun++;
++			pushed = true;
++		}
++	}
++
++	while (budget--) {
++		u8 ch;
++
++		status = ingrid_uart_readl(port, INGRID_UART_STATUS);
++		if (!(status & INGRID_UART_STATUS_RX_READY))
++			break;
++
++		ch = ingrid_uart_readl(port, INGRID_UART_DATA) & 0xff;
++		port->icount.rx++;
++
++		if (uart_handle_sysrq_char(port, ch))
++			continue;
++
++		uart_insert_char(port, 0, 0, ch, TTY_NORMAL);
++		pushed = true;
++
++		/* Clear any sticky error latched during FIFO draining. */
++		if (status & (INGRID_UART_STATUS_RX_OVERRUN |
++			      INGRID_UART_STATUS_FRAME_ERROR)) {
++			u32 clear = 0;
++
++			if (status & INGRID_UART_STATUS_RX_OVERRUN) {
++				port->icount.overrun++;
++				clear |= INGRID_UART_IRQ_RX_OVERRUN;
++			}
++			if (status & INGRID_UART_STATUS_FRAME_ERROR) {
++				port->icount.frame++;
++				clear |= INGRID_UART_IRQ_FRAME_ERROR;
++			}
++			ingrid_uart_writel(port, clear, INGRID_UART_IRQ_CLEAR);
++		}
++	}
++
++	if (pushed)
++		tty_flip_buffer_push(tport);
++}
++
++static irqreturn_t ingrid_uart_irq(int irq, void *dev_id)
++{
++	struct ingrid_uart_port *iup = dev_id;
++	struct uart_port *port = &iup->port;
++	unsigned long flags;
++	u32 pending;
++
++	uart_port_lock_irqsave(port, &flags);
++
++	pending = ingrid_uart_readl(port, INGRID_UART_IRQ_PENDING) & iup->ier;
++	if (!pending) {
++		uart_port_unlock_irqrestore(port, flags);
++		return IRQ_NONE;
++	}
++
++	/*
++	 * W1C sticky error latches first and then drain RX FIFO so the
++	 * level-sensitive irq_uart line deasserts before PLIC complete.
++	 */
++	if (pending & INGRID_UART_IRQ_ERR_MASK)
++		ingrid_uart_writel(port, pending & INGRID_UART_IRQ_ERR_MASK,
++				   INGRID_UART_IRQ_CLEAR);
++
++	ingrid_uart_rx_chars(port, pending);
++
++	uart_port_unlock_irqrestore(port, flags);
++	return IRQ_HANDLED;
++}
++
++static int ingrid_uart_startup(struct uart_port *port)
++{
++	struct ingrid_uart_port *iup = to_ingrid_port(port);
++	unsigned long flags;
++	unsigned int drain = INGRID_UART_FIFO_DEPTH * 2;
++	int ret;
++
++	uart_port_lock_irqsave(port, &flags);
++	iup->ier = 0;
++	iup->tx_active = false;
++	ingrid_uart_writel(port, 0, INGRID_UART_IRQ_ENABLE);
++	ingrid_uart_writel(port, INGRID_UART_IRQ_ERR_MASK,
++			   INGRID_UART_IRQ_CLEAR);
++	while (drain-- &&
++	       (ingrid_uart_readl(port, INGRID_UART_STATUS) &
++		INGRID_UART_STATUS_RX_READY))
++		(void)ingrid_uart_readl(port, INGRID_UART_DATA);
++	uart_port_unlock_irqrestore(port, flags);
++
++	ret = request_irq(port->irq, ingrid_uart_irq, 0,
++			  INGRID_UART_DRV_NAME, iup);
++	if (ret) {
++		dev_err(port->dev, "failed to request IRQ %d: %d\n",
++			port->irq, ret);
++		return ret;
++	}
++
++	uart_port_lock_irqsave(port, &flags);
++	iup->ier = INGRID_UART_IRQ_ALL;
++	ingrid_uart_writel(port, iup->ier, INGRID_UART_IRQ_ENABLE);
++	uart_port_unlock_irqrestore(port, flags);
++
++	return 0;
++}
++
++static void ingrid_uart_shutdown(struct uart_port *port)
++{
++	struct ingrid_uart_port *iup = to_ingrid_port(port);
++	unsigned long flags;
++
++	uart_port_lock_irqsave(port, &flags);
++	iup->ier = 0;
++	iup->tx_active = false;
++	ingrid_uart_writel(port, 0, INGRID_UART_IRQ_ENABLE);
++	ingrid_uart_writel(port, INGRID_UART_IRQ_ERR_MASK,
++			   INGRID_UART_IRQ_CLEAR);
++	uart_port_unlock_irqrestore(port, flags);
++
++	hrtimer_cancel(&iup->tx_timer);
++	free_irq(port->irq, iup);
++}
++
++static void ingrid_uart_set_termios(struct uart_port *port,
++				    struct ktermios *termios,
++				    const struct ktermios *old)
++{
++	unsigned long flags;
++
++	/* Hardware is fixed 8N1 at 115200 nominal (no software baud divisor). */
++	termios->c_cflag &= ~(CMSPAR | PARENB | CSTOPB | CSIZE | CRTSCTS);
++	termios->c_cflag |= CS8;
++	tty_termios_encode_baud_rate(termios, INGRID_UART_FIXED_BAUD,
++				     INGRID_UART_FIXED_BAUD);
++
++	uart_port_lock_irqsave(port, &flags);
++	port->read_status_mask = INGRID_UART_STATUS_RX_OVERRUN;
++	if (termios->c_iflag & INPCK)
++		port->read_status_mask |= INGRID_UART_STATUS_FRAME_ERROR;
++
++	port->ignore_status_mask = 0;
++	if (termios->c_iflag & IGNPAR)
++		port->ignore_status_mask |= INGRID_UART_STATUS_FRAME_ERROR |
++					    INGRID_UART_STATUS_RX_OVERRUN;
++	if ((termios->c_cflag & CREAD) == 0)
++		port->ignore_status_mask |= INGRID_UART_STATUS_RX_READY;
++
++	uart_update_timeout(port, termios->c_cflag, INGRID_UART_FIXED_BAUD);
++	uart_port_unlock_irqrestore(port, flags);
++}
++
++static const char *ingrid_uart_type(struct uart_port *port)
++{
++	return (port->type == PORT_GENERIC) ? "Ingrid UART" : NULL;
++}
++
++static void ingrid_uart_release_port(struct uart_port *port)
++{
++}
++
++static int ingrid_uart_request_port(struct uart_port *port)
++{
++	return 0;
++}
++
++static void ingrid_uart_config_port(struct uart_port *port, int flags)
++{
++	if (flags & UART_CONFIG_TYPE)
++		port->type = PORT_GENERIC;
++}
++
++static int ingrid_uart_verify_port(struct uart_port *port,
++				   struct serial_struct *ser)
++{
++	if (ser->type != PORT_UNKNOWN && ser->type != PORT_GENERIC)
++		return -EINVAL;
++	return 0;
++}
++
++#ifdef CONFIG_CONSOLE_POLL
++static int ingrid_uart_poll_get_char(struct uart_port *port)
++{
++	if (!(ingrid_uart_readl(port, INGRID_UART_STATUS) &
++	      INGRID_UART_STATUS_RX_READY))
++		return NO_POLL_CHAR;
++
++	return ingrid_uart_readl(port, INGRID_UART_DATA) & 0xff;
++}
++
++static void ingrid_uart_poll_put_char(struct uart_port *port, unsigned char c)
++{
++	while (!ingrid_uart_tx_has_space(port))
++		cpu_relax();
++	ingrid_uart_writel(port, c, INGRID_UART_DATA);
++}
++#endif
++
++static const struct uart_ops ingrid_uart_ops = {
++	.tx_empty	= ingrid_uart_tx_empty,
++	.set_mctrl	= ingrid_uart_set_mctrl,
++	.get_mctrl	= ingrid_uart_get_mctrl,
++	.stop_tx	= ingrid_uart_stop_tx,
++	.start_tx	= ingrid_uart_start_tx,
++	.stop_rx	= ingrid_uart_stop_rx,
++	.startup	= ingrid_uart_startup,
++	.shutdown	= ingrid_uart_shutdown,
++	.set_termios	= ingrid_uart_set_termios,
++	.type		= ingrid_uart_type,
++	.release_port	= ingrid_uart_release_port,
++	.request_port	= ingrid_uart_request_port,
++	.config_port	= ingrid_uart_config_port,
++	.verify_port	= ingrid_uart_verify_port,
++#ifdef CONFIG_CONSOLE_POLL
++	.poll_get_char	= ingrid_uart_poll_get_char,
++	.poll_put_char	= ingrid_uart_poll_put_char,
++#endif
++};
++
++#ifdef CONFIG_SERIAL_EARLYCON
++static void ingrid_uart_early_putc(struct uart_port *port, unsigned char c)
++{
++	while (!ingrid_uart_tx_has_space(port))
++		cpu_relax();
++	ingrid_uart_writel(port, c, INGRID_UART_DATA);
++}
++
++static void ingrid_uart_early_write(struct console *con, const char *s,
++				    unsigned int n)
++{
++	struct earlycon_device *dev = con->data;
++
++	uart_console_write(&dev->port, s, n, ingrid_uart_early_putc);
++}
++
++static int __init ingrid_uart_earlycon_setup(struct earlycon_device *dev,
++					     const char *options)
++{
++	if (!dev->port.membase)
++		return -ENODEV;
++
++	dev->con->write = ingrid_uart_early_write;
++	return 0;
++}
++
++OF_EARLYCON_DECLARE(ingrid_uart, "ingrid,uart-v1", ingrid_uart_earlycon_setup);
++OF_EARLYCON_DECLARE(ingrid_uart, "ingrid,uart", ingrid_uart_earlycon_setup);
++EARLYCON_DECLARE(ingrid_uart, ingrid_uart_earlycon_setup);
++#endif
++
++#ifdef CONFIG_SERIAL_INGRID_UART_CONSOLE
++static struct ingrid_uart_port *ingrid_uart_console_ports[INGRID_UART_MAX_PORTS];
++static struct uart_driver ingrid_uart_driver;
++
++static void ingrid_uart_console_putchar(struct uart_port *port,
++					unsigned char ch)
++{
++	while (!ingrid_uart_tx_has_space(port))
++		cpu_relax();
++	ingrid_uart_writel(port, ch, INGRID_UART_DATA);
++}
++
++static void ingrid_uart_console_write(struct console *co, const char *s,
++				      unsigned int count)
++{
++	struct ingrid_uart_port *iup;
++	unsigned long flags;
++	int locked = 1;
++
++	if (co->index < 0 || co->index >= INGRID_UART_MAX_PORTS)
++		return;
++
++	iup = ingrid_uart_console_ports[co->index];
++	if (!iup)
++		return;
++
++	if (oops_in_progress)
++		locked = uart_port_trylock_irqsave(&iup->port, &flags);
++	else
++		uart_port_lock_irqsave(&iup->port, &flags);
++
++	uart_console_write(&iup->port, s, count, ingrid_uart_console_putchar);
++
++	if (locked)
++		uart_port_unlock_irqrestore(&iup->port, flags);
++}
++
++static int ingrid_uart_console_setup(struct console *co, char *options)
++{
++	struct ingrid_uart_port *iup;
++	int baud = INGRID_UART_FIXED_BAUD;
++	int bits = 8;
++	int parity = 'n';
++	int flow = 'n';
++
++	if (co->index < 0 || co->index >= INGRID_UART_MAX_PORTS)
++		return -ENODEV;
++
++	iup = ingrid_uart_console_ports[co->index];
++	if (!iup)
++		return -ENODEV;
++
++	if (options)
++		uart_parse_options(options, &baud, &parity, &bits, &flow);
++
++	return uart_set_options(&iup->port, co, baud, parity, bits, flow);
++}
++
++static struct console ingrid_uart_console = {
++	.name	= INGRID_UART_TTY_NAME,
++	.write	= ingrid_uart_console_write,
++	.device	= uart_console_device,
++	.setup	= ingrid_uart_console_setup,
++	.flags	= CON_PRINTBUFFER,
++	.index	= -1,
++	.data	= &ingrid_uart_driver,
++};
++
++static int __init ingrid_uart_console_init(void)
++{
++	register_console(&ingrid_uart_console);
++	return 0;
++}
++console_initcall(ingrid_uart_console_init);
++
++#define INGRID_UART_CONSOLE	(&ingrid_uart_console)
++#else
++#define INGRID_UART_CONSOLE	NULL
++#endif
++
++static struct uart_driver ingrid_uart_driver = {
++	.owner		= THIS_MODULE,
++	.driver_name	= INGRID_UART_DRV_NAME,
++	.dev_name	= INGRID_UART_TTY_NAME,
++	.nr		= INGRID_UART_MAX_PORTS,
++	.cons		= INGRID_UART_CONSOLE,
++};
++
++static int ingrid_uart_probe(struct platform_device *pdev)
++{
++	struct ingrid_uart_port *iup;
++	struct resource *res;
++	void __iomem *base;
++	u32 uartclk = INGRID_UART_DEFAULT_CLK_HZ;
++	int irq, id, ret;
++
++	irq = platform_get_irq(pdev, 0);
++	if (irq < 0)
++		return irq;
++
++	base = devm_platform_get_and_ioremap_resource(pdev, 0, &res);
++	if (IS_ERR(base))
++		return PTR_ERR(base);
++
++	id = of_alias_get_id(pdev->dev.of_node, "serial");
++	if (id < 0)
++		id = 0;
++	if (id >= INGRID_UART_MAX_PORTS)
++		return -EINVAL;
++
++	of_property_read_u32(pdev->dev.of_node, "clock-frequency", &uartclk);
++
++	iup = devm_kzalloc(&pdev->dev, sizeof(*iup), GFP_KERNEL);
++	if (!iup)
++		return -ENOMEM;
++
++	iup->port.dev = &pdev->dev;
++	iup->port.type = PORT_GENERIC;
++	iup->port.iotype = UPIO_MEM;
++	iup->port.mapbase = res->start;
++	iup->port.membase = base;
++	iup->port.irq = irq;
++	iup->port.uartclk = uartclk;
++	iup->port.fifosize = INGRID_UART_FIFO_DEPTH;
++	iup->port.ops = &ingrid_uart_ops;
++	iup->port.flags = UPF_BOOT_AUTOCONF;
++	iup->port.line = id;
++	iup->port.has_sysrq = IS_ENABLED(CONFIG_SERIAL_INGRID_UART_CONSOLE);
++
++	hrtimer_init(&iup->tx_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
++	iup->tx_timer.function = ingrid_uart_tx_timer;
++
++	/* Mask IRQs and clear sticky errors until startup() claims the IRQ. */
++	ingrid_uart_writel(&iup->port, 0, INGRID_UART_IRQ_ENABLE);
++	ingrid_uart_writel(&iup->port, INGRID_UART_IRQ_ERR_MASK,
++			   INGRID_UART_IRQ_CLEAR);
++
++	platform_set_drvdata(pdev, iup);
++
++#ifdef CONFIG_SERIAL_INGRID_UART_CONSOLE
++	ingrid_uart_console_ports[id] = iup;
++#endif
++
++	ret = uart_add_one_port(&ingrid_uart_driver, &iup->port);
++	if (ret) {
++#ifdef CONFIG_SERIAL_INGRID_UART_CONSOLE
++		ingrid_uart_console_ports[id] = NULL;
++#endif
++		return ret;
++	}
++
++	return 0;
++}
++
++static void ingrid_uart_remove(struct platform_device *pdev)
++{
++	struct ingrid_uart_port *iup = platform_get_drvdata(pdev);
++
++	if (!iup)
++		return;
++
++	uart_remove_one_port(&ingrid_uart_driver, &iup->port);
++	hrtimer_cancel(&iup->tx_timer);
++#ifdef CONFIG_SERIAL_INGRID_UART_CONSOLE
++	if (iup->port.line < INGRID_UART_MAX_PORTS)
++		ingrid_uart_console_ports[iup->port.line] = NULL;
++#endif
++}
++
++static const struct of_device_id ingrid_uart_of_match[] = {
++	{ .compatible = "ingrid,uart-v1" },
++	{ .compatible = "ingrid,uart" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, ingrid_uart_of_match);
++
++static struct platform_driver ingrid_uart_platform_driver = {
++	.probe		= ingrid_uart_probe,
++	.remove_new	= ingrid_uart_remove,
++	.driver		= {
++		.name		= INGRID_UART_DRV_NAME,
++		.of_match_table	= ingrid_uart_of_match,
++	},
++};
++
++static int __init ingrid_uart_init(void)
++{
++	int ret;
++
++	ret = uart_register_driver(&ingrid_uart_driver);
++	if (ret)
++		return ret;
++
++	ret = platform_driver_register(&ingrid_uart_platform_driver);
++	if (ret)
++		uart_unregister_driver(&ingrid_uart_driver);
++
++	return ret;
++}
++
++static void __exit ingrid_uart_exit(void)
++{
++	platform_driver_unregister(&ingrid_uart_platform_driver);
++	uart_unregister_driver(&ingrid_uart_driver);
++}
++
++module_init(ingrid_uart_init);
++module_exit(ingrid_uart_exit);
++
++MODULE_DESCRIPTION("Ingrid SoC Avalon-MM fabric UART driver");
++MODULE_LICENSE("GPL");

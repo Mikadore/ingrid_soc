@@ -1875,6 +1875,7 @@ def project(root: Path) -> ProjectConfig:
             _P("platform/linux-rv64/Config.in"),
             _P("platform/linux-rv64/configs/ingrid_rv64imac_defconfig"),
             _P("platform/linux-rv64/board/ingrid/linux-6.12.config"),
+            _P("platform/linux-rv64/board/ingrid/patches/linux/0001-tty-serial-add-ingrid-uart.patch"),
             _P("platform/linux-rv64/board/ingrid/rootfs_overlay/init"),
             _P("platform/linux-rv64/board/ingrid/rootfs_overlay/etc/profile"),
         ),

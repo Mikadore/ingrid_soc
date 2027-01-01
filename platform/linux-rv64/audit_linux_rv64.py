@@ -8,12 +8,14 @@ Verifies before silicon execution that:
    compiled with strict soft-float ABI (``EF_RISCV_FLOAT_ABI == 0``).
 3. Executable sections in BOTH ``vmlinux`` and ``busybox`` contain:
    - ZERO floating-point (F/D) or vector (V) instructions (32-bit or RV64C),
-   - Supported Ingrid extensions (``Zicbom``, ``Zicboz``, ``Zicond``, and
-     ``Sstc`` ``stimecmp`` CSR ``0x14D`` accesses) are permitted and counted.
+   - Supported Ingrid extensions (``Zba``, ``Zbb``, ``Zbs``, ``Zicbom``,
+     ``Zicboz``, ``Zicond``, and ``Sstc`` ``stimecmp`` CSR ``0x14D`` accesses)
+     are permitted and counted.
 4. ``ingrid-linux.dtb`` is a valid FDT (< 64 KiB) advertising Sv39 +
-   ``earlycon=sbi`` + ``console=hvc0`` + ``rdinit=/init`` + canonical
-   ``riscv,isa-base`` / ``riscv,isa-extensions`` including ``zicboz``,
-   ``zicond``, ``sstc``, ``svpbmt``, and ``riscv,cboz-block-size``.
+   ``earlycon`` + ``console=ttyING0`` (or ``earlycon=sbi`` + ``console=hvc0``) +
+   ``rdinit=/init`` + canonical ``riscv,isa-base`` / ``riscv,isa-extensions``
+   including ``zba``, ``zbb``, ``zbs``, ``zicbom``, ``zicboz``, ``zicond``,
+   ``sstc``, ``svpbmt``, ``riscv,cbom-block-size``, and ``riscv,cboz-block-size``.
 """
 
 from __future__ import annotations
@@ -182,6 +184,9 @@ def scan_elf_isa(elf_path: Path, label: str, max_reported: int = 20) -> tuple[li
         "insn_16": 0,
         "insn_32": 0,
         "fp_vec": 0,
+        "zba": 0,
+        "zbb": 0,
+        "zbs": 0,
         "zicboz": 0,
         "zicond": 0,
         "zicbom": 0,
@@ -273,12 +278,66 @@ def scan_elf_isa(elf_path: Path, label: str, max_reported: int = 20) -> tuple[li
                                 counts["zicboz"] += 1
                             elif imm12 in (0x000, 0x001, 0x002):
                                 counts["zicbom"] += 1
+                    elif opcode == 0x13:
+                        # OP-IMM: Zbb (clz/ctz/cpop/sext.{b,h}/rori/orc.b/rev8) and Zbs (bseti/bclri/binvi/bexti).
+                        funct3 = (word >> 12) & 0x7
+                        imm12 = (word >> 20) & 0xFFF
+                        top6 = (word >> 26) & 0x3F
+                        if funct3 == 1:
+                            if imm12 in (0x600, 0x601, 0x602, 0x604, 0x605):
+                                counts["zbb"] += 1
+                            elif top6 in (0x0A, 0x12, 0x1A):
+                                counts["zbs"] += 1
+                        elif funct3 == 5:
+                            if top6 == 0x18 or imm12 in (0x287, 0x6B8):
+                                counts["zbb"] += 1
+                            elif top6 == 0x12:
+                                counts["zbs"] += 1
+                    elif opcode == 0x1B:
+                        # OP-IMM-32: Zba (slli.uw) and Zbb (clzw/ctzw/cpopw/roriw).
+                        funct3 = (word >> 12) & 0x7
+                        imm12 = (word >> 20) & 0xFFF
+                        funct7 = (word >> 25) & 0x7F
+                        top6 = (word >> 26) & 0x3F
+                        if funct3 == 1:
+                            if top6 == 0x02:
+                                counts["zba"] += 1
+                            elif imm12 in (0x600, 0x601, 0x602):
+                                counts["zbb"] += 1
+                        elif funct3 == 5 and funct7 == 0x30:
+                            counts["zbb"] += 1
                     elif opcode == 0x33:
-                        # OP: Zicond czero.eqz (funct3=5) / czero.nez (funct3=7), funct7=0x07.
+                        # OP: Zicond, Zba (sh{1,2,3}add), Zbb (andn/orn/xnor/min*/max*/rol/ror), Zbs (bset/bclr/binv/bext).
                         funct3 = (word >> 12) & 0x7
                         funct7 = (word >> 25) & 0x7F
                         if funct7 == 0x07 and funct3 in (5, 7):
                             counts["zicond"] += 1
+                        elif funct7 == 0x10 and funct3 in (2, 4, 6):
+                            counts["zba"] += 1
+                        elif (
+                            (funct7 == 0x20 and funct3 in (4, 6, 7))
+                            or (funct7 == 0x05 and funct3 in (4, 5, 6, 7))
+                            or (funct7 == 0x30 and funct3 in (1, 5))
+                        ):
+                            counts["zbb"] += 1
+                        elif (
+                            (funct7 in (0x14, 0x24, 0x34) and funct3 == 1)
+                            or (funct7 == 0x24 and funct3 == 5)
+                        ):
+                            counts["zbs"] += 1
+                    elif opcode == 0x3B:
+                        # OP-32: Zba (add.uw/sh{1,2,3}add.uw) and Zbb (zext.h/rolw/rorw).
+                        funct3 = (word >> 12) & 0x7
+                        rs2 = (word >> 20) & 0x1F
+                        funct7 = (word >> 25) & 0x7F
+                        if (funct7 == 0x04 and funct3 == 0) or (
+                            funct7 == 0x10 and funct3 in (2, 4, 6)
+                        ):
+                            counts["zba"] += 1
+                        elif (funct7 == 0x04 and funct3 == 4 and rs2 == 0) or (
+                            funct7 == 0x30 and funct3 in (1, 5)
+                        ):
+                            counts["zbb"] += 1
                     elif opcode == 0x73:
                         # SYSTEM Zicsr: count Sstc stimecmp (0x14D) accesses (allowed).
                         funct3 = (word >> 12) & 0x7
@@ -294,7 +353,7 @@ def scan_elf_isa(elf_path: Path, label: str, max_reported: int = 20) -> tuple[li
     return issues, {**meta, **counts}
 
 
-def audit_dtb(dtb_path: Path) -> tuple[list[str], int]:
+def audit_dtb(dtb_path: Path, expected_console: str = "ttyING0") -> tuple[list[str], int]:
     dtb_bytes = dtb_path.read_bytes()
     issues: list[str] = []
     if len(dtb_bytes) < 40:
@@ -312,17 +371,29 @@ def audit_dtb(dtb_path: Path) -> tuple[list[str], int]:
     if version < 17:
         issues.append(f"dtb: unexpected FDT version {version}")
 
+    console_tokens = (
+        (b"earlycon=sbi", b"console=hvc0")
+        if expected_console == "hvc0"
+        else (b"earlycon", b"console=ttyING0")
+    )
+
     for required in (
-        b"earlycon=sbi",
-        b"console=hvc0",
+        *console_tokens,
         b"rdinit=/init",
+        b"ingrid,uart-v1",
         b"riscv,sv39",
         b"riscv,isa-base",
         b"riscv,isa-extensions",
+        b"zba",
+        b"zbb",
+        b"zbs",
+        b"zicbom",
         b"zicboz",
         b"zicond",
         b"sstc",
         b"svpbmt",
+        b"svvptc",
+        b"riscv,cbom-block-size",
         b"riscv,cboz-block-size",
     ):
         if required not in dtb_bytes:
@@ -339,6 +410,9 @@ def scan_target_dir_elfs(target_dir: Path) -> tuple[list[str], dict]:
         "insn_16": 0,
         "insn_32": 0,
         "fp_vec": 0,
+        "zba": 0,
+        "zbb": 0,
+        "zbs": 0,
         "zicboz": 0,
         "zicond": 0,
         "zicbom": 0,
@@ -367,7 +441,19 @@ def scan_target_dir_elfs(target_dir: Path) -> tuple[list[str], dict]:
         elf_issues, stats = scan_elf_isa(p, f"target/{rel}")
         issues.extend(elf_issues)
         totals["files"] += 1
-        for k in ("exec_bytes", "insn_16", "insn_32", "fp_vec", "zicboz", "zicond", "zicbom", "sstc"):
+        for k in (
+            "exec_bytes",
+            "insn_16",
+            "insn_32",
+            "fp_vec",
+            "zba",
+            "zbb",
+            "zbs",
+            "zicboz",
+            "zicond",
+            "zicbom",
+            "sstc",
+        ):
             totals[k] += stats[k]
 
     if totals["files"] == 0:
@@ -438,12 +524,14 @@ def audit_linux_rv64(
         f"dtb: {dtb_path} ({dtb_size} bytes)",
         f"vmlinux: {vmlinux_path} (e_flags={vm_stats['flags']:#x}, "
         f"exec={vm_stats['exec_bytes']} B, insns={vm_stats['insn_16']}+{vm_stats['insn_32']}, "
-        f"fp_vec={vm_stats['fp_vec']}, zicboz={vm_stats['zicboz']}, "
+        f"fp_vec={vm_stats['fp_vec']}, zba={vm_stats['zba']}, zbb={vm_stats['zbb']}, "
+        f"zbs={vm_stats['zbs']}, zicboz={vm_stats['zicboz']}, "
         f"zicond={vm_stats['zicond']}, zicbom={vm_stats['zicbom']}, "
         f"sstc={vm_stats['sstc']})",
         f"busybox: {busybox_path} (e_flags={bb_stats['flags']:#x}, "
         f"exec={bb_stats['exec_bytes']} B, insns={bb_stats['insn_16']}+{bb_stats['insn_32']}, "
-        f"fp_vec={bb_stats['fp_vec']}, zicboz={bb_stats['zicboz']}, "
+        f"fp_vec={bb_stats['fp_vec']}, zba={bb_stats['zba']}, zbb={bb_stats['zbb']}, "
+        f"zbs={bb_stats['zbs']}, zicboz={bb_stats['zicboz']}, "
         f"zicond={bb_stats['zicond']}, zicbom={bb_stats['zicbom']}, "
         f"sstc={bb_stats['sstc']})",
     ]
@@ -452,7 +540,8 @@ def audit_linux_rv64(
             f"target_elfs: {target_dir} (files={tgt_stats['files']}, "
             f"python3={tgt_stats['has_python3']}, exec={tgt_stats['exec_bytes']} B, "
             f"insns={tgt_stats['insn_16']}+{tgt_stats['insn_32']}, "
-            f"fp_vec={tgt_stats['fp_vec']}, zicboz={tgt_stats['zicboz']}, "
+            f"fp_vec={tgt_stats['fp_vec']}, zba={tgt_stats['zba']}, zbb={tgt_stats['zbb']}, "
+            f"zbs={tgt_stats['zbs']}, zicboz={tgt_stats['zicboz']}, "
             f"zicond={tgt_stats['zicond']}, zicbom={tgt_stats['zicbom']}, "
             f"sstc={tgt_stats['sstc']})"
         )
