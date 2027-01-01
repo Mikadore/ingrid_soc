@@ -7,7 +7,9 @@
 > 8×16 Video Font RAM merge, full 4-corner Quartus STA closure, end-to-end
 > Verilator/Rust simulation verification, and live **Terasic DE10-Nano**
 > (`5CSEBA6U23I7`) silicon benchmarking conducted on branch
-> `core_fmax_pll_optimization` (final sign-off RTL commit **`1ddc25e`**).
+> `core_fmax_pll_optimization` (pre-rebase sign-off RTL commit **`1ddc25e`**,
+> rebased tree-identically onto `master` `763a51d` as **`b53a1f5`** prior to
+> PR #97 review hardening).
 > Every timing, resource, simulation, CoreMark `v1.02`, and custom benchmark
 > figure below comes directly from generated Quartus reports, simulation logs,
 > and live DE10-Nano JSON artifacts.

@@ -717,9 +717,11 @@ pub entity ingrid_spade_mmu(
     // Decoupled from `ptw_pmp_ok`, `tlb_hit`, and `tlb_perm_ok`:
     //   - `PtwPmpCheck` unconditionally clears `rsp_paddr_r = 0` (if PMP passes,
     //     `PtwDecode` overwrites it; if PMP or bus fails, `rsp_paddr_r == 0`).
-    //   - `TlbLookup` unconditionally latches `tlb_paddr` (when `!tlb_hit`,
-    //     `PtwPmpCheck` clears it; when `tlb_hit && !tlb_perm_ok`, `rsp_fault_r`
-    //     reports `PageFault` and `rsp_paddr` is invalid per contract).
+    //   - `TlbLookup` unconditionally latches `tlb_paddr` (when `!tlb_hit &&
+    //     !req_satp_ppn_hi_nonzero_r`, `PtwPmpCheck` clears it; on TLB permission
+    //     `PageFault` or `!tlb_hit && req_satp_ppn_hi_nonzero_r` `AccessFault`,
+    //     `TlbLookup` transitions directly to `Respond` with `rsp_fault_r != None`,
+    //     where `rsp_paddr` is unspecified per contract).
     reg(clk) rsp_paddr_r: uint<32> reset(rst: 0u32) =
         if req_accept {
             if do_bare && !bare_hi_nonzero { trunc(req_vaddr) } else { 0u32 }

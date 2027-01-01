@@ -31,7 +31,7 @@ memory** (64 MiB carved out of Cyclone V HPS SDRAM):
 flowchart LR
     CORE["ingrid_spade_core<br/>64-bit Avalon-MM · 32-bit addr"]
     SPLIT["ingrid_spade_core_wrapper<br/>Address Router & Isolation"]
-    LOW["avm (64-bit)<br/>mm_interconnect_0<br/>BRAM 0x0..0x7FFF · MMIO 0x20000..0x203FF"]
+    LOW["avm (64-bit)<br/>mm_interconnect_0<br/>BRAM 0x0..0x7FFF · MMIO 0x20000..0x206FF<br/>HDMI RAM 0x24000/0x28000 · PLIC 0x0C00_0000"]
     TRAP["Local Unmapped Sink<br/>read=0 · write drop · ERR_UNMAPPED"]
     L1["ingrid_cache_l1_v0 (Spade)<br/>16 KiB DM WT/NWA · 64b <-> 256b"]
     ORDER["Wrapper DDR Master<br/>{6'b001100, addr[25:5]} · burst=1<br/>dirty_bank_mask[7:0] drain"]
@@ -39,7 +39,7 @@ flowchart LR
     CTRL["ingrid_cache_ctrl<br/>Core 0x20300 · HPS LW 0x9000"]
 
     CORE --> SPLIT
-    SPLIT -->|"0x0000_0000..0x0000_7FFF<br/>0x0002_0000..0x0002_03FF"| LOW
+    SPLIT -->|"0x0000_0000..0x0000_7FFF<br/>0x0002_0000..0x0002_06FF<br/>HDMI RAM · PLIC"| LOW
     SPLIT -->|"other 32-bit addr"| TRAP
     SPLIT -->|"0x8000_0000..0x83FF_FFFF"| L1
     L1 --> ORDER
@@ -60,10 +60,11 @@ flowchart LR
 - **Out-of-window isolation:**
   - Physical addresses with nonzero upper 32 bits (`addr >> 32 != 0`) trap
     inside `src/main.spade` before reaching `avm`.
-  - Any other 32-bit address outside BRAM (`0x0..0x7FFF`), core MMIO
-    (`0x20000..0x203FF`), and DDR (`0x8000_0000..0x83FF_FFFF`) is intercepted
-    inside `ingrid_spade_core_wrapper`: reads return `64'd0` immediately,
-    writes are dropped, `err_unmapped_pulse` latches sticky
+  - Any other 32-bit address outside BRAM (`0x0..0x7FFF`), core MMIO / HDMI
+    (`0x20000..0x206FF`, `0x24000..0x24FFF`, `0x28000..0x2FFFF`), PLIC
+    (`0x0C00_0000..0x0C3F_FFFF`), and DDR (`0x8000_0000..0x83FF_FFFF`) is
+    intercepted inside `ingrid_spade_core_wrapper`: reads return `64'd0`
+    immediately, writes are dropped, `err_unmapped_pulse` latches sticky
     `CACHE_CTRL.STATUS.ERR_UNMAPPED`, and **zero** transactions reach `avm` or
     `avm_ddr`.
 
@@ -291,8 +292,8 @@ translation and ordering so `src/cache_l1_v0.spade` stays portable:
      forwards the low-bus write so HPS always sees committed DDR data once the
      BRAM flag or `HPS_NOTIFY` IRQ arrives.
    - **Warm core restart (`ingrid_bringup`):** after quiescing the core and
-     running the 6 low-bus barrier reads (`BRAM`, `MBOX`, `UART`, `CLINT`,
-     `CACHE_CTRL`, `PLIC`), the wrapper runs Platform DDR Drain (`DRAIN_DDR = 8`) and
+     running the 7 low-bus barrier reads (`BRAM`, `MBOX`, `UART`, `CLINT`,
+     `CACHE_CTRL`, `PLIC`, `HDMI`), the wrapper runs Platform DDR Drain (`DRAIN_DDR = 8`) and
      `cache.inval` (`INVAL_CACHE = 9`) before asserting `core_soft_rst`
      (`HOLD_RESET = 10`).
    - **Explicit maintenance (`ingrid_cache_ctrl`):** services `CMD.DRAIN`,
@@ -534,8 +535,8 @@ in `ingrid.dts` via `riscv,cbom-block-size = <32>` and
 | Instruction | Encoding (`MISC-MEM` `0x0F`, `funct3=010`, `rd=0`) | DDR3 (`0x8000_0000..0x83FF_FFFF`) | Uncached BRAM (`0x0..0x7FFF`) | MMIO / Unmapped |
 |---|---|---|---|---|
 | `cbo.inval (rs1)` | `imm12 = 0x000` | Targeted single-line L1 invalidate (zero DDR traffic); upgrades to `cbo.flush` in S/U when effective `CBIE = 01` | L1 no-op (or ordering barrier when upgraded to flush via `CBIE = 01`) | Store/AMO Access Fault (cause 7, pre-bus, unmasked `tval = rs1`) |
-| `cbo.clean (rs1)` | `imm12 = 0x001` | Platform DDR dirty-bank drain barrier; **keeps line valid in L1** (synchronous write-through has zero dirty lines) | 6 low-bus ordering readbacks + Platform DDR dirty-bank drain | Store/AMO Access Fault (cause 7, pre-bus, unmasked `tval = rs1`) |
-| `cbo.flush (rs1)` | `imm12 = 0x002` | Platform DDR dirty-bank drain barrier + targeted single-line L1 invalidate | 6 low-bus ordering readbacks + Platform DDR dirty-bank drain | Store/AMO Access Fault (cause 7, pre-bus, unmasked `tval = rs1`) |
+| `cbo.clean (rs1)` | `imm12 = 0x001` | Platform DDR dirty-bank drain barrier; **keeps line valid in L1** (synchronous write-through has zero dirty lines) | 7 low-bus ordering readbacks + Platform DDR dirty-bank drain | Store/AMO Access Fault (cause 7, pre-bus, unmasked `tval = rs1`) |
+| `cbo.flush (rs1)` | `imm12 = 0x002` | Platform DDR dirty-bank drain barrier + targeted single-line L1 invalidate | 7 low-bus ordering readbacks + Platform DDR dirty-bank drain | Store/AMO Access Fault (cause 7, pre-bus, unmasked `tval = rs1`) |
 | `cbo.zero (rs1)` | `imm12 = 0x004` | Core issues 4 sequential 64-bit aligned `SD 0` (`byteenable = 0xFF`) writes across `[pa & ~31, (pa & ~31) + 32)`: updates all 4 L1 lanes on hit, no-write-allocate on miss (preserves conflicting set tags), writes through to DDR3 and marks `dirty_bank_mask` | Auto-drains dirty DDR banks first if any, then writes 4 × 64-bit aligned zeros directly into BRAM | Store/AMO Access Fault (cause 7, pre-bus, unmasked `tval = rs1`, zero bytes modified) |
 
 - **Environment CSR gating (`menvcfg` `0x30A`, `senvcfg` `0x10A`):** Reset `0`.

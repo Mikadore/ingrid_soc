@@ -38,6 +38,7 @@ async def _reset(dut) -> None:
     dut.vblank_sync.value = 1
     dut.vsync_pulse.value = 0
     dut.cfg_ack_tog_sync.value = 0
+    dut.i2c_cfg_ack_tog_sync.value = 0
     dut.i2c_done_sync.value = 0
     dut.hpd_detected_sync.value = 0
     dut.i2c_nack_sync.value = 0
@@ -121,6 +122,7 @@ async def test_mode_presets_custom_timing_and_pll_relock_recommit(dut) -> None:
         (0, 0x06720596056E0500, 0x02EE02DA02D502D0, 0x00404, 160, 45, 0, 0, 1, 4),
     ]
     for pid, th, tv, cfg, cols, rows, hneg, vneg, ar169, vic in presets:
+        old_i2c_tog = int(dut.i2c_cfg_req_tog.value)
         await _write(dut, REG_MODE_PRESET, pid)
         assert await _read(dut, REG_MODE_PRESET) == pid
         assert await _read(dut, REG_MODE_TIMING_H) == th
@@ -129,6 +131,8 @@ async def test_mode_presets_custom_timing_and_pll_relock_recommit(dut) -> None:
         exp_geom = (64 << 48) | (256 << 32) | (rows << 16) | cols
         assert await _read(dut, REG_GEOMETRY) == exp_geom
         await ReadOnly()
+        assert int(dut.i2c_cfg_req_tog.value) != old_i2c_tog
+        assert int(dut.i2c_do_reinit_out.value) == 0
         assert int(dut.i2c_hsync_neg_out.value) == hneg
         assert int(dut.i2c_vsync_neg_out.value) == vneg
         assert int(dut.i2c_aspect_16_9_out.value) == ar169
@@ -137,8 +141,10 @@ async def test_mode_presets_custom_timing_and_pll_relock_recommit(dut) -> None:
         assert int(dut.snap_timing_v.value) == tv
         assert int(dut.snap_mode_cfg.value) == (cfg & 0x7F07)
         req_tog = int(dut.cfg_req_tog.value)
+        i2c_tog = int(dut.i2c_cfg_req_tog.value)
         await RisingEdge(dut.clk)
         dut.cfg_ack_tog_sync.value = req_tog
+        dut.i2c_cfg_ack_tog_sync.value = i2c_tog
         await RisingEdge(dut.clk)
 
     # Out-of-range preset (>4) must be ignored.
@@ -201,6 +207,12 @@ async def test_shadow_commit_cdc_palette_and_irqs(dut) -> None:
 
     # Disable AUTO_COMMIT and TEST_PATTERN; update scroll, cursor, palette.
     await _write(dut, REG_CTRL, 0x01)  # ENABLE=1, AUTO_COMMIT=0, TEST_PATTERN=0
+    await RisingEdge(dut.clk)
+    await ReadOnly()
+    i2c_tog = int(dut.i2c_cfg_req_tog.value)
+    await RisingEdge(dut.clk)
+    dut.i2c_cfg_ack_tog_sync.value = i2c_tog
+    await RisingEdge(dut.clk)
     await _write(dut, REG_SCROLL_ROW, 17)
     await _write(dut, REG_CURSOR_POS, (12 << 8) | 34)
     await _write(dut, REG_BORDER_RGB, 0x112233)
@@ -214,11 +226,12 @@ async def test_shadow_commit_cdc_palette_and_irqs(dut) -> None:
     # Enable all 3 IRQs and trigger explicit COMMIT + I2C_REINIT.
     await _write(dut, REG_IRQ_ENABLE, 0x07)
     await _write(dut, REG_IRQ_CLEAR, 0x07)
-    old_reinit = int(dut.i2c_reinit_tog.value)
+    old_i2c_tog = int(dut.i2c_cfg_req_tog.value)
     await _write(dut, REG_COMMIT, 0x03)
     await RisingEdge(dut.clk)
     await ReadOnly()
-    assert int(dut.i2c_reinit_tog.value) != old_reinit
+    assert int(dut.i2c_cfg_req_tog.value) != old_i2c_tog
+    assert int(dut.i2c_do_reinit_out.value) == 1
     new_req = int(dut.cfg_req_tog.value)
     assert new_req != req_tog
     assert int(dut.snap_ctrl.value) == 0x01
@@ -279,3 +292,55 @@ async def test_soft_reset_preserves_display_and_clears_irqs(dut) -> None:
     assert await _read(dut, REG_IRQ_ENABLE) == 0
     assert await _read(dut, REG_IRQ_PENDING) == 0
     assert int(dut.irq_hdmi.value) == 0
+
+
+@cocotb.test()
+async def test_i2c_mode_snapshot_freezes_in_flight_and_rearms(dut) -> None:
+    """Verify frozen 12-bit I2C CDC snapshot never mutates while in-flight."""
+    cocotb.start_soon(Clock(dut.clk, 20, unit="ns").start())
+    await _reset(dut)
+
+    # Write preset 1 (480p60: VIC=1, -H/-V, 4:3, DVI) and let handshake launch.
+    await _write(dut, REG_MODE_PRESET, 1)
+    await RisingEdge(dut.clk)
+    await ReadOnly()
+    tog1 = int(dut.i2c_cfg_req_tog.value)
+    assert tog1 == 1
+    assert int(dut.hdmi_mode_out.value) == 0
+    assert int(dut.i2c_hsync_neg_out.value) == 1
+    assert int(dut.i2c_vsync_neg_out.value) == 1
+    assert int(dut.i2c_aspect_16_9_out.value) == 0
+    assert int(dut.i2c_avi_vic_out.value) == 1
+    assert int(dut.i2c_do_reinit_out.value) == 0
+
+    # While handshake #1 is unacknowledged, overwrite MODE_PRESET -> 4 (1080p60),
+    # set CTRL.HDMI_MODE=1, and request COMMIT.I2C_REINIT. Frozen outputs MUST
+    # stay at 480p60/DVI/do_reinit=0 until ack arrives!
+    await RisingEdge(dut.clk)
+    await _write(dut, REG_MODE_PRESET, 4)
+    await _write(dut, REG_CTRL, 0x2D)  # HDMI_MODE=1
+    await _write(dut, REG_COMMIT, 0x02)  # I2C_REINIT
+    await RisingEdge(dut.clk)
+    await ReadOnly()
+    assert int(dut.i2c_cfg_req_tog.value) == tog1
+    assert int(dut.hdmi_mode_out.value) == 0
+    assert int(dut.i2c_hsync_neg_out.value) == 1
+    assert int(dut.i2c_vsync_neg_out.value) == 1
+    assert int(dut.i2c_aspect_16_9_out.value) == 0
+    assert int(dut.i2c_avi_vic_out.value) == 1
+    assert int(dut.i2c_do_reinit_out.value) == 0
+
+    # Acknowledge handshake #1 -> handshake #2 immediately launches atomically
+    # with 1080p60 (VIC=16, +H/+V, 16:9), HDMI_MODE=1, and do_reinit=1.
+    await RisingEdge(dut.clk)
+    dut.i2c_cfg_ack_tog_sync.value = tog1
+    await RisingEdge(dut.clk)
+    await RisingEdge(dut.clk)
+    await ReadOnly()
+    assert int(dut.i2c_cfg_req_tog.value) != tog1
+    assert int(dut.hdmi_mode_out.value) == 1
+    assert int(dut.i2c_hsync_neg_out.value) == 0
+    assert int(dut.i2c_vsync_neg_out.value) == 0
+    assert int(dut.i2c_aspect_16_9_out.value) == 1
+    assert int(dut.i2c_avi_vic_out.value) == 16
+    assert int(dut.i2c_do_reinit_out.value) == 1

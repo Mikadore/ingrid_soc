@@ -101,9 +101,10 @@ set_false_path -from $ingrid_clk40 -to [get_registers {*ingrid_bringup*|halt_met
 set_false_path -from $ingrid_clk40 -to [get_registers {*ingrid_bringup*|released_meta}]
 set_false_path -from $ingrid_clk40 -to [get_registers {*ingrid_bringup*|drain_ack_meta}]
 set_false_path -from $ingrid_clk40 -to [get_registers {*ingrid_bringup*|reset_ack_meta}]
-# Gray-coded 4-bit live drain stage: bound skew well within one 50 MHz period.
+# Gray-coded 4-bit live drain stage: bound skew strictly within < 1 core_pll
+# period (12.5 ns @ 80 MHz) so consecutive single-bit Gray transitions never mix.
 set ingrid_stage_meta [get_registers {*ingrid_bringup*|drain_stage_gray_meta*}]
-set_max_delay -from $ingrid_clk40 -to $ingrid_stage_meta 20.000
+set_max_delay -from $ingrid_clk40 -to $ingrid_stage_meta 12.000
 set_false_path -hold -from $ingrid_clk40 -to $ingrid_stage_meta
 set ingrid_status_capture [get_registers {*ingrid_bringup*|*capture*}]
 # The payload and halt flag are launched together. The destination captures
@@ -157,15 +158,12 @@ set_false_path -from $ingrid_clk_pix -to [get_registers {*ingrid_hdmi*|vblank_me
 set_false_path -from $ingrid_clk_pix -to [get_registers {*ingrid_hdmi*|vsync_tog_meta_c}]
 set_false_path -from $ingrid_clk_pix -to [get_registers {*ingrid_hdmi*|cfg_ack_meta_c}]
 set_false_path -from $ingrid_clk_pix -to [get_registers {*ingrid_hdmi*|pll_locked_meta_c}]
+set_false_path -from $ingrid_clk50   -to [get_registers {*ingrid_hdmi*|i2c_cfg_ack_meta_c}]
 set_false_path -from $ingrid_clk50   -to [get_registers {*ingrid_hdmi*|i2c_done_meta_c}]
 set_false_path -from $ingrid_clk50   -to [get_registers {*ingrid_hdmi*|hpd_meta_c}]
 set_false_path -from $ingrid_clk50   -to [get_registers {*ingrid_hdmi*|i2c_nack_meta_c}]
 set_false_path -from $ingrid_clk40   -to [get_registers {*ingrid_hdmi*|cfg_req_meta_p}]
-set_false_path -from $ingrid_clk40   -to [get_registers {*ingrid_hdmi*|hdmi_mode_meta_i}]
-set_false_path -from $ingrid_clk40   -to [get_registers {*ingrid_hdmi*|hsync_neg_meta_i}]
-set_false_path -from $ingrid_clk40   -to [get_registers {*ingrid_hdmi*|vsync_neg_meta_i}]
-set_false_path -from $ingrid_clk40   -to [get_registers {*ingrid_hdmi*|aspect_16_9_meta_i}]
-set_false_path -from $ingrid_clk40   -to [get_registers {*ingrid_hdmi*|reinit_tog_meta_i}]
+set_false_path -from $ingrid_clk40   -to [get_registers {*ingrid_hdmi*|i2c_cfg_req_meta_i}]
 
 # Handshake-gated static shadow bundles: bound skew to 6.0 ns (< 1 pix_clk even at 148.5 MHz).
 set ingrid_hdmi_snap [get_registers {*ingrid_hdmi*|u_hdmi_ctrl|snap_*_r*}]
@@ -173,11 +171,11 @@ set ingrid_hdmi_latch [get_registers {*ingrid_hdmi*|latched_*_p*}]
 set_max_delay -from $ingrid_hdmi_snap -to $ingrid_hdmi_latch 6.000
 set_false_path -hold -from $ingrid_hdmi_snap -to $ingrid_hdmi_latch
 
-# Handshake-gated static AVI VIC payload (core_pll -> clk_0 on reinit_tog).
-set ingrid_hdmi_vic_src [get_registers {*ingrid_hdmi*|u_hdmi_ctrl|mode_config_reg*}]
-set ingrid_hdmi_vic_cap [get_registers {*ingrid_hdmi*|avi_vic_capture_i*}]
-set_max_delay -from $ingrid_hdmi_vic_src -to $ingrid_hdmi_vic_cap 18.000
-set_false_path -hold -from $ingrid_hdmi_vic_src -to $ingrid_hdmi_vic_cap
+# Handshake-gated frozen ADV7513 I2C mode + reinit payload (core_pll -> clk_0).
+set ingrid_hdmi_i2c_snap [get_registers {*ingrid_hdmi*|u_hdmi_ctrl|i2c_snap_*}]
+set ingrid_hdmi_i2c_mode_cap [get_registers {*ingrid_hdmi*|i2c_*_cap_i* *ingrid_hdmi*|i2c_reinit_tog_i}]
+set_max_delay -from $ingrid_hdmi_i2c_snap -to $ingrid_hdmi_i2c_mode_cap 12.000
+set_false_path -hold -from $ingrid_hdmi_i2c_snap -to $ingrid_hdmi_i2c_mode_cap
 
 set ingrid_hdmi_i2c_cnt [get_registers {*ingrid_hdmi*|u_adv7513_i2c|init_count_r*}]
 set ingrid_hdmi_i2c_cap [get_registers {*ingrid_hdmi*|i2c_init_cnt_capture_c*}]

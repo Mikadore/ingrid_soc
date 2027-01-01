@@ -131,6 +131,7 @@ entity ingrid_hdmi_ctrl(
     vblank_sync: bool,
     vsync_pulse: bool,
     cfg_ack_tog_sync: bool,
+    i2c_cfg_ack_tog_sync: bool,
     i2c_done_sync: bool,
     hpd_detected_sync: bool,
     i2c_nack_sync: bool,
@@ -147,13 +148,14 @@ entity ingrid_hdmi_ctrl(
     snap_timing_h: inv uint<64>,
     snap_timing_v: inv uint<64>,
     snap_mode_cfg: inv uint<15>,
-    // Control & mode signals to clk_0 ADV7513 I2C FSM.
+    // Handshake-frozen mode snapshot + toggle CDC to clk_0 ADV7513 I2C FSM.
+    i2c_cfg_req_tog: inv bool,
     hdmi_mode_out: inv bool,
     i2c_hsync_neg_out: inv bool,
     i2c_vsync_neg_out: inv bool,
     i2c_aspect_16_9_out: inv bool,
     i2c_avi_vic_out: inv uint<7>,
-    i2c_reinit_tog: inv bool,
+    i2c_do_reinit_out: inv bool,
     // Active-high level IRQ to ingrid_plic Source 3.
     irq_hdmi: inv bool,
 ) {
@@ -378,8 +380,55 @@ entity ingrid_hdmi_ctrl(
     reg(clk) snap_mode_cfg_r: uint<15> reset(hard_rst: 0x0404u15) =
         if launch_snapshot { trunc(mode_config_reg & 0x7F07u19) } else { snap_mode_cfg_r };
 
-    reg(clk) i2c_reinit_tog_r: bool reset(hard_rst: false) =
-        if i2c_reinit_pulse { !i2c_reinit_tog_r } else { i2c_reinit_tog_r };
+    // --- Toggle-handshake frozen mode CDC to clk_0 ADV7513 I2C FSM -----
+    // All 5 ADV7513 mode fields (11 bits) plus `do_reinit` (1 bit) are
+    // captured atomically into `i2c_snap_*_r` whenever the previous handshake
+    // has been acknowledged by `i2c_clk`, guaranteeing hardware-frozen payload
+    // stability across `core_pll -> clk_0` and preventing `COMMIT.I2C_REINIT`
+    // or hot-plug auto-reinit from ever mixing stale `AVI_VIC` with new sync
+    // polarities or aspect ratio.
+    let i2c_mode_written = (write_valid && is_ctrl && lane0_en) || manual_config_write || preset_write_valid;
+    let i2c_want_update = i2c_mode_written || i2c_reinit_pulse;
+
+    decl i2c_cfg_req_tog_r;
+    decl i2c_cfg_rearm_r;
+    decl i2c_reinit_rearm_r;
+    let i2c_cfg_in_flight = i2c_cfg_req_tog_r != i2c_cfg_ack_tog_sync;
+    let launch_i2c_snap = !i2c_cfg_in_flight && (i2c_cfg_rearm_r || i2c_reinit_rearm_r);
+
+    reg(clk) i2c_cfg_rearm_r: bool reset(hard_rst: false) =
+        if i2c_want_update {
+            true
+        } else if launch_i2c_snap {
+            false
+        } else {
+            i2c_cfg_rearm_r
+        };
+
+    reg(clk) i2c_reinit_rearm_r: bool reset(hard_rst: false) =
+        if i2c_reinit_pulse {
+            true
+        } else if launch_i2c_snap {
+            false
+        } else {
+            i2c_reinit_rearm_r
+        };
+
+    reg(clk) i2c_cfg_req_tog_r: bool reset(hard_rst: false) =
+        if launch_i2c_snap { !i2c_cfg_req_tog_r } else { i2c_cfg_req_tog_r };
+
+    reg(clk) i2c_snap_hdmi_mode_r: bool reset(hard_rst: false) =
+        if launch_i2c_snap { (ctrl_reg & 0x20u8) != 0u8 } else { i2c_snap_hdmi_mode_r };
+    reg(clk) i2c_snap_hsync_neg_r: bool reset(hard_rst: false) =
+        if launch_i2c_snap { (mode_config_reg & 0x00001u19) != 0u19 } else { i2c_snap_hsync_neg_r };
+    reg(clk) i2c_snap_vsync_neg_r: bool reset(hard_rst: false) =
+        if launch_i2c_snap { (mode_config_reg & 0x00002u19) != 0u19 } else { i2c_snap_vsync_neg_r };
+    reg(clk) i2c_snap_aspect_16_9_r: bool reset(hard_rst: true) =
+        if launch_i2c_snap { (mode_config_reg & 0x00004u19) != 0u19 } else { i2c_snap_aspect_16_9_r };
+    reg(clk) i2c_snap_avi_vic_r: uint<7> reset(hard_rst: 4u7) =
+        if launch_i2c_snap { trunc((mode_config_reg >> 8u19) & 0x7Fu19) } else { i2c_snap_avi_vic_r };
+    reg(clk) i2c_snap_do_reinit_r: bool reset(hard_rst: false) =
+        if launch_i2c_snap { i2c_reinit_rearm_r } else { i2c_snap_do_reinit_r };
 
     // --- Frame counter & IRQ state (IRQ state clears on soft_rst) ------
     reg(clk) frame_count_r: uint<64> reset(hard_rst: 0u64) =
@@ -474,11 +523,12 @@ entity ingrid_hdmi_ctrl(
     set snap_timing_h = snap_timing_h_r;
     set snap_timing_v = snap_timing_v_r;
     set snap_mode_cfg = snap_mode_cfg_r;
-    set hdmi_mode_out = (ctrl_reg & 0x20u8) != 0u8;
-    set i2c_hsync_neg_out = (mode_config_reg & 0x00001u19) != 0u19;
-    set i2c_vsync_neg_out = (mode_config_reg & 0x00002u19) != 0u19;
-    set i2c_aspect_16_9_out = (mode_config_reg & 0x00004u19) != 0u19;
-    set i2c_avi_vic_out = trunc((mode_config_reg >> 8u19) & 0x7Fu19);
-    set i2c_reinit_tog = i2c_reinit_tog_r;
+    set i2c_cfg_req_tog = i2c_cfg_req_tog_r;
+    set hdmi_mode_out = i2c_snap_hdmi_mode_r;
+    set i2c_hsync_neg_out = i2c_snap_hsync_neg_r;
+    set i2c_vsync_neg_out = i2c_snap_vsync_neg_r;
+    set i2c_aspect_16_9_out = i2c_snap_aspect_16_9_r;
+    set i2c_avi_vic_out = i2c_snap_avi_vic_r;
+    set i2c_do_reinit_out = i2c_snap_do_reinit_r;
     set irq_hdmi = !any_rst && ((irq_enable_r & irq_pending_r) != 0u3);
 }

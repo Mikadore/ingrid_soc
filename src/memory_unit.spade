@@ -178,7 +178,7 @@ pub entity ingrid_spade_memory_core(
 
     let data_ready: bool = idle && !rst;
     let fetch_ready: bool = idle && !rst && !prefer_data;
-    let req_accepted: bool = idle && !rst && (data_valid || fetch_valid);
+    let req_accepted: bool = idle && !rst && (if prefer_data { data_valid } else { fetch_valid });
 
     let f_cmd = prep_fetch_cmd(fetch_address);
     let d_cmd = prep_data_cmd(data_address, data_write_data, data_op);

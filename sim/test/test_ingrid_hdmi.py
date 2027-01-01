@@ -381,3 +381,47 @@ async def test_font_ram_power_on_default_runtime_load_and_soft_reset(dut) -> Non
     assert await _font_read(dut, ord("A") * 16 + 8) == hi_word
     # Neighboring glyphs remain untouched at their power-on defaults.
     assert await _font_read(dut, ord("B") * 16 + 0) == default_words[ord("B") * 2 + 0]
+
+
+@cocotb.test()
+async def test_i2c_mode_cdc_updates_atomically_without_reinit(dut) -> None:
+    """Mode/CTRL writes cross atomically to i2c_clk even without COMMIT.I2C_REINIT."""
+    await _init_wrapper(dut)
+
+    # Boot defaults inside i2c_clk capture flops: 720p60 DVI (VIC=4, +H/+V, 16:9).
+    await ReadOnly()
+    assert int(dut.i2c_hdmi_mode_cap_i.value) == 0
+    assert int(dut.i2c_hsync_neg_cap_i.value) == 0
+    assert int(dut.i2c_vsync_neg_cap_i.value) == 0
+    assert int(dut.i2c_aspect_16_9_cap_i.value) == 1
+    assert int(dut.i2c_avi_vic_cap_i.value) == 4
+    init_reinit_tog = int(dut.i2c_reinit_tog_i.value)
+    await RisingEdge(dut.clk)
+
+    # Switch to 480p60 (VIC=1, -H/-V, 4:3) + HDMI_MODE=1 WITHOUT COMMIT.I2C_REINIT.
+    await _ctrl_write(dut, REG_MODE_PRESET, 1)
+    await _ctrl_write(dut, REG_CTRL, 0x2D)
+    for _ in range(25):
+        await RisingEdge(dut.i2c_clk)
+    await ReadOnly()
+    assert int(dut.i2c_hdmi_mode_cap_i.value) == 1
+    assert int(dut.i2c_hsync_neg_cap_i.value) == 1
+    assert int(dut.i2c_vsync_neg_cap_i.value) == 1
+    assert int(dut.i2c_aspect_16_9_cap_i.value) == 0
+    assert int(dut.i2c_avi_vic_cap_i.value) == 1
+    assert int(dut.i2c_reinit_tog_i.value) == init_reinit_tog
+    await RisingEdge(dut.clk)
+
+    # Now switch to 1080p60 (VIC=16, +H/+V, 16:9) and issue COMMIT.I2C_REINIT
+    # on the very next cycle: captured mode AND reinit toggle must both advance!
+    await _ctrl_write(dut, REG_MODE_PRESET, 4)
+    await _ctrl_write(dut, REG_COMMIT, 0x02)
+    for _ in range(30):
+        await RisingEdge(dut.i2c_clk)
+    await ReadOnly()
+    assert int(dut.i2c_hdmi_mode_cap_i.value) == 1
+    assert int(dut.i2c_hsync_neg_cap_i.value) == 0
+    assert int(dut.i2c_vsync_neg_cap_i.value) == 0
+    assert int(dut.i2c_aspect_16_9_cap_i.value) == 1
+    assert int(dut.i2c_avi_vic_cap_i.value) == 16
+    assert int(dut.i2c_reinit_tog_i.value) != init_reinit_tog

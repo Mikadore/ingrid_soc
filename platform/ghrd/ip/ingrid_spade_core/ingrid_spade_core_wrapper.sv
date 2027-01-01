@@ -6,8 +6,9 @@
 //          hardwired to `27'h180_0000..27'h19F_FFFF` (phys `0x3000_0000..0x33FF_FFFF`).
 //        - Valid low-bus windows (BRAM 0x0..0x7FFF, mailbox 0x20000..0x200FF,
 //          UART 0x20100..0x201FF, CLINT 0x20200..0x202FF, cache_ctrl
-//          0x20300..0x203FF, HDMI ctrl 0x20400..0x204FF, PLIC
-//          0x0C00_0000..0x0C3F_FFFF, HDMI fb 0x1000_0000..0x1000_3FFF) ->
+//          0x20300..0x203FF, HDMI ctrl 0x20400..0x205FF, HDMI PLL reconfig
+//          0x20600..0x206FF, HDMI font RAM 0x24000..0x24FFF, HDMI cell RAM
+//          0x28000..0x2FFFF, PLIC 0x0C00_0000..0x0C3F_FFFF) ->
 //          `avm` (`soc_system_mm_interconnect_0`).
 //        - All other 32-bit addresses -> intercepted locally (read returns 0,
 //          write dropped, `err_unmapped_pulse` pulsed; zero transactions reach
