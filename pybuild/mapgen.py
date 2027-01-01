@@ -1695,7 +1695,7 @@ def render_platform_markdown(cfg: PlatformMapConfig) -> str:
                 lines.append(f"| `{entry.group}` | `{entry.name}` | `{entry.value}` |")
     lines += [
         "",
-        "## HDMI 720p60 Framebuffer Shell (`ingrid_hdmi`)",
+        "## Variable-Mode HDMI Framebuffer Shell (`ingrid_hdmi`)",
         "",
         f"- Control CSR Avalon-MM base: `{_h(cfg.hdmi_ctrl_core_base)}` (span `{_h(cfg.hdmi_ctrl_core_span, 3)}`)",
         f"- PLL Reconfig (`altera_pll_reconfig`) Avalon-MM base: `{_h(cfg.hdmi_pll_core_base)}` (span `{_h(cfg.hdmi_pll_core_span, 3)}`)",

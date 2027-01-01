@@ -340,12 +340,13 @@ module ingrid_hdmi_wrapper #(
     logic [63:0]  snap_timing_h_c;
     logic [63:0]  snap_timing_v_c;
     logic [14:0]  snap_mode_cfg_c;
+    logic         i2c_cfg_req_tog_c;
     logic         hdmi_mode_c;
     logic         i2c_hsync_neg_c;
     logic         i2c_vsync_neg_c;
     logic         i2c_aspect_16_9_c;
     logic [6:0]   i2c_avi_vic_c;
-    logic         i2c_reinit_tog_c;
+    logic         i2c_do_reinit_c;
 
     // Crossed status signals into `clk` (core_pll) domain.
     (* altera_attribute = {"-name ADV_NETLIST_OPT_ALLOWED NEVER_ALLOW; -name SYNCHRONIZER_IDENTIFICATION FORCED; -name DONT_MERGE_REGISTER ON; -name PRESERVE_REGISTER ON"} *)
@@ -354,6 +355,8 @@ module ingrid_hdmi_wrapper #(
     logic vsync_tog_meta_c, vsync_tog_sync_c, vsync_tog_prev_c;
     (* altera_attribute = {"-name ADV_NETLIST_OPT_ALLOWED NEVER_ALLOW; -name SYNCHRONIZER_IDENTIFICATION FORCED; -name DONT_MERGE_REGISTER ON; -name PRESERVE_REGISTER ON"} *)
     logic cfg_ack_meta_c, cfg_ack_sync_c;
+    (* altera_attribute = {"-name ADV_NETLIST_OPT_ALLOWED NEVER_ALLOW; -name SYNCHRONIZER_IDENTIFICATION FORCED; -name DONT_MERGE_REGISTER ON; -name PRESERVE_REGISTER ON"} *)
+    logic i2c_cfg_ack_meta_c, i2c_cfg_ack_sync_c;
     (* altera_attribute = {"-name ADV_NETLIST_OPT_ALLOWED NEVER_ALLOW; -name SYNCHRONIZER_IDENTIFICATION FORCED; -name DONT_MERGE_REGISTER ON; -name PRESERVE_REGISTER ON"} *)
     logic i2c_done_meta_c, i2c_done_sync_c;
     (* altera_attribute = {"-name ADV_NETLIST_OPT_ALLOWED NEVER_ALLOW; -name SYNCHRONIZER_IDENTIFICATION FORCED; -name DONT_MERGE_REGISTER ON; -name PRESERVE_REGISTER ON"} *)
@@ -370,6 +373,7 @@ module ingrid_hdmi_wrapper #(
     logic        vblank_p;
     logic        vsync_tog_p;
     logic        cfg_ack_tog_p;
+    logic        i2c_cfg_ack_tog_i;
     logic        i2c_done_i;
     logic        hpd_detected_i;
     logic        i2c_nack_i;
@@ -384,6 +388,8 @@ module ingrid_hdmi_wrapper #(
             vsync_tog_prev_c       <= 1'b0;
             cfg_ack_meta_c         <= 1'b0;
             cfg_ack_sync_c         <= 1'b0;
+            i2c_cfg_ack_meta_c     <= 1'b0;
+            i2c_cfg_ack_sync_c     <= 1'b0;
             i2c_done_meta_c        <= 1'b0;
             i2c_done_sync_c        <= 1'b0;
             i2c_done_prev_c        <= 1'b0;
@@ -402,6 +408,8 @@ module ingrid_hdmi_wrapper #(
             vsync_tog_prev_c  <= vsync_tog_sync_c;
             cfg_ack_meta_c    <= cfg_ack_tog_p;
             cfg_ack_sync_c    <= cfg_ack_meta_c;
+            i2c_cfg_ack_meta_c <= i2c_cfg_ack_tog_i;
+            i2c_cfg_ack_sync_c <= i2c_cfg_ack_meta_c;
             i2c_done_meta_c   <= i2c_done_i;
             i2c_done_sync_c   <= i2c_done_meta_c;
             i2c_done_prev_c   <= i2c_done_sync_c;
@@ -434,6 +442,7 @@ module ingrid_hdmi_wrapper #(
         .vblank_sync         (vblank_sync_c),
         .vsync_pulse         (vsync_pulse_c),
         .cfg_ack_tog_sync    (cfg_ack_sync_c),
+        .i2c_cfg_ack_tog_sync(i2c_cfg_ack_sync_c),
         .i2c_done_sync       (i2c_done_sync_c),
         .hpd_detected_sync   (hpd_sync_c),
         .i2c_nack_sync       (i2c_nack_sync_c),
@@ -449,12 +458,13 @@ module ingrid_hdmi_wrapper #(
         .snap_timing_h       (snap_timing_h_c),
         .snap_timing_v       (snap_timing_v_c),
         .snap_mode_cfg       (snap_mode_cfg_c),
+        .i2c_cfg_req_tog     (i2c_cfg_req_tog_c),
         .hdmi_mode_out       (hdmi_mode_c),
         .i2c_hsync_neg_out   (i2c_hsync_neg_c),
         .i2c_vsync_neg_out   (i2c_vsync_neg_c),
         .i2c_aspect_16_9_out (i2c_aspect_16_9_c),
         .i2c_avi_vic_out     (i2c_avi_vic_c),
-        .i2c_reinit_tog      (i2c_reinit_tog_c),
+        .i2c_do_reinit_out   (i2c_do_reinit_c),
         .irq_hdmi            (irq)
     );
 
@@ -695,58 +705,54 @@ module ingrid_hdmi_wrapper #(
     // ------------------------------------------------------------------
     // 4. Autonomous ADV7513 I2C init FSM (`i2c_clk` = 50 MHz always-on)
     // ------------------------------------------------------------------
+    // 2-phase toggle/ack CDC captures all 5 mode fields (11 bits) plus
+    // optional `do_reinit` atomically from `u_hdmi_ctrl|i2c_snap_*_r` on
+    // every mode/HDMI-mode write or `COMMIT.I2C_REINIT`.
     (* altera_attribute = {"-name ADV_NETLIST_OPT_ALLOWED NEVER_ALLOW; -name SYNCHRONIZER_IDENTIFICATION FORCED; -name DONT_MERGE_REGISTER ON; -name PRESERVE_REGISTER ON"} *)
-    logic hdmi_mode_meta_i, hdmi_mode_sync_i;
-    (* altera_attribute = {"-name ADV_NETLIST_OPT_ALLOWED NEVER_ALLOW; -name SYNCHRONIZER_IDENTIFICATION FORCED; -name DONT_MERGE_REGISTER ON; -name PRESERVE_REGISTER ON"} *)
-    logic hsync_neg_meta_i, hsync_neg_sync_i;
-    (* altera_attribute = {"-name ADV_NETLIST_OPT_ALLOWED NEVER_ALLOW; -name SYNCHRONIZER_IDENTIFICATION FORCED; -name DONT_MERGE_REGISTER ON; -name PRESERVE_REGISTER ON"} *)
-    logic vsync_neg_meta_i, vsync_neg_sync_i;
-    (* altera_attribute = {"-name ADV_NETLIST_OPT_ALLOWED NEVER_ALLOW; -name SYNCHRONIZER_IDENTIFICATION FORCED; -name DONT_MERGE_REGISTER ON; -name PRESERVE_REGISTER ON"} *)
-    logic aspect_16_9_meta_i, aspect_16_9_sync_i;
-    (* altera_attribute = {"-name ADV_NETLIST_OPT_ALLOWED NEVER_ALLOW; -name SYNCHRONIZER_IDENTIFICATION FORCED; -name DONT_MERGE_REGISTER ON; -name PRESERVE_REGISTER ON"} *)
-    logic reinit_tog_meta_i, reinit_tog_sync_i, reinit_tog_prev_i;
+    logic i2c_cfg_req_meta_i, i2c_cfg_req_sync_i;
     (* altera_attribute = {"-name ADV_NETLIST_OPT_ALLOWED NEVER_ALLOW; -name SYNCHRONIZER_IDENTIFICATION FORCED; -name DONT_MERGE_REGISTER ON; -name PRESERVE_REGISTER ON"} *)
     logic tx_int_meta_i, tx_int_sync_i;
     (* altera_attribute = {"-name ADV_NETLIST_OPT_ALLOWED NEVER_ALLOW; -name SYNCHRONIZER_IDENTIFICATION FORCED; -name DONT_MERGE_REGISTER ON; -name PRESERVE_REGISTER ON"} *)
     logic sda_in_meta_i, sda_in_sync_i;
-    logic [6:0] avi_vic_capture_i;
+    logic       i2c_hdmi_mode_cap_i;
+    logic       i2c_hsync_neg_cap_i;
+    logic       i2c_vsync_neg_cap_i;
+    logic       i2c_aspect_16_9_cap_i;
+    logic [6:0] i2c_avi_vic_cap_i;
+    logic       i2c_reinit_tog_i;
 
     always_ff @(posedge i2c_clk) begin
         if (i2c_reset) begin
-            hdmi_mode_meta_i   <= 1'b0;
-            hdmi_mode_sync_i   <= 1'b0;
-            hsync_neg_meta_i   <= 1'b0;
-            hsync_neg_sync_i   <= 1'b0;
-            vsync_neg_meta_i   <= 1'b0;
-            vsync_neg_sync_i   <= 1'b0;
-            aspect_16_9_meta_i <= 1'b1;
-            aspect_16_9_sync_i <= 1'b1;
-            reinit_tog_meta_i  <= 1'b0;
-            reinit_tog_sync_i  <= 1'b0;
-            reinit_tog_prev_i  <= 1'b0;
-            tx_int_meta_i      <= 1'b1;
-            tx_int_sync_i      <= 1'b1;
-            sda_in_meta_i      <= 1'b1;
-            sda_in_sync_i      <= 1'b1;
-            avi_vic_capture_i  <= 7'd4; // Default CEA-861 VIC 4 (720p60)
+            i2c_cfg_req_meta_i    <= 1'b0;
+            i2c_cfg_req_sync_i    <= 1'b0;
+            i2c_cfg_ack_tog_i     <= 1'b0;
+            tx_int_meta_i         <= 1'b1;
+            tx_int_sync_i         <= 1'b1;
+            sda_in_meta_i         <= 1'b1;
+            sda_in_sync_i         <= 1'b1;
+            i2c_hdmi_mode_cap_i   <= 1'b0;
+            i2c_hsync_neg_cap_i   <= 1'b0;
+            i2c_vsync_neg_cap_i   <= 1'b0;
+            i2c_aspect_16_9_cap_i <= 1'b1;
+            i2c_avi_vic_cap_i     <= 7'd4; // Default CEA-861 VIC 4 (720p60)
+            i2c_reinit_tog_i      <= 1'b0;
         end else begin
-            hdmi_mode_meta_i   <= hdmi_mode_c;
-            hdmi_mode_sync_i   <= hdmi_mode_meta_i;
-            hsync_neg_meta_i   <= i2c_hsync_neg_c;
-            hsync_neg_sync_i   <= hsync_neg_meta_i;
-            vsync_neg_meta_i   <= i2c_vsync_neg_c;
-            vsync_neg_sync_i   <= vsync_neg_meta_i;
-            aspect_16_9_meta_i <= i2c_aspect_16_9_c;
-            aspect_16_9_sync_i <= aspect_16_9_meta_i;
-            reinit_tog_meta_i  <= i2c_reinit_tog_c;
-            reinit_tog_sync_i  <= reinit_tog_meta_i;
-            reinit_tog_prev_i  <= reinit_tog_sync_i;
+            i2c_cfg_req_meta_i <= i2c_cfg_req_tog_c;
+            i2c_cfg_req_sync_i <= i2c_cfg_req_meta_i;
             tx_int_meta_i      <= hdmi_tx_int;
             tx_int_sync_i      <= tx_int_meta_i;
             sda_in_meta_i      <= hdmi_i2c_sda_in;
             sda_in_sync_i      <= sda_in_meta_i;
-            if (reinit_tog_sync_i != reinit_tog_prev_i) begin
-                avi_vic_capture_i <= i2c_avi_vic_c;
+            if (i2c_cfg_req_sync_i != i2c_cfg_ack_tog_i) begin
+                i2c_hdmi_mode_cap_i   <= hdmi_mode_c;
+                i2c_hsync_neg_cap_i   <= i2c_hsync_neg_c;
+                i2c_vsync_neg_cap_i   <= i2c_vsync_neg_c;
+                i2c_aspect_16_9_cap_i <= i2c_aspect_16_9_c;
+                i2c_avi_vic_cap_i     <= i2c_avi_vic_c;
+                if (i2c_do_reinit_c) begin
+                    i2c_reinit_tog_i <= ~i2c_reinit_tog_i;
+                end
+                i2c_cfg_ack_tog_i <= i2c_cfg_req_sync_i;
             end
         end
     end
@@ -757,12 +763,12 @@ module ingrid_hdmi_wrapper #(
         .quarter_cycles   (I2C_QUARTER_CYCLES),
         .boot_wait_cycles (I2C_BOOT_WAIT_CYCLES),
         .poll_wait_cycles (I2C_POLL_WAIT_CYCLES),
-        .hdmi_mode        (hdmi_mode_sync_i),
-        .hsync_neg        (hsync_neg_sync_i),
-        .vsync_neg        (vsync_neg_sync_i),
-        .aspect_16_9      (aspect_16_9_sync_i),
-        .avi_vic          (avi_vic_capture_i),
-        .reinit_req_tog   (reinit_tog_prev_i),
+        .hdmi_mode        (i2c_hdmi_mode_cap_i),
+        .hsync_neg        (i2c_hsync_neg_cap_i),
+        .vsync_neg        (i2c_vsync_neg_cap_i),
+        .aspect_16_9      (i2c_aspect_16_9_cap_i),
+        .avi_vic          (i2c_avi_vic_cap_i),
+        .reinit_req_tog   (i2c_reinit_tog_i),
         .hdmi_tx_int_n    (tx_int_sync_i),
         .sda_in           (sda_in_sync_i),
         .scl_drive_low    (hdmi_i2c_scl_oe),

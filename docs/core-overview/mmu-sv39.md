@@ -222,7 +222,7 @@ Each 64-bit Sv39 PTE is decoded by `decode_pte` (`RSW = pte[9:8]` ignored):
 |---|---|---|---:|---|
 | **Translation Req** | `req_ready` | `bool` | 1 | `!rst && is_idle && !sfence_valid`. Drops to `0` whenever `sfence_valid` is asserted in `Idle`. |
 | **Response** | `rsp_valid` | `bool` | 1 | `!rst && is_respond`. Held high until `rsp_valid && rsp_ready && !rst`. |
-| **Response** | `rsp_paddr` | `uint<32>` | 32 | Registered `rsp_paddr_r` (valid when `rsp_fault == None`, `0` on fault); held stable across `rsp_ready == 0`. |
+| **Response** | `rsp_paddr` | `uint<32>` | 32 | Registered `rsp_paddr_r` (valid when `rsp_fault == None`; unspecified on fault); held stable across `rsp_ready == 0`. |
 | **Response** | `rsp_fault` | `MmuFault` | enum (`2b` in DUT) | Registered `rsp_fault_r` (`None`, `PageFault`, or `AccessFault`); held stable across `rsp_ready == 0`. |
 | **Response** | `rsp_eff_is_m_mode` | `bool` | 1 | Registered `rsp_eff_is_m_r` (`eff_priv == 3` for the accepted request); held stable across `rsp_ready == 0`. |
 | **SFENCE.VMA** | `sfence_ready` | `bool` | 1 | `!rst && is_idle`. Strictly takes priority over `req_valid` when both assert in `Idle`. |
@@ -473,10 +473,13 @@ Quartus 4-corner 80 MHz STA, and live DE10-Nano hardware
      V STA (`81.87 / 82.22 MHz` top-level, `85.3 / 88.0 MHz` MMU in
      [Experiment 40](../history/experiments/40-80mhz-fmax-pll-and-live-board-bench.md)),
      and live DE10-Nano silicon bring-up running OpenSBI v1.6 → Sv39 Zig kernel
-     at 50 MHz ([Bring-Up Log 37](../history/bringup-log/37-sv39-plic-opensbi-board-bringup.md))
-     and 80 MHz ([Experiment 40](../history/experiments/40-80mhz-fmax-pll-and-live-board-bench.md))
-     and Buildroot Linux 6.12 LTS to interactive BusyBox `/bin/sh`
-     ([Bring-Up Log 38](../history/bringup-log/38-buildroot-linux-rv64-board-bringup.md)).
+     and Buildroot Linux 6.12 LTS to interactive BusyBox `/bin/sh` at 50 MHz
+     ([Bring-Up Log 37](../history/bringup-log/37-sv39-plic-opensbi-board-bringup.md),
+     [Bring-Up Log 38](../history/bringup-log/38-buildroot-linux-rv64-board-bringup.md)),
+     plus live 80 MHz DE10-Nano silicon CoreMark and custom S/M-mode benchmarks
+     ([Experiment 40](../history/experiments/40-80mhz-fmax-pll-and-live-board-bench.md);
+     fresh 80 MHz OpenSBI/Linux board re-bring-up remains an explicit operator
+     step).
 
 ---
 
