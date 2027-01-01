@@ -241,3 +241,57 @@ class TestLinuxRv64Audit:
         assert ok, f"Linux RV64 audit failed:\n{report}"
         assert issues == []
         assert "fp_vec=0" in report
+
+
+class TestHpsBramConsole:
+    def test_bram_console_ring_abi_and_wraparound(self) -> None:
+        mod = _load_module(
+            "platform/linux-rv64/hps_bram_console.py", "ingrid_hps_bram_console"
+        )
+        driver_src = (
+            REPO_ROOT / "platform" / "opensbi" / "drivers" / "fdt_serial_ingrid.c"
+        ).read_text(encoding="utf-8")
+
+        # Verify shared-BRAM ABI constants stay aligned with OpenSBI driver.
+        assert f"0x{mod.CON_MAGIC:08X}U" in driver_src
+        assert f"INGRID_BRAM_CON_TX_SIZE\t\t{mod.TX_SIZE}U" in driver_src
+        assert f"INGRID_BRAM_CON_RX_SLOTS\t{mod.RX_SLOTS}U" in driver_src
+        assert mod.CON_BASE == 0x4400
+        assert mod.RX_BUF_OFF + mod.RX_SLOTS * 4 <= 0x4800
+
+        # Exercise 32-bit aligned BramWindow helpers against an in-memory buffer.
+        buf = bytearray(mod.BRAM_SIZE)
+
+        class _MemBram(mod.BramWindow):
+            def __init__(self) -> None:
+                self._buf = buf
+
+            def read32(self, off: int) -> int:
+                assert (off & 3) == 0
+                return struct.unpack_from("<I", self._buf, off)[0]
+
+            def write32(self, off: int, val: int) -> None:
+                assert (off & 3) == 0
+                struct.pack_into("<I", self._buf, off, val & 0xFFFFFFFF)
+
+        bram = _MemBram()
+        tx_tail, rx_head = mod.init_console_ring(
+            bram, mod.FLAG_ATTACHED | mod.FLAG_NO_UART_WAIT, reset_ptrs=True
+        )
+        assert (tx_tail, rx_head) == (0, 0)
+        assert bram.read32(mod.HDR_MAGIC) == mod.CON_MAGIC
+        assert bram.read32(mod.HDR_VERSION) == mod.CON_VERSION
+        assert bram.read32(mod.HDR_FLAGS) == (mod.FLAG_ATTACHED | mod.FLAG_NO_UART_WAIT)
+
+        # Write payload across the 512-byte ring wrap boundary at an unaligned start.
+        payload = b"OpenSBI-80MHz-wrap-check!"
+        start = mod.TX_SIZE - 7
+        for i, byte_val in enumerate(payload):
+            buf[mod.TX_BUF_OFF + ((start + i) & mod.TX_MASK)] = byte_val
+        assert bram.read_tx_bytes(start, len(payload)) == payload
+
+        # Write RX bytes across slot wrap boundary and confirm 32-bit slot encoding.
+        for slot_idx, byte_val in enumerate(b"ls\r", start=mod.RX_SLOTS - 1):
+            bram.write_rx_byte(slot_idx, byte_val)
+            word = bram.read32(mod.RX_BUF_OFF + ((slot_idx & mod.RX_MASK) * 4))
+            assert word == byte_val

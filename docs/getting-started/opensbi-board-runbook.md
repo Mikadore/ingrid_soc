@@ -90,7 +90,7 @@ sudo install -m 0644 DE10_NANO_SoC_GHRD.rbf /boot/soc_system.rbf && sync && sudo
 ./ingrid-hps core release
 ```
 
-## 3. Attach Pi Zero Fabric UART Console
+## 3. Attach Fabric UART Console (or HPS Shared-BRAM Console)
 
 Open the fabric UART (`115200 8N1`, Arduino D0 TX `PIN_AG13` / D2 RX
 `PIN_AG10`) on the connected Raspberry Pi Zero (or USB-UART adapter) before
@@ -100,6 +100,13 @@ launching OpenSBI:
 # Example on Pi Zero UART console
 picocom -b 115200 /dev/serial0
 ```
+
+Alternatively, when no external UART host is attached, `fdt_serial_ingrid.c`
+also mirrors OpenSBI console TX/RX through a 1 KiB uncached shared-BRAM ring
+window (`0x4400..0x473F`, HPS `ghrd-bram` UIO offset `0x4400`). Copy
+`platform/linux-rv64/hps_bram_console.py` to the DE10-Nano and run it over
+`ssh -t de10nano` (`--boot` triggers `ingrid-hps core reboot --mode opensbi`
+automatically; press `Ctrl-]` to detach).
 
 ## 4. Launch Triple-Stage OpenSBI Boot from the HPS
 

@@ -76,6 +76,10 @@ All Buildroot external-tree files live under `platform/linux-rv64/` (never under
   available, and supports fast incremental kernel/overlay rebuilds).
 - `platform/linux-rv64/audit_linux_rv64.py` — static ABI, ISA, `Image` header,
   DDR3 budget, and DTB gate producing `build/linux-rv64/linux-rv64.audit.txt`.
+- `platform/linux-rv64/hps_bram_console.py` — HPS-only interactive TTY bridge
+  over OpenSBI's shared-BRAM console ring (`0x4400..0x473F` via `ghrd-bram`
+  UIO), allowing OpenSBI + Linux `hvc0` console access over `ssh -t de10nano`
+  without an external UART adapter or Pi Zero.
 
 ---
 
@@ -135,13 +139,28 @@ staged under `/root/opensbi-mvp/` per
    ssh de10nano 'mkdir -p /root/linux-rv64'
    scp build/linux-rv64/Image build/linux-rv64/ingrid-linux.dtb de10nano:/root/linux-rv64/
    ```
-2. **Attach to the Pi Zero 2 W fabric UART (`115200 8N1`):**
-   ```sh
-   ssh pi-zero 'picocom -b 115200 /dev/serial0'
-   ```
-   *(When automating scripted commands over `/dev/serial0`, pace TX bytes at
-   ~20–25 ms/byte so polled `hvc0` never overruns `ingrid_uart`'s 16-byte RX FIFO.)*
-3. **Stage and launch Linux via OpenSBI v1.6 warm reboot from the DE10-Nano HPS:**
+2. **Attach to the console — either the Pi Zero 2 W fabric UART (`115200 8N1`)
+   or the HPS-only shared-BRAM console:**
+   - **Fabric UART (Pi Zero 2 W):**
+     ```sh
+     ssh pi-zero 'picocom -b 115200 /dev/serial0'
+     ```
+     *(When automating scripted commands over `/dev/serial0`, pace TX bytes at
+     ~20–25 ms/byte so polled `hvc0` never overruns `ingrid_uart`'s 16-byte RX FIFO.)*
+   - **HPS-only shared-BRAM console (no external UART adapter needed):**
+     Copy `platform/linux-rv64/hps_bram_console.py` to `/root/linux-rv64/` on
+     `de10nano` and boot directly into an interactive TTY (`Ctrl-]` to detach;
+     omit `--boot` to re-attach to an already-booted Linux shell):
+     ```sh
+     scp platform/linux-rv64/hps_bram_console.py de10nano:/root/linux-rv64/
+     ssh -t de10nano 'python3 /root/linux-rv64/hps_bram_console.py --boot'
+     ```
+     *(Requires `fw_jump.bin` built with the shared-BRAM console support in
+     `platform/opensbi/drivers/fdt_serial_ingrid.c`, which mirrors SBI console
+     TX/RX through uncached shared BRAM `0x4400..0x473F` while keeping
+     `ingrid_uart` active.)*
+3. **Stage and launch Linux via OpenSBI v1.6 warm reboot from the DE10-Nano HPS
+   (when using the external fabric UART instead of `hps_bram_console.py --boot`):**
    ```sh
    ssh de10nano '/root/opensbi-mvp/ingrid-hps core reboot \
      --mode opensbi \
