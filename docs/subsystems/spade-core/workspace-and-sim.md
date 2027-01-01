@@ -160,7 +160,7 @@ conduit described above, `irq_m_external` / `irq_s_external` conduits from
   reaching either bus (`ERR_UNMAPPED`, reads return `0`, writes ignored).
 
 The shell, `ingrid_cache_l1_v0`, UART, CLINT, and `ingrid_cache_ctrl.s0` run on
-`core_pll.outclk0` (50 MHz default from `PlatformMapConfig.core_clock_hz` in
+`core_pll.outclk0` (80 MHz default from `PlatformMapConfig.core_clock_hz` in
 `build.py`), while the mailbox, shared BRAM, and `ingrid_cache_ctrl.s1` run on
 50 MHz `clk_0`; Platform Designer generates handshake Avalon clock crossings
 for the core's command and response paths to BRAM and mailbox, and a single

@@ -219,7 +219,7 @@ stateDiagram-v2
 
 | Group | Signal | Dir | Width | Contract |
 |---|---|---|---:|---|
-| Clock / Reset | `clk` | In | 1 | `core_pll.outclk0` (50 MHz default via `build.py`). |
+| Clock / Reset | `clk` | In | 1 | `core_pll.outclk0` (80 MHz default via `build.py`). |
 | Clock / Reset | `rst` | In | 1 | Synchronous active-high **hard** reset only (`core_reset_controller.reset_out`). **Never** pulsed during warm core restart so in-flight DDR transactions cannot violate Avalon-MM stability. |
 | Core Slave (`AvalonSlaveMM<64, 26>`) | `core_address` | In | 26 | Byte offset inside 64 MiB DDR (`0x000_0000..0x3FF_FFFF`). `[25:14]` = tag; `[13:5]` = set index; `[4:3]` = little-endian 64-bit lane (`0..3`); `[2:0]` ignored. |
 | Core Slave | `core_read`, `core_write` | In | 1 | Single-beat read/write command (`waitrequestAllowance = 0`). Simultaneous `core_read && core_write` is illegal: rejected locally, no DDR op issued, pulses `err_protocol`. |

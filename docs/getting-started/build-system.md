@@ -223,7 +223,7 @@ host-specific values enter through env vars or `ingrid.local.toml`.
   `ingrid_clint_map_pkg.sv`, `ingrid_cache_ctrl_map_pkg.sv`), C, GNU `ld`,
   Rust, Zig, and JSON views under `build/generated/`.
 - **Single-source core clock reconfiguration:** Changing `core_clock_hz` in
-  `build.py` (default `50_000_000` Hz) automatically updates CLINT's
+  `build.py` (default `80_000_000` Hz) automatically updates CLINT's
   `clint_tick_hz`, derives and range-checks `ingrid_uart`'s 16× oversampling
   `INGRID_UART_BAUD_DIVISOR` (failing fast if integer baud error exceeds 3%),
   patches `core_pll.gui_output_clock_frequency0` in the staged

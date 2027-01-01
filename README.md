@@ -16,9 +16,9 @@ Each milestone below states the exact level verified. Passing lint, simulation, 
 |---|---|---|---|
 | **Buildroot + Linux 6.12.91 LTS boot** | Live DE10-Nano silicon (`c44bfc2`, 50 MHz, ASM `0x03DE433E`) | Boots OpenSBI v1.6 -> Linux 6.12.91 LTS (`2.59 MiB` `Image`) -> interactive BusyBox `/bin/sh` over `hvc0` in `20.1 s`; live Sv39 (`60,500 KiB / 65,536 KiB` available, `57 MiB` free RAM); `2,587` `riscv-timer` IRQs; `0` cache/DDR errors | [Bring-Up Log 38](docs/history/bringup-log/38-buildroot-linux-rv64-board-bringup.md) |
 | **OpenSBI v1.6, Sv39 MMU, SiFive PLIC & Zig S-mode kernel** | Live DE10-Nano silicon (`c44bfc2`, 50 MHz) + 4-corner Quartus STA | Zero-JTAG U-Boot RBF load (`boot.scr`); live hardware Sv39 (`satp = 0x8000000000080040`); direct S-mode PLIC Context 1 `SEIP` (UART RX + Mailbox IPC v2); GIC SPI `43` UIO interrupts; DDR3 canary persisted across 8 warm-reboot epochs | [Bring-Up Log 37](docs/history/bringup-log/37-sv39-plic-opensbi-board-bringup.md) |
-| **16 KiB Unified L1 Cache (`ingrid_cache_l1_v0`) & CoreMark** | Live DE10-Nano silicon (`5d2c689`, `49.997 MHz` calibrated clock) | EEMBC CoreMark v1.02 (`>= 10 s`, 6/6 validated, 0-cycle spread): **16.27 CoreMark** (`0.325 CM/MHz`, `8.78 CPI`) in M-mode and **16.11 CoreMark** (`0.322 CM/MHz`, `8.86 CPI`) in S-mode (**2.37x** vs. uncached DDR3); L1-resident DDR3 reads at `16.85 MiB/s`; `+17` M10Ks (`0` MLABs) | [Experiment 34](docs/history/experiments/34-l1-cache-v0-board-results.md) |
-| **Cyclone V Sv39 Core Fmax & Area Optimization** | Post-fit 4-corner Quartus STA (`c71dd72`) + Verilator cocotb + `hps-sim` E2E *(board bring-up pending)* | Slow 1100 mV `100 C`: **`60.76 MHz`** (`+3.542 ns` @ 50 MHz); Slow `-40 C`: **`62.13 MHz`** (`+3.904 ns`); `TNS = 0.000 ns` across all 4 corners; **`12,343 / 41,910` ALMs (`29%`)**, `11,702` registers, `58 / 553` M10Ks (`10%`), `9 / 112` DSPs (`8%`); `0.00%` CPI regression | [Experiment 39](docs/history/experiments/39-sv39-fmax-optimization.md) |
-| **720p60 HDMI Text Console Shell (`ingrid_hdmi`)** | Verilator cocotb + `hps-sim` E2E *(live monitor bring-up pending)* | CEA-861 `1280x720@60` timing, autonomous ADV7513 I2C FSM, dual-clock 32 KiB Cell RAM (`160x45` cells), PLIC Source 3 VSYNC IRQ, pipelined `8x8->8x16` ASCII font renderer in Spade | [HDMI Framebuffer Shell](docs/features/hdmi-text-console.md) |
+| **80 MHz Core Fmax, Variable HDMI & Live CoreMark** | Live DE10-Nano silicon (`1ddc25e`, `79.990 MHz` calibrated clock, ASM `0x04B0F110`) + 4-corner Quartus STA + full Verilator/`hps-sim` E2E | Slow `100 C` / `-40 C`: **`81.87 / 82.22 MHz`** (`+0.285 / +0.338 ns` @ 80 MHz, `TNS = 0.000 ns` all 4 corners, core `-10.5%` ALMs); live CoreMark v1.02 (`>= 10 s`, 6/6 validated): **25.95 CoreMark** (`0.324 CM/MHz`, `8.80 CPI`) M-mode and **25.70 CoreMark** (`0.321 CM/MHz`, `8.89 CPI`) S-mode (**1.60x** vs. 50 MHz L1, **3.79x** vs. uncached); peak DDR3 copy `35.98 MiB/s` | [Experiment 40](docs/history/experiments/40-80mhz-fmax-pll-and-live-board-bench.md) |
+| **16 KiB Unified L1 Cache (`ingrid_cache_l1_v0`) & 50 MHz Baseline** | Live DE10-Nano silicon (`5d2c689`, `49.997 MHz` calibrated clock) | EEMBC CoreMark v1.02 (`>= 10 s`, 6/6 validated, 0-cycle spread): **16.27 CoreMark** (`0.325 CM/MHz`, `8.78 CPI`) in M-mode and **16.11 CoreMark** (`0.322 CM/MHz`, `8.86 CPI`) in S-mode (**2.37x** vs. uncached DDR3); L1-resident DDR3 reads at `16.85 MiB/s`; `+17` M10Ks (`0` MLABs) | [Experiment 34](docs/history/experiments/34-l1-cache-v0-board-results.md) |
+| **Variable-Mode HDMI Shell & Loadable M10K Font RAM (`ingrid_hdmi`)** | 4-corner Quartus STA (`1ddc25e`) + Verilator cocotb + `hps-sim` E2E *(live monitor bring-up pending)* | Programmable timing + 5 presets (`480p60`/`SVGA`/`XGA`/`720p60`/`1080p60`), Fractional-N `hdmi_pll` + `altera_pll_reconfig` (`92.33 / 90.68 MHz` STA), mode-aware ADV7513 I2C FSM, dual-clock 32 KiB Cell RAM + 4 KiB MIF-initialized loadable 8x16 Font RAM (`CAPS = 0x7D0001`), PLIC Source 3 VSYNC IRQ | [Variable-Mode HDMI Shell](docs/features/hdmi-text-console.md) |
 | **HPS <-> Fabric E2E & RTL Regression Suites** | Verilator (`5.054`) + Questa-Altera Starter (`2025.2`, license-gated) + `pytest` + `cargo test` | Cocotb unit/core/peripheral/QSys-interconnect suites; standalone C++20 Verilator simulator driven by the unmodified Rust `ingrid-hps` library and CLI over a Unix socket (`verilator_e2e`, `verilator_cli_e2e`) | [Build System](docs/getting-started/build-system.md) |
 
 <details>
@@ -90,13 +90,13 @@ flowchart TB
         MBOX --> GIC
     end
 
-    subgraph CLKCORE["Core Domain (core_pll, 50 MHz default)"]
+    subgraph CLKCORE["Core Domain (core_pll, 80 MHz default)"]
         CORE["ingrid_spade_core + ingrid_cache_l1_v0 (16 KiB WT)"]
         UART["ingrid_uart (0x20100)"]
         CLINT["ingrid_clint (0x20200)"]
         CCTRL["ingrid_cache_ctrl (0x20300 / HPS 0x9000)"]
         PLIC["ingrid_plic (0x0C00_0000, 4 src, M/S ctx)"]
-        HDMI["ingrid_hdmi (0x20400 CSR + 0x28000 Cell RAM)"]
+        HDMI["ingrid_hdmi (0x20400 CSR + 0x20600 PLL Reconf + 0x24000 Font + 0x28000 Cell)"]
 
         CORE --> BRAM
         CORE --> MBOX
@@ -115,7 +115,7 @@ flowchart TB
         CLINT -->|"MSIP / MTIP"| CORE
     end
 
-    subgraph CLKPIX["Pixel Domain (hdmi_pll, 74.25 MHz)"]
+    subgraph CLKPIX["Pixel Domain (Fractional-N hdmi_pll, 74.25 MHz boot / dynamic reconfig)"]
         PIX["ingrid_hdmi_timing + ingrid_hdmi_pixel_gen -> ADV7513"]
         HDMI --> PIX
         I2C --> PIX
@@ -131,7 +131,7 @@ flowchart TB
 | **ISA & Privilege** | `RV64IMACSU` + `Zicsr`, `Zicntr`, `Zihpm` (0-mapped), `Zifencei`, `Zba`, `Zbb`, `Zbs`, `Zcb`, `Zicbom`, `Zicbop`, `Zicboz`, `Zicond`, `Zihintntl`, `Zihintpause`, `Zimop`, `Zcmop`; M/S/U modes, `medeleg`/`mideleg`, genuine `WFI` |
 | **MMU & Protection** | Integrated Bare / Sv39 MMU (`src/mmu.spade`, `Svade`, 16-entry FF TLB, `SFENCE.VMA`, `ASIDLEN = 0`) and 8-entry PMP (`pmp_access_allowed_pa32`) |
 | **Memory Hierarchy** | 32 KiB dual-port M10K BRAM (`0x0000_0000..0x0000_7FFF`, uncached, shared with HPS); 16 KiB direct-mapped write-through unified L1 (`src/cache_l1_v0.spade`, `512 x 32 B`) over 64 MiB DDR3 carveout (`0x8000_0000..0x83FF_FFFF` <-> HPS `0x3000_0000..0x33FF_FFFF`, 256-bit `f2h_sdram0` with Cyclone V bank-ordering tracking) |
-| **Peripherals** | SiFive-compatible PLIC (`0x0C00_0000`, 4 sources, M/S contexts), CLINT (`0x20200`, `msip`/`mtime`/`mtimecmp`), non-16550 Fabric UART (`0x20100`, 115200 8N1 on DE10-Nano Arduino D0/D2), shadow-latching HPS Mailbox (`0x20000`), Bring-Up/Warm-Restart controller (`0x7000` HPS), dual-clock Cache Control (`0x20300` / `0x9000` HPS), 720p60 HDMI framebuffer shell (`0x20400` / `0x28000`) |
+| **Peripherals** | SiFive-compatible PLIC (`0x0C00_0000`, 4 sources, M/S contexts), CLINT (`0x20200`, `msip`/`mtime`/`mtimecmp`), non-16550 Fabric UART (`0x20100`, 115200 8N1 on DE10-Nano Arduino D0/D2), shadow-latching HPS Mailbox (`0x20000`), Bring-Up/Warm-Restart controller (`0x7000` HPS), dual-clock Cache Control (`0x20300` / `0x9000` HPS), variable-mode HDMI framebuffer shell (`0x20400` CSRs / `0x20600` `altera_pll_reconfig` / `0x24000` 4 KiB M10K Font RAM / `0x28000` 32 KiB Cell RAM) |
 | **Firmware & OS Stack** | Quartus-initialized Zig bootloader in BRAM (`sw/bootloader/`), freestanding Zig S-mode kernel (`kernel/`), OpenSBI v1.6 (`platform/generic` + Ingrid FDT drivers), Buildroot `2026.02.3` LTS + Linux `6.12.91` LTS (`platform/linux-rv64/`), Rust `ingrid-hps` UIO HAL/CLI (`hps/`) |
 | **Build & Map Single Source** | Declarative platform/register map in `build.py` (`PlatformMapConfig`) -> `pybuild/mapgen.py` generates synchronized SystemVerilog packages, C headers, linker scripts, Rust/Zig constants, DTB, and Markdown tables into a Ninja graph |
 
@@ -212,9 +212,9 @@ First-boot credentials are read from git-ignored `ingrid.local.toml` (no default
 
 ## Current Limitations & Roadmap
 
-- **Multi-cycle microarchitecture:** The current core is a single-issue, non-pipelined multi-cycle FSM (`7.00 CPI` on aligned ALU/branch loops; `8.78–8.86 CPI` on CoreMark). Pipelining and a write-back / set-associative L1 cache (`v1`) are future architecture work.
+- **Multi-cycle microarchitecture:** The current core is a single-issue, non-pipelined multi-cycle FSM (`7.00 CPI` on aligned ALU/branch loops; `8.80–8.89 CPI` on CoreMark at 80 MHz with the 2-stage multiplier). Pipelining and a write-back / set-associative L1 cache (`v1`) are future architecture work.
 - **Single-hart atomics & memory model:** `RV64A` (`Zaamo` + `Zalrsc`) is implemented for a single hart; multi-hart coherence is out of scope.
-- **HDMI bring-up in progress:** `ingrid_hdmi` and its pipelined `8x8->8x16` ASCII font renderer pass Verilator cocotb and `hps-sim` E2E tests; physical DE10-Nano monitor bring-up is pending.
+- **HDMI bring-up in progress:** `ingrid_hdmi` (4 KiB loadable M10K 8x16 font RAM, variable modes, and Fractional-N `hdmi_pll` reconfiguration) closes 4-corner Quartus STA at `92.33 / 90.68 MHz` (covering 480p60–720p60) and passes Verilator cocotb and `hps-sim` E2E tests; physical DE10-Nano monitor bring-up and 1080p60 (`148.5 MHz`) pixel-pipeline closure are pending.
 - **Zig S-mode kernel scope:** Live `frame_alloc`, hardware Sv39 identity mapping, PLIC `SEIP`, and Mailbox IPC v2 work on hardware; higher-half kernel mappings and Sv39-isolated U-mode user processes in the Zig kernel remain deferred (Linux 6.12 already exercises full S/U Sv39 paging).
 - **Compile-time iteration on Quartus Lite:** Because Quartus Prime Lite disables Design Partitions (`IGNORE_PARTITIONS ON`), every RTL edit triggers a flat compile of the full GHRD (`~13 min` wall time on this host: `~6 min` Fitter, `~5.7 min` Analysis & Synthesis, `~1 min` 4-corner STA). Pure Spade edits already skip the `~90 s` `qsys-generate` step, and bootloader edits use `quartus_cdb --update_mif` (`~20 s`).
 
@@ -227,4 +227,4 @@ All documentation under `docs/` is pure GitHub-Flavored Markdown and also builds
 - **Overview & Navigation:** [Documentation Index](docs/index.md) · [Core Overview](docs/core-overview/index.md) · [System Architecture](docs/architecture/system-overview.md) · [Memory & IRQ Map](docs/architecture/memory-and-irq-map.md) · [Memory Model & Coherence](docs/architecture/memory-model-and-coherence.md)
 - **Getting Started & Runbooks:** [Repo Layout](docs/getting-started/repo-layout.md) · [Toolchain Setup](docs/getting-started/toolchain-setup.md) · [Build System](docs/getting-started/build-system.md) · [OpenSBI Board Runbook](docs/getting-started/opensbi-board-runbook.md) · [Linux RV64 Bring-Up Guide](docs/getting-started/linux-rv64-bringup.md)
 - **Subsystems & Features:** [Spade Workspace & Sim](docs/subsystems/spade-core/workspace-and-sim.md) · [GHRD Baseline](docs/subsystems/platform-designer/ghrd-baseline.md) · [HPS Boot Handoff](docs/features/hps-boot-handoff.md) · [DDR3 & L1 Cache](docs/features/ddr3-and-l1-cache.md) · [PLIC](docs/features/plic.md) · [CLINT](docs/features/clint.md) · [Fabric UART](docs/features/fabric-uart.md) · [HDMI Framebuffer Shell](docs/features/hdmi-text-console.md) · [HPS Linux & SD Image](docs/subsystems/hps/linux-and-sd-image.md) · [Rust `ingrid-hps`](hps/README.md) · [Zig Firmware](docs/subsystems/firmware/zig-firmware.md) · [Zig Kernel](kernel/README.md)
-- **Immutable History & Evidence:** [Development Changelog](docs/history/changelog.md) · [Exp 34 — L1 Cache & CoreMark](docs/history/experiments/34-l1-cache-v0-board-results.md) · [Exp 39 — Cyclone V >60 MHz Fmax](docs/history/experiments/39-sv39-fmax-optimization.md) · [Bring-Up 37 — Sv39, PLIC & OpenSBI](docs/history/bringup-log/37-sv39-plic-opensbi-board-bringup.md) · [Bring-Up 38 — Linux 6.12 LTS Shell](docs/history/bringup-log/38-buildroot-linux-rv64-board-bringup.md)
+- **Immutable History & Evidence:** [Development Changelog](docs/history/changelog.md) · [Exp 34 — L1 Cache & CoreMark](docs/history/experiments/34-l1-cache-v0-board-results.md) · [Exp 39 — Cyclone V >60 MHz Fmax](docs/history/experiments/39-sv39-fmax-optimization.md) · [Exp 40 — 80 MHz Fmax, Variable HDMI & Live CoreMark](docs/history/experiments/40-80mhz-fmax-pll-and-live-board-bench.md) · [Bring-Up 37 — Sv39, PLIC & OpenSBI](docs/history/bringup-log/37-sv39-plic-opensbi-board-bringup.md) · [Bring-Up 38 — Linux 6.12 LTS Shell](docs/history/bringup-log/38-buildroot-linux-rv64-board-bringup.md)
