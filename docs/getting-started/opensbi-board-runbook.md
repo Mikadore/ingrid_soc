@@ -102,11 +102,13 @@ picocom -b 115200 /dev/serial0
 ```
 
 Alternatively, when no external UART host is attached, `fdt_serial_ingrid.c`
-also mirrors OpenSBI console TX/RX through a 1 KiB uncached shared-BRAM ring
-window (`0x4400..0x473F`, HPS `ghrd-bram` UIO offset `0x4400`). Copy
-`platform/linux-rv64/hps_bram_console.py` to the DE10-Nano and run it over
-`ssh -t de10nano` (`--boot` triggers `ingrid-hps core reboot --mode opensbi`
-automatically; press `Ctrl-]` to detach).
+also mirrors OpenSBI console TX/RX through an 832 B shared-BRAM ring
+(`0x4400..0x473F` inside the reserved 1 KiB window `0x4400..0x47FF`, HPS
+`ghrd-bram` UIO offset `0x4400`). Copy `platform/linux-rv64/hps_bram_console.py`
+to the DE10-Nano and run it over `ssh -t de10nano` (pass
+`--boot --dtb /root/opensbi-mvp/ingrid.dtb --payload /root/opensbi-mvp/kernel-opensbi.bin`
+for the Zig kernel, since `--boot` defaults to the Linux `Image`/`ingrid-linux.dtb`
+paths; press `Ctrl-]` to detach).
 
 ## 4. Launch Triple-Stage OpenSBI Boot from the HPS
 

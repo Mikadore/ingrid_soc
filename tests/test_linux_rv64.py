@@ -252,12 +252,17 @@ class TestHpsBramConsole:
             REPO_ROOT / "platform" / "opensbi" / "drivers" / "fdt_serial_ingrid.c"
         ).read_text(encoding="utf-8")
 
-        # Verify shared-BRAM ABI constants stay aligned with OpenSBI driver.
+        # Verify shared-BRAM ABI constants stay aligned with OpenSBI driver and PlatformMapConfig.
+        pm = load_project(REPO_ROOT).platform_map
         assert f"0x{mod.CON_MAGIC:08X}U" in driver_src
         assert f"INGRID_BRAM_CON_TX_SIZE\t\t{mod.TX_SIZE}U" in driver_src
         assert f"INGRID_BRAM_CON_RX_SLOTS\t{mod.RX_SLOTS}U" in driver_src
+        assert "INGRID_BRAM_CON_HDR_BOOT_EPOCH\t0x28UL" in driver_src
+        assert mod.HDR_BOOT_EPOCH == mod.CON_BASE + 0x28
         assert mod.CON_BASE == 0x4400
-        assert mod.RX_BUF_OFF + mod.RX_SLOTS * 4 <= 0x4800
+        assert mod.CON_BASE >= pm.result.end
+        assert mod.CON_BASE + 0x400 <= pm.m2s_events.base
+        assert mod.RX_BUF_OFF + mod.RX_SLOTS * 4 <= mod.CON_BASE + 0x400
 
         # Exercise 32-bit aligned BramWindow helpers against an in-memory buffer.
         buf = bytearray(mod.BRAM_SIZE)
@@ -275,13 +280,20 @@ class TestHpsBramConsole:
                 struct.pack_into("<I", self._buf, off, val & 0xFFFFFFFF)
 
         bram = _MemBram()
-        tx_tail, rx_head = mod.init_console_ring(
+        tx_tail, rx_head, boot_epoch = mod.init_console_ring(
             bram, mod.FLAG_ATTACHED | mod.FLAG_NO_UART_WAIT, reset_ptrs=True
         )
-        assert (tx_tail, rx_head) == (0, 0)
+        assert (tx_tail, rx_head, boot_epoch) == (0, 0, 0)
         assert bram.read32(mod.HDR_MAGIC) == mod.CON_MAGIC
         assert bram.read32(mod.HDR_VERSION) == mod.CON_VERSION
         assert bram.read32(mod.HDR_FLAGS) == (mod.FLAG_ATTACHED | mod.FLAG_NO_UART_WAIT)
+
+        # Simulate OpenSBI incrementing BOOT_EPOCH on reboot and re-attaching.
+        bram.write32(mod.HDR_BOOT_EPOCH, 3)
+        bram.write32(mod.HDR_TX_TAIL, 12)
+        bram.write32(mod.HDR_RX_HEAD, 5)
+        assert mod.init_console_ring(bram, mod.FLAG_ATTACHED, reset_ptrs=False) == (12, 5, 3)
+        assert mod.init_console_ring(bram, mod.FLAG_ATTACHED, reset_ptrs=True) == (0, 0, 3)
 
         # Write payload across the 512-byte ring wrap boundary at an unaligned start.
         payload = b"OpenSBI-80MHz-wrap-check!"
