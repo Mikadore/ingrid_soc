@@ -185,6 +185,10 @@ module ingrid_spade_core_wrapper (
     logic        core_soft_rst;
     logic        periph_soft_rst;
     logic        bus_gated;
+    // Dedicated duplicate of `bus_gated` driving only the low-bus Avalon
+    // address/read muxes so high fanout from `avm_writedata`/cache/control
+    // stays off the latency-0 peripheral read -> `saved_fetch` path at 80 MHz.
+    (* preserve, dont_merge *) logic bus_gated_addr_q;
     logic        outstanding_low_read;
     logic [2:0]  barrier_idx;
     logic [1:0]  flush_cnt;
@@ -399,9 +403,9 @@ module ingrid_spade_core_wrapper (
     // parallel with `is_low_valid`, keeping the 8-bit bank-mask reduction off
     // latency-0 peripheral read paths).
     wire barrier_read_en = (shim_state == C_BARRIER_ISSUE);
-    assign avm_address    = bus_gated ? barrier_addr(barrier_idx) : core_avm_address;
-    assign avm_read       = bus_gated ? barrier_read_en
-                                      : (!io_drain_block && is_low_valid && core_avm_read);
+    assign avm_address    = bus_gated_addr_q ? barrier_addr(barrier_idx) : core_avm_address;
+    assign avm_read       = bus_gated_addr_q ? barrier_read_en
+                                             : (!io_drain_block && is_low_valid && core_avm_read);
     assign avm_write      = bus_gated ? 1'b0
                                       : (!auto_drain_needed && is_low_valid && core_avm_write);
     assign avm_writedata  = bus_gated ? 64'b0 : core_avm_writedata;
@@ -499,6 +503,7 @@ module ingrid_spade_core_wrapper (
             core_soft_rst      <= 1'b1;
             periph_soft_rst    <= 1'b0;
             bus_gated          <= 1'b1;
+            bus_gated_addr_q   <= 1'b1;
             outstanding_low_read <= 1'b0;
             barrier_idx        <= 3'd0;
             flush_cnt          <= 2'd0;
@@ -550,6 +555,7 @@ module ingrid_spade_core_wrapper (
                     core_soft_rst        <= 1'b1;
                     periph_soft_rst      <= 1'b0;
                     bus_gated            <= 1'b1;
+                    bus_gated_addr_q     <= 1'b1;
                     outstanding_low_read <= 1'b0;
                     drain_ack_q          <= 1'b0;
                     reset_ack_q          <= 1'b0;
@@ -579,9 +585,10 @@ module ingrid_spade_core_wrapper (
                         cache_inval_req_q <= 1'b1;
                         shim_state       <= C_INVAL_CACHE;
                     end else if (release_sync) begin
-                        core_soft_rst <= 1'b0;
-                        bus_gated     <= 1'b0;
-                        shim_state    <= C_RUN;
+                        core_soft_rst    <= 1'b0;
+                        bus_gated        <= 1'b0;
+                        bus_gated_addr_q <= 1'b0;
+                        shim_state       <= C_RUN;
                     end
                 end
 
@@ -598,10 +605,12 @@ module ingrid_spade_core_wrapper (
                     if (restart_req_sync) begin
                         op_owner <= OWNER_RESTART;
                         if (any_cmd_stalled) begin
-                            bus_gated  <= 1'b0;
-                            shim_state <= C_QUIESCE_CMD;
+                            bus_gated        <= 1'b0;
+                            bus_gated_addr_q <= 1'b0;
+                            shim_state       <= C_QUIESCE_CMD;
                         end else begin
-                            bus_gated <= 1'b1;
+                            bus_gated        <= 1'b1;
+                            bus_gated_addr_q <= 1'b1;
                             if (next_outstanding_low_read) begin
                                 shim_state <= C_WAIT_CORE_RD;
                             end else begin
@@ -615,10 +624,12 @@ module ingrid_spade_core_wrapper (
                         maint_is_inval  <= !maint_drain_req;
                         drain_force_q   <= maint_drain_req && maint_drain_force;
                         if (any_cmd_stalled) begin
-                            bus_gated  <= 1'b0;
-                            shim_state <= C_QUIESCE_CMD;
+                            bus_gated        <= 1'b0;
+                            bus_gated_addr_q <= 1'b0;
+                            shim_state       <= C_QUIESCE_CMD;
                         end else begin
-                            bus_gated <= 1'b1;
+                            bus_gated        <= 1'b1;
+                            bus_gated_addr_q <= 1'b1;
                             if (next_outstanding_low_read) begin
                                 shim_state <= C_WAIT_CORE_RD;
                             end else if (maint_drain_req) begin
@@ -638,13 +649,15 @@ module ingrid_spade_core_wrapper (
                         op_owner           <= OWNER_CORE;
                         core_order_inval_q <= core_fence_i_req;
                         bus_gated          <= 1'b1;
+                        bus_gated_addr_q   <= 1'b1;
                         barrier_idx        <= 3'd0;
                         shim_state         <= C_BARRIER_ISSUE;
                     end else if (core_cbo_req) begin
                         // Zicbom (v1.0) cache-block management (core_cbo_op:
                         // 1=inval, 2=clean, 3=flush; address pre-validated RAM).
-                        op_owner       <= OWNER_CBO;
-                        bus_gated      <= 1'b1;
+                        op_owner         <= OWNER_CBO;
+                        bus_gated        <= 1'b1;
+                        bus_gated_addr_q <= 1'b1;
                         drain_force_q  <= 1'b0;
                         cbo_op_q       <= core_cbo_op;
                         cbo_is_ddr_q   <= amo_is_ddr;
@@ -673,11 +686,12 @@ module ingrid_spade_core_wrapper (
                     end else if (auto_drain_needed) begin
                         // Core attempted a write to HPS-visible BRAM or mailbox
                         // while DDR banks have unbarriered writes: drain first.
-                        op_owner         <= OWNER_AUTO;
-                        drain_force_q    <= 1'b0;
-                        bus_gated        <= 1'b1;
+                        op_owner          <= OWNER_AUTO;
+                        drain_force_q     <= 1'b0;
+                        bus_gated         <= 1'b1;
+                        bus_gated_addr_q  <= 1'b1;
                         cache_drain_req_q <= 1'b1;
-                        shim_state       <= C_DDR_DRAIN_CACHE;
+                        shim_state        <= C_DDR_DRAIN_CACHE;
                     end
                 end
 
@@ -688,7 +702,8 @@ module ingrid_spade_core_wrapper (
                         op_owner <= OWNER_RESTART;
                     end
                     if (!any_cmd_stalled) begin
-                        bus_gated <= 1'b1;
+                        bus_gated        <= 1'b1;
+                        bus_gated_addr_q <= 1'b1;
                         if (next_outstanding_low_read) begin
                             shim_state <= C_WAIT_CORE_RD;
                         end else if (restart_req_sync || (op_owner == OWNER_RESTART)) begin
@@ -806,9 +821,10 @@ module ingrid_spade_core_wrapper (
                                         barrier_idx <= 3'd0;
                                         shim_state  <= C_BARRIER_ISSUE;
                                     end else begin
-                                        op_owner   <= OWNER_NONE;
-                                        bus_gated  <= 1'b0;
-                                        shim_state <= C_RUN;
+                                        op_owner         <= OWNER_NONE;
+                                        bus_gated        <= 1'b0;
+                                        bus_gated_addr_q <= 1'b0;
+                                        shim_state       <= C_RUN;
                                     end
                                 end
                             endcase
@@ -857,9 +873,10 @@ module ingrid_spade_core_wrapper (
                                             barrier_idx <= 3'd0;
                                             shim_state  <= C_BARRIER_ISSUE;
                                         end else begin
-                                            op_owner   <= OWNER_NONE;
-                                            bus_gated  <= 1'b0;
-                                            shim_state <= C_RUN;
+                                            op_owner         <= OWNER_NONE;
+                                            bus_gated        <= 1'b0;
+                                            bus_gated_addr_q <= 1'b0;
+                                            shim_state       <= C_RUN;
                                         end
                                     end
                                 endcase
@@ -910,9 +927,10 @@ module ingrid_spade_core_wrapper (
                                         barrier_idx <= 3'd0;
                                         shim_state  <= C_BARRIER_ISSUE;
                                     end else begin
-                                        op_owner   <= OWNER_NONE;
-                                        bus_gated  <= 1'b0;
-                                        shim_state <= C_RUN;
+                                        op_owner         <= OWNER_NONE;
+                                        bus_gated        <= 1'b0;
+                                        bus_gated_addr_q <= 1'b0;
+                                        shim_state       <= C_RUN;
                                     end
                                 end
                             endcase
@@ -927,6 +945,7 @@ module ingrid_spade_core_wrapper (
                         op_owner           <= OWNER_NONE;
                         core_order_inval_q <= 1'b0;
                         bus_gated          <= 1'b0;
+                        bus_gated_addr_q   <= 1'b0;
                         shim_state         <= C_RUN;
                     end
                 end
@@ -950,9 +969,10 @@ module ingrid_spade_core_wrapper (
                 C_CORE_CBO_ACK: begin
                     // Four-phase handshake for Zicbom cbo.{inval,clean,flush}.
                     if (!core_cbo_req) begin
-                        op_owner   <= OWNER_NONE;
-                        bus_gated  <= 1'b0;
-                        shim_state <= C_RUN;
+                        op_owner         <= OWNER_NONE;
+                        bus_gated        <= 1'b0;
+                        bus_gated_addr_q <= 1'b0;
+                        shim_state       <= C_RUN;
                     end
                 end
 
@@ -1000,18 +1020,20 @@ module ingrid_spade_core_wrapper (
                             op_owner   <= OWNER_NONE;
                             shim_state <= C_HELD;
                         end else begin
-                            op_owner   <= OWNER_NONE;
-                            bus_gated  <= 1'b0;
-                            shim_state <= C_RUN;
+                            op_owner         <= OWNER_NONE;
+                            bus_gated        <= 1'b0;
+                            bus_gated_addr_q <= 1'b0;
+                            shim_state       <= C_RUN;
                         end
                     end
                 end
 
                 C_HOLD_RESET: begin
-                    core_soft_rst   <= 1'b1;
-                    periph_soft_rst <= 1'b1;
-                    bus_gated       <= 1'b1;
-                    drain_ack_q     <= 1'b1;
+                    core_soft_rst    <= 1'b1;
+                    periph_soft_rst  <= 1'b1;
+                    bus_gated        <= 1'b1;
+                    bus_gated_addr_q <= 1'b1;
+                    drain_ack_q      <= 1'b1;
                     if (reset_phase_sync) begin
                         // 3-FF sync + 2 extra hold cycles (>= 5 core_pll edges
                         // after ingrid_mailbox.irq went 0 > 3-FF IRQ crosser).
@@ -1028,21 +1050,24 @@ module ingrid_spade_core_wrapper (
                 end
 
                 C_WAIT_COMPLETE: begin
-                    core_soft_rst   <= 1'b1;
-                    periph_soft_rst <= 1'b0;
-                    bus_gated       <= 1'b1;
+                    core_soft_rst    <= 1'b1;
+                    periph_soft_rst  <= 1'b0;
+                    bus_gated        <= 1'b1;
+                    bus_gated_addr_q <= 1'b1;
                     if (!restart_req_sync && !reset_phase_sync) begin
                         drain_ack_q <= 1'b0;
                         reset_ack_q <= 1'b0;
                         op_owner    <= OWNER_NONE;
                         if (release_sync) begin
-                            core_soft_rst <= 1'b0;
-                            bus_gated     <= 1'b0;
-                            shim_state    <= C_RUN;
+                            core_soft_rst    <= 1'b0;
+                            bus_gated        <= 1'b0;
+                            bus_gated_addr_q <= 1'b0;
+                            shim_state       <= C_RUN;
                         end else begin
-                            core_soft_rst <= 1'b1;
-                            bus_gated     <= 1'b1;
-                            shim_state    <= C_HELD;
+                            core_soft_rst    <= 1'b1;
+                            bus_gated        <= 1'b1;
+                            bus_gated_addr_q <= 1'b1;
+                            shim_state       <= C_HELD;
                         end
                     end
                 end
