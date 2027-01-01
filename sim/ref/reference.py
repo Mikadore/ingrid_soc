@@ -671,6 +671,7 @@ CSR_SEPC = 0x141
 CSR_SCAUSE = 0x142
 CSR_STVAL = 0x143
 CSR_SIP = 0x144
+CSR_STIMECMP = 0x14D
 CSR_SATP = 0x180
 CSR_MSTATUS = 0x300
 CSR_MISA = 0x301
@@ -739,6 +740,7 @@ CSR_NAMES = {
     CSR_SCAUSE: "scause",
     CSR_STVAL: "stval",
     CSR_SIP: "sip",
+    CSR_STIMECMP: "stimecmp",
     CSR_SATP: "satp",
     CSR_MSTATUS: "mstatus",
     CSR_MISA: "misa",
@@ -794,6 +796,7 @@ SUPERVISOR_CSRS = (
     CSR_SCAUSE,
     CSR_STVAL,
     CSR_SIP,
+    CSR_STIMECMP,
     CSR_SATP,
 )
 ENVCFG_CSRS = (CSR_MENVCFG, CSR_SENVCFG)
@@ -828,6 +831,7 @@ CSR_RESETS = {
     CSR_SCAUSE: 0,
     CSR_STVAL: 0,
     CSR_SIP: 0,
+    CSR_STIMECMP: MASK64,
     CSR_SATP: 0,
     CSR_MSTATUS: MSTATUS_XL_FIXED | 0x0000000000001800,
     CSR_MISA: MISA_VALUE,
@@ -1022,12 +1026,21 @@ def csr_mie_warl(value: int) -> int:
     return value & MIE_MASK
 
 
+MENVCFG_PBMTE_BIT = 1 << 62
+MENVCFG_STCE_BIT = 1 << 63
+
+
 def csr_envcfg_warl(value: int) -> int:
-    """Zicbom + Zicboz menvcfg/senvcfg WARL: CBIE[5:4] in {00,01,11} (10->00), CBCFE[6] RW, CBZE[7] RW, rest 0."""
+    """Zicbom + Zicboz senvcfg WARL: CBIE[5:4] in {00,01,11} (10->00), CBCFE[6] RW, CBZE[7] RW, rest 0."""
     cbie = value & 0x30
     if cbie == 0x20:
         cbie = 0
     return cbie | (value & 0xC0)
+
+
+def csr_menvcfg_warl(value: int) -> int:
+    """Zicbom + Zicboz + Svpbmt + Sstc menvcfg WARL: senvcfg bits plus PBMTE[62] and STCE[63]."""
+    return csr_envcfg_warl(value) | (value & (MENVCFG_PBMTE_BIT | MENVCFG_STCE_BIT))
 
 
 def csr_mip_read(
@@ -1295,6 +1308,8 @@ class MachineCsrModel:
         self.ssip = False
         self.stip = False
         self.seip = False
+        self.stimecmp = MASK64
+        self.sstc_stip = False
         self.pmpcfg0 = 0
         self.pmpaddrs = [0] * 8
 
@@ -1340,13 +1355,17 @@ class MachineCsrModel:
         return self.privilege == PRV_U
 
     @property
+    def menvcfg_stce(self) -> bool:
+        return bool(self.menvcfg & MENVCFG_STCE_BIT)
+
+    @property
     def mip(self) -> int:
         return csr_mip_read(
             self.irq_software,
             self.irq_timer,
             self.irq_external,
             ssip=self.ssip,
-            stip=self.stip,
+            stip=self.sstc_stip if self.menvcfg_stce else self.stip,
             seip=self.seip,
         )
 
@@ -1417,6 +1436,8 @@ class MachineCsrModel:
             return self.stval, False
         if address == CSR_SIP:
             return self.sip, False
+        if address == CSR_STIMECMP:
+            return self.stimecmp, False
         if address == CSR_SATP:
             return self._satp, False
         if address == CSR_MSTATUS:
@@ -1504,6 +1525,13 @@ class MachineCsrModel:
             return bool(self.mcounteren & bit)
         return bool((self.mcounteren & self.scounteren) & bit)
 
+    def _stimecmp_allowed(self, address: int) -> bool:
+        if address != CSR_STIMECMP:
+            return True
+        if self.privilege == PRV_S:
+            return self.menvcfg_stce and bool(self.mcounteren & 0x2)
+        return True
+
     def tick_counters(
         self,
         *,
@@ -1517,6 +1545,7 @@ class MachineCsrModel:
             self.mcycle = (self.mcycle + 1) & MASK64
         if not wrote_minstret and instret_retire and not (inhibit & 0x4):
             self.minstret = (self.minstret + 1) & MASK64
+        self.sstc_stip = (self.mtime_value & MASK64) >= self.stimecmp
 
     def csr_query(
         self, op: int, address: int, rd: int, source: int, source_field: int
@@ -1531,6 +1560,8 @@ class MachineCsrModel:
         if not self._uro_counter_allowed(address):
             return 0, True
         if self.privilege == PRV_S and self._tvm and address == CSR_SATP:
+            return 0, True
+        if not self._stimecmp_allowed(address):
             return 0, True
         old, illegal = self.read_csr(address)
         assert not illegal
@@ -1560,6 +1591,7 @@ class MachineCsrModel:
             and not (((address >> 10) & 0x3) == 0x3 and self._write_enabled(op, source_field))
             and self._uro_counter_allowed(address)
             and not (self.privilege == PRV_S and self._tvm and address == CSR_SATP)
+            and self._stimecmp_allowed(address)
             and self._write_enabled(op, source_field)
         ):
             old, _ = self.read_csr(address)
@@ -1608,7 +1640,7 @@ class MachineCsrModel:
             elif address == CSR_SCOUNTEREN:
                 self.scounteren = new & SCOUNTEREN_MASK
             elif address == CSR_MENVCFG:
-                self.menvcfg = csr_envcfg_warl(new)
+                self.menvcfg = csr_menvcfg_warl(new)
             elif address == CSR_SENVCFG:
                 self.senvcfg = csr_envcfg_warl(new)
             elif address == CSR_MCOUNTINHIBIT:
@@ -1637,11 +1669,14 @@ class MachineCsrModel:
                 self.stval = new
             elif address == CSR_MIP:
                 self.ssip = bool(new & MIE_SSIE)
-                self.stip = bool(new & MIE_STIE)
+                if not self.menvcfg_stce:
+                    self.stip = bool(new & MIE_STIE)
                 self.seip = bool(new & MIE_SEIE)
             elif address == CSR_SIP:
                 if self.mideleg & MIE_SSIE:
                     self.ssip = bool(new & MIE_SSIE)
+            elif address == CSR_STIMECMP:
+                self.stimecmp = new & MASK64
             elif address == CSR_SATP:
                 self._satp = csr_satp_warl(self._satp, new)
             elif address == CSR_PMPCFG0:
@@ -1658,6 +1693,8 @@ class MachineCsrModel:
                 wrote_minstret=wrote_minstret,
                 mcountinhibit=pre_mcountinhibit,
             )
+        else:
+            self.sstc_stip = (self.mtime_value & MASK64) >= self.stimecmp
 
     def trap(self, cause: int, pc: int, tval: int) -> None:
         if self.trap_to_s(cause):

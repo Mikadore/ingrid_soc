@@ -1,7 +1,8 @@
 // Machine- and Supervisor-mode CSR storage and trap/MRET/SRET bookkeeping
 // (RV64IMACSU + Zicsr + Zicntr + Zihpm[hardwired-zero v0] + Zifencei +
 // Zba + Zbb + Zbs + Zcb + Zicbom + Zicbop + Zicboz + Zicond + Zihintntl +
-// Zihintpause + Zimop + Zcmop, single-hart S-mode with Sv39/Bare MMU support).
+// Zihintpause + Zimop + Zcmop + Sstc + Svpbmt[menvcfg.PBMTE], single-hart
+// S-mode with Sv39/Bare MMU support).
 //
 // 50 MHz timing-closure support:
 //   - Pre-registers 8x30-bit PMP NAPOT high masks (`pmp_hm0_r..pmp_hm7_r`) on
@@ -57,6 +58,7 @@ pub struct MachineCsrResult {
     scause: uint<64>,
     stval: uint<64>,
     sip: uint<64>,
+    stimecmp: uint<64>,
     satp: uint<64>,
     privilege: uint<2>,
     is_m_mode: bool,
@@ -130,6 +132,8 @@ pub entity ingrid_machine_csr(
     decl next_ssip;
     decl next_stip;
     decl next_seip;
+    decl next_stimecmp;
+    decl next_sstc_stip;
     decl next_satp;
     decl next_priv;
     decl next_pmpcfg0;
@@ -178,6 +182,8 @@ pub entity ingrid_machine_csr(
     reg(clk) ssip_r: bool reset(rst: false) = next_ssip;
     reg(clk) stip_r: bool reset(rst: false) = next_stip;
     reg(clk) seip_r: bool reset(rst: false) = next_seip;
+    reg(clk) stimecmp_r: uint<64> reset(rst: 0xffffffffffffffffu64) = next_stimecmp;
+    reg(clk) sstc_stip_r: bool reset(rst: false) = next_sstc_stip;
     reg(clk) satp_r: uint<64> reset(rst: 0u64) = next_satp;
     reg(clk) pmpcfg0_r: uint<64> reset(rst: 0u64) = next_pmpcfg0;
     reg(clk) pmpaddr0_r: uint<64> reset(rst: 0u64) = next_pmpaddr0;
@@ -198,10 +204,13 @@ pub entity ingrid_machine_csr(
     reg(clk) pmp_hm6_r: uint<30> reset(rst: 0x3FFFFFFEu30) = next_pmp_hm6;
     reg(clk) pmp_hm7_r: uint<30> reset(rst: 0x3FFFFFFEu30) = next_pmp_hm7;
 
+    let menvcfg_stce: bool = (menvcfg_r & 0x8000000000000000u64) != 0u64;
+    let effective_stip: bool = if menvcfg_stce { sstc_stip_r } else { stip_r };
+
     let mip_value: uint<64> =
         (if ssip_r { 0x2u64 } else { 0u64 })
         | (if irq_software { 0x8u64 } else { 0u64 })
-        | (if stip_r { 0x20u64 } else { 0u64 })
+        | (if effective_stip { 0x20u64 } else { 0u64 })
         | (if irq_timer { 0x80u64 } else { 0u64 })
         | (if seip_r || irq_s_external { 0x200u64 } else { 0u64 })
         | (if irq_m_external { 0x800u64 } else { 0u64 });
@@ -267,6 +276,7 @@ pub entity ingrid_machine_csr(
         || csr_address == 0x142u12
         || csr_address == 0x143u12
         || csr_address == 0x144u12
+        || csr_address == 0x14Du12
         || csr_address == 0x180u12
         || csr_address == 0x300u12
         || csr_address == 0x301u12
@@ -316,6 +326,7 @@ pub entity ingrid_machine_csr(
         0x142 => scause_r,
         0x143 => stval_r,
         0x144 => sip_value,
+        0x14D => stimecmp_r,
         0x180 => satp_value,
         0x300 => mstatus_r,
         0x301 => misa_value,
@@ -388,10 +399,18 @@ pub entity ingrid_machine_csr(
     let csr_counter_illegal = is_uro_counter && !uro_counter_allowed;
     let mstatus_tvm = (mstatus_r & 0x00100000u64) != 0u64;
     let csr_tvm_illegal = is_s_mode && mstatus_tvm && (csr_address == 0x180u12);
+    // Sstc v1.0: `stimecmp` (0x14D) is always accessible in M-mode, always
+    // illegal in U-mode (`csr_privilege_illegal`), and accessible in S-mode
+    // iff both `menvcfg.STCE == 1` and `mcounteren.TM == 1`.
+    let mcounteren_tm: bool = (mcounteren_r & 0x2u64) != 0u64;
+    let csr_stimecmp_illegal = is_s_mode
+        && (csr_address == 0x14Du12)
+        && !(menvcfg_stce && mcounteren_tm);
 
     let csr_illegal_internal = csr_check
         && (!is_csr_op || !address_supported || csr_privilege_illegal
-            || csr_readonly_illegal || csr_counter_illegal || csr_tvm_illegal);
+            || csr_readonly_illegal || csr_counter_illegal || csr_tvm_illegal
+            || csr_stimecmp_illegal);
 
     let csr_read_value_internal = if csr_check
         && !csr_illegal_internal
@@ -450,6 +469,7 @@ pub entity ingrid_machine_csr(
     let commit_scause = commit_allowed && csr_address == 0x142u12;
     let commit_stval = commit_allowed && csr_address == 0x143u12;
     let commit_sip = commit_allowed && csr_address == 0x144u12;
+    let commit_stimecmp = commit_allowed && csr_address == 0x14Du12;
     let commit_satp = commit_allowed && csr_address == 0x180u12;
     let commit_mstatus = commit_allowed && csr_address == 0x300u12;
     let commit_medeleg = commit_allowed && csr_address == 0x302u12;
@@ -511,12 +531,14 @@ pub entity ingrid_machine_csr(
     let mcounteren_write_value: uint<64> = commit_value & 0x7u64;
     let scounteren_write_value: uint<64> = commit_value & 0x7u64;
     let mcountinhibit_write_value: uint<64> = commit_value & 0x5u64;
-    // Zicbom + Zicboz menvcfg/senvcfg WARL: CBIE[5:4] in {00, 01, 11}
-    // (reserved 10 -> 00), CBCFE[6] RW, CBZE[7] RW, all other unsupported
-    // bits hardwired 0.
+    // Zicbom + Zicboz + Svpbmt + Sstc envcfg WARL:
+    //   - senvcfg: CBIE[5:4] in {00, 01, 11} (10 -> 00), CBCFE[6] RW, CBZE[7] RW.
+    //   - menvcfg: adds PBMTE[62] RW (Svpbmt) and STCE[63] RW (Sstc); all other
+    //     unsupported bits hardwired 0.
     let envcfg_cbie_raw: uint<64> = commit_value & 0x30u64;
     let envcfg_cbie: uint<64> = if envcfg_cbie_raw == 0x20u64 { 0u64 } else { envcfg_cbie_raw };
-    let envcfg_write_value: uint<64> = envcfg_cbie | (commit_value & 0xC0u64);
+    let senvcfg_write_value: uint<64> = envcfg_cbie | (commit_value & 0xC0u64);
+    let menvcfg_write_value: uint<64> = envcfg_cbie | (commit_value & 0xC0000000000000C0u64);
 
     // Trap delegation.
     let is_interrupt_cause = (trap_cause & 0x8000000000000000u64) != 0u64;
@@ -617,7 +639,7 @@ pub entity ingrid_machine_csr(
     let next_mideleg: uint<64> = if commit_mideleg { mideleg_write_value } else { mideleg_r };
     let next_mcounteren: uint<64> = if commit_mcounteren { mcounteren_write_value } else { mcounteren_r };
     let next_mcountinhibit: uint<64> = if commit_mcountinhibit { mcountinhibit_write_value } else { mcountinhibit_r };
-    let next_menvcfg: uint<64> = if commit_menvcfg { envcfg_write_value } else { menvcfg_r };
+    let next_menvcfg: uint<64> = if commit_menvcfg { menvcfg_write_value } else { menvcfg_r };
     let cy_inhibit = (mcountinhibit_r & 0x1u64) != 0u64;
     let ir_inhibit = (mcountinhibit_r & 0x4u64) != 0u64;
     let next_mcycle: uint<64> = if commit_mcycle {
@@ -636,7 +658,7 @@ pub entity ingrid_machine_csr(
     };
     let next_stvec: uint<64> = if commit_stvec { stvec_write_value } else { stvec_r };
     let next_scounteren: uint<64> = if commit_scounteren { scounteren_write_value } else { scounteren_r };
-    let next_senvcfg: uint<64> = if commit_senvcfg { envcfg_write_value } else { senvcfg_r };
+    let next_senvcfg: uint<64> = if commit_senvcfg { senvcfg_write_value } else { senvcfg_r };
     let next_sscratch: uint<64> = if commit_sscratch { commit_value } else { sscratch_r };
     let next_sepc: uint<64> = if trap_valid && trap_to_s_internal {
         trap_pc & 0xfffffffffffffffeu64
@@ -666,7 +688,9 @@ pub entity ingrid_machine_csr(
     } else {
         ssip_r
     };
-    let next_stip: bool = if commit_mip {
+    // When menvcfg.STCE == 1, mip.STIP is read-only and driven by sstc_stip_r
+    // (writes to mip[5] are ignored without mutating legacy stip_r).
+    let next_stip: bool = if commit_mip && !menvcfg_stce {
         (commit_value & 0x20u64) != 0u64
     } else {
         stip_r
@@ -676,6 +700,16 @@ pub entity ingrid_machine_csr(
     } else {
         seip_r
     };
+    let next_stimecmp: uint<64> = if commit_stimecmp { commit_value } else { stimecmp_r };
+    // 80 MHz Cyclone V timing: run the 64-bit unsigned Sstc comparators directly
+    // from pure FFs (`mtime_value` vs `stimecmp_r` and `commit_value`) and select
+    // with a 1-bit mux on `commit_stimecmp` into registered `sstc_stip_r`.
+    // Keeps `commit_stimecmp` off the 64-bit carry chain and keeps the comparator
+    // off `mip.STIP` / `interrupt_pending` / `next_state`, while ensuring
+    // `csrw stimecmp` updates `sstc_stip_r` on the commit edge itself.
+    let sstc_cmp_cur: bool = mtime_value >= stimecmp_r;
+    let sstc_cmp_wr: bool = mtime_value >= commit_value;
+    let next_sstc_stip: bool = if commit_stimecmp { sstc_cmp_wr } else { sstc_cmp_cur };
     let next_satp: uint<64> = if commit_satp { satp_write_value } else { satp_r };
     let next_priv: uint<2> = if trap_valid {
         if trap_to_s_internal { 1u2 } else { 3u2 }
@@ -834,6 +868,7 @@ pub entity ingrid_machine_csr(
         scause: scause_r,
         stval: stval_r,
         sip: sip_value,
+        stimecmp: stimecmp_r,
         satp: satp_value,
         privilege: priv_r,
         is_m_mode: is_m_mode,
@@ -916,6 +951,7 @@ entity ingrid_spade_csr_dut(
     scause: inv uint<64>,
     stval: inv uint<64>,
     sip: inv uint<64>,
+    stimecmp: inv uint<64>,
     satp: inv uint<64>,
     privilege: inv uint<2>,
     is_m_mode: inv bool,
@@ -981,6 +1017,7 @@ entity ingrid_spade_csr_dut(
     set scause = result.scause;
     set stval = result.stval;
     set sip = result.sip;
+    set stimecmp = result.stimecmp;
     set satp = result.satp;
     set privilege = result.privilege;
     set is_m_mode = result.is_m_mode;

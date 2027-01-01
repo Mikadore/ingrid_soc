@@ -68,6 +68,7 @@ from sim.ref.reference import (
     CSR_SEPC,
     CSR_SIE,
     CSR_SIP,
+    CSR_STIMECMP,
     CSR_SSCRATCH,
     CSR_SSTATUS,
     CSR_STVAL,
@@ -110,6 +111,8 @@ from sim.ref.reference import (
     MIE_SEIE,
     MIE_SSIE,
     MIE_STIE,
+    MENVCFG_PBMTE_BIT,
+    MENVCFG_STCE_BIT,
     MSTATUS_MIE_BIT,
     MSTATUS_MPIE_BIT,
     MSTATUS_MPRV_BIT,
@@ -131,6 +134,7 @@ from sim.ref.reference import (
     csr_interrupt_cause,
     csr_interrupt_pending,
     csr_mepc_warl,
+    csr_menvcfg_warl,
     csr_mie_warl,
     csr_mip_read,
     csr_mstatus_read,
@@ -151,7 +155,7 @@ ALL_CSRS = (
 ALL_OPS = (CSRRW, CSRRS, CSRRC, CSRRWI, CSRRSI, CSRRCI)
 ILLEGAL_OPS = (0, 1, 2, 3, 10, 11, 12, 13, 14, 15)
 UNSUPPORTED_ADDRS = (
-    0x000, 0x181, 0x321, 0x322, 0x345,
+    0x000, 0x15D, 0x181, 0x321, 0x322, 0x345,
     0x3A1, 0x3A2, 0x3A3, 0x3B8, 0x3BF, 0x7C0,
     0xB01, 0xB20, 0xB80, 0xB82, 0xB83, 0xC20, 0xC80, 0xC81, 0xC82, 0xC83,
     0xF10, 0xF16, 0xFFF,
@@ -379,6 +383,7 @@ def assert_dut_matches_model(dut, model: MachineCsrModel, *, trap_cause: int = 0
     assert int(dut.scause.value) == model.scause
     assert int(dut.stval.value) == model.stval
     assert int(dut.sip.value) == model.sip
+    assert int(dut.stimecmp.value) == model.stimecmp
     assert int(dut.satp.value) == model.satp
     assert int(dut.interrupt_pending.value) == int(model.interrupt_pending)
     assert int(dut.interrupt_cause.value) == model.interrupt_cause
@@ -1440,7 +1445,7 @@ async def zicntr_counters_gating_inhibit_and_write_priority(dut):
 
 @cocotb.test()
 async def menvcfg_and_senvcfg_warl_reset_and_privilege_gating(dut):
-    """Verify menvcfg (0x30A, MRW) and senvcfg (0x10A, SRW) reset, WARL (CBIE/CBCFE/CBZE), and M/S/U access."""
+    """Verify menvcfg (0x30A, MRW) and senvcfg (0x10A, SRW) reset, WARL (CBIE/CBCFE/CBZE/PBMTE/STCE), and M/S/U access."""
     bench = CsrBench(dut)
     await bench.reset()
 
@@ -1449,9 +1454,9 @@ async def menvcfg_and_senvcfg_warl_reset_and_privilege_gating(dut):
     assert await bench.query(CSRRS, CSR_MENVCFG, rd=1, source=0) == (0, False)
     assert await bench.query(CSRRS, CSR_SENVCFG, rd=1, source=0) == (0, False)
 
-    # WARL table: CBIE[5:4] in {00, 01, 11}, reserved 10 -> 00; CBCFE[6] RW;
-    # CBZE[7] RW (Zicboz); all other bits hardwired 0.
-    warl_cases = [
+    # senvcfg WARL: CBIE[5:4] in {00, 01, 11} (10 -> 00), CBCFE[6] RW, CBZE[7] RW;
+    # PBMTE[62] and STCE[63] do NOT exist in senvcfg and stay hardwired 0.
+    senvcfg_warl_cases = [
         (0x00, 0x00),
         (0x10, 0x10),  # CBIE=01 (flush), CBCFE=0, CBZE=0
         (0x20, 0x00),  # CBIE=10 (reserved) -> 00!
@@ -1465,30 +1470,62 @@ async def menvcfg_and_senvcfg_warl_reset_and_privilege_gating(dut):
         (0xC0, 0xC0),  # CBCFE=1, CBZE=1
         (0xF0, 0xF0),  # CBIE=11, CBCFE=1, CBZE=1
         (0xFF, 0xF0),  # FIOM/WPRI masked 0, CBIE=11 & CBCFE=1 & CBZE=1 kept
+        (MENVCFG_PBMTE_BIT, 0x00),
+        (MENVCFG_STCE_BIT, 0x00),
+        (MENVCFG_PBMTE_BIT | MENVCFG_STCE_BIT | 0xF0, 0xF0),
         (MASK64, 0xF0),
         (MASK64 ^ 0x10, 0xC0),  # bits[5:4]=10 -> 00, bits[7:6]=11 -> 0xC0
     ]
-    for csr_addr, out_name in ((CSR_MENVCFG, "menvcfg"), (CSR_SENVCFG, "senvcfg")):
-        for raw_val, expected in warl_cases:
-            await bench.commit(CSRRW, csr_addr, source=raw_val)
-            assert int(getattr(dut, out_name).value) == expected, (
-                f"{out_name} write {raw_val:#x} -> {int(getattr(dut, out_name).value):#x} != {expected:#x}"
-            )
-            got, illegal = await bench.query(CSRRS, csr_addr, rd=2, source=0)
-            assert (got, illegal) == (expected, False)
+    for raw_val, expected in senvcfg_warl_cases:
+        await bench.commit(CSRRW, CSR_SENVCFG, source=raw_val)
+        assert int(dut.senvcfg.value) == expected, (
+            f"senvcfg write {raw_val:#x} -> {int(dut.senvcfg.value):#x} != {expected:#x}"
+        )
+        got, illegal = await bench.query(CSRRS, CSR_SENVCFG, rd=2, source=0)
+        assert (got, illegal) == (expected, False)
 
-    # S-mode: menvcfg (0x30A) traps Illegal; senvcfg (0x10A) is RW with same WARL.
-    await bench.commit(CSRRW, CSR_MENVCFG, source=0xD0)  # CBIE=01, CBCFE=1, CBZE=1
+    # menvcfg WARL: CBIE[5:4] in {00, 01, 11} (10 -> 00), CBCFE[6], CBZE[7],
+    # PBMTE[62] (Svpbmt), STCE[63] (Sstc); all other bits hardwired 0.
+    menvcfg_warl_cases = [
+        (0x00, 0x00),
+        (0x10, 0x10),
+        (0x20, 0x00),
+        (0x30, 0x30),
+        (0x40, 0x40),
+        (0x60, 0x40),
+        (0x80, 0x80),
+        (0xA0, 0x80),
+        (0xF0, 0xF0),
+        (MENVCFG_PBMTE_BIT, MENVCFG_PBMTE_BIT),
+        (MENVCFG_STCE_BIT, MENVCFG_STCE_BIT),
+        (MENVCFG_PBMTE_BIT | MENVCFG_STCE_BIT, 0xC000_0000_0000_0000),
+        (MENVCFG_STCE_BIT | 0x20, MENVCFG_STCE_BIT),
+        (MENVCFG_PBMTE_BIT | 0xF0, 0x4000_0000_0000_00F0),
+        (MASK64, 0xC000_0000_0000_00F0),
+        (MASK64 ^ 0x10, 0xC000_0000_0000_00C0),
+        (0x3FFF_FFFF_FFFF_FF0F, 0x0000_0000_0000_0000),
+    ]
+    for raw_val, expected in menvcfg_warl_cases:
+        assert expected == csr_menvcfg_warl(raw_val)
+        await bench.commit(CSRRW, CSR_MENVCFG, source=raw_val)
+        assert int(dut.menvcfg.value) == expected, (
+            f"menvcfg write {raw_val:#x} -> {int(dut.menvcfg.value):#x} != {expected:#x}"
+        )
+        got, illegal = await bench.query(CSRRS, CSR_MENVCFG, rd=2, source=0)
+        assert (got, illegal) == (expected, False)
+
+    # S-mode: menvcfg (0x30A) traps Illegal; senvcfg (0x10A) is RW with senvcfg WARL.
+    await bench.commit(CSRRW, CSR_MENVCFG, source=MENVCFG_STCE_BIT | MENVCFG_PBMTE_BIT | 0xD0)
     await bench.commit(CSRRW, CSR_MSTATUS, source=0x0800)  # MPP=S
     await bench.mret()
     assert int(dut.privilege.value) == 1
     assert await bench.query(CSRRS, CSR_MENVCFG, rd=1, source=0) == (0, True)
     assert await bench.query(CSRRW, CSR_MENVCFG, rd=0, source=0xF0) == (0, True)
-    await bench.commit(CSRRW, CSR_SENVCFG, source=0xE0)  # CBIE=10->00, CBCFE=1, CBZE=1
+    await bench.commit(CSRRW, CSR_SENVCFG, source=MASK64 ^ 0x10)  # CBIE=10->00, CBCFE/CBZE=1, [63:62]=0
     assert int(dut.senvcfg.value) == 0xC0
-    await bench.commit(CSRRW, CSR_SENVCFG, source=0xF0)
+    await bench.commit(CSRRW, CSR_SENVCFG, source=MASK64)
     assert int(dut.senvcfg.value) == 0xF0
-    assert int(dut.menvcfg.value) == 0xD0  # untouched by S-mode
+    assert int(dut.menvcfg.value) == (MENVCFG_STCE_BIT | MENVCFG_PBMTE_BIT | 0xD0)  # untouched
 
     # U-mode: BOTH menvcfg and senvcfg trap Illegal!
     await bench.commit(CSRRW, CSR_SSTATUS, source=0)  # SPP=0 (U)
@@ -1502,6 +1539,195 @@ async def menvcfg_and_senvcfg_warl_reset_and_privilege_gating(dut):
     await bench.reset()
     assert int(dut.menvcfg.value) == 0
     assert int(dut.senvcfg.value) == 0
+
+
+@cocotb.test()
+async def sstc_stimecmp_access_gating_and_mip_stip_semantics(dut):
+    """Verify ratified Sstc v1.0: stimecmp reset/RW/access gating, 0x15D illegal, registered mtime>=stimecmp, and mip.STIP RO/RW."""
+    bench = CsrBench(dut)
+    await bench.reset()
+
+    # 1. Reset state: stimecmp == MASK64 prevents spurious STIP when STCE=1.
+    assert int(dut.stimecmp.value) == MASK64
+    assert int(dut.menvcfg.value) == 0
+    assert int(dut.mip.value) == 0
+    assert int(dut.sip.value) == 0
+    assert await bench.query(CSRRS, CSR_STIMECMP, rd=1, source=0) == (MASK64, False)
+
+    # 2. Enabling menvcfg.STCE = 1 with stimecmp at reset and mtime=0 does NOT assert STIP.
+    await bench.commit(CSRRW, CSR_MIDELEG, source=MIE_STIE | MIE_SSIE | MIE_SEIE)
+    await bench.commit(CSRRW, CSR_MENVCFG, source=MENVCFG_STCE_BIT)
+    assert int(dut.mip.value) == 0 and int(dut.sip.value) == 0
+
+    # Unsigned 64-bit boundary: mtime == MASK64 - 1 -> 0; mtime == MASK64 -> 1 (after 1 tick).
+    bench.drive(mtime_value=MASK64 - 1)
+    await bench.tick()
+    assert int(dut.mip.value) == 0
+    bench.drive(mtime_value=MASK64)
+    # 1-cycle registered comparator: before clock edge, sstc_stip_r still holds 0.
+    await _settle()
+    assert int(dut.mip.value) == 0
+    await bench.tick()
+    assert int(dut.mip.value) == MIE_STIE
+    assert int(dut.sip.value) == MIE_STIE
+
+    # Unsigned sign-bit crossing: 0x8000... >= 0x7FFF... is True; reverse is False.
+    bench.drive(mtime_value=0x7FFF_FFFF_FFFF_FFFF)
+    await bench.commit(CSRRW, CSR_STIMECMP, source=0x8000_0000_0000_0000)
+    # Commit edge updates BOTH stimecmp_r and sstc_stip_r immediately (zero stale STIP!).
+    assert int(dut.stimecmp.value) == 0x8000_0000_0000_0000
+    assert int(dut.mip.value) == 0 and int(dut.sip.value) == 0
+
+    bench.drive(mtime_value=0x8000_0000_0000_0000)
+    await bench.tick()
+    assert int(dut.mip.value) == MIE_STIE
+    await bench.commit(CSRRW, CSR_STIMECMP, source=0x7FFF_FFFF_FFFF_FFFF)
+    assert int(dut.mip.value) == MIE_STIE
+    # Clearing via future stimecmp takes effect on the commit edge itself!
+    await bench.commit(CSRRW, CSR_STIMECMP, source=0x8000_0000_0000_0001)
+    assert int(dut.mip.value) == 0 and int(dut.sip.value) == 0
+    # Immediate assertion via past stimecmp takes effect on the commit edge itself!
+    await bench.commit(CSRRW, CSR_STIMECMP, source=0x8000_0000_0000_0000)
+    assert int(dut.mip.value) == MIE_STIE and int(dut.sip.value) == MIE_STIE
+
+    # Zero == Zero boundary.
+    bench.drive(mtime_value=0)
+    await bench.commit(CSRRW, CSR_STIMECMP, source=0)
+    assert int(dut.mip.value) == MIE_STIE
+    await bench.commit(CSRRW, CSR_STIMECMP, source=1)
+    assert int(dut.mip.value) == 0
+
+    # 3. All 6 Zicsr operations on stimecmp (0x14D) including rd=0 and rs1/zimm=0 rules.
+    await bench.commit(CSRRW, CSR_STIMECMP, source=0x1122_3344_5566_7700)
+    assert await bench.query(CSRRW, CSR_STIMECMP, rd=0, source=0) == (0, False)
+    assert await bench.commit(CSRRS, CSR_STIMECMP, rd=5, source=0xFF, source_field=0) == 0x1122_3344_5566_7700
+    assert int(dut.stimecmp.value) == 0x1122_3344_5566_7700  # rs1=0 suppresses write
+    await bench.commit(CSRRS, CSR_STIMECMP, rd=5, source=0xAA, source_field=3)
+    assert int(dut.stimecmp.value) == 0x1122_3344_5566_77AA
+    await bench.commit(CSRRC, CSR_STIMECMP, rd=5, source=0x22, source_field=3)
+    assert int(dut.stimecmp.value) == 0x1122_3344_5566_7788
+    await bench.commit(CSRRWI, CSR_STIMECMP, rd=5, source=MASK64, source_field=0x15)
+    assert int(dut.stimecmp.value) == 0x15
+    await bench.commit(CSRRSI, CSR_STIMECMP, rd=5, source=MASK64, source_field=0x0A)
+    assert int(dut.stimecmp.value) == 0x1F
+    await bench.commit(CSRRCI, CSR_STIMECMP, rd=5, source=MASK64, source_field=0x05)
+    assert int(dut.stimecmp.value) == 0x1A
+
+    # 4. mip.STIP RO vs RW across STCE transitions (stip_r preserved cleanly, never leaks).
+    await bench.reset()
+    await bench.commit(CSRRW, CSR_MIDELEG, source=MIE_STIE | MIE_SSIE | MIE_SEIE)
+    bench.drive(mtime_value=100)
+    await bench.commit(CSRRW, CSR_STIMECMP, source=500)  # sstc_stip_r = 0
+    # STCE == 0: legacy M-mode write to mip.STIP works.
+    await bench.commit(CSRRW, CSR_MIP, source=MIE_STIE)
+    assert int(dut.mip.value) == MIE_STIE and int(dut.sip.value) == MIE_STIE
+    # STCE 0 -> 1: legacy stip_r must NOT leak into hardware STIP!
+    await bench.commit(CSRRW, CSR_MENVCFG, source=MENVCFG_STCE_BIT)
+    assert int(dut.mip.value) == 0 and int(dut.sip.value) == 0
+    # While STCE == 1 and sstc_stip_r == 0: writes to mip[5] are ignored, SSIP/SEIP still work.
+    await bench.commit(CSRRW, CSR_MIP, source=MIE_SSIE | MIE_STIE | MIE_SEIE)
+    assert int(dut.mip.value) == (MIE_SSIE | MIE_SEIE)
+    assert int(dut.sip.value) == (MIE_SSIE | MIE_SEIE)
+    # Trigger sstc_stip_r = 1 via stimecmp <= mtime: writes clearing mip[5] are ignored!
+    await bench.commit(CSRRW, CSR_STIMECMP, source=100)
+    assert int(dut.mip.value) == (MIE_SSIE | MIE_STIE | MIE_SEIE)
+    await bench.commit(CSRRW, CSR_MIP, source=0)
+    assert int(dut.mip.value) == MIE_STIE
+    await bench.commit(CSRRC, CSR_MIP, source=MIE_STIE, source_field=1)
+    assert int(dut.mip.value) == MIE_STIE
+    # STCE 1 -> 0: reverts to preserved legacy stip_r (1), and M-mode can clear it again.
+    await bench.commit(CSRRW, CSR_MENVCFG, source=0)
+    assert int(dut.mip.value) == MIE_STIE
+    await bench.commit(CSRRC, CSR_MIP, source=MIE_STIE, source_field=1)
+    assert int(dut.mip.value) == 0
+    # With STCE == 0 and stip_r == 0, even mtime >= stimecmp does NOT assert mip.STIP!
+    bench.drive(mtime_value=200)
+    await bench.tick()
+    assert int(dut.mip.value) == 0
+
+    # 5. Exact Sstc v1.0 access-gating matrix across (priv, menvcfg.STCE, mcounteren.TM).
+    # M-mode: stimecmp (0x14D) ALWAYS legal for all 4 (STCE, TM) combos; 0x15D ALWAYS illegal!
+    for stce in (0, 1):
+        for tm in (0, 1):
+            await bench.commit(CSRRW, CSR_MENVCFG, source=MENVCFG_STCE_BIT if stce else 0)
+            await bench.commit(CSRRW, CSR_MCOUNTEREN, source=0x2 if tm else 0)
+            val = 0x1000 + (stce << 4) + tm
+            await bench.commit(CSRRW, CSR_STIMECMP, source=val)
+            assert await bench.query(CSRRS, CSR_STIMECMP, rd=1, source=0) == (val, False)
+            assert await bench.query(CSRRS, 0x15D, rd=1, source=0) == (0, True)
+            assert await bench.query(CSRRW, 0x15D, rd=0, source=0) == (0, True)
+
+    # S-mode: legal iff STCE == 1 && mcounteren.TM == 1 (independent of scounteren.TM & mstatus.TVM!).
+    for stce in (0, 1):
+        for tm in (0, 1):
+            await bench.reset()
+            await bench.commit(CSRRW, CSR_MENVCFG, source=MENVCFG_STCE_BIT if stce else 0)
+            await bench.commit(CSRRW, CSR_MCOUNTEREN, source=0x2 if tm else 0)
+            await bench.commit(CSRRW, CSR_SCOUNTEREN, source=0)  # scounteren.TM=0!
+            await bench.commit(CSRRW, CSR_STIMECMP, source=0x5555)
+            await bench.commit(
+                CSRRW, CSR_MSTATUS, source=0x0800 | MSTATUS_TVM_BIT
+            )  # MPP=S, TVM=1
+            await bench.mret()
+            assert int(dut.privilege.value) == 1
+            allowed = bool(stce and tm)
+            # Both pure read (rs1=0) and write must obey gating!
+            got_rd, ill_rd = await bench.query(CSRRS, CSR_STIMECMP, rd=2, source=0, source_field=0)
+            got_wr, ill_wr = await bench.query(CSRRW, CSR_STIMECMP, rd=2, source=0x9999, source_field=1)
+            assert ill_rd == (not allowed), f"S read (STCE={stce}, TM={tm}): ill={ill_rd}"
+            assert ill_wr == (not allowed), f"S write (STCE={stce}, TM={tm}): ill={ill_wr}"
+            if allowed:
+                assert got_rd == 0x5555 and got_wr == 0x5555
+                await bench.commit(CSRRW, CSR_STIMECMP, source=0xCAFE_BABE)
+                assert int(dut.stimecmp.value) == 0xCAFE_BABE
+                # sip.STIP remains RO in S-mode even when stimecmp is accessible.
+                bench.drive(mtime_value=0xCAFE_BABE)
+                await bench.tick()
+                await bench.commit(CSRRC, CSR_SIP, source=MIE_STIE, source_field=1)
+                assert (int(dut.mip.value) & MIE_STIE) != 0
+            else:
+                assert got_rd == 0 and got_wr == 0
+                # Attempted write must NOT mutate stimecmp.
+                bench.drive(
+                    csr_check=1, csr_commit=1, csr_op=CSRRW,
+                    csr_address=CSR_STIMECMP, csr_source=0xDEAD, csr_rd=0,
+                )
+                await bench.tick()
+                bench.drive(csr_check=0, csr_commit=0)
+                assert int(dut.stimecmp.value) == 0x5555
+            # RV32 stimecmph (0x15D) ALWAYS illegal in S-mode.
+            assert await bench.query(CSRRS, 0x15D, rd=1, source=0) == (0, True)
+
+    # U-mode: ALWAYS illegal even when STCE=1, mcounteren.TM=1, scounteren.TM=1!
+    await bench.reset()
+    await bench.commit(CSRRW, CSR_MENVCFG, source=MENVCFG_STCE_BIT)
+    await bench.commit(CSRRW, CSR_MCOUNTEREN, source=0x7)
+    await bench.commit(CSRRW, CSR_SCOUNTEREN, source=0x7)
+    await bench.commit(CSRRW, CSR_MSTATUS, source=0)  # MPP=U
+    await bench.mret()
+    assert int(dut.privilege.value) == 0
+    assert await bench.query(CSRRS, CSR_STIMECMP, rd=1, source=0) == (0, True)
+    assert await bench.query(CSRRW, CSR_STIMECMP, rd=0, source=0) == (0, True)
+    assert await bench.query(CSRRS, 0x15D, rd=1, source=0) == (0, True)
+
+    # 6. Delegated vs non-delegated interrupt pending/cause/trap_to_s/vectored stvec.
+    await bench.reset()
+    await bench.commit(CSRRW, CSR_MENVCFG, source=MENVCFG_STCE_BIT)
+    await bench.commit(CSRRW, CSR_MCOUNTEREN, source=0x2)
+    await bench.commit(CSRRW, CSR_MIDELEG, source=MIE_STIE)
+    await bench.commit(CSRRW, CSR_MIE, source=MIE_STIE)
+    await bench.commit(CSRRW, CSR_STVEC, source=0x1001)  # vectored mode!
+    await bench.commit(CSRRW, CSR_MSTATUS, source=0x0800 | MSTATUS_SIE_BIT)  # MPP=S, SIE=1
+    await bench.mret()
+    bench.drive(mtime_value=50)
+    await bench.commit(CSRRW, CSR_STIMECMP, source=50)
+    stip_cause = IRQ_CAUSE_BIT | IRQ_CODE_S_TIMER
+    assert int(dut.interrupt_pending.value) == 1
+    assert int(dut.interrupt_cause.value) == stip_cause
+    bench.drive(trap_cause=stip_cause)
+    await _settle()
+    assert int(dut.trap_to_s.value) == 1
+    assert int(dut.trap_target.value) == 0x1000 + 4 * IRQ_CODE_S_TIMER
 
 
 @cocotb.test()
@@ -1593,9 +1819,13 @@ async def model_cross_check_random_sequences(dut):
         + UNSUPPORTED_ADDRS
     )
     for step in range(450):
-        # Randomize live IRQ inputs and live mtime_value, then compare all state.
+        # Randomize live IRQ inputs and live mtime_value (including values near
+        # model.stimecmp to exercise Sstc >= boundaries), then compare all state.
         sw, timer, ext = rng.randrange(2), rng.randrange(2), rng.randrange(2)
-        mt = rng.getrandbits(64)
+        if rng.random() < 0.35:
+            mt = (model.stimecmp + rng.choice((-1, 0, 1))) & MASK64
+        else:
+            mt = rng.getrandbits(64)
         retire = bool(rng.randrange(2))
         model.irq_software = bool(sw)
         model.irq_timer = bool(timer)
