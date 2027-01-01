@@ -20,11 +20,11 @@ BRAM stage-0 (0x0000, BOOT_FLAG_OPENSBI)
 > staged warm reboot with DDR3 canary persistence) have been completed and
 > recorded in
 > [37-sv39-plic-opensbi-board-bringup.md](../history/bringup-log/37-sv39-plic-opensbi-board-bringup.md).
-> Post-Experiment-39 RTL on `master` raises 4-corner 50 MHz Cyclone V STA
-> headroom to `62.13 MHz` (`Slow -40C`) / `60.76 MHz` (`Slow 100C`,
-> `-1,967 ALMs`, `0.00%` CPI impact; see
-> [39-sv39-fmax-optimization.md](../history/experiments/39-sv39-fmax-optimization.md);
-> fresh post-Experiment-39 silicon bring-up remains a separate operator step).
+> Post-Experiment-40 RTL closes 4-corner Cyclone V STA at **`80.0 MHz`**
+> (`81.87 MHz` Slow `100 °C` / `82.22 MHz` Slow `−40 °C`, `TNS = 0.000 ns`,
+> `25.70` S-mode / `25.95` M-mode CoreMark on live DE10-Nano silicon; see
+> [40-80mhz-fmax-pll-and-live-board-bench.md](../history/experiments/40-80mhz-fmax-pll-and-live-board-bench.md);
+> fresh OpenSBI/Linux re-bring-up at 80 MHz remains an explicit operator step).
 > Never program hardware or write to an SD card implicitly; every step below
 > remains operator-explicit.
 

@@ -5,7 +5,7 @@
 > includes the **32 KiB** Quartus-initialized `onchip_memory2_0` (carrying the
 > 4096-word linked Zig bootloader HEX at LW `0x20000..0x27FFF` / HPS
 > `0xFF22_0000..0xFF22_7FFF`), the `core_pll` RV64IM `ingrid_spade_core`
-> (50 MHz default, staged from `PlatformMapConfig.core_clock_hz` in `build.py`)
+> (80 MHz default, staged from `PlatformMapConfig.core_clock_hz` in `build.py`)
 > with its embedded Spade `ingrid_cache_l1_v0` (16 KiB unified L1) and direct 256-bit `avm_ddr`
 > master wired 1:1 to `hps_0.f2h_sdram0_data` on `core_pll` (replacing the
 > unused `f2sdram_only_master`, giving core `0x8000_0000..0x83FF_FFFF` ↔ HPS

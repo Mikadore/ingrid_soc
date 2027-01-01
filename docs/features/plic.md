@@ -219,7 +219,7 @@ flowchart LR
 
 | Port | Direction | Width | Clock / Reset | Role |
 |---|---|---:|---|---|
-| `clk` | Input | 1 | `core_pll.outclk0` | Core clock domain (50 MHz default). |
+| `clk` | Input | 1 | `core_pll.outclk0` | Core clock domain (80 MHz default). |
 | `rst` (`reset`) | Input | 1 | Synchronous active-high | Hard reset from `core_reset_controller.reset_out`. |
 | `soft_rst` (`soft_reset`) | Input | 1 | `core_pll` | Warm-restart synchronous clear from `ingrid_spade_core_wrapper.plic_soft_rst`; clears priorities, enables, thresholds, and `claimed`, stalls bus, and deasserts both IRQ outputs. |
 | `s_address` | Input | 22 | `core_pll` | 22-bit local byte address inside 4 MiB NAPOT window (`0x0C00_0000..0x0C3F_FFFF`). |
