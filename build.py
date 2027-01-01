@@ -1104,6 +1104,7 @@ def project(root: Path) -> ProjectConfig:
             ("test_ingrid_spade_wfi", "ingrid_spade_core"),
             ("test_ingrid_spade_umode_pmp", "ingrid_spade_core"),
             ("test_ingrid_spade_smode", "ingrid_spade_core"),
+            ("test_ingrid_spade_sstc", "ingrid_spade_core"),
             ("test_ingrid_spade_sv39", "ingrid_spade_core"),
             ("test_ingrid_spade_zicntr", "ingrid_spade_core"),
             ("test_ingrid_spade_zimop_zcmop_zihpm", "ingrid_spade_core"),
