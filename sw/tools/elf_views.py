@@ -56,6 +56,7 @@ CSR_NAMES = {
     0x142: "scause",
     0x143: "stval",
     0x144: "sip",
+    0x14D: "stimecmp",
     0x180: "satp",
     0x300: "mstatus",
     0x301: "misa",

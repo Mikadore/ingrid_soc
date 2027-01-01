@@ -53,6 +53,8 @@ compatible.
 | `Zihpm` URO (`hpmcounter3..31`) | Reads `0`; writes trap (cause 2) | Illegal Instruction (cause 2; `mcounteren[31:3]==0`) | Illegal Instruction (cause 2; `mcounteren[31:3]==0`) |
 | `Zicbom` (`cbo.{inval,clean,flush}`) | Always permitted (PMP + RAM-only enforced) | Gated by `menvcfg.{CBIE,CBCFE}` (`CBIE=01` runs `inval` as flush) | Gated by `menvcfg` + `senvcfg` (`01` overrides `11` to flush) |
 | `Zicboz` (`cbo.zero`) | Always permitted (W-PMP + RAM-only enforced) | Gated by `menvcfg.CBZE` (bit 7; Sv39 Store `W+A+D` + W-PMP + RAM-only enforced) | Gated by `menvcfg.CBZE && senvcfg.CBZE` (Sv39 Store `W+A+D` + W-PMP + RAM-only enforced) |
+| `Sstc` (`stimecmp` `0x14D`) | Always RW | RW iff `menvcfg.STCE == 1 && mcounteren.TM == 1` (else cause 2); drives RO `mip.STIP`/`sip.STIP` via `mtime >= stimecmp` when `STCE == 1` | Illegal Instruction (cause 2) |
+| `Svpbmt` (Sv39 leaf PTE `[62:61]`) | Bypassed (Bare/M-mode emits `PBMT = PMA`) | Active when `menvcfg.PBMTE == 1` (`00=PMA`, `01=NC`, `10=IO`, `11=PageFault`; non-leaf `[62:61]` must be `0`) | Same Sv39 leaf `PBMT` rules when `menvcfg.PBMTE == 1` |
 | `Zicond` (`czero.{eqz,nez}`), `Zifencei` (`FENCE.I`), `Zihintntl`, `Zicbop`, `Zihintpause` (`PAUSE`) | Legal | Legal | Legal |
 | `Zimop` (`MOP.R.0..31`, `MOP.RR.0..7`) & `Zcmop` (`C.MOP.{1..15}`) | Legal (`rd = 0` / NOP) | Legal (`rd = 0` / NOP) | Legal (`rd = 0` / NOP) |
 

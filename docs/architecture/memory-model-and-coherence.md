@@ -12,13 +12,14 @@ and atomic instructions, Cyclone V SDRAM inter-bank ordering, and HPS↔core
 coherence work together on Ingrid's current `master` RTL.
 
 > [!NOTE]
-> **Integrated Virtual Memory (Bare + Sv39 on `ingrid_spade_core`):**
+> **Integrated Virtual Memory (Bare + Sv39 + `Svpbmt` on `ingrid_spade_core`):**
 > `ingrid_spade_core` integrates `src/mmu.spade` (**Bare** `MODE=0` and
-> **Sv39** `MODE=8`, read-only `Svade`, 16-entry unified FF TLB, `SFENCE.VMA`,
-> `mstatus.{MPRV,MXR,SUM,TVM}`, and delegated page faults `12`/`13`/`15`),
-> closed at 50 MHz across all 4 Cyclone V corners and verified on live
-> DE10-Nano silicon with OpenSBI v1.6 and the S-mode Zig kernel
-> (`satp = 0x8000000000080040`). See
+> **Sv39** `MODE=8`, read-only `Svade`, ratified **`Svpbmt` v1.0** page-based
+> memory types `PMA`/`NC`/`IO` via `menvcfg.PBMTE`, 16-entry unified FF TLB,
+> `SFENCE.VMA`, `mstatus.{MPRV,MXR,SUM,TVM}`, and delegated page faults
+> `12`/`13`/`15`), closed at 80 MHz across all 4 Cyclone V corners and verified
+> on live DE10-Nano silicon with OpenSBI v1.6, the S-mode Zig kernel, and
+> Buildroot Linux 6.12 LTS. See
 > [Sv39 MMU](../core-overview/mmu-sv39.md),
 > [ADR-35: Sv39 MMU Architecture & Contract](../history/decisions/35-sv39-mmu-architecture-and-contract.md),
 > and [Bring-Up Log 37](../history/bringup-log/37-sv39-plic-opensbi-board-bringup.md).
@@ -39,7 +40,7 @@ space partitions into five distinct PMA classes enforced jointly by
 | **Shared BRAM** (`onchip_memory2_0.s2`) | `0x0000_0000`–`0x0000_7FFF` (32 KiB) | **Uncached** (bypasses L1) | Direct to `avm`; auto-drains dirty DDR banks first | `readLatency = 1` + QSys `core_pll`↔`clk_0` (50 MHz) handshake crosser | **Allowed** (`is_bram = 1`, single-hart core-local) | `cbo.inval`: L1 no-op; `cbo.clean`/`flush`: 7 low-bus readbacks + DDR drain; `cbo.zero`: 4×64b `SD 0` | Fetch: 2 B (`IALIGN=16`); Data/Atomic: natural 1/2/4/8 B; CBO: any byte in 32 B block | Natural-alignment, PMP, or `>32b` trap pre-bus |
 | **Core MMIO — Mailbox** (`ingrid_mailbox.s0`) | `0x0002_0000`–`0x0002_00FF` (256 B) | **Uncached**, side-effecting | Direct to `avm`; auto-drains dirty DDR banks first | `readLatency = 1` + QSys `core_pll`↔`clk_0` (50 MHz) handshake crosser | **Denied** (`amo_allowed = 0`, pre-bus cause 5/7) | **Denied** (`!amo_allowed`, pre-bus cause 7, `tval = rs1`) | 8 B register grid; natural 1/2/4/8 B Avalon lane steering | Pre-bus trap for atomics/CBO; PMP enforced pre-bus |
 | **Core MMIO — Native Peripherals** (`ingrid_uart`, `ingrid_clint`, `ingrid_cache_ctrl.s0`, `ingrid_hdmi`, `ingrid_plic.s0`) | `0x0002_0100`–`0x0002_05FF`, `0x0002_4000`–`0x0002_4FFF`, `0x0002_8000`–`0x0002_FFFF` & `0x0C00_0000`–`0x0C3F_FFFF` (4 MiB PLIC) | **Uncached**, side-effecting | Direct to `avm` (no auto-drain; not HPS-visible BRAM/mailbox) | **Latency 0** (CSRs) / **Latency 1** (HDMI Font/Cell RAM), native `core_pll` (80 MHz default; `hdmi_pll_reconfig` at `0x20600` via QSys `clk_0` crosser) | **Denied** (`amo_allowed = 0`, pre-bus cause 5/7) | **Denied** (`!amo_allowed`, pre-bus cause 7, `tval = rs1`) | 8 B register grid (32-bit aligned words inside 64-bit lanes for PLIC); UART lane 0, CLINT/`cache_ctrl`/HDMI CSRs 64 B | Pre-bus trap for atomics/CBO; PMP enforced pre-bus |
-| **DDR3 Main Memory** (`ingrid_cache_l1_v0` → `hps_0.f2h_sdram0_data`) | `0x8000_0000`–`0x83FF_FFFF` (64 MiB ↔ HPS phys `0x3000_0000`–`0x33FF_FFFF`) | **Cached** in unified 16 KiB DM L1 (32 B lines) | **Synchronous write-through, no-write-allocate**, zero posted write buffer; sets `dirty_bank_mask[addr[14:12]]` | Hit: 3 `core_pll` cycles (`Idle -> Lookup -> ReadAckRespond`); Miss: 256-bit `f2h_sdram0` latency (hard SDRAM CDC, `core_pll`) | **Allowed** (`is_ddr = 1`, single-hart core-local) | `cbo.inval`: targeted L1 line inval (zero DDR); `cbo.clean`: DDR bank drain (keeps L1 hit); `cbo.flush`: DDR bank drain + targeted L1 line inval | Fetch: 2 B (`IALIGN=16`); Data/Atomic: natural 1/2/4/8 B; CBO: any byte in 32 B block | Hardwired `avm_ddr` prefix `6'b001100` prevents access outside 64 MiB carveout |
+| **DDR3 Main Memory** (`ingrid_cache_l1_v0` → `hps_0.f2h_sdram0_data`) | `0x8000_0000`–`0x83FF_FFFF` (64 MiB ↔ HPS phys `0x3000_0000`–`0x33FF_FFFF`) | **Cached** (`PMA` default) in unified 16 KiB DM L1 (32 B lines); **bypassed** (`core_uncached = 1`, no L1 hit / no refill allocation) when Sv39 `Svpbmt` sets `PBMT = NC (01)` or `IO (10)` | **Synchronous write-through, no-write-allocate**, zero posted write buffer; sets `dirty_bank_mask[addr[14:12]]` (and `ddr_dirty_q`); `PBMT = IO` auto-drains `ddr_dirty_q` before issuing | Hit: 3 `core_pll` cycles (`Idle -> Lookup -> ReadAckRespond`); Miss or `NC`/`IO` uncached read: 256-bit `f2h_sdram0` latency (hard SDRAM CDC, `core_pll`) | **Allowed** (`is_ddr = 1`, single-hart core-local) | `cbo.inval`: targeted L1 line inval (zero DDR); `cbo.clean`: DDR bank drain (keeps L1 hit); `cbo.flush`: DDR bank drain + targeted L1 line inval | Fetch: 2 B (`IALIGN=16`); Data/Atomic: natural 1/2/4/8 B; CBO: any byte in 32 B block | Hardwired `avm_ddr` prefix `6'b001100` prevents access outside 64 MiB carveout |
 | **Unmapped 32-bit Addresses** | Any other `0x0000_0000`–`0xFFFF_FFFF` | **Intercepted locally** in wrapper (never reaches `avm` or `avm_ddr`) | Dropped locally with zero bus traffic | Latency 0 local read (`64'd0` immediately) | **Denied** (`amo_allowed = 0`, pre-bus cause 5/7) | **Denied** (`!amo_allowed`, pre-bus cause 7, `tval = rs1`) | Fetch/Load/Store still checked for PMP & alignment first | **No core trap** on plain fetch/load/store (Avalon-MM lacks `response` port); latches sticky `CACHE_CTRL.STATUS.ERR_UNMAPPED` (`[7]`) |
 | **Upper-64-bit Addresses (`addr[63:32] != 0`)** | `0x0000_0001_0000_0000`–`0xFFFF_FFFF_FFFF_FFFF` | Never reaches bus or wrapper | Never emitted | Never emitted | **Denied** (`!data_in_range`, pre-bus cause 5/7) | **Denied** (`!data_in_range`, pre-bus cause 7, `tval = rs1`) | Checked before alignment (`!data_in_range` > alignment) | **Synchronous Access Fault** pre-bus: cause `1` (fetch), `5` (load/`LR`), `7` (store/`SC`/`AMO`/`cbo.*`), `tval = full 64-bit addr` |
 
@@ -49,6 +50,21 @@ space partitions into five distinct PMA classes enforced jointly by
 > targeting an unmapped 32-bit address with `LR`, `SC`, `AMO`, or `cbo.*`
 > raises an architectural Access Fault (cause 5 or 7) and **never** reaches
 > the wrapper's unmapped sink or sets `CACHE_CTRL.STATUS.ERR_UNMAPPED`.
+
+### Page-Based Memory Types (`Svpbmt` v1.0) & Hardware Enforcement
+
+When `menvcfg.PBMTE == 1` (`menvcfg[62]`) and Sv39 translation is active, leaf
+PTE bits `[62:61]` override the region's default cacheability and ordering
+attributes via the registered 2-bit sideband `avm_pbmt[1:0]` exported by
+`ingrid_spade_core` (`PendingCmd.avm_pbmt` in `src/memory_unit.spade`, fed from
+`pa_pbmt_r` in `src/main.spade` — zero combinational critical path):
+
+| `avm_pbmt[1:0]` | `Svpbmt` Type | Applies To | L1 Cache (`ingrid_cache_l1_v0`) Behavior | Cyclone V Ordering (`ingrid_spade_core_wrapper`) |
+|---|---|---|---|---|
+| `2'b00` | **`PMA`** (default) | Bare/M-mode bypass, Sv39 PTW PTE reads, and `PBMT = 00` leaves | Normal cached DDR3 reads/writes (hit/allocate); uncached low-bus | Normal (`dirty_bank_mask` auto-drain only on BRAM/mailbox writes and explicit fences) — **0 extra cycles** |
+| `2'b01` | **`NC`** (non-cacheable, weakly ordered) | `PBMT = 01` leaves (fetch beat 1/2, load/store, LR/SC/AMO, `cbo.zero`) | `core_uncached = 1`: **reads bypass L1 hit** (always fetch fresh 256-bit line from `avm_ddr`) and **do not allocate into L1** (`do_refill = ddr_read_arrived && !req_uncached`); **writes** write synchronously through to `avm_ddr` (no-write-allocate) while updating any matching cached `PMA` alias via `do_write_hit` | Weakly ordered like `PMA` (records `dirty_bank_mask` on DDR writes) — **0 extra ordering cycles** |
+| `2'b10` | **`IO`** (non-cacheable, strongly ordered) | `PBMT = 10` leaves (fetch beat 1/2, load/store, LR/SC/AMO, `cbo.zero`) | Same `core_uncached = 1` L1 read bypass, no-allocate, and alias-coherent write-through as `NC` | **Strongly ordered:** if `ddr_dirty_q && !cache_busy` (`ddr_dirty_q` is the registered shadow of `|dirty_bank_mask_q`), `auto_drain_needed` gates both low-bus and `ingrid_cache_l1_v0` and drains all dirty DDR banks (`OWNER_AUTO`) **before** issuing the `IO` read or write; accepted `IO` DDR writes set `dirty_bank_mask_q[bank]`/`ddr_dirty_q` so subsequent `IO` accesses, BRAM/mailbox writes, or `FENCE` strictly order after them |
+| `2'b11` | Reserved | Never emitted on `avm_pbmt` | N/A | Always traps **`PageFault`** (`12`/`13`/`15`) inside `ingrid_spade_mmu` (priority over `PA >= 4 GiB` `AccessFault`) |
 
 ---
 
@@ -194,7 +210,7 @@ DDR master (`AvalonMasterMM<256, 26>` → `hps_0.f2h_sdram0_data`).
 | **Organization** | **16 KiB** direct-mapped unified I + D cache (`512 sets × 32-byte lines`, `WAYS = 1`). Address split (`core_address[25:0]`): `[25:14]` 12-bit tag \| `[13:5]` 9-bit set index \| `[4:3]` 64-bit lane (`0..3`) \| `[2:0]` ignored (byte lanes come from `core_byteenable[7:0]`). |
 | **Storage (17 M10Ks)** | Portable `std::mem::simple_dual_port_ram` (no vendor IP, no byte enables): `1 × [uint<12>; 512]` tag RAM + `4 × [uint<64>; 512]` lane RAMs → **17 Cyclone V M10Ks** (`1 + 4 × 4`). Valid state is a **512-bit FF bitmask** (`valid: uint<512>`) for 1-cycle reset and global invalidation. |
 | **Write Policy** | **Synchronous write-through, no-write-allocate, zero posted write buffer.** On a write hit (`Lookup`), `merge_u64` byte-merges `req_wdata` into the matching lane RAM before `IssueWrite`; write misses do not allocate or evict. `core_waitrequest` stays `1` throughout `IssueWrite` and deasserts for one registered cycle in `WriteAck` only **after** DDR accepts `ddr_write` (zero combinational path from `ddr_waitrequest` to `core_waitrequest`). Writes with `core_byteenable == 0` complete locally in `WriteAck` with zero DDR traffic. |
-| **Read Policy** | Read hit serves `saved_rdata` in `ReadAckRespond` (3 cycles from presenting `core_read`: `Idle -> Lookup -> ReadAckRespond`, zero DDR traffic). Read miss fetches a full 256-bit line (`ddr_byteenable = 32'hFFFF_FFFF`, 32-byte aligned `ddr_address[4:0] == 0`), fills tag + all 4 lane RAMs + `valid[index]`, and returns the requested lane (supports both latency-0 and delayed `ddr_readdatavalid`). |
+| **Read Policy** | Read hit (`cache_hit && !req_uncached`) serves `saved_rdata` in `ReadAckRespond` (3 cycles from presenting `core_read`: `Idle -> Lookup -> ReadAckRespond`, zero DDR traffic). Cached read misses fetch a full 256-bit line (`ddr_byteenable = 32'hFFFF_FFFF`, 32-byte aligned `ddr_address[4:0] == 0`), fill tag + all 4 lane RAMs + `valid[index]`, and return the requested lane (latency-0 or delayed `ddr_readdatavalid`). **Uncached (`Svpbmt` `NC`/`IO`, `core_uncached == 1`) reads** bypass L1 hit to always fetch fresh data from `avm_ddr` and suppress L1 refill allocation (`do_refill = ddr_read_arrived && !req_uncached`). |
 | **Global vs. Targeted Invalidation** | **Global (`inval_req/ack`):** clears all 512 valid FFs in 1 cycle (`InvalAck`), zero DDR traffic. **Targeted single-line (`inval_line_req/addr/ack`):** captures `{inval_line_addr[25:14], inval_line_addr[13:5]}` (ignoring `[4:0]`), performs a 1-cycle synchronous tag-RAM read in `InvalLineLookup`, and clears `valid[index]` **only when `tag_rdata == req_tag`** — preserving unrelated tags mapped to the same set and all other sets, with **zero DDR traffic**. |
 | **Maintenance Priority & Mid-Flight Behavior** | Strict priority: **`drain_req > inval_req > inval_line_req > core bus commands`**. If asserted mid-transaction, the active DDR read or write completes and retires cleanly (`WriteAck` or `ReadAckRespond`) first, then transitions directly into the maintenance state, blocking any back-to-back core command without breaking Avalon command stability. |
 | **Reset Contract** | Receives **hard `rst` only** (`core_reset_controller.reset_out`). **Never** pulsed during warm core restart; warm restart drains and invalidates the cache via `drain_req` and `inval_req`. |
@@ -287,14 +303,16 @@ drained first.
       word address `{6'b001100, 11'b0, b[2:0], 7'b0}` (HPS physical byte
       address `0x3000_0000 + (b << 12)`), clearing `dirty_bank_mask_q[b]` when
       `avm_ddr_readdatavalid` returns.
-3. **Automatic Drain Before HPS-Visible Low-Bus Writes:** Whenever the core
-   presents a write to **BRAM (`0x0000_0000..0x0000_7FFF`)** or
-   **`ingrid_mailbox` (`0x0002_0000..0x0002_00FF`)** while
-   `dirty_bank_mask_q != 8'h00`, the wrapper asserts `auto_drain_needed`, holds
-   `core_avm_waitrequest = 1`, completes Platform DDR Drain for every dirty
-   bank, and only **then** forwards the BRAM/mailbox write onto `avm`. Core
-   firmware publishing a DDR buffer and then writing a BRAM flag, IPC slot, or
-   `HPS_NOTIFY` is therefore guaranteed that HPS observes committed DDR data.
+3. **Automatic Drain Before HPS-Visible Low-Bus Writes & `Svpbmt` `IO` Accesses:**
+   Whenever the core presents a write to **BRAM (`0x0000_0000..0x0000_7FFF`)** or
+   **`ingrid_mailbox` (`0x0002_0000..0x0002_00FF`)**, OR **any read or write
+   with `avm_pbmt == 2'b10` (`IO`)** targeting DDR3 or the low bus, while
+   `ddr_dirty_q` (`|dirty_bank_mask_q`) is set (and `!cache_busy`), the wrapper
+   asserts `auto_drain_needed`, holds `core_avm_waitrequest = 1`, completes
+   Platform DDR Drain (`OWNER_AUTO`) for every dirty bank, and only **then**
+   forwards the access. Core firmware publishing a DDR buffer and then writing
+   a BRAM flag, IPC slot, `HPS_NOTIFY`, or strongly-ordered `IO` page is
+   therefore guaranteed strict visibility across Cyclone V SDRAM banks.
 
 ### Dual-Port BRAM & SPSC Handoff Protocols
 

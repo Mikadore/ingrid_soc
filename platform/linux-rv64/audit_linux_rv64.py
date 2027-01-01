@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Static binary, ABI, ISA, and DTB audit for Ingrid RV64IMAC Linux (c44bfc2).
+"""Static binary, ABI, ISA, and DTB audit for Ingrid RV64IMAC Linux.
 
 Verifies before silicon execution that:
 1. ``Image`` has a valid RISC-V Linux header (``RSC\\x05`` at +0x30) and fits
@@ -8,11 +8,12 @@ Verifies before silicon execution that:
    compiled with strict soft-float ABI (``EF_RISCV_FLOAT_ABI == 0``).
 3. Executable sections in BOTH ``vmlinux`` and ``busybox`` contain:
    - ZERO floating-point (F/D) or vector (V) instructions (32-bit or RV64C),
-   - ZERO ``Zicboz`` (``cbo.zero``) instructions (absent from ``c44bfc2``),
-   - ZERO ``Zicond`` (``czero.eqz`` / ``czero.nez``) instructions (absent from ``c44bfc2``).
+   - Supported Ingrid extensions (``Zicbom``, ``Zicboz``, ``Zicond``, and
+     ``Sstc`` ``stimecmp`` CSR ``0x14D`` accesses) are permitted and counted.
 4. ``ingrid-linux.dtb`` is a valid FDT (< 64 KiB) advertising Sv39 +
-   ``earlycon=sbi`` + ``console=hvc0`` + ``rdinit=/init`` and omitting
-   ``zicboz`` / ``zicond``.
+   ``earlycon=sbi`` + ``console=hvc0`` + ``rdinit=/init`` + canonical
+   ``riscv,isa-base`` / ``riscv,isa-extensions`` including ``zicboz``,
+   ``zicond``, ``sstc``, ``svpbmt``, and ``riscv,cboz-block-size``.
 """
 
 from __future__ import annotations
@@ -184,6 +185,7 @@ def scan_elf_isa(elf_path: Path, label: str, max_reported: int = 20) -> tuple[li
         "zicboz": 0,
         "zicond": 0,
         "zicbom": 0,
+        "sstc": 0,
     }
     examples: list[str] = []
 
@@ -269,11 +271,6 @@ def scan_elf_isa(elf_path: Path, label: str, max_reported: int = 20) -> tuple[li
                         if funct3 == 0b010 and rd == 0:
                             if imm12 == 0x004:
                                 counts["zicboz"] += 1
-                                if len(examples) < max_reported:
-                                    examples.append(
-                                        f"{label} {sec_name} @ {pc:#x}: forbidden Zicboz "
-                                        f"cbo.zero (0x{word:08x}) on c44bfc2"
-                                    )
                             elif imm12 in (0x000, 0x001, 0x002):
                                 counts["zicbom"] += 1
                     elif opcode == 0x33:
@@ -282,20 +279,17 @@ def scan_elf_isa(elf_path: Path, label: str, max_reported: int = 20) -> tuple[li
                         funct7 = (word >> 25) & 0x7F
                         if funct7 == 0x07 and funct3 in (5, 7):
                             counts["zicond"] += 1
-                            if len(examples) < max_reported:
-                                examples.append(
-                                    f"{label} {sec_name} @ {pc:#x}: forbidden Zicond "
-                                    f"czero.* (0x{word:08x}) on c44bfc2"
-                                )
+                    elif opcode == 0x73:
+                        # SYSTEM Zicsr: count Sstc stimecmp (0x14D) accesses (allowed).
+                        funct3 = (word >> 12) & 0x7
+                        csr = (word >> 20) & 0xFFF
+                        if funct3 in (1, 2, 3, 5, 6, 7) and csr == 0x14D:
+                            counts["sstc"] += 1
                     off += 4
 
     issues.extend(examples)
     if counts["fp_vec"] > 0:
         issues.append(f"{label}: found {counts['fp_vec']} forbidden FP/V instructions")
-    if counts["zicboz"] > 0:
-        issues.append(f"{label}: found {counts['zicboz']} forbidden Zicboz cbo.zero instructions")
-    if counts["zicond"] > 0:
-        issues.append(f"{label}: found {counts['zicond']} forbidden Zicond czero.* instructions")
 
     return issues, {**meta, **counts}
 
@@ -318,14 +312,21 @@ def audit_dtb(dtb_path: Path) -> tuple[list[str], int]:
     if version < 17:
         issues.append(f"dtb: unexpected FDT version {version}")
 
-    for required in (b"earlycon=sbi", b"console=hvc0", b"rdinit=/init", b"riscv,sv39"):
+    for required in (
+        b"earlycon=sbi",
+        b"console=hvc0",
+        b"rdinit=/init",
+        b"riscv,sv39",
+        b"riscv,isa-base",
+        b"riscv,isa-extensions",
+        b"zicboz",
+        b"zicond",
+        b"sstc",
+        b"svpbmt",
+        b"riscv,cboz-block-size",
+    ):
         if required not in dtb_bytes:
             issues.append(f"dtb: missing required string {required.decode()!r}")
-    for forbidden in (b"zicboz", b"zicond", b"cboz-block-size"):
-        if forbidden in dtb_bytes:
-            issues.append(
-                f"dtb: contains {forbidden.decode()!r}, which is unimplemented on c44bfc2"
-            )
     return issues, len(dtb_bytes)
 
 
@@ -377,7 +378,7 @@ def audit_linux_rv64(
     issues.extend(dtb_issues)
 
     lines = [
-        f"Linux RV64IMAC (c44bfc2) audit: {'PASS' if not issues else 'FAIL'}",
+        f"Linux RV64IMAC audit: {'PASS' if not issues else 'FAIL'}",
         f"image: {image_path} ({image_size} bytes / {image_size / (1024 * 1024):.2f} MiB)",
         f"image_header: magic2={magic2!r} text_offset={text_offset:#x} "
         f"runtime_size={runtime_image_size} bytes ({runtime_image_size / (1024 * 1024):.2f} MiB)",
@@ -387,11 +388,13 @@ def audit_linux_rv64(
         f"vmlinux: {vmlinux_path} (e_flags={vm_stats['flags']:#x}, "
         f"exec={vm_stats['exec_bytes']} B, insns={vm_stats['insn_16']}+{vm_stats['insn_32']}, "
         f"fp_vec={vm_stats['fp_vec']}, zicboz={vm_stats['zicboz']}, "
-        f"zicond={vm_stats['zicond']}, zicbom={vm_stats['zicbom']})",
+        f"zicond={vm_stats['zicond']}, zicbom={vm_stats['zicbom']}, "
+        f"sstc={vm_stats['sstc']})",
         f"busybox: {busybox_path} (e_flags={bb_stats['flags']:#x}, "
         f"exec={bb_stats['exec_bytes']} B, insns={bb_stats['insn_16']}+{bb_stats['insn_32']}, "
         f"fp_vec={bb_stats['fp_vec']}, zicboz={bb_stats['zicboz']}, "
-        f"zicond={bb_stats['zicond']}, zicbom={bb_stats['zicbom']})",
+        f"zicond={bb_stats['zicond']}, zicbom={bb_stats['zicbom']}, "
+        f"sstc={bb_stats['sstc']})",
     ]
     for issue in issues:
         lines.append(f"ERROR: {issue}")

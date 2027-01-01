@@ -2,8 +2,9 @@
 
 The repository root is the Swim project. `ingrid_spade_core` is a sequential
 **RV64IMACSU + `Zicsr` + `Zicntr` + `Zihpm` (0-mapped) + `Zifencei` + `Zba` +
-`Zbb` + `Zbs` + `Zcb` + `Zicbom` + `Zicbop` + `Zihintntl` + `Zihintpause` +
-`Zimop` + `Zcmop`** M/S/U-mode core with **integrated Bare/Sv39 MMU**
+`Zbb` + `Zbs` + `Zcb` + `Zicbom` + `Zicbop` + `Zicboz` + `Zicond` +
+`Zihintntl` + `Zihintpause` + `Zimop` + `Zcmop` + `Sstc` + `Svpbmt`** M/S/U-mode
+core with **integrated Bare/Sv39 MMU**
 (`src/mmu.spade`, 16-entry TLB, `SFENCE.VMA`) connecting fetch,
 decompressor (`src/decompress.spade`), decoder (`src/decode.spade`), register
 file, registered ALU (`src/alu.spade`), bitmanip unit (`src/bitmanip.spade`),
@@ -16,10 +17,10 @@ Ingrid's current single-beat, byte-enabled, explicit-`readdatavalid`,
 `waitrequestAllowance = 0` traffic subset live in `src/avalon_mm.spade`; the
 memory adapter, core, UART, CLINT, L1 cache, and adapter test top all use it
 without changing their exported flat HDL ports. It implements the unprivileged
-RV64IMAC base + bitmanip/compressed/cache/hint/MOP extensions, genuine `WFI`
+RV64IMAC base + bitmanip/compressed/cache/hint/MOP + `Sstc`/`Svpbmt` extensions, genuine `WFI`
 ([HPS Boot Handoff](../../features/hps-boot-handoff.md)), Machine/Supervisor/User
-privilege modes with 8-entry PMP (`pmpcfg0`/`pmpaddr0..7`), and 131 CSRs (44
-M/S/PMP/`Zicntr`/envcfg CSRs + 87 hardwired-zero `Zihpm` v0 CSRs, with
+privilege modes with 8-entry PMP (`pmpcfg0`/`pmpaddr0..7`), and 132 CSRs (45
+M/S/PMP/`Zicntr`/`Sstc`/envcfg CSRs + 87 hardwired-zero `Zihpm` v0 CSRs, with
 `csr[11:10] == 2'b11` read-only write-trap enforcement), the six Zicsr
 operations, `MRET`/`SRET`, the documented synchronous trap causes, and the three
 level-sensitive interrupt inputs (`irq_external`, `irq_software`, `irq_timer`).

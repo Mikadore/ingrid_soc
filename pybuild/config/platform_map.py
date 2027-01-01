@@ -587,10 +587,41 @@ class PlatformMapConfig:
     opensbi_fw_text_start: int = 0x8000_0000
     opensbi_dtb_addr: int = 0x801F_0000
     opensbi_jump_addr: int = 0x8020_0000
-    #: Full RISC-V ISA string advertised in ``/cpus/cpu@0`` of ``ingrid.dts``.
+    #: Base RISC-V ISA (``riscv,isa-base``) advertised in ``/cpus/cpu@0``.
+    cpu_isa_base: str = "rv64i"
+    #: Canonical RISC-V ISA extension list (``riscv,isa-extensions``) in
+    #: RISC-V Unprivileged Spec / Linux 6.12 DT binding order:
+    #: single-letter base/extensions (i,m,a,c), multi-letter Z* grouped by
+    #: base letter (Zi*, Zc*, Zb*) alphabetically within each group, then S*
+    #: alphabetically (sstc before svpbmt).
+    cpu_isa_extensions: tuple[str, ...] = (
+        "i",
+        "m",
+        "a",
+        "c",
+        "zicbom",
+        "zicbop",
+        "zicboz",
+        "zicntr",
+        "zicond",
+        "zicsr",
+        "zifencei",
+        "zihintntl",
+        "zihintpause",
+        "zihpm",
+        "zimop",
+        "zcb",
+        "zcmop",
+        "zba",
+        "zbb",
+        "zbs",
+        "sstc",
+        "svpbmt",
+    )
+    #: Full canonical RISC-V ISA string (``riscv,isa``) advertised in ``/cpus/cpu@0``.
     cpu_isa_string: str = (
-        "rv64imac_zifencei_zicsr_zicntr_zihpm_zba_zbb_zbs_zcb_"
-        "zicbom_zicbop_zicboz_zicond_zihintntl_zihintpause_zimop_zcmop"
+        "rv64imac_zicbom_zicbop_zicboz_zicntr_zicond_zicsr_zifencei_"
+        "zihintntl_zihintpause_zihpm_zimop_zcb_zcmop_zba_zbb_zbs_sstc_svpbmt"
     )
 
     def __post_init__(self) -> None:
@@ -1554,3 +1585,21 @@ def validate_platform_map(cfg: PlatformMapConfig) -> None:
     for reason in cfg.reasons:
         if reason.value < 0 or reason.value > 0xFF:
             raise ValueError(f"reason {reason.name} must fit in one byte")
+
+    # --- CPU ISA DT properties consistency -------------------------------
+    if cfg.cpu_isa_base not in {"rv32i", "rv32e", "rv64i", "rv128i"}:
+        raise ValueError(f"unsupported cpu_isa_base {cfg.cpu_isa_base!r}")
+    if not cfg.cpu_isa_extensions:
+        raise ValueError("cpu_isa_extensions must be non-empty")
+    if len(set(cfg.cpu_isa_extensions)) != len(cfg.cpu_isa_extensions):
+        raise ValueError("cpu_isa_extensions must not contain duplicates")
+    single_exts = [ext for ext in cfg.cpu_isa_extensions if len(ext) == 1]
+    multi_exts = [ext for ext in cfg.cpu_isa_extensions if len(ext) > 1]
+    expected_isa = cfg.cpu_isa_base[:-1] + "".join(single_exts)
+    if multi_exts:
+        expected_isa += "_" + "_".join(multi_exts)
+    if cfg.cpu_isa_string != expected_isa:
+        raise ValueError(
+            f"cpu_isa_string {cfg.cpu_isa_string!r} does not match "
+            f"cpu_isa_base/cpu_isa_extensions ({expected_isa!r})"
+        )
