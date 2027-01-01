@@ -48,6 +48,11 @@ FAULT_ACCESS = 2
 SATP_MODE_BARE = 0
 SATP_MODE_SV39 = 8
 
+PBMT_PMA = 0
+PBMT_NC = 1
+PBMT_IO = 2
+PBMT_RESERVED = 3
+
 PTE_V = 1 << 0
 PTE_R = 1 << 1
 PTE_W = 1 << 2
@@ -80,10 +85,12 @@ def make_pte(
     a: int = 0,
     d: int = 0,
     rsw: int = 0,
+    pbmt: int = 0,
     reserved_hi: int = 0,
 ) -> int:
     return (
         ((reserved_hi & 0x3FF) << 54)
+        | ((pbmt & 0x3) << 61)
         | ((ppn & ((1 << 44) - 1)) << 10)
         | ((rsw & 0x3) << 8)
         | ((d & 1) << 7)
@@ -124,13 +131,14 @@ def sv39_reference_translate(
     mpp: int,
     mxr: bool,
     sum_bit: bool,
+    pbmte: bool = False,
     mem: dict[int, int],
     pmp_allow_fn: Callable[[int], bool] | None = None,
     bus_fault_addrs: set[int] | None = None,
-) -> tuple[int, int, bool]:
-    """Independent Sv39 + Bare + Svade + PMP + 32-bit PA reference model.
+) -> tuple[int, int, bool, int]:
+    """Independent Sv39 + Bare + Svade + Svpbmt + PMP + 32-bit PA reference model.
 
-    Returns ``(paddr32, fault, eff_is_m_mode)``.
+    Returns ``(paddr32, fault, eff_is_m_mode, pbmt)``.
     """
     vaddr &= MASK64
     satp &= MASK64
@@ -141,15 +149,15 @@ def sv39_reference_translate(
     # Bare mode or effective M-mode bypasses translation.
     if eff_is_m or satp_mode != SATP_MODE_SV39:
         if (vaddr >> 32) != 0:
-            return (0, FAULT_ACCESS, eff_is_m)
-        return (vaddr & MASK32, FAULT_NONE, eff_is_m)
+            return (0, FAULT_ACCESS, eff_is_m, PBMT_PMA)
+        return (vaddr & MASK32, FAULT_NONE, eff_is_m, PBMT_PMA)
 
     # Canonical 39-bit virtual address check.
     bit38 = (vaddr >> 38) & 1
     upper25 = (vaddr >> 39) & ((1 << 25) - 1)
     expected_upper = ((1 << 25) - 1) if bit38 else 0
     if upper25 != expected_upper:
-        return (0, FAULT_PAGE, False)
+        return (0, FAULT_PAGE, False, PBMT_PMA)
 
     ppn = satp & ((1 << 44) - 1)
     vpns = (
@@ -161,12 +169,12 @@ def sv39_reference_translate(
     for level in (2, 1, 0):
         # 32-bit physical bus limit on PTE fetch address.
         if (ppn >> 20) != 0:
-            return (0, FAULT_ACCESS, False)
+            return (0, FAULT_ACCESS, False, PBMT_PMA)
         pte_addr = ((ppn & 0xFFFFF) << 12) | (vpns[level] << 3)
         if pmp_allow_fn is not None and not pmp_allow_fn(pte_addr):
-            return (0, FAULT_ACCESS, False)
+            return (0, FAULT_ACCESS, False, PBMT_PMA)
         if bus_fault_addrs is not None and pte_addr in bus_fault_addrs:
-            return (0, FAULT_ACCESS, False)
+            return (0, FAULT_ACCESS, False, PBMT_PMA)
 
         pte = mem.get(pte_addr, 0) & MASK64
         v = (pte >> 0) & 1
@@ -176,50 +184,58 @@ def sv39_reference_translate(
         u = (pte >> 4) & 1
         a = (pte >> 6) & 1
         d = (pte >> 7) & 1
-        reserved_hi = (pte >> 54) & 0x3FF
+        pte_pbmt = (pte >> 61) & 0x3
+        res_other = ((pte >> 54) & 0x27F) != 0  # pte[63] or pte[60:54]
         pte_ppn = (pte >> 10) & ((1 << 44) - 1)
 
-        if v == 0 or (r == 0 and w == 1) or reserved_hi != 0:
-            return (0, FAULT_PAGE, False)
+        if v == 0 or (r == 0 and w == 1) or res_other:
+            return (0, FAULT_PAGE, False, PBMT_PMA)
 
         if r == 0 and x == 0:
-            # Non-leaf pointer PTE: D/A/U reserved (must be 0); level 0 cannot descend.
-            if level == 0 or d != 0 or a != 0 or u != 0:
-                return (0, FAULT_PAGE, False)
+            # Non-leaf pointer PTE: D/A/U and PBMT[62:61] reserved (must be 0); level 0 cannot descend.
+            if level == 0 or d != 0 or a != 0 or u != 0 or pte_pbmt != 0:
+                return (0, FAULT_PAGE, False, PBMT_PMA)
             ppn = pte_ppn
             continue
 
-        # Leaf PTE: check superpage alignment, permissions, privilege, and Svade A/D
+        # Leaf PTE: check Svpbmt, superpage alignment, permissions, privilege, and Svade A/D
         # BEFORE the 32-bit physical-address upper-bit check.
+        if pbmte:
+            if pte_pbmt == PBMT_RESERVED:
+                return (0, FAULT_PAGE, False, PBMT_PMA)
+        else:
+            if pte_pbmt != 0:
+                return (0, FAULT_PAGE, False, PBMT_PMA)
+
         if level == 2 and (pte_ppn & 0x3FFFF) != 0:
-            return (0, FAULT_PAGE, False)
+            return (0, FAULT_PAGE, False, PBMT_PMA)
         if level == 1 and (pte_ppn & 0x1FF) != 0:
-            return (0, FAULT_PAGE, False)
+            return (0, FAULT_PAGE, False, PBMT_PMA)
 
         if access == ACCESS_FETCH and not x:
-            return (0, FAULT_PAGE, False)
+            return (0, FAULT_PAGE, False, PBMT_PMA)
         if access == ACCESS_LOAD and not (r or (mxr and x)):
-            return (0, FAULT_PAGE, False)
+            return (0, FAULT_PAGE, False, PBMT_PMA)
         if access == ACCESS_STORE and not w:
-            return (0, FAULT_PAGE, False)
+            return (0, FAULT_PAGE, False, PBMT_PMA)
 
         if eff_priv == PRIV_U:
             if not u:
-                return (0, FAULT_PAGE, False)
+                return (0, FAULT_PAGE, False, PBMT_PMA)
         else:  # eff_priv == PRIV_S
             if access == ACCESS_FETCH and u:
-                return (0, FAULT_PAGE, False)
+                return (0, FAULT_PAGE, False, PBMT_PMA)
             if access != ACCESS_FETCH and u and not sum_bit:
-                return (0, FAULT_PAGE, False)
+                return (0, FAULT_PAGE, False, PBMT_PMA)
 
         if not a:
-            return (0, FAULT_PAGE, False)
+            return (0, FAULT_PAGE, False, PBMT_PMA)
         if access == ACCESS_STORE and not d:
-            return (0, FAULT_PAGE, False)
+            return (0, FAULT_PAGE, False, PBMT_PMA)
 
         # Final PA > 4 GiB check raises AccessFault.
         if (pte_ppn >> 20) != 0:
-            return (0, FAULT_ACCESS, False)
+            return (0, FAULT_ACCESS, False, PBMT_PMA)
 
         ppn20 = pte_ppn & 0xFFFFF
         if level == 0:
@@ -228,9 +244,9 @@ def sv39_reference_translate(
             paddr = ((ppn20 & ~0x1FF) << 12) | (vaddr & 0x1FFFFF)
         else:
             paddr = ((ppn20 & ~0x3FFFF) << 12) | (vaddr & 0x3FFFFFFF)
-        return (paddr & MASK32, FAULT_NONE, False)
+        return (paddr & MASK32, FAULT_NONE, False, pte_pbmt)
 
-    return (0, FAULT_PAGE, False)
+    return (0, FAULT_PAGE, False, PBMT_PMA)
 
 
 def start_clock(dut) -> None:
@@ -255,6 +271,7 @@ def drive_idle_inputs(dut) -> None:
     dut.mstatus_mpp.value = PRIV_M
     dut.mstatus_mxr.value = 0
     dut.mstatus_sum.value = 0
+    dut.menvcfg_pbmte.value = 0
     dut.req_valid.value = 0
     dut.req_vaddr.value = 0
     dut.req_access.value = ACCESS_LOAD
@@ -459,6 +476,7 @@ class MmuClient:
         mpp: int = PRIV_M,
         mxr: bool = False,
         sum_bit: bool = False,
+        pbmte: bool = False,
     ) -> None:
         self.dut.satp.value = satp & MASK64
         self.dut.priv.value = priv & 0x3
@@ -466,15 +484,16 @@ class MmuClient:
         self.dut.mstatus_mpp.value = mpp & 0x3
         self.dut.mstatus_mxr.value = int(bool(mxr))
         self.dut.mstatus_sum.value = int(bool(sum_bit))
+        self.dut.menvcfg_pbmte.value = int(bool(pbmte))
 
-    async def translate(
+    async def translate_pbmt(
         self,
         vaddr: int,
         access: int,
         *,
         rsp_hold_cycles: int = 0,
-    ) -> tuple[int, int, bool]:
-        """Issue one translation and return ``(paddr32, fault, eff_is_m_mode)``."""
+    ) -> tuple[int, int, bool, int]:
+        """Issue one translation and return ``(paddr32, fault, eff_is_m_mode, pbmt)``."""
         dut = self.dut
         dut.req_vaddr.value = vaddr & MASK64
         dut.req_access.value = access & 0x3
@@ -507,6 +526,7 @@ class MmuClient:
         paddr = int(dut.rsp_paddr.value) & MASK32
         fault = int(dut.rsp_fault.value) & 0x3
         eff_m = bool(int(dut.rsp_eff_is_m_mode.value))
+        pbmt = int(dut.rsp_pbmt.value) & 0x3
 
         # Optionally hold rsp_ready=0 and verify stability across backpressure.
         for _ in range(rsp_hold_cycles):
@@ -517,6 +537,7 @@ class MmuClient:
             assert bool(int(dut.rsp_eff_is_m_mode.value)) == eff_m, (
                 "rsp_eff_is_m_mode changed under backpressure"
             )
+            assert (int(dut.rsp_pbmt.value) & 0x3) == pbmt, "rsp_pbmt changed under backpressure"
             await step(dut, 1)
 
         dut.rsp_ready.value = 1
@@ -524,6 +545,19 @@ class MmuClient:
         assert int(dut.rsp_valid.value) == 1
         await step(dut, 1)
         dut.rsp_ready.value = 1
+        return (paddr, fault, eff_m, pbmt)
+
+    async def translate(
+        self,
+        vaddr: int,
+        access: int,
+        *,
+        rsp_hold_cycles: int = 0,
+    ) -> tuple[int, int, bool]:
+        """Issue one translation and return ``(paddr32, fault, eff_is_m_mode)``."""
+        paddr, fault, eff_m, _pbmt = await self.translate_pbmt(
+            vaddr, access, rsp_hold_cycles=rsp_hold_cycles
+        )
         return (paddr, fault, eff_m)
 
     async def sfence(
@@ -558,7 +592,7 @@ class MmuClient:
 
 
 def assert_matches_ref(
-    got: tuple[int, int, bool],
+    got: tuple[int, int, bool] | tuple[int, int, bool, int],
     *,
     vaddr: int,
     access: int,
@@ -568,6 +602,7 @@ def assert_matches_ref(
     mpp: int = PRIV_M,
     mxr: bool = False,
     sum_bit: bool = False,
+    pbmte: bool = False,
     mem: dict[int, int],
     pmp_allow_fn: Callable[[int], bool] | None = None,
     bus_fault_addrs: set[int] | None = None,
@@ -582,19 +617,26 @@ def assert_matches_ref(
         mpp=mpp,
         mxr=mxr,
         sum_bit=sum_bit,
+        pbmte=pbmte,
         mem=mem,
         pmp_allow_fn=pmp_allow_fn,
         bus_fault_addrs=bus_fault_addrs,
     )
-    got_pa, got_fault, got_m = got
-    exp_pa, exp_fault, exp_m = exp
-    assert got_fault == exp_fault and got_m == exp_m and (
+    exp_pa, exp_fault, exp_m, exp_pbmt = exp
+    if len(got) == 4:
+        got_pa, got_fault, got_m, got_pbmt = got
+        pbmt_ok = (exp_fault != FAULT_NONE) or (got_pbmt == exp_pbmt)
+    else:
+        got_pa, got_fault, got_m = got
+        got_pbmt = None
+        pbmt_ok = True
+    assert got_fault == exp_fault and got_m == exp_m and pbmt_ok and (
         exp_fault != FAULT_NONE or got_pa == exp_pa
     ), (
         f"MMU mismatch {context}: va={vaddr:#x} access={access} priv={priv} "
-        f"mprv={mprv} mpp={mpp} mxr={mxr} sum={sum_bit} satp={satp:#x} "
-        f"got=(pa={got_pa:#x}, fault={got_fault}, eff_m={got_m}) "
-        f"exp=(pa={exp_pa:#x}, fault={exp_fault}, eff_m={exp_m})"
+        f"mprv={mprv} mpp={mpp} mxr={mxr} sum={sum_bit} pbmte={pbmte} satp={satp:#x} "
+        f"got=(pa={got_pa:#x}, fault={got_fault}, eff_m={got_m}, pbmt={got_pbmt}) "
+        f"exp=(pa={exp_pa:#x}, fault={exp_fault}, eff_m={exp_m}, pbmt={exp_pbmt})"
     )
 
 
@@ -1177,6 +1219,7 @@ async def test_sv39_randomized_reference_scoreboard(dut):
                     g=rng.randint(0, 1),
                     a=rng.randint(0, 1),
                     d=rng.randint(0, 1),
+                    pbmt=rng.choice([0, 0, 1, 2, 3]),
                 )
                 interesting_vas.append(
                     make_sv39_va(vpn2, rng.randrange(512), rng.randrange(512), rng.randrange(4096))
@@ -1188,7 +1231,12 @@ async def test_sv39_randomized_reference_scoreboard(dut):
                 continue
 
             l1 = alloc_table()
-            mem[addr2] = make_pte(l1 >> 12, v=1, g=rng.randint(0, 1))
+            mem[addr2] = make_pte(
+                l1 >> 12,
+                v=1,
+                g=rng.randint(0, 1),
+                pbmt=rng.choice([0, 0, 0, 0, 0, 0, 1, 2]),
+            )
             if rng.random() < 0.08:
                 pmp_denied.add(addr2)
             for vpn1 in (0, 1, 7, 15):
@@ -1206,6 +1254,7 @@ async def test_sv39_randomized_reference_scoreboard(dut):
                         g=rng.randint(0, 1),
                         a=rng.randint(0, 1),
                         d=rng.randint(0, 1),
+                        pbmt=rng.choice([0, 0, 1, 2, 3]),
                     )
                     interesting_vas.append(
                         make_sv39_va(vpn2, vpn1, rng.randrange(512), rng.randrange(4096))
@@ -1221,6 +1270,7 @@ async def test_sv39_randomized_reference_scoreboard(dut):
                         v=1,
                         a=1 if bad_nonleaf else 0,
                         g=rng.randint(0, 1),
+                        pbmt=rng.choice([0, 0, 0, 0, 0, 0, 0, 1]),
                     )
                     if rng.random() < 0.06:
                         bus_faulted.add(addr1)
@@ -1243,6 +1293,7 @@ async def test_sv39_randomized_reference_scoreboard(dut):
                             a=1 if rng.random() < 0.8 else 0,
                             d=1 if rng.random() < 0.7 else 0,
                             rsw=rng.randrange(4),
+                            pbmt=rng.choice([0, 0, 1, 2, 3]),
                             reserved_hi=res_hi,
                         )
                         interesting_vas.append(make_sv39_va(vpn2, vpn1, vpn0, rng.randrange(4096)))
@@ -1267,8 +1318,9 @@ async def test_sv39_randomized_reference_scoreboard(dut):
     try:
         current_satp = satp_a
         current_vas = vas_a
+        current_pbmte = False
         for op in range(250):
-            # Periodically switch satp with a proper full SFENCE.VMA.
+            # Periodically switch satp / menvcfg.PBMTE with a proper full SFENCE.VMA.
             if op % 40 == 0:
                 choice = rng.choice(["a", "b", "bare"])
                 if choice == "a":
@@ -1277,6 +1329,7 @@ async def test_sv39_randomized_reference_scoreboard(dut):
                     current_satp, current_vas = satp_b, vas_b
                 else:
                     current_satp, current_vas = satp_bare, vas_a
+                current_pbmte = rng.choice([False, True])
                 await client.sfence(vaddr_valid=False, flush_global=True)
 
             priv = rng.choice([PRIV_U, PRIV_S, PRIV_S, PRIV_M])
@@ -1303,9 +1356,10 @@ async def test_sv39_randomized_reference_scoreboard(dut):
                 mpp=mpp,
                 mxr=mxr,
                 sum_bit=sum_bit,
+                pbmte=current_pbmte,
             )
             hold = rng.choice([0, 0, 1, 2])
-            got = await client.translate(va, access, rsp_hold_cycles=hold)
+            got = await client.translate_pbmt(va, access, rsp_hold_cycles=hold)
             assert_matches_ref(
                 got,
                 vaddr=va,
@@ -1316,6 +1370,7 @@ async def test_sv39_randomized_reference_scoreboard(dut):
                 mpp=mpp,
                 mxr=mxr,
                 sum_bit=sum_bit,
+                pbmte=current_pbmte,
                 mem=mem,
                 pmp_allow_fn=pmp_fn,
                 bus_fault_addrs=bus_faulted,
@@ -1538,5 +1593,184 @@ async def test_tlb_capacity_replacement_and_satp_switch(dut):
         assert bfm.read_count == 0, (
             f"Expected 0 PTW reads for 8 recently translated pages, saw {bfm.read_count}"
         )
+    finally:
+        bfm.stop()
+
+
+# ============================================================================
+# Svpbmt v1.0 (Page-Based Memory Types for Sv39)
+# ============================================================================
+
+
+@cocotb.test()
+async def test_svpbmt_leaf_nonleaf_tlb_and_priority(dut):
+    """Svpbmt v1.0: PBMTE=0/1 gating, 4K/2M/1G PBMT, reserved 11 & non-leaf faults, TLB & walk isolation."""
+    await reset_dut(dut)
+    l2_pa = 0x8080_0000
+    l1_pa = 0x8080_1000
+    l0_pa = 0x8080_2000
+    l1_bad_pa = 0x8080_3000
+    l0_bad_pa = 0x8080_4000
+    satp = make_satp(SATP_MODE_SV39, l2_pa >> 12)
+
+    va_4k_pma = make_sv39_va(0, 0, 1, 0x110)
+    va_4k_nc = make_sv39_va(0, 0, 2, 0x220)
+    va_4k_io = make_sv39_va(0, 0, 3, 0x330)
+    va_4k_rsvd = make_sv39_va(0, 0, 4, 0x440)
+    va_4k_rsvd_hi_pa = make_sv39_va(0, 0, 5, 0x550)
+    va_4k_bit63 = make_sv39_va(0, 0, 6, 0x660)
+    va_4k_res54 = make_sv39_va(0, 0, 7, 0x770)
+    va_2m_nc = make_sv39_va(0, 2, 11, 0x128)
+    va_2m_io = make_sv39_va(0, 3, 19, 0x238)
+    va_2m_rsvd = make_sv39_va(0, 4, 0, 0x000)
+    va_1g_io = make_sv39_va(1, 5, 9, 0xABC)
+    va_1g_rsvd = make_sv39_va(2, 0, 0, 0x000)
+    va_nonleaf_l2_pbmt = make_sv39_va(3, 0, 0, 0x010)
+    va_nonleaf_l1_pbmt = make_sv39_va(0, 5, 0, 0x020)
+
+    mem: dict[int, int] = {
+        l2_pa + (0 << 3): make_pte(l1_pa >> 12, v=1),
+        l1_pa + (0 << 3): make_pte(l0_pa >> 12, v=1),
+        # 4 KiB leaves: PMA, NC, IO, reserved 11, reserved 11 + >4GiB PA, bit63/bit54 + NC.
+        l0_pa + (1 << 3): make_pte(0x80010, v=1, r=1, w=1, x=1, a=1, d=1, pbmt=PBMT_PMA),
+        l0_pa + (2 << 3): make_pte(0x80020, v=1, r=1, w=1, x=1, a=1, d=1, pbmt=PBMT_NC),
+        l0_pa + (3 << 3): make_pte(0x80030, v=1, r=1, w=1, x=1, a=1, d=1, pbmt=PBMT_IO),
+        l0_pa + (4 << 3): make_pte(0x80040, v=1, r=1, w=1, x=1, a=1, d=1, pbmt=PBMT_RESERVED),
+        l0_pa + (5 << 3): make_pte((1 << 20) | 0x80050, v=1, r=1, w=1, a=1, d=1, pbmt=PBMT_RESERVED),
+        l0_pa + (6 << 3): make_pte(0x80060, v=1, r=1, w=1, a=1, d=1, pbmt=PBMT_NC, reserved_hi=0x200),
+        l0_pa + (7 << 3): make_pte(0x80070, v=1, r=1, w=1, a=1, d=1, pbmt=PBMT_IO, reserved_hi=0x001),
+        # 2 MiB megapages: NC, IO, reserved 11.
+        l1_pa + (2 << 3): make_pte(0x80200, v=1, r=1, w=1, a=1, d=1, pbmt=PBMT_NC),
+        l1_pa + (3 << 3): make_pte(0x80400, v=1, r=1, w=1, a=1, d=1, pbmt=PBMT_IO),
+        l1_pa + (4 << 3): make_pte(0x80600, v=1, r=1, w=1, a=1, d=1, pbmt=PBMT_RESERVED),
+        # 1 GiB gigapages: IO, reserved 11.
+        l2_pa + (1 << 3): make_pte(0x80000, v=1, r=1, w=1, a=1, d=1, pbmt=PBMT_IO),
+        l2_pa + (2 << 3): make_pte(0x40000, v=1, r=1, w=1, a=1, d=1, pbmt=PBMT_RESERVED),
+        # Non-leaf PTEs with nonzero PBMT (must ALWAYS PageFault, even with PBMTE=1).
+        l2_pa + (3 << 3): make_pte((1 << 20) | (l1_bad_pa >> 12), v=1, pbmt=PBMT_NC),
+        l1_pa + (5 << 3): make_pte(l0_bad_pa >> 12, v=1, pbmt=PBMT_IO),
+        l0_bad_pa + (0 << 3): make_pte(0x80090, v=1, r=1, w=1, a=1, d=1, pbmt=PBMT_PMA),
+    }
+
+    bfm = PtwResponderBfm(dut, mem=mem, latency_fn=lambda _a: 2)
+    bfm.start()
+    client = MmuClient(dut)
+    try:
+        # 1. menvcfg.PBMTE == 0: PMA succeeds with rsp_pbmt=0; NC/IO/11 & non-leaf PBMT all PageFault!
+        client.set_csr(satp=satp, priv=PRIV_S, pbmte=False)
+        got = await client.translate_pbmt(va_4k_pma, ACCESS_LOAD, rsp_hold_cycles=2)
+        assert got == (0x8001_0110, FAULT_NONE, False, PBMT_PMA)
+        for bad_va in (
+            va_4k_nc, va_4k_io, va_4k_rsvd, va_2m_nc, va_2m_io, va_1g_io,
+            va_nonleaf_l2_pbmt, va_nonleaf_l1_pbmt,
+        ):
+            got = await client.translate_pbmt(bad_va, ACCESS_LOAD)
+            assert got[1] == FAULT_PAGE, f"PBMTE=0 must PageFault on {bad_va:#x}, got={got}"
+
+        # 2. menvcfg.PBMTE == 1: PMA/NC/IO succeed on 4K/2M/1G with exact rsp_pbmt;
+        #    reserved 11, non-leaf PBMT, bit 63, and bits [60:54] all PageFault (priority over AccessFault)!
+        await client.sfence(vaddr_valid=False, flush_global=True)
+        client.set_csr(satp=satp, priv=PRIV_S, pbmte=True)
+
+        assert (await client.translate_pbmt(va_4k_pma, ACCESS_LOAD, rsp_hold_cycles=2)) == (
+            0x8001_0110, FAULT_NONE, False, PBMT_PMA
+        )
+        assert (await client.translate_pbmt(va_4k_nc, ACCESS_LOAD, rsp_hold_cycles=2)) == (
+            0x8002_0220, FAULT_NONE, False, PBMT_NC
+        )
+        assert (await client.translate_pbmt(va_4k_io, ACCESS_STORE, rsp_hold_cycles=2)) == (
+            0x8003_0330, FAULT_NONE, False, PBMT_IO
+        )
+        assert (await client.translate_pbmt(va_2m_nc, ACCESS_LOAD)) == (
+            0x8020_B128, FAULT_NONE, False, PBMT_NC
+        )
+        assert (await client.translate_pbmt(va_2m_io, ACCESS_STORE)) == (
+            0x8041_3238, FAULT_NONE, False, PBMT_IO
+        )
+        assert (await client.translate_pbmt(va_1g_io, ACCESS_LOAD)) == (
+            0x80A0_9ABC, FAULT_NONE, False, PBMT_IO
+        )
+
+        # Reserved PBMT=11 (including with PA >= 4 GiB), bit63/bits[60:54], and non-leaf PBMT -> PageFault!
+        for bad_va in (
+            va_4k_rsvd, va_4k_rsvd_hi_pa, va_4k_bit63, va_4k_res54,
+            va_2m_rsvd, va_1g_rsvd, va_nonleaf_l2_pbmt, va_nonleaf_l1_pbmt,
+        ):
+            got = await client.translate_pbmt(bad_va, ACCESS_LOAD)
+            assert got[1] == FAULT_PAGE, f"PBMTE=1 must PageFault on {bad_va:#x}, got={got}"
+
+        # Individual reserved bits pte[60:54] & pte[63] with valid PBMT=NC must all PageFault.
+        for bit_off in (0, 1, 2, 3, 4, 5, 6, 9):  # bits 54..60 and 63
+            bfm.mem[l0_pa + (7 << 3)] = make_pte(
+                0x80070, v=1, r=1, a=1, pbmt=PBMT_NC, reserved_hi=(1 << bit_off)
+            )
+            got = await client.translate_pbmt(va_4k_res54, ACCESS_LOAD)
+            assert got[1] == FAULT_PAGE, f"reserved bit {54 + bit_off} must PageFault"
+
+        # 3. TLB hit returns cached PBMT with 0 PTW reads across 4K, 2M, 1G!
+        bfm.clear_counters()
+        assert (await client.translate_pbmt(make_sv39_va(0, 0, 1, 0xFF8), ACCESS_FETCH)) == (
+            0x8001_0FF8, FAULT_NONE, False, PBMT_PMA
+        )
+        assert (await client.translate_pbmt(make_sv39_va(0, 0, 2, 0xEE0), ACCESS_STORE)) == (
+            0x8002_0EE0, FAULT_NONE, False, PBMT_NC
+        )
+        assert (await client.translate_pbmt(make_sv39_va(0, 0, 3, 0xDD0), ACCESS_LOAD)) == (
+            0x8003_0DD0, FAULT_NONE, False, PBMT_IO
+        )
+        assert (await client.translate_pbmt(make_sv39_va(0, 2, 0x100, 0x004), ACCESS_LOAD)) == (
+            0x8030_0004, FAULT_NONE, False, PBMT_NC
+        )
+        assert (await client.translate_pbmt(make_sv39_va(1, 0x1F, 0x22, 0x008), ACCESS_STORE)) == (
+            0x83E2_2008, FAULT_NONE, False, PBMT_IO
+        )
+        assert bfm.read_count == 0, f"Expected 0 PTW reads on PBMT TLB hits, got {bfm.read_count}"
+
+        # 4. Bare / M-mode always returns PBMT=0; M-mode MPRV=1 MPP=S returns 0 for Fetch and cached IO for Load!
+        client.set_csr(satp=make_satp(SATP_MODE_BARE, 0), priv=PRIV_S, pbmte=True)
+        assert (await client.translate_pbmt(0x8003_0000, ACCESS_LOAD)) == (
+            0x8003_0000, FAULT_NONE, False, PBMT_PMA
+        )
+        client.set_csr(satp=satp, priv=PRIV_M, mprv=False, mpp=PRIV_S, pbmte=True)
+        assert (await client.translate_pbmt(va_4k_io & MASK32, ACCESS_LOAD)) == (
+            va_4k_io & MASK32, FAULT_NONE, True, PBMT_PMA
+        )
+        client.set_csr(satp=satp, priv=PRIV_M, mprv=True, mpp=PRIV_S, pbmte=True)
+        assert (await client.translate_pbmt(0x0000_3330, ACCESS_FETCH)) == (
+            0x0000_3330, FAULT_NONE, True, PBMT_PMA
+        )
+        bfm.clear_counters()
+        assert (await client.translate_pbmt(va_4k_io, ACCESS_LOAD)) == (
+            0x8003_0330, FAULT_NONE, False, PBMT_IO
+        )
+        assert bfm.read_count == 0
+
+        # 5. Disable PBMTE + SFENCE.VMA -> previously valid NC/IO pages now PageFault!
+        client.set_csr(satp=satp, priv=PRIV_S, pbmte=False)
+        await client.sfence(vaddr_valid=False, flush_global=True)
+        assert (await client.translate_pbmt(va_4k_nc, ACCESS_LOAD))[1] == FAULT_PAGE
+        assert (await client.translate_pbmt(va_4k_io, ACCESS_LOAD))[1] == FAULT_PAGE
+
+        # 6. Walk context isolation: menvcfg_pbmte is latched on req_accept; toggling it mid-walk has no effect.
+        client.set_csr(satp=satp, priv=PRIV_S, pbmte=True)
+        dut.req_vaddr.value = va_4k_io
+        dut.req_access.value = ACCESS_LOAD
+        dut.req_valid.value = 1
+        dut.rsp_ready.value = 1
+        await settle()
+        assert int(dut.req_ready.value) == 1
+        await step(dut, 1)  # req_accept latches req_pbmte_r = 1
+        dut.req_valid.value = 0
+        dut.menvcfg_pbmte.value = 0  # drop live input mid-walk!
+        for _ in range(MAX_WAIT_CYCLES):
+            if int(dut.rsp_valid.value) == 1:
+                break
+            await step(dut, 1)
+        else:
+            raise AssertionError("Timed out waiting for mid-walk isolated Svpbmt response")
+        assert int(dut.rsp_fault.value) == FAULT_NONE
+        assert (int(dut.rsp_paddr.value) & MASK32) == 0x8003_0330
+        assert (int(dut.rsp_pbmt.value) & 0x3) == PBMT_IO
+        await step(dut, 1)
     finally:
         bfm.stop()

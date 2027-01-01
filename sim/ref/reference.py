@@ -1039,7 +1039,7 @@ def csr_envcfg_warl(value: int) -> int:
 
 
 def csr_menvcfg_warl(value: int) -> int:
-    """Zicbom + Zicboz + Svpbmt + Sstc menvcfg WARL: senvcfg bits plus PBMTE[62] and STCE[63]."""
+    """Zicbom + Zicboz + Svpbmt + Sstc menvcfg WARL: [7:4] plus PBMTE[62] and STCE[63], rest 0."""
     return csr_envcfg_warl(value) | (value & (MENVCFG_PBMTE_BIT | MENVCFG_STCE_BIT))
 
 

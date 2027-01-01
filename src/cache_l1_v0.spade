@@ -215,6 +215,7 @@ entity ingrid_cache_l1_v0(
     core_write: bool,
     core_writedata: uint<64>,
     core_byteenable: uint<8>,
+    core_uncached: bool,
     core_waitrequest: inv bool,
     core_readdata: inv uint<64>,
     core_readdatavalid: inv bool,
@@ -348,6 +349,11 @@ entity ingrid_cache_l1_v0(
         if capture_req { core_bus.writedata } else { req_wdata };
     reg(clk) req_be: uint<8> reset(rst: 0u8) =
         if capture_req { core_bus.byteenable } else { req_be };
+    // Svpbmt v1.0 non-cacheable bypass (`PBMT != 2'b00`, i.e., `NC` or `IO`):
+    // reads bypass L1 hit and suppress allocation; writes still write through
+    // to DDR while keeping any matching cached `PMA` alias coherent.
+    reg(clk) req_uncached: bool reset(rst: false) =
+        if capture_req { core_uncached } else { req_uncached };
 
     // Present incoming index during Idle (`capture_req`) or targeted line-inval
     // capture (`capture_inval_line`) so the 1-cycle synchronous M10K reads are
@@ -374,12 +380,13 @@ entity ingrid_cache_l1_v0(
     // an already-0 valid bit is a no-op).
     let req_index_mask: uint<512> = 1u512 << zext(req_index);
     let tag_match: bool = tag_rdata == req_tag;
+    let do_refill: bool = ddr_read_arrived && !req_uncached;
     reg(clk) valid: uint<512> reset(rst: 0u512) =
         if is_inval_ack {
             0u512
         } else if is_inval_line_lookup && tag_match {
             valid & (req_index_mask ^ pack_all_ones_512())
-        } else if ddr_read_arrived {
+        } else if do_refill {
             valid | req_index_mask
         } else {
             valid
@@ -387,8 +394,9 @@ entity ingrid_cache_l1_v0(
 
     let set_valid: bool = (valid & req_index_mask) != 0u512;
     let cache_hit: bool = set_valid && tag_match;
+    let read_hit: bool = cache_hit && !req_uncached;
     let lookup_word: uint<64> = select_lane(d0_rdata, d1_rdata, d2_rdata, d3_rdata, req_lane);
-    let do_read_hit = !rst && is_lookup && !req_is_write && cache_hit;
+    let do_read_hit = !rst && is_lookup && !req_is_write && read_hit;
     let do_write_hit = !rst && is_lookup && req_is_write && cache_hit;
     let next_state = match state {
         CacheState::Idle => {
@@ -415,7 +423,7 @@ entity ingrid_cache_l1_v0(
         CacheState::Lookup => {
             if req_is_write {
                 CacheState::IssueWrite
-            } else if cache_hit {
+            } else if read_hit {
                 CacheState::ReadAckRespond
             } else {
                 CacheState::IssueRead
@@ -503,20 +511,21 @@ entity ingrid_cache_l1_v0(
             saved_rdata
         };
 
-    // Tag RAM updates only on read-miss refills (write hits keep the existing tag;
-    // write misses are no-write-allocate).
+    // Tag RAM updates only on cacheable read-miss refills (`do_refill`);
+    // uncached (`NC`/`IO`) reads bypass allocation, write hits keep the
+    // existing tag, and write misses are no-write-allocate.
     tag_wr.write(
-        if ddr_read_arrived { Option::Some((req_index, req_tag)) } else { Option::None }
+        if do_refill { Option::Some((req_index, req_tag)) } else { Option::None }
     );
 
-    // Data RAM writes: `ddr_read_arrived` (IssueRead/WaitRead) and `do_write_hit`
-    // (Lookup) are mutually exclusive. Refills write all 4 lane banks; write hits
-    // byte-merge into only the targeted lane bank.
+    // Data RAM writes: `do_refill` (IssueRead/WaitRead) and `do_write_hit`
+    // (Lookup) are mutually exclusive. Cacheable refills write all 4 lane
+    // banks; write hits byte-merge into only the targeted lane bank.
     let (refill_w0, refill_w1, refill_w2, refill_w3) = unpack_line(ddr_bus.readdata);
     let merged_wdata: uint<64> = merge_u64(lookup_word, req_wdata, req_be);
 
     d0_wr.write(
-        if ddr_read_arrived {
+        if do_refill {
             Option::Some((req_index, refill_w0))
         } else if do_write_hit && req_lane == 0u2 {
             Option::Some((req_index, merged_wdata))
@@ -525,7 +534,7 @@ entity ingrid_cache_l1_v0(
         }
     );
     d1_wr.write(
-        if ddr_read_arrived {
+        if do_refill {
             Option::Some((req_index, refill_w1))
         } else if do_write_hit && req_lane == 1u2 {
             Option::Some((req_index, merged_wdata))
@@ -534,7 +543,7 @@ entity ingrid_cache_l1_v0(
         }
     );
     d2_wr.write(
-        if ddr_read_arrived {
+        if do_refill {
             Option::Some((req_index, refill_w2))
         } else if do_write_hit && req_lane == 2u2 {
             Option::Some((req_index, merged_wdata))
@@ -543,7 +552,7 @@ entity ingrid_cache_l1_v0(
         }
     );
     d3_wr.write(
-        if ddr_read_arrived {
+        if do_refill {
             Option::Some((req_index, refill_w3))
         } else if do_write_hit && req_lane == 3u2 {
             Option::Some((req_index, merged_wdata))

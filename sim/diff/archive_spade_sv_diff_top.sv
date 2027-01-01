@@ -74,6 +74,7 @@ module archive_spade_sv_diff_top (
         .avm_write         (spade_avm_write),
         .avm_writedata     (spade_avm_writedata),
         .avm_byteenable    (spade_avm_byteenable),
+        .avm_pbmt          (),
         .amo_addr          (),
         .order_req         (),
         .cbo_req           (),

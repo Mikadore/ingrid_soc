@@ -1499,6 +1499,7 @@ async def menvcfg_and_senvcfg_warl_reset_and_privilege_gating(dut):
         (MENVCFG_PBMTE_BIT, MENVCFG_PBMTE_BIT),
         (MENVCFG_STCE_BIT, MENVCFG_STCE_BIT),
         (MENVCFG_PBMTE_BIT | MENVCFG_STCE_BIT, 0xC000_0000_0000_0000),
+        (MENVCFG_PBMTE_BIT | (1 << 61) | 0x20, MENVCFG_PBMTE_BIT),  # bit 61 RAZ/WI, CBIE=10 -> 00
         (MENVCFG_STCE_BIT | 0x20, MENVCFG_STCE_BIT),
         (MENVCFG_PBMTE_BIT | 0xF0, 0x4000_0000_0000_00F0),
         (MASK64, 0xC000_0000_0000_00F0),

@@ -57,6 +57,7 @@ def drive_idle_inputs(dut) -> None:
     dut.core_write.value = 0
     dut.core_writedata.value = 0
     dut.core_byteenable.value = 0
+    dut.core_uncached.value = 0
     dut.ddr_waitrequest.value = 0
     dut.ddr_readdata.value = 0
     dut.ddr_readdatavalid.value = 0
@@ -258,6 +259,7 @@ async def core_write(
     data: int,
     byteenable: int = 0xFF,
     *,
+    uncached: bool = False,
     max_cycles: int = 64,
     back_to_back: bool = False,
 ) -> int:
@@ -267,6 +269,7 @@ async def core_write(
     dut.core_write.value = 1
     dut.core_writedata.value = data & MAX_U64
     dut.core_byteenable.value = byteenable & 0xFF
+    dut.core_uncached.value = int(bool(uncached))
 
     for cycle in range(1, max_cycles + 1):
         await Timer(2, unit="ns")
@@ -277,6 +280,7 @@ async def core_write(
             if not back_to_back:
                 dut.core_write.value = 0
                 dut.core_byteenable.value = 0
+                dut.core_uncached.value = 0
             return cycle
     raise AssertionError(f"core_write timed out at addr={address:#x}")
 
@@ -286,6 +290,7 @@ async def core_read(
     address: int,
     byteenable: int = 0xFF,
     *,
+    uncached: bool = False,
     max_cycles: int = 64,
     back_to_back: bool = False,
 ) -> tuple[int, int]:
@@ -295,6 +300,7 @@ async def core_read(
     dut.core_write.value = 0
     dut.core_writedata.value = 0
     dut.core_byteenable.value = byteenable & 0xFF
+    dut.core_uncached.value = int(bool(uncached))
 
     for cycle in range(1, max_cycles + 1):
         await Timer(2, unit="ns")
@@ -310,6 +316,7 @@ async def core_read(
             if not back_to_back:
                 dut.core_read.value = 0
                 dut.core_byteenable.value = 0
+                dut.core_uncached.value = 0
             return rdata, cycle
     raise AssertionError(f"core_read timed out at addr={address:#x}")
 
@@ -333,6 +340,7 @@ async def test_reset_defaults_and_reset_recovery(dut):
     dut.core_write.value = 1
     dut.core_writedata.value = 0xDEADBEEFCAFEBABE
     dut.core_byteenable.value = 0xFF
+    dut.core_uncached.value = 1
     dut.ddr_waitrequest.value = 0
     dut.ddr_readdata.value = (1 << 256) - 1
     dut.ddr_readdatavalid.value = 1
@@ -1330,5 +1338,117 @@ async def test_cache_targeted_line_invalidate_mid_flight_and_priority(dut):
         got, _ = await core_read(dut, mid_line2)
         assert got == 0x0BAD_C0DE_1234_5678
         assert bfm.read_count == reads_before + 1
+    finally:
+        bfm.stop()
+
+
+@cocotb.test()
+async def test_uncached_svpbmt_bypass_no_allocate_and_write_coherence(dut):
+    """Svpbmt core_uncached=1 bypasses L1 hits, suppresses read allocation, and keeps writes coherent."""
+    await reset_dut(dut)
+    bfm = Ddr256SlaveBfm(dut, wait_fn=lambda *_: 1, latency_fn=lambda *_: 2)
+    bfm.start()
+    try:
+        # line_a and line_alias share set index 0x15 (distinct tags 0 vs 1).
+        # line_cold occupies an empty set index 0x40.
+        line_a = 0x000_02A0
+        line_alias = 0x000_42A0
+        line_cold = 0x000_0800
+
+        for lane in range(4):
+            bfm.seed_u64(line_a + lane * 8, 0x1111_0000_0000_0000 | lane)
+            bfm.seed_u64(line_alias + lane * 8, 0x2222_0000_0000_0000 | lane)
+            bfm.seed_u64(line_cold + lane * 8, 0x4444_0000_0000_0000 | lane)
+
+        # 1. Warm line_a via cached (PMA) read.
+        got, _ = await core_read(dut, line_a, uncached=False)
+        assert got == 0x1111_0000_0000_0000
+        assert bfm.read_count == 1
+
+        # External HPS mutates backing DDR for line_a behind L1.
+        for lane in range(4):
+            bfm.seed_u64(line_a + lane * 8, 0xAAAA_0000_0000_0000 | lane)
+
+        # Cached read still hits stale L1 (0 DDR reads).
+        got, _ = await core_read(dut, line_a + 8, uncached=False)
+        assert got == 0x1111_0000_0000_0001
+        assert bfm.read_count == 1
+
+        # Uncached (NC/IO) read MUST bypass L1 hit across all 4 lanes and see fresh DDR!
+        for lane in range(4):
+            reads_before = bfm.read_count
+            got, _ = await core_read(dut, line_a + lane * 8, uncached=True)
+            assert got == (0xAAAA_0000_0000_0000 | lane)
+            assert bfm.read_count == reads_before + 1
+
+        # Cached read immediately after uncached reads still hits L1 (uncached read did NOT overwrite L1).
+        reads_before = bfm.read_count
+        got, _ = await core_read(dut, line_a + 16, uncached=False)
+        assert got == 0x1111_0000_0000_0002
+        assert bfm.read_count == reads_before
+
+        # 2. Uncached read miss on same-set alias MUST NOT evict cached line_a or allocate line_alias!
+        reads_before = bfm.read_count
+        got, _ = await core_read(dut, line_alias + 8, uncached=True)
+        assert got == 0x2222_0000_0000_0001
+        assert bfm.read_count == reads_before + 1
+
+        bfm.seed_u64(line_alias + 8, 0x3333_0000_0000_0001)
+        got, _ = await core_read(dut, line_alias + 8, uncached=True)
+        assert got == 0x3333_0000_0000_0001
+        assert bfm.read_count == reads_before + 2
+
+        # Cached line_a is STILL valid and hits with zero DDR reads!
+        reads_before = bfm.read_count
+        got, _ = await core_read(dut, line_a + 24, uncached=False)
+        assert got == 0x1111_0000_0000_0003
+        assert bfm.read_count == reads_before
+
+        # 3. Uncached read on cold empty set MUST NOT allocate into L1!
+        reads_before = bfm.read_count
+        got, _ = await core_read(dut, line_cold, uncached=True)
+        assert got == 0x4444_0000_0000_0000
+        assert bfm.read_count == reads_before + 1
+
+        bfm.seed_u64(line_cold, 0x5555_0000_0000_0000)
+        # First cached read MUST miss and observe fresh 0x5555... from DDR!
+        got, _ = await core_read(dut, line_cold, uncached=False)
+        assert got == 0x5555_0000_0000_0000
+        assert bfm.read_count == reads_before + 2
+
+        # 4. Uncached write to cached line_a writes through to DDR AND updates L1 coherently!
+        writes_before = bfm.write_count
+        await core_write(dut, line_a, 0x0000_0000_DEAD_BEEF, byteenable=0x0F, uncached=True)
+        await core_write(dut, line_a + 16, 0xCAFE_BABE_1234_5678, byteenable=0xFF, uncached=True)
+        assert bfm.write_count == writes_before + 2
+        # Backing DDR has updated bytes (merged over 0xAAAA_0000_0000_0000 on lane 0, full lane 2).
+        assert bfm.read_u64(line_a) == 0xAAAA_0000_DEAD_BEEF
+        assert bfm.read_u64(line_a + 16) == 0xCAFE_BABE_1234_5678
+
+        # Cached (PMA) alias hits L1 with zero DDR reads and sees updated bytes!
+        reads_before = bfm.read_count
+        got_l0, _ = await core_read(dut, line_a, uncached=False)
+        got_l2, _ = await core_read(dut, line_a + 16, uncached=False)
+        assert got_l0 == 0x1111_0000_DEAD_BEEF
+        assert got_l2 == 0xCAFE_BABE_1234_5678
+        assert bfm.read_count == reads_before
+
+        # Uncached read bypasses L1 and sees DDR's updated bytes!
+        got_u0, _ = await core_read(dut, line_a, uncached=True)
+        got_u2, _ = await core_read(dut, line_a + 16, uncached=True)
+        assert got_u0 == 0xAAAA_0000_DEAD_BEEF
+        assert got_u2 == 0xCAFE_BABE_1234_5678
+        assert bfm.read_count == reads_before + 2
+
+        # 5. Uncached write miss on line_alias writes through without evicting line_a or allocating line_alias!
+        writes_before = bfm.write_count
+        await core_write(dut, line_alias, 0x7777_8888_9999_AAAA, byteenable=0xFF, uncached=True)
+        assert bfm.write_count == writes_before + 1
+        assert bfm.read_u64(line_alias) == 0x7777_8888_9999_AAAA
+
+        reads_before = bfm.read_count
+        got_still, _ = await core_read(dut, line_a + 16, uncached=False)
+        assert got_still == 0xCAFE_BABE_1234_5678
+        assert bfm.read_count == reads_before
     finally:
         bfm.stop()

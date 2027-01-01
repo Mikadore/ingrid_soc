@@ -194,6 +194,7 @@ module ingrid_spade_core_wrapper (
 
     // DDR bank-reordering barrier state (Cyclone V banks 0..7 on offset[14:12]).
     logic [7:0]  dirty_bank_mask_q;
+    logic        ddr_dirty_q;
     logic [7:0]  bank_todo_q;
     logic [2:0]  drain_bank_idx_q;
     logic        ddr_wrapper_own_q;
@@ -217,6 +218,7 @@ module ingrid_spade_core_wrapper (
     logic        core_avm_write;
     logic [63:0] core_avm_writedata;
     logic [7:0]  core_avm_byteenable;
+    logic [1:0]  core_avm_pbmt;
     logic        core_avm_waitrequest;
     logic [63:0] core_avm_readdata;
     logic        core_avm_readdatavalid;
@@ -354,19 +356,28 @@ module ingrid_spade_core_wrapper (
                        (core_amo_addr <  INGRID_DDR_CORE_END[31:0]);
     wire core_amo_allowed = amo_is_bram || amo_is_ddr;
 
-    wire core_cmd_present = core_avm_read || core_avm_write;
+    wire core_cmd_present   = core_avm_read || core_avm_write;
+    // Svpbmt v1.0 memory type sideband from core (`00`=PMA, `01`=NC, `10`=IO).
+    wire core_pbmt_uncached = (core_avm_pbmt != 2'b00);
+    wire core_pbmt_io       = (core_avm_pbmt == 2'b10);
+    wire io_drain_block     = ddr_dirty_q && core_pbmt_io;
 
-    // Trigger automatic Cyclone V DDR bank drain before any core write to
-    // HPS-visible BRAM or mailbox when any DDR bank has unbarriered writes.
-    // All terms are registered FFs (zero combinational path from waitrequest).
+    // Trigger automatic Cyclone V DDR bank drain while any DDR bank has
+    // unbarriered writes (`ddr_dirty_q`, 1-bit FF shadow of `|dirty_bank_mask_q`)
+    // and L1 is idle (`!cache_busy`, so an in-flight IO DDR write retires
+    // cleanly through `WriteAck` without re-triggering on its own dirty bit):
+    //   1. Before any core write to HPS-visible BRAM or mailbox, OR
+    //   2. Before any `PBMT == IO (2'b10)` read or write to DDR or low-bus.
+    // All terms launch from registered FFs (zero combinational path from waitrequest).
     wire auto_drain_needed = !bus_gated && (shim_state == C_RUN) &&
-                             core_avm_write && is_hps_visible_low &&
-                             (dirty_bank_mask_q != 8'h00);
+                             ddr_dirty_q && !cache_busy &&
+                             ((core_avm_write && is_hps_visible_low) ||
+                              (core_pbmt_io && core_cmd_present && !is_unmapped));
 
     // Active command flags while core bus is ungated.
     wire low_cmd_active   = !bus_gated && is_low_valid && core_cmd_present && !auto_drain_needed;
     wire low_cmd_accepted = low_cmd_active && !avm_waitrequest;
-    wire ddr_cmd_active   = !bus_gated && is_ddr && core_cmd_present;
+    wire ddr_cmd_active   = !bus_gated && is_ddr && core_cmd_present && !auto_drain_needed;
 
     wire unmapped_cmd_accept = !rst && !bus_gated &&
                                ((shim_state == C_RUN) || (shim_state == C_QUIESCE_CMD)) &&
@@ -383,13 +394,14 @@ module ingrid_spade_core_wrapper (
     // Low-bus Avalon-MM master (`avm` -> `mm_interconnect_0`).
     // All control terms are FFs; avm_waitrequest never feeds back.
     // ------------------------------------------------------------------
-    // `core_avm_read` and `core_avm_write` are mutually exclusive and
-    // `auto_drain_needed` only asserts on writes, so `avm_read` does not
-    // depend on `auto_drain_needed` (keeps dirty_bank_mask off latency-0 reads).
+    // Low-bus reads only stall for auto-drain when `PBMT == IO` and a DDR bank
+    // is dirty (`io_drain_block = ddr_dirty_q && core_pbmt_io`, 1 LUT in
+    // parallel with `is_low_valid`, keeping the 8-bit bank-mask reduction off
+    // latency-0 peripheral read paths).
     wire barrier_read_en = (shim_state == C_BARRIER_ISSUE);
     assign avm_address    = bus_gated ? barrier_addr(barrier_idx) : core_avm_address;
     assign avm_read       = bus_gated ? barrier_read_en
-                                      : (is_low_valid && core_avm_read);
+                                      : (!io_drain_block && is_low_valid && core_avm_read);
     assign avm_write      = bus_gated ? 1'b0
                                       : (!auto_drain_needed && is_low_valid && core_avm_write);
     assign avm_writedata  = bus_gated ? 64'b0 : core_avm_writedata;
@@ -434,6 +446,10 @@ module ingrid_spade_core_wrapper (
     wire [7:0] bank_todo_after = bank_todo_q & ~bank_clear_mask;
     wire       ddr_bank_rd_done = ((shim_state == C_DDR_BANK_ISSUE) && !avm_ddr_waitrequest && avm_ddr_readdatavalid)
                                || ((shim_state == C_DDR_BANK_WAIT) && avm_ddr_readdatavalid);
+    wire [7:0] next_dirty_bank_mask =
+        ddr_write_accepted ? (dirty_bank_mask_q | (8'h01 << ddr_write_bank)) :
+        ddr_bank_rd_done   ? (dirty_bank_mask_q & ~bank_clear_mask) :
+                             dirty_bank_mask_q;
 
     // ------------------------------------------------------------------
     // Core-facing Avalon-MM response & waitrequest mux.
@@ -491,6 +507,7 @@ module ingrid_spade_core_wrapper (
             drain_stage_gray_q <= bin2gray4(INGRID_BRINGUP_DRAIN_STAGE_IDLE);
 
             dirty_bank_mask_q  <= 8'h00;
+            ddr_dirty_q        <= 1'b0;
             bank_todo_q        <= 8'h00;
             drain_bank_idx_q   <= 3'd0;
             ddr_wrapper_own_q  <= 1'b0;
@@ -520,11 +537,8 @@ module ingrid_spade_core_wrapper (
             end
 
             // Track accepted DDR writes by Cyclone V SDRAM bank; clear on bank barrier completion.
-            if (ddr_write_accepted) begin
-                dirty_bank_mask_q[ddr_write_bank] <= 1'b1;
-            end else if (ddr_bank_rd_done) begin
-                dirty_bank_mask_q <= dirty_bank_mask_q & ~bank_clear_mask;
-            end
+            dirty_bank_mask_q <= next_dirty_bank_mask;
+            ddr_dirty_q       <= |next_dirty_bank_mask;
 
             // Registered 4-bit Gray-coded warm-restart drain stage for clk_0 sampling.
             drain_stage_gray_q <= bin2gray4(
@@ -1056,7 +1070,7 @@ module ingrid_spade_core_wrapper (
     assign maint_ack           = maint_ack_q;
     assign maint_busy          = (shim_state != C_HELD) && (shim_state != C_RUN);
     assign maint_err_timeout   = 1'b0;
-    assign ddr_dirty           = |dirty_bank_mask_q;
+    assign ddr_dirty           = ddr_dirty_q;
     assign dirty_bank_mask     = dirty_bank_mask_q;
     assign err_protocol_pulse  = cache_err_protocol;
     assign err_unmapped_pulse  = unmapped_cmd_accept;
@@ -1085,6 +1099,7 @@ module ingrid_spade_core_wrapper (
         .avm_write         (core_avm_write),
         .avm_writedata     (core_avm_writedata),
         .avm_byteenable    (core_avm_byteenable),
+        .avm_pbmt          (core_avm_pbmt),
         .amo_addr          (core_amo_addr),
         .order_req         (core_order_req),
         .cbo_req           (core_cbo_req),
@@ -1100,10 +1115,11 @@ module ingrid_spade_core_wrapper (
         .clk                (clk),
         .rst                (rst),
         .core_address       (core_avm_address[25:0]),
-        .core_read          (!bus_gated && is_ddr && core_avm_read),
-        .core_write         (!bus_gated && is_ddr && core_avm_write),
+        .core_read          (!bus_gated && !auto_drain_needed && is_ddr && core_avm_read),
+        .core_write         (!bus_gated && !auto_drain_needed && is_ddr && core_avm_write),
         .core_writedata     (core_avm_writedata),
         .core_byteenable    (core_avm_byteenable),
+        .core_uncached      (core_pbmt_uncached),
         .core_waitrequest   (cache_core_waitrequest),
         .core_readdata      (cache_core_readdata),
         .core_readdatavalid (cache_core_readdatavalid),
