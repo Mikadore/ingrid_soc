@@ -20,10 +20,11 @@
  *   +0x14 RX_TAIL   (u32, core-owned)
  *   +0x18 TX_SIZE   (512 bytes)
  *   +0x1C RX_SLOTS  (64 x u32 word slots, 1 byte per slot)
- *   +0x20 FLAGS     (bit 0 = HPS_ATTACHED, bit 1 = NO_UART_WAIT)
- *   +0x24 TX_DROPS  (u32, core-owned)
- *   +0x40..+0x23F   TX byte ring (512 B)
- *   +0x240..+0x33F  RX u32 slot ring (64 x u32 = 256 B)
+ *   +0x20 FLAGS      (bit 0 = HPS_ATTACHED, bit 1 = NO_UART_WAIT)
+ *   +0x24 TX_DROPS   (u32, core-owned)
+ *   +0x28 BOOT_EPOCH (u32, core-owned monotonic counter incremented on init)
+ *   +0x40..+0x23F    TX byte ring (512 B)
+ *   +0x240..+0x33F   RX u32 slot ring (64 x u32 = 256 B)
  */
 
 #include <libfdt.h>
@@ -63,26 +64,28 @@
 #define INGRID_BRAM_CON_HDR_RX_SLOTS	0x1CUL
 #define INGRID_BRAM_CON_HDR_FLAGS	0x20UL
 #define INGRID_BRAM_CON_HDR_TX_DROPS	0x24UL
+#define INGRID_BRAM_CON_HDR_BOOT_EPOCH	0x28UL
 
 #define INGRID_BRAM_CON_TX_BUF_OFF	0x40UL
 #define INGRID_BRAM_CON_RX_BUF_OFF	0x240UL
 
 #define INGRID_BRAM_CON_FLAG_ATTACHED	BIT(0)
 #define INGRID_BRAM_CON_FLAG_NO_UART_WAIT BIT(1)
+#define INGRID_BRAM_CON_FLAGS_MASK	(INGRID_BRAM_CON_FLAG_ATTACHED | \
+					 INGRID_BRAM_CON_FLAG_NO_UART_WAIT)
 #define INGRID_BRAM_CON_TX_SPIN_LIMIT	200000U
 
 static volatile char *ingrid_uart_base;
 static volatile char *ingrid_bram_con_base;
 
-static void ingrid_bram_con_putc(char ch)
+static void ingrid_bram_con_putc(char ch, u32 flags)
 {
-	u32 head, tail, flags, spins;
+	u32 head, tail, spins;
 
 	if (!ingrid_bram_con_base)
 		return;
 
 	head = readl(ingrid_bram_con_base + INGRID_BRAM_CON_HDR_TX_HEAD);
-	flags = readl(ingrid_bram_con_base + INGRID_BRAM_CON_HDR_FLAGS);
 	tail = readl(ingrid_bram_con_base + INGRID_BRAM_CON_HDR_TX_TAIL);
 
 	if ((u32)(head - tail) >= INGRID_BRAM_CON_TX_SIZE) {
@@ -118,7 +121,7 @@ static void ingrid_uart_putc(char ch)
 	if (ingrid_bram_con_base) {
 		flags = readl(ingrid_bram_con_base +
 			      INGRID_BRAM_CON_HDR_FLAGS);
-		ingrid_bram_con_putc(ch);
+		ingrid_bram_con_putc(ch, flags);
 	}
 
 	if (!ingrid_uart_base)
@@ -173,6 +176,7 @@ static void ingrid_bram_con_init(const void *fdt)
 	uint64_t bram_addr = 0, bram_size = 0;
 	int bram_off;
 	u32 prev_flags = 0;
+	u32 next_epoch = 1U;
 
 	bram_off = fdt_node_offset_by_compatible(fdt, -1,
 						 "ingrid,shared-bram-v1");
@@ -194,7 +198,10 @@ static void ingrid_bram_con_init(const void *fdt)
 	    readl(ingrid_bram_con_base + INGRID_BRAM_CON_HDR_VERSION) ==
 		    INGRID_BRAM_CON_VERSION) {
 		prev_flags = readl(ingrid_bram_con_base +
-				   INGRID_BRAM_CON_HDR_FLAGS);
+				   INGRID_BRAM_CON_HDR_FLAGS) &
+			     INGRID_BRAM_CON_FLAGS_MASK;
+		next_epoch = readl(ingrid_bram_con_base +
+				   INGRID_BRAM_CON_HDR_BOOT_EPOCH) + 1U;
 	}
 
 	writel(0U, ingrid_bram_con_base + INGRID_BRAM_CON_HDR_TX_HEAD);
@@ -208,6 +215,8 @@ static void ingrid_bram_con_init(const void *fdt)
 	writel(prev_flags, ingrid_bram_con_base + INGRID_BRAM_CON_HDR_FLAGS);
 	writel(0U, ingrid_bram_con_base + INGRID_BRAM_CON_HDR_TX_DROPS);
 	wmb();
+	writel(next_epoch,
+	       ingrid_bram_con_base + INGRID_BRAM_CON_HDR_BOOT_EPOCH);
 	writel(INGRID_BRAM_CON_VERSION,
 	       ingrid_bram_con_base + INGRID_BRAM_CON_HDR_VERSION);
 	writel(INGRID_BRAM_CON_MAGIC,

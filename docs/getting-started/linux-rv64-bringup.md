@@ -169,7 +169,8 @@ staged under `/root/opensbi-mvp/` per
      --payload /root/linux-rv64/Image \
      --timeout-ms 15000'
    ```
-4. **Confirm the interactive BusyBox prompt (`ingrid-rv64:~#`) on `/dev/serial0`:**
+4. **Confirm the interactive BusyBox prompt (`ingrid-rv64:~#`) on `/dev/serial0`
+   (or the HPS shared-BRAM console):**
    - OpenSBI v1.6 prints its banner and jumps to `0x8020_0000` (`S-mode`, `a1 = 0x801f_0000`).
    - Linux `6.12.91-ingrid` brings up `earlycon: sbi0`, parses OpenSBI `/reserved-memory`, enables Sv39 (`ASID allocator disabled (0 bits)`), reports `Memory: 60500K/65536K available`, maps `riscv-plic`, switches console to `hvc0` (`~7.6 s`), and runs `/init` (`~20.1 s`).
    - At `ingrid-rv64:~#`, run `uname -a`, `cat /proc/cpuinfo`, `free -m`, `cat /proc/interrupts`, `cat /proc/cmdline`, and `ls /`.
