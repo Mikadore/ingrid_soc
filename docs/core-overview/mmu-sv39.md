@@ -20,11 +20,12 @@ architecture.
 >   registered core sideband `avm_pbmt[1:0]`), `SFENCE.VMA`, delegated page
 >   faults (`12`/`13`/`15`), shared 30-bit PMP checking for PTW PTE loads and
 >   final PAs, and 2-beat RV64C cross-page fetch straddles.
-> - **Verified across all levels:** Passes standalone `test_spade_mmu` (`12/12`),
->   integrated core `test_ingrid_spade_sv39` (`7/7`), end-to-end OpenSBI v1.6 →
->   live Sv39 Zig kernel Verilator `hps-sim`, 4-corner 80 MHz Quartus STA
->   (`TNS = 0.000 ns`, `85.3 / 88.0 MHz` MMU implied Fmax, `739.7 ALMs` inside
->   `ingrid_spade_core`), and live **DE10-Nano silicon**
+> - **Verified across all levels:** Passes standalone `test_spade_mmu` (`13/13`,
+>   including `Svpbmt` leaf/non-leaf/TLB/priority checks), integrated core
+>   `test_ingrid_spade_sv39` (`7/7`) and `test_ingrid_spade_svpbmt` (`2/2`),
+>   end-to-end OpenSBI v1.6 → live Sv39 Zig kernel Verilator `hps-sim`, 4-corner
+>   80 MHz Quartus STA (`TNS = 0.000 ns`, `85.3 / 88.0 MHz` MMU implied Fmax,
+>   `739.7 ALMs` inside `ingrid_spade_core`), and live **DE10-Nano silicon**
 >   (`satp = 0x8000000000080040`, see
 >   [Bring-Up Log 37](../history/bringup-log/37-sv39-plic-opensbi-board-bringup.md)
 >   and [Experiment 40](../history/experiments/40-80mhz-fmax-pll-and-live-board-bench.md)).
@@ -414,7 +415,7 @@ uv run python -m pybuild.sim.runner --root . --sim questa \
 uv run ingrid test spade --sim verilator
 ```
 
-### Standalone Test Coverage (`sim/test/test_spade_mmu.py`, `12/12` Pass)
+### Standalone Test Coverage (`sim/test/test_spade_mmu.py`, `13/13` Pass)
 
 Every test compares DUT outputs against an independent Python Sv39 reference
 model (`sv39_reference_translate`) and a protocol-checking PTW + PMP responder
@@ -435,6 +436,7 @@ stalls, and **zero bus reads to PMP-denied addresses**:
 | 10 | `test_tlb_hit_avoids_ptw_and_rechecks_permissions` | M2 (TLB) | 4K/2M/1G TLB hits issue 0 PTW reads across offsets; dynamic `MXR`/`SUM`/`priv`/Svade-`D` rechecks on cached entries with 0 PTW reads. |
 | 11 | `test_tlb_sfence_vma_modes_and_global_bit` | M2 (TLB) | All 4 `SFENCE.VMA` modes, leaf and non-leaf-propagated `G=1` preservation, superpage targeted invalidation at alternate offset, and simultaneous `sfence_valid` priority over `req_valid`. |
 | 12 | `test_tlb_capacity_replacement_and_satp_switch` | M2 (TLB) | 24-page overflow across the 16-entry TLB, clean round-robin eviction, and proof that faulting PTEs (`V=0`) are never negative-cached. |
+| 13 | `test_svpbmt_leaf_nonleaf_tlb_and_priority` | Svpbmt | `menvcfg.PBMTE=0` vs. `1` leaf `PBMT ∈ {PMA, NC, IO, Reserved}`, non-leaf `PBMT != 0` fault regardless of `PBMTE`, TLB `pbmt` caching/hit propagation, `SFENCE.VMA` reload, and Bare/M-mode `PMA` forcing. |
 
 ### Core Integration Summary (Completed on `master`)
 
@@ -480,8 +482,8 @@ Quartus 4-corner 80 MHz STA, and live DE10-Nano hardware
      explicit cache-invalidation protocol).
 3. **End-to-end verification (completed):**
    - Verified via Verilator cocotb (`sim/test/test_ingrid_spade_sv39.py`,
-     `test_spade_mmu.py`, and QEMU differential tests), Verilator ↔ Rust
-     `hps-sim` E2E (`OpenSBI v1.6 -> Sv39 Zig kernel`), 4-corner 80 MHz Cyclone
+     `test_ingrid_spade_svpbmt.py`, `test_spade_mmu.py`, and QEMU differential
+     tests), Verilator ↔ Rust `hps-sim` E2E (`OpenSBI v1.6 -> Sv39 Zig kernel`), 4-corner 80 MHz Cyclone
      V STA (`81.87 / 82.22 MHz` top-level, `85.3 / 88.0 MHz` MMU in
      [Experiment 40](../history/experiments/40-80mhz-fmax-pll-and-live-board-bench.md)),
      and live DE10-Nano silicon bring-up running OpenSBI v1.6 → Sv39 Zig kernel

@@ -569,8 +569,11 @@ in `ingrid.dts` via `riscv,cbom-block-size = <32>` and
   Every retiring `cbo.*` clears any core-local `Zalrsc` (`LR`/`SC`)
   reservation, is non-interruptible mid-block, and increments `minstret` once.
 - **Verification:** Covered by `sim/test/test_spade_decode.py`,
-  `sim/test/test_spade_csr.py`, `sim/test/test_spade_cache_l1_v0.py` (`12/12`),
-  `sim/test/test_ingrid_spade_zicbom.py` (`5/5`),
+  `sim/test/test_spade_csr.py` (`17/17`), `sim/test/test_spade_cache_l1_v0.py`
+  (`13/13`, including `test_uncached_svpbmt_bypass_no_allocate_and_write_coherence`),
+  `sim/test/test_ingrid_spade_svpbmt.py` (`2/2`, end-to-end `PMA`/`NC`/`IO`
+  L1 bypass, alias coherence, reserved-PBMT faults, and `IO` dirty-DDR-bank
+  drain ordering), `sim/test/test_ingrid_spade_zicbom.py` (`5/5`),
   `sim/test/test_ingrid_spade_zicboz.py` (`6/6`, including Sv39, PMP, CBZE,
   Zalrsc/IRQ, and QEMU differential), and end-to-end wrapper + L1 + DDR3
   coherence in `sim/test/test_ingrid_ddr_wrapper.py`.
