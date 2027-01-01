@@ -232,9 +232,17 @@ pub entity ingrid_spade_memory_core(
     // Fault locally, acknowledge an accepted store, or deliver a read result.
     let completion = (issuing && !pending.valid_request && !rst) || (issue_accepted && pending.store) || read_arrived;
     let fault = !pending.valid_request;
-    let shift: uint<6> = concat(pending.offset, 0u3);
     // Offsets 0/2/4 extract 32 bits ({half1, half0}); offset 6 extracts {16'b0, half0}.
-    let instr_word: uint<32> = trunc(avm.readdata >> zext(shift));
+    // Valid instruction fetches are always 2-byte aligned (`pending.offset[0] == 0`),
+    // so an explicit 4:1 halfword mux replaces the 64-bit variable barrel shifter
+    // (cutting 1 full LUT level off the latency-0 peripheral -> `saved_fetch` path).
+    let fetch_hw_sel: uint<2> = trunc(pending.offset >> 1);
+    let instr_word: uint<32> = match fetch_hw_sel {
+        0u2 => trunc(avm.readdata),
+        1u2 => trunc(avm.readdata >> 16),
+        2u2 => trunc(avm.readdata >> 32),
+        _   => zext(trunc::<uint<64>, uint<16>>(avm.readdata >> 48)),
+    };
 
     // Avalon has no response-ready signal, so buffer results for stalled consumers.
     // Capture raw 64-bit `avm.readdata` directly into `saved_data_raw` (0 LUTs
