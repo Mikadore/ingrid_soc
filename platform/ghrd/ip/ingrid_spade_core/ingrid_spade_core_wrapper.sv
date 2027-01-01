@@ -1103,7 +1103,15 @@ module ingrid_spade_core_wrapper (
     // ------------------------------------------------------------------
     // Spade RV64IM core + Spade unified L1 cache (`src/cache_l1_v0.spade`).
     // `ingrid_cache_l1_v0` receives ONLY hard `rst` — never warm-restart reset.
+    //
+    // The generated `ingrid_spade_core` also exposes an RVFI-lite commit/trap
+    // observation bundle (`rvfi_*`) used only by the Verilator Spike lockstep
+    // co-simulation top (`sim/verilator/ingrid_fabric_sim_top.sv`), which taps
+    // it hierarchically. It is intentionally left unconnected here: this QSys
+    // component interface (`ingrid_spade_core_hw.tcl`) is unchanged and Quartus
+    // trims the whole bundle, so synthesis and Fmax are unaffected.
     // ------------------------------------------------------------------
+    /* verilator lint_off PINMISSING */
     ingrid_spade_core u_ingrid_spade_core (
         .clk               (clk),
         .rst               (core_rst),
@@ -1135,6 +1143,7 @@ module ingrid_spade_core_wrapper (
         .halt_pc           (core_halt_pc),
         .dbg_value         (dbg_value)
     );
+    /* verilator lint_on PINMISSING */
 
     ingrid_cache_l1_v0 u_ingrid_cache_l1_v0 (
         .clk                (clk),

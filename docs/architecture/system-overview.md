@@ -119,7 +119,15 @@ HPS↔core coherence contract, see
   `ingrid_cache_ctrl` maintenance, BRAM & DDR access, ownership guards,
   `WaitMode::Irq` and `WaitMode::Auto` (`UIO_IRQ_NONE` fallback), reject/recovery
   paths, repeatable warm core restart, UART TX, and full bidirectional Tokio
-  async IPC v2. It does **not** verify the hard Cyclone V ARM Cortex-A9 HPS,
+  async IPC v2. An opt-in Spike (`riscv-isa-sim` / `libriscv`) tandem lockstep
+  addon (`uv run ingrid build/test hps-sim-cosim`, installed with
+  `toolchain/install-spike.sh`) replays every retired instruction and trap on
+  the reference model through the core's RVFI-lite commit/trap tap and fails any
+  architectural divergence; it is a separate build directory and is never
+  required by the baseline flow. See
+  [Spade workspace and simulation path](../subsystems/spade-core/workspace-and-sim.md)
+  and [`sim/verilator/README.md`](../../sim/verilator/README.md).
+  It does **not** verify the hard Cyclone V ARM Cortex-A9 HPS,
   real `f2h_sdram0` SDRAM controller/arbitration or SoCFPGA bridges (`ghrd` and
   `fpga-manager` commands fail explicitly on `SimBackend`), the real Linux
   kernel UIO/GIC/DTB driver path, QSys-generated `mm_interconnect_0`, board

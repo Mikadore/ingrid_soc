@@ -264,6 +264,7 @@ def _clean_stale_cmake_cache(
     *,
     expected_cxx: Path,
     expected_verilator_root: Path,
+    expected_cosim: str | None = None,
 ) -> None:
     """Drop stale CMake cache if the compiler or Verilator install changed."""
     cache = cmake_build_dir / "CMakeCache.txt"
@@ -271,12 +272,15 @@ def _clean_stale_cmake_cache(
         return
     cached_cxx: str | None = None
     cached_verilator_root: str | None = None
+    cached_cosim: str | None = None
     try:
         for line in cache.read_text().splitlines():
             if line.startswith("CMAKE_CXX_COMPILER:FILEPATH="):
                 cached_cxx = line.partition("=")[2].strip()
             elif line.startswith("VERILATOR_ROOT:PATH="):
                 cached_verilator_root = line.partition("=")[2].strip()
+            elif line.startswith("INGRID_SIM_COSIM:BOOL="):
+                cached_cosim = line.partition("=")[2].strip()
     except OSError:
         return
     cxx_changed = (
@@ -286,7 +290,12 @@ def _clean_stale_cmake_cache(
         cached_verilator_root is not None
         and Path(cached_verilator_root).resolve() != expected_verilator_root.resolve()
     )
-    if cxx_changed or verilator_changed:
+    cosim_changed = (
+        expected_cosim is not None
+        and cached_cosim is not None
+        and cached_cosim.upper() != expected_cosim.upper()
+    )
+    if cxx_changed or verilator_changed or cosim_changed:
         cache.unlink(missing_ok=True)
         shutil.rmtree(cmake_build_dir / "CMakeFiles", ignore_errors=True)
 
@@ -327,6 +336,8 @@ def build_hps_sim(
     verilator: Path,
     ninja: Path | None = None,
     trace: bool = False,
+    cosim: bool = False,
+    spike_prefix: Path | None = None,
     env: Mapping[str, str] | None = None,
 ) -> None:
     """Install Conan 2 deps, configure/build with CMake (Ninja), publish outputs."""
@@ -380,6 +391,7 @@ def build_hps_sim(
         cmake_build_dir,
         expected_cxx=cxx,
         expected_verilator_root=verilator_root,
+        expected_cosim="ON" if cosim else "OFF",
     )
 
     cmake_configure_cmd = [
@@ -398,7 +410,18 @@ def build_hps_sim(
         f"-DVERILATOR_ROOT={verilator_root}",
         "-DOBJCACHE_ENABLED=OFF",
         f"-DINGRID_SIM_TRACE={'ON' if trace else 'OFF'}",
+        f"-DINGRID_SIM_COSIM={'ON' if cosim else 'OFF'}",
     ]
+    if cosim:
+        if spike_prefix is None:
+            raise RuntimeError("--cosim requires --spike-prefix")
+        prefix_abs = (root / spike_prefix).resolve() if not spike_prefix.is_absolute() else spike_prefix.resolve()
+        if not (prefix_abs / "include" / "riscv" / "processor.h").is_file():
+            raise RuntimeError(
+                f"Spike prefix '{prefix_abs}' does not contain include/riscv/processor.h "
+                "(run toolchain/install-spike.sh)"
+            )
+        cmake_configure_cmd.append(f"-DINGRID_SPIKE_PREFIX={prefix_abs}")
     if compiler_info.c_compiler is not None:
         cmake_configure_cmd.append(f"-DCMAKE_C_COMPILER={compiler_info.c_compiler}")
     if ninja is not None:
@@ -446,6 +469,17 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--verilator", type=Path, required=True)
     p.add_argument("--ninja", type=Path, default=None)
     p.add_argument("--trace", action="store_true")
+    p.add_argument(
+        "--cosim",
+        action="store_true",
+        help="Build the opt-in Spike tandem lockstep co-simulation addon.",
+    )
+    p.add_argument(
+        "--spike-prefix",
+        type=Path,
+        default=None,
+        help="Installed Spike (riscv-isa-sim) prefix; required with --cosim.",
+    )
     return parser
 
 
@@ -471,6 +505,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 verilator=args.verilator,
                 ninja=args.ninja,
                 trace=args.trace,
+                cosim=args.cosim,
+                spike_prefix=args.spike_prefix,
             )
             return 0
     except Exception as exc:

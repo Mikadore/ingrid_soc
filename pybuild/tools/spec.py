@@ -34,6 +34,7 @@ class ToolId(enum.StrEnum):
     PODMAN = "podman"
     CONTAINER_IMAGE = "container-image"
     VERILATOR = "verilator"
+    SPIKE = "spike"
     BENDER = "bender"
     SWIM = "swim"
     VSIM = "vsim"
@@ -301,6 +302,26 @@ SPECS: dict[ToolId, ToolSpec] = {
             version_args=("--version",),
             required_by=_reqs(((TargetId.SOC, _R),)),
             missing_hint="brew install verilator / dnf install verilator gcc-c++.",
+        ),
+        ToolSpec(
+            id=ToolId.SPIKE,
+            exe="spike",
+            description=(
+                "optional: Spike (riscv-isa-sim) RV64 reference model for the "
+                "hps-sim-cosim tandem lockstep addon"
+            ),
+            # Spike has no --version; --help exits 0 and prints its usage.
+            version_args=("--help",),
+            required_by=_reqs(((TargetId.HPS, _O),)),
+            repo_globs=(
+                "toolchain/spike-*/bin/spike",
+                "build/tools/spike-*/bin/spike",
+            ),
+            missing_hint=(
+                "Optional co-simulation addon (baseline hps-sim never needs it): "
+                "run toolchain/install-spike.sh to build the pinned riscv-isa-sim "
+                "commit into toolchain/spike-<pin>."
+            ),
         ),
         ToolSpec(
             id=ToolId.VSIM,

@@ -570,9 +570,63 @@ records**. For current behavior, always consult the living docs under
   Verilator simulation verification; zero RTL changes; live DE10-Nano silicon
   re-bring-up remains an explicit operator step.)*
 
+### Phase 22 — Spike Tandem Lockstep Co-Simulation Addon (`hps-sim-cosim`) with Variable-Mode HDMI/Font/PLL & PLIC Shadows and Svpbmt/Sstc Lockstep (2026-12-31 – 2027-01-01)
+- **RVFI-lite commit/trap tap (`src/main.spade`):** `ingrid_spade_core` exports
+  a simulation-only observation bundle (`rvfi_valid`/`rvfi_trap`/`rvfi_intr`,
+  `pc`/`next_pc`, raw `insn` + length, `rd` write enable/index/value,
+  privilege, trap `cause`/`tval`/`epc`/delegation, memory access metadata,
+  observation-only `rvfi_fetch_addr`/`rvfi_fetch_addr_plus_2` history registers
+  for page-straddling Sv39 fetches, and a live CSR snapshot including Sstc
+  `stimecmp`). `ingrid_spade_core_wrapper` leaves the bundle unconnected
+  (`ingrid_spade_core_hw.tcl` and QSys synthesis boundary are unchanged, so
+  Quartus trims it with zero Fmax impact). `ingrid_fabric_sim_top.sv` taps it
+  hierarchically alongside `rvfi_mtime`, stores the 32 KiB BRAM as a
+  byte-addressed array for zero-copy Spike `addr_to_mem` backing, and exports
+  HDMI/PLIC bus/state/IRQ observations.
+- **Opt-in Spike addon & provisioning (`sim/verilator/spike_cosim.{hpp,cpp}`,
+  `toolchain/install-spike.sh`, `pybuild/`):** pins upstream `riscv-isa-sim`
+  commit `7d673bdd2582a39e39d128167c80d0e068124f5d` into `toolchain/spike-<pin>`
+  (and `/opt/spike` in `Containerfile.oss`) behind optional `ToolId.SPIKE` and
+  separate `build/sim/verilator-hps-cosim/` targets (`hps-sim-cosim`,
+  `test-hps-sim-cosim`, additive `OP_GET_COSIM_STATS` IPC query, and
+  `--cosim-inject-mismatch` negative self-test). Baseline `hps-sim`,
+  `test hps-sim`, and `lint cpp` never require Spike.
+- **Independent HDMI (CSR/Mode/PLL/Font/Cell RAM) & PLIC shadow models:**
+  models the full 512-byte `ingrid_hdmi_ctrl` register map (including dynamic
+  `GEOMETRY`, `MODE_TIMING_H/V/CONFIG/PRESET`, `CAPS=0x7D0001`,
+  `pll_locked_sync`-gated VSYNC commit handshake, and frozen ADV7513 I2C mode
+  CDC), behavioral `altera_pll_reconfig` (`0x20600`), 4 KiB M10K Font RAM
+  (`0x24000`, initialized from canonical `pybuild/hdmi_font.py` via
+  `INGRID_HDMI_DEFAULT_FONT_WORDS`), 32 KiB Cell RAM (`0x28000`), and 4-source
+  `ingrid_plic` (`0x0C00_0000`) with strict pre-edge bus/read-data checks,
+  post-edge state/IRQ checks every core cycle, and exact-address/length Spike
+  retirement overrides (excluding wrapper `bus_gated` barrier reads).
+- **Bare/Sv39, Svpbmt v1.0, Sstc v1.0 & WARL reconciliation:** configures Spike
+  with `svpbmt` + `sstc`, Sv39/`ASIDLEN=0`, full old `satp` preservation on
+  unsupported mode writes, `menvcfg` (`CBIE`/`CBCFE`/`CBZE`/`PBMTE`/`STCE`) and
+  `senvcfg` WARL masks, `stimecmp` (`0x14D`) + live `rvfi_mtime` sync for
+  direct Sstc `STIP` (including RO `mip.STIP` checks when `STCE=1`), pruned
+  132-CSR map, `misa`/ID constants, `medeleg` bit 0, 30-bit `pmpaddr`, and
+  hardwired-zero Zihpm counters.
+- **Verification (`4ef3cf3` base):** `uv run ingrid build hps-sim` and
+  `uv run ingrid build hps-sim-cosim` clean; `uv run ingrid lint cpp` clean
+  (strict C++20 warnings, `clang-tidy` baseline + cosim, `clang-format`);
+  `uv run pytest` **553 passed, 7 skipped** (0 failed); baseline
+  `uv run ingrid test hps-sim` **13/13 `verilator_e2e` + 2/2
+  `verilator_cli_e2e`** passed; Spike cosim `uv run ingrid test hps-sim-cosim`
+  **13/13 `verilator_e2e` + 2/2 `verilator_cli_e2e`** passed with zero
+  architectural mismatches (including full OpenSBI v1.6 + BRAM console +
+  `ingrid.dtb` with `svvptc` → S-mode Sv39 Zig kernel + PLIC Context 1 SEIP +
+  warm reboot, variable-mode HDMI 480p60 + 4 KiB Font RAM + `altera_pll_reconfig`
+  + warm restart, Sstc `stimecmp` / direct `STIP` + Svpbmt NC/IO/reserved-fault
+  S-mode lockstep, and `--cosim-inject-mismatch` negative self-test);
+  `uv run --group docs ingrid build docs` clean (**0 warnings**).
+  *(Simulation and host verification only; no Quartus synthesis/Fmax run,
+  DE10-Nano hardware boot, or SD-card write is claimed.)*
+
 ---
 
-## Legacy Document ID Lookup (`docs/01`–`docs/29`)
+## Legacy Document ID lookup (`docs/01`–`docs/29`)
 
 Code comments, test docstrings, and commit messages may refer to documents by
 their original numbered path (for example `docs/19 §6.4` or `docs/18 §9`).

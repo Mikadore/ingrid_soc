@@ -542,6 +542,27 @@ class HpsToolConfig:
 
 
 @dataclass(frozen=True)
+class HpsSimCosimConfig:
+    """Opt-in Spike (`riscv-isa-sim` / `libriscv`) tandem co-simulation addon.
+
+    Layered on top of the baseline Verilator HPS fabric simulator: the same
+    `sim/verilator` sources are configured a second time with
+    ``-DINGRID_SIM_COSIM=ON`` into a separate build directory, so the baseline
+    binary, Ninja edges and ``compile_commands.json`` are never disturbed and
+    the addon can be absent on machines without Spike.
+    """
+
+    build_dir: PurePosixPath
+    cmake_dir: PurePosixPath
+    binary: PurePosixPath
+    compile_commands: PurePosixPath
+    test_stamp: PurePosixPath
+    cpp_sources: tuple[PurePosixPath, ...]
+    cpp_headers: tuple[PurePosixPath, ...]
+    install_script: PurePosixPath
+
+
+@dataclass(frozen=True)
 class HpsSimConfig:
     """Standalone Verilator fabric simulator + C++20 lint + Rust HPS E2E schema."""
 
@@ -569,6 +590,8 @@ class HpsSimConfig:
     clang_tidy_config: PurePosixPath = _P(".clang-tidy")
     clang_format_config: PurePosixPath = _P(".clang-format")
     build_type: str = "Release"
+    #: Optional Spike tandem lockstep addon (`hps-sim-cosim`).
+    cosim: HpsSimCosimConfig | None = None
 
 
 @dataclass(frozen=True)

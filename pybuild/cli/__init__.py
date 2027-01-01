@@ -3,9 +3,9 @@
 Commands:
     ingrid doctor [--target soc|firmware|linux|sd-image|all]
     ingrid graph [soc|firmware|image|all] [--list]
-    ingrid build [soc|spade|firmware|hps|hps-sim|linux|sd-image|docs] [--dry-run] [-j N]
+    ingrid build [soc|spade|firmware|hps|hps-sim|hps-sim-cosim|linux|sd-image|docs] [--dry-run] [-j N]
     ingrid lint [rtl|cpp|all]
-    ingrid test [smoke|spade|spade-archive-sv|hps|hps-sim|sw|lint|lint-cpp|all] [--sim verilator|questa]
+    ingrid test [smoke|spade|spade-archive-sv|hps|hps-sim|hps-sim-cosim|sw|lint|lint-cpp|all] [--sim verilator|questa]
     ingrid sources list|status|fetch
     ingrid deploy        (planned -- reports blockers, does nothing)
     ingrid test-hardware (planned -- reports blockers, does nothing)
@@ -94,6 +94,7 @@ class BuildTarget(enum.StrEnum):
     LINUX_RV64 = "linux-rv64"
     HPS = "hps"
     HPS_SIM = "hps-sim"
+    HPS_SIM_COSIM = "hps-sim-cosim"
     LINUX = "linux"
     SD_IMAGE = "sd-image"
     DOCS = "docs"
@@ -114,6 +115,7 @@ class TestSuite(enum.StrEnum):
     ARCHIVE_SV = "spade-archive-sv"
     HPS = "hps"
     HPS_SIM = "hps-sim"
+    HPS_SIM_COSIM = "hps-sim-cosim"
     SW = "sw"
     LINT = "lint"
     LINT_CPP = "lint-cpp"
@@ -355,6 +357,13 @@ def build(
             blockers = single_target.blockers if single_target is not None else ()
             build_blockers_report(console, target.value, blockers)
             raise typer.Exit(code=1)
+    elif target is BuildTarget.HPS_SIM_COSIM:
+        alias = graph_gen.ALIAS_HPS_SIM_COSIM
+        sim_target = result.targets.get(alias)
+        if sim_target is None or not sim_target.ready:
+            blockers = sim_target.blockers if sim_target is not None else ()
+            build_blockers_report(console, target.value, blockers)
+            raise typer.Exit(code=1)
     else:
         group = TargetId(target.value)
         if not graph_gen.group_ready(result.targets, group):
@@ -456,6 +465,8 @@ def test(
         aliases = ["test-hps-rust"]
     elif suite is TestSuite.HPS_SIM:
         aliases = [graph_gen.ALIAS_TEST_HPS_SIM]
+    elif suite is TestSuite.HPS_SIM_COSIM:
+        aliases = [graph_gen.ALIAS_TEST_HPS_SIM_COSIM]
     elif suite is TestSuite.LINT:
         aliases = ["lint"]
     elif suite is TestSuite.LINT_CPP:

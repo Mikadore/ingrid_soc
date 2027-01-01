@@ -209,6 +209,7 @@ class TestOpenSbiNinjaGraph:
     def test_dtb_and_opensbi_edges_and_blockers(
         self, fake_repo: Path, tool_env
     ) -> None:
+        shutil.rmtree(fake_repo / "build" / "src" / "opensbi")
         project = load_project(fake_repo)
         inv = ToolInventory(root=fake_repo, env=dict(tool_env))
         result = graph_gen.generate(project, inv)

@@ -17,6 +17,15 @@ use ingrid_hps::sim::SimClient;
 
 static CLI_SOCKET_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// True when the run was started with the Spike tandem co-simulation addon
+/// (`INGRID_SIM_COSIM=1`, set by `uv run ingrid test hps-sim-cosim`).
+fn cosim_enabled() -> bool {
+    match env::var_os("INGRID_SIM_COSIM") {
+        Some(val) => !val.is_empty() && val != "0",
+        None => false,
+    }
+}
+
 struct CliSimHarness {
     child: Child,
     socket_path: PathBuf,
@@ -62,6 +71,11 @@ impl CliSimHarness {
             .arg("1")
             .arg("--ddr-read-latency")
             .arg("2")
+            .args(
+                env::var("INGRID_SIM_EXTRA_ARGS")
+                    .unwrap_or_default()
+                    .split_whitespace(),
+            )
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -123,6 +137,28 @@ impl CliSimHarness {
 
 impl Drop for CliSimHarness {
     fn drop(&mut self) {
+        if cosim_enabled() && !thread::panicking() {
+            match SimClient::connect(&self.socket_path) {
+                Ok(client) => match client.get_cosim_stats() {
+                    Ok(stats) => {
+                        assert!(
+                            stats.active,
+                            "Spike cosim did not activate for the CLI E2E run"
+                        );
+                        assert_eq!(
+                            stats.mismatches, 0,
+                            "Spike cosim reported architectural divergences in the CLI E2E run"
+                        );
+                        assert!(
+                            stats.committed_insns > 0,
+                            "Spike cosim verified no retired instructions in the CLI E2E run"
+                        );
+                    }
+                    Err(err) => panic!("failed to query Spike cosim stats: {err}"),
+                },
+                Err(err) => panic!("failed to connect for Spike cosim stats: {err}"),
+            }
+        }
         if let Ok(client) = SimClient::connect(&self.socket_path) {
             let _ = client.shutdown();
         }

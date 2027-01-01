@@ -270,9 +270,13 @@ halves of a bus word are fetchable.
 There is no bus-error input on the core itself; see the completion contract for
 what the core can and cannot detect. Inside `ingrid_spade_core_wrapper`,
 32-bit addresses outside the 32 KiB BRAM (`0x0000_0000..0x0000_7FFF`), the
-four peripheral windows (`0x0002_0000..0x0002_03FF`), and the 64 MiB DDR3
-window (`0x8000_0000..0x83FF_FFFF`) are intercepted locally before reaching
-either bus — setting the sticky `ERR_UNMAPPED` diagnostic flag in
+low-bus peripheral/HDMI windows (`0x0002_0000..0x0002_03FF` mailbox/UART/
+CLINT/cache_ctrl, `0x0002_0400..0x0002_05FF` HDMI control/mode CSRs,
+`0x0002_0600..0x0002_06FF` HDMI PLL reconfig, `0x0002_4000..0x0002_4FFF`
+4 KiB HDMI Font RAM, `0x0002_8000..0x0002_FFFF` 32 KiB HDMI Cell RAM), the PLIC window
+(`0x0C00_0000..0x0C3F_FFFF`), and the 64 MiB DDR3 window
+(`0x8000_0000..0x83FF_FFFF`) are intercepted locally before reaching either
+bus — setting the sticky `ERR_UNMAPPED` diagnostic flag in
 `ingrid_cache_ctrl`, returning `0` on reads, and ignoring writes.
 
 ## Project layout
@@ -349,6 +353,61 @@ used by the Cocotb suite. Neither output should be edited by hand. The
 `$INGRID_SPADE_CACHE_DIR` or the XDG cache (`~/.cache/ingrid/spade-compiler`)
 so fresh worktrees skip the ~100s Rust compiler rebuild; set
 `INGRID_SPADE_NO_CACHE=1` to force a from-source build.
+
+### Spike tandem lockstep co-simulation (`hps-sim-cosim`)
+
+`ingrid_spade_core` also exposes an RVFI-lite commit/trap observation bundle
+(`rvfi_*`) used by the opt-in Spike (`riscv-isa-sim` / `libriscv`) tandem
+checker in `sim/verilator`. The bundle fans out existing architectural state:
+`rvfi_valid`/`rvfi_trap`/`rvfi_intr` identify what retired in the current
+`clk_core` cycle, `rvfi_pc`/`rvfi_next_pc`/`rvfi_insn`/`rvfi_insn_len`/
+`rvfi_rd_*`/`rvfi_priv`/`rvfi_cause`/`rvfi_tval`/`rvfi_epc`/`rvfi_trap_to_s`
+describe it, `rvfi_mem_*` reports its data access, and a live `rvfi_csr_*`
+snapshot exposes the architectural CSRs (`mstatus`, `mtvec`, `mepc`, `mcause`,
+`mtval`, `mie`, `mip`, delegation/counter enables, `envcfg`, `stvec`,
+`sscratch`, `sepc`, `scause`, `stval`, `stimecmp`, `satp`, `pmpcfg0`,
+`pmpaddr0..7`) alongside the live CLINT `rvfi_mtime` input.
+Two observation-only fetch-PA history registers (`rvfi_fetch_addr`,
+`rvfi_fetch_addr_plus_2`) have no functional consumers and are trimmed with
+the unconnected bundle; they preserve the real low/high physical fetch
+addresses across Sv39 page-straddling 32-bit instruction fetches and traps.
+`ingrid_spade_core_wrapper` leaves the bundle unconnected
+(`ingrid_spade_core_hw.tcl` is unchanged), so the QSys/core wrapper interface
+and synthesis boundary are unchanged and Quartus trims it. The Verilator HPS
+top taps it hierarchically and re-exports it as `rvfi_*` top-level ports, plus
+simulation-only `cosim_*` HDMI/PLIC bus/state/IRQ observations for the
+independent C++ peripheral shadow models.
+
+Install the pinned reference model and run the addon:
+
+```bash
+toolchain/install-spike.sh          # toolchain/spike-<pin> (libriscv + headers + spike)
+uv run ingrid build hps-sim-cosim   # build/sim/verilator-hps-cosim/ingrid_fabric_sim
+uv run ingrid test hps-sim-cosim    # same Rust E2E suites with --cosim + stats assertions
+```
+
+The baseline `uv run ingrid build hps-sim`, `uv run ingrid test hps-sim`, and
+`uv run ingrid lint cpp` never require Spike: the addon is a separate build
+directory, and its clang-tidy edge joins `lint cpp` only when Spike is present.
+Every commit is replayed on Spike and compared for PC, next PC, raw
+instruction (read at the translated fetch PA), `rd` writeback, privilege, trap
+cause/`tval`/`epc`/delegation and the CSR snapshot. Legacy MMIO reads, timing
+CSR reads, and level-sensitive interrupt sources are synchronised/injected
+rather than compared, while HDMI (control/mode CSRs, PLL reconfig, 4 KiB
+Video Font RAM, and 32 KiB Cell RAM) and PLIC are modeled by independent C++
+shadows: their pre-edge bus/read data is checked against the model, PLIC
+transactions/claim/complete take effect once at bus acceptance, post-edge
+state/IRQs are compared with hierarchical RTL observations, and Spike
+retirement replay uses exact-address/length overrides from the shadow.
+Warm-restart wrapper barrier reads are excluded. Documented platform/WARL
+reconciliations (Bare/Sv39 `satp` unsupported-mode preservation, `misa`/fixed
+ID CSRs, `medeleg` bit 0, pruned unimplemented CSR numbers, masked/unimplemented
+`mstatus` fields, 30-bit `pmpaddr`, `menvcfg` CBIE/CBCFE/CBZE/PBMTE/STCE and
+`senvcfg` CBIE/CBCFE/CBZE WARL, Sstc `stimecmp` / direct `STIP` sync,
+hardwired-zero Zihpm counters, out-of-window read-zero behaviour) are listed in
+[`sim/verilator/README.md`](../../../sim/verilator/README.md). A negative
+self-test (`--cosim-inject-mismatch`) proves the checker rejects an injected
+architectural divergence.
 
 **`swim clean` caveat:** because the Swim project's `build/` output IS the
 repository's shared `build/` directory, `swim clean` deletes everything in

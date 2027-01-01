@@ -35,6 +35,25 @@ use ingrid_hps::{
 };
 
 static SOCKET_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// True when the test run was started with the Spike tandem co-simulation
+/// addon (`INGRID_SIM_COSIM=1`, set by `uv run ingrid test hps-sim-cosim`).
+fn cosim_enabled() -> bool {
+    match env::var_os("INGRID_SIM_COSIM") {
+        Some(val) => !val.is_empty() && val != "0",
+        None => false,
+    }
+}
+
+/// Extra simulator arguments injected into every `RunningSim::spawn` call
+/// (used to run the identical suite with `--cosim`).
+fn sim_extra_args() -> Vec<String> {
+    env::var("INGRID_SIM_EXTRA_ARGS")
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(str::to_string)
+        .collect()
+}
 const PANIC_MAGIC: u64 = 0x5041_4E49_4321_0000; // "PANIC!\0\0"
 
 struct SimEnv {
@@ -136,6 +155,7 @@ impl RunningSim {
             .arg("--bootloader")
             .arg(&env.bootloader)
             .args(extra_args)
+            .args(sim_extra_args())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -188,6 +208,30 @@ impl RunningSim {
 
 impl Drop for RunningSim {
     fn drop(&mut self) {
+        // In cosim mode every test asserts that Spike actually verified this
+        // run's retired instructions and that no architectural divergence was
+        // ever observed. Skipped while unwinding so a real test failure is
+        // not masked by a double panic.
+        if cosim_enabled() && !thread::panicking() {
+            match self.backend.control().cosim_stats() {
+                Ok(stats) => {
+                    assert!(
+                        stats.active,
+                        "Spike cosim did not activate (was --cosim passed and INGRID_SIM_COSIM built in?)"
+                    );
+                    assert_eq!(
+                        stats.mismatches, 0,
+                        "Spike cosim reported {} architectural divergences (stats: {stats:?})",
+                        stats.mismatches
+                    );
+                    assert!(
+                        stats.committed_insns > 0,
+                        "Spike cosim verified no retired instructions (stats: {stats:?})"
+                    );
+                }
+                Err(err) => panic!("failed to query Spike cosim stats: {err}"),
+            }
+        }
         let _ = self.backend.control().shutdown();
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
@@ -2183,4 +2227,388 @@ fn e2e_hdmi_video_pattern_mmio_cell_ram_and_warm_restart_preservation() {
     let cache_st = hps.cache_status(cache_ctrl::DEVICE_NAME).unwrap();
     assert!(!cache_st.has_errors(), "unexpected cache_ctrl errors: {cache_st:?}");
     assert_eq!(ctrl.ddr_stats(false).unwrap().violation_count, 0);
+}
+
+fn rv_andi(rd: u32, rs1: u32, imm12: i32) -> u32 {
+    (((imm12 as u32) & 0xFFF) << 20) | ((rs1 & 0x1F) << 15) | (7 << 12) | ((rd & 0x1F) << 7) | 0x13
+}
+
+fn rv_auipc(rd: u32, imm20: u32) -> u32 {
+    ((imm20 & 0xFFFFF) << 12) | ((rd & 0x1F) << 7) | 0x17
+}
+
+fn rv_csrrw(rd: u32, csr: u32, rs1: u32) -> u32 {
+    ((csr & 0xFFF) << 20) | ((rs1 & 0x1F) << 15) | (1 << 12) | ((rd & 0x1F) << 7) | 0x73
+}
+
+fn rv_csrrs(rd: u32, csr: u32, rs1: u32) -> u32 {
+    ((csr & 0xFFF) << 20) | ((rs1 & 0x1F) << 15) | (2 << 12) | ((rd & 0x1F) << 7) | 0x73
+}
+
+fn rv_csrrc(rd: u32, csr: u32, rs1: u32) -> u32 {
+    ((csr & 0xFFF) << 20) | ((rs1 & 0x1F) << 15) | (3 << 12) | ((rd & 0x1F) << 7) | 0x73
+}
+
+fn rv_csrrsi(rd: u32, csr: u32, zimm5: u32) -> u32 {
+    ((csr & 0xFFF) << 20) | ((zimm5 & 0x1F) << 15) | (6 << 12) | ((rd & 0x1F) << 7) | 0x73
+}
+
+fn rv_blt(rs1: u32, rs2: u32, off_bytes: i32) -> u32 {
+    let u = off_bytes as u32;
+    (((u >> 12) & 1) << 31)
+        | (((u >> 5) & 0x3F) << 25)
+        | ((rs2 & 0x1F) << 20)
+        | ((rs1 & 0x1F) << 15)
+        | (4 << 12)
+        | (((u >> 1) & 0xF) << 8)
+        | (((u >> 11) & 1) << 7)
+        | 0x63
+}
+
+#[test]
+fn e2e_sstc_and_svpbmt_smode_lockstep() {
+    let Some(env) = require_sim_env() else {
+        return;
+    };
+    let sim = RunningSim::spawn(&env, "sstc-svpbmt-e2e");
+    let hps = &sim.hps;
+    let ctrl = sim.control();
+    let bram_sel = BramSelector::default();
+    let ddr_sel = DdrSelector::default();
+
+    hps.core_release().unwrap();
+    assert!(hps.mbox_status(mailbox::DEVICE_NAME).unwrap().core.ready);
+
+    // Scratch area inside uncached shared BRAM (`0x4200..0x427F`).
+    const OUT_BASE: u64 = 0x4200;
+    // Sv39 3-level page tables staged in DDR3 (`0x8020_0000..0x8020_2FFF`).
+    const PT_L2_PA: u64 = 0x8020_0000;
+    const PT_L1_PA: u64 = 0x8020_1000;
+    const PT_L0_PA: u64 = 0x8020_2000;
+    const VA_NC: u64 = 0x4000_0000;
+    const VA_IO: u64 = 0x4000_1000;
+    const VA_RSVD: u64 = 0x4000_2000;
+    const PA_NC: u64 = 0x8010_0000;
+    const PA_IO: u64 = 0x8010_1000;
+    const PA_RSVD: u64 = 0x8010_2000;
+    const VAL_NC: u64 = 0x1122_3344_5566_7788;
+    const VAL_IO: u64 = 0xAABB_CCDD_EEFF_0011;
+
+    // Pre-populate zeroed L2/L1/L0 Sv39 page tables in DDR3 via HPS.
+    let ddr = hps.open_ddr(&ddr_sel).unwrap();
+    let mut pt_pages = vec![0u8; 3 * 4096];
+    let put_pte = |buf: &mut [u8], page_idx: usize, entry_idx: usize, val: u64| {
+        let off = page_idx * 4096 + entry_idx * 8;
+        buf[off..off + 8].copy_from_slice(&val.to_le_bytes());
+    };
+    // L2[0]: 1 GiB gigapage VA 0x0000_0000 -> PA 0x0000_0000 (BRAM/MMIO, PMA)
+    put_pte(&mut pt_pages, 0, 0, 0xCF);
+    // L2[1]: non-leaf -> L1 PT (VA 0x4000_0000..0x7FFF_FFFF)
+    put_pte(&mut pt_pages, 0, 1, ((PT_L1_PA >> 12) << 10) | 0x01);
+    // L2[2]: 1 GiB gigapage VA 0x8000_0000 -> PA 0x8000_0000 (DDR3, PMA)
+    put_pte(&mut pt_pages, 0, 2, ((0x8000_0000u64 >> 12) << 10) | 0xCF);
+    // L1[0]: non-leaf -> L0 PT (VA 0x4000_0000..0x401F_FFFF)
+    put_pte(&mut pt_pages, 1, 0, ((PT_L0_PA >> 12) << 10) | 0x01);
+    // L0[0]: 4 KiB leaf -> PA_NC with PBMT=1 (Non-Cacheable)
+    put_pte(&mut pt_pages, 2, 0, (1u64 << 61) | ((PA_NC >> 12) << 10) | 0xC7);
+    // L0[1]: 4 KiB leaf -> PA_IO with PBMT=2 (Strongly-Ordered I/O)
+    put_pte(&mut pt_pages, 2, 1, (2u64 << 61) | ((PA_IO >> 12) << 10) | 0xC7);
+    // L0[2]: 4 KiB leaf -> PA_RSVD with PBMT=3 (Reserved -> Load Page Fault)
+    put_pte(&mut pt_pages, 2, 2, (3u64 << 61) | ((PA_RSVD >> 12) << 10) | 0xC7);
+    ddr.mmio
+        .write_bytes((PT_L2_PA - platform::DDR_CORE_BASE) as usize, &pt_pages)
+        .unwrap();
+
+    // Assemble a position-independent M-mode -> S-mode Sv39 + Svpbmt + Sstc payload.
+    let mut p: Vec<u32> = Vec::new();
+    rv_li_u64(&mut p, 12, OUT_BASE); // x12 = 0x4200 (BRAM scratch output)
+    rv_li_u64(&mut p, 13, platform::RESULT_BASE); // x13 = 0x4040
+
+    // PMP0 NAPOT all 4 GiB RWX so S-mode can access BRAM/DDR/MMIO.
+    rv_li_u64(&mut p, 5, 0x1FFF_FFFF);
+    p.push(rv_csrrw(0, 0x3B0, 5)); // pmpaddr0
+    rv_li_u64(&mut p, 5, 0x1F);
+    p.push(rv_csrrw(0, 0x3A0, 5)); // pmpcfg0
+
+    // Delegate exceptions (incl. Load Page Fault 13) and S-mode IRQs (incl. STIP 5).
+    rv_li_u64(&mut p, 5, 0xB3FF);
+    p.push(rv_csrrw(0, 0x302, 5)); // medeleg
+    rv_li_u64(&mut p, 5, 0x0222);
+    p.push(rv_csrrw(0, 0x303, 5)); // mideleg
+    rv_li_u64(&mut p, 5, 0x7);
+    p.push(rv_csrrw(0, 0x306, 5)); // mcounteren (CY|TM|IR)
+
+    // Enable menvcfg STCE[63]|PBMTE[62]|CBZE[7]|CBCFE[6]|CBIE[5:4]=11 plus FIOM[0] (must WARL-clear).
+    rv_li_u64(&mut p, 5, 0xC000_0000_0000_00F1);
+    p.push(rv_csrrw(0, 0x30A, 5)); // menvcfg
+    p.push(rv_csrrs(5, 0x30A, 0)); // readback menvcfg
+    p.push(rv_store(3, 5, 12, 0)); // OUT[0] = menvcfg
+
+    // Verify Sstc RO mip.STIP while STCE=1 and stimecmp = max.
+    p.push(rv_addi(5, 0, -1));
+    p.push(rv_csrrw(0, 0x14D, 5)); // stimecmp = 0xFFFF_FFFF_FFFF_FFFF
+    p.push(rv_addi(5, 0, 0x20));
+    p.push(rv_csrrs(0, 0x344, 5)); // csrs mip, STIP (must be ignored!)
+    p.push(rv_csrrs(5, 0x344, 0)); // csrr mip
+    p.push(rv_andi(5, 5, 0x20));
+    p.push(rv_store(3, 5, 12, 8)); // OUT[1] = mip & STIP (must be 0)
+
+    // Set stvec = trap_handler (patched below) and mepc = s_mode_entry (patched below).
+    let stvec_auipc_idx = p.len();
+    p.push(rv_auipc(5, 0));
+    let stvec_addi_idx = p.len();
+    p.push(rv_addi(5, 5, 0)); // patched with (trap_handler - stvec_auipc) * 4
+    p.push(rv_csrrw(0, 0x105, 5)); // stvec = trap_handler (direct mode)
+
+    let mepc_auipc_idx = p.len();
+    p.push(rv_auipc(6, 0));
+    let mepc_addi_idx = p.len();
+    p.push(rv_addi(6, 6, 0)); // patched with (s_mode_entry - mepc_auipc) * 4
+    p.push(rv_csrrw(0, 0x341, 6)); // mepc = s_mode_entry
+
+    // Enable Sv39 satp + sfence.vma, set mstatus.MPP = S-mode (01), and MRET.
+    rv_li_u64(&mut p, 5, (8u64 << 60) | (PT_L2_PA >> 12));
+    p.push(rv_csrrw(0, 0x180, 5)); // satp
+    p.push(0x1200_0073); // sfence.vma x0, x0
+    rv_li_u64(&mut p, 5, 0x1800);
+    p.push(rv_csrrc(0, 0x300, 5)); // clear MPP
+    rv_li_u64(&mut p, 5, 0x0800);
+    p.push(rv_csrrs(0, 0x300, 5)); // set MPP = S-mode
+    p.push(0x3020_0073); // mret
+
+    // --- S-mode entry (Sv39 + Svpbmt + Sstc active) ---
+    let s_mode_entry_idx = p.len();
+    // 1. Svpbmt NC (PBMT=1): store & load via VA_NC, and check direct PA_NC coherence.
+    rv_li_u64(&mut p, 10, VA_NC);
+    rv_li_u64(&mut p, 11, PA_NC);
+    rv_li_u64(&mut p, 6, VAL_NC);
+    p.push(rv_store(3, 6, 10, 0)); // sd VAL_NC -> VA_NC (bypasses L1)
+    p.push(rv_ld(5, 10, 0)); // ld via VA_NC
+    p.push(rv_store(3, 5, 12, 16)); // OUT[2] = VAL_NC
+    p.push(rv_ld(5, 11, 0)); // ld via identity PMA PA_NC
+    p.push(rv_store(3, 5, 12, 24)); // OUT[3] = VAL_NC
+
+    // 2. Svpbmt IO (PBMT=2): store & load via VA_IO.
+    rv_li_u64(&mut p, 10, VA_IO);
+    rv_li_u64(&mut p, 6, VAL_IO);
+    p.push(rv_store(3, 6, 10, 0)); // sd VAL_IO -> VA_IO
+    p.push(rv_ld(5, 10, 0)); // ld via VA_IO
+    p.push(rv_store(3, 5, 12, 32)); // OUT[4] = VAL_IO
+
+    // 3. Svpbmt Reserved (PBMT=3): load via VA_RSVD -> Load Page Fault (13) to S-mode handler.
+    rv_li_u64(&mut p, 10, VA_RSVD);
+    p.push(rv_ld(5, 10, 0)); // faults -> handler logs OUT[5..6] and skips +4
+
+    // 4. Sstc direct STIP: enable sie.STIE + sstatus.SIE, arm stimecmp = 0 -> immediate STIP trap!
+    p.push(rv_addi(5, 0, 0x20));
+    p.push(rv_csrrw(0, 0x104, 5)); // sie = STIE
+    p.push(rv_csrrsi(0, 0x100, 2)); // sstatus.SIE = 1
+    p.push(rv_csrrw(0, 0x14D, 0)); // stimecmp = 0 -> STIP fires on next fetch!
+    for _ in 0..4 {
+        p.push(0x0000_0013); // nop
+    }
+
+    // Publish RESULT.counter = 1 and RESULT.magic = INGRIDOK, then park.
+    rv_li_u64(&mut p, 6, 1);
+    p.push(rv_store(3, 6, 13, 8));
+    rv_li_u64(&mut p, 6, platform::RESULT_MAGIC);
+    p.push(rv_store(3, 6, 13, 0));
+    p.push(0x1050_0073); // wfi
+    p.push(0x0000_006F); // jal x0, 0
+
+    // --- S-mode Trap Handler (stvec direct mode) ---
+    let trap_handler_idx = p.len();
+    p.push(rv_csrrs(28, 0x142, 0)); // csrr t3, scause
+    let blt_idx = p.len();
+    p.push(0); // patched: blt t3, x0, irq_branch
+    // Exception path (Load Page Fault on PBMT=3):
+    p.push(rv_store(3, 28, 12, 40)); // OUT[5] = scause
+    p.push(rv_csrrs(29, 0x143, 0)); // csrr t4, stval
+    p.push(rv_store(3, 29, 12, 48)); // OUT[6] = stval
+    p.push(rv_csrrs(29, 0x141, 0)); // csrr t4, sepc
+    p.push(rv_addi(29, 29, 4)); // advance past 32-bit faulting ld
+    p.push(rv_csrrw(0, 0x141, 29)); // csrw sepc, t4
+    p.push(0x1020_0073); // sret
+    // Interrupt path (Sstc STIP):
+    let irq_branch_idx = p.len();
+    p.push(rv_addi(29, 0, -1)); // t4 = 0xFFFF_FFFF_FFFF_FFFF
+    p.push(rv_csrrw(0, 0x14D, 29)); // csrw stimecmp, -1 (clears STIP directly)
+    p.push(rv_csrrs(30, 0x144, 0)); // csrr t5, sip
+    p.push(rv_andi(30, 30, 0x20)); // isolate STIP
+    p.push(rv_store(3, 28, 12, 56)); // OUT[7] = scause (0x8000_0000_0000_0005)
+    p.push(rv_store(3, 30, 12, 64)); // OUT[8] = sip & STIP (0)
+    p.push(0x1020_0073); // sret
+
+    // Patch PC-relative offsets.
+    p[stvec_addi_idx] = rv_addi(5, 5, ((trap_handler_idx - stvec_auipc_idx) * 4) as i32);
+    p[mepc_addi_idx] = rv_addi(6, 6, ((s_mode_entry_idx - mepc_auipc_idx) * 4) as i32);
+    p[blt_idx] = rv_blt(28, 0, ((irq_branch_idx - blt_idx) * 4) as i32);
+
+    let pid = std::process::id();
+    let seq = SOCKET_SEQ.fetch_add(1, Ordering::Relaxed);
+    let bin_path = env::temp_dir().join(format!("ingrid-sstc-svpbmt-{pid}-{seq}.bin"));
+    fs::write(&bin_path, pack_rv_words(&p)).unwrap();
+
+    let boot = hps
+        .boot_run(&BootRunOptions {
+            payload_path: path_string(&bin_path),
+            wait_mode: WaitMode::Irq,
+            ..Default::default()
+        })
+        .unwrap();
+    let _ = fs::remove_file(&bin_path);
+    assert_eq!(boot.status.result, CoreResult::Accepted);
+
+    let bram = hps.open_bram(&bram_sel).unwrap();
+    let mut done = false;
+    for _ in 0..40 {
+        if bram.result_area().unwrap().magic == platform::RESULT_MAGIC {
+            done = true;
+            break;
+        }
+        ctrl.step_ns(100_000).unwrap();
+    }
+    assert!(done, "Sstc/Svpbmt payload did not publish RESULT_MAGIC");
+
+    let out = OUT_BASE as usize;
+    assert_eq!(
+        bram.mmio.read64(out).unwrap(),
+        0xC000_0000_0000_00F0,
+        "expected menvcfg = STCE|PBMTE|CBZE|CBCFE|CBIE with FIOM cleared"
+    );
+    assert_eq!(
+        bram.mmio.read64(out + 8).unwrap(),
+        0,
+        "expected mip.STIP to remain 0 (read-only) while menvcfg.STCE == 1"
+    );
+    assert_eq!(bram.mmio.read64(out + 16).unwrap(), VAL_NC);
+    assert_eq!(bram.mmio.read64(out + 24).unwrap(), VAL_NC);
+    assert_eq!(bram.mmio.read64(out + 32).unwrap(), VAL_IO);
+    assert_eq!(
+        bram.mmio.read64(out + 40).unwrap(),
+        13,
+        "expected Load Page Fault (13) for Svpbmt reserved PBMT=3"
+    );
+    assert_eq!(
+        bram.mmio.read64(out + 48).unwrap(),
+        VA_RSVD,
+        "expected stval == VA_RSVD on PBMT=3 Load Page Fault"
+    );
+    assert_eq!(
+        bram.mmio.read64(out + 56).unwrap(),
+        0x8000_0000_0000_0005,
+        "expected direct S-mode Sstc STIP interrupt (cause 5)"
+    );
+    assert_eq!(
+        bram.mmio.read64(out + 64).unwrap(),
+        0,
+        "expected sip.STIP == 0 after writing stimecmp = -1 in S-mode"
+    );
+
+    let cache_st = hps.cache_status(cache_ctrl::DEVICE_NAME).unwrap();
+    assert!(!cache_st.has_errors(), "unexpected cache_ctrl errors: {cache_st:?}");
+    assert_eq!(ctrl.ddr_stats(false).unwrap().violation_count, 0);
+}
+
+/// Negative test: the Spike tandem checker must actually catch an injected
+/// architectural divergence.
+///
+/// `--cosim-inject-mismatch` perturbs exactly one RVFI observation handed to
+/// Spike (never the RTL), simulating a buggy commit tap. The simulator must
+/// report a rich mismatch diagnostic, answer subsequent IPC opcodes with
+/// `INTERNAL_ERROR`, and exit non-zero. Runs only in cosim mode (the baseline
+/// simulator was built without `INGRID_SIM_COSIM`).
+#[test]
+fn e2e_cosim_detects_injected_architectural_divergence() {
+    let Some(env) = require_sim_env() else {
+        return;
+    };
+    if !cosim_enabled() {
+        eprintln!("skipping e2e_cosim_detects_injected_architectural_divergence: not in cosim mode");
+        return;
+    }
+
+    for kind in ["rd", "next-pc"] {
+        let pid = std::process::id();
+        let seq = SOCKET_SEQ.fetch_add(1, Ordering::Relaxed);
+        let socket_path =
+            env::temp_dir().join(format!("ingrid-cosim-negative-{kind}-{pid}-{seq}.sock"));
+        let _ = fs::remove_file(&socket_path);
+
+        let mut child = Command::new(&env.sim_bin)
+            .arg("--socket")
+            .arg(&socket_path)
+            .arg("--bootloader")
+            .arg(&env.bootloader)
+            .arg("--cosim")
+            .arg("--cosim-inject-mismatch")
+            .arg(kind)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|err| panic!("failed to spawn {}: {err}", env.sim_bin.display()));
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let backend = loop {
+            match SimBackend::connect(&socket_path) {
+                Ok(sim) => break Arc::new(sim),
+                Err(err) => {
+                    if let Some(status) = child.try_wait().expect("try_wait failed") {
+                        let output = child.wait_with_output().expect("wait_with_output failed");
+                        panic!(
+                            "simulator exited early ({status}) before socket became ready:\nstderr:\n{}",
+                            String::from_utf8_lossy(&output.stderr)
+                        );
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out waiting for simulator socket ({err})"
+                    );
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        };
+        let hps = IngridHps::with_sim_backend(Arc::clone(&backend));
+
+        // Releasing the core starts the bootloader; the injected divergence
+        // fires after a handful of retired instructions.
+        let _ = hps.core_release();
+
+        let mut internal_error: Option<String> = None;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            match hps.mbox_status(mailbox::DEVICE_NAME) {
+                Ok(_) => thread::sleep(Duration::from_millis(5)),
+                Err(err) => {
+                    internal_error = Some(format!("{err:?}"));
+                    break;
+                }
+            }
+        }
+        let err = internal_error
+            .unwrap_or_else(|| panic!("injected '{kind}' divergence was never detected"));
+        assert!(
+            err.contains("INTERNAL_ERROR"),
+            "expected INTERNAL_ERROR after divergence, got: {err}"
+        );
+
+        // Diagnostics + shutdown must both still work, and the process must
+        // exit non-zero.
+        let stats = backend.control().cosim_stats().expect("cosim stats query");
+        assert!(stats.mismatches > 0, "mismatch counter stayed zero: {stats:?}");
+        assert!(!stats.active, "cosim reported active after divergence: {stats:?}");
+        let _ = backend.control().shutdown();
+        let output = child.wait_with_output().expect("wait_with_output failed");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success(),
+            "simulator must exit non-zero after a divergence, status: {}",
+            output.status
+        );
+        assert!(
+            stderr.contains("MISMATCH") && stderr.contains("injected"),
+            "missing divergence diagnostics in stderr:\n{stderr}"
+        );
+        let _ = fs::remove_file(&socket_path);
+    }
 }

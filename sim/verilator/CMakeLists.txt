@@ -11,6 +11,11 @@ set(INGRID_VERILOG_FLIST "" CACHE FILEPATH
 set(INGRID_GENERATED_DIR "" CACHE PATH
     "Path to generated platform C headers (build/generated)")
 option(INGRID_SIM_TRACE "Enable Verilator VCD tracing (VM_TRACE)" OFF)
+option(INGRID_SIM_COSIM
+    "Build the simulator with the opt-in Spike (riscv-isa-sim) tandem lockstep co-simulation addon"
+    OFF)
+set(INGRID_SPIKE_PREFIX "" CACHE PATH
+    "Spike (riscv-isa-sim / libriscv) install prefix; required when INGRID_SIM_COSIM=ON")
 
 if(NOT INGRID_VERILOG_FLIST OR NOT EXISTS "${INGRID_VERILOG_FLIST}")
     message(FATAL_ERROR
@@ -88,6 +93,53 @@ add_executable(ingrid_fabric_sim
     ingrid_fabric_sim.cpp
     sim_protocol.hpp
 )
+
+if(INGRID_SIM_COSIM)
+    if(NOT INGRID_SPIKE_PREFIX)
+        message(FATAL_ERROR
+            "INGRID_SIM_COSIM=ON requires -DINGRID_SPIKE_PREFIX=<spike install prefix>")
+    endif()
+    # Spike's build installs its headers flat under <prefix>/include/riscv and
+    # generates config.h in the build tree; toolchain/install-spike.sh stages
+    # that alongside them. Prefer the static archives so the simulator binary
+    # stays self-contained (no runtime rpath into the Spike install).
+    find_path(INGRID_SPIKE_INCLUDE_DIR
+        NAMES riscv/processor.h
+        PATHS "${INGRID_SPIKE_PREFIX}/include"
+        NO_DEFAULT_PATH REQUIRED)
+    find_file(INGRID_SPIKE_LIBRISCV
+        NAMES libriscv.a
+        PATHS "${INGRID_SPIKE_PREFIX}/lib"
+        NO_DEFAULT_PATH REQUIRED)
+    find_file(INGRID_SPIKE_LIBSOFTFLOAT
+        NAMES libsoftfloat.a
+        PATHS "${INGRID_SPIKE_PREFIX}/lib"
+        NO_DEFAULT_PATH REQUIRED)
+    find_file(INGRID_SPIKE_LIBDISASM
+        NAMES libdisasm.a
+        PATHS "${INGRID_SPIKE_PREFIX}/lib"
+        NO_DEFAULT_PATH REQUIRED)
+    find_file(INGRID_SPIKE_LIBFDT
+        NAMES libfdt.a
+        PATHS "${INGRID_SPIKE_PREFIX}/lib"
+        NO_DEFAULT_PATH REQUIRED)
+
+    target_sources(ingrid_fabric_sim PRIVATE spike_cosim.cpp spike_cosim.hpp)
+    target_compile_definitions(ingrid_fabric_sim PRIVATE INGRID_SIM_COSIM=1)
+    # Spike headers are third-party C++11 sources: keep them out of our strict
+    # warning/clang-tidy surface exactly like the Verilated RTL includes.
+    target_include_directories(ingrid_fabric_sim SYSTEM PRIVATE
+        "${INGRID_SPIKE_INCLUDE_DIR}"
+        "${INGRID_SPIKE_INCLUDE_DIR}/riscv"
+    )
+    target_link_libraries(ingrid_fabric_sim PRIVATE
+        "${INGRID_SPIKE_LIBRISCV}"
+        "${INGRID_SPIKE_LIBDISASM}"
+        "${INGRID_SPIKE_LIBSOFTFLOAT}"
+        "${INGRID_SPIKE_LIBFDT}"
+        pthread
+    )
+endif()
 
 target_compile_features(ingrid_fabric_sim PRIVATE cxx_std_20)
 target_include_directories(ingrid_fabric_sim

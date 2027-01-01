@@ -81,7 +81,7 @@ flowchart TD
     MEMU["ingrid_spade_memory (src/memory_unit.spade)\nData > Fetch arbitration, pending FF\n8B word align, lane shift, local alignment fault"]
     DEC["ingrid_spade_core_wrapper Address Decode\n(strict pre-interconnect isolation)"]
 
-    LOW["Low-Bus avm (64-bit -> mm_interconnect_0)\nBRAM 0x0000_0000..0x0000_7FFF\nMailbox/UART/CLINT/CacheCtrl 0x0002_0000..0x0002_03FF\nPLIC 0x0C00_0000..0x0C3F_FFFF (PR #81)"]
+    LOW["Low-Bus avm (64-bit -> mm_interconnect_0)\nBRAM 0x0000_0000..0x0000_7FFF\nMailbox/UART/CLINT/CacheCtrl 0x0002_0000..0x0002_03FF\nHDMI ctrl/PLL 0x0002_0400..0x0002_06FF / Font 0x0002_4000..0x0002_4FFF / Cell FB 0x0002_8000..0x0002_FFFF\nPLIC 0x0C00_0000..0x0C3F_FFFF (PR #81)"]
     L1["ingrid_cache_l1_v0 (src/cache_l1_v0.spade)\n16 KiB DM WT/NWA unified L1\n64-bit core <-> 256-bit DDR (0x8000_0000..0x83FF_FFFF)"]
     UNMAP["Local Unmapped Sink\nread=0, write dropped, zero bus traffic\nerr_unmapped_pulse -> CACHE_CTRL.STATUS"]
     BANK["Cyclone V dirty_bank_mask[7:0]\nsets bit addr[14:12] on ddr_write\nauto-drain before BRAM/Mailbox write"]
