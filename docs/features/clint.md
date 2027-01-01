@@ -155,9 +155,20 @@ machine interrupt CSR helpers in `sw/zig/arch.zig` (`enableMieMsie`,
   bootloader and verifies `MTIME` progression, `WFI` wake on `MTIMECMP`
   (cause 7), `WFI` wake on `MSIP` (cause 3), handler clear/disarm dropping
   `mip`, and simultaneous `MSIP + MTIP` priority (`cause 3` before `cause 7`).
+- `Sstc` v1.0 supervisor timer integration (`sim/test/test_spade_csr.py`
+  `17/17`, `sim/test/test_ingrid_spade_interrupts.py` `13/13`,
+  `sim/test/test_ingrid_spade_sstc.py` `6/6`, plus live OpenSBI v1.6 → Sv39
+  Zig kernel Verilator `hps-sim`
+  `e2e_opensbi_triple_stage_boot_plic_ipc_and_warm_reboot`): verifies
+  `menvcfg.STCE` / `mcounteren.TM` gating, `stimecmp` (`0x14D`) vs.
+  `stimecmph` (`0x15D` illegal on RV64), 1-cycle registered `sstc_stip_r`
+  comparator driven from CLINT `MTIME`, direct S-mode `STI` (`scause = 5`)
+  delivery and `WFI` wake, zero phantom re-interrupt after `stimecmp` disarm,
+  and legacy `STCE = 0` `mip.STIP` compatibility.
 - Host tests (`tests/test_platform_map.py`, `tests/test_clint_integration.py`,
-  `tests/test_uart_integration.py`): validate non-overlap, rendered map views,
-  QSys connections, wrapper/TCL metadata, and Ninja staging.
+  `tests/test_uart_integration.py`, `tests/test_opensbi_dtb.py`): validate
+  non-overlap, rendered map views, QSys connections, wrapper/TCL metadata,
+  canonical `sstc` DTB advertising, and Ninja staging.
 - Note: standalone `src/timer.spade` (`ingrid_spade_timer` / `test_spade_timer`)
-  remains intact alongside `src/clint.spade`. Hardware Quartus synthesis and
-  DE10-Nano JTAG programming were not run as part of this change.
+  remains intact alongside `src/clint.spade`. Hardware DE10-Nano JTAG
+  re-bring-up of `Sstc` on live silicon remains an explicit operator step.
