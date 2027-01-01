@@ -593,7 +593,7 @@ class PlatformMapConfig:
     #: RISC-V Unprivileged Spec / Linux 6.12 DT binding order:
     #: single-letter base/extensions (i,m,a,c), multi-letter Z* grouped by
     #: base letter (Zi*, Zc*, Zb*) alphabetically within each group, then S*
-    #: alphabetically (sstc before svpbmt).
+    #: alphabetically (sstc, svpbmt, svvptc).
     cpu_isa_extensions: tuple[str, ...] = (
         "i",
         "m",
@@ -617,11 +617,12 @@ class PlatformMapConfig:
         "zbs",
         "sstc",
         "svpbmt",
+        "svvptc",
     )
     #: Full canonical RISC-V ISA string (``riscv,isa``) advertised in ``/cpus/cpu@0``.
     cpu_isa_string: str = (
         "rv64imac_zicbom_zicbop_zicboz_zicntr_zicond_zicsr_zifencei_"
-        "zihintntl_zihintpause_zihpm_zimop_zcb_zcmop_zba_zbb_zbs_sstc_svpbmt"
+        "zihintntl_zihintpause_zihpm_zimop_zcb_zcmop_zba_zbb_zbs_sstc_svpbmt_svvptc"
     )
 
     def __post_init__(self) -> None:

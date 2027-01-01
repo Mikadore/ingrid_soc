@@ -100,7 +100,7 @@ class TestLinuxRv64Dts:
         assert f'riscv,isa-base = "{pm.cpu_isa_base}";' in dts
         assert '"zicboz"' in dts
         assert '"zicond"' in dts
-        assert '"sstc", "svpbmt"' in dts
+        assert '"sstc", "svpbmt", "svvptc"' in dts
         assert "riscv,cbom-block-size = <32>;" in dts
         assert "riscv,cboz-block-size = <32>;" in dts
         assert "reg = <0x0 0x80000000 0x0 0x04000000>;" in dts

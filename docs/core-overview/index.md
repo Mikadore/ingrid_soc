@@ -1,6 +1,6 @@
 # Ingrid Core Overview
 
-The **Ingrid Spade Core** (`ingrid_spade_core`) is a sequential, single-hart, in-order **RV64IMACSU + `Zicsr` + `Zicntr` + `Zihpm` (0-mapped) + `Zifencei` + `Zba` + `Zbb` + `Zbs` + `Zcb` + `Zicbom` + `Zicbop` + `Zicboz` + `Zicond` + `Zihintntl` + `Zihintpause` + `Zimop` + `Zcmop`** processor with **M/S/U privilege modes (Sv39/Bare MMU)** and an **8-entry PMP**, written in [Spade](https://spade-lang.org/) under `src/` and integrated into the DE10-Nano Cyclone V (`5CSEBA6U23I7`) SoC fabric via Platform Designer.
+The **Ingrid Spade Core** (`ingrid_spade_core`) is a sequential, single-hart, in-order **RV64IMACSU + `Zicsr` + `Zicntr` + `Zihpm` (0-mapped) + `Zifencei` + `Zba` + `Zbb` + `Zbs` + `Zcb` + `Zicbom` + `Zicbop` + `Zicboz` + `Zicond` + `Zihintntl` + `Zihintpause` + `Zimop` + `Zcmop` + `Sstc` + `Svpbmt` + `Svvptc`** processor with **M/S/U privilege modes (Sv39/Bare MMU)** and an **8-entry PMP**, written in [Spade](https://spade-lang.org/) under `src/` and integrated into the DE10-Nano Cyclone V (`5CSEBA6U23I7`) SoC fabric via Platform Designer.
 
 It executes one instruction at a time with no pipeline and no speculation, backed on the 64 MiB DDR3 window by a 16 KiB direct-mapped write-through unified L1 cache (`ingrid_cache_l1_v0`, leaving the 32 KiB shared BRAM uncached). Architectural registers, the program counter, immediates, and ALU/`Zba`/`Zbb`/`Zbs`/MDU datapaths are 64 bits wide (`XLEN = 64`), instructions use variable-length 16-bit (`RV64C`/`Zca`+`Zcb`+`Zcmop`, IALIGN=16) and 32-bit encodings, and physical bus addresses are 32 bits wide (`ADDR_WIDTH = 32`) behind a single 64-bit **Avalon-MM** master interface. Note that the `Zihpm` CSRs (`mhpmcounter3..31`, `hpmcounter3..31`, `mhpmevent3..31`) are currently **mapped to hardwired `0`** (see [CSR & Traps](./csr-and-traps.md) for the contract and future live-counter roadmap).
 
@@ -100,7 +100,7 @@ flowchart TD
     MUL["ingrid_multiplier<br/>src/multiplier.spade · 2-stage (12 DSPs)"]
     DIV["ingrid_divider<br/>src/divider.spade · 64-step restoring"]
     CSR["ingrid_machine_csr<br/>src/csr.spade · 132 M/S/PMP/Zicntr/Zihpm/Sstc/envcfg CSRs"]
-    MMU["ingrid_spade_mmu<br/>src/mmu.spade · Bare/Sv39+Svpbmt · 16-entry TLB"]
+    MMU["ingrid_spade_mmu<br/>src/mmu.spade · Bare/Sv39+Svpbmt+Svvptc · 16-entry TLB"]
     MEM["ingrid_spade_memory_core<br/>src/memory_unit.spade + avalon_mm.spade · Avalon-MM"]
     FSM["CoreState FSM<br/>27 states · precise retirement"]
 
@@ -349,7 +349,7 @@ All base addresses, spans, and register offsets are declared once in `build.py` 
 | [ALU and RV64M Multiply/Divide](./alu-and-rv64m.md) | `src/alu.spade`, `src/multiplier.spade`, `src/divider.spade` | Registered ALU boundary (`ingrid_alu_core` + `ingrid_bitmanip_core`), 2-stage pipelined multiplier, 64-step restoring divider, corner cases |
 | [Machine/Supervisor/User CSRs, Traps & HPM](./csr-and-traps.md) | `src/csr.spade`, `src/pmp.spade`, `src/main.spade` | 131 CSRs (44 M/S/PMP/`Zicntr`/envcfg + 87 hardwired-zero `Zihpm`), WARL masks, exception priority, `MRET`/`SRET`, future live-HPM roadmap |
 | [Avalon-MM Memory Unit](./avalon-memory-unit.md) | `src/avalon_mm.spade`, `src/memory_unit.spade` | Shared bundle subset/helpers, single-master arbitration, byte-enable/lane steering, load extension, fault split |
-| [Sv39 Memory Management Unit](./mmu-sv39.md) | `src/mmu.spade`, `sim/test/test_spade_mmu.py`, `sim/test/test_ingrid_spade_sv39.py` | Integrated Bare/Sv39 PTW, Svade A/D policy, 16-entry unified FF TLB, `SFENCE.VMA` contract |
+| [Sv39 Memory Management Unit](./mmu-sv39.md) | `src/mmu.spade`, `sim/test/test_spade_mmu.py`, `sim/test/test_ingrid_spade_sv39.py` | Integrated Bare/Sv39 PTW, Svade A/D policy, `Svpbmt` v1.0, `Svvptc` v1.0, 16-entry unified FF TLB, `SFENCE.VMA` contract |
 | [Platform Wrapper, CDC, and Peripherals](./platform-wrapper-and-bus.md) | `platform/ghrd/ip/ingrid_*`, `soc_system.qsys`, `build.py` | QSys wrapper, clock/reset domains, shared BRAM, bringup/mailbox/UART/CLINT/cache_ctrl/PLIC |
 
 ### Normative Feature and Subsystem Specs

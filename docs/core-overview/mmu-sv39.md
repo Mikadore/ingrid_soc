@@ -4,8 +4,9 @@
 
 This page documents Ingrid's **Bare + Sv39 Memory Management Unit**
 (`ingrid_spade_mmu` in `src/mmu.spade`), covering its architectural translation
-contract (including ratified **RISC-V `Svpbmt` v1.0** page-based memory
-types), exact fault precedence, permission and privilege matrix, entity
+contract (including ratified **RISC-V `Svpbmt` v1.0** page-based memory types
+and **RISC-V `Svvptc` v1.0** invalid-to-valid PTE transitions without
+`SFENCE.VMA`), exact fault precedence, permission and privilege matrix, entity
 interface, 80 MHz Cyclone V microarchitecture (including the 16-entry unified
 FF TLB with flat 4×4 lookup mux, direct `pmp_core_g_r` PTW shadow, and 1-cycle
 `SFENCE.VMA`), standalone + integrated verification suites, and core-integration
@@ -17,11 +18,14 @@ architecture.
 >   `src/main.spade` with writable `satp` (`MODE ∈ {Bare (0), Sv39 (8)}`,
 >   `ASIDLEN = 0`), `mstatus.{MPRV,MXR,SUM,TVM}`, **`Svpbmt` v1.0**
 >   (`menvcfg.PBMTE`, PTE `[62:61]` `PMA`/`NC`/`IO` decoded through the TLB to
->   registered core sideband `avm_pbmt[1:0]`), `SFENCE.VMA`, delegated page
->   faults (`12`/`13`/`15`), shared 30-bit PMP checking for PTW PTE loads and
->   final PAs, and 2-beat RV64C cross-page fetch straddles.
+>   registered core sideband `avm_pbmt[1:0]`), **`Svvptc` v1.0** (zero negative
+>   leaf caching, zero non-leaf page-walk cache, immediate sequential
+>   store-to-PTW visibility), `SFENCE.VMA`, delegated page faults
+>   (`12`/`13`/`15`), shared 30-bit PMP checking for PTW PTE loads and final
+>   PAs, and 2-beat RV64C cross-page fetch straddles.
 > - **Baseline Bare + Sv39 verification (simulation, STA & live silicon):**
->   Verified via `test_ingrid_spade_sv39` (`7/7`), pre-`Svpbmt` 80 MHz 4-corner
+>   Verified via `test_ingrid_spade_sv39` (`8/8`, including whole-core
+>   `Svvptc` demand paging without `SFENCE.VMA`), pre-`Svpbmt` 80 MHz 4-corner
 >   Quartus STA ([Experiment 40](../history/experiments/40-80mhz-fmax-pll-and-live-board-bench.md):
 >   `81.87 / 82.22 MHz` top-level, `85.3 / 88.0 MHz` MMU implied Fmax,
 >   `739.7 ALMs` inside `ingrid_spade_core`), and live **DE10-Nano silicon**
@@ -31,14 +35,17 @@ architecture.
 >   and [Bring-Up Log 38](../history/bringup-log/38-buildroot-linux-rv64-board-bringup.md);
 >   `1ddc25e` 80 MHz CoreMark and custom S/M-mode benchmarks in
 >   [Experiment 40](../history/experiments/40-80mhz-fmax-pll-and-live-board-bench.md)).
-> - **`Svpbmt` v1.0 verification (simulation, QSys torture & 4-corner 80 MHz STA):**
->   Passes standalone `test_spade_mmu` (`13/13`), standalone L1 `test_spade_cache_l1_v0`
->   (`13/13`), integrated core+wrapper `test_ingrid_spade_svpbmt` (`2/2`),
->   Verilator ↔ Rust `hps-sim` E2E (`11/11`, live OpenSBI v1.6 + `sstc`/`svpbmt`
->   DTB → Sv39 Zig kernel), `10/10` QSys restart torture, and 4-corner 80 MHz
->   Cyclone V Quartus STA (**`82.39 / 83.09 MHz`**, `TNS = 0.000 ns` all 4
->   corners). Live DE10-Nano silicon bring-up of `Svpbmt` + `Sstc` remains an
->   explicit operator step.
+> - **`Svpbmt` v1.0 + `Svvptc` v1.0 verification (simulation, QSys torture & 4-corner 80 MHz STA):**
+>   Passes standalone `test_spade_mmu` (`14/14`, including comprehensive
+>   `Svvptc` L2/L1/L0 `V=0 -> V=1`, malformed/`A=0` recovery, and `D=0 -> D=1`
+>   boundary checks), whole-core `test_ingrid_spade_sv39` (`8/8`), standalone
+>   L1 `test_spade_cache_l1_v0` (`13/13`), integrated core+wrapper
+>   `test_ingrid_spade_svpbmt` (`2/2`), Verilator ↔ Rust `hps-sim` E2E
+>   (`11/11`, live OpenSBI v1.6 + `sstc`/`svpbmt`/`svvptc` DTB → Sv39 Zig
+>   kernel), `10/10` QSys restart torture, and 4-corner 80 MHz Cyclone V
+>   Quartus STA (**`82.39 / 83.09 MHz`**, `TNS = 0.000 ns` all 4 corners;
+>   `Svvptc` required zero RTL edits). Live DE10-Nano silicon bring-up of
+>   `Svpbmt` + `Sstc` + `Svvptc` remains an explicit operator step.
 >
 > For physical memory attributes, L1 cache coherence, and the pre-bus fault
 > pipeline, see [Memory Model & Coherence](../architecture/memory-model-and-coherence.md).
@@ -63,7 +70,7 @@ and 80 MHz Cyclone V timing budget.
 | **Page-Based Memory Types (`Svpbmt` v1.0)** | Gated by `menvcfg.PBMTE` (`menvcfg[62]`, latched into `req_pbmte_r` on request acceptance). When `PBMTE == 1`, leaf PTE bits `[62:61]` select `00 = PMA`, `01 = NC` (uncached, weakly ordered), `10 = IO` (uncached, strongly ordered), or `11` (reserved → `MmuFault::PageFault`). Non-leaf PTEs must keep `[63:54] == 0`. Output on registered `rsp_pbmt[1:0]` (`00` in Bare/M-mode bypass and PTW reads). Software executes `SFENCE.VMA` after changing `menvcfg.PBMTE`. |
 | **ASIDs & Global (`G`) bit** | **`ASIDLEN = 0`** (`satp[59:44]` ignored). Non-leaf `G` bits are legal and propagated down the walk (`entry.g = walk_g || pte.G`); `SFENCE.VMA` honors `G` via `sfence_flush_global` (`rs2 == x0`). |
 | **PMP checking split** | Every Sv39 PTW PTE read queries the core's shared PMP checker via `ptw_pmp_valid` / `ptw_pmp_addr` → `ptw_pmp_ok` (always an **8-byte non-M `Load`**). Final-PA PMP checks remain in `ingrid_spade_core` using `rsp_paddr` and `rsp_eff_is_m_mode`. |
-| **TLB & negative caching** | 16-entry unified fully-associative FF TLB, round-robin replacement, 1-cycle `SFENCE.VMA` across all 4 modes. **Only non-faulting leaf translations (`MmuFault::None`) are installed** — faulting PTEs are never negative-cached. |
+| **TLB, `Svvptc` v1.0 & negative caching** | 16-entry unified fully-associative FF TLB, round-robin replacement, 1-cycle `SFENCE.VMA` across all 4 modes. **Compliant with ratified `Svvptc` v1.0**: (1) only non-faulting leaf translations (`MmuFault::None`) are installed — invalid (`V=0`), malformed, PBMT-invalid, or Svade `A=0` PTEs are never negative-cached; (2) no non-leaf / page-walk cache exists — every TLB miss walks fresh from `satp.PPN` (L2 → L1 → L0); (3) sequential in-order execution over the unified write-through L1/Avalon bus makes `V=0 -> V=1` PTE stores immediately visible to the next PTW read without `SFENCE.VMA`. Architectural boundary: valid cached leaves (e.g., `V=1, A=1, D=0 -> D=1` or RO → RW upgrades) still hit the TLB and require `SFENCE.VMA`. |
 
 ### Effective Privilege & Data-Only `mstatus.MPRV`
 
@@ -413,7 +420,7 @@ sequenceDiagram
 # 1. Compile Spade sources (emits ingrid_spade_mmu_dut into build/spade.sv)
 uv run ingrid build spade
 
-# 2. Run the standalone 12-test Sv39 MMU cocotb contract suite (Verilator)
+# 2. Run the standalone 14-test Sv39 MMU cocotb contract suite (Verilator)
 uv run python -m pybuild.sim.runner --root . --sim verilator \
     --dut ingrid_spade_mmu_dut --test-module test_spade_mmu
 
@@ -425,7 +432,7 @@ uv run python -m pybuild.sim.runner --root . --sim questa \
 uv run ingrid test spade --sim verilator
 ```
 
-### Standalone Test Coverage (`sim/test/test_spade_mmu.py`, `13/13` Pass)
+### Standalone Test Coverage (`sim/test/test_spade_mmu.py`, `14/14` Pass)
 
 Every test compares DUT outputs against an independent Python Sv39 reference
 model (`sv39_reference_translate`) and a protocol-checking PTW + PMP responder
@@ -447,6 +454,7 @@ stalls, and **zero bus reads to PMP-denied addresses**:
 | 11 | `test_tlb_sfence_vma_modes_and_global_bit` | M2 (TLB) | All 4 `SFENCE.VMA` modes, leaf and non-leaf-propagated `G=1` preservation, superpage targeted invalidation at alternate offset, and simultaneous `sfence_valid` priority over `req_valid`. |
 | 12 | `test_tlb_capacity_replacement_and_satp_switch` | M2 (TLB) | 24-page overflow across the 16-entry TLB, clean round-robin eviction, and proof that faulting PTEs (`V=0`) are never negative-cached. |
 | 13 | `test_svpbmt_leaf_nonleaf_tlb_and_priority` | Svpbmt | `menvcfg.PBMTE=0` vs. `1` leaf `PBMT ∈ {PMA, NC, IO, Reserved}`, non-leaf `PBMT != 0` fault regardless of `PBMTE`, TLB `pbmt` caching/hit propagation, `SFENCE.VMA` reload, and Bare/M-mode `PMA` forcing. |
+| 14 | `test_svvptc_invalid_to_valid_without_sfence` | Svvptc | Zero-`SFENCE.VMA` `V=0 -> V=1` transitions across L2/L1/L0 (4 KiB, 2 MiB, 1 GiB, plus L2/L1 non-leaf pointers) for Fetch/Load/Store in S & U modes; malformed/PBMT-invalid/Svade `A=0` → valid recovery without `SFENCE.VMA`; negative boundary check proving cached `V=1, A=1, D=0 -> D=1` and RO → RW upgrades still hit the TLB and require `SFENCE.VMA`. |
 
 ### Core Integration Summary (Completed on `master`)
 
@@ -491,16 +499,17 @@ Quartus 4-corner 80 MHz STA, and live DE10-Nano hardware
      to PTW reads without extra DDR drains; HPS-written PTEs still follow the
      explicit cache-invalidation protocol).
 3. **End-to-end verification:**
-   - **`Svpbmt` v1.0 + `Sstc` v1.0 (simulation, QSys torture & 4-corner STA):**
-     Verified via Verilator cocotb (`sim/test/test_ingrid_spade_sv39.py` `7/7`,
-     `test_ingrid_spade_svpbmt.py` `2/2`, `test_spade_mmu.py` `13/13`,
+   - **`Svpbmt` v1.0 + `Sstc` v1.0 + `Svvptc` v1.0 (simulation, QSys torture & 4-corner STA):**
+     Verified via Verilator cocotb (`sim/test/test_ingrid_spade_sv39.py` `8/8`,
+     including whole-core `sv39_svvptc_v0_to_v1_no_sfence_in_smode_and_umode`,
+     `test_ingrid_spade_svpbmt.py` `2/2`, `test_spade_mmu.py` `14/14`,
      `test_spade_cache_l1_v0.py` `13/13`, and QEMU differential tests),
      Verilator ↔ Rust `hps-sim` E2E (`11/11`, live OpenSBI v1.6 +
-     `sstc`/`svpbmt` DTB → Sv39 Zig kernel), `10/10` QSys restart torture, and
-     4-corner 80 MHz Cyclone V Quartus STA (**`82.39 MHz` Slow 100 °C /
-     `83.09 MHz` Slow −40 °C**, `TNS = 0.000 ns` all 4 corners). Live
-     DE10-Nano silicon bring-up of `Svpbmt` + `Sstc` remains an explicit
-     operator step.
+     `sstc`/`svpbmt`/`svvptc` DTB → Sv39 Zig kernel), `10/10` QSys restart
+     torture, and 4-corner 80 MHz Cyclone V Quartus STA (**`82.39 MHz` Slow
+     100 °C / `83.09 MHz` Slow −40 °C**, `TNS = 0.000 ns` all 4 corners;
+     `Svvptc` required zero RTL changes). Live DE10-Nano silicon bring-up of
+     `Svpbmt` + `Sstc` + `Svvptc` remains an explicit operator step.
    - **Baseline Bare + Sv39 (historical pre-`Svpbmt`/pre-`Sstc` silicon runs):**
      Live DE10-Nano silicon bring-up ran OpenSBI v1.6 → Sv39 Zig kernel and
      Buildroot Linux 6.12 LTS to interactive BusyBox `/bin/sh` at 50 MHz on
