@@ -87,21 +87,34 @@ def _make_minimal_rv64_elf(code_bytes: bytes, e_flags: int = 0x1) -> bytes:
 
 
 class TestLinuxRv64Dts:
-    def test_render_linux_dts_targets_c44bfc2_and_hvc0(self) -> None:
+    def test_render_linux_dts_matches_platform_map_and_hvc0(self) -> None:
         mod = _load_module("platform/linux-rv64/gen_linux_dts.py", "ingrid_gen_linux_dts")
         project = load_project(REPO_ROOT)
-        dts = mod.render_linux_dts(project.platform_map)
+        pm = project.platform_map
+        dts = mod.render_linux_dts(pm)
 
         assert 'bootargs = "earlycon=sbi console=hvc0 loglevel=7 rdinit=/init";' in dts
         assert 'stdout-path = "/soc/uart@20100";' in dts
         assert 'mmu-type = "riscv,sv39";' in dts
+        assert f'riscv,isa = "{pm.cpu_isa_string}";' in dts
+        assert f'riscv,isa-base = "{pm.cpu_isa_base}";' in dts
+        assert '"zicboz"' in dts
+        assert '"zicond"' in dts
+        assert '"sstc", "svpbmt"' in dts
         assert "riscv,cbom-block-size = <32>;" in dts
+        assert "riscv,cboz-block-size = <32>;" in dts
         assert "reg = <0x0 0x80000000 0x0 0x04000000>;" in dts
         assert 'compatible = "sifive,plic-1.0.0", "riscv,plic0";' in dts
-        # Critical c44bfc2 guard: never advertise Zicboz or Zicond to Linux on c44bfc2 silicon.
-        assert "zicboz" not in dts
-        assert "zicond" not in dts
-        assert "cboz-block-size" not in dts
+
+    def test_linux_kernel_config_enables_svpbmt_and_keeps_softfloat_up(self) -> None:
+        cfg_text = (
+            REPO_ROOT / "platform" / "linux-rv64" / "board" / "ingrid" / "linux-6.12.config"
+        ).read_text(encoding="utf-8")
+        assert "CONFIG_RISCV_ISA_SVPBMT=y" in cfg_text
+        assert "CONFIG_RISCV_TIMER=y" in cfg_text
+        assert "# CONFIG_FPU is not set" in cfg_text
+        assert "# CONFIG_VECTOR is not set" in cfg_text
+        assert "# CONFIG_SMP is not set" in cfg_text
 
     def test_dtc_compiles_linux_dts_with_zero_warnings(self, tmp_path: Path) -> None:
         dtc = shutil.which("dtc")
@@ -176,7 +189,9 @@ class TestLinuxRv64NinjaGraph:
 
 
 class TestLinuxRv64Audit:
-    def test_audit_catches_fp_zicboz_zicond_and_hardfloat_abi(self, tmp_path: Path) -> None:
+    def test_audit_catches_fp_and_hardfloat_abi_and_allows_master_extensions(
+        self, tmp_path: Path
+    ) -> None:
         audit_mod = _load_module("platform/linux-rv64/audit_linux_rv64.py", "ingrid_audit_linux_rv64")
 
         # Clean RV64I NOP (addi x0, x0, 0 = 0x00000013) passes.
@@ -184,7 +199,7 @@ class TestLinuxRv64Audit:
         clean_elf.write_bytes(_make_minimal_rv64_elf(struct.pack("<I", 0x00000013)))
         issues, stats = audit_mod.scan_elf_isa(clean_elf, "clean")
         assert issues == []
-        assert stats["fp_vec"] == 0 and stats["zicboz"] == 0 and stats["zicond"] == 0
+        assert stats["fp_vec"] == 0 and stats["zicboz"] == 0 and stats["zicond"] == 0 and stats["sstc"] == 0
 
         # Hard-float ABI flag (EF_RISCV_FLOAT_ABI_DOUBLE = 0x4) is rejected.
         hf_elf = tmp_path / "hf.elf"
@@ -192,17 +207,23 @@ class TestLinuxRv64Audit:
         issues, _ = audit_mod.scan_elf_isa(hf_elf, "hf")
         assert any("non-soft-float" in m for m in issues)
 
-        # Injected FLW (opcode 0x07), cbo.zero (0x0040200F), and czero.eqz (0x0E20D0B3) are caught.
-        bad_code = struct.pack("<III", 0x00002007, 0x0040200F, 0x0E20D0B3)
-        bad_elf = tmp_path / "bad.elf"
-        bad_elf.write_bytes(_make_minimal_rv64_elf(bad_code))
-        issues, stats = audit_mod.scan_elf_isa(bad_elf, "bad")
-        assert stats["fp_vec"] == 1
+        # Supported master extensions (cbo.zero, czero.eqz, csrw stimecmp) are accepted and counted.
+        ext_code = struct.pack("<III", 0x0040200F, 0x0E20D0B3, 0x14D51073)
+        ext_elf = tmp_path / "ext.elf"
+        ext_elf.write_bytes(_make_minimal_rv64_elf(ext_code))
+        issues, stats = audit_mod.scan_elf_isa(ext_elf, "ext")
+        assert issues == []
+        assert stats["fp_vec"] == 0
         assert stats["zicboz"] == 1
         assert stats["zicond"] == 1
+        assert stats["sstc"] == 1
+
+        # Injected FLW (opcode 0x07) is still strictly rejected.
+        bad_elf = tmp_path / "bad.elf"
+        bad_elf.write_bytes(_make_minimal_rv64_elf(struct.pack("<I", 0x00002007)))
+        issues, stats = audit_mod.scan_elf_isa(bad_elf, "bad")
+        assert stats["fp_vec"] == 1
         assert any("FP/V" in m for m in issues)
-        assert any("Zicboz" in m for m in issues)
-        assert any("Zicond" in m for m in issues)
 
     def test_real_built_linux_rv64_passes_audit(self) -> None:
         base = REPO_ROOT / "build" / "linux-rv64"
@@ -219,4 +240,4 @@ class TestLinuxRv64Audit:
         )
         assert ok, f"Linux RV64 audit failed:\n{report}"
         assert issues == []
-        assert "fp_vec=0, zicboz=0, zicond=0" in report
+        assert "fp_vec=0" in report

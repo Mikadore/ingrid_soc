@@ -30,16 +30,17 @@ delegation CSRs, counter-enable CSRs, and `mstatus.MPP`. See
 
 ## 1. Implemented CSRs (`src/csr.spade`, `src/pmp.spade`)
 
-The core implements **131 CSRs**: 14 machine trap/ISA/delegation/counter-control/envcfg
-CSRs, 11 supervisor CSRs (`satp` Bare/Sv39 + `senvcfg`), 5 read-only Machine
+The core implements **132 CSRs**: 14 machine trap/ISA/delegation/counter-control/envcfg
+CSRs, 12 supervisor CSRs (`satp` Bare/Sv39, `senvcfg`, and `Sstc` `stimecmp`
+`0x14D`), 5 read-only Machine
 Information CSRs (`0xF11`–`0xF15`), 9 PMP CSRs (`pmpcfg0`, `pmpaddr0..7`), 5
 `Zicntr` base counter CSRs (`mcycle`, `minstret`, `cycle`, `time`, `instret`;
 note `mcounteren`/`scounteren`/`mcountinhibit` and `menvcfg`/`senvcfg` are
 counted in the M/S control rows), and **87 hardwired-zero `Zihpm` v0 CSRs**
 (`mhpmevent3..31`, `mhpmcounter3..31`, `hpmcounter3..31`). Any other 12-bit CSR
 address — including adjacent gaps (`0x321`, `0x322`, `0xB01`, `0xB20`, `0xC20`),
-RV32 `*h` high-half counters (`0xB80..0xB9F`, `0xC80..0xC9F`), and `pmpcfg1..3`
-— is unsupported and traps with Illegal Instruction (cause 2).
+RV32 `*h` high-half CSRs (`0x15D` `stimecmph`, `0xB80..0xB9F`, `0xC80..0xC9F`),
+and `pmpcfg1..3` — is unsupported and traps with Illegal Instruction (cause 2).
 
 ### Machine Trap, ISA, Delegation & Counter-Control CSRs (MRW)
 
@@ -51,16 +52,16 @@ RV32 `*h` high-half counters (`0xB80..0xB9F`, `0xC80..0xC9F`), and `pmpcfg1..3`
 | `0x303` | `mideleg` | `0x0000_0000_0000_0000` | Interrupt delegation bits `{9, 5, 1}` (`SEIP`, `STIP`, `SSIP`); M-mode IRQs never delegatable. | `val & 0x0222` |
 | `0x304` | `mie` | `0x0000_0000_0000_0000` | `MEIE[11]`, `SEIE[9]`, `MTIE[7]`, `STIE[5]`, `MSIE[3]`, `SSIE[1]` RW; others RAZ/WI. | `val & 0x0AAA` |
 | `0x305` | `mtvec` | `0x0000_0000_0000_0000` | `BASE[63:2]` RW; `MODE[1:0]` WARL: `0` = direct, `1` = vectored. | `(val & ~3) \| ((val & 3) == 1 ? 1 : 0)` |
-| `0x306` | `mcounteren` | `0x0000_0000_0000_0000` | Enables S-mode reads of URO counters: `IR[2]` (`instret`), `TM[1]` (`time`), `CY[0]` (`cycle`). Bits `[31:3]` (`HPM3..31`) are WARL-0 because all 29 HPM counters are hardwired `0`. | `val & 0x7` (HPM bits RAZ/WI per Priv Spec) |
-| `0x30A` | `menvcfg` | `0x0000_0000_0000_0000` | `Zicbom` + `Zicboz` environment config: `CBZE[7]` (allow `cbo.zero` in S/U), `CBCFE[6]` (allow `cbo.clean`/`cbo.flush` in S/U), `CBIE[5:4]` (`00` illegal in S/U, `01` execute `cbo.inval` as flush, `11` execute as inval). All other bits hardwired `0`. | `CBIE` legalizes reserved `10 -> 00`; `CBCFE[6]` and `CBZE[7]` RW (`0xC0`); all other bits `0` |
+| `0x306` | `mcounteren` | `0x0000_0000_0000_0000` | Enables S-mode reads of URO counters: `IR[2]` (`instret`), `TM[1]` (`time`, also required alongside `menvcfg.STCE` for S-mode `stimecmp` access under `Sstc`), `CY[0]` (`cycle`). Bits `[31:3]` (`HPM3..31`) are WARL-0 because all 29 HPM counters are hardwired `0`. | `val & 0x7` (HPM bits RAZ/WI per Priv Spec) |
+| `0x30A` | `menvcfg` | `0x0000_0000_0000_0000` | Machine environment config: `STCE[63]` (`Sstc` v1.0 enable — delegates `mip.STIP`/`sip.STIP` to `mtime >= stimecmp` and gates S-mode `stimecmp` with `mcounteren.TM`), `PBMTE[62]` (`Svpbmt` v1.0 enable — enables Sv39 leaf PTE `[62:61]` `PBMT`), `CBZE[7]` (allow `cbo.zero` in S/U), `CBCFE[6]` (allow `cbo.clean`/`cbo.flush` in S/U), `CBIE[5:4]` (`00` illegal in S/U, `01` execute `cbo.inval` as flush, `11` execute as inval). All other bits hardwired `0`. | WARL `0xC000_0000_0000_00F0`: `CBIE[5:4]` legalizes `10 -> 00`; `CBCFE[6]`, `CBZE[7]`, `PBMTE[62]`, `STCE[63]` RW (`0xC000_0000_0000_00C0`); all other bits `0` |
 | `0x320` | `mcountinhibit` | `0x0000_0000_0000_0000` | Inhibits `minstret` (`IR[2]`) and `mcycle` (`CY[0]`). Bit 1 (`TM`) is hardwired `0` (`time` is never inhibited); bits `[31:3]` are WARL-0 for hardwired-zero HPM counters. | `val & 0x5` |
 | `0x340` | `mscratch` | `0x0000_0000_0000_0000` | Full 64-bit RW scratch register. | `val` |
 | `0x341` | `mepc` | `0x0000_0000_0000_0000` | Bits `[63:1]` RW; bit `0` hardwired `0` (IALIGN=16 for RV64C `Zca`). | `val & ~1` (`0xFFFF_FFFF_FFFF_FFFE`) |
 | `0x342` | `mcause` | `0x0000_0000_0000_0000` | Full 64-bit RW (bit 63 = interrupt flag; bits `[62:0]` = cause code). | `val` |
 | `0x343` | `mtval` | `0x0000_0000_0000_0000` | Full 64-bit RW trap value register. | `val` |
-| `0x344` | `mip` | Live inputs + `0` S-bits | Read-only live bits `[11, 7, 3]` (`MEIP` from `irq_m_external`, `MTIP`, `MSIP`); software-writable latched bits `[9, 5, 1]` (`SEIP`, `STIP`, `SSIP`). `SEIP` reads as `seip_r \|\| irq_s_external` (PLIC Context 1), while `CSRRS`/`CSRRC` RMW operates on the software-writable latch `seip_r` per RISC-V Priv Spec. | Writes update bits `{9, 5, 1}` (`seip_r`, `stip_r`, `ssip_r`) only (`val & 0x0222`); M-bits ignored |
+| `0x344` | `mip` | Live inputs + `0` S-bits | Read-only live bits `[11, 7, 3]` (`MEIP` from `irq_m_external`, `MTIP`, `MSIP`); software-writable latched bits `[9, 1]` (`SEIP`, `SSIP`) and conditional bit `5` (`STIP`). `SEIP` reads as `seip_r \|\| irq_s_external` (PLIC Context 1), while `CSRRS`/`CSRRC` RMW operates on the software-writable latch `seip_r` per RISC-V Priv Spec. When `menvcfg.STCE == 1` (`Sstc`), `STIP` (bit `5`) is **read-only** and reflects the 1-cycle registered hardware comparator `sstc_stip_r` (`mtime_value >= next_stimecmp`, unsigned 64-bit); when `menvcfg.STCE == 0`, `STIP` reverts to the separate legacy RW software latch `stip_r`. | Writes update `seip_r` (`[9]`), `ssip_r` (`[1]`), and — iff `menvcfg.STCE == 0` — `stip_r` (`[5]`); writes to `mip[5]` are ignored while `menvcfg.STCE == 1`; M-bits ignored |
 
-### Supervisor CSRs (SRW, `csr[9:8] == 2'b01`, Bare + Sv39)
+### Supervisor CSRs (SRW, `csr[9:8] == 2'b01`, Bare + Sv39 + Svpbmt + Sstc)
 
 | Address | Name | Reset Value | Implemented Fields & Alias / Write Rule |
 |---:|---|---|---|
@@ -68,12 +69,13 @@ RV32 `*h` high-half counters (`0xB80..0xB9F`, `0xC80..0xC9F`), and `pmpcfg1..3`
 | `0x104` | `sie` | `0x0000_0000_0000_0000` | Restricted view of `mie & mideleg` (bits `{9, 5, 1}` when delegated). |
 | `0x105` | `stvec` | `0x0000_0000_0000_0000` | `BASE[63:2]` RW; `MODE[1:0]` WARL (`0` direct, `1` vectored; `2`/`3` coerce to `0`). |
 | `0x106` | `scounteren` | `0x0000_0000_0000_0000` | Enables U-mode reads of `cycle`/`time`/`instret` (when also enabled in `mcounteren`); mask `0x7`. |
-| `0x10A` | `senvcfg` | `0x0000_0000_0000_0000` | `Zicbom` + `Zicboz` supervisor environment config for U-mode (`CBZE[7]`, `CBCFE[6]`, `CBIE[5:4]`; `10 -> 00` WARL; all other bits hardwired `0`). Combined with `menvcfg` in U-mode (`01` overrides `11` to flush; `CBZE`/`CBCFE` require both `menvcfg` and `senvcfg` bits set). |
+| `0x10A` | `senvcfg` | `0x0000_0000_0000_0000` | `Zicbom` + `Zicboz` supervisor environment config for U-mode (`CBZE[7]`, `CBCFE[6]`, `CBIE[5:4]`; `10 -> 00` WARL, mask `0x0000_0000_0000_00F0`; `PBMTE` and `STCE` do not exist in `senvcfg` and stay hardwired `0`). Combined with `menvcfg` in U-mode (`01` overrides `11` to flush; `CBZE`/`CBCFE` require both `menvcfg` and `senvcfg` bits set). |
 | `0x140` | `sscratch` | `0x0000_0000_0000_0000` | Full 64-bit RW supervisor scratch register. |
 | `0x141` | `sepc` | `0x0000_0000_0000_0000` | Bits `[63:1]` RW; bit `0` hardwired `0` (IALIGN=16). |
 | `0x142` | `scause` | `0x0000_0000_0000_0000` | Full 64-bit RW supervisor trap cause. |
 | `0x143` | `stval` | `0x0000_0000_0000_0000` | Full 64-bit RW supervisor trap value. |
-| `0x144` | `sip` | `0x0000_0000_0000_0000` | Restricted view of `mip & mideleg`; software writes update `SSIP` (bit 1) only when `mideleg[1]==1`. |
+| `0x144` | `sip` | `0x0000_0000_0000_0000` | Restricted view of `mip & mideleg`; software writes update `SSIP` (bit 1) only when `mideleg[1]==1`. `STIP` (bit 5) is always read-only in `sip` (driven by `sstc_stip_r` when `menvcfg.STCE == 1`, or legacy `stip_r` when `menvcfg.STCE == 0`). |
+| `0x14D` | `stimecmp` | `0xFFFF_FFFF_FFFF_FFFF` | **`Sstc` v1.0** 64-bit unsigned supervisor timer compare register. Reset to `0xFFFF_FFFF_FFFF_FFFF` so enabling `menvcfg.STCE = 1` never fires a spurious boot `STIP`. **Access rules:** unconditionally RW in M-mode; RW in S-mode **iff `menvcfg.STCE == 1 && mcounteren.TM == 1`** (else traps Illegal Instruction cause 2); always Illegal in U-mode. RV32 `stimecmph` (`0x15D`) is unimplemented on RV64 and traps Illegal in all modes. |
 | `0x180` | `satp` | `0x0000_0000_0000_0000` | **Bare (`MODE=0`) and Sv39 (`MODE=8`)** with `ASIDLEN = 0` (`satp[59:44]` RAZ/WI) and 44-bit `PPN[43:0]`. Unsupported modes are ignored (previous `satp` retained); S-mode access traps Illegal (cause 2) when `mstatus.TVM == 1`. |
 
 ### `Zicntr` Base Counters & `Zihpm` Hardware Performance Monitor (Hardwired-Zero v0, NO RV32 `*h`)
@@ -270,7 +272,7 @@ delegates to S-mode (`sepc`/`scause`/`stval`/`stvec`, `SPP <= priv`,
 |---:|---|---|---|---|---|
 | `0` | Instruction address misaligned | `Compute` (branches/jumps/`MRET`/`SRET`), `FetchRequest` | Taken branch / `JAL` / `JALR` (bit 0 cleared) target with `(target & 1) != 0` (IALIGN=16); `MRET`/`SRET` or fetch PC odd-address check | Instruction PC (or boundary PC) | Full 64-bit offending target / PC |
 | `1` | Instruction access fault | `FetchRequest`, `FetchResponse`, `FetchHiResponse`, `Execute` (`WFI`), `Compute`, `MduRequest` | Target or sequential `pc + length_bytes` outside 32-bit physical space; PMP-denied Beat-1 (`pc`) or Beat-2 (`pc + 2`) fetch; adapter `fetch_fault`; `MRET`/`SRET` target `>> 32 != 0` | Instruction PC (or boundary PC) | Offending target, `pc + length_bytes`, `mret/sret_target`, `pc`, or `pc + 2` (Beat-2 continuation fault) |
-| `2` | Illegal instruction | `Execute`, `Compute` | Decompressor/decoder returns `Illegal` (incl. `C.FLD*`/`C.FSD*`, `LR rs2!=0`, `Zabha`/`Zacas`) or U-mode / S-mode `TW=1` `WFI` (`Execute`); `csr.csr_illegal` (unsupported CSR, RO write, privilege, `TVM=1` `satp`, or disabled `Zicntr`), S/U `MRET`, U-mode or S-mode `TSR=1` `SRET`, U-mode or S-mode `TVM=1` `SFENCE.VMA`, or S/U `cbo.*` disallowed by `menvcfg`/`senvcfg` (`Compute`) | Faulting instruction PC | `zext(raw16)` for compressed illegals, or `zext(raw32)` for 32-bit illegals |
+| `2` | Illegal instruction | `Execute`, `Compute` | Decompressor/decoder returns `Illegal` (incl. `C.FLD*`/`C.FSD*`, `LR rs2!=0`, `Zabha`/`Zacas`) or U-mode / S-mode `TW=1` `WFI` (`Execute`); `csr.csr_illegal` (unsupported CSR incl. `0x15D`, RO write, privilege, `TVM=1` `satp`, S-mode `stimecmp` when `menvcfg.STCE==0 \|\| mcounteren.TM==0`, or disabled `Zicntr`), S/U `MRET`, U-mode or S-mode `TSR=1` `SRET`, U-mode or S-mode `TVM=1` `SFENCE.VMA`, or S/U `cbo.*` disallowed by `menvcfg`/`senvcfg` (`Compute`) | Faulting instruction PC | `zext(raw16)` for compressed illegals, or `zext(raw32)` for 32-bit illegals |
 | `3` | Breakpoint | `Execute` | `EBREAK` (`0x00100073`) or `C.EBREAK` (`0x9002`) | Breakpoint PC | `0` |
 | `4` | Load address misaligned | `DataRequest` (`LR`), `DataResponse` (loads) | In-range, PMP-allowed `LR.W/D` misaligned in `DataRequest` (or load rejected locally by `ingrid_spade_memory` in `DataResponse`; no bus command) | Instruction PC | Full 64-bit effective address (`data_addr_r`) |
 | `5` | Load access fault | `DataTranslate`, `DataRequest`, `DataMisalignPmp` | Out-of-range (`pa >> 32 != 0`), PMP-denied load/`LR` or Sv39 PTW PTE load, or `!amo_allowed` `LR` on MMIO/unmapped address (all strictly pre-bus) | Instruction PC | Full 64-bit faulting virtual/effective address (`data_addr_r`) |
@@ -326,8 +328,13 @@ The four external interrupt inputs (`irq_software`, `irq_timer`,
 `irq_m_external` from PLIC Context 0, and `irq_s_external` from PLIC Context 1)
 are **synchronous, active-high, level-sensitive** signals in the core clock
 domain; the three S-mode software-writable pending latches (`seip_r`, `stip_r`,
-`ssip_r`) live inside `ingrid_machine_csr` (delegatable via `mideleg = 0x0222`),
-with `mip.SEIP` reading as `seip_r || irq_s_external`.
+`ssip_r`) and the 1-cycle registered `Sstc` timer comparator latch
+(`sstc_stip_r`, updated each cycle from unsigned `mtime_value >= next_stimecmp`
+for zero 80 MHz combinational critical-path impact) live inside
+`ingrid_machine_csr` (delegatable via `mideleg = 0x0222`). `mip.SEIP` reads as
+`seip_r || irq_s_external`, and `mip.STIP` reads as `sstc_stip_r` when
+`menvcfg.STCE == 1` (read-only, direct S-mode timer delivery without M-mode
+`MTI` trapping) or legacy software-writable `stip_r` when `menvcfg.STCE == 0`.
 
 ### Enable Logic, Delegation, and Priority
 

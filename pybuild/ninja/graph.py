@@ -847,7 +847,7 @@ def _firmware(
                     group=TargetId.FIRMWARE,
                     description=(
                         "Buildroot LTS + Linux 6.12 LTS soft-float RV64IMAC "
-                        "(Image + embedded BusyBox initramfs + c44bfc2 DTB + audit)"
+                        "(Image + embedded BusyBox initramfs + DTB + audit)"
                     ),
                     ready=False,
                     in_group_alias=False,
@@ -869,7 +869,7 @@ def _firmware(
                         "--out",
                         str(lcfg.dts),
                     ]),
-                    description=f"render c44bfc2-compatible Linux DTS -> {lcfg.dts}",
+                    description=f"render Linux 6.12 DTS -> {lcfg.dts}",
                 )
             )
             if host_dtc.found:
@@ -967,7 +967,7 @@ def _firmware(
                     group=TargetId.FIRMWARE,
                     description=(
                         "Buildroot LTS + Linux 6.12 LTS soft-float RV64IMAC "
-                        "(Image + embedded BusyBox initramfs + c44bfc2 DTB + audit)"
+                        "(Image + embedded BusyBox initramfs + DTB + audit)"
                     ),
                     ready=True,
                     in_group_alias=False,
@@ -3949,7 +3949,7 @@ _RULES: tuple[NinjaRule, ...] = (
     NinjaRule("DTC_COMPILE", "dtc compile device tree $out"),
     NinjaRule("OPENSBI_BUILD", "build OpenSBI platform/generic $out"),
     NinjaRule("OPENSBI_AUDIT", "audit OpenSBI ELF/sign-extension/PMP $out"),
-    NinjaRule("LINUX_RV64_DTS", "render c44bfc2 Linux DTS $out"),
+    NinjaRule("LINUX_RV64_DTS", "render Linux 6.12 DTS $out"),
     NinjaRule("LINUX_RV64_BUILD", "build Buildroot RV64IMAC Linux 6.12 + initramfs $out"),
     NinjaRule("LINUX_RV64_AUDIT", "audit RV64IMAC Linux Image/ELF/DTB $out"),
     NinjaRule("BIN2HEX", "$$readmemh image $out"),

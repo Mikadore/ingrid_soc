@@ -49,8 +49,8 @@ SHF_WRITE = 0x1
 SHN_UNDEF = 0
 
 # CSRs implemented by src/csr.spade:
-#   - Supervisor (satp=Bare, no MMU): sstatus, sie, stvec, scounteren, senvcfg,
-#     sscratch, sepc, scause, stval, sip, satp
+#   - Supervisor (Bare/Sv39 + Svpbmt + Sstc): sstatus, sie, stvec, scounteren,
+#     senvcfg, sscratch, sepc, scause, stval, sip, stimecmp (0x14D), satp
 #   - Machine trap/ISA/delegation/counter-ctrl/envcfg: mstatus, misa, medeleg,
 #     mideleg, mie, mtvec, mcounteren, menvcfg, mcountinhibit, mscratch, mepc,
 #     mcause, mtval, mip
@@ -63,8 +63,8 @@ SHN_UNDEF = 0
 #   - Machine Information (MRO): mvendorid, marchid, mimpid, mhartid, mconfigptr
 SUPPORTED_CSRS = frozenset(
     {
-        # Supervisor CSRs
-        0x100, 0x104, 0x105, 0x106, 0x10A, 0x140, 0x141, 0x142, 0x143, 0x144, 0x180,
+        # Supervisor CSRs (includes Sstc stimecmp=0x14D; RV32 stimecmph=0x15D stays illegal)
+        0x100, 0x104, 0x105, 0x106, 0x10A, 0x140, 0x141, 0x142, 0x143, 0x144, 0x14D, 0x180,
         # Machine trap/ISA/delegation/counter-ctrl/envcfg CSRs
         0x300, 0x301, 0x302, 0x303, 0x304, 0x305, 0x306, 0x30A, 0x320,
         0x340, 0x341, 0x342, 0x343, 0x344,
@@ -85,16 +85,16 @@ SUPPORTED_CSRS = frozenset(
 # Rust lld emitted explicit `$xrv64i...` mapping symbols; Zig emits plain `$x`.
 # Accept plain `$x` and the documented ISA-profile mapping symbol names only.
 RV64I_MAPPING_SYMBOL = re.compile(
-    r"^\$xrv(?:32|64)i[0-9]+p[0-9]+(?:_(?:zicsr|zifencei|zicbom|zicbop|zicboz|zicond|zihintntl|zihintpause)[0-9]+p[0-9]+)*$"
+    r"^\$xrv(?:32|64)i[0-9]+p[0-9]+(?:_(?:zicsr|zifencei|zicbom|zicbop|zicboz|zicond|zihintntl|zihintpause|sstc|svpbmt)[0-9]+p[0-9]+)*$"
 )
 RV64IM_MAPPING_SYMBOL = re.compile(
-    r"^\$xrv64i[0-9]+p[0-9]+(?:_(?:m|zicsr|zicntr|zihpm|zifencei|zicbom|zicboz|zicond|zihintntl|zicbop|zihintpause|zimop)[0-9]+p[0-9]+)*$"
+    r"^\$xrv64i[0-9]+p[0-9]+(?:_(?:m|zicsr|zicntr|zihpm|zifencei|zicbom|zicboz|zicond|zihintntl|zicbop|zihintpause|zimop|sstc|svpbmt)[0-9]+p[0-9]+)*$"
 )
 RV64IMAC_ZBB_MAPPING_SYMBOL = re.compile(
-    r"^\$xrv64i[0-9]+p[0-9]+(?:_(?:m|a|c|zicsr|zicntr|zihpm|zifencei|zicbom|zicboz|zicond|zaamo|zalrsc|zca|zcb|zbb|zmmul|zihintntl|zicbop|zihintpause|zimop|zcmop)[0-9]+p[0-9]+)*$"
+    r"^\$xrv64i[0-9]+p[0-9]+(?:_(?:m|a|c|zicsr|zicntr|zihpm|zifencei|zicbom|zicboz|zicond|zaamo|zalrsc|zca|zcb|zbb|zmmul|zihintntl|zicbop|zihintpause|zimop|zcmop|sstc|svpbmt)[0-9]+p[0-9]+)*$"
 )
 RV64IMAC_ZBA_ZBB_ZBS_MAPPING_SYMBOL = re.compile(
-    r"^\$xrv64i[0-9]+p[0-9]+(?:_(?:m|a|c|b|zicsr|zicntr|zihpm|zifencei|zicbom|zicboz|zicond|zaamo|zalrsc|zca|zcb|zba|zbb|zbs|zmmul|zihintntl|zicbop|zihintpause|zimop|zcmop)[0-9]+p[0-9]+)*$"
+    r"^\$xrv64i[0-9]+p[0-9]+(?:_(?:m|a|c|b|zicsr|zicntr|zihpm|zifencei|zicbom|zicboz|zicond|zaamo|zalrsc|zca|zcb|zba|zbb|zbs|zmmul|zihintntl|zicbop|zihintpause|zimop|zcmop|sstc|svpbmt)[0-9]+p[0-9]+)*$"
 )
 
 HELLO_BASE = 0x80000000

@@ -85,6 +85,7 @@ entity ingrid_cache_l1_v0(
     core_write: bool,
     core_writedata: uint<64>,
     core_byteenable: uint<8>,
+    core_uncached: bool,
     core_waitrequest: inv bool,
     core_readdata: inv uint<64>,
     core_readdatavalid: inv bool,
@@ -117,7 +118,8 @@ entity ingrid_cache_l1_v0(
 | Total capacity | **16 KiB** | Unified instruction + data cache covering core DDR `0x8000_0000..0x83FF_FFFF` |
 | Geometry | **Direct-mapped** (`WAYS = 1`), **512 sets**, **32-byte lines** | Matches the 256-bit `hps_0.f2h_sdram0_data` single-beat width 1:1 |
 | Address split (`core_address[25:0]`) | `[25:14]` 12-bit tag \| `[13:5]` 9-bit set index \| `[4:3]` 64-bit lane \| `[2:0]` ignored | Sub-64-bit lane selection comes from `core_byteenable[7:0]` |
-| Write policy | **Synchronous write-through, no-write-allocate** | Write hits byte-merge into the matching lane RAM during `Lookup` and then write through to DDR; write misses bypass cache allocation. Zero posted write buffer (`core_waitrequest` only drops in `WriteAck` after DDR accepts) |
+| Write policy | **Synchronous write-through, no-write-allocate** | Write hits byte-merge into the matching lane RAM during `Lookup` and then write through to DDR (keeping cached `PMA` aliases coherent even for `Svpbmt` `NC`/`IO` uncached writes); write misses bypass cache allocation. Zero posted write buffer (`core_waitrequest` only drops in `WriteAck` after DDR accepts) |
+| `Svpbmt` uncached bypass (`core_uncached`) | `core_avm_pbmt != 2'b00` (`NC` or `IO`) | Latched into `req_uncached` on acceptance. Uncached reads force L1 miss (`cache_hit && !req_uncached`) to always fetch fresh 256-bit lines from `avm_ddr` and suppress L1 refill/allocation (`do_refill = ddr_read_arrived && !req_uncached`). Uncached writes stay synchronous write-through (updating any matching cached alias without allocating) |
 | Data & Tag storage | `4 × [uint<64>; 512]` lane RAMs + `1 × [uint<12>; 512]` tag RAM | Portable `std::mem::simple_dual_port_ram` (1-cycle synchronous read, no byte enables → clean Cyclone V M10K `altsyncram` inference: `17` M10Ks total) |
 | Valid tracking | `512`-bit FF bitmask (`valid: uint<512>`) | Hard `rst` and `InvalAck` clear all 512 sets in **1 cycle** with zero DDR traffic |
 
@@ -181,8 +183,8 @@ stateDiagram-v2
     Idle --> WriteAck : core_write & !core_read & byteenable == 0 (local no-op)
     Idle --> Lookup : valid core_read or non-zero-BE core_write (starts M10K read)
 
-    Lookup --> ReadAckRespond : !req_is_write & cache_hit (latches lookup_word, 0 DDR ops)
-    Lookup --> IssueRead : !req_is_write & !cache_hit
+    Lookup --> ReadAckRespond : !req_is_write & cache_hit & !req_uncached (latches lookup_word, 0 DDR ops)
+    Lookup --> IssueRead : !req_is_write & (!cache_hit | req_uncached)
     Lookup --> IssueWrite : req_is_write (if cache_hit: byte-merges lane RAM; always WT)
 
     IssueWrite --> IssueWrite : ddr_waitrequest == 1 (holds ddr_* bit-stable)
@@ -193,7 +195,7 @@ stateDiagram-v2
     IssueRead --> WaitRead : ddr_read_done & !ddr_readdatavalid (latency >= 1)
 
     WaitRead --> WaitRead : !ddr_readdatavalid
-    WaitRead --> ReadAckRespond : ddr_readdatavalid (refills tag + 4 lanes + valid[idx])
+    WaitRead --> ReadAckRespond : ddr_readdatavalid (if !req_uncached: refills tag + 4 lanes + valid[idx])
 
     WriteAck --> DrainAck : drain_req
     WriteAck --> InvalAck : !drain_req & inval_req
@@ -225,6 +227,7 @@ stateDiagram-v2
 | Core Slave (`AvalonSlaveMM<64, 26>`) | `core_address` | In | 26 | Byte offset inside 64 MiB DDR (`0x000_0000..0x3FF_FFFF`). `[25:14]` = tag; `[13:5]` = set index; `[4:3]` = little-endian 64-bit lane (`0..3`); `[2:0]` ignored. |
 | Core Slave | `core_read`, `core_write` | In | 1 | Single-beat read/write command (`waitrequestAllowance = 0`). Simultaneous `core_read && core_write` is illegal: rejected locally, no DDR op issued, pulses `err_protocol`. |
 | Core Slave | `core_writedata`, `core_byteenable` | In | 64 / 8 | Little-endian 64-bit payload and byte enables. A write with `core_byteenable == 0` completes locally (`WriteAck`) with zero DDR write. |
+| Core Slave | `core_uncached` | In | 1 | `Svpbmt` uncached indicator driven by `ingrid_spade_core_wrapper` (`core_avm_pbmt != 2'b00`, i.e., `NC` or `IO`). Latched into `req_uncached` on acceptance: reads bypass L1 hit and skip line refill/allocation; writes stay write-through and update any matching cached `PMA` alias without allocating. |
 | Core Slave | `core_waitrequest` | Out | 1 | High while idle, busy, or in maintenance; deasserts for one registered cycle (`WriteAck` or `ReadAckRespond`) so there is **no combinational path** from `ddr_waitrequest` to `core_waitrequest`. |
 | Core Slave | `core_readdata`, `core_readdatavalid` | Out | 64 / 1 | Driven synchronously from `saved_rdata` during `ReadAckRespond` on the same cycle `core_waitrequest == 0` (latency-0 read response matching `ingrid_spade_memory`, zero combinational path from M10K or `ddr_readdata`). |
 | DDR Master (`AvalonMasterMM<256, 26>`) | `ddr_address` | Out | 26 | Always 32-byte aligned (`ddr_address[4:0] == 5'b0`). Driven strictly from FFs (gated by `!rst`). |
@@ -287,10 +290,16 @@ translation and ordering so `src/cache_l1_v0.spade` stays portable:
      + DDR barrier; MMIO and unmapped addresses trap pre-bus (Store/AMO Access
      Fault cause 7) with zero bus side effects.
    - **Core writes to HPS-visible BRAM (`0x0..0x7FFF`) or mailbox
-     (`0x20000..0x200FF`):** whenever `dirty_bank_mask_q != 0`, the wrapper
-     holds `core_avm_waitrequest = 1`, runs Platform DDR Drain, and then
-     forwards the low-bus write so HPS always sees committed DDR data once the
-     BRAM flag or `HPS_NOTIFY` IRQ arrives.
+     (`0x20000..0x200FF`), and `Svpbmt` `PBMT == IO (2'b10)` accesses:**
+     the wrapper tracks `ddr_dirty_q` (1-bit registered shadow of
+     `|dirty_bank_mask_q`). Whenever the core presents a write to BRAM or
+     mailbox, OR any read or write with `avm_pbmt == 2'b10` (`IO`) targeting
+     DDR3 or the low bus, while `ddr_dirty_q && !cache_busy`, the wrapper holds
+     `core_avm_waitrequest = 1` (gating both low-bus and `ingrid_cache_l1_v0`),
+     runs Platform DDR Drain (`OWNER_AUTO`), and only then forwards the access.
+     Accepted `IO` DDR writes also set `dirty_bank_mask_q[bank]`/`ddr_dirty_q`
+     so subsequent `IO` accesses, BRAM/mailbox writes, or `FENCE` strictly
+     order after them (zero extra cycles on `PMA` or `NC`).
    - **Warm core restart (`ingrid_bringup`):** after quiescing the core and
      running the 7 low-bus barrier reads (`BRAM`, `MBOX`, `UART`, `CLINT`,
      `CACHE_CTRL`, `PLIC`, `HDMI`), the wrapper runs Platform DDR Drain (`DRAIN_DDR = 8`) and

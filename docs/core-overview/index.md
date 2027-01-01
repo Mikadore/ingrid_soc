@@ -99,8 +99,8 @@ flowchart TD
     ALU["ingrid_alu_core + ingrid_bitmanip_core<br/>src/alu.spade · src/bitmanip.spade"]
     MUL["ingrid_multiplier<br/>src/multiplier.spade · 2-stage (12 DSPs)"]
     DIV["ingrid_divider<br/>src/divider.spade · 64-step restoring"]
-    CSR["ingrid_machine_csr<br/>src/csr.spade · 131 M/S/PMP/Zicntr/Zihpm/envcfg CSRs"]
-    MMU["ingrid_spade_mmu<br/>src/mmu.spade · Bare/Sv39 · 16-entry TLB"]
+    CSR["ingrid_machine_csr<br/>src/csr.spade · 132 M/S/PMP/Zicntr/Zihpm/Sstc/envcfg CSRs"]
+    MMU["ingrid_spade_mmu<br/>src/mmu.spade · Bare/Sv39+Svpbmt · 16-entry TLB"]
     MEM["ingrid_spade_memory_core<br/>src/memory_unit.spade + avalon_mm.spade · Avalon-MM"]
     FSM["CoreState FSM<br/>27 states · precise retirement"]
 

@@ -24,23 +24,23 @@ custom Linux serial driver required):
 
 ```text
 BRAM stage-0 bootloader (0x0000, BOOT_FLAG_OPENSBI)
-  -> OpenSBI v1.6 fw_jump.bin @ 0x8000_0000 (135,656 B; ingrid_uart + ingrid_clint + ingrid_srst + PLIC)
-  -> c44bfc2 Linux DTB (ingrid-linux.dtb) @ 0x801F_0000 (2,001 B; chosen bootargs + c44bfc2 ISA)
-  -> Linux 6.12.91 LTS Image + embedded BusyBox initramfs @ 0x8020_0000 (2.59 MiB)
-       - Higher-half Sv39 paging (Svade read-only PTW, ASIDLEN=0, 32-bit PA)
+  -> OpenSBI v1.6 fw_jump.bin @ 0x8000_0000 (135,656 B; ingrid_uart + ingrid_clint + ingrid_srst + PLIC; enables menvcfg.{STCE,PBMTE,CBZE,CBCFE,CBIE})
+  -> Ingrid Linux DTB (ingrid-linux.dtb) @ 0x801F_0000 (chosen bootargs + canonical PlatformMapConfig ISA incl. zicboz, zicond, sstc, svpbmt)
+  -> Linux 6.12.91 LTS Image + embedded BusyBox initramfs @ 0x8020_0000
+       - Higher-half Sv39 paging (Svade read-only PTW + Svpbmt via CONFIG_RISCV_ISA_SVPBMT=y, ASIDLEN=0, 32-bit PA)
        - Console: earlycon=sbi -> console=hvc0 (CONFIG_HVC_RISCV_SBI via OpenSBI DBCN/legacy)
-       - Timer: SBI TIME (CLINT @ 50 MHz, CONFIG_HZ_100=y, NO_HZ_IDLE=y)
+       - Timer: Sstc direct S-mode stimecmp (auto-detected by CONFIG_RISCV_TIMER; falls back to SBI TIME when absent; CONFIG_HZ_100=y, NO_HZ_IDLE=y)
        - Userspace: static musl BusyBox (/init -> setsid -c /bin/sh -l on /dev/hvc0)
 ```
 
 ### Key Hardware Constraints Enforced by the Build
 
-| Constraint (`c44bfc2` silicon) | Enforcement in `platform/linux-rv64/` |
+| Constraint | Enforcement in `platform/linux-rv64/` |
 |---|---|
 | **No FPU (`F`/`D`) or Vector (`V`)** | Buildroot `BR2_riscv_custom=y`, `RV64IMAC`, `BR2_RISCV_ABI_LP64=y`, `BR2_TOOLCHAIN_BUILDROOT_MUSL=y`, `BR2_STATIC_LIBS=y`; Linux `CONFIG_FPU=n`, `CONFIG_VECTOR=n`, `CONFIG_SMP=n`. Audited to `0` FP/V instructions across `vmlinux` and `busybox`. |
-| **No `Zicboz` / `Zicond` on `c44bfc2` bitstream** | `platform/linux-rv64/gen_linux_dts.py` renders a dedicated `build/linux-rv64/ingrid-linux.dtb` from `build.py`'s `PlatformMapConfig` omitting `zicboz`, `zicond`, and `riscv,cboz-block-size`; Linux disables `CONFIG_RISCV_ISA_ZICBOZ`, `CONFIG_RISCV_ISA_ZICOND`, `CONFIG_RISCV_ISA_ZICBOM`, `CONFIG_RISCV_ISA_SVPBMT`, `CONFIG_RISCV_DMA_NONCOHERENT`. Audited to `0` `cbo.zero`/`czero.*` instructions. |
-| **64 MiB DDR3 budget (`0x8000_0000..0x83FF_FFFF`)** | Unneeded subsystems (`MODULES`, `BLOCK`, `NET`, `PCI`, `USB`, `DRM`, `DEBUG_INFO`, `STRICT_KERNEL_RWX`) disabled; `CC_OPTIMIZE_FOR_SIZE=y` + gzipped embedded initramfs yields a `2.59 MiB` `Image` leaving `~57 MiB` free RAM at runtime. |
-| **50 MHz sequential core (~5.6 MIPS)** | `CONFIG_HZ_100=y`, `CONFIG_NO_HZ_IDLE=y`, `CONFIG_RISCV_EMULATED_UNALIGNED_ACCESS=y` (avoiding boot-time probing overhead). |
+| **Canonical ISA & `Svpbmt` + `Sstc` enablement** | `platform/linux-rv64/gen_linux_dts.py` renders `build/linux-rv64/ingrid-linux.dtb` directly from `build.py`'s `PlatformMapConfig` (`riscv,isa`, `riscv,isa-base = "rv64i"`, `riscv,isa-extensions` including `zicboz`, `zicond`, `sstc`, `svpbmt`, plus `riscv,cbom-block-size` and `riscv,cboz-block-size`). Linux enables `CONFIG_RISCV_ISA_SVPBMT=y` (runtime-patched via `RISCV_ALTERNATIVE`) and `CONFIG_RISCV_TIMER=y` (which auto-detects `sstc` with no separate Kconfig toggle). `audit_linux_rv64.py` permits `Zicboz`, `Zicond`, and `Sstc` (`stimecmp` `0x14D`) while rejecting any FP/V or non-soft-float binary. |
+| **64 MiB DDR3 budget (`0x8000_0000..0x83FF_FFFF`)** | Unneeded subsystems (`MODULES`, `BLOCK`, `NET`, `PCI`, `USB`, `DRM`, `DEBUG_INFO`, `STRICT_KERNEL_RWX`) disabled; `CC_OPTIMIZE_FOR_SIZE=y` + gzipped embedded initramfs yields a `~2.6 MiB` `Image` leaving `~57 MiB` free RAM at runtime. |
+| **Sequential soft core (80 MHz default `core_pll`)** | `CONFIG_HZ_100=y`, `CONFIG_NO_HZ_IDLE=y`, `CONFIG_RISCV_EMULATED_UNALIGNED_ACCESS=y` (avoiding boot-time probing overhead). |
 | **SBI console (`hvc0`)** | `CONFIG_NONPORTABLE=y` (required by `CONFIG_HVC_RISCV_SBI`), `CONFIG_SERIAL_EARLYCON_RISCV_SBI=y`, `CONFIG_HVC_RISCV_SBI=y`, `CONFIG_RISCV_SBI_V01=y`. |
 
 ---
@@ -80,7 +80,7 @@ build the Linux `Image`, DTB, and static audit through the Ninja graph:
 # 1. Fetch pinned Buildroot 2026.02.3 LTS source (commit 679b9ead7620)
 uv run ingrid sources fetch --source buildroot
 
-# 2. Build c44bfc2 Linux DTB, soft-float RV64IMAC toolchain + BusyBox + Linux 6.12.91 Image, and run static audit
+# 2. Build Linux DTB, soft-float RV64IMAC toolchain + BusyBox + Linux 6.12.91 Image, and run static audit
 uv run ingrid build linux-rv64
 
 # 3. Inspect the static ABI / ISA / DTB audit report
@@ -95,7 +95,7 @@ Host prerequisites for Buildroot: GNU `make`, `gcc`, `g++`, GNU `patch` (`>= 2.7
 Produced artifacts under `build/linux-rv64/`:
 
 - `build/linux-rv64/Image` — uncompressed Linux 6.12.91 LTS + embedded BusyBox initramfs (`0x8020_0000`)
-- `build/linux-rv64/ingrid-linux.dtb` — `c44bfc2`-compatible Device Tree Blob (`0x801F_0000`)
+- `build/linux-rv64/ingrid-linux.dtb` — Linux 6.12 Device Tree Blob rendered from `PlatformMapConfig` (`0x801F_0000`)
 - `build/linux-rv64/vmlinux` — ELF64 kernel image (for symbol/ISA inspection)
 - `build/linux-rv64/busybox` — static musl ELF64 BusyBox binary (for ISA inspection)
 - `build/linux-rv64/linux-rv64.audit.txt` — static audit report (`PASS`)

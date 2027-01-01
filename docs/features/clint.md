@@ -26,7 +26,7 @@ flowchart LR
         SWIRQ["irq_software = msip_reg && !rst\n-> ingrid_spade_core -> mip.MSIP (cause 3)"]
         CMP["Unsigned 64-bit Comparator\n(mtime_reg >= mtimecmp_reg) && !rst"]
         TMRIRQ["irq_timer\n-> ingrid_spade_core -> mip.MTIP (cause 7)"]
-        TIMECOND["mtime_value[63:0] conduit\n-> ingrid_machine_csr time CSR (0xC01)"]
+        TIMECOND["mtime_value[63:0] conduit\n-> ingrid_machine_csr time CSR (0xC01)\n& Sstc stimecmp (0x14D) comparator"]
     end
 
     BUS -->|"0x00 lane 0"| MSIP
@@ -83,18 +83,38 @@ priority, byte-enabled writes, register decode, interrupt levels, and the local
 - `irq_timer = (mtime >= mtimecmp) && !rst` (unsigned 64-bit compare) →
   `ingrid_spade_core.irq_timer` → `mip.MTIP` (bit 7), gated by `mie.MTIE`
   (bit 7) and `mstatus.MIE` (cause 7).
-- **`mtime_value` conduit (`Zicntr` `time` CSR):** `ingrid_clint` exports its
-  live 64-bit `MTIME` value (`core_pll` domain, `clint_tick_hz = 80 MHz`
-  default) over
-  a dedicated QSys conduit directly into `ingrid_spade_core_wrapper` →
-  `ingrid_spade_core` → `ingrid_machine_csr` to drive the read-only `time` CSR
-  (`0xC01`, gated by `mcounteren[1]` in S-mode and `mcounteren[1] &&
-  scounteren[1]` in U-mode) with zero second clock or counter.
-- In S-mode boots behind the resident M-mode monitor (`BOOT_FLAG_SMODE = 1`),
-  CLINT MMIO (`0x20200..0x202FF`) is PMP-protected M-only; S-mode reads `time`
-  directly via `Zicntr` (`rdtime`) or `SBI_FID_GET_TIME` and schedules timers
-  via `SBI_FID_SET_TIMER` (M-monitor handles `MTI` by masking `MTIE` and
-  injecting `STIP`).
+- **`mtime_value` conduit (`Zicntr` `time` CSR & `Sstc` `stimecmp`):** `ingrid_clint`
+  exports its live 64-bit `MTIME` value (`core_pll` domain, `clint_tick_hz = 80 MHz`
+  default) over a dedicated QSys conduit directly into
+  `ingrid_spade_core_wrapper` → `ingrid_spade_core` → `ingrid_machine_csr` to
+  drive both:
+  1. the read-only `Zicntr` `time` CSR (`0xC01`, gated by `mcounteren[1]` in
+     S-mode and `mcounteren[1] && scounteren[1]` in U-mode), and
+  2. ratified **`Sstc` v1.0** (`stimecmp` `0x14D`, reset `0xFFFF_FFFF_FFFF_FFFF`,
+     SRW): when `menvcfg.STCE == 1` (`menvcfg[63]`), `ingrid_machine_csr`
+     registers `sstc_stip_r <= (mtime_value >= next_stimecmp)` (unsigned 64-bit,
+     1-cycle registered for zero 80 MHz critical-path impact) and drives
+     `mip.STIP` / `sip.STIP` (bit 5) directly as read-only hardware state,
+     allowing S-mode (when `menvcfg.STCE == 1 && mcounteren.TM == 1`) to arm
+     and clear delegated Supervisor Timer Interrupts (`cause 5`) via `csrw
+     stimecmp` without trapping through M-mode `MTI`. When `menvcfg.STCE == 0`,
+     `mip.STIP` reverts cleanly to the separate legacy software-writable
+     `stip_r` latch.
+- **OpenSBI v1.6, Linux 6.12 & Legacy M-Monitor timer paths:**
+  - **OpenSBI v1.6 (`platform/generic` + `fdt_timer_ingrid`):** on cold boot,
+    OpenSBI probes `stimecmp` (`0x14D`) and parses `sstc` from `ingrid.dtb`,
+    enables `mcounteren = ~0` and `menvcfg.STCE = 1`, disarms CLINT `MTIMECMP`
+    to `0xFFFF_FFFF_FFFF_FFFF` under M-only PMP protection, and routes SBI
+    `TIME` ecalls (`sbi_timer_event_start`) directly to `csrw stimecmp` (so
+    existing SBI `TIME` clients such as `kernel/src/main_opensbi.zig` work
+    transparently with zero firmware changes). Linux 6.12's `CONFIG_RISCV_TIMER`
+    (`drivers/clocksource/timer-riscv.c`) auto-detects `sstc` from DTB and
+    writes `stimecmp` directly from S-mode, eliminating M-mode SBI timer traps.
+  - **Legacy S-mode M-monitor (`BOOT_FLAG_SMODE = 1`):** leaves `menvcfg.STCE = 0`
+    and keeps CLINT MMIO (`0x20200..0x202FF`) PMP-protected M-only; S-mode reads
+    `time` via `Zicntr` (`rdtime`) or `SBI_FID_GET_TIME` and schedules timers
+    via `SBI_FID_SET_TIMER` (M-monitor handles `MTI` by masking `MTIE` and
+    injecting `mip.STIP` via legacy `stip_r`).
 - Both interrupt lines and `mtime_value` originate in the `core_pll` core clock
   domain, so they wire directly into `ingrid_spade_core_wrapper` without a CDC
   synchronizer.

@@ -140,10 +140,12 @@ class TestIngridIsaWhitelist:
             (0x0EC5F533, "czero.nez"),
             (0x30001573, "csrrw"),
             (0x30002573, "csrrs"),
-            # S-mode CSRs (`sstatus=0x100`, `stvec=0x105`, `senvcfg=0x10A`, `satp=0x180`).
+            # S-mode CSRs (`sstatus=0x100`, `stvec=0x105`, `senvcfg=0x10A`, `stimecmp=0x14D`, `satp=0x180`).
             (0x10002573, "csrrs"),
             (0x10501573, "csrrw"),
             (0x10A02573, "csrrs"),
+            (0x14D01573, "csrrw"),
+            (0x14D02573, "csrrs"),
             (0x18002573, "csrrs"),
             # Delegation, envcfg & machine ID CSRs (`medeleg=0x302`, `mideleg=0x303`, `menvcfg=0x30A`, `mhartid=0xF14`).
             (0x30201573, "csrrw"),
@@ -224,6 +226,8 @@ class TestIngridIsaWhitelist:
             (0xB83 << 20) | (2 << 12) | (10 << 7) | 0x73,
             (0xC80 << 20) | (2 << 12) | (10 << 7) | 0x73,
             (0xC83 << 20) | (2 << 12) | (10 << 7) | 0x73,
+            # RV32 Sstc stimecmph (0x15D) stays unsupported on RV64.
+            (0x15D << 20) | (2 << 12) | (10 << 7) | 0x73,
             # CSR address outside the implemented machine/supervisor CSRs.
             (0x7C0 << 20) | (2 << 12) | (1 << 7) | 0x73,
         ],
@@ -1001,7 +1005,7 @@ class TestStandaloneZigKernel:
             with pytest.raises(ValueError, match="read-only CSR"):
                 audit_elf(bad_ro, platform, kind="kernel", isa="rv64im")
 
-        # Reading URO `cycle`/`time`/`instret` and SRW `scounteren`/`senvcfg` + `cbo.*` passes in S-mode.
+        # Reading URO `cycle`/`time`/`instret` and SRW `scounteren`/`senvcfg`/`stimecmp` + `cbo.*` passes in S-mode.
         ok_zicntr = tmp_path / "smode_ok_zicntr.elf"
         ok_zicntr.write_bytes(
             _build_synthetic_ddr_payload_elf(
@@ -1011,6 +1015,7 @@ class TestStandaloneZigKernel:
                     (0xC02 << 20) | (2 << 12) | (10 << 7) | 0x73,
                     (0x106 << 20) | (2 << 12) | (10 << 7) | 0x73,
                     (0x10A << 20) | (2 << 12) | (10 << 7) | 0x73,
+                    (0x14D << 20) | (10 << 15) | (1 << 12) | (0 << 7) | 0x73,  # csrw stimecmp, a0
                     0x0005200F,  # cbo.inval (a0)
                     0x0015200F,  # cbo.clean (a0)
                     0x0025200F,  # cbo.flush (a0)
@@ -1493,3 +1498,4 @@ class TestZicbozZicondAuditAndDisassembly:
         assert _format_instruction(0x0EC5F533, 0) == "czero.nez\ta0, a1, a2"
         assert _format_instruction(0x30A51073, 0) == "csrrw\tzero, menvcfg, a0"
         assert _format_instruction(0x10A52573, 0) == "csrrs\ta0, senvcfg, a0"
+        assert _format_instruction(0x14D51073, 0) == "csrrw\tzero, stimecmp, a0"

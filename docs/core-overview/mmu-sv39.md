@@ -4,7 +4,8 @@
 
 This page documents Ingrid's **Bare + Sv39 Memory Management Unit**
 (`ingrid_spade_mmu` in `src/mmu.spade`), covering its architectural translation
-contract, exact fault precedence, permission and privilege matrix, entity
+contract (including ratified **RISC-V `Svpbmt` v1.0** page-based memory
+types), exact fault precedence, permission and privilege matrix, entity
 interface, 80 MHz Cyclone V microarchitecture (including the 16-entry unified
 FF TLB with flat 4×4 lookup mux, direct `pmp_core_g_r` PTW shadow, and 1-cycle
 `SFENCE.VMA`), standalone + integrated verification suites, and core-integration
@@ -14,7 +15,9 @@ architecture.
 > **Integrated & Silicon-Verified (`master`):**
 > - **Integrated into `ingrid_spade_core`:** `src/mmu.spade` is wired into
 >   `src/main.spade` with writable `satp` (`MODE ∈ {Bare (0), Sv39 (8)}`,
->   `ASIDLEN = 0`), `mstatus.{MPRV,MXR,SUM,TVM}`, `SFENCE.VMA`, delegated page
+>   `ASIDLEN = 0`), `mstatus.{MPRV,MXR,SUM,TVM}`, **`Svpbmt` v1.0**
+>   (`menvcfg.PBMTE`, PTE `[62:61]` `PMA`/`NC`/`IO` decoded through the TLB to
+>   registered core sideband `avm_pbmt[1:0]`), `SFENCE.VMA`, delegated page
 >   faults (`12`/`13`/`15`), shared 30-bit PMP checking for PTW PTE loads and
 >   final PAs, and 2-beat RV64C cross-page fetch straddles.
 > - **Verified across all levels:** Passes standalone `test_spade_mmu` (`12/12`),
@@ -46,6 +49,7 @@ and 80 MHz Cyclone V timing budget.
 | **Page-table geometry** | 3-level radix-512 Sv39 tree (`level = 2, 1, 0`; 8-byte PTEs): **4 KiB** pages (`level = 0`), **2 MiB** megapages (`level = 1`), and **1 GiB** gigapages (`level = 2`). |
 | **Physical address width** | **32 bits** (`ADDR_WIDTH = 32`, `rsp_paddr: uint<32>`). Any Bare/M-mode address with `vaddr[63:32] != 0`, or any walked root/non-leaf/leaf `PPN[43:20] != 0` (`PA >= 4 GiB`), raises `MmuFault::AccessFault`. |
 | **A/D bit policy (Svade)** | **Software-managed Accessed/Dirty bits (`Svade`)**. The PTW is strictly read-only: a leaf PTE with `A == 0`, or a `Store` to a leaf PTE with `D == 0`, raises `MmuFault::PageFault`. |
+| **Page-Based Memory Types (`Svpbmt` v1.0)** | Gated by `menvcfg.PBMTE` (`menvcfg[62]`, latched into `req_pbmte_r` on request acceptance). When `PBMTE == 1`, leaf PTE bits `[62:61]` select `00 = PMA`, `01 = NC` (uncached, weakly ordered), `10 = IO` (uncached, strongly ordered), or `11` (reserved → `MmuFault::PageFault`). Non-leaf PTEs must keep `[63:54] == 0`. Output on registered `rsp_pbmt[1:0]` (`00` in Bare/M-mode bypass and PTW reads). Software executes `SFENCE.VMA` after changing `menvcfg.PBMTE`. |
 | **ASIDs & Global (`G`) bit** | **`ASIDLEN = 0`** (`satp[59:44]` ignored). Non-leaf `G` bits are legal and propagated down the walk (`entry.g = walk_g || pte.G`); `SFENCE.VMA` honors `G` via `sfence_flush_global` (`rs2 == x0`). |
 | **PMP checking split** | Every Sv39 PTW PTE read queries the core's shared PMP checker via `ptw_pmp_valid` / `ptw_pmp_addr` → `ptw_pmp_ok` (always an **8-byte non-M `Load`**). Final-PA PMP checks remain in `ingrid_spade_core` using `rsp_paddr` and `rsp_eff_is_m_mode`. |
 | **TLB & negative caching** | 16-entry unified fully-associative FF TLB, round-robin replacement, 1-cycle `SFENCE.VMA` across all 4 modes. **Only non-faulting leaf translations (`MmuFault::None`) are installed** — faulting PTEs are never negative-cached. |
@@ -93,7 +97,9 @@ Each 64-bit Sv39 PTE is decoded by `decode_pte` (`RSW = pte[9:8]` ignored):
 
 | Bits | Field | Walk / Decode Rule |
 |---:|---|---|
-| `[63:54]` | `Reserved` | Must be `0` on both leaf and non-leaf PTEs; non-zero → `MmuFault::PageFault`. |
+| `[63]` | `N` (Reserved) | Must be `0` on both leaf and non-leaf PTEs (`Svnapot` not implemented); non-zero → `MmuFault::PageFault`. |
+| `[62:61]` | `PBMT` (`Svpbmt` v1.0) | **Non-leaf PTEs** and **all PTEs when `menvcfg.PBMTE == 0`**: must be `00`, else `MmuFault::PageFault`. **Leaf PTEs when `menvcfg.PBMTE == 1`**: `00` = `PMA`, `01` = `NC` (uncached, weakly ordered), `10` = `IO` (uncached, strongly ordered), `11` = reserved → `MmuFault::PageFault` (takes priority over `PPN[43:20] != 0` `AccessFault`). |
+| `[60:54]` | `Reserved` | Must be `0` on both leaf and non-leaf PTEs; non-zero → `MmuFault::PageFault`. |
 | `[53:30]` | `PPN[43:20]` | Upper 24 PPN bits (`PA >= 4 GiB`). Non-zero → `MmuFault::AccessFault` (only after higher-priority `PageFault` checks pass). |
 | `[29:10]` | `PPN[19:0]` | Lower 20 PPN bits covering the 32-bit physical address space. |
 | `[9:8]` | `RSW` | Reserved for supervisor software; ignored by hardware. |
@@ -124,24 +130,27 @@ Each 64-bit Sv39 PTE is decoded by `decode_pte` (`RSW = pte[9:8]` ignored):
       PTE address).
    2. **PTW bus read (`PtwIssueReq` / `PtwWaitRsp`):** issues 64-bit read at
       `ptw_addr_r`. If `ptw_rsp_fault` → `AccessFault`.
-   3. **Basic PTE validity (`PtwDecode`):** if `!V || (!R && W) || pte[63:54] != 0`
+   3. **Basic PTE validity (`PtwDecode`):** if `!V || (!R && W) || pte[63] != 0 || pte[60:54] != 0 || (!req_pbmte_r && pte[62:61] != 0)`
       → `PageFault`.
    4. **Non-leaf pointer (`!R && !X`):**
-      - If `level == 0 || D || A || U` → **`PageFault`** (takes priority over
+      - If `level == 0 || D || A || U || pte[62:61] != 0` → **`PageFault`** (takes priority over
         `PPN[43:20] != 0`).
       - Else if `pte[53:30] != 0` → **`AccessFault`** (before descending).
       - Else accumulate `walk_g_r <= walk_g_r || pte.G`, register next
         `ptw_addr_r <= {pte.ppn20, vpn[level - 1], 3'b0}`, and loop to
         `PtwPmpCheck`.
    5. **Leaf PTE (`R || X`):**
+      - **Reserved `PBMT` (`Svpbmt`):** when `req_pbmte_r == true && pte[62:61] == 2'b11`
+        → **`PageFault`** (strictly before `PPN[43:20] != 0` `AccessFault`).
       - **Superpage alignment:** `level == 2 && pte[27:10] != 0` (1 GiB) or
         `level == 1 && pte[18:10] != 0` (2 MiB) → **`PageFault`**.
       - **Permissions, privilege, and Svade A/D (`check_leaf_perms`):** any
         failure → **`PageFault`**.
       - **32-bit PA range check (strictly AFTER all `PageFault` checks):** if
         `pte[53:30] != 0` → **`AccessFault`**.
-      - **Success (`MmuFault::None`):** assembles 32-bit PA and installs the
-        entry into the TLB:
+      - **Success (`MmuFault::None`):** assembles 32-bit PA, latches `rsp_pbmt_r`
+        (`pte[62:61]` when `req_pbmte_r`, else `0`), and installs the
+        entry (including `pbmt`) into the TLB:
         - `level == 0` (4 KiB): `{pte[29:10], va[11:0]}`
         - `level == 1` (2 MiB): `{pte[29:19], va[20:0]}`
         - `level == 2` (1 GiB): `{pte[29:28], va[29:0]}`
@@ -188,7 +197,7 @@ Each 64-bit Sv39 PTE is decoded by `decode_pte` (`RSW = pte[9:8]` ignored):
 |---|---|---|---|
 | `MmuAccess` | `pub enum` | `Fetch`, `Load`, `Store` | `req_access: uint<2>`: `0` = `Fetch`, `1` = `Load`, `2` (or `3`) = `Store` |
 | `MmuFault` | `pub enum` | `None`, `PageFault`, `AccessFault` | `rsp_fault: inv uint<2>`: `0` = `None`, `1` = `PageFault`, `2` = `AccessFault` |
-| `MmuResult` | `pub struct` | 15 output signals driven by `ingrid_spade_mmu` (table below, including ungated `ptw_addr_raw` and 1-cycle-earlier `ptw_addr_update_en`/`ptw_addr_next` for direct `pmp_core_g_r` shadowing) | Expanded 1:1 to `inv` ports on `ingrid_spade_mmu_dut` (`#[no_mangle(all)]`; `ptw_addr_raw` / `ptw_addr_update_en` / `ptw_addr_next` internal to core) |
+| `MmuResult` | `pub struct` | 16 output signals driven by `ingrid_spade_mmu` (table below, including registered `rsp_pbmt`, ungated `ptw_addr_raw`, and 1-cycle-earlier `ptw_addr_update_en`/`ptw_addr_next` for direct `pmp_core_g_r` shadowing) | Expanded 1:1 to `inv` ports on `ingrid_spade_mmu_dut` (`#[no_mangle(all)]`; `ptw_addr_raw` / `ptw_addr_update_en` / `ptw_addr_next` internal to core) |
 
 ### `ingrid_spade_mmu` Input Ports
 
@@ -202,6 +211,7 @@ Each 64-bit Sv39 PTE is decoded by `decode_pte` (`RSW = pte[9:8]` ignored):
 | **CSR Controls** | `mstatus_mpp` | `uint<2>` | 2 | Machine previous privilege (`mstatus.MPP`) used when `priv == 3 && mstatus_mprv && !Fetch`. |
 | **CSR Controls** | `mstatus_mxr` | `bool` | 1 | Make executable readable (`mstatus.MXR`); allows `Load` on `X=1` leaves. |
 | **CSR Controls** | `mstatus_sum` | `bool` | 1 | Permit supervisor user memory access (`mstatus.SUM`); allows S-mode `Load`/`Store` (never `Fetch`) on `U=1` leaves. |
+| **CSR Controls** | `menvcfg_pbmte` | `bool` | 1 | `Svpbmt` enable (`menvcfg.PBMTE`, bit 62); latched into `req_pbmte_r` on `req_accept` to enable leaf PTE `[62:61]` decoding. |
 | **Translation Req** | `req_valid` | `bool` | 1 | Core requests translation of `req_vaddr` for `req_access`. Sampled on `req_valid && req_ready`. |
 | **Translation Req** | `req_vaddr` | `uint<64>` | 64 | 64-bit virtual address (latched as 39-bit canonical VA after `Idle`). |
 | **Translation Req** | `req_access` | `MmuAccess` | enum (`2b` in DUT) | Access kind: `Fetch`, `Load`, or `Store`. |
@@ -225,6 +235,7 @@ Each 64-bit Sv39 PTE is decoded by `decode_pte` (`RSW = pte[9:8]` ignored):
 | **Response** | `rsp_paddr` | `uint<32>` | 32 | Registered `rsp_paddr_r` (valid when `rsp_fault == None`; unspecified on fault); held stable across `rsp_ready == 0`. |
 | **Response** | `rsp_fault` | `MmuFault` | enum (`2b` in DUT) | Registered `rsp_fault_r` (`None`, `PageFault`, or `AccessFault`); held stable across `rsp_ready == 0`. |
 | **Response** | `rsp_eff_is_m_mode` | `bool` | 1 | Registered `rsp_eff_is_m_r` (`eff_priv == 3` for the accepted request); held stable across `rsp_ready == 0`. |
+| **Response** | `rsp_pbmt` | `uint<2>` | 2 | Registered `rsp_pbmt_r` (`00` = `PMA` / Bare / M-bypass / fault, `01` = `NC`, `10` = `IO`); held stable across `rsp_ready == 0` and latched into `ingrid_spade_core`'s `pa_pbmt_r` → `avm_pbmt`. |
 | **SFENCE.VMA** | `sfence_ready` | `bool` | 1 | `!rst && is_idle`. Strictly takes priority over `req_valid` when both assert in `Idle`. |
 | **Shared PMP** | `ptw_pmp_valid` | `bool` | 1 | `!rst && is_ptw_pmp`. Active for 1 cycle before every PTW bus read. |
 | **Shared PMP** | `ptw_pmp_addr` | `uint<32>` | 32 | Driven directly from registered `ptw_addr_r` during `PtwPmpCheck` (`0` otherwise); always 8-byte aligned (`[2:0] == 0`). |
@@ -238,7 +249,7 @@ Each 64-bit Sv39 PTE is decoded by `decode_pte` (`RSW = pte[9:8]` ignored):
 ### Handshake & Reset Invariants
 
 - **`SFENCE.VMA` priority over `req_valid`:** in `Idle`, `sfence_accept = is_idle && !rst && sfence_valid` and `req_accept = is_idle && !rst && !sfence_valid && req_valid`. When both assert on the same cycle, `sfence_ready == 1`, `req_ready == 0`, the TLB invalidates in that single cycle, and the pending translation waits until the next cycle.
-- **Request context isolation:** once `req_accept` fires, all request-relevant inputs (`req_va39_r`, `req_access_r`, `req_eff_is_u_r`, `req_mxr_r`, `req_sum_r`, `req_satp_ppn_hi_nonzero_r`, `rsp_eff_is_m_r`, initial `ptw_addr_r`) are latched into FFs so subsequent input changes cannot perturb an in-flight walk.
+- **Request context isolation:** once `req_accept` fires, all request-relevant inputs (`req_va39_r`, `req_access_r`, `req_eff_is_u_r`, `req_mxr_r`, `req_sum_r`, `req_pbmte_r`, `req_satp_ppn_hi_nonzero_r`, `rsp_eff_is_m_r`, initial `ptw_addr_r`) are latched into FFs so subsequent input changes cannot perturb an in-flight walk.
 - **Zero combinational PTW command path:** `ptw_req_valid` and `ptw_req_addr` depend solely on `state == PtwIssueReq`, `ptw_addr_r`, and `!rst`. Backpressure on `ptw_req_ready == 0` holds the exact 8-byte-aligned address until acceptance.
 - **Shared PMP contract:** `ptw_pmp_valid` / `ptw_pmp_addr` query the core's shared precomputed PMP checker with `access_size = 8`, `is_m_mode = false`, `access = PmpAccess::Load`. When `!ptw_pmp_ok`, the FSM transitions `PtwPmpCheck -> Respond` (`AccessFault`) and never enters `PtwIssueReq`.
 - **Synchronous reset (`rst`):** clears `state <= Idle`, zeroes all walk/response registers, clears `rsp_valid`/`ptw_req_valid`/`ptw_pmp_valid`/`busy`, and resets all 16 `TlbEntry` slots to `valid = false` (`tlb_repl_ptr <= 0`). Mid-walk reset recovers cleanly on the very next cycle after `rst` deasserts.
@@ -306,13 +317,14 @@ that synchronous reset and all four `SFENCE.VMA` modes complete in **1 cycle**:
 | `r`, `w`, `x`, `u` | `bool` | 4 | Cached leaf permissions and user bit, dynamically rechecked on every hit. |
 | `g` | `bool` | 1 | Effective global bit (`walk_g_r \|\| pte.G`), capturing global attributes set on either non-leaf pointers or the leaf PTE. |
 | `d` | `bool` | 1 | Cached Svade dirty bit (`pte[7]`), dynamically rechecked on `Store` hits (`A == 1` is implicit for every installed entry). |
+| `pbmt` | `uint<2>` | 2 | Cached `Svpbmt` page-based memory type (`pte[62:61]` when `menvcfg.PBMTE == 1`, else `00`), carried through `TlbLookupPayload` into `rsp_pbmt_r` on TLB hits and cleared on `SFENCE.VMA`/reset. |
 
 Key TLB microarchitectural properties:
 
 - **Flat 4×4 group priority lookup tree (`tlb_lookup` / `tlb_group4`):** computes
   16 parallel match signals (`entries[i].valid && tlb_entry_matches_vpn(entries[i], vpn)`),
-  then reduces 16 → 4 → 1 across a compact 27-bit `TlbLookupPayload`
-  (`ppn20`, `level`, `r`, `w`, `x`, `u`, `d`, omitting `valid`/`vpn`/`g`) with
+  then reduces 16 → 4 → 1 across a compact 29-bit `TlbLookupPayload`
+  (`ppn20`, `level`, `r`, `w`, `x`, `u`, `d`, `pbmt`, omitting `valid`/`vpn`/`g`) with
   `rsp_paddr_r` decoupled from `ptw_pmp_ok` (lower slot index wins on any
   hypothetical overlap), achieving `>85 MHz` Cyclone V timing closure.
 - **Dynamic permission / CSR / Svade-`D` recheck on hit:** on a TLB hit in

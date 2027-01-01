@@ -43,9 +43,18 @@ class TestIngridDtsAndDtb:
         assert f"timebase-frequency = <{pm.core_clock_hz}>;" in dts
         assert 'compatible = "riscv";' in dts
         assert (
-            'riscv,isa = "rv64imac_zifencei_zicsr_zicntr_zihpm_zba_zbb_zbs_'
-            'zcb_zicbom_zicbop_zicboz_zicond_zihintntl_zihintpause_zimop_zcmop";'
+            'riscv,isa = "rv64imac_zicbom_zicbop_zicboz_zicntr_zicond_zicsr_'
+            'zifencei_zihintntl_zihintpause_zihpm_zimop_zcb_zcmop_zba_zbb_zbs_'
+            'sstc_svpbmt";'
         ) in dts
+        assert 'riscv,isa-base = "rv64i";' in dts
+        assert (
+            'riscv,isa-extensions = "i", "m", "a", "c", "zicbom", "zicbop", '
+            '"zicboz", "zicntr", "zicond", "zicsr", "zifencei", "zihintntl", '
+            '"zihintpause", "zihpm", "zimop", "zcb", "zcmop", "zba", "zbb", '
+            '"zbs", "sstc", "svpbmt";'
+        ) in dts
+        assert pm.cpu_isa_extensions.index("sstc") < pm.cpu_isa_extensions.index("svpbmt")
         assert "riscv,cbom-block-size = <32>;" in dts
         assert "riscv,cboz-block-size = <32>;" in dts
         assert 'mmu-type = "riscv,sv39";' in dts
