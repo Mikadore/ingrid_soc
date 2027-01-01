@@ -54,12 +54,16 @@
 //        d. Decode 64-bit PTE:
 //             V=pte[0], R=pte[1], W=pte[2], X=pte[3], U=pte[4], G=pte[5],
 //             A=pte[6], D=pte[7], RSW=pte[9:8] (ignored), PPN=pte[53:10],
-//             reserved=pte[63:54].
-//           - If `!V || (!R && W) || pte[63:54] != 0` -> `MmuFault::PageFault`.
+//             PBMT=pte[62:61] (Svpbmt v1.0), reserved=pte[63], pte[60:54].
+//           - If `!V || (!R && W) || pte[63] || pte[60:54] != 0` -> `MmuFault::PageFault`.
 //           - Non-leaf (`!R && !X`):
-//               * If `i == 0 || D || A || U` -> `MmuFault::PageFault`.
+//               * If `i == 0 || D || A || U || PBMT != 0` -> `MmuFault::PageFault`.
 //               * Otherwise `walk_g = walk_g || G`, `ppn = pte[53:10]`, `i -= 1`.
 //           - Leaf (`R || X`):
+//               * Svpbmt (`menvcfg.PBMTE`):
+//                   - `menvcfg_pbmte == false`: `PBMT != 0` -> `MmuFault::PageFault`; `rsp_pbmt = 0`.
+//                   - `menvcfg_pbmte == true`:  `PBMT == 2'b11` -> `MmuFault::PageFault`;
+//                     otherwise `rsp_pbmt = PBMT` (`00`=PMA, `01`=NC, `10`=IO).
 //               * Superpage alignment:
 //                   `i == 2 && pte[27:10] != 0` -> `MmuFault::PageFault`;
 //                   `i == 1 && pte[18:10] != 0` -> `MmuFault::PageFault`.
@@ -126,6 +130,8 @@ pub struct MmuResult {
     rsp_fault: MmuFault,
     // Effective M-mode indicator (`eff_priv == 3`) for the core's final-PA PMP check.
     rsp_eff_is_m_mode: bool,
+    // Svpbmt v1.0 page-based memory type (`00`=PMA, `01`=NC, `10`=IO; `00` in Bare/M-mode).
+    rsp_pbmt: uint<2>,
     // High when the MMU can accept an `SFENCE.VMA` invalidation (`Idle && !rst`, priority over `req_valid`).
     sfence_ready: bool,
     // High during `PtwPmpCheck` to query the core's shared PMP checker for `ptw_pmp_addr`.
@@ -188,8 +194,10 @@ struct DecodedPte {
     ppn20: uint<20>,
     // True if upper PPN bits `pte[53:30]` are non-zero (physical address >= 4 GiB -> `AccessFault`).
     ppn_hi_nonzero: bool,
-    // True if Sv39 reserved bits `pte[63:54]` are non-zero (`PageFault`).
-    res_hi_nonzero: bool,
+    // Svpbmt v1.0 page-based memory type (`pte[62:61]`: 0=PMA, 1=NC, 2=IO, 3=reserved).
+    pbmt: uint<2>,
+    // True if reserved upper PTE bits other than PBMT (`pte[63]` or `pte[60:54]`) are non-zero (`PageFault`).
+    res_other_nonzero: bool,
 }
 
 /// Single entry in the 16-entry unified FF TLB (stores validated non-faulting leaves only; `A == 1` is implicit).
@@ -214,6 +222,8 @@ struct TlbEntry {
     g: bool,
     // Cached Svade dirty bit (`pte[7]`), rechecked dynamically on `Store` hits.
     d: bool,
+    // Cached Svpbmt page-based memory type (`pte[62:61]`: 0=PMA, 1=NC, 2=IO).
+    pbmt: uint<2>,
 }
 
 /// Returns `true` if `access` is an instruction fetch.
@@ -268,7 +278,9 @@ fn make_pte_addr(ppn20: uint<20>, vpn: uint<9>) -> uint<32> {
 fn decode_pte(raw: uint<64>) -> DecodedPte {
     let ppn20: uint<20> = trunc(raw >> 10);
     let ppn_hi24: uint<24> = trunc(raw >> 30);
-    let res_hi10: uint<10> = trunc(raw >> 54);
+    let res_lo7: uint<7> = trunc(raw >> 54);
+    let pbmt: uint<2> = trunc(raw >> 61);
+    let bit63: bool = (raw >> 63) != 0u64;
     DecodedPte {
         v: (raw & 0x01u64) != 0u64,
         r: (raw & 0x02u64) != 0u64,
@@ -280,7 +292,8 @@ fn decode_pte(raw: uint<64>) -> DecodedPte {
         d: (raw & 0x80u64) != 0u64,
         ppn20,
         ppn_hi_nonzero: ppn_hi24 != 0u24,
-        res_hi_nonzero: res_hi10 != 0u10,
+        pbmt,
+        res_other_nonzero: bit63 || (res_lo7 != 0u7),
     }
 }
 
@@ -362,6 +375,7 @@ fn empty_tlb_entry() -> TlbEntry {
         u: false,
         g: false,
         d: false,
+        pbmt: 0u2,
     }
 }
 
@@ -381,8 +395,8 @@ fn tlb_entry_matches_vpn(e: TlbEntry, vpn: uint<27>) -> bool {
     }
 }
 
-/// Compact payload extracted from a matching TLB entry (27 bits instead of
-/// 56-bit `TlbEntry`, cutting TLB lookup mux routing congestion in half).
+/// Compact payload extracted from a matching TLB entry (29 bits instead of
+/// 58-bit `TlbEntry`, cutting TLB lookup mux routing congestion in half).
 struct TlbLookupPayload {
     ppn20: uint<20>,
     level: uint<2>,
@@ -391,6 +405,7 @@ struct TlbLookupPayload {
     x: bool,
     u: bool,
     d: bool,
+    pbmt: uint<2>,
 }
 
 fn tlb_payload(e: TlbEntry) -> TlbLookupPayload {
@@ -402,6 +417,7 @@ fn tlb_payload(e: TlbEntry) -> TlbLookupPayload {
         x: e.x,
         u: e.u,
         d: e.d,
+        pbmt: e.pbmt,
     }
 }
 
@@ -489,6 +505,7 @@ pub entity ingrid_spade_mmu(
     mstatus_mpp: uint<2>,
     mstatus_mxr: bool,
     mstatus_sum: bool,
+    menvcfg_pbmte: bool,
     // Translation request channel (Core -> MMU).
     req_valid: bool,
     req_vaddr: uint<64>,
@@ -565,6 +582,8 @@ pub entity ingrid_spade_mmu(
         if req_accept { mstatus_mxr } else { req_mxr_r };
     reg(clk) req_sum_r: bool reset(rst: false) =
         if req_accept { mstatus_sum } else { req_sum_r };
+    reg(clk) req_pbmte_r: bool reset(rst: false) =
+        if req_accept { menvcfg_pbmte } else { req_pbmte_r };
     reg(clk) req_satp_ppn_hi_nonzero_r: bool reset(rst: false) =
         if req_accept { satp_ppn_hi != 0u24 } else { req_satp_ppn_hi_nonzero_r };
     reg(clk) rsp_eff_is_m_r: bool reset(rst: false) =
@@ -627,15 +646,19 @@ pub entity ingrid_spade_mmu(
         2u2 => 1u2,
         _ => 0u2,
     };
-    let pte_basic_ok = pte.v && !(!pte.r && pte.w) && !pte.res_hi_nonzero;
+    let pte_basic_ok = pte.v && !(!pte.r && pte.w) && !pte.res_other_nonzero;
     let pte_is_leaf = pte.r || pte.x;
-    let pte_nonleaf_ok = pte_basic_ok && !pte_is_leaf
+    // Non-leaf PTEs must keep `[62:61]` == 0 even when `menvcfg.PBMTE == 1`.
+    let pte_nonleaf_ok = pte_basic_ok && !pte_is_leaf && (pte.pbmt == 0u2)
         && walk_level_r != 0u2 && !pte.d && !pte.a && !pte.u;
     let ptw_descend = is_ptw_decode && pte_nonleaf_ok && !pte.ppn_hi_nonzero;
 
-    // Evaluate superpage alignment, permissions, privilege, and Svade A/D
-    // before the >4 GiB PA check so PageFault takes priority over AccessFault.
+    // Evaluate Svpbmt leaf PBMT, superpage alignment, permissions, privilege,
+    // and Svade A/D before the >4 GiB PA check so PageFault takes priority
+    // over AccessFault.
+    let leaf_pbmt_ok = if req_pbmte_r { pte.pbmt != 3u2 } else { pte.pbmt == 0u2 };
     let leaf_valid_and_perm_ok = pte_basic_ok && pte_is_leaf
+        && leaf_pbmt_ok
         && is_superpage_aligned(pte.ppn20, walk_level_r)
         && check_leaf_perms(
             pte.r,
@@ -673,6 +696,7 @@ pub entity ingrid_spade_mmu(
         u: pte.u,
         g: walk_g_r || pte.g,
         d: pte.d,
+        pbmt: pte.pbmt,
     };
 
     reg(clk) tlb_repl_ptr: uint<4> reset(rst: 0u4) =
@@ -733,6 +757,19 @@ pub entity ingrid_spade_mmu(
             if ptw_decode_ok { leaf_paddr } else { 0u32 }
         } else {
             rsp_paddr_r
+        };
+
+    reg(clk) rsp_pbmt_r: uint<2> reset(rst: 0u2) =
+        if req_accept {
+            0u2
+        } else if is_tlb_lookup {
+            tlb_entry.pbmt
+        } else if is_ptw_pmp {
+            0u2
+        } else if is_ptw_decode {
+            if ptw_decode_ok { pte.pbmt } else { 0u2 }
+        } else {
+            rsp_pbmt_r
         };
 
     reg(clk) rsp_fault_r: MmuFault reset(rst: MmuFault::None) =
@@ -817,6 +854,7 @@ pub entity ingrid_spade_mmu(
         rsp_paddr: rsp_paddr_r,
         rsp_fault: rsp_fault_r,
         rsp_eff_is_m_mode: rsp_eff_is_m_r,
+        rsp_pbmt: rsp_pbmt_r,
         sfence_ready: !rst && is_idle,
         ptw_pmp_valid: !rst && is_ptw_pmp,
         ptw_pmp_addr: if !rst && is_ptw_pmp { ptw_addr_r } else { 0u32 },
@@ -845,6 +883,7 @@ entity ingrid_spade_mmu_dut(
     mstatus_mpp: uint<2>,
     mstatus_mxr: bool,
     mstatus_sum: bool,
+    menvcfg_pbmte: bool,
     req_valid: bool,
     req_vaddr: uint<64>,
     req_access: uint<2>,
@@ -854,6 +893,7 @@ entity ingrid_spade_mmu_dut(
     rsp_paddr: inv uint<32>,
     rsp_fault: inv uint<2>,
     rsp_eff_is_m_mode: inv bool,
+    rsp_pbmt: inv uint<2>,
     sfence_valid: bool,
     sfence_vaddr_valid: bool,
     sfence_flush_global: bool,
@@ -885,6 +925,7 @@ entity ingrid_spade_mmu_dut(
         mstatus_mpp:,
         mstatus_mxr:,
         mstatus_sum:,
+        menvcfg_pbmte:,
         req_valid:,
         req_vaddr:,
         req_access: access,
@@ -908,6 +949,7 @@ entity ingrid_spade_mmu_dut(
         MmuFault::AccessFault => 2u2,
     };
     set rsp_eff_is_m_mode = res.rsp_eff_is_m_mode;
+    set rsp_pbmt = res.rsp_pbmt;
     set sfence_ready = res.sfence_ready;
     set ptw_pmp_valid = res.ptw_pmp_valid;
     set ptw_pmp_addr = res.ptw_pmp_addr;

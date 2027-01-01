@@ -1149,6 +1149,7 @@ def project(root: Path) -> ProjectConfig:
             ("test_ingrid_uart_rx_probe", "ingrid_boot_slice_sim"),
             ("test_spade_cache_l1_v0", "ingrid_cache_l1_v0"),
             ("test_ingrid_ddr_wrapper", "ingrid_boot_slice_sim"),
+            ("test_ingrid_spade_svpbmt", "ingrid_boot_slice_sim"),
         ),
         # ARCHIVED hand-written SystemVerilog twin suites
         # (rtl/archive/spade_sv/): explicit opt-in comparison only, never part
@@ -1221,6 +1222,10 @@ def project(root: Path) -> ProjectConfig:
             ("test_ingrid_ddr_wrapper", (
                 _P("build/sw/bootloader/bootloader.bin"),
                 _P("build/sw/ddr-proof/ddr-proof.bin"),
+                _P("build/generated/ingrid_platform.json"),
+            )),
+            ("test_ingrid_spade_svpbmt", (
+                _P("build/sw/bootloader/bootloader.bin"),
                 _P("build/generated/ingrid_platform.json"),
             )),
         ),

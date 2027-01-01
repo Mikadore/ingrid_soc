@@ -362,6 +362,7 @@ entity ingrid_spade_core(
     dbg_addr: uint<5>,
     avm_address: inv uint<32>, avm_read: inv bool, avm_write: inv bool,
     avm_writedata: inv uint<64>, avm_byteenable: inv uint<8>,
+    avm_pbmt: inv uint<2>,
     amo_addr: inv uint<32>,
     order_req: inv bool,
     cbo_req: inv bool,
@@ -397,6 +398,7 @@ entity ingrid_spade_core(
     decl next_pa;
     decl next_pa_plus_2;
     decl next_pa_eff_is_m;
+    decl next_pa_pbmt;
     decl next_fetch_translated;
     decl next_data_translated;
     decl next_mmu_req_sent;
@@ -487,6 +489,7 @@ entity ingrid_spade_core(
     reg(clk) pa_r: uint<32> reset(rst: 0u32) = next_pa;
     reg(clk) pa_plus_2_r: uint<32> reset(rst: 0u32) = next_pa_plus_2;
     reg(clk) pa_eff_is_m_r: bool reset(rst: true) = next_pa_eff_is_m;
+    reg(clk) pa_pbmt_r: uint<2> reset(rst: 0u2) = next_pa_pbmt;
     reg(clk) fetch_translated_r: bool reset(rst: false) = next_fetch_translated;
     reg(clk) data_translated_r: bool reset(rst: false) = next_data_translated;
     reg(clk) mmu_req_sent_r: bool reset(rst: false) = next_mmu_req_sent;
@@ -660,6 +663,7 @@ entity ingrid_spade_core(
     let mstatus_tvm: bool  = (csr.mstatus & 0x00100000u64) != 0u64;
     let mstatus_tw: bool   = (csr.mstatus & 0x00200000u64) != 0u64;
     let mstatus_tsr: bool  = (csr.mstatus & 0x00400000u64) != 0u64;
+    let menv_pbmte: bool   = (csr.menvcfg & 0x4000000000000000u64) != 0u64;
     let mstatus_mpp: uint<2> = trunc(csr.mstatus >> 11);
     let satp_mode: uint<4> = trunc(csr.satp >> 60);
     let sv39_enabled: bool = satp_mode == 8u4;
@@ -735,6 +739,7 @@ entity ingrid_spade_core(
         mstatus_mpp: mstatus_mpp,
         mstatus_mxr: mstatus_mxr,
         mstatus_sum: mstatus_sum,
+        menvcfg_pbmte: menv_pbmte,
         req_valid: mmu_req_valid,
         req_vaddr: mmu_req_vaddr,
         req_access: mmu_req_access,
@@ -872,6 +877,7 @@ entity ingrid_spade_core(
     } else {
         trunc(pc)
     };
+    let fetch_req_pbmt: uint<2> = if fetch_translated_r { pa_pbmt_r } else { 0u2 };
 
     // AMO write data computed directly from registered `amo_old_r` and `prepared.write_data`.
     let amo_write_value = amo_compute(prepared.atomic_op, amo_old_r, prepared.write_data);
@@ -893,6 +899,7 @@ entity ingrid_spade_core(
         || (requesting_cbo_zero && !rst);
     let data_req_valid = ptw_data_req_valid || core_data_req_valid;
     let data_req_addr: uint<32> = if in_mmu_translate { mmu.ptw_req_addr } else { data_pa32 };
+    let data_req_pbmt: uint<2> = if !in_mmu_translate && data_translated_r { pa_pbmt_r } else { 0u2 };
     let data_req_op_eff = if in_mmu_translate { MemoryOp::LD } else { data_req_op };
     let data_req_wdata = if in_mmu_translate || requesting_cbo_zero {
         0u64
@@ -926,16 +933,19 @@ entity ingrid_spade_core(
         data_rsp_data,
         data_rsp_fault,
         saved_fetch_word,
+        mem_avm_pbmt,
     ) = inst ingrid_spade_memory_core(
         clk:,
         rst:,
         avm:,
         fetch_valid: fetch_req_valid,
         fetch_address: fetch_req_addr,
+        fetch_pbmt: fetch_req_pbmt,
         data_valid: data_req_valid,
         data_address: data_req_addr,
         data_write_data: data_req_wdata,
         data_op: data_req_op_eff,
+        data_pbmt: data_req_pbmt,
         prefer_data: !(fetching || fetching_hi),
         fetch_rsp_ready: mem_fetch_rsp_ready,
         data_rsp_ready: mem_data_rsp_ready,
@@ -1394,6 +1404,12 @@ entity ingrid_spade_core(
     } else {
         pa_eff_is_m_r
     };
+    let next_pa_pbmt: uint<2> = if fetch_translate_ok || fetch_hi_translate_ok
+        || data_translate_ok || cbo_translate_ok {
+        mmu.rsp_pbmt
+    } else {
+        pa_pbmt_r
+    };
     let next_fetch_translated = if fetch_translate_ok {
         true
     } else if executing || in_trap_entry {
@@ -1780,6 +1796,7 @@ entity ingrid_spade_core(
     set cbo_req = !rst && executing_cbo;
     set cbo_op = if executing_cbo { cbo_eff_op_r } else { 0u2 };
     set fence_i_req = !rst && computing && prepared.is_fence_i && !compute_seq_trap;
+    set avm_pbmt = mem_avm_pbmt;
     set amo_addr = data_pa32;
     set halt = false;
     set halt_reason = HaltReason::None;

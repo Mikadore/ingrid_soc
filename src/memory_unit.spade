@@ -31,6 +31,7 @@ struct PendingCmd {
     avm_address: uint<32>,
     avm_byteenable: uint<8>,
     avm_writedata: uint<64>,
+    avm_pbmt: uint<2>,
     offset: uint<3>,
     op: MemoryOp,
     fetching: bool,
@@ -45,6 +46,7 @@ fn empty_pending_cmd() -> PendingCmd {
         avm_address: 0u32,
         avm_byteenable: 0u8,
         avm_writedata: 0u64,
+        avm_pbmt: 0u2,
         offset: 0u3,
         op: MemoryOp::None,
         fetching: false,
@@ -82,7 +84,7 @@ fn aligned(addr: uint<32>, width: uint<4>) -> bool {
     }
 }
 
-fn prep_fetch_cmd(address: uint<32>) -> PendingCmd {
+fn prep_fetch_cmd(address: uint<32>, pbmt: uint<2>) -> PendingCmd {
     let offset: uint<3> = trunc(address);
     let mask: uint<8> = if offset == 6u3 { 3u8 } else { 15u8 };
     let valid_request: bool = (address & 1u32) == 0u32;
@@ -90,6 +92,7 @@ fn prep_fetch_cmd(address: uint<32>) -> PendingCmd {
         avm_address: address & 0xfffffff8u32,
         avm_byteenable: mask << zext(offset),
         avm_writedata: 0u64,
+        avm_pbmt: pbmt,
         offset,
         op: MemoryOp::LWU,
         fetching: true,
@@ -100,7 +103,7 @@ fn prep_fetch_cmd(address: uint<32>) -> PendingCmd {
     }
 }
 
-fn prep_data_cmd(address: uint<32>, write_data: uint<64>, op: MemoryOp) -> PendingCmd {
+fn prep_data_cmd(address: uint<32>, write_data: uint<64>, op: MemoryOp, pbmt: uint<2>) -> PendingCmd {
     let offset: uint<3> = trunc(address);
     let width: uint<4> = size(op);
     let valid_request: bool = aligned(address, width);
@@ -111,6 +114,7 @@ fn prep_data_cmd(address: uint<32>, write_data: uint<64>, op: MemoryOp) -> Pendi
         avm_address: address & 0xfffffff8u32,
         avm_byteenable: mask << zext(offset),
         avm_writedata: write_data << zext(shift),
+        avm_pbmt: pbmt,
         offset,
         op,
         fetching: false,
@@ -158,14 +162,16 @@ pub entity ingrid_spade_memory_core(
     avm: AvalonMasterMM<64, 32>,
     fetch_valid: bool,
     fetch_address: uint<32>,
+    fetch_pbmt: uint<2>,
     data_valid: bool,
     data_address: uint<32>,
     data_write_data: uint<64>,
     data_op: MemoryOp,
+    data_pbmt: uint<2>,
     prefer_data: bool,
     fetch_rsp_ready: bool,
     data_rsp_ready: bool,
-) -> (bool, bool, bool, bool, bool, uint<64>, bool, uint<32>) {
+) -> (bool, bool, bool, bool, bool, uint<64>, bool, uint<32>, uint<2>) {
     require_avalon_width::<64, 8>();
     decl next_state;
     reg(clk) state: MemoryState reset(rst: MemoryState::Idle) = next_state;
@@ -180,8 +186,8 @@ pub entity ingrid_spade_memory_core(
     let fetch_ready: bool = idle && !rst && !prefer_data;
     let req_accepted: bool = idle && !rst && (if prefer_data { data_valid } else { fetch_valid });
 
-    let f_cmd = prep_fetch_cmd(fetch_address);
-    let d_cmd = prep_data_cmd(data_address, data_write_data, data_op);
+    let f_cmd = prep_fetch_cmd(fetch_address, fetch_pbmt);
+    let d_cmd = prep_data_cmd(data_address, data_write_data, data_op, data_pbmt);
     let next_cmd = if prefer_data { d_cmd } else { f_cmd };
 
     // Latch unconditionally in Idle: when no request is accepted, state stays
@@ -269,6 +275,7 @@ pub entity ingrid_spade_memory_core(
         saved_data_result,
         saved_data_fault,
         saved_fetch.instruction,
+        pending.avm_pbmt,
     )
 }
 
@@ -300,16 +307,19 @@ pub entity ingrid_spade_memory(
         data_rsp_data,
         data_rsp_fault,
         saved_fetch_instr,
+        _avm_pbmt,
     ) = inst ingrid_spade_memory_core(
         clk:,
         rst:,
         avm:,
         fetch_valid:,
         fetch_address:,
+        fetch_pbmt: 0u2,
         data_valid:,
         data_address:,
         data_write_data:,
         data_op:,
+        data_pbmt: 0u2,
         prefer_data: data_valid,
         fetch_rsp_ready:,
         data_rsp_ready:,

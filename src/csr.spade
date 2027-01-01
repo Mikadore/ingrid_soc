@@ -531,8 +531,9 @@ pub entity ingrid_machine_csr(
     let mcounteren_write_value: uint<64> = commit_value & 0x7u64;
     let scounteren_write_value: uint<64> = commit_value & 0x7u64;
     let mcountinhibit_write_value: uint<64> = commit_value & 0x5u64;
-    // Zicbom + Zicboz + Svpbmt + Sstc envcfg WARL:
-    //   - senvcfg: CBIE[5:4] in {00, 01, 11} (10 -> 00), CBCFE[6] RW, CBZE[7] RW.
+    // Zicbom + Zicboz + Svpbmt + Sstc menvcfg/senvcfg WARL:
+    //   - senvcfg: CBIE[5:4] in {00, 01, 11} (reserved 10 -> 00), CBCFE[6] RW,
+    //     CBZE[7] RW; all other bits hardwired 0.
     //   - menvcfg: adds PBMTE[62] RW (Svpbmt) and STCE[63] RW (Sstc); all other
     //     unsupported bits hardwired 0.
     let envcfg_cbie_raw: uint<64> = commit_value & 0x30u64;

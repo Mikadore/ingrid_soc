@@ -124,6 +124,7 @@ def fake_repo(tmp_path: Path) -> Path:
         "test_ingrid_cache_ctrl",
         "test_spade_cache_l1_v0",
         "test_ingrid_ddr_wrapper",
+        "test_ingrid_spade_svpbmt",
     ):
         _touch(root / "sim" / "test" / f"{name}.py", "# cocotb test module placeholder\n")
     for name in ("hello.zig", "link.ld"):
