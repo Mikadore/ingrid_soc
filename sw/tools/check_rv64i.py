@@ -85,16 +85,16 @@ SUPPORTED_CSRS = frozenset(
 # Rust lld emitted explicit `$xrv64i...` mapping symbols; Zig emits plain `$x`.
 # Accept plain `$x` and the documented ISA-profile mapping symbol names only.
 RV64I_MAPPING_SYMBOL = re.compile(
-    r"^\$xrv(?:32|64)i[0-9]+p[0-9]+(?:_(?:zicsr|zifencei|zicbom|zicbop|zicboz|zicond|zihintntl|zihintpause|sstc|svpbmt)[0-9]+p[0-9]+)*$"
+    r"^\$xrv(?:32|64)i[0-9]+p[0-9]+(?:_(?:zicsr|zifencei|zicbom|zicbop|zicboz|zicond|zihintntl|zihintpause|sstc|svpbmt|svvptc)[0-9]+p[0-9]+)*$"
 )
 RV64IM_MAPPING_SYMBOL = re.compile(
-    r"^\$xrv64i[0-9]+p[0-9]+(?:_(?:m|zicsr|zicntr|zihpm|zifencei|zicbom|zicboz|zicond|zihintntl|zicbop|zihintpause|zimop|sstc|svpbmt)[0-9]+p[0-9]+)*$"
+    r"^\$xrv64i[0-9]+p[0-9]+(?:_(?:m|zicsr|zicntr|zihpm|zifencei|zicbom|zicboz|zicond|zihintntl|zicbop|zihintpause|zimop|sstc|svpbmt|svvptc)[0-9]+p[0-9]+)*$"
 )
 RV64IMAC_ZBB_MAPPING_SYMBOL = re.compile(
-    r"^\$xrv64i[0-9]+p[0-9]+(?:_(?:m|a|c|zicsr|zicntr|zihpm|zifencei|zicbom|zicboz|zicond|zaamo|zalrsc|zca|zcb|zbb|zmmul|zihintntl|zicbop|zihintpause|zimop|zcmop|sstc|svpbmt)[0-9]+p[0-9]+)*$"
+    r"^\$xrv64i[0-9]+p[0-9]+(?:_(?:m|a|c|zicsr|zicntr|zihpm|zifencei|zicbom|zicboz|zicond|zaamo|zalrsc|zca|zcb|zbb|zmmul|zihintntl|zicbop|zihintpause|zimop|zcmop|sstc|svpbmt|svvptc)[0-9]+p[0-9]+)*$"
 )
 RV64IMAC_ZBA_ZBB_ZBS_MAPPING_SYMBOL = re.compile(
-    r"^\$xrv64i[0-9]+p[0-9]+(?:_(?:m|a|c|b|zicsr|zicntr|zihpm|zifencei|zicbom|zicboz|zicond|zaamo|zalrsc|zca|zcb|zba|zbb|zbs|zmmul|zihintntl|zicbop|zihintpause|zimop|zcmop|sstc|svpbmt)[0-9]+p[0-9]+)*$"
+    r"^\$xrv64i[0-9]+p[0-9]+(?:_(?:m|a|c|b|zicsr|zicntr|zihpm|zifencei|zicbom|zicboz|zicond|zaamo|zalrsc|zca|zcb|zba|zbb|zbs|zmmul|zihintntl|zicbop|zihintpause|zimop|zcmop|sstc|svpbmt|svvptc)[0-9]+p[0-9]+)*$"
 )
 
 HELLO_BASE = 0x80000000

@@ -18,6 +18,9 @@ Tests are organized into two clear milestones behind the same locked interface:
       - test_tlb_hit_avoids_ptw_and_rechecks_permissions
       - test_tlb_sfence_vma_modes_and_global_bit
       - test_tlb_capacity_replacement_and_satp_switch
+  * Milestone 3 (Svpbmt v1.0 & Svvptc v1.0):
+      - test_svpbmt_leaf_nonleaf_tlb_and_priority
+      - test_svvptc_invalid_to_valid_without_sfence
 """
 
 from __future__ import annotations
@@ -1772,5 +1775,310 @@ async def test_svpbmt_leaf_nonleaf_tlb_and_priority(dut):
         assert (int(dut.rsp_paddr.value) & MASK32) == 0x8003_0330
         assert (int(dut.rsp_pbmt.value) & 0x3) == PBMT_IO
         await step(dut, 1)
+    finally:
+        bfm.stop()
+
+
+# ============================================================================
+# Svvptc v1.0 (Obviating Memory-Management Instructions after Marking PTEs Valid)
+# ============================================================================
+
+
+@cocotb.test()
+async def test_svvptc_invalid_to_valid_without_sfence(dut):
+    """Svvptc v1.0: zero-SFENCE.VMA invalid->valid at L2/L1/L0 (4K/2M/1G), S & U modes, plus D=0->D=1 boundary."""
+    await reset_dut(dut)
+
+    # Physical page-table layout in DDR3 space:
+    l2_pa = 0x8090_0000
+    l1_0_pa = 0x8090_1000  # vpn2 = 0
+    l1_1_pa = 0x8090_2000  # vpn2 = 1 (initially V=0 at L2)
+    l0_0_pa = 0x8090_3000  # vpn2 = 0, vpn1 = 0
+    l0_1_pa = 0x8090_4000  # vpn2 = 0, vpn1 = 1 (initially V=0 at L1)
+    l0_2_pa = 0x8090_5000  # vpn2 = 1, vpn1 = 0 (behind L2 V=0)
+    l0_bad_nonleaf_pa = 0x8090_6000  # vpn2 = 0, vpn1 = 2 (initially non-leaf A=1)
+    satp = make_satp(SATP_MODE_SV39, l2_pa >> 12)
+
+    mem: dict[int, int] = {
+        # Active L2[0] -> L1_0, L1_0[0] -> L0_0
+        l2_pa + (0 << 3): make_pte(l1_0_pa >> 12, v=1),
+        l1_0_pa + (0 << 3): make_pte(l0_0_pa >> 12, v=1),
+        # Pre-populated children behind initially-invalid L1_0[1] (V=0)
+        l1_0_pa + (1 << 3): make_pte(l0_1_pa >> 12, v=0),
+        l0_1_pa + (0 << 3): make_pte(0x80310, v=1, r=1, w=1, x=1, a=1, d=1),        # S 4K
+        l0_1_pa + (1 << 3): make_pte(0x80311, v=1, r=1, w=1, x=1, u=1, a=1, d=1),   # U 4K
+        # Initially-invalid L1 2 MiB superpages (S & U)
+        l1_0_pa + (4 << 3): make_pte(0x80400, v=0, r=1, w=1, x=1, a=1, d=1),
+        l1_0_pa + (5 << 3): make_pte(0x80600, v=0, r=1, w=1, x=1, u=1, a=1, d=1),
+        # Initially-invalid L2[1] non-leaf -> L1_1 -> L0_2 (children already valid)
+        l2_pa + (1 << 3): make_pte(l1_1_pa >> 12, v=0),
+        l1_1_pa + (0 << 3): make_pte(l0_2_pa >> 12, v=1),
+        l0_2_pa + (0 << 3): make_pte(0x80320, v=1, r=1, w=1, x=1, a=1, d=1),        # S 4K
+        l0_2_pa + (1 << 3): make_pte(0x80321, v=1, r=1, w=1, x=1, u=1, a=1, d=1),   # U 4K
+        # Initially-invalid L2 1 GiB gigapages (S & U)
+        l2_pa + (2 << 3): make_pte(0x80000, v=0, r=1, w=1, x=1, a=1, d=1),
+        l2_pa + (3 << 3): make_pte(0x80000, v=0, r=1, w=1, x=1, u=1, a=1, d=1),
+        # Malformed non-leaf (A=1) at L1_0[2] -> L0_bad_nonleaf
+        l1_0_pa + (2 << 3): make_pte(l0_bad_nonleaf_pa >> 12, v=1, a=1),
+        l0_bad_nonleaf_pa + (0 << 3): make_pte(0x80330, v=1, r=1, w=1, a=1, d=1),
+        # Misaligned 2 MiB leaf at L1_0[6] (ppn[8:0] = 3 != 0)
+        l1_0_pa + (6 << 3): make_pte(0x80803, v=1, r=1, w=1, a=1, d=1),
+    }
+
+    # Phase 1 L0 V=0 entries (6 distinct pages: S Fetch/Load/Store + U Fetch/Load/Store)
+    l0_phase1_specs = [
+        (1, PRIV_S, ACCESS_FETCH, 0x80101, dict(r=0, w=0, x=1, u=0, a=1, d=0)),
+        (2, PRIV_S, ACCESS_LOAD,  0x80102, dict(r=1, w=0, x=0, u=0, a=1, d=0)),
+        (3, PRIV_S, ACCESS_STORE, 0x80103, dict(r=1, w=1, x=0, u=0, a=1, d=1)),
+        (4, PRIV_U, ACCESS_FETCH, 0x80104, dict(r=0, w=0, x=1, u=1, a=1, d=0)),
+        (5, PRIV_U, ACCESS_LOAD,  0x80105, dict(r=1, w=0, x=0, u=1, a=1, d=0)),
+        (6, PRIV_U, ACCESS_STORE, 0x80106, dict(r=1, w=1, x=0, u=1, a=1, d=1)),
+    ]
+    for vpn0, _priv, _acc, ppn, flags in l0_phase1_specs:
+        mem[l0_0_pa + (vpn0 << 3)] = make_pte(ppn, v=0, **flags)
+
+    # Phase 4 malformed / PBMT-invalid / Svade A=0 L0 entries
+    mem[l0_0_pa + (10 << 3)] = make_pte(0x80110, v=1, r=0, w=1, a=1, d=1)  # reserved W=1,R=0
+    mem[l0_0_pa + (11 << 3)] = make_pte(0x80111, v=1, r=1, w=1, a=1, d=1, reserved_hi=0x200)  # pte[63]=1
+    mem[l0_0_pa + (12 << 3)] = make_pte(0x80112, v=1, r=1, w=1, a=1, d=1, pbmt=PBMT_RESERVED)
+    mem[l0_0_pa + (13 << 3)] = make_pte(0x80113, v=1, r=1, w=1, a=1, d=1, pbmt=PBMT_IO)  # invalid when PBMTE=0
+    mem[l0_0_pa + (14 << 3)] = make_pte(0x80114, v=1, r=1, w=1, x=1, a=0, d=0)  # Svade A=0
+
+    # Phase 5 architectural boundary entries (valid leaves cached on Load)
+    mem[l0_0_pa + (20 << 3)] = make_pte(0x80120, v=1, r=1, w=1, a=1, d=0)  # V=1, A=1, D=0
+    mem[l0_0_pa + (21 << 3)] = make_pte(0x80121, v=1, r=1, w=0, a=1, d=0)  # V=1, RO (W=0)
+
+    bfm = PtwResponderBfm(dut, mem=mem, latency_fn=lambda _a: 1)
+    bfm.start()
+    client = MmuClient(dut)
+    try:
+        # ------------------------------------------------------------------
+        # Phase 1: L0 V=0 -> V=1 (4 KiB leaf), Fetch/Load/Store in S & U, ZERO SFENCE.VMA
+        # ------------------------------------------------------------------
+        for vpn0, priv, acc, ppn, flags in l0_phase1_specs:
+            va = make_sv39_va(0, 0, vpn0, 0x108)
+            client.set_csr(satp=satp, priv=priv, pbmte=True)
+            bfm.clear_counters()
+            got_fault = await client.translate(va, acc)
+            assert got_fault[1] == FAULT_PAGE, f"L0 V=0 must PageFault (vpn0={vpn0}, priv={priv}, acc={acc})"
+            assert bfm.read_count == 3
+
+            # Mark valid with ZERO SFENCE.VMA -> must re-walk immediately and succeed!
+            bfm.mem[l0_0_pa + (vpn0 << 3)] = make_pte(ppn, v=1, **flags)
+            bfm.clear_counters()
+            got_ok = await client.translate(va, acc)
+            assert got_ok == ((ppn << 12) | 0x108, FAULT_NONE, False), (
+                f"Svvptc L0 V=0->V=1 failed without SFENCE.VMA: {got_ok}"
+            )
+            assert bfm.read_count == 3
+
+            # Now cached in TLB: second translation at different offset issues 0 PTW reads.
+            bfm.clear_counters()
+            got_hit = await client.translate(make_sv39_va(0, 0, vpn0, 0x240), acc)
+            assert got_hit == ((ppn << 12) | 0x240, FAULT_NONE, False)
+            assert bfm.read_count == 0
+
+        # ------------------------------------------------------------------
+        # Phase 2: L1 V=0 -> V=1 (non-leaf pointer AND 2 MiB megapage), S & U, ZERO SFENCE.VMA
+        # ------------------------------------------------------------------
+        # 2a. L1 non-leaf V=0 -> V=1 (proves zero page-walk / non-leaf cache)
+        va_l1ptr_s = make_sv39_va(0, 1, 0, 0x040)
+        va_l1ptr_u = make_sv39_va(0, 1, 1, 0x080)
+        for priv, va in ((PRIV_S, va_l1ptr_s), (PRIV_U, va_l1ptr_u)):
+            client.set_csr(satp=satp, priv=priv, pbmte=True)
+            for acc in (ACCESS_FETCH, ACCESS_LOAD, ACCESS_STORE):
+                bfm.clear_counters()
+                assert (await client.translate(va, acc))[1] == FAULT_PAGE
+                assert bfm.read_count == 2, "L1 V=0 walk must stop after L2 + L1"
+
+        bfm.mem[l1_0_pa + (1 << 3)] = make_pte(l0_1_pa >> 12, v=1)
+        for priv, va, exp_pa in (
+            (PRIV_S, va_l1ptr_s, 0x8031_0040),
+            (PRIV_U, va_l1ptr_u, 0x8031_1080),
+        ):
+            client.set_csr(satp=satp, priv=priv, pbmte=True)
+            bfm.clear_counters()
+            assert (await client.translate(va, ACCESS_FETCH)) == (exp_pa, FAULT_NONE, False)
+            assert bfm.read_count == 3, "First access after L1 non-leaf V=0->V=1 must walk L2->L1->L0"
+            bfm.clear_counters()
+            assert (await client.translate(va, ACCESS_LOAD)) == (exp_pa, FAULT_NONE, False)
+            assert (await client.translate(va, ACCESS_STORE)) == (exp_pa, FAULT_NONE, False)
+            assert bfm.read_count == 0
+
+        # 2b. L1 2 MiB megapage V=0 -> V=1 in S & U modes
+        va_2m_s = make_sv39_va(0, 4, 0x15, 0x320)
+        va_2m_u = make_sv39_va(0, 5, 0x2A, 0x640)
+        for priv, va in ((PRIV_S, va_2m_s), (PRIV_U, va_2m_u)):
+            client.set_csr(satp=satp, priv=priv, pbmte=True)
+            for acc in (ACCESS_FETCH, ACCESS_LOAD, ACCESS_STORE):
+                bfm.clear_counters()
+                assert (await client.translate(va, acc))[1] == FAULT_PAGE
+                assert bfm.read_count == 2
+
+        bfm.mem[l1_0_pa + (4 << 3)] = make_pte(0x80400, v=1, r=1, w=1, x=1, a=1, d=1)
+        bfm.mem[l1_0_pa + (5 << 3)] = make_pte(0x80600, v=1, r=1, w=1, x=1, u=1, a=1, d=1)
+        for priv, va, exp_pa in (
+            (PRIV_S, va_2m_s, 0x8041_5320),
+            (PRIV_U, va_2m_u, 0x8062_A640),
+        ):
+            client.set_csr(satp=satp, priv=priv, pbmte=True)
+            bfm.clear_counters()
+            assert (await client.translate(va, ACCESS_LOAD)) == (exp_pa, FAULT_NONE, False)
+            assert bfm.read_count == 2
+            bfm.clear_counters()
+            assert (await client.translate(va, ACCESS_FETCH)) == (exp_pa, FAULT_NONE, False)
+            assert (await client.translate(va, ACCESS_STORE)) == (exp_pa, FAULT_NONE, False)
+            assert bfm.read_count == 0
+
+        # ------------------------------------------------------------------
+        # Phase 3: L2 V=0 -> V=1 (non-leaf pointer AND 1 GiB gigapage), S & U, ZERO SFENCE.VMA
+        # ------------------------------------------------------------------
+        # 3a. L2 non-leaf V=0 -> V=1
+        va_l2ptr_s = make_sv39_va(1, 0, 0, 0x050)
+        va_l2ptr_u = make_sv39_va(1, 0, 1, 0x090)
+        for priv, va in ((PRIV_S, va_l2ptr_s), (PRIV_U, va_l2ptr_u)):
+            client.set_csr(satp=satp, priv=priv, pbmte=True)
+            for acc in (ACCESS_FETCH, ACCESS_LOAD, ACCESS_STORE):
+                bfm.clear_counters()
+                assert (await client.translate(va, acc))[1] == FAULT_PAGE
+                assert bfm.read_count == 1, "L2 V=0 walk must stop after L2"
+
+        bfm.mem[l2_pa + (1 << 3)] = make_pte(l1_1_pa >> 12, v=1)
+        for priv, va, exp_pa in (
+            (PRIV_S, va_l2ptr_s, 0x8032_0050),
+            (PRIV_U, va_l2ptr_u, 0x8032_1090),
+        ):
+            client.set_csr(satp=satp, priv=priv, pbmte=True)
+            bfm.clear_counters()
+            assert (await client.translate(va, ACCESS_STORE)) == (exp_pa, FAULT_NONE, False)
+            assert bfm.read_count == 3
+            bfm.clear_counters()
+            assert (await client.translate(va, ACCESS_FETCH)) == (exp_pa, FAULT_NONE, False)
+            assert (await client.translate(va, ACCESS_LOAD)) == (exp_pa, FAULT_NONE, False)
+            assert bfm.read_count == 0
+
+        # 3b. L2 1 GiB gigapage V=0 -> V=1 in S & U modes
+        va_1g_s = make_sv39_va(2, 0x03, 0x07, 0x120)
+        va_1g_u = make_sv39_va(3, 0x05, 0x09, 0x240)
+        for priv, va in ((PRIV_S, va_1g_s), (PRIV_U, va_1g_u)):
+            client.set_csr(satp=satp, priv=priv, pbmte=True)
+            for acc in (ACCESS_FETCH, ACCESS_LOAD, ACCESS_STORE):
+                bfm.clear_counters()
+                assert (await client.translate(va, acc))[1] == FAULT_PAGE
+                assert bfm.read_count == 1
+
+        bfm.mem[l2_pa + (2 << 3)] = make_pte(0x80000, v=1, r=1, w=1, x=1, a=1, d=1)
+        bfm.mem[l2_pa + (3 << 3)] = make_pte(0x80000, v=1, r=1, w=1, x=1, u=1, a=1, d=1)
+        for priv, va, exp_pa in (
+            (PRIV_S, va_1g_s, 0x8060_7120),
+            (PRIV_U, va_1g_u, 0x80A0_9240),
+        ):
+            client.set_csr(satp=satp, priv=priv, pbmte=True)
+            bfm.clear_counters()
+            assert (await client.translate(va, ACCESS_FETCH)) == (exp_pa, FAULT_NONE, False)
+            assert bfm.read_count == 1
+            bfm.clear_counters()
+            assert (await client.translate(va, ACCESS_LOAD)) == (exp_pa, FAULT_NONE, False)
+            assert (await client.translate(va, ACCESS_STORE)) == (exp_pa, FAULT_NONE, False)
+            assert bfm.read_count == 0
+
+        # ------------------------------------------------------------------
+        # Phase 4: Malformed / PBMT-invalid / Svade A=0 -> valid WITHOUT SFENCE.VMA
+        # ------------------------------------------------------------------
+        client.set_csr(satp=satp, priv=PRIV_S, pbmte=True)
+
+        # 4a. Reserved W=1, R=0 -> valid
+        va_rw_bad = make_sv39_va(0, 0, 10, 0x010)
+        assert (await client.translate(va_rw_bad, ACCESS_LOAD))[1] == FAULT_PAGE
+        bfm.mem[l0_0_pa + (10 << 3)] = make_pte(0x80110, v=1, r=1, w=1, a=1, d=1)
+        assert (await client.translate(va_rw_bad, ACCESS_STORE)) == (0x8011_0010, FAULT_NONE, False)
+
+        # 4b. Reserved pte[63]=1 -> valid
+        va_hi_bad = make_sv39_va(0, 0, 11, 0x020)
+        assert (await client.translate(va_hi_bad, ACCESS_LOAD))[1] == FAULT_PAGE
+        bfm.mem[l0_0_pa + (11 << 3)] = make_pte(0x80111, v=1, r=1, w=1, a=1, d=1)
+        assert (await client.translate(va_hi_bad, ACCESS_LOAD)) == (0x8011_1020, FAULT_NONE, False)
+
+        # 4c. PBMT=RESERVED(11) with PBMTE=1 -> valid PBMT=NC
+        va_pbmt_rsvd = make_sv39_va(0, 0, 12, 0x030)
+        assert (await client.translate_pbmt(va_pbmt_rsvd, ACCESS_LOAD))[1] == FAULT_PAGE
+        bfm.mem[l0_0_pa + (12 << 3)] = make_pte(0x80112, v=1, r=1, w=1, a=1, d=1, pbmt=PBMT_NC)
+        assert (await client.translate_pbmt(va_pbmt_rsvd, ACCESS_LOAD)) == (
+            0x8011_2030, FAULT_NONE, False, PBMT_NC
+        )
+
+        # 4d. PBMT=IO with PBMTE=0 -> valid PBMT=PMA
+        client.set_csr(satp=satp, priv=PRIV_S, pbmte=False)
+        va_pbmt_dis = make_sv39_va(0, 0, 13, 0x040)
+        assert (await client.translate_pbmt(va_pbmt_dis, ACCESS_LOAD))[1] == FAULT_PAGE
+        bfm.mem[l0_0_pa + (13 << 3)] = make_pte(0x80113, v=1, r=1, w=1, a=1, d=1, pbmt=PBMT_PMA)
+        assert (await client.translate_pbmt(va_pbmt_dis, ACCESS_LOAD)) == (
+            0x8011_3040, FAULT_NONE, False, PBMT_PMA
+        )
+        client.set_csr(satp=satp, priv=PRIV_S, pbmte=True)
+
+        # 4e. Misaligned 2 MiB superpage -> aligned 2 MiB superpage
+        va_2m_mis = make_sv39_va(0, 6, 0x02, 0x050)
+        assert (await client.translate(va_2m_mis, ACCESS_LOAD))[1] == FAULT_PAGE
+        bfm.mem[l1_0_pa + (6 << 3)] = make_pte(0x80800, v=1, r=1, w=1, a=1, d=1)
+        assert (await client.translate(va_2m_mis, ACCESS_LOAD)) == (0x8080_2050, FAULT_NONE, False)
+
+        # 4f. Malformed non-leaf (A=1) -> clean non-leaf
+        va_nl_bad = make_sv39_va(0, 2, 0, 0x060)
+        assert (await client.translate(va_nl_bad, ACCESS_LOAD))[1] == FAULT_PAGE
+        bfm.mem[l1_0_pa + (2 << 3)] = make_pte(l0_bad_nonleaf_pa >> 12, v=1)
+        assert (await client.translate(va_nl_bad, ACCESS_LOAD)) == (0x8033_0060, FAULT_NONE, False)
+
+        # 4g. Svade A=0 leaf -> A=1, D=1 without SFENCE.VMA (never installed while A=0)
+        va_a0 = make_sv39_va(0, 0, 14, 0x070)
+        for acc in (ACCESS_FETCH, ACCESS_LOAD, ACCESS_STORE):
+            assert (await client.translate(va_a0, acc))[1] == FAULT_PAGE
+        bfm.mem[l0_0_pa + (14 << 3)] = make_pte(0x80114, v=1, r=1, w=1, x=1, a=1, d=1)
+        bfm.clear_counters()
+        assert (await client.translate(va_a0, ACCESS_STORE)) == (0x8011_4070, FAULT_NONE, False)
+        assert bfm.read_count == 3
+        assert (await client.translate(va_a0, ACCESS_FETCH)) == (0x8011_4070, FAULT_NONE, False)
+        assert (await client.translate(va_a0, ACCESS_LOAD)) == (0x8011_4070, FAULT_NONE, False)
+
+        # ------------------------------------------------------------------
+        # Phase 5: Negative architectural boundary — cached valid leaf STILL needs SFENCE.VMA
+        # ------------------------------------------------------------------
+        # 5a. Cached V=1, A=1, D=0 leaf upgraded to D=1 without SFENCE.VMA:
+        #     Load installs entry with d=0; Store hits TLB (0 PTW reads) and MUST still PageFault!
+        va_d0 = make_sv39_va(0, 0, 20, 0x080)
+        bfm.clear_counters()
+        assert (await client.translate(va_d0, ACCESS_LOAD)) == (0x8012_0080, FAULT_NONE, False)
+        assert bfm.read_count == 3
+
+        bfm.mem[l0_0_pa + (20 << 3)] = make_pte(0x80120, v=1, r=1, w=1, a=1, d=1)
+        bfm.clear_counters()
+        assert (await client.translate(va_d0, ACCESS_STORE))[1] == FAULT_PAGE, (
+            "Cached V=1,A=1,D=0 leaf upgraded to D=1 without SFENCE.VMA must still fault on Store"
+        )
+        assert bfm.read_count == 0, "Cached D=0 entry must hit TLB without walking memory"
+
+        await client.sfence(vaddr_valid=True, flush_global=False, vaddr=va_d0)
+        bfm.clear_counters()
+        assert (await client.translate(va_d0, ACCESS_STORE)) == (0x8012_0080, FAULT_NONE, False)
+        assert bfm.read_count == 3
+
+        # 5b. Cached V=1, RO (W=0) leaf upgraded to RW (W=1, D=1) without SFENCE.VMA:
+        #     Store hits TLB (0 PTW reads) and MUST still PageFault until SFENCE.VMA!
+        va_ro = make_sv39_va(0, 0, 21, 0x090)
+        bfm.clear_counters()
+        assert (await client.translate(va_ro, ACCESS_LOAD)) == (0x8012_1090, FAULT_NONE, False)
+        assert bfm.read_count == 3
+
+        bfm.mem[l0_0_pa + (21 << 3)] = make_pte(0x80121, v=1, r=1, w=1, a=1, d=1)
+        bfm.clear_counters()
+        assert (await client.translate(va_ro, ACCESS_STORE))[1] == FAULT_PAGE, (
+            "Cached RO leaf upgraded to RW without SFENCE.VMA must still fault on Store"
+        )
+        assert bfm.read_count == 0
+
+        await client.sfence(vaddr_valid=True, flush_global=False, vaddr=va_ro)
+        bfm.clear_counters()
+        assert (await client.translate(va_ro, ACCESS_STORE)) == (0x8012_1090, FAULT_NONE, False)
+        assert bfm.read_count == 3
     finally:
         bfm.stop()

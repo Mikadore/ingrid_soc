@@ -16,6 +16,9 @@ Verifies `ingrid_spade_mmu` wired inside `ingrid_spade_core`:
      (M-mode data accesses translated via `MPP` while M-mode fetch stays Bare).
   6. Shared PMP enforcement on both PTW PTE reads (no bus read to denied PTE) and
      final translated PAs (`scause = 1/5/7`, `stval = VA`, no bus access to denied PA).
+  7. `Zicbom` `cbo.inval` on read-only and clean pages.
+  8. `Svvptc` v1.0 demand-paging (`V=0 -> V=1` across L2/L1/L0 in DDR3 with zero
+     `SFENCE.VMA` in the S-mode page-fault handler for Fetch/Load/Store in S & U modes).
 """
 
 from __future__ import annotations
@@ -1032,3 +1035,199 @@ async def sv39_cbo_inval_read_only_and_clean_page(dut):
     assert slog["scause"] == CAUSE_STORE_PAGE_FAULT, f"expected Store Page Fault (15), got {slog}"
     assert slog["stval"] == va_x_only
     assert res_fault.reg(1) == 0
+
+
+@cocotb.test()
+async def sv39_svvptc_v0_to_v1_no_sfence_in_smode_and_umode(dut):
+    """Svvptc v1.0 whole-core: S-mode handler populates L2/L1/L0 V=0->V=1 in DDR3 and srets with ZERO sfence.vma."""
+    # Place the Sv39 page tables and target frames in DDR3 physical space (0x8010_0000+),
+    # identity-mapping the page-table pages so S-mode's page-fault handler writes PTEs
+    # directly into DDR3 and immediately executes `sret` with zero `sfence.vma`.
+    ddr_l2_pa = 0x8010_0000
+    ddr_l1_s_pa = 0x8010_1000     # vpn2 = 2 (S-mode demand-paged region, initially V=0 at L2)
+    ddr_l0_s_ld_pa = 0x8010_2000  # vpn2 = 2, vpn1 = 0 (initially V=0 at L1 & L0)
+    ddr_l0_s_fe_pa = 0x8010_3000  # vpn2 = 2, vpn1 = 1 (initially V=0 at L1 & L0)
+    ddr_l1_u_pa = 0x8010_4000     # vpn2 = 3 (U-mode demand-paged region, initially V=0 at L2)
+    ddr_l0_u_pa = 0x8010_5000     # vpn2 = 3, vpn1 = 0 (initially V=0 at L1 & L0)
+
+    s_ld_frame_pa = 0x8021_0000
+    s_st_frame_pa = 0x8022_0000
+    s_fe_frame_pa = 0x8023_0000
+    u_fe_frame_pa = 0x8024_0000
+    u_ld_frame_pa = 0x8025_0000
+    u_st_mega_pa = 0x8040_0000    # 2 MiB-aligned DDR3 megapage for U-mode Store
+
+    # Target VAs across separate L2/L1/L0 entries:
+    va_s_ld = 0x0000_0000_8000_0000  # vpn2=2, vpn1=0, vpn0=0 (cascades L2 -> L1 -> L0 V=0->V=1)
+    va_s_st = 0x0000_0000_8000_1000  # vpn2=2, vpn1=0, vpn0=1 (L0 V=0->V=1)
+    va_s_fe = 0x0000_0000_8020_0000  # vpn2=2, vpn1=1, vpn0=0 (cascades L1 -> L0 V=0->V=1)
+    va_u_fe = 0x0000_0000_C000_0000  # vpn2=3, vpn1=0, vpn0=0 (cascades L2 -> L1 -> L0 V=0->V=1)
+    va_u_ld = 0x0000_0000_C000_1000  # vpn2=3, vpn1=0, vpn0=1 (L0 V=0->V=1)
+    va_u_st = 0x0000_0000_C020_0040  # vpn2=3, vpn1=1, vpn0=0, off=0x40 (L1 2 MiB leaf V=0->V=1)
+
+    # Note: va_s_ld..va_u_st use vpn2 in {2, 3}. Keep DDR3 PT pages at identity VA
+    # 0xFFFF_FFFF_8010_0000.. (vpn2 = 510) so they never collide with vpn2 = 2!
+    pt_alias_base = 0xFFFF_FFFF_8010_0000
+    tree = Sv39Tree(root_pa=ddr_l2_pa, next_pt_pa=0x8011_0000)
+    tree.map_4k(0x0000, 0x0000, PTE_RW)          # mailbox @ 0x7F0
+    tree.map_4k(S_HANDLER, S_HANDLER, PTE_RWX)   # S handler + S_LOG + PF_TABLE
+    tree.map_4k(S_CODE_PA, S_CODE_PA, PTE_RX)    # S-mode test runner
+    for idx, pt_pa in enumerate(
+        (ddr_l2_pa, ddr_l1_s_pa, ddr_l0_s_ld_pa, ddr_l0_s_fe_pa, ddr_l1_u_pa, ddr_l0_u_pa)
+    ):
+        tree.map_4k(pt_alias_base + idx * 0x1000, pt_pa, PTE_RW)
+
+    def pt_va(pt_pa: int, entry_idx: int) -> int:
+        page_idx = (pt_pa - ddr_l2_pa) >> 12
+        return pt_alias_base + (page_idx << 12) + 8 * entry_idx
+
+    # Ordered fault-resolution table (11 faults total):
+    # (expected_scause, expected_stval, expected_spp, pte_va_to_write, new_pte_value)
+    pf_table = [
+        # 0..2: S-mode Load at va_s_ld cascades L2 -> L1 -> L0 V=0->V=1
+        (CAUSE_LOAD_PAGE_FAULT,  va_s_ld, True,  pt_va(ddr_l2_pa, 2),      make_pte(ddr_l1_s_pa, PTE_V)),
+        (CAUSE_LOAD_PAGE_FAULT,  va_s_ld, True,  pt_va(ddr_l1_s_pa, 0),    make_pte(ddr_l0_s_ld_pa, PTE_V)),
+        (CAUSE_LOAD_PAGE_FAULT,  va_s_ld, True,  pt_va(ddr_l0_s_ld_pa, 0), make_pte(s_ld_frame_pa, PTE_RO)),
+        # 3: S-mode Store at va_s_st populates L0 V=0->V=1
+        (CAUSE_STORE_PAGE_FAULT, va_s_st, True,  pt_va(ddr_l0_s_ld_pa, 1), make_pte(s_st_frame_pa, PTE_RW)),
+        # 4..5: S-mode Fetch at va_s_fe cascades L1 -> L0 V=0->V=1
+        (CAUSE_INSN_PAGE_FAULT,  va_s_fe, True,  pt_va(ddr_l1_s_pa, 1),    make_pte(ddr_l0_s_fe_pa, PTE_V)),
+        (CAUSE_INSN_PAGE_FAULT,  va_s_fe, True,  pt_va(ddr_l0_s_fe_pa, 0), make_pte(s_fe_frame_pa, PTE_RX)),
+        # 6..8: U-mode Fetch at va_u_fe cascades L2 -> L1 -> L0 V=0->V=1 (SPP=0)
+        (CAUSE_INSN_PAGE_FAULT,  va_u_fe, False, pt_va(ddr_l2_pa, 3),      make_pte(ddr_l1_u_pa, PTE_V)),
+        (CAUSE_INSN_PAGE_FAULT,  va_u_fe, False, pt_va(ddr_l1_u_pa, 0),    make_pte(ddr_l0_u_pa, PTE_V)),
+        (CAUSE_INSN_PAGE_FAULT,  va_u_fe, False, pt_va(ddr_l0_u_pa, 0),    make_pte(u_fe_frame_pa, PTE_RX | PTE_U)),
+        # 9: U-mode Load at va_u_ld populates L0 V=0->V=1 (SPP=0)
+        (CAUSE_LOAD_PAGE_FAULT,  va_u_ld, False, pt_va(ddr_l0_u_pa, 1),    make_pte(u_ld_frame_pa, PTE_RO | PTE_U)),
+        # 10: U-mode Store at va_u_st populates L1 2 MiB megapage V=0->V=1 (SPP=0)
+        (CAUSE_STORE_PAGE_FAULT, va_u_st, False, pt_va(ddr_l1_u_pa, 1),    make_pte(u_st_mega_pa, PTE_RW | PTE_U)),
+    ]
+
+    pf_table_pa = 0x1C00
+    seed: dict[int, int] = {}
+    tree.seed_into(seed)
+    seed_word(seed, s_ld_frame_pa, 0x1122_3344_5566_7788)
+    seed_word(seed, u_ld_frame_pa, 0xCAFE_0123_4567_89AB)
+    for idx, (_cause, _tval, _spp, pte_addr, pte_val) in enumerate(pf_table):
+        seed_word(seed, pf_table_pa + idx * 16 + 0x00, pte_addr)
+        seed_word(seed, pf_table_pa + idx * 16 + 0x08, pte_val)
+
+    # S-mode demand-paging fault handler: logs trap record, writes next DDR3 PTE
+    # from pf_table, and executes `sret` directly with ZERO `sfence.vma` and
+    # unchanged `sepc` (re-executing the exact faulting Fetch/Load/Store).
+    # Clobbers only x27..x31.
+    add_r = lambda rd, rs1, rs2: (0 << 25) | (rs2 << 20) | (rs1 << 15) | (0 << 12) | (rd << 7) | 0x33
+    s_pf_handler = (
+        li_words(30, S_LOG)
+        + [
+            # x28 = idx; *(S_LOG + 0x28) = idx + 1
+            i_type(0x28, 30, 3, 28, LOAD),
+            addi(1, 28, 27),
+            s_type(0x28, 27, 30, 3),
+            # Log record at S_LOG + 0x40 + (idx << 5)
+            i_type(5, 28, 1, 27, 0x13),   # slli x27, x28, 5
+            addi(0x40, 30, 31),
+            add_r(31, 31, 27),
+            csrrs(29, CSR_SCAUSE, 0),
+            s_type(0x00, 29, 31, 3),
+            csrrs(29, CSR_SEPC, 0),
+            s_type(0x08, 29, 31, 3),
+            csrrs(29, CSR_STVAL, 0),
+            s_type(0x10, 29, 31, 3),
+            csrrs(29, CSR_SSTATUS, 0),
+            s_type(0x18, 29, 31, 3),
+            # Look up pf_table_pa + (idx << 4): [pte_va, new_pte]
+            i_type(4, 28, 1, 27, 0x13),   # slli x27, x28, 4
+        ]
+        + li_words(31, pf_table_pa)
+        + [
+            add_r(31, 31, 27),
+            i_type(0x00, 31, 3, 29, LOAD),  # x29 = pte_va
+            i_type(0x08, 31, 3, 28, LOAD),  # x28 = new_pte
+            s_type(0x00, 28, 29, 3),        # *pte_va = new_pte (DDR3 V=0 -> V=1, ZERO sfence.vma!)
+            sret(),
+        ]
+    )
+
+    # S-mode test body (uses x1..x20 only, ZERO sfence.vma):
+    s_prog = (
+        # 1. S-mode Load from initially unmapped va_s_ld (cascades L2 -> L1 -> L0)
+        li_words(10, va_s_ld)
+        + [i_type(0, 10, 3, 1, LOAD)]
+        # 2. S-mode Store to initially unmapped va_s_st (L0 V=0 -> V=1)
+        + li_words(11, va_s_st)
+        + [addi(0x55, 0, 2), s_type(0, 2, 11, 3)]
+        # 3. S-mode Fetch from initially unmapped va_s_fe (cascades L1 -> L0)
+        + li_words(12, va_s_fe)
+        + [jalr(0, 12, 18)]
+        # 4. Drop to U-mode at initially unmapped va_u_fe (SPP=0, cascades L2 -> L1 -> L0)
+        + csr_write(CSR_SEPC, va_u_fe, 20)
+        + [csrrw(0, CSR_SSTATUS, 0), sret()]
+    )
+
+    # S-mode dynamically paged code at s_fe_frame_pa (mapped at va_s_fe):
+    s_fe_code = [
+        addi(0x33, 0, 3),
+        jalr(0, 18, 0),
+    ]
+
+    # U-mode dynamically paged code at u_fe_frame_pa (mapped at va_u_fe, ZERO sfence.vma):
+    u_prog = (
+        li_words(13, va_u_ld)
+        + [i_type(0, 13, 3, 4, LOAD)]        # U-mode Load (L0 V=0 -> V=1)
+        + li_words(14, va_u_st)
+        + [addi(0x77, 0, 5), s_type(0, 5, 14, 3)]  # U-mode Store (L1 2 MiB V=0 -> V=1)
+        + [i_type(0, 0, 0, 0, 0x73)]         # U-mode ECALL -> M_HANDLER completes run!
+    )
+
+    # Sanity-check: ZERO sfence.vma instructions anywhere in S-mode handler/code or U-mode code!
+    for seg_name, seg_words in (
+        ("s_pf_handler", s_pf_handler),
+        ("s_prog", s_prog),
+        ("s_fe_code", s_fe_code),
+        ("u_prog", u_prog),
+    ):
+        for w in seg_words:
+            is_sfence = (w & 0x7F) == 0x73 and ((w >> 12) & 0x7) == 0 and ((w >> 25) & 0x7F) == 0b0001001
+            assert not is_sfence, f"Svvptc test must not emit sfence.vma in {seg_name}"
+
+    m_prog = (
+        mtvec_setup_words(M_HANDLER)
+        + pmp_allow_all()
+        + csr_write(CSR_MEDELEG, 0xB2FF)  # delegate page faults 12/13/15 to S; keep U-ECALL (8) in M
+        + csr_write(CSR_STVEC, S_HANDLER)
+        + csr_write(CSR_SATP, make_satp(ddr_l2_pa))
+        + [sfence_vma(0, 0)]
+        + enter_smode(S_CODE_PA)
+    )
+
+    res = await run_core(
+        dut,
+        m_prog,
+        extra_words=place_segments({
+            M_HANDLER: trap_log_handler_words(),
+            S_HANDLER: s_pf_handler,
+            S_CODE_PA: s_prog,
+            s_fe_frame_pa: s_fe_code,
+            u_fe_frame_pa: u_prog,
+        }),
+        seed_memory=seed,
+    )
+    res.assert_completed()
+
+    mlog = read_trap_log(res, M_LOG)
+    assert mlog["mcause"] == 8, f"Expected final U-mode ECALL (cause 8) in M_HANDLER, got {mlog}"
+    assert res.memory.word(S_LOG + 0x28, 8) == len(pf_table), (
+        f"Expected {len(pf_table)} demand-paging faults, saw {res.memory.word(S_LOG + 0x28, 8)}"
+    )
+    for idx, (exp_cause, exp_tval, exp_spp, _pte_addr, _pte_val) in enumerate(pf_table):
+        e = read_s_skip_entry(res, idx)
+        assert e["scause"] == exp_cause, f"fault {idx}: expected cause {exp_cause}, got {e}"
+        assert e["stval"] == exp_tval, f"fault {idx}: expected stval {exp_tval:#x}, got {e}"
+        assert bool(e["sstatus"] & MSTATUS_SPP_BIT) == exp_spp, f"fault {idx}: SPP mismatch {e}"
+
+    assert res.reg(1) == 0x1122_3344_5566_7788, "S-mode Load after L2/L1/L0 V=0->V=1 failed"
+    assert res.memory.word(s_st_frame_pa, 8) == 0x55, "S-mode Store after L0 V=0->V=1 failed"
+    assert res.reg(3) == 0x33, "S-mode Fetch after L1/L0 V=0->V=1 failed"
+    assert res.reg(4) == 0xCAFE_0123_4567_89AB, "U-mode Load after L0 V=0->V=1 failed"
+    assert res.memory.word(u_st_mega_pa + 0x40, 8) == 0x77, "U-mode Store after L1 2 MiB V=0->V=1 failed"

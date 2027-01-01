@@ -537,6 +537,39 @@ records**. For current behavior, always consult the living docs under
   `0/60` custom-suite checksum mismatches and `0` L1 cache errors
   ([40-80mhz-fmax-pll-and-live-board-bench](experiments/40-80mhz-fmax-pll-and-live-board-bench.md)).
 
+### Phase 21 — RISC-V `Svvptc` v1.0 Advertisement & Cocotb Verification (2027-01-01)
+- **Zero-RTL-edit compliance audit (`src/mmu.spade`, `src/main.spade`):**
+  Audited `ingrid_spade_mmu` and `ingrid_spade_core` against ratified RISC-V
+  `Svvptc` v1.0: `src/mmu.spade` installs only non-faulting leaves (`tlb_install = is_ptw_decode && ptw_decode_ok`), contains no non-leaf page-walk cache
+  (every TLB miss walks L2 → L1 → L0 fresh from `satp.PPN`), and inherits
+  immediate store-to-PTW visibility from the sequential in-order core over the
+  unified write-through L1/Avalon bus. Confirmed the architectural boundary:
+  cached valid leaves (`V=1, A=1, D=0 -> D=1` or permission upgrades) still
+  hit the TLB and require `SFENCE.VMA`.
+- **Canonical ISA & DTB advertisement (`pybuild/config/platform_map.py`,
+  `sw/tools/check_rv64i.py`, `tests/test_opensbi_dtb.py`,
+  `tests/test_linux_rv64.py`):**
+  Appended `"svvptc"` to `PlatformMapConfig.cpu_isa_extensions` and `_svvptc`
+  to `cpu_isa_string` (propagating automatically to `ingrid.dts` and
+  `ingrid-linux.dts`), updated ELF mapping-symbol regexes in `check_rv64i.py`,
+  and updated host DTB/ISA assertions.
+- **Standalone & whole-core cocotb verification (`sim/test/test_spade_mmu.py`,
+  `sim/test/test_ingrid_spade_sv39.py`):**
+  Added `test_svvptc_invalid_to_valid_without_sfence` (zero-`SFENCE.VMA`
+  L2/L1/L0 `V=0 -> V=1` for 4 KiB / 2 MiB / 1 GiB + non-leaf pointers in S & U
+  modes across Fetch/Load/Store, malformed/PBMT-invalid/Svade `A=0` → valid
+  recovery, plus negative boundary checks proving cached `V=1, D=0 -> D=1` and
+  RO → RW upgrades still require `SFENCE.VMA`) and whole-core
+  `sv39_svvptc_v0_to_v1_no_sfence_in_smode_and_umode` (S-mode demand-paging
+  fault handler populating L2/L1/L0 `V=0 -> V=1` in DDR3 and returning via
+  `sret` with zero `sfence.vma` for Fetch/Load/Store in S & U modes).
+  Verified via `uv run pytest` (`531` passed, `16` skipped), Verilator cocotb
+  (`test_spade_mmu` `14/14`, `test_ingrid_spade_sv39` `8/8`,
+  `test_ingrid_spade_sstc` `6/6`, `test_spade_csr` `17/17`), and 0-warning
+  Sphinx docs build (`uv run --group docs ingrid build docs`). *(Host and
+  Verilator simulation verification; zero RTL changes; live DE10-Nano silicon
+  re-bring-up remains an explicit operator step.)*
+
 ---
 
 ## Legacy Document ID Lookup (`docs/01`–`docs/29`)

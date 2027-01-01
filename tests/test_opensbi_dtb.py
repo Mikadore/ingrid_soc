@@ -45,16 +45,20 @@ class TestIngridDtsAndDtb:
         assert (
             'riscv,isa = "rv64imac_zicbom_zicbop_zicboz_zicntr_zicond_zicsr_'
             'zifencei_zihintntl_zihintpause_zihpm_zimop_zcb_zcmop_zba_zbb_zbs_'
-            'sstc_svpbmt";'
+            'sstc_svpbmt_svvptc";'
         ) in dts
         assert 'riscv,isa-base = "rv64i";' in dts
         assert (
             'riscv,isa-extensions = "i", "m", "a", "c", "zicbom", "zicbop", '
             '"zicboz", "zicntr", "zicond", "zicsr", "zifencei", "zihintntl", '
             '"zihintpause", "zihpm", "zimop", "zcb", "zcmop", "zba", "zbb", '
-            '"zbs", "sstc", "svpbmt";'
+            '"zbs", "sstc", "svpbmt", "svvptc";'
         ) in dts
-        assert pm.cpu_isa_extensions.index("sstc") < pm.cpu_isa_extensions.index("svpbmt")
+        assert (
+            pm.cpu_isa_extensions.index("sstc")
+            < pm.cpu_isa_extensions.index("svpbmt")
+            < pm.cpu_isa_extensions.index("svvptc")
+        )
         assert "riscv,cbom-block-size = <32>;" in dts
         assert "riscv,cboz-block-size = <32>;" in dts
         assert 'mmu-type = "riscv,sv39";' in dts
