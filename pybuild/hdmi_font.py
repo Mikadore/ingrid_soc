@@ -329,3 +329,21 @@ def render_font_sv_init(words: Sequence[int] | None = None) -> list[str]:
     lines.append("    };")
     lines.append("`endif")
     return lines
+
+
+def render_font_c_macro(words: Sequence[int] | None = None) -> list[str]:
+    """Render a guarded C/C++ brace-initializer macro for ``ingrid_platform.h``."""
+    data = default_font_words_u64() if words is None else tuple(words)
+    if len(data) != FONT_WORDS_U64:
+        raise ValueError(f"expected {FONT_WORDS_U64} 64-bit words, got {len(data)}")
+    lines = [
+        "#ifdef INGRID_DEFINE_HDMI_DEFAULT_FONT",
+        "#define INGRID_HDMI_DEFAULT_FONT_WORDS \\",
+    ]
+    for idx in range(0, FONT_WORDS_U64, 4):
+        chunk = ", ".join(f"0x{data[idx + j]:016X}ULL" for j in range(4))
+        is_last = idx + 4 >= FONT_WORDS_U64
+        suffix = "" if is_last else ", \\"
+        lines.append(f"    {chunk}{suffix}")
+    lines.append("#endif")
+    return lines

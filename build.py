@@ -63,6 +63,7 @@ from pybuild.config.platform_map import (
 )
 from pybuild.config.project import (
     HpsSimConfig,
+    HpsSimCosimConfig,
     HpsToolConfig,
     IpTestConfig,
     LinuxFlowConfig,
@@ -1654,8 +1655,24 @@ def project(root: Path) -> ProjectConfig:
                 if ingrid_kernel.opensbi_bin is not None
                 else ()
             ),
+            _P("build/opensbi/fw_jump.bin"),
+            _P("build/generated/ingrid.dtb"),
         ),
         extra_test_inputs=(_P("build/generated/ingrid_platform.json"),),
+        # Opt-in Spike (riscv-isa-sim / libriscv) tandem lockstep addon. Built
+        # into a separate directory from the identical sources; discovery and
+        # installation live in pybuild/tools/spec.py (ToolId.SPIKE) and
+        # toolchain/install-spike.sh.
+        cosim=HpsSimCosimConfig(
+            build_dir=_P("build/sim/verilator-hps-cosim"),
+            cmake_dir=_P("build/sim/verilator-hps-cosim/cmake"),
+            binary=_P("build/sim/verilator-hps-cosim/ingrid_fabric_sim"),
+            compile_commands=_P("build/sim/verilator-hps-cosim/compile_commands.json"),
+            test_stamp=_P("build/test/hps-sim-cosim-e2e.stamp"),
+            cpp_sources=(_P("sim/verilator/spike_cosim.cpp"),),
+            cpp_headers=(_P("sim/verilator/spike_cosim.hpp"),),
+            install_script=_P("toolchain/install-spike.sh"),
+        ),
     )
 
     # --------------------------------------------------------------------

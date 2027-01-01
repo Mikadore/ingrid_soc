@@ -116,6 +116,31 @@ class TestResolutionOrder:
         r2 = inv2.resolve(ToolId.CONAN)
         assert r2.found and r2.origin is ToolOrigin.REPO and r2.path == repo_conan
 
+    def test_spike_is_an_optional_hps_tool_resolved_from_the_pinned_drop(
+        self, inventory_factory, tool_env, fake_repo
+    ) -> None:
+        from pybuild.tools.spec import RequirementKind
+
+        inv = inventory_factory(tool_env)
+        spike = inv.resolve(ToolId.SPIKE)
+        assert spike.found
+        assert spike.origin is ToolOrigin.REPO
+        assert "toolchain/spike-" in str(spike.path)
+        assert inv.requirement(ToolId.SPIKE, TargetId.HPS) is RequirementKind.OPTIONAL
+        assert inv.requirement(ToolId.SPIKE, TargetId.SOC) is None
+        # Absent Spike never makes the HPS target fail.
+        assert not [t for t, _ in inv.missing_required(TargetId.HPS) if t.id is ToolId.SPIKE]
+
+    def test_spike_missing_is_reported_with_install_remedy(
+        self, inventory_factory, tool_env, fake_repo
+    ) -> None:
+        import shutil
+
+        shutil.rmtree(fake_repo / "toolchain" / "spike-7d673bdd2582")
+        inv = inventory_factory(tool_env)
+        assert not inv.resolve(ToolId.SPIKE).found
+        assert "toolchain/install-spike.sh" in inv.resolve(ToolId.SPIKE).spec.missing_hint
+
     def test_cpp_toolchain_and_optional_cppcheck_requirements(
         self, inventory_factory, tool_env, fake_bin
     ) -> None:

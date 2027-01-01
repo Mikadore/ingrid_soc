@@ -61,7 +61,11 @@ Files:
     directly to CLI callers.
   - `src/irq.rs` — `IrqWaiter` event-source trait and typed UIO IRQ results.
   - `tests/verilator_e2e.rs` — library end-to-end tests spawning
-    `INGRID_SIM_BIN` (cleanly skipped when unset).
+    `INGRID_SIM_BIN` (cleanly skipped when unset). With
+    `INGRID_SIM_COSIM=1`/`INGRID_SIM_EXTRA_ARGS=--cosim` the same suite asserts
+    through `OP_GET_COSIM_STATS` that the Spike addon verified a non-zero number
+    of retired instructions with zero architectural mismatches; it also runs the
+    `--cosim-inject-mismatch` negative self-test.
 - `hps/cli/src/main.rs` — thin `ingrid-hps` client using `clap` for arguments
   and `tracing` for diagnostics, supporting `--sim-socket <PATH>` /
   `INGRID_SIM_SOCKET` to run unmodified CLI commands against the Verilator
@@ -421,6 +425,8 @@ uv run ingrid build hps     # Cargo cross-build -> build/hps/ingrid-hps
 uv run ingrid test hps      # cargo check --all-targets + cargo test (test-hps-rust)
 uv run ingrid build hps-sim # Verilator C++ fabric simulator -> build/sim/verilator-hps/ingrid_fabric_sim
 uv run ingrid test hps-sim  # End-to-end Rust HAL + CLI tests against Verilator RTL
+uv run ingrid build hps-sim-cosim  # + opt-in Spike tandem lockstep addon (toolchain/install-spike.sh)
+uv run ingrid test hps-sim-cosim   # same E2E suites with --cosim and cosim-stats assertions
 cargo check --workspace --locked   # native clean-checkout check (no pre-build)
 cargo test --workspace --locked    # native library behavioral tests (skips verilator_e2e when INGRID_SIM_BIN unset)
 ```

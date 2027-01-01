@@ -171,7 +171,31 @@ class TestFilesetsAgainstRealRepo:
             "build/sw/ddr-proof/ddr-proof.bin",
             "build/kernel/kernel.bin",
             "build/kernel/kernel-opensbi.bin",
+            "build/opensbi/fw_jump.bin",
+            "build/generated/ingrid.dtb",
         )
+
+        # Opt-in Spike tandem lockstep addon: separate build outputs, same
+        # sources, explicit install script.
+        cosim = sim_cfg.cosim
+        assert cosim is not None
+        assert str(cosim.build_dir) == "build/sim/verilator-hps-cosim"
+        assert str(cosim.cmake_dir) == "build/sim/verilator-hps-cosim/cmake"
+        assert str(cosim.binary) == "build/sim/verilator-hps-cosim/ingrid_fabric_sim"
+        assert str(cosim.compile_commands) == (
+            "build/sim/verilator-hps-cosim/compile_commands.json"
+        )
+        assert str(cosim.test_stamp) == "build/test/hps-sim-cosim-e2e.stamp"
+        assert tuple(str(p) for p in cosim.cpp_sources) == (
+            "sim/verilator/spike_cosim.cpp",
+        )
+        assert tuple(str(p) for p in cosim.cpp_headers) == (
+            "sim/verilator/spike_cosim.hpp",
+        )
+        assert str(cosim.install_script) == "toolchain/install-spike.sh"
+        # The baseline build stays independent of the addon.
+        assert str(sim_cfg.build_dir) != str(cosim.build_dir)
+        assert str(sim_cfg.binary) != str(cosim.binary)
 
 
 class TestSources:

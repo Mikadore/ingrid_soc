@@ -4,8 +4,14 @@ Portable open-source Verilator RTL top and standalone C++20 HPS-side harness for
 running the real Rust `ingrid-hps` library and CLI against the Ingrid RV64
 fabric (Spade core wrapper + `ingrid_cache_l1_v0`, bring-up/warm-restart
 controller with 4-bit drain stages, `ingrid_cache_ctrl`, mailbox, UART, CLINT,
-32 KiB shared BRAM, and shared 64 MiB behavioral DDR3 SDRAM model) without
-proprietary Quartus simulation IP.
+PLIC, HDMI CSR/Cell Framebuffer shell, 32 KiB shared BRAM, and shared 64 MiB
+behavioral DDR3 SDRAM model) without proprietary Quartus simulation IP.
+
+An opt-in **Spike (`riscv-isa-sim` / `libriscv`) tandem lockstep addon**
+(`hps-sim-cosim`) replays every committed RTL instruction and trap on the
+reference model and compares the architectural outcome; see
+[Spike Tandem Lockstep Co-Simulation](#spike-tandem-lockstep-co-simulation-hps-sim-cosim)
+below. The baseline harness never requires Spike.
 
 ## Files
 
@@ -24,13 +30,24 @@ proprietary Quartus simulation IP.
     BRAM `s2`) and `0x0002_0000..0x0002_00FF` (`ingrid_mailbox.s0`) through a
     2-clock `clk_core` <-> `clk_hps` toggle-handshake bridge, and routes
     `0x0002_0100..0x0002_01FF` (`ingrid_uart_wrapper`),
-    `0x0002_0200..0x0002_02FF` (`ingrid_clint_wrapper`), and
-    `0x0002_0300..0x0002_03FF` (`ingrid_cache_ctrl.s0`) directly in `clk_core`
-    with latency-0 `readdatavalid`/`waitrequest`.
+    `0x0002_0200..0x0002_02FF` (`ingrid_clint_wrapper`),
+    `0x0002_0300..0x0002_03FF` (`ingrid_cache_ctrl.s0`),
+    `0x0002_0400..0x0002_04FF` (`ingrid_hdmi_wrapper.s_ctrl`),
+    `0x0002_8000..0x0002_FFFF` (`ingrid_hdmi_wrapper.s_fb`, 32 KiB Cell RAM),
+    and `0x0C00_0000..0x0C3F_FFFF` (`ingrid_plic_wrapper.s0`) directly in
+    `clk_core` (latency-0 except the HDMI Cell RAM's latency-1 read path).
   - BRAM and DDR contents persist across both warm core restarts and hard
     `base_reset`. The core-side bridge, `ingrid_cache_l1_v0`, and 3-FF
     `mailbox_irq` synchronizer are reset only by hard `base_reset`, matching
     the real `soc_system.qsys` invariant.
+  - The 32 KiB BRAM is a byte-addressed `logic [7:0] bram_mem [0:32767]` so the
+    Spike addon can use it directly as `addr_to_mem` backing storage (identical
+    s1/s2 Avalon byte-enable semantics).
+  - The `rvfi_*` outputs export the RVFI-lite commit/trap tap from the Spade
+    core (see the co-simulation section below); the `cosim_*` outputs expose
+    simulation-only HDMI/PLIC bus, pre-edge read-data, state, and IRQ
+    observations. Both groups are pure hierarchical fan-out; neither feeds a
+    functional datapath or the QSys wrapper boundary.
 - `sim_protocol.hpp`: C++20 (`constexpr`, `enum class`, `std::span`,
   `std::array`) little-endian binary IPC framing definitions shared with
   `hps/ingrid-hps/src/sim/protocol.rs`.
@@ -39,6 +56,11 @@ proprietary Quartus simulation IP.
   semantics, and UART serial bridge over an `AF_UNIX` `SOCK_STREAM` socket.
   Uses `{fmt}` (`fmt::print` / `fmt::format`) exclusively for diagnostics — no
   `<iostream>`, `std::cout`, or `std::cerr`.
+- `spike_cosim.hpp` / `spike_cosim.cpp`: Opt-in Spike (`riscv-isa-sim` /
+  `libriscv`) tandem lockstep checker. The header exposes no Spike types; the
+  `.cpp` is the only translation unit that includes the pinned Spike headers
+  (through `SYSTEM` include directories) and is compiled only with
+  `-DINGRID_SIM_COSIM=ON`.
 - `CMakeLists.txt`: CMake (Ninja generator) build definition enforcing C++20
   (`CMAKE_CXX_STANDARD 20`, `CMAKE_CXX_EXTENSIONS OFF`,
   `CMAKE_EXPORT_COMPILE_COMMANDS ON`). Uses Verilator's
@@ -47,7 +69,8 @@ proprietary Quartus simulation IP.
   whose include paths are exported as `SYSTEM`, isolating our `ingrid_fabric_sim`
   executable under strict `-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Werror`.
   Optional `-DINGRID_SIM_TRACE=ON` enables VCD waveform dumping (`TRACE_VCD` /
-  `VM_TRACE=1`).
+  `VM_TRACE=1`). Optional `-DINGRID_SIM_COSIM=ON -DINGRID_SPIKE_PREFIX=<dir>`
+  adds the Spike lockstep addon (default `OFF`, zero Spike dependency).
 - `conanfile.txt` and `conan.lock`: Pinned Conan 2 dependency manifest and
   lockfile providing `{fmt}` (`fmt/12.2.1`) via `CMakeDeps`, `CMakeToolchain`,
   and `cmake_layout`.
@@ -185,6 +208,14 @@ uv run ingrid lint cpp        # clang-tidy (.clang-tidy) + clang-format (.clang-
 uv run ingrid test hps-sim    # End-to-end Rust ingrid-hps & CLI integration tests against the simulator
 ```
 
+The optional Spike addon is built and tested separately (see below):
+
+```bash
+toolchain/install-spike.sh                 # once: pinned riscv-isa-sim -> toolchain/spike-<pin>
+uv run ingrid build hps-sim-cosim          # -> build/sim/verilator-hps-cosim/ingrid_fabric_sim
+uv run ingrid test hps-sim-cosim           # same Rust E2E suites with --cosim + stats assertions
+```
+
 C++ code in this directory must satisfy:
 
 - **Standard**: ISO C++20 (`-std=c++20`, no GNU extensions).
@@ -234,6 +265,8 @@ ingrid_fabric_sim --socket <PATH> [--bootloader <BIN_PATH>]
                   [--core-hz <HZ>] [--core-phase-ps <PS>]
                   [--ddr-wait-cycles <N>] [--ddr-read-latency <N>]
                   [--trace <VCD_PATH>]
+                  [--cosim] [--cosim-trace <PATH>]
+                  [--cosim-inject-mismatch <rd|next-pc|trap-cause>]
 ```
 
 The simulator resets the fabric and preloads `--bootloader` before binding
@@ -252,8 +285,8 @@ All fields are little-endian with `magic = 0x4953494D` (`"ISIM"`), `version = 1`
 - **Response** (24 B header + optional payload):
   `u32 magic`, `u16 status`, `u16 reserved`, `u32 data_len`, `u32 extra`,
   `u64 value`.
-  Only `OP_UART_TAKE_TX` (13) and `OP_READ_DDR` (18) carry `data_len` trailing
-  response bytes.
+  `OP_UART_TAKE_TX` (13), `OP_READ_DDR` (18) and `OP_GET_COSIM_STATS` (21)
+  carry `data_len` trailing response bytes.
 - **Status codes**: `0=OK`, `1=INVALID_ARG`, `2=OUT_OF_BOUNDS`,
   `3=IRQ_TIMEOUT`, `4=IRQ_NOT_AVAILABLE`, `5=INTERNAL_ERROR`.
 - **Spaces**: `0=BRAM`, `1=MBOX`, `2=BRINGUP`, `3=DDR`, `4=CACHE_CTRL`.
@@ -262,13 +295,206 @@ All fields are little-endian with `magic = 0x4953494D` (`"ISIM"`), `version = 1`
   `10=SET_IRQ_AVAILABLE`, `11=RESET` (`space=1` reloads `--bootloader`),
   `12=LOAD_BRAM`, `13=UART_TAKE_TX`, `14=UART_PUSH_RX`, `15=DBG_READ_REG`,
   `16=SHUTDOWN`, `17=LOAD_DDR`, `18=READ_DDR`, `19=SET_DDR_CONFIG`,
-  `20=GET_DDR_STATS`.
+  `20=GET_DDR_STATS`, `21=GET_COSIM_STATS` (additive: `value` = committed
+  instructions, `extra` = mismatches, `reserved` bit 0 = addon active, payload
+  `u64 traps`, `u64 interrupts`, `u64 MMIO reads`; always OK, zeros on
+  baselines built without the addon).
+
+## Spike Tandem Lockstep Co-Simulation (`hps-sim-cosim`)
+
+An optional addon replays every committed RTL instruction/trap on
+[Spike](https://github.com/riscv-software-src/riscv-isa-sim) (`libriscv`) and
+fails the run on any architectural divergence. It is layered on top of the
+baseline harness: the same sources are configured a second time into
+`build/sim/verilator-hps-cosim/` with `-DINGRID_SIM_COSIM=ON`, so the baseline
+binary, Ninja edges, and `compile_commands.json` are never disturbed and
+machines without Spike simply see the addon targets blocked.
+
+### Installing Spike
+
+`toolchain/install-spike.sh` builds the pinned upstream commit
+`7d673bdd2582a39e39d128167c80d0e068124f5d` (with its pinned
+`berkeley-softfloat-3` submodule) into `toolchain/spike-<pin12>/`:
+
+```bash
+toolchain/install-spike.sh                 # default toolchain/spike-<pin12>
+toolchain/install-spike.sh --prefix /opt/spike --jobs 8
+```
+
+It installs `bin/spike`, `include/riscv/*.h` (plus the configure-generated
+`config.h`, which upstream's `make install` omits) and the static archives the
+C++ target links (`libriscv.a`, `libdisasm.a`, `libsoftfloat.a`, `libfdt.a`).
+`toolchain/Containerfile.oss` installs the identical pin to `/opt/spike`.
+Discovery is the normal tool resolver (`ToolId.SPIKE`, repository glob
+`toolchain/spike-*/bin/spike`, `--tool spike=<prefix>/bin/spike`,
+`INGRID_TOOL_SPIKE`); the CMake prefix is derived from the resolved executable,
+and `ingrid doctor --target hps` reports it as an optional tool. Absence never
+fails baseline `hps-sim`, `test hps-sim`, or `lint cpp`.
+
+### Running it
+
+```bash
+uv run ingrid build hps-sim-cosim
+uv run ingrid test hps-sim-cosim
+```
+
+`test hps-sim-cosim` runs the *same* Rust suites (`verilator_e2e`,
+`verilator_cli_e2e`) with `INGRID_SIM_COSIM=1` and
+`INGRID_SIM_EXTRA_ARGS=--cosim`, so every firmware image (`bootloader.bin`,
+`payload.bin`, `uart-payload.bin`, `ddr-proof.bin`, `kernel.bin`,
+`kernel-opensbi.bin`, `build/opensbi/fw_jump.bin`, `ingrid.dtb`) is booted
+under lockstep checking, including the triple-stage OpenSBI → S-mode Sv39 Zig
+kernel → PLIC IPC/UART path. Each simulator run asserts, via
+`OP_GET_COSIM_STATS`, that the addon stayed active, that
+`committed_insns > 0`, and that `mismatches == 0`.
+
+### RVFI-lite commit/trap tap
+
+`src/main.spade` exports a simulation-only observation bundle from
+`ingrid_spade_core` (`rvfi_valid`, `rvfi_trap`, `rvfi_intr`, `rvfi_pc`,
+`rvfi_next_pc`, `rvfi_insn`, `rvfi_insn_len`, `rvfi_rd_*`, `rvfi_priv`,
+`rvfi_cause/tval/epc`, `rvfi_trap_to_s`, `rvfi_mem_*`,
+`rvfi_fetch_addr`/`rvfi_fetch_addr_plus_2`, live CLINT `rvfi_mtime`, and a live
+`rvfi_csr_*` snapshot for `mstatus`, `mtvec`, `mepc`, `mcause`, `mtval`, `mie`,
+`mip`, delegation/counter-enable CSRs, `envcfg`, `stvec`, `sscratch`, `sepc`,
+`scause`, `stval`, `stimecmp`, `satp`, `pmpcfg0`, and `pmpaddr0..7`). Everything except
+the two fetch-PA history registers is direct fan-out of existing architectural
+state; `fetch_pa_r`/`fetch_pa_plus_2_r` are observation-only registers with no
+functional consumers, recorded so a 32-bit instruction straddling a Sv39 page
+boundary reports the actual low/high physical fetch addresses rather than a
+shared data-PA register or `pa + 2`. `ingrid_spade_core_wrapper` intentionally
+leaves the bundle unconnected (a Verilator-only `PINMISSING` lint pragma
+documents it, and `ingrid_spade_core_hw.tcl` is unchanged), so Quartus trims
+the observation bundle and the QSys/core wrapper interface is unchanged.
+`ingrid_fabric_sim_top.sv` taps it hierarchically and exports plain `rvfi_*`
+top-level ports. The harness samples the event identity *before* the retiring
+`clk_core` edge and the CSR/privilege snapshot *after* it (post-commit
+values).
+
+### What is checked, synchronised, or injected
+
+- **Instructions**: `pc`, `next_pc`, raw instruction word + length (re-read from
+  the shared memory at the translated `rvfi_fetch_addr` /
+  `rvfi_fetch_addr_plus_2` physical addresses), privilege before/after, `rd`
+  write enable/index/value (including a whole-register-file diff so unexpected
+  writes fail), and the CSR snapshot above.
+- **Synchronous exceptions**: Spike raises them itself (no injection); cause,
+  `tval`, `epc`, trap-delegation target (M vs S), and the vector target must
+  match exactly.
+- **Asynchronous interrupts**: the pending level is fed to Spike's `mip` at each
+  instruction boundary, and the RTL's committed interrupt cause is injected on
+  that boundary so Spike takes the identical trap at the identical PC
+  (`mepc`/`mcause`/`mstatus`/`scause`/`sepc` are then compared). A WFI woken by
+  a taken interrupt is replayed as "retire WFI, then take the interrupt at
+  `pc+4`", matching the RTL's `Wait`-state sequencing.
+- **Legacy MMIO reads** (`0x0002_0000..0x0002_03FF` mailbox/UART/CLINT/
+  cache_ctrl): answered with the value the RTL actually loaded, so Spike still
+  validates decode/alignment/privilege and writes the same `rd`.
+- **HDMI CSR, PLL reconfig, Video Font RAM, and Cell Framebuffer shadow**
+  (`0x0002_0400..0x0002_05FF` CSRs, `0x0002_0600..0x0002_06FF` behavioral
+  `altera_pll_reconfig`, `0x0002_4000..0x0002_4FFF` 4 KiB Font RAM, and
+  `0x0002_8000..0x0002_FFFF` 32 KiB Cell RAM): an independent C++ shadow models
+  the exact 512-byte RTL CSR map (including dynamic `GEOMETRY`,
+  `MODE_TIMING_H/V`, `MODE_CONFIG`, `MODE_PRESET` 0..4, and `CAPS=0x7D0001`),
+  hard/soft-reset policy, byte-enable/palette merge rules, `pll_locked_sync`-gated
+  VSYNC commit toggle/rearm handshake, frozen ADV7513 I2C mode CDC handshake,
+  frame counter, HPD/VSYNC/commit IRQ state, behavioral PLL reconfig registers
+  and relock countdown, and both 4 KiB Font RAM (initialized from the canonical
+  `pybuild/hdmi_font.py` table) and 32 KiB Cell RAM port-A latency-1
+  read-before-write paths. Pre-edge raw bus read data (including un-gated
+  `ingrid_hdmi_ctrl`/`hdmi_pll_reconfig` readback) and
+  `waitrequest`/`readdatavalid` are checked against the shadow; post-edge
+  register/state/IRQ values are compared every core cycle. Accepted reads are
+  correlated at retirement and supplied to Spike as exact-address/length
+  override values from the shadow (not blanket-trusted RTL `mem_rdata`);
+  accepted writes are correlated by address/byte-enable/data. Warm restart
+  preserves display/mode CSRs, palette, PLL state, Font RAM, and Cell RAM while
+  clearing IRQ registers, and the shadow follows the same soft-reset path.
+- **PLIC shadow** (`0x0C00_0000..0x0C3F_FFFF`): an independent C++ shadow of
+  all priorities, per-context enables/thresholds, claimed gates, and both
+  context IRQ outputs. Accepted bus commands are observed at the PLIC slave
+  boundary; pre-edge raw read data (including per-32-bit-lane byte-enable
+  isolation) is checked against the shadow before edge update; writes and
+  claim/complete side effects are applied exactly once at bus acceptance (not
+  at RVFI retirement); post-edge state and interrupt outputs are compared
+  against hierarchical RTL observations every cycle. At retirement, loads use
+  an exact-address/length override assembled from the shadow accepted-read
+  record and stores are matched against the accepted bus write record.
+  Wrapper warm-restart barrier reads (`u_wrapper.bus_gated`) are excluded from
+  guest transaction tracking. AMOs to HDMI/PLIC still trap as store/AMO access
+  faults without issuing bus traffic.
+- **Timing-dependent counters** (`mcycle`, `cycle`, `time`, `minstret`,
+  `instret`): reads are pre-seeded with the RTL value; the counters themselves
+  are not compared (the RTL counts cycles, Spike models CPI 1).
+- **Atomics**: the RTL cache is write-through and updates write hits, so an AMO
+  store has already reached the shared DDR/BRAM model when the commit is
+  replayed. The checker restores the pre-AMO bytes reported by the tap, lets
+  Spike perform the read-modify-write, and then verifies Spike's post-state
+  equals the RTL's.
+- **Memory**: `simif_t::addr_to_mem` points directly at the authoritative 32 KiB
+  BRAM byte array and the 64 MiB `DdrMemoryModel` storage (no shadow copies), so
+  HPS `LOAD_BRAM`/`LOAD_DDR`, core stores, and Spike all observe the same bytes.
+- **Reset / warm restart**: a low→high transition of `core_released` resets
+  Spike to PC=0 M-mode using the RTL's own reset CSR image (verified field by
+  field), while BRAM/DDR contents persist exactly like the hardware. The
+  HDMI/PLIC shadows are attached before the initial hard reset and advance on
+  every `clk_core` edge (including bootloader preload while the core is held),
+  so they track the RTL reset/soft-reset/IRQ/commit behavior from time zero
+  without seeded post-reset state.
+
+### Documented platform/WARL reconciliations
+
+These are intentional differences between the RTL's implemented subset and
+upstream Spike; everything else is compared strictly.
+
+| Area | Ingrid RTL | Spike | Reconciliation |
+| --- | --- | --- | --- |
+| `satp` | Bare (`0`) + Sv39 (`8`), `ASIDLEN=0`, 44-bit PPN (`0xF0000FFFFFFFFFFF` mask); unsupported mode writes preserve the whole old value | configured with `max_vaddr_bits=39` and ASID implementation disabled; unsupported-mode writes preserve only the old mode field | valid Bare/Sv39 values are compared strictly; unsupported-mode writes restore the full old `satp` and flush the TLB (matches RTL whole-value preservation) |
+| `misa` | fixed `0x8000_0000_0014_1105` (`B` bit clear); writes legally ignored | includes `B` for Zba/Zbb/Zbs (`0x...1107`); implements writable `misa` bits | every read is checked against the exact RTL constant and Spike's own fixed value; writeback is reconciled; legal `misa` writes are restored to Spike's initial value |
+| `mvendorid`/`marchid`/`mimpid`/`mhartid`/`mconfigptr` | `0`/`0`/`0x10000`/`0`/`0` | `0`/`5`/`0`/`0`/`0` (fixed) | exact RTL constant checked, Spike's own fixed read checked, then writeback reconciled |
+| unimplemented CSR numbers | only the 132 implemented CSRs exist (incl. Sstc `stimecmp` `0x14D`); everything else traps illegal | instantiates 64 PMP slots, debug triggers, and other extra CSRs that read 0/ignore writes | Spike's CSR map is pruned after every reset to exactly the RTL implemented set, so illegal-instruction traps match |
+| `medeleg` bit 0 | writable (`val & 0xB3FF`) | hardwired 0 (IALIGN=16) | compared with mask `0xB3FE`; readback checks all implemented bits plus RTL allowed mask and reconciles only bit 0 |
+| `mstatus` | SIE/SPIE/SPP/MIE/MPIE/MPP, MPRV/SUM/MXR/TVM/TW/TSR, fixed SXL/UXL (`mask 0x0000_000A_007E_19AA`) | full `mstatus` including FS/XS/SD | unsupported Spike bits are cleared after every step (including traps/MRET/SRET); implemented fields and `sstatus` (`mask 0x0000_0002_000C_0122`) are compared strictly and readbacks reconciled on unimplemented bits |
+| `mie`/`mip`/`mideleg`/`mcounteren`/`scounteren`/`mcountinhibit` | WARL masks `mie=0xAAA`, `mideleg=0x222`, `mcounteren=scounteren=0x7`, `mcountinhibit=0x5` | wider masks | writes are normalized to the RTL mask on Spike; reads compare the implemented bits strictly before reconciling `rd` |
+| `menvcfg`/`senvcfg` | `senvcfg` implements `CBIE[5:4]` (`2'b10 -> 00`), `CBCFE[6]`, `CBZE[7]` (`0xF0`); `menvcfg` additionally implements `PBMTE[62]` (Svpbmt) and `STCE[63]` (Sstc) (`0xC000_0000_0000_00F0`); FIOM/ADUE and other bits hardwired 0 | full Zicbom/Svpbmt/Sstc envcfg model (incl. FIOM) | writes are normalized to the exact RTL mask per CSR; `PBMTE`, `STCE`, `CBIE`, `CBCFE`, `CBZE`, and `stimecmp` (`0x14D`) are checked strictly, with `time` synced from `rvfi_mtime` on every commit so Sstc `STIP` matches RTL |
+| Zihpm (`mhpmevent3..31`, `mhpmcounter3..31`, `hpmcounter3..31`) | hardwired zero (RAZ/WI in M; counters illegal in S/U unless enabled, which stays zero) | real HPM CSRs | every HPM CSR write is forced back to zero after the instruction; every read must return zero and is reconciled; privilege/legality still come from Spike |
+| `pmpcfg0`/`pmpaddr0..7` | 8 regions, 4-byte granule, `pmpcfg0` only; `pmpaddr` stores 30-bit PA (`[31:2]`), upper bits RAZ/WI | up to 64 regions; 54-bit `pmpaddr`; NAPOT read sets upper bits | extras pruned from CSR map; `pmpcfg0` compared full; `pmpaddr` compared on 30 implemented bits and readback reconciles upper bits |
+| out-of-window 32-bit access | read 0 / write dropped + `ERR_UNMAPPED` | would fault | modelled as read-zero/dropped-write (verified firmware probes `0x8400_0000`) |
+| PA above 32 bits | core raises an access fault | — | `mmio_load`/`mmio_store` return false so Spike faults identically |
+| `wfi` | retires/branches only when a pending interrupt wakes it | `wfi_as_nop` | WFI retire/trap sequencing replayed explicitly (above) |
+
+### Diagnostics and the negative self-test
+
+On divergence the checker prints (and appends to `--cosim-trace`) the cycle,
+commit index, PC, raw instruction, kind, and each differing field
+(`rd`/`next_pc`/trap cause/`epc`/`tval`/CSR), followed by a ring buffer of the
+last 24 commits. The simulator then answers every functional IPC opcode with
+`Status::InternalError` (status/shutdown queries stay available), reports
+`mismatches` through `OP_GET_COSIM_STATS`, and exits non-zero. A clean shutdown
+prints a `spike-cosim: committed=... traps=... interrupts=... mmio_reads=...
+mismatches=...` summary.
+
+`--cosim-inject-mismatch <rd|next-pc|trap-cause>` perturbs exactly one RVFI
+observation handed to Spike (never the RTL), simulating a buggy commit tap. It
+is used by `e2e_cosim_detects_injected_architectural_divergence`, which proves
+the checker catches the injected divergence, returns `INTERNAL_ERROR`, reports
+`mismatches > 0`, and exits non-zero with diagnostics.
 
 ## Verification Boundary
 
-This simulator verifies the RV64 Spade core, firmware (`bootloader.bin`,
-`payload.bin`, `uart-payload.bin`), `ingrid_bringup` warm-restart protocol,
-`ingrid_mailbox`, `ingrid_uart`, `ingrid_clint`, shared BRAM, and the Rust
-`ingrid-hps` protocol/CLI logic over the HAL. Hard ARM HPS bridges, Linux
-kernel UIO/GIC/DTB integration, FPGA timing closure, and DE10-Nano board pins
-remain hardware-only checks.
+This simulator verifies the RV64 Spade core (including Bare/Sv39 translation,
+traps, interrupts, PMP, and atomics), firmware (`bootloader.bin`,
+`payload.bin`, `uart-payload.bin`, `ddr-proof.bin`, `kernel.bin`,
+`kernel-opensbi.bin`, OpenSBI `fw_jump.bin` + `ingrid.dtb`),
+`ingrid_bringup` warm-restart protocol, `ingrid_mailbox`, `ingrid_uart`,
+`ingrid_clint`, `ingrid_plic` (context config, claim/complete, S-mode external
+interrupts), `ingrid_hdmi` variable-mode CSR/PLL/Font RAM/Cell RAM semantics and warm-restart
+preservation, Svpbmt v1.0 (`menvcfg.PBMTE`) + Sstc v1.0 (`stimecmp` / direct
+`STIP`), shared BRAM, the DDR cache maintenance path, and the Rust
+`ingrid-hps` protocol/CLI logic over the HAL. With `--cosim`, every retired
+instruction and trap is additionally checked against the Spike reference
+model, with independent HDMI/PLIC shadow models synchronized at bus acceptance
+and checked against hierarchical RTL observations. Hard ARM HPS bridges, Linux
+kernel UIO/GIC/DTB integration, Quartus synthesis/Fmax closure, and DE10-Nano
+board pins remain hardware-only checks; this flow does not program hardware or
+write to an SD card.

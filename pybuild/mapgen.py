@@ -32,7 +32,7 @@ from pathlib import Path
 
 from pybuild.config.platform_map import PlatformMapConfig
 from pybuild.config.project import ProjectConfig, find_project_root, load_project
-from pybuild.hdmi_font import render_font_mif, render_font_sv_init
+from pybuild.hdmi_font import render_font_c_macro, render_font_mif, render_font_sv_init
 
 GENERATED_DIR = "build/generated"
 
@@ -228,6 +228,7 @@ def render_platform_header(cfg: PlatformMapConfig) -> str:
         f"#define INGRID_HDMI_FONT_SPAN {_h(cfg.hdmi_font_core_span)}",
         f"#define INGRID_HDMI_FONT_GLYPHS {cfg.hdmi_font_glyphs}U",
         f"#define INGRID_HDMI_FONT_HEIGHT {cfg.hdmi_font_height}U",
+        *render_font_c_macro(),
         f"#define INGRID_HDMI_FB_BASE {_h(cfg.hdmi_fb_core_base)}",
         f"#define INGRID_HDMI_FB_SPAN {_h(cfg.hdmi_fb_core_span)}",
         f"#define INGRID_HDMI_PIXEL_CLOCK_HZ {cfg.hdmi_pixel_clock_hz}ULL",

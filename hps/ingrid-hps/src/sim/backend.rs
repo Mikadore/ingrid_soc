@@ -27,7 +27,8 @@ use crate::protocol::cache_ctrl::{self, CacheCtrl};
 use crate::protocol::ddr::{self, Ddr, DdrAccessMode, DdrSelector, DdrTransport};
 use crate::protocol::mailbox::{self, Mailbox};
 use crate::sim::protocol::{
-    SimCallError, SimClient, SimDdrConfig, SimDdrStats, SimPingInfo, SimSpace, SimStatus,
+    SimCallError, SimClient, SimCosimStats, SimDdrConfig, SimDdrStats, SimPingInfo, SimSpace,
+    SimStatus,
 };
 
 const SIM_PAGE_SIZE: u64 = 4096;
@@ -489,6 +490,12 @@ impl SimControl {
     /// protocol-violation counters.
     pub fn ddr_stats(&self, reset_counters: bool) -> Result<SimDdrStats, BackendError> {
         self.client.get_ddr_stats(reset_counters)
+    }
+
+    /// Spike tandem lockstep counters (zeros / `active = false` on baselines
+    /// built without the `hps-sim-cosim` addon).
+    pub fn cosim_stats(&self) -> Result<SimCosimStats, BackendError> {
+        self.client.get_cosim_stats()
     }
 
     /// Drains UART TX bytes captured from the DUT (`max_bytes = 0` takes all).

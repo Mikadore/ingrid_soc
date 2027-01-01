@@ -25,6 +25,11 @@
 #include "ingrid_platform.h"
 #include "sim_protocol.hpp"
 
+#if defined(INGRID_SIM_COSIM) && INGRID_SIM_COSIM
+#include "Vingrid_fabric_sim_top___024root.h"
+#include "spike_cosim.hpp"
+#endif
+
 #include <fmt/core.h>
 #include <fmt/format.h>
 #include <verilated.h>
@@ -185,6 +190,20 @@ void handle_signal(int /*signum*/) noexcept { g_stop_requested = 1; }
     return true;
 }
 
+// Opcodes still served after a Spike cosim divergence so tests can read the
+// mismatch diagnostics and shut the simulator down deterministically.
+[[nodiscard]] constexpr bool opcode_allowed_after_cosim_failure(Opcode opcode) noexcept {
+    return opcode == Opcode::Ping || opcode == Opcode::GetTimeNs ||
+           opcode == Opcode::GetCosimStats || opcode == Opcode::Shutdown;
+}
+
+void store_le64(std::span<std::uint8_t> dst, std::uint64_t value) noexcept {
+    auto* const bytes = dst.data();
+    for (std::size_t i = 0U; i < 8U; ++i) {
+        bytes[i] = static_cast<std::uint8_t>((value >> (8U * i)) & 0xFFU);
+    }
+}
+
 struct FileCloser {
     void operator()(std::FILE* fp) const noexcept {
         if (fp != nullptr) {
@@ -244,6 +263,13 @@ public:
     [[nodiscard]] std::uint32_t wait_cycles() const noexcept { return wait_cycles_; }
 
     [[nodiscard]] std::uint32_t read_latency() const noexcept { return read_latency_; }
+
+    // Canonical 64 MiB SDRAM storage (byte-addressable). The Spike co-simulation
+    // addon maps `0x8000_0000..0x83FF_FFFF` directly onto it, so both the RTL
+    // DDR model and Spike observe the same bytes with no shadow copy.
+    [[nodiscard]] std::span<std::uint8_t> storage() noexcept {
+        return std::span<std::uint8_t>{mem_.data(), mem_.size()};
+    }
 
     [[nodiscard]] Stats stats(bool reset_counters) noexcept {
         const Stats snap = stats_;
@@ -554,10 +580,15 @@ struct SimOptions {
     std::string socket_path;
     std::filesystem::path bootloader_path;
     std::string trace_path;
+    std::string cosim_trace_path;
     std::uint64_t core_hz = INGRID_CORE_CLOCK_HZ;
     std::uint64_t core_phase_ps = kDefaultCorePhasePs;
     std::uint32_t ddr_wait_cycles = kDefaultDdrWaitCycles;
     std::uint32_t ddr_read_latency = kDefaultDdrReadLatency;
+    bool cosim = false;
+    // Diagnostic self-test for the Spike checker: perturb the observation
+    // handed to Spike once, so an architectural divergence must be detected.
+    std::string cosim_inject;
 };
 
 class FabricSimulator {
@@ -598,6 +629,20 @@ public:
 
         eval_and_dump();
 
+#if defined(INGRID_SIM_COSIM) && INGRID_SIM_COSIM
+        if (opts_.cosim) {
+            // Attach before the initial hard reset/preload so the peripheral
+            // shadow models observe every core edge from the RTL reset state
+            // through bootloader preloading instead of starting mid-flight.
+            cosim_ = std::make_unique<ingrid_sim::SpikeCosim>();
+            cosim_->attach_memory(bram_bytes(), ddr_bytes());
+            if (!opts_.cosim_trace_path.empty()) {
+                cosim_->set_trace_path(opts_.cosim_trace_path);
+            }
+            cosim_core_released_ = false;
+        }
+#endif
+
         // Execute initial hard reset, then preload bootloader if provided.
         hard_reset(/*reload_bootloader=*/has_bootloader_);
     }
@@ -628,6 +673,38 @@ public:
     [[nodiscard]] bool has_bootloader() const noexcept { return has_bootloader_; }
 
     // ------------------------------------------------------------------
+    // Spike tandem co-simulation status (IPC `OP_GET_COSIM_STATS`)
+    // ------------------------------------------------------------------
+    struct CosimStatus {
+        std::uint64_t committed_insns = 0U;
+        std::uint64_t traps = 0U;
+        std::uint64_t interrupts = 0U;
+        std::uint64_t mmio_reads = 0U;
+        std::uint32_t mismatches = 0U;
+        bool active = false;
+    };
+
+#if defined(INGRID_SIM_COSIM) && INGRID_SIM_COSIM
+    [[nodiscard]] bool cosim_active() const noexcept { return cosim_ != nullptr && !cosim_failed_; }
+
+    [[nodiscard]] bool cosim_failed() const noexcept { return cosim_failed_; }
+
+    [[nodiscard]] CosimStatus cosim_status() const noexcept {
+        CosimStatus out{};
+        if (cosim_ != nullptr) {
+            const ingrid_sim::CosimStats stats = cosim_->stats();
+            out.committed_insns = stats.committed_insns;
+            out.traps = stats.traps;
+            out.interrupts = stats.interrupts;
+            out.mmio_reads = stats.mmio_reads;
+            out.mismatches = stats.mismatches;
+            out.active = stats.active && !cosim_failed_;
+        }
+        return out;
+    }
+#endif
+
+    // ------------------------------------------------------------------
     // Clock scheduler (3 asynchronous domains: clk_hps, clk_core, clk_pix)
     // ------------------------------------------------------------------
     void step_next_edge() {
@@ -641,6 +718,14 @@ public:
 
         if (core_posedge) {
             ddr_.on_before_core_posedge(*dut_);
+#if defined(INGRID_SIM_COSIM) && INGRID_SIM_COSIM
+            if (cosim_ != nullptr) {
+                // The RVFI-lite event identity is combinational over the
+                // pre-edge architectural state: capture it before the clock.
+                rvfi_pending_ = sample_rvfi_event();
+                peripheral_pre_ = sample_peripheral_pre();
+            }
+#endif
         }
 
         now_ps_ = next_ps;
@@ -667,8 +752,12 @@ public:
             check_irq_delivery();
         }
         if (core_posedge) {
+            ++core_cycles_;
             ddr_.update_outputs_after_core_posedge(*dut_);
             eval_and_dump();
+#if defined(INGRID_SIM_COSIM) && INGRID_SIM_COSIM
+            service_cosim_core_cycle();
+#endif
             tick_uart_on_core_posedge();
         }
     }
@@ -848,6 +937,11 @@ public:
     [[nodiscard]] Status read_ddr_bytes(std::uint64_t base_offset, std::uint32_t len,
                                         std::vector<std::uint8_t>& out) const {
         return ddr_.hps_read_bulk(base_offset, len, out);
+    }
+
+    // Authoritative 64 MiB DDR storage view (Spike `addr_to_mem` backing).
+    [[nodiscard]] std::span<std::uint8_t> ddr_bytes() noexcept {
+        return std::span<std::uint8_t>{ddr_.storage()};
     }
 
     [[nodiscard]] Status set_ddr_config(std::uint64_t wait_cycles, std::uint64_t read_latency,
@@ -1244,6 +1338,7 @@ private:
     std::vector<std::uint8_t> bootloader_;
     bool has_bootloader_ = false;
     DdrMemoryModel ddr_;
+    std::uint64_t core_cycles_ = 0U;
 
     std::uint64_t core_low_ps_ = 10000ULL;
     std::uint64_t core_high_ps_ = 10000ULL;
@@ -1274,7 +1369,372 @@ private:
 #if VM_TRACE
     std::unique_ptr<VerilatedVcdC> tfp_;
 #endif
+
+#if defined(INGRID_SIM_COSIM) && INGRID_SIM_COSIM
+    // ------------------------------------------------------------------
+    // Spike tandem lockstep co-simulation (`--cosim`)
+    // ------------------------------------------------------------------
+    // The RVFI-lite tap is exported from the Verilator top as `rvfi_*`.
+    static constexpr std::uint64_t kCosimInjectAfterRetires = 64U;
+
+    [[nodiscard]] ingrid_sim::RvfiEvent sample_rvfi_event() const {
+        ingrid_sim::RvfiEvent ev{};
+        ev.valid = dut_->rvfi_valid != 0U;
+        ev.trap = dut_->rvfi_trap != 0U;
+        ev.intr = dut_->rvfi_intr != 0U;
+        ev.insn_valid = dut_->rvfi_insn_valid != 0U;
+        ev.pc = dut_->rvfi_pc;
+        ev.next_pc = dut_->rvfi_next_pc;
+        ev.insn = dut_->rvfi_insn;
+        ev.insn_len = dut_->rvfi_insn_len;
+        ev.rd_wen = dut_->rvfi_rd_wen != 0U;
+        ev.rd_addr = dut_->rvfi_rd_addr;
+        ev.rd_wdata = dut_->rvfi_rd_wdata;
+        ev.priv = dut_->rvfi_priv;
+        ev.cause = dut_->rvfi_cause;
+        ev.tval = dut_->rvfi_tval;
+        ev.epc = dut_->rvfi_epc;
+        ev.trap_to_s = dut_->rvfi_trap_to_s != 0U;
+        ev.mem_valid = dut_->rvfi_mem_valid != 0U;
+        ev.mem_write = dut_->rvfi_mem_write != 0U;
+        ev.mem_size = dut_->rvfi_mem_size;
+        ev.mem_addr = dut_->rvfi_mem_addr;
+        ev.mem_wdata = dut_->rvfi_mem_wdata;
+        ev.mem_rdata = dut_->rvfi_mem_rdata;
+        ev.fetch_addr = dut_->rvfi_fetch_addr;
+        ev.fetch_addr_plus_2 = dut_->rvfi_fetch_addr_plus_2;
+        ev.mtime = dut_->rvfi_mtime;
+        ev.core_cycles = core_cycles_;
+        ev.sim_time_ns = sim_time_ns();
+        return ev;
+    }
+
+    // Live CSR/privilege bundle sampled *after* the retiring edge.
+    [[nodiscard]] ingrid_sim::CosimCsrSnapshot sample_csr_snapshot() const {
+        ingrid_sim::CosimCsrSnapshot csr{};
+        csr.priv = dut_->rvfi_priv;
+        csr.mstatus = dut_->rvfi_csr_mstatus;
+        csr.mtvec = dut_->rvfi_csr_mtvec;
+        csr.mepc = dut_->rvfi_csr_mepc;
+        csr.mcause = dut_->rvfi_csr_mcause;
+        csr.mtval = dut_->rvfi_csr_mtval;
+        csr.mie = dut_->rvfi_csr_mie;
+        csr.mip = dut_->rvfi_csr_mip;
+        csr.medeleg = dut_->rvfi_csr_medeleg;
+        csr.mideleg = dut_->rvfi_csr_mideleg;
+        csr.mcounteren = dut_->rvfi_csr_mcounteren;
+        csr.mcountinhibit = dut_->rvfi_csr_mcountinhibit;
+        csr.menvcfg = dut_->rvfi_csr_menvcfg;
+        csr.senvcfg = dut_->rvfi_csr_senvcfg;
+        csr.sscratch = dut_->rvfi_csr_sscratch;
+        csr.stvec = dut_->rvfi_csr_stvec;
+        csr.sepc = dut_->rvfi_csr_sepc;
+        csr.scause = dut_->rvfi_csr_scause;
+        csr.stval = dut_->rvfi_csr_stval;
+        csr.stimecmp = dut_->rvfi_csr_stimecmp;
+        csr.satp = dut_->rvfi_csr_satp;
+        csr.pmpcfg0 = dut_->rvfi_csr_pmpcfg0;
+        csr.pmpaddr.at(0U) = dut_->rvfi_csr_pmpaddr0;
+        csr.pmpaddr.at(1U) = dut_->rvfi_csr_pmpaddr1;
+        csr.pmpaddr.at(2U) = dut_->rvfi_csr_pmpaddr2;
+        csr.pmpaddr.at(3U) = dut_->rvfi_csr_pmpaddr3;
+        csr.pmpaddr.at(4U) = dut_->rvfi_csr_pmpaddr4;
+        csr.pmpaddr.at(5U) = dut_->rvfi_csr_pmpaddr5;
+        csr.pmpaddr.at(6U) = dut_->rvfi_csr_pmpaddr6;
+        csr.pmpaddr.at(7U) = dut_->rvfi_csr_pmpaddr7;
+        return csr;
+    }
+
+    // The authoritative 32 KiB BRAM byte array inside the Verilator model.
+    // Verilator keeps unpacked byte arrays as a contiguous `VlUnpacked<CData>`
+    // member, so Spike's `addr_to_mem` can point straight at it.
+    [[nodiscard]] std::span<std::uint8_t> bram_bytes() noexcept {
+        auto* root = static_cast<Vingrid_fabric_sim_top___024root*>(dut_->rootp);
+        return std::span<std::uint8_t>{root->ingrid_fabric_sim_top__DOT__bram_mem.data(),
+                                       static_cast<std::size_t>(INGRID_BRAM_SIZE)};
+    }
+
+    [[nodiscard]] static std::array<std::uint32_t, 16>
+    palette_from_wide(const VlWide<12>& wide) noexcept {
+        std::array<std::uint32_t, 16> out{};
+        for (std::size_t i = 0U; i < out.size(); ++i) {
+            const std::size_t bit = i * 24U;
+            const std::size_t word = bit / 32U;
+            const std::size_t shift = bit % 32U;
+            std::uint64_t value = static_cast<std::uint64_t>(wide.data()[word]) >> shift;
+            if (shift != 0U) {
+                value |= static_cast<std::uint64_t>(wide.data()[word + 1U]) << (32U - shift);
+            }
+            out.at(i) = static_cast<std::uint32_t>(value & 0xFFFFFFULL);
+        }
+        return out;
+    }
+
+    [[nodiscard]] ingrid_sim::CosimHdmiState sample_hdmi_state() const {
+        ingrid_sim::CosimHdmiState state{};
+        state.ctrl = dut_->cosim_hdmi_ctrl_reg;
+        state.scroll_row = dut_->cosim_hdmi_scroll_row_reg;
+        state.cursor_pos = dut_->cosim_hdmi_cursor_pos_reg;
+        state.cursor_shape = dut_->cosim_hdmi_cursor_shape_reg;
+        state.border_rgb = dut_->cosim_hdmi_border_rgb_reg;
+        state.palette = palette_from_wide(dut_->cosim_hdmi_palette_reg);
+        state.mode_timing_h = dut_->cosim_hdmi_mode_timing_h_reg;
+        state.mode_timing_v = dut_->cosim_hdmi_mode_timing_v_reg;
+        state.mode_config = dut_->cosim_hdmi_mode_config_reg;
+        state.frame_count = dut_->cosim_hdmi_frame_count_reg;
+        state.irq_enable = dut_->cosim_hdmi_irq_enable_reg;
+        state.irq_pending = dut_->cosim_hdmi_irq_pending_reg;
+        state.cfg_req_tog = dut_->cosim_hdmi_cfg_req_tog != 0U;
+        state.rearm_commit = dut_->cosim_hdmi_rearm_commit != 0U;
+        state.prev_in_flight = dut_->cosim_hdmi_prev_in_flight != 0U;
+        state.i2c_cfg_req_tog = dut_->cosim_hdmi_i2c_cfg_req_tog != 0U;
+        state.i2c_cfg_rearm = dut_->cosim_hdmi_i2c_cfg_rearm != 0U;
+        state.i2c_reinit_rearm = dut_->cosim_hdmi_i2c_reinit_rearm != 0U;
+        state.i2c_snap_hdmi_mode = dut_->cosim_hdmi_i2c_snap_hdmi_mode != 0U;
+        state.i2c_snap_hsync_neg = dut_->cosim_hdmi_i2c_snap_hsync_neg != 0U;
+        state.i2c_snap_vsync_neg = dut_->cosim_hdmi_i2c_snap_vsync_neg != 0U;
+        state.i2c_snap_aspect_16_9 = dut_->cosim_hdmi_i2c_snap_aspect_16_9 != 0U;
+        state.i2c_snap_avi_vic = dut_->cosim_hdmi_i2c_snap_avi_vic;
+        state.i2c_snap_do_reinit = dut_->cosim_hdmi_i2c_snap_do_reinit != 0U;
+        state.prev_hpd = dut_->cosim_hdmi_prev_hpd != 0U;
+        state.snap_ctrl = dut_->cosim_hdmi_snap_ctrl;
+        state.snap_scroll = dut_->cosim_hdmi_snap_scroll;
+        state.snap_cpos = dut_->cosim_hdmi_snap_cpos;
+        state.snap_cshp = dut_->cosim_hdmi_snap_cshp;
+        state.snap_border = dut_->cosim_hdmi_snap_border;
+        state.snap_palette = palette_from_wide(dut_->cosim_hdmi_snap_palette);
+        state.snap_timing_h = dut_->cosim_hdmi_snap_timing_h;
+        state.snap_timing_v = dut_->cosim_hdmi_snap_timing_v;
+        state.snap_mode_cfg = dut_->cosim_hdmi_snap_mode_cfg;
+        state.fb_q_a = dut_->cosim_hdmi_fb_q_a;
+        state.fb_rd_valid = dut_->cosim_hdmi_fb_rd_valid != 0U;
+        state.font_q_a = dut_->cosim_hdmi_font_q_a;
+        state.font_rd_valid = dut_->cosim_hdmi_font_rd_valid != 0U;
+        state.pll_mode = dut_->cosim_hdmi_pll_mode_q != 0U;
+        state.pll_n = dut_->cosim_hdmi_pll_n_q;
+        state.pll_m = dut_->cosim_hdmi_pll_m_q;
+        state.pll_c = dut_->cosim_hdmi_pll_c_q;
+        state.pll_k = dut_->cosim_hdmi_pll_k_q;
+        state.pll_bw = dut_->cosim_hdmi_pll_bw_q;
+        state.pll_cp = dut_->cosim_hdmi_pll_cp_q;
+        state.pll_vco = dut_->cosim_hdmi_pll_vco_q;
+        state.pll_relock_cnt = dut_->cosim_hdmi_pll_relock_cnt_q;
+        return state;
+    }
+
+    [[nodiscard]] ingrid_sim::CosimPlicState sample_plic_state() const {
+        ingrid_sim::CosimPlicState state{};
+        state.prio1 = dut_->cosim_plic_prio1;
+        state.prio2 = dut_->cosim_plic_prio2;
+        state.prio3 = dut_->cosim_plic_prio3;
+        state.prio4 = dut_->cosim_plic_prio4;
+        state.enable_m = dut_->cosim_plic_enable_m;
+        state.enable_s = dut_->cosim_plic_enable_s;
+        state.thresh_m = dut_->cosim_plic_thresh_m;
+        state.thresh_s = dut_->cosim_plic_thresh_s;
+        state.claimed = dut_->cosim_plic_claimed;
+        state.irq_m_external = dut_->cosim_plic_irq_m_external != 0U;
+        state.irq_s_external = dut_->cosim_plic_irq_s_external != 0U;
+        return state;
+    }
+
+    [[nodiscard]] ingrid_sim::CosimPeripheralPreEdge sample_peripheral_pre() const {
+        ingrid_sim::CosimPeripheralPreEdge pre{};
+        pre.core_cycles = core_cycles_;
+        pre.sim_time_ns = sim_time_ns();
+        pre.base_reset = dut_->base_reset != 0U;
+        pre.bus_gated = dut_->cosim_bus_gated != 0U;
+        pre.hdmi_soft_rst = dut_->hdmi_soft_rst != 0U;
+        pre.plic_soft_rst = dut_->cosim_plic_soft_rst != 0U;
+
+        pre.hdmi_ctrl_address = dut_->cosim_hdmi_ctrl_address;
+        pre.hdmi_ctrl_read = dut_->cosim_hdmi_ctrl_read != 0U;
+        pre.hdmi_ctrl_write = dut_->cosim_hdmi_ctrl_write != 0U;
+        pre.hdmi_ctrl_writedata = dut_->cosim_hdmi_ctrl_writedata;
+        pre.hdmi_ctrl_byteenable = dut_->cosim_hdmi_ctrl_byteenable;
+        pre.hdmi_ctrl_readdata = dut_->cosim_hdmi_ctrl_readdata;
+        pre.hdmi_ctrl_waitrequest = dut_->cosim_hdmi_ctrl_waitrequest != 0U;
+        pre.hdmi_ctrl_readdatavalid = dut_->cosim_hdmi_ctrl_readdatavalid != 0U;
+
+        pre.hdmi_pll_address = dut_->cosim_hdmi_pll_address;
+        pre.hdmi_pll_read = dut_->cosim_hdmi_pll_read != 0U;
+        pre.hdmi_pll_write = dut_->cosim_hdmi_pll_write != 0U;
+        pre.hdmi_pll_writedata = dut_->cosim_hdmi_pll_writedata;
+        pre.hdmi_pll_byteenable = dut_->cosim_hdmi_pll_byteenable;
+        pre.hdmi_pll_readdata = dut_->cosim_hdmi_pll_readdata;
+        pre.hdmi_pll_waitrequest = dut_->cosim_hdmi_pll_waitrequest != 0U;
+        pre.hdmi_pll_readdatavalid = dut_->cosim_hdmi_pll_readdatavalid != 0U;
+
+        pre.hdmi_font_address = dut_->cosim_hdmi_font_address;
+        pre.hdmi_font_read = dut_->cosim_hdmi_font_read != 0U;
+        pre.hdmi_font_write = dut_->cosim_hdmi_font_write != 0U;
+        pre.hdmi_font_writedata = dut_->cosim_hdmi_font_writedata;
+        pre.hdmi_font_byteenable = dut_->cosim_hdmi_font_byteenable;
+        pre.hdmi_font_readdata = dut_->cosim_hdmi_font_readdata;
+        pre.hdmi_font_waitrequest = dut_->cosim_hdmi_font_waitrequest != 0U;
+        pre.hdmi_font_readdatavalid = dut_->cosim_hdmi_font_readdatavalid != 0U;
+
+        pre.hdmi_fb_address = dut_->cosim_hdmi_fb_address;
+        pre.hdmi_fb_read = dut_->cosim_hdmi_fb_read != 0U;
+        pre.hdmi_fb_write = dut_->cosim_hdmi_fb_write != 0U;
+        pre.hdmi_fb_writedata = dut_->cosim_hdmi_fb_writedata;
+        pre.hdmi_fb_byteenable = dut_->cosim_hdmi_fb_byteenable;
+        pre.hdmi_fb_readdata = dut_->cosim_hdmi_fb_readdata;
+        pre.hdmi_fb_waitrequest = dut_->cosim_hdmi_fb_waitrequest != 0U;
+        pre.hdmi_fb_readdatavalid = dut_->cosim_hdmi_fb_readdatavalid != 0U;
+
+        pre.hdmi_inputs.vblank_sync = dut_->cosim_hdmi_vblank_sync != 0U;
+        pre.hdmi_inputs.vsync_pulse = dut_->cosim_hdmi_vsync_pulse != 0U;
+        pre.hdmi_inputs.cfg_ack_sync = dut_->cosim_hdmi_cfg_ack_sync != 0U;
+        pre.hdmi_inputs.i2c_cfg_ack_sync = dut_->cosim_hdmi_i2c_cfg_ack_sync != 0U;
+        pre.hdmi_inputs.i2c_done_sync = dut_->cosim_hdmi_i2c_done_sync != 0U;
+        pre.hdmi_inputs.hpd_sync = dut_->cosim_hdmi_hpd_sync != 0U;
+        pre.hdmi_inputs.i2c_nack_sync = dut_->cosim_hdmi_i2c_nack_sync != 0U;
+        pre.hdmi_inputs.pll_locked_sync = dut_->cosim_hdmi_pll_locked_sync != 0U;
+        pre.hdmi_inputs.i2c_init_count = dut_->cosim_hdmi_i2c_init_count;
+
+        pre.plic_address = dut_->cosim_plic_address;
+        pre.plic_read = dut_->cosim_plic_read != 0U;
+        pre.plic_write = dut_->cosim_plic_write != 0U;
+        pre.plic_writedata = dut_->cosim_plic_writedata;
+        pre.plic_byteenable = dut_->cosim_plic_byteenable;
+        pre.plic_readdata = dut_->cosim_plic_readdata;
+        pre.plic_waitrequest = dut_->cosim_plic_waitrequest != 0U;
+        pre.plic_readdatavalid = dut_->cosim_plic_readdatavalid != 0U;
+        pre.plic_irq_sources = dut_->cosim_plic_irq_sources;
+        return pre;
+    }
+
+    [[nodiscard]] ingrid_sim::CosimPeripheralPostEdge sample_peripheral_post() const {
+        ingrid_sim::CosimPeripheralPostEdge post{};
+        post.core_cycles = core_cycles_;
+        post.sim_time_ns = sim_time_ns();
+        post.base_reset = dut_->base_reset != 0U;
+        post.hdmi_soft_rst = dut_->hdmi_soft_rst != 0U;
+        post.plic_soft_rst = dut_->cosim_plic_soft_rst != 0U;
+        post.plic_irq_sources = dut_->cosim_plic_irq_sources;
+        post.hdmi_irq = dut_->hdmi_irq != 0U;
+        post.hdmi_state = sample_hdmi_state();
+        post.plic_state = sample_plic_state();
+        return post;
+    }
+
+    void report_cosim_failure(const std::string& detail) {
+        cosim_failed_ = true;
+        fmt::print(stderr, "spike-cosim: {}\n", detail);
+    }
+
+    // Called after every `clk_core` rising edge has been evaluated.
+    void service_cosim_core_cycle() {
+        if (cosim_ == nullptr) {
+            return;
+        }
+        if (!cosim_failed_) {
+            if (auto diag = cosim_->on_core_edge(peripheral_pre_, sample_peripheral_post());
+                diag.has_value()) {
+                report_cosim_failure(*diag);
+            }
+        }
+        const bool released = (dut_->core_released != 0U);
+        if (released && !cosim_core_released_ && !cosim_failed_) {
+            // Hard reset or `ingrid_bringup` warm restart released the core:
+            // Spike restarts at PC=0 with the RTL's reset CSR image while
+            // BRAM/DDR contents persist exactly like the hardware.
+            if (auto diag = cosim_->reset(sample_csr_snapshot()); diag.has_value()) {
+                report_cosim_failure(*diag);
+            }
+        }
+        cosim_core_released_ = released;
+        if (!released || cosim_failed_) {
+            return;
+        }
+        if (!rvfi_pending_.valid && !rvfi_pending_.trap) {
+            return;
+        }
+        maybe_inject_cosim_divergence(rvfi_pending_);
+        if (auto diag = cosim_->on_commit(rvfi_pending_, sample_csr_snapshot()); diag.has_value()) {
+            report_cosim_failure(*diag);
+        }
+    }
+
+    // Negative self-test: perturb the *observation* (not the RTL) once, exactly
+    // like a buggy RVFI tap would, so the checker must report a divergence.
+    void maybe_inject_cosim_divergence(ingrid_sim::RvfiEvent& ev) {
+        if (cosim_injected_ || opts_.cosim_inject.empty()) {
+            return;
+        }
+        if (ev.valid) {
+            ++cosim_retire_events_;
+        }
+        if (ev.trap) {
+            ++cosim_trap_events_;
+        }
+        const bool armed = cosim_retire_events_ > kCosimInjectAfterRetires;
+        const std::string& kind = opts_.cosim_inject;
+        bool fire = false;
+        if (kind == "rd") {
+            fire = ev.valid && ev.rd_wen && ev.rd_addr != 0U && armed;
+        } else if (kind == "next-pc") {
+            fire = ev.valid && armed;
+        } else if (kind == "trap-cause") {
+            fire = ev.trap && cosim_trap_events_ > 1U;
+        }
+        if (!fire) {
+            return;
+        }
+        cosim_injected_ = true;
+        if (kind == "rd") {
+            ev.rd_wdata ^= 0x1ULL;
+        } else if (kind == "next-pc") {
+            ev.next_pc += 4U;
+        } else {
+            ev.cause ^= 0x1ULL;
+        }
+        fmt::print(stderr,
+                   "spike-cosim: injected '{}' divergence at cycle {} pc=0x{:016x} "
+                   "(negative self-test)\n",
+                   kind, ev.core_cycles, ev.pc);
+    }
+
+    std::unique_ptr<ingrid_sim::SpikeCosim> cosim_;
+    ingrid_sim::RvfiEvent rvfi_pending_;
+    ingrid_sim::CosimPeripheralPreEdge peripheral_pre_;
+    bool cosim_core_released_ = false;
+    bool cosim_failed_ = false;
+    bool cosim_injected_ = false;
+    std::uint64_t cosim_retire_events_ = 0U;
+    std::uint64_t cosim_trap_events_ = 0U;
+#endif
 };
+
+// Baseline builds have no Spike dependency: the additive IPC query is still
+// available and reports an inactive addon.
+[[nodiscard]] bool fabric_cosim_failed(const FabricSimulator& sim) {
+#if defined(INGRID_SIM_COSIM) && INGRID_SIM_COSIM
+    return sim.cosim_failed();
+#else
+    (void)sim;
+    return false;
+#endif
+}
+
+[[nodiscard]] bool fabric_cosim_active(const FabricSimulator& sim) {
+#if defined(INGRID_SIM_COSIM) && INGRID_SIM_COSIM
+    return sim.cosim_active();
+#else
+    (void)sim;
+    return false;
+#endif
+}
+
+[[nodiscard]] FabricSimulator::CosimStatus fabric_cosim_status(const FabricSimulator& sim) {
+#if defined(INGRID_SIM_COSIM) && INGRID_SIM_COSIM
+    return sim.cosim_status();
+#else
+    (void)sim;
+    return FabricSimulator::CosimStatus{};
+#endif
+}
 
 bool handle_client(int client_fd, FabricSimulator& sim, bool& shutdown_requested) {
     while (!stop_requested()) {
@@ -1320,6 +1780,14 @@ bool handle_client(int client_fd, FabricSimulator& sim, bool& shutdown_requested
         }
 
         std::vector<std::uint8_t> resp_payload;
+
+        if (fabric_cosim_failed(sim) && !opcode_allowed_after_cosim_failure(*opcode)) {
+            resp.status = Status::InternalError;
+            if (!send_response(client_fd, resp)) {
+                return false;
+            }
+            continue;
+        }
 
         switch (*opcode) {
         case Opcode::Ping:
@@ -1444,6 +1912,23 @@ bool handle_client(int client_fd, FabricSimulator& sim, bool& shutdown_requested
             }
             break;
 
+        case Opcode::GetCosimStats: {
+            // Additive, backward-compatible status query. Always succeeds:
+            // baselines built without INGRID_SIM_COSIM report `active = 0` and
+            // all-zero counters. Payload: u64 traps, u64 interrupts,
+            // u64 MMIO reads (little-endian).
+            const FabricSimulator::CosimStatus stats = fabric_cosim_status(sim);
+            resp.value = stats.committed_insns;
+            resp.extra = stats.mismatches;
+            resp.reserved = stats.active ? 1U : 0U;
+            resp_payload.resize(24U);
+            store_le64(std::span<std::uint8_t>{resp_payload}.subspan(0U, 8U), stats.traps);
+            store_le64(std::span<std::uint8_t>{resp_payload}.subspan(8U, 8U), stats.interrupts);
+            store_le64(std::span<std::uint8_t>{resp_payload}.subspan(16U, 8U), stats.mmio_reads);
+            resp.data_len = static_cast<std::uint32_t>(resp_payload.size());
+            break;
+        }
+
         case Opcode::UartTakeTx: {
             std::uint32_t remaining = 0U;
             resp_payload = sim.uart_take_tx(req.width_or_len, remaining);
@@ -1495,6 +1980,12 @@ void print_usage(std::string_view argv0) {
                "  --ddr-read-latency <N>     DDR avm_ddr read latency cycles, 0=same-edge "
                "(default: {})\n"
                "  --trace <VCD_PATH>         Dump VCD waveform (requires VM_TRACE build)\n"
+               "  --cosim                    Enable Spike tandem lockstep checking "
+               "(requires an INGRID_SIM_COSIM build)\n"
+               "  --cosim-trace <PATH>       Write a commit/mismatch trace log "
+               "(requires --cosim)\n"
+               "  --cosim-inject-mismatch <KIND>  Checker self-test: perturb one observed\n"
+               "                             commit (rd|next-pc|trap-cause)\n"
                "  -h, --help                 Show this help\n",
                argv0, static_cast<std::uint64_t>(INGRID_CORE_CLOCK_HZ), kDefaultCorePhasePs,
                kDefaultDdrWaitCycles, kDefaultDdrReadLatency);
@@ -1630,6 +2121,24 @@ int main(int argc, char** argv) {
                 return 2;
             }
             opts.trace_path = std::string{*val};
+        } else if (arg == "--cosim") {
+            opts.cosim = true;
+        } else if (arg == "--cosim-trace") {
+            const auto val = need_val("--cosim-trace");
+            if (!val.has_value()) {
+                return 2;
+            }
+            opts.cosim_trace_path = std::string{*val};
+            opts.cosim = true;
+        } else if (arg == "--cosim-inject-mismatch") {
+            const auto val = need_val("--cosim-inject-mismatch");
+            if (!val.has_value() || (*val != "rd" && *val != "next-pc" && *val != "trap-cause")) {
+                fmt::print(stderr,
+                           "error: --cosim-inject-mismatch expects rd|next-pc|trap-cause\n");
+                return 2;
+            }
+            opts.cosim_inject = std::string{*val};
+            opts.cosim = true;
         } else {
             fmt::print(stderr, "error: unknown option: {}\n", arg);
             print_usage(program_name);
@@ -1647,6 +2156,16 @@ int main(int argc, char** argv) {
     if (!opts.trace_path.empty()) {
         fmt::print(stderr,
                    "error: --trace requested but simulator was compiled without VM_TRACE\n");
+        return 2;
+    }
+#endif
+
+#if !(defined(INGRID_SIM_COSIM) && INGRID_SIM_COSIM)
+    if (opts.cosim) {
+        fmt::print(stderr, "error: --cosim requested but this simulator was built without "
+                           "INGRID_SIM_COSIM\n"
+                           "       build the addon with: uv run ingrid build hps-sim-cosim "
+                           "(toolchain/install-spike.sh)\n");
         return 2;
     }
 #endif
@@ -1736,5 +2255,16 @@ int main(int argc, char** argv) {
         ::close(client_fd);
     }
 
+    if (fabric_cosim_active(sim) || fabric_cosim_failed(sim)) {
+        const FabricSimulator::CosimStatus stats = fabric_cosim_status(sim);
+        fmt::print(stderr,
+                   "spike-cosim: committed={} traps={} interrupts={} mmio_reads={} mismatches={}\n",
+                   stats.committed_insns, stats.traps, stats.interrupts, stats.mmio_reads,
+                   stats.mismatches);
+    }
+    if (fabric_cosim_failed(sim)) {
+        fmt::print(stderr, "spike-cosim: simulation ended with architectural divergence(s)\n");
+        return 1;
+    }
     return 0;
 }

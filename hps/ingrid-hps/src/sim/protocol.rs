@@ -68,6 +68,10 @@ pub enum SimOpcode {
     ReadDdr = 18,
     SetDdrConfig = 19,
     GetDdrStats = 20,
+    /// Spike tandem lockstep progress/mismatch counters (additive query).
+    /// Always succeeds; baselines built without `INGRID_SIM_COSIM` report
+    /// `active = false` and zero counters.
+    GetCosimStats = 21,
 }
 
 impl SimOpcode {
@@ -93,6 +97,7 @@ impl SimOpcode {
             18 => Some(SimOpcode::ReadDdr),
             19 => Some(SimOpcode::SetDdrConfig),
             20 => Some(SimOpcode::GetDdrStats),
+            21 => Some(SimOpcode::GetCosimStats),
             _ => None,
         }
     }
@@ -282,6 +287,21 @@ pub struct SimDdrStats {
     pub core_reads: u32,
     pub core_writes: u32,
     pub violation_count: u32,
+}
+
+/// Spike tandem lockstep co-simulation counters (`OP_GET_COSIM_STATS`).
+///
+/// `active` is true only when the simulator was built with
+/// `INGRID_SIM_COSIM=1`, `--cosim` was passed, and no architectural divergence
+/// has been detected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SimCosimStats {
+    pub active: bool,
+    pub committed_insns: u64,
+    pub traps: u64,
+    pub interrupts: u64,
+    pub mmio_reads: u64,
+    pub mismatches: u32,
 }
 
 /// Internal call error separating typed simulator statuses from transport failures.
@@ -649,6 +669,29 @@ impl SimClient {
             core_reads: (resp.value & 0xFFFF_FFFF) as u32,
             core_writes: (resp.value >> 32) as u32,
             violation_count: resp.extra,
+        })
+    }
+
+    /// Spike tandem lockstep counters; also available on baselines that were
+    /// built without the co-simulation addon (`active = false`, zeros).
+    pub fn get_cosim_stats(&self) -> Result<SimCosimStats, BackendError> {
+        let req = RequestHeader::new(SimOpcode::GetCosimStats);
+        let (resp, payload) = self
+            .expect_ok(&req, &[])
+            .map_err(|e| e.into_backend_error("GET_COSIM_STATS"))?;
+        let read_u64 = |offset: usize| -> u64 {
+            payload
+                .get(offset..offset + 8)
+                .map(|bytes| u64::from_le_bytes(bytes.try_into().expect("8-byte slice")))
+                .unwrap_or(0)
+        };
+        Ok(SimCosimStats {
+            active: resp.reserved & 1 != 0,
+            committed_insns: resp.value,
+            traps: read_u64(0),
+            interrupts: read_u64(8),
+            mmio_reads: read_u64(16),
+            mismatches: resp.extra,
         })
     }
 

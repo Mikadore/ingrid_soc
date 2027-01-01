@@ -236,6 +236,8 @@ def fake_repo(tmp_path: Path) -> Path:
         "sim/verilator/ingrid_fabric_sim_top.sv",
         "sim/verilator/ingrid_fabric_sim.cpp",
         "sim/verilator/sim_protocol.hpp",
+        "sim/verilator/spike_cosim.cpp",
+        "sim/verilator/spike_cosim.hpp",
         "sim/verilator/CMakeLists.txt",
         "sim/verilator/conanfile.txt",
         "sim/verilator/conan.lock",
@@ -253,6 +255,18 @@ def fake_repo(tmp_path: Path) -> Path:
     _touch(root / "quartus" / "de10_nano_pins.tcl")
     _touch(root / "quartus" / "de10_nano.sdc")
     _touch(root / "platform" / "hps_minimal.tcl")
+    (root / "build" / "src" / "opensbi").mkdir(parents=True, exist_ok=True)
+    for path in (
+        "platform/opensbi/build_opensbi.py",
+        "platform/opensbi/audit_opensbi.py",
+        "platform/opensbi/opensbi-ingrid-kbuild.patch",
+        "platform/opensbi/configs/ingrid_defconfig",
+        "platform/opensbi/drivers/fdt_serial_ingrid.c",
+        "platform/opensbi/drivers/fdt_timer_ingrid.c",
+        "platform/opensbi/drivers/fdt_ipi_ingrid.c",
+        "platform/opensbi/drivers/fdt_reset_ingrid.c",
+    ):
+        _touch(root / path)
     _touch(root / "Bender.yml", "package:\n  name: fake-ingrid\n")
     _touch(root / "Bender.lock", "packages: {}\n")
     _touch(root / "swim.toml", 'name = "ingrid_spade"\n')
@@ -289,6 +303,14 @@ def fake_repo(tmp_path: Path) -> Path:
     _fake_exe(tc / "riscv-none-elf-objcopy", "GNU objcopy 2.44")
     _fake_exe(tc / "riscv-none-elf-objdump", "GNU objdump 2.44")
     _fake_exe(root / "toolchain" / "zig-0.17.1" / "zig", "0.17.1")
+    # Optional pinned Spike drop (riscv-isa-sim / libriscv) for hps-sim-cosim.
+    spike = root / "toolchain" / "spike-7d673bdd2582"
+    _fake_exe(spike / "bin" / "spike", "Usage: spike [host options] <target program>")
+    _touch(spike / "include" / "riscv" / "processor.h", "// fixture\n")
+    _touch(spike / "include" / "riscv" / "config.h", "// fixture\n")
+    for archive in ("libriscv.a", "libdisasm.a", "libsoftfloat.a", "libfdt.a"):
+        _touch(spike / "lib" / archive, "!<arch>\n")
+    _touch(root / "toolchain" / "install-spike.sh", "#!/usr/bin/env bash\n")
     return root
 
 

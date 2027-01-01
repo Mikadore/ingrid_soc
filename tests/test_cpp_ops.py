@@ -261,3 +261,174 @@ class TestBuildHpsSimFlow:
         assert (root / "build/sim/verilator-hps/conan.profile").is_file()
         assert (root / "build/sim/verilator-hps/ingrid_fabric_sim").is_file()
         assert (root / "build/sim/verilator-hps/compile_commands.json").read_text() == "[]\n"
+
+
+class TestBuildHpsSimCosim:
+    def _setup(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        root = tmp_path / "repo"
+        (root / "sim" / "verilator").mkdir(parents=True)
+        (root / "sim" / "verilator" / "conan.lock").write_text("{}\n")
+        (root / "build" / "hdl").mkdir(parents=True)
+        (root / "build" / "hdl" / "ingrid_fabric_sim_top.f").write_text("foo.sv\n")
+        (root / "build" / "generated").mkdir(parents=True)
+        spike_prefix = root / "toolchain" / "spike-pin"
+        (spike_prefix / "include" / "riscv").mkdir(parents=True)
+        (spike_prefix / "include" / "riscv" / "processor.h").write_text("// hdr\n")
+        (spike_prefix / "lib").mkdir(parents=True)
+
+        vroot = tmp_path / "vroot"
+        vroot.mkdir()
+        (vroot / "verilator-config.cmake").write_text("# fake\n")
+
+        cxx = tmp_path / "bin" / "g++"
+        cmake = tmp_path / "bin" / "cmake"
+        conan = tmp_path / "bin" / "conan"
+        verilator = tmp_path / "bin" / "verilator"
+        cxx.parent.mkdir(parents=True)
+        for p in (cxx, cmake, conan, verilator):
+            p.write_text("#!/bin/sh\n")
+            p.chmod(0o755)
+
+        monkeypatch.setattr(
+            cpp_ops,
+            "probe_cxx_compiler",
+            lambda _cxx, **_kw: cpp_ops.CompilerInfo("gcc", "16", "libstdc++11", None),
+        )
+        monkeypatch.setattr(
+            cpp_ops,
+            "resolve_verilator_root",
+            lambda _verilator, **_kw: vroot,
+        )
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, *, env, cwd):
+            argv = list(cmd)
+            calls.append(argv)
+            if argv[0] == str(conan):
+                out_flag = next(a for a in argv if a.startswith("--output-folder="))
+                out_dir = Path(out_flag.partition("=")[2])
+                tc = out_dir / "build" / "Release" / "generators" / "conan_toolchain.cmake"
+                tc.parent.mkdir(parents=True, exist_ok=True)
+                tc.write_text("# fake conan toolchain\n")
+            elif argv[0] == str(cmake) and "--build" in argv:
+                bdir = Path(argv[argv.index("--build") + 1])
+                bdir.mkdir(parents=True, exist_ok=True)
+                exe = bdir / "ingrid_fabric_sim"
+                exe.write_text("#!/bin/sh\necho ok\n")
+                exe.chmod(0o755)
+                (bdir / "compile_commands.json").write_text("[]\n")
+
+        monkeypatch.setattr(cpp_ops, "_run_checked", fake_run)
+        return root, spike_prefix, cxx, cmake, conan, verilator, calls
+
+    def test_cosim_flags_reach_cmake_and_outputs_are_published(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        root, spike_prefix, cxx, cmake, conan, verilator, calls = self._setup(
+            tmp_path, monkeypatch
+        )
+        cpp_ops.build_hps_sim(
+            root=root,
+            source_dir=Path("sim/verilator"),
+            lockfile=Path("sim/verilator/conan.lock"),
+            flist=Path("build/hdl/ingrid_fabric_sim_top.f"),
+            generated_dir=Path("build/generated"),
+            build_dir=Path("build/sim/verilator-hps-cosim"),
+            cmake_dir=Path("build/sim/verilator-hps-cosim/cmake"),
+            binary=Path("build/sim/verilator-hps-cosim/ingrid_fabric_sim"),
+            compile_commands=Path("build/sim/verilator-hps-cosim/compile_commands.json"),
+            target="ingrid_fabric_sim",
+            build_type="Release",
+            cxx=cxx,
+            cmake=cmake,
+            conan=conan,
+            verilator=verilator,
+            cosim=True,
+            spike_prefix=spike_prefix,
+        )
+        _, cmake_cfg, _ = calls
+        assert "-DINGRID_SIM_COSIM=ON" in cmake_cfg
+        assert f"-DINGRID_SPIKE_PREFIX={spike_prefix.resolve()}" in cmake_cfg
+        assert (root / "build/sim/verilator-hps-cosim/ingrid_fabric_sim").is_file()
+        assert (root / "build/sim/verilator-hps-cosim/compile_commands.json").is_file()
+
+    def test_baseline_build_disables_cosim(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        root, _spike, cxx, cmake, conan, verilator, calls = self._setup(
+            tmp_path, monkeypatch
+        )
+        cpp_ops.build_hps_sim(
+            root=root,
+            source_dir=Path("sim/verilator"),
+            lockfile=Path("sim/verilator/conan.lock"),
+            flist=Path("build/hdl/ingrid_fabric_sim_top.f"),
+            generated_dir=Path("build/generated"),
+            build_dir=Path("build/sim/verilator-hps"),
+            cmake_dir=Path("build/sim/verilator-hps/cmake"),
+            binary=Path("build/sim/verilator-hps/ingrid_fabric_sim"),
+            compile_commands=Path("build/sim/verilator-hps/compile_commands.json"),
+            target="ingrid_fabric_sim",
+            build_type="Release",
+            cxx=cxx,
+            cmake=cmake,
+            conan=conan,
+            verilator=verilator,
+        )
+        _, cmake_cfg, _ = calls
+        assert "-DINGRID_SIM_COSIM=OFF" in cmake_cfg
+        assert not any(arg.startswith("-DINGRID_SPIKE_PREFIX") for arg in cmake_cfg)
+
+    def test_cosim_without_prefix_fails_fast(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        root, _spike, cxx, cmake, conan, verilator, _calls = self._setup(
+            tmp_path, monkeypatch
+        )
+        with pytest.raises(RuntimeError, match="spike-prefix"):
+            cpp_ops.build_hps_sim(
+                root=root,
+                source_dir=Path("sim/verilator"),
+                lockfile=Path("sim/verilator/conan.lock"),
+                flist=Path("build/hdl/ingrid_fabric_sim_top.f"),
+                generated_dir=Path("build/generated"),
+                build_dir=Path("build/sim/verilator-hps-cosim"),
+                cmake_dir=Path("build/sim/verilator-hps-cosim/cmake"),
+                binary=Path("build/sim/verilator-hps-cosim/ingrid_fabric_sim"),
+                compile_commands=Path("build/sim/verilator-hps-cosim/compile_commands.json"),
+                target="ingrid_fabric_sim",
+                build_type="Release",
+                cxx=cxx,
+                cmake=cmake,
+                conan=conan,
+                verilator=verilator,
+                cosim=True,
+            )
+
+    def test_incomplete_spike_prefix_fails_fast(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        root, spike_prefix, cxx, cmake, conan, verilator, _calls = self._setup(
+            tmp_path, monkeypatch
+        )
+        (spike_prefix / "include" / "riscv" / "processor.h").unlink()
+        with pytest.raises(RuntimeError, match="processor.h"):
+            cpp_ops.build_hps_sim(
+                root=root,
+                source_dir=Path("sim/verilator"),
+                lockfile=Path("sim/verilator/conan.lock"),
+                flist=Path("build/hdl/ingrid_fabric_sim_top.f"),
+                generated_dir=Path("build/generated"),
+                build_dir=Path("build/sim/verilator-hps-cosim"),
+                cmake_dir=Path("build/sim/verilator-hps-cosim/cmake"),
+                binary=Path("build/sim/verilator-hps-cosim/ingrid_fabric_sim"),
+                compile_commands=Path("build/sim/verilator-hps-cosim/compile_commands.json"),
+                target="ingrid_fabric_sim",
+                build_type="Release",
+                cxx=cxx,
+                cmake=cmake,
+                conan=conan,
+                verilator=verilator,
+                cosim=True,
+                spike_prefix=spike_prefix,
+            )

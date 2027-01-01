@@ -6,7 +6,7 @@
 // Request:  32-byte header + optional payload (`width_or_len` bytes for
 //           Opcode::LoadBram, Opcode::UartPushRx, and Opcode::LoadDdr).
 // Response: 24-byte header + optional payload (`data_len` bytes for
-//           Opcode::UartTakeTx and Opcode::ReadDdr).
+//           Opcode::UartTakeTx, Opcode::ReadDdr and Opcode::GetCosimStats).
 #pragma once
 
 #include <array>
@@ -65,6 +65,10 @@ enum class Opcode : std::uint8_t {
     ReadDdr = 18U,
     SetDdrConfig = 19U,
     GetDdrStats = 20U,
+    // Backward-compatible additive query: Spike tandem lockstep counters.
+    // Always succeeds (also on baselines built without INGRID_SIM_COSIM, where
+    // `reserved` bit0 is clear and every counter is zero).
+    GetCosimStats = 21U,
 };
 
 struct RequestHeader {
@@ -149,6 +153,8 @@ struct ResponseHeader {
         return Opcode::SetDdrConfig;
     case static_cast<std::uint16_t>(Opcode::GetDdrStats):
         return Opcode::GetDdrStats;
+    case static_cast<std::uint16_t>(Opcode::GetCosimStats):
+        return Opcode::GetCosimStats;
     default:
         return std::nullopt;
     }

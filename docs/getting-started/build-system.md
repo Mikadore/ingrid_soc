@@ -71,9 +71,9 @@ flowchart LR
 uv run ingrid --help
 uv run ingrid doctor [--target soc|spade|firmware|hps|linux|sd-image|all]
 uv run ingrid graph [soc|spade|firmware|hps|image|all] [--list] [--no-generate]
-uv run ingrid build [soc|spade|firmware|hps|hps-sim|linux|sd-image|docs] [--dry-run] [-j N]
+uv run ingrid build [soc|spade|firmware|hps|hps-sim|hps-sim-cosim|linux|sd-image|docs] [--dry-run] [-j N]
 uv run ingrid lint [rtl|cpp|all] [--dry-run]
-uv run ingrid test [smoke|spade|hps|hps-sim|sw|lint|lint-cpp|all] [--sim verilator|questa]
+uv run ingrid test [smoke|spade|hps|hps-sim|hps-sim-cosim|sw|lint|lint-cpp|all] [--sim verilator|questa]
 uv run ingrid sources list | status | fetch [--source NAME] [--dry-run]
 uv run ingrid deploy          # planned; reports blockers, does nothing
 uv run ingrid test-hardware   # planned; reports blockers, does nothing

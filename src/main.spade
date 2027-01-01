@@ -370,6 +370,84 @@ entity ingrid_spade_core(
     fence_i_req: inv bool,
     halt: inv bool, halt_reason: inv HaltReason, halt_pc: inv uint<64>,
     dbg_value: inv uint<64>,
+    // ------------------------------------------------------------------
+    // RVFI-lite commit/trap observation tap (RV64G lockstep co-simulation).
+    //
+    // Simulation-only debug bundle used by `sim/verilator` to drive a Spike
+    // (`riscv-isa-sim` / `libriscv`) tandem checker. It is pure fan-out of
+    // existing architectural state: no new flip-flops and no logic on any
+    // functional path. `ingrid_spade_core_wrapper` leaves these outputs
+    // unconnected (`platform/ghrd/ip/ingrid_spade_core_hw.tcl` is unchanged),
+    // so Quartus synthesis trims the whole bundle and core Fmax is untouched.
+    //
+    // Event semantics:
+    //   rvfi_valid    : one retired instruction in this `clk_core` cycle.
+    //   rvfi_trap     : one committed trap (exception or interrupt).
+    //   rvfi_intr     : the committed trap has the interrupt cause bit set.
+    //   rvfi_insn_*   : only valid when a real fetched instruction exists
+    //                   (never for a trap raised before fetch completed).
+    //   rvfi_priv     : privilege level before the commit.
+    //   rvfi_trap_to_s: the committed trap was delegated to S-mode.
+    //   rvfi_csr_*    : live (combinational) CSR state. The harness samples
+    //                   them after the retiring `clk_core` edge to observe
+    //                   post-commit values (CSR writes, trap entry, MRET).
+    // ------------------------------------------------------------------
+    rvfi_valid: inv bool,
+    rvfi_trap: inv bool,
+    rvfi_intr: inv bool,
+    rvfi_insn_valid: inv bool,
+    rvfi_pc: inv uint<64>,
+    rvfi_next_pc: inv uint<64>,
+    rvfi_insn: inv uint<32>,
+    rvfi_insn_len: inv uint<3>,
+    rvfi_rd_wen: inv bool,
+    rvfi_rd_addr: inv uint<5>,
+    rvfi_rd_wdata: inv uint<64>,
+    rvfi_priv: inv uint<2>,
+    rvfi_cause: inv uint<64>,
+    rvfi_tval: inv uint<64>,
+    rvfi_epc: inv uint<64>,
+    rvfi_trap_to_s: inv bool,
+    rvfi_mem_valid: inv bool,
+    rvfi_mem_write: inv bool,
+    rvfi_mem_size: inv uint<4>,
+    rvfi_mem_addr: inv uint<32>,
+    rvfi_mem_wdata: inv uint<64>,
+    rvfi_mem_rdata: inv uint<64>,
+    // Physical fetch addresses are kept separate from the shared data/MM
+    // translation registers: a data access or page-table walk may reuse
+    // `pa_r` before the instruction commits.
+    rvfi_fetch_addr: inv uint<32>,
+    rvfi_fetch_addr_plus_2: inv uint<32>,
+    rvfi_csr_mstatus: inv uint<64>,
+    rvfi_csr_mtvec: inv uint<64>,
+    rvfi_csr_mepc: inv uint<64>,
+    rvfi_csr_mcause: inv uint<64>,
+    rvfi_csr_mtval: inv uint<64>,
+    rvfi_csr_mie: inv uint<64>,
+    rvfi_csr_mip: inv uint<64>,
+    rvfi_csr_medeleg: inv uint<64>,
+    rvfi_csr_mideleg: inv uint<64>,
+    rvfi_csr_mcounteren: inv uint<64>,
+    rvfi_csr_mcountinhibit: inv uint<64>,
+    rvfi_csr_menvcfg: inv uint<64>,
+    rvfi_csr_senvcfg: inv uint<64>,
+    rvfi_csr_sscratch: inv uint<64>,
+    rvfi_csr_stvec: inv uint<64>,
+    rvfi_csr_sepc: inv uint<64>,
+    rvfi_csr_scause: inv uint<64>,
+    rvfi_csr_stval: inv uint<64>,
+    rvfi_csr_stimecmp: inv uint<64>,
+    rvfi_csr_satp: inv uint<64>,
+    rvfi_csr_pmpcfg0: inv uint<64>,
+    rvfi_csr_pmpaddr0: inv uint<64>,
+    rvfi_csr_pmpaddr1: inv uint<64>,
+    rvfi_csr_pmpaddr2: inv uint<64>,
+    rvfi_csr_pmpaddr3: inv uint<64>,
+    rvfi_csr_pmpaddr4: inv uint<64>,
+    rvfi_csr_pmpaddr5: inv uint<64>,
+    rvfi_csr_pmpaddr6: inv uint<64>,
+    rvfi_csr_pmpaddr7: inv uint<64>,
 ) {
     decl next_state;
     decl next_pc;
@@ -392,11 +470,14 @@ entity ingrid_spade_core(
     decl next_trap_cause;
     decl next_trap_tval;
     decl next_trap_epc;
+    decl next_trap_insn_valid;
     decl next_csr_old;
     decl next_csr_wdata;
     decl next_csr_wen;
     decl next_pa;
     decl next_pa_plus_2;
+    decl next_fetch_pa;
+    decl next_fetch_pa_plus_2;
     decl next_pa_eff_is_m;
     decl next_pa_pbmt;
     decl next_fetch_translated;
@@ -481,6 +562,9 @@ entity ingrid_spade_core(
     reg(clk) trap_cause_r: uint<64> reset(rst: 0u64) = next_trap_cause;
     reg(clk) trap_tval_r: uint<64> reset(rst: 0u64) = next_trap_tval;
     reg(clk) trap_epc_r: uint<64> reset(rst: 0u64) = next_trap_epc;
+    // Whether the fetched instruction word describes the committed trap (false
+    // for traps raised before an instruction word was fetched).
+    reg(clk) trap_insn_valid_r: bool reset(rst: false) = next_trap_insn_valid;
     // Latched CSR read/write values applied in CsrCommit (2-cycle split CSR).
     reg(clk) csr_old_r: uint<64> reset(rst: 0u64) = next_csr_old;
     reg(clk) csr_wdata_r: uint<64> reset(rst: 0u64) = next_csr_wdata;
@@ -488,6 +572,11 @@ entity ingrid_spade_core(
     // Registered Sv39 MMU translation results (keep MMU <-> shared-PMP inputs pure FFs).
     reg(clk) pa_r: uint<32> reset(rst: 0u32) = next_pa;
     reg(clk) pa_plus_2_r: uint<32> reset(rst: 0u32) = next_pa_plus_2;
+    // Observation-only fetch PA history. These registers have no consumers
+    // on the functional datapath and are trimmed with the unconnected QSys
+    // observation bundle.
+    reg(clk) fetch_pa_r: uint<32> reset(rst: 0u32) = next_fetch_pa;
+    reg(clk) fetch_pa_plus_2_r: uint<32> reset(rst: 0u32) = next_fetch_pa_plus_2;
     reg(clk) pa_eff_is_m_r: bool reset(rst: true) = next_pa_eff_is_m;
     reg(clk) pa_pbmt_r: uint<2> reset(rst: 0u2) = next_pa_pbmt;
     reg(clk) fetch_translated_r: bool reset(rst: false) = next_fetch_translated;
@@ -1399,6 +1488,28 @@ entity ingrid_spade_core(
     } else {
         pa_plus_2_r
     };
+    // Capture the actual physical addresses used for the instruction and its
+    // high half. In particular, a 32-bit instruction straddling a Sv39 page
+    // boundary gets its high half from `fetch_hi_translate_ok`, not from the
+    // shared data translation register or a wrapped `pa + 2`.
+    let next_fetch_pa = if fetch_translate_ok {
+        mmu.rsp_paddr
+    } else if fetching && !fetch_needs_mmu {
+        trunc(pc)
+    } else {
+        fetch_pa_r
+    };
+    let next_fetch_pa_plus_2 = if fetch_hi_translate_ok {
+        mmu.rsp_paddr
+    } else if fetch_translate_ok {
+        trunc(mmu.rsp_paddr + 2u32)
+    } else if fetching && !fetch_needs_mmu {
+        trunc(pc_plus_two_comb)
+    } else if fetching_hi && !fetch_needs_mmu {
+        trunc(pc_plus_2_r)
+    } else {
+        fetch_pa_plus_2_r
+    };
     let next_pa_eff_is_m = if data_translate_ok || cbo_translate_ok {
         mmu.rsp_eff_is_m_mode
     } else {
@@ -1480,6 +1591,10 @@ entity ingrid_spade_core(
     let next_trap_cause = if !in_trap_entry { pending_trap_cause } else { trap_cause_r };
     let next_trap_tval = if !in_trap_entry { pending_trap_tval } else { trap_tval_r };
     let next_trap_epc = if !in_trap_entry { pending_trap_epc } else { trap_epc_r };
+    // `fetched_r` describes the trap only when the instruction word was read
+    // successfully (execute/compute/mdu/data traps and the latched WFI wake).
+    let pending_trap_insn_valid = !(fetch_request_trap || fetch_response_trap);
+    let next_trap_insn_valid = if !in_trap_entry { pending_trap_insn_valid } else { trap_insn_valid_r };
 
     let next_csr_old = if csr_compute_ok { csr.csr_read_value } else { csr_old_r };
     let next_csr_wdata = if csr_compute_ok { csr.csr_write_value } else { csr_wdata_r };
@@ -1802,4 +1917,77 @@ entity ingrid_spade_core(
     set halt_reason = HaltReason::None;
     set halt_pc = 0u64;
     set dbg_value = dbg_read;
+
+    // ------------------------------------------------------------------
+    // RVFI-lite commit/trap observation tap (fan-out only).
+    // ------------------------------------------------------------------
+    // A WFI woken by a *taken* interrupt retires its `minstret` bump in the
+    // Wait state and reports the interrupt itself one cycle later from
+    // TrapEntry with `epc = pc + 4`. Reporting it as an instruction retire
+    // would claim a `next_pc` of `pc` (WFI has no sequential advance when the
+    // interrupt is taken), so only the trap event is emitted.
+    let rvfi_retire = instret_retire && !trap_commit && !wait_wake_trap;
+    let rvfi_is_mem_retire = load_commit || lr_commit || sc_success_commit
+        || store_commit || amo_commit;
+    let rvfi_is_mem_write = store_commit || sc_success_commit || amo_commit;
+    let rvfi_access_size: uint<4> = if prepared.is_atomic {
+        atomic_access_size(prepared.atomic_op)
+    } else {
+        memory_access_size(prepared.memory_op)
+    };
+    let rvfi_wb_en = wb_valid && (prepared.rd != 0u5);
+
+    set rvfi_valid = rvfi_retire;
+    set rvfi_trap = trap_commit;
+    set rvfi_intr = trap_commit && ((trap_cause_r & 0x8000000000000000u64) != 0u64);
+    set rvfi_insn_valid = if trap_commit { trap_insn_valid_r } else { rvfi_retire };
+    set rvfi_pc = pc;
+    set rvfi_next_pc = next_pc;
+    set rvfi_insn = fetched_r.raw_instruction;
+    set rvfi_insn_len = fetched_r.length_bytes;
+    set rvfi_rd_wen = rvfi_wb_en;
+    set rvfi_rd_addr = if rvfi_wb_en { prepared.rd } else { 0u5 };
+    set rvfi_rd_wdata = if rvfi_wb_en { wb_data } else { 0u64 };
+    set rvfi_priv = csr.privilege;
+    set rvfi_cause = trap_cause_r;
+    set rvfi_tval = trap_tval_r;
+    set rvfi_epc = trap_epc_r;
+    set rvfi_trap_to_s = csr.trap_to_s;
+    set rvfi_mem_valid = rvfi_is_mem_retire;
+    set rvfi_mem_write = rvfi_is_mem_write;
+    set rvfi_mem_size = if rvfi_is_mem_retire { rvfi_access_size } else { 0u4 };
+    set rvfi_mem_addr = data_pa32;
+    set rvfi_mem_wdata = if prepared.is_amo { amo_write_value } else { prepared.write_data };
+    set rvfi_mem_rdata = if prepared.is_amo { amo_old_r } else { load_value };
+    set rvfi_fetch_addr = fetch_pa_r;
+    set rvfi_fetch_addr_plus_2 = fetch_pa_plus_2_r;
+    set rvfi_csr_mstatus = csr.mstatus;
+    set rvfi_csr_mtvec = csr.mtvec;
+    set rvfi_csr_mepc = csr.mepc;
+    set rvfi_csr_mcause = csr.mcause;
+    set rvfi_csr_mtval = csr.mtval;
+    set rvfi_csr_mie = csr.mie;
+    set rvfi_csr_mip = csr.mip;
+    set rvfi_csr_medeleg = csr.medeleg;
+    set rvfi_csr_mideleg = csr.mideleg;
+    set rvfi_csr_mcounteren = csr.mcounteren;
+    set rvfi_csr_mcountinhibit = csr.mcountinhibit;
+    set rvfi_csr_menvcfg = csr.menvcfg;
+    set rvfi_csr_senvcfg = csr.senvcfg;
+    set rvfi_csr_sscratch = csr.sscratch;
+    set rvfi_csr_stvec = csr.stvec;
+    set rvfi_csr_sepc = csr.sepc;
+    set rvfi_csr_scause = csr.scause;
+    set rvfi_csr_stval = csr.stval;
+    set rvfi_csr_stimecmp = csr.stimecmp;
+    set rvfi_csr_satp = csr.satp;
+    set rvfi_csr_pmpcfg0 = csr.pmpcfg0;
+    set rvfi_csr_pmpaddr0 = csr.pmpaddr0;
+    set rvfi_csr_pmpaddr1 = csr.pmpaddr1;
+    set rvfi_csr_pmpaddr2 = csr.pmpaddr2;
+    set rvfi_csr_pmpaddr3 = csr.pmpaddr3;
+    set rvfi_csr_pmpaddr4 = csr.pmpaddr4;
+    set rvfi_csr_pmpaddr5 = csr.pmpaddr5;
+    set rvfi_csr_pmpaddr6 = csr.pmpaddr6;
+    set rvfi_csr_pmpaddr7 = csr.pmpaddr7;
 }

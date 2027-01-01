@@ -74,8 +74,11 @@ ALIAS_OPENSBI = "opensbi"
 ALIAS_LINUX_RV64 = "linux-rv64"
 ALIAS_HPS = "hps"
 ALIAS_HPS_SIM = "hps-sim"
+ALIAS_HPS_SIM_COSIM = "hps-sim-cosim"
 ALIAS_TEST_HPS = "test-hps-rust"
 ALIAS_TEST_HPS_SIM = "test-hps-sim"
+ALIAS_TEST_HPS_SIM_COSIM = "test-hps-sim-cosim"
+ALIAS_LINT_CPP_TIDY_COSIM = "lint-cpp-tidy-cosim"
 ALIAS_TEST_KERNEL_HOST = "test-kernel-host"
 ALIAS_TEST_SMOKE_VERILATOR = "test-smoke-verilator"
 ALIAS_TEST_SMOKE_QUESTA = "test-smoke-questa"
@@ -2759,6 +2762,7 @@ def _hps_sim(
     inv,
     flist_registry: set[str] | None = None,
     produced_outputs: frozenset[PurePosixPath] = frozenset(),
+    firmware_targets: Mapping[str, TargetResult] | None = None,
 ) -> tuple[list[NinjaEdge], list[NinjaAlias], list[TargetResult]]:
     """Build the standalone Verilator fabric binary, C++20 lint edges, and Rust E2E tests."""
     sim_cfg = project.hps_sim
@@ -2821,6 +2825,57 @@ def _hps_sim(
         )
         if b is not None
     ]
+
+    # --- Opt-in Spike (riscv-isa-sim) tandem lockstep addon discovery ------
+    # Absent Spike never blocks the baseline `hps-sim` targets: it only gates
+    # the `hps-sim-cosim` build/test addon and its optional clang-tidy edge.
+    cosim_cfg = sim_cfg.cosim
+    cosim_blockers: list[Blocker] = list(sim_blockers)
+    spike_prefix_arg: str = ""
+    if cosim_cfg is not None:
+        spike = inv.resolve(ToolId.SPIKE)
+        if not spike.found or spike.path is None:
+            spike_blocker = _missing_tool_blocker(
+                inv,
+                ToolId.SPIKE,
+                "required for the opt-in hps-sim-cosim tandem lockstep addon "
+                "(baseline hps-sim does not need it)",
+            )
+            assert spike_blocker is not None
+            cosim_blockers.append(spike_blocker)
+        else:
+            prefix = spike.path.parent.parent
+            missing_parts = [
+                rel
+                for rel in (
+                    "include/riscv/processor.h",
+                    "include/riscv/config.h",
+                    "lib/libriscv.a",
+                    "lib/libdisasm.a",
+                    "lib/libsoftfloat.a",
+                    "lib/libfdt.a",
+                )
+                if not (prefix / rel).is_file()
+            ]
+            if missing_parts:
+                cosim_blockers.append(
+                    Blocker(
+                        kind=BlockerKind.SOURCE_NOT_FETCHED,
+                        message=(
+                            f"Spike install at {prefix} is incomplete "
+                            f"(missing {', '.join(missing_parts)})"
+                        ),
+                        remedy=(
+                            "Run: toolchain/install-spike.sh "
+                            "(builds the pinned riscv-isa-sim commit into toolchain/spike-<pin>)"
+                        ),
+                    )
+                )
+            else:
+                try:
+                    spike_prefix_arg = str(prefix.relative_to(project.root))
+                except ValueError:
+                    spike_prefix_arg = str(prefix)
 
     if not sim_blockers:
         assert verilator.path is not None
@@ -3004,8 +3059,72 @@ def _hps_sim(
             )
         )
 
+    # Cosim-only clang-tidy edge (needs the Spike headers + the cosim build's
+    # compile_commands.json). Joins `lint-cpp` only when the addon is buildable.
+    cosim_tidy_stamp = _P("build/lint/cpp-tidy-cosim.stamp")
+    cosim_tidy_ready = False
+    if cosim_cfg is not None:
+        cosim_tidy_blockers = [*cosim_blockers, *tidy_blockers]
+        if not cosim_tidy_blockers:
+            cosim_tidy_cmd = shjoin(
+                [
+                    *clang_tidy.argv(),
+                    "-p",
+                    str(cosim_cfg.build_dir),
+                    f"--config-file={sim_cfg.clang_tidy_config}",
+                    *(str(src) for src in (*cosim_cfg.cpp_sources,)),
+                ]
+            )
+            edges.append(
+                NinjaEdge(
+                    rule="CPP_LINT_TIDY",
+                    outputs=(cosim_tidy_stamp,),
+                    inputs=(cosim_cfg.compile_commands, *cosim_cfg.cpp_sources),
+                    implicit=(
+                        *cosim_cfg.cpp_headers,
+                        *sim_cfg.cpp_headers,
+                        sim_cfg.clang_tidy_config,
+                    ),
+                    command=(
+                        f"mkdir -p build/lint && {cosim_tidy_cmd} && "
+                        f"touch {shq(str(cosim_tidy_stamp))}"
+                    ),
+                    description="clang-tidy C++20 analysis (Spike cosim addon)",
+                )
+            )
+            aliases.append(NinjaAlias(ALIAS_LINT_CPP_TIDY_COSIM, (str(cosim_tidy_stamp),)))
+            results.append(
+                TargetResult(
+                    name=ALIAS_LINT_CPP_TIDY_COSIM,
+                    group=TargetId.HPS,
+                    description="C++20 clang-tidy analysis of the Spike cosim addon",
+                    ready=True,
+                    in_group_alias=False,
+                    outputs=(str(cosim_tidy_stamp),),
+                    ninja_target=ALIAS_LINT_CPP_TIDY_COSIM,
+                )
+            )
+            cosim_tidy_ready = True
+        else:
+            results.append(
+                TargetResult(
+                    name=ALIAS_LINT_CPP_TIDY_COSIM,
+                    group=TargetId.HPS,
+                    description="C++20 clang-tidy analysis of the Spike cosim addon",
+                    ready=False,
+                    in_group_alias=False,
+                    outputs=(str(cosim_tidy_stamp),),
+                    blockers=tuple(cosim_tidy_blockers),
+                )
+            )
+
     format_stamp = _P("build/lint/cpp-format.stamp")
-    format_files = (*sim_cfg.cpp_sources, *sim_cfg.cpp_headers)
+    cosim_sources: tuple[PurePosixPath, ...] = ()
+    cosim_headers: tuple[PurePosixPath, ...] = ()
+    if cosim_cfg is not None:
+        cosim_sources = cosim_cfg.cpp_sources
+        cosim_headers = cosim_cfg.cpp_headers
+    format_files = (*sim_cfg.cpp_sources, *sim_cfg.cpp_headers, *cosim_sources, *cosim_headers)
     format_blockers = [
         b
         for b in (
@@ -3076,6 +3195,7 @@ def _hps_sim(
                 "--error-exitcode=1",
                 f"-I{sim_cfg.source_dir}",
                 f"-I{sim_cfg.generated_dir}",
+                *((f"-I{spike_prefix_arg}/include", f"-I{spike_prefix_arg}/include/riscv") if spike_prefix_arg else ()),
                 *(str(p) for p in format_files),
             ]
         )
@@ -3127,6 +3247,8 @@ def _hps_sim(
         lint_cpp_stamps = [str(tidy_stamp), str(format_stamp)]
         if cppcheck.found:
             lint_cpp_stamps.append(str(cppcheck_stamp))
+        if cosim_tidy_ready:
+            lint_cpp_stamps.append(str(cosim_tidy_stamp))
         aliases.append(NinjaAlias(ALIAS_LINT_CPP, tuple(lint_cpp_stamps)))
         cppcheck_note = " + cppcheck" if cppcheck.found else " (cppcheck optional, absent)"
         results.append(
@@ -3171,6 +3293,24 @@ def _hps_sim(
             if b is not None
         ),
     ]
+    # The E2E commands consume these artifacts directly. Reuse the firmware
+    # target blockers so a missing OpenSBI checkout/toolchain or DTC cannot
+    # leave an unproduced input in the generated Ninja manifest.
+    for target_name in (ALIAS_OPENSBI, ALIAS_DTB, ALIAS_INGRID_KERNEL):
+        target = (firmware_targets or {}).get(target_name)
+        if target is not None and target.ready:
+            continue
+        if target is not None and target.blockers:
+            for blocker in target.blockers:
+                if blocker not in test_blockers:
+                    test_blockers.append(blocker)
+        else:
+            test_blockers.append(
+                Blocker(
+                    kind=BlockerKind.MISSING_INPUT,
+                    message=f"HPS E2E tests require the {target_name} firmware producer",
+                )
+            )
 
     if not test_blockers:
         assert cargo.path is not None
@@ -3252,6 +3392,217 @@ def _hps_sim(
                 blockers=tuple(test_blockers),
             )
         )
+
+    # --- Opt-in Spike tandem lockstep addon: build + E2E edges ------------
+    if cosim_cfg is not None:
+        sim_common_inputs = (
+            (
+                flist,
+                *sim_cfg.cpp_sources,
+                *cosim_cfg.cpp_sources,
+            )
+            if not sim_blockers
+            else ()
+        )
+        if not cosim_blockers:
+            assert verilator.path is not None
+            assert bender.path is not None
+            assert cxx.path is not None
+            assert cmake.path is not None
+            assert conan.path is not None
+            assert python.path is not None
+            fs = project.filesets[sim_cfg.fileset]
+            cosim_argv = [
+                str(python.path),
+                "-m",
+                "pybuild.cpp_ops",
+                "build-hps-sim",
+                "--root",
+                str(project.root),
+                "--source-dir",
+                str(sim_cfg.source_dir),
+                "--lockfile",
+                str(sim_cfg.conan_lock),
+                "--flist",
+                str(flist),
+                "--generated-dir",
+                str(sim_cfg.generated_dir),
+                "--build-dir",
+                str(cosim_cfg.build_dir),
+                "--cmake-dir",
+                str(cosim_cfg.cmake_dir),
+                "--binary",
+                str(cosim_cfg.binary),
+                "--compile-commands",
+                str(cosim_cfg.compile_commands),
+                "--target",
+                sim_cfg.cmake_target,
+                "--build-type",
+                sim_cfg.build_type,
+                "--cxx",
+                str(cxx.path),
+                "--cmake",
+                str(cmake.path),
+                "--conan",
+                str(conan.path),
+                "--verilator",
+                str(verilator.path),
+                "--cosim",
+                "--spike-prefix",
+                spike_prefix_arg,
+            ]
+            if ninja.found and ninja.path is not None and not ninja.argv_prefix:
+                cosim_argv.extend(["--ninja", str(ninja.path)])
+
+            edges.append(
+                NinjaEdge(
+                    rule="VERILATOR_HPS_SIM",
+                    outputs=(cosim_cfg.binary, cosim_cfg.compile_commands),
+                    inputs=sim_common_inputs,
+                    implicit=(
+                        *fs.files,
+                        *sim_cfg.cpp_headers,
+                        *cosim_cfg.cpp_headers,
+                        *sim_cfg.generated_headers,
+                        sim_cfg.cmake_lists,
+                        sim_cfg.conanfile,
+                        sim_cfg.conan_lock,
+                        cosim_cfg.install_script,
+                        _P("pybuild/cpp_ops.py"),
+                    ),
+                    command=shjoin(cosim_argv),
+                    description=(
+                        f"cmake+conan build {sim_cfg.top_module} + Spike cosim (C++20) "
+                        f"-> {cosim_cfg.binary}"
+                    ),
+                )
+            )
+            aliases.append(
+                NinjaAlias(
+                    ALIAS_HPS_SIM_COSIM,
+                    (str(cosim_cfg.binary), str(cosim_cfg.compile_commands)),
+                )
+            )
+            results.append(
+                TargetResult(
+                    name=ALIAS_HPS_SIM_COSIM,
+                    group=TargetId.HPS,
+                    description=(
+                        "Verilator fabric simulator + Spike tandem lockstep addon "
+                        "(C++20, CMake + Conan 2)"
+                    ),
+                    ready=True,
+                    in_group_alias=False,
+                    outputs=(str(cosim_cfg.binary), str(cosim_cfg.compile_commands)),
+                    ninja_target=ALIAS_HPS_SIM_COSIM,
+                )
+            )
+        else:
+            results.append(
+                TargetResult(
+                    name=ALIAS_HPS_SIM_COSIM,
+                    group=TargetId.HPS,
+                    description=(
+                        "Verilator fabric simulator + Spike tandem lockstep addon "
+                        "(C++20, CMake + Conan 2)"
+                    ),
+                    ready=False,
+                    in_group_alias=False,
+                    outputs=(str(cosim_cfg.binary), str(cosim_cfg.compile_commands)),
+                    blockers=tuple(cosim_blockers),
+                )
+            )
+
+        cosim_test_blockers = [*cosim_blockers, *test_blockers]
+        if not cosim_test_blockers:
+            assert cargo.path is not None
+            hps = project.hps
+            cosim_bin_abs = str(project.root / str(cosim_cfg.binary))
+            root_abs = str(project.root)
+            cosim_env_prefix = (
+                f"INGRID_SIM_BIN={shq(cosim_bin_abs)} "
+                f"INGRID_ROOT={shq(root_abs)} "
+                "INGRID_SIM_COSIM=1 "
+                "INGRID_SIM_EXTRA_ARGS=--cosim "
+            )
+            cosim_cargo_cmds = [
+                cosim_env_prefix
+                + shjoin(
+                    [
+                        str(cargo.path),
+                        "test",
+                        "--locked",
+                        "--manifest-path",
+                        str(hps.manifest),
+                        "--target-dir",
+                        str(hps.cargo_dir),
+                        "-p",
+                        pkg,
+                        "--test",
+                        test_name,
+                    ]
+                )
+                for pkg, test_name in sim_cfg.test_targets
+            ]
+            cosim_test_inputs = tuple(
+                dict.fromkeys(
+                    (
+                        cosim_cfg.binary,
+                        *sim_cfg.firmware_inputs,
+                        *sim_cfg.extra_test_inputs,
+                        hps.manifest,
+                        hps.lockfile,
+                        *hps.sources,
+                        *hps.generated_inputs,
+                        *sim_cfg.test_sources,
+                    )
+                )
+            )
+            edges.append(
+                NinjaEdge(
+                    rule="CARGO_HPS_SIM_TEST",
+                    outputs=(cosim_cfg.test_stamp,),
+                    inputs=cosim_test_inputs,
+                    command=(
+                        "mkdir -p build/test && "
+                        + " && ".join(cosim_cargo_cmds)
+                        + f" && touch {shq(str(cosim_cfg.test_stamp))}"
+                    ),
+                    description=(
+                        "cargo Rust HPS <-> Verilator fabric E2E tests with Spike lockstep cosim"
+                    ),
+                )
+            )
+            aliases.append(
+                NinjaAlias(ALIAS_TEST_HPS_SIM_COSIM, (str(cosim_cfg.test_stamp),))
+            )
+            results.append(
+                TargetResult(
+                    name=ALIAS_TEST_HPS_SIM_COSIM,
+                    group=None,
+                    description=(
+                        "Rust HPS <-> Verilator fabric E2E tests with Spike tandem lockstep "
+                        "checking enabled"
+                    ),
+                    ready=True,
+                    outputs=(str(cosim_cfg.test_stamp),),
+                    ninja_target=ALIAS_TEST_HPS_SIM_COSIM,
+                )
+            )
+        else:
+            results.append(
+                TargetResult(
+                    name=ALIAS_TEST_HPS_SIM_COSIM,
+                    group=None,
+                    description=(
+                        "Rust HPS <-> Verilator fabric E2E tests with Spike tandem lockstep "
+                        "checking enabled"
+                    ),
+                    ready=False,
+                    outputs=(str(cosim_cfg.test_stamp),),
+                    blockers=tuple(cosim_test_blockers),
+                )
+            )
 
     return edges, aliases, results
 
@@ -4163,7 +4514,9 @@ def build_graph(
                 targets[r.name] = r
 
     collect((_image_container(project, inv),))
-    collect((_firmware(project, inv),))
+    firmware_parts = _firmware(project, inv)
+    collect((firmware_parts,))
+    firmware_targets = {result.name: result for result in firmware_parts[2]}
     collect((_hps(project, inv),))
     # The Bender flist edges are shared between the soc group (lint) and the
     # cocotb test edges: one registry keeps the graph single-producer.
@@ -4172,7 +4525,7 @@ def build_graph(
     collect((_spade(project, inv),))
     collect((_tests(project, inv, flist_registry),))
     produced_outputs = frozenset(out for edge in edges for out in edge.outputs)
-    collect((_hps_sim(project, inv, flist_registry, produced_outputs),))
+    collect((_hps_sim(project, inv, flist_registry, produced_outputs, firmware_targets),))
     collect((_linux(project, inv),))
     collect((_sd_image(project, inv),))
     collect((_docs(project, inv),))

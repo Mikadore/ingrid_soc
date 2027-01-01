@@ -10,7 +10,8 @@
 #
 # The image provides the ingrid CLI's open-source dependencies (ninja,
 # verilator, cmake, conan 2, clang-tidy, clang-format, cppcheck, qemu, uv,
-# git, the xPack RISC-V GCC). Pinned versions match the validated native
+# git, the xPack RISC-V GCC, and the pinned Spike/libriscv reference model used
+# by the opt-in `hps-sim-cosim` addon). Pinned versions match the validated native
 # baseline:
 #   verilator 5.046 (fedora 44 dnf), cocotb 2.0.1, cocotbext-axi 0.1.28,
 #   conan 2.36.0, xPack riscv-none-elf-gcc 15.2.0-1, qemu 10.x, ninja 1.x
@@ -42,6 +43,27 @@ ARG CONAN_VER=2.36.0
 RUN uv venv /opt/conan \
     && uv pip install --python /opt/conan/bin/python "conan==${CONAN_VER}"
 ENV PATH=/opt/conan/bin:${PATH}
+
+# Spike (riscv-isa-sim / libriscv), pinned exactly like
+# toolchain/install-spike.sh, for the opt-in `hps-sim-cosim` tandem lockstep
+# addon. Installed to /opt/spike (bin/spike + include/riscv + static libs).
+# The baseline `hps-sim` build never needs it.
+ARG SPIKE_PIN=7d673bdd2582a39e39d128167c80d0e068124f5d
+RUN dnf -y install autoconf automake \
+    && dnf clean all \
+    && git clone --quiet https://github.com/riscv-software-src/riscv-isa-sim.git /tmp/spike-src \
+    && git -C /tmp/spike-src checkout --quiet "$SPIKE_PIN" \
+    && git -C /tmp/spike-src submodule update --init --recursive --quiet \
+    && mkdir -p /tmp/spike-src/build \
+    && cd /tmp/spike-src/build \
+    && ../configure --prefix=/opt/spike >/dev/null \
+    && make -j"$(nproc)" >/dev/null \
+    && make install >/dev/null \
+    && cp libriscv.a libdisasm.a libsoftfloat.a libfdt.a /opt/spike/lib/ \
+    && cp config.h /opt/spike/include/riscv/config.h \
+    && /opt/spike/bin/spike --help >/dev/null 2>&1 \
+    && rm -rf /tmp/spike-src
+ENV PATH=/opt/spike/bin:${PATH}
 
 # xPack RISC-V toolchain (pinned)
 ARG XPACK_VER=15.2.0-1

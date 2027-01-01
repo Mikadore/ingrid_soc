@@ -601,6 +601,7 @@ class TestGeneration:
             "build/kernel/kernel.bin",
             "build/kernel/kernel-opensbi.bin",
             "build/generated/ingrid.dtb",
+            "build/opensbi/fw_jump.bin",
             "build/generated/ingrid_platform.json",
             "build/generated/ingrid_platform.rs",
             "Cargo.toml",
@@ -615,6 +616,118 @@ class TestGeneration:
         assert f"INGRID_ROOT={fake_repo}" in test_edge.command
         assert "-p ingrid-hps --test verilator_e2e" in test_edge.command
         assert "-p ingrid-hps-cli --test verilator_cli_e2e" in test_edge.command
+
+    def test_hps_sim_cosim_addon_edges_and_isolation(
+        self, fake_repo: Path, tool_env
+    ) -> None:
+        project = load_project(fake_repo)
+        inv = _inv(fake_repo, tool_env)
+        result = graph_gen.generate(project, inv)
+        manifest, _ = graph_gen.build_graph(project, inv)
+        c = result.content
+
+        assert "hps-sim-cosim" in result.aliases
+        assert "test-hps-sim-cosim" in result.aliases
+        assert "lint-cpp-tidy-cosim" in result.aliases
+        assert result.targets["hps-sim-cosim"].ready
+        assert not result.targets["hps-sim-cosim"].in_group_alias
+        assert result.targets["test-hps-sim-cosim"].ready
+        assert result.targets["lint-cpp-tidy-cosim"].ready
+        assert "build/lint/cpp-tidy-cosim.stamp" in result.targets["lint-cpp"].outputs
+        # The baseline stays ready and independent.
+        assert result.targets["hps-sim"].ready
+        assert result.targets["test-hps-sim"].ready
+        assert "build/lint/cpp-tidy-cosim.stamp" not in result.targets[
+            "hps-sim"
+        ].outputs
+
+        sim_edges = [e for e in manifest.edges if e.rule == "VERILATOR_HPS_SIM"]
+        assert len(sim_edges) == 2
+        baseline = next(
+            e for e in sim_edges if "hps-cosim" not in " ".join(map(str, e.outputs))
+        )
+        cosim = next(
+            e for e in sim_edges if "hps-cosim" in " ".join(map(str, e.outputs))
+        )
+        assert "--cosim" not in baseline.command
+        assert "--spike-prefix" not in baseline.command
+        assert "-DINGRID_SIM_COSIM" not in baseline.command
+        assert tuple(str(o) for o in cosim.outputs) == (
+            "build/sim/verilator-hps-cosim/ingrid_fabric_sim",
+            "build/sim/verilator-hps-cosim/compile_commands.json",
+        )
+        assert "--cosim" in cosim.command
+        assert "--spike-prefix toolchain/spike-7d673bdd2582" in cosim.command
+        assert "--build-dir build/sim/verilator-hps-cosim" in cosim.command
+        assert "--binary build/sim/verilator-hps-cosim/ingrid_fabric_sim" in cosim.command
+        assert "sim/verilator/spike_cosim.cpp" in map(str, cosim.inputs)
+        implicit = set(map(str, cosim.implicit))
+        for dep in (
+            "sim/verilator/spike_cosim.hpp",
+            "sim/verilator/ingrid_fabric_sim_top.sv",
+            "sim/verilator/CMakeLists.txt",
+            "toolchain/install-spike.sh",
+        ):
+            assert dep in implicit, dep
+
+        test_edges = [e for e in manifest.edges if e.rule == "CARGO_HPS_SIM_TEST"]
+        assert len(test_edges) == 2
+        cosim_test = next(
+            e for e in test_edges if "hps-sim-cosim-e2e" in " ".join(map(str, e.outputs))
+        )
+        assert "INGRID_SIM_COSIM=1 INGRID_SIM_EXTRA_ARGS=--cosim" in cosim_test.command
+        assert (
+            f"INGRID_SIM_BIN={fake_repo / 'build/sim/verilator-hps-cosim/ingrid_fabric_sim'}"
+            in cosim_test.command
+        )
+        assert "-p ingrid-hps --test verilator_e2e" in cosim_test.command
+        assert "-p ingrid-hps-cli --test verilator_cli_e2e" in cosim_test.command
+        cosim_test_inputs = set(map(str, cosim_test.inputs))
+        for dep in (
+            "build/opensbi/fw_jump.bin",
+            "build/generated/ingrid.dtb",
+            "build/kernel/kernel-opensbi.bin",
+        ):
+            assert dep in cosim_test_inputs, dep
+        assert result.targets["test-hps-sim-cosim"].outputs == (
+            "build/test/hps-sim-cosim-e2e.stamp",
+        )
+
+    def test_missing_spike_blocks_only_the_cosim_addon(
+        self, fake_repo: Path, tool_env
+    ) -> None:
+        import shutil
+
+        shutil.rmtree(fake_repo / "toolchain" / "spike-7d673bdd2582")
+        project = load_project(fake_repo)
+        result = graph_gen.generate(project, _inv(fake_repo, tool_env))
+        assert result.targets["hps-sim"].ready
+        assert "hps-sim" in result.aliases
+        assert result.targets["test-hps-sim"].ready
+        assert result.targets["lint-cpp"].ready
+        assert not result.targets["hps-sim-cosim"].ready
+        assert not result.targets["test-hps-sim-cosim"].ready
+        assert not result.targets["lint-cpp-tidy-cosim"].ready
+        assert "hps-sim-cosim" not in result.aliases
+        assert "test-hps-sim-cosim" not in result.aliases
+        assert "lint-cpp-tidy-cosim" not in result.aliases
+        assert "build/lint/cpp-tidy-cosim.stamp" not in result.targets["lint-cpp"].outputs
+        blockers = result.targets["hps-sim-cosim"].blockers
+        assert any(b.kind is BlockerKind.MISSING_TOOL for b in blockers)
+        assert any("toolchain/install-spike.sh" in b.remedy for b in blockers)
+
+    def test_incomplete_spike_install_blocks_the_cosim_addon(
+        self, fake_repo: Path, tool_env
+    ) -> None:
+        (fake_repo / "toolchain/spike-7d673bdd2582/lib/libriscv.a").unlink()
+        project = load_project(fake_repo)
+        result = graph_gen.generate(project, _inv(fake_repo, tool_env))
+        assert result.targets["hps-sim"].ready
+        assert not result.targets["hps-sim-cosim"].ready
+        assert any(
+            b.kind is BlockerKind.SOURCE_NOT_FETCHED
+            for b in result.targets["hps-sim-cosim"].blockers
+        )
 
     @pytest.mark.parametrize(
         "missing_tool", ["verilator", "swim", "bender", "g++", "cmake", "conan"]
@@ -690,6 +803,23 @@ class TestGeneration:
             b.kind is BlockerKind.MISSING_TOOL
             for b in result.targets["test-hps-sim"].blockers
         )
+
+    def test_missing_opensbi_source_blocks_e2e_but_keeps_sim(
+        self, fake_repo: Path, tool_env
+    ) -> None:
+        shutil.rmtree(fake_repo / "build" / "src" / "opensbi")
+        project = load_project(fake_repo)
+        result = graph_gen.generate(project, _inv(fake_repo, tool_env))
+        assert result.targets["hps-sim"].ready
+        for target_name in ("test-hps-sim", "test-hps-sim-cosim"):
+            assert not result.targets[target_name].ready
+            assert target_name not in result.aliases
+            assert any(
+                b.kind is BlockerKind.SOURCE_NOT_FETCHED
+                for b in result.targets[target_name].blockers
+            )
+        assert "build build/test/hps-sim-e2e.stamp:" not in result.content
+        assert "build build/test/hps-sim-cosim-e2e.stamp:" not in result.content
 
     def test_project_without_hps_sim_config_generates_cleanly(
         self, fake_repo: Path, tool_env
@@ -1006,6 +1136,27 @@ class TestRealNinjaParsesIt:
         assert "INGRID_SIM_BIN=" in test_proc.stdout
         assert "-p ingrid-hps --test verilator_e2e" in test_proc.stdout
         assert "-p ingrid-hps-cli --test verilator_cli_e2e" in test_proc.stdout
+        assert "platform/opensbi/build_opensbi.py" in test_proc.stdout
+        assert "dtc -I dts -O dtb -o build/generated/ingrid.dtb" in test_proc.stdout
+        assert "build/kernel/kernel-opensbi.bin" in test_proc.stdout
+
+        cosim_test_proc = subprocess.run(
+            ["ninja", "-f", "build/build.ninja", "-n", "-v", "test-hps-sim-cosim"],
+            cwd=str(fake_repo),
+            capture_output=True,
+            text=True,
+            env={**env},
+        )
+        assert cosim_test_proc.returncode == 0, cosim_test_proc.stderr
+        assert "INGRID_SIM_COSIM=1" in cosim_test_proc.stdout
+        assert "-p ingrid-hps --test verilator_e2e" in cosim_test_proc.stdout
+        assert "-p ingrid-hps-cli --test verilator_cli_e2e" in cosim_test_proc.stdout
+        for artifact in (
+            "build/opensbi/fw_jump.bin",
+            "build/generated/ingrid.dtb",
+            "build/kernel/kernel-opensbi.bin",
+        ):
+            assert artifact in cosim_test_proc.stdout
 
 
 class TestBuiltImage:

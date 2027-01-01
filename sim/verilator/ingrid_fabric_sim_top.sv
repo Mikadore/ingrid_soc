@@ -114,7 +114,198 @@ module ingrid_fabric_sim_top (
     output logic              uart_soft_rst,
     output logic              clint_soft_rst,
     output logic              cache_ctrl_soft_rst,
-    output logic              hdmi_soft_rst
+    output logic              hdmi_soft_rst,
+
+    // ------------------------------------------------------------------
+    // RVFI-lite commit/trap observation tap exported to the C++ harness
+    // (Spike lockstep co-simulation). These are simulation-only wires tapped
+    // hierarchically from the real `ingrid_spade_core`; the QSys wrapper and
+    // its `ingrid_spade_core_hw.tcl` component interface are unchanged, so
+    // Quartus synthesis and core Fmax are unaffected.
+    //
+    // `rvfi_valid` / `rvfi_trap` / `rvfi_insn*` / `rvfi_pc` / `rvfi_priv` /
+    // `rvfi_cause` / `rvfi_tval` / `rvfi_epc` / `rvfi_trap_to_s` /
+    // `rvfi_mem_*` describe the commit that retires on the *current*
+    // `clk_core` rising edge (sample before the edge). `rvfi_csr_*` is live
+    // combinational CSR state (sample after the edge for post-commit values).
+    // ------------------------------------------------------------------
+    output logic              rvfi_valid,
+    output logic              rvfi_trap,
+    output logic              rvfi_intr,
+    output logic              rvfi_insn_valid,
+    output logic [63:0]       rvfi_pc,
+    output logic [63:0]       rvfi_next_pc,
+    output logic [31:0]       rvfi_insn,
+    output logic [2:0]        rvfi_insn_len,
+    output logic              rvfi_rd_wen,
+    output logic [4:0]        rvfi_rd_addr,
+    output logic [63:0]       rvfi_rd_wdata,
+    output logic [1:0]        rvfi_priv,
+    output logic [63:0]       rvfi_cause,
+    output logic [63:0]       rvfi_tval,
+    output logic [63:0]       rvfi_epc,
+    output logic              rvfi_trap_to_s,
+    output logic              rvfi_mem_valid,
+    output logic              rvfi_mem_write,
+    output logic [3:0]        rvfi_mem_size,
+    output logic [31:0]       rvfi_mem_addr,
+    output logic [63:0]       rvfi_mem_wdata,
+    output logic [63:0]       rvfi_mem_rdata,
+    output logic [31:0]       rvfi_fetch_addr,
+    output logic [31:0]       rvfi_fetch_addr_plus_2,
+    output logic [63:0]       rvfi_mtime,
+    output logic [63:0]       rvfi_csr_mstatus,
+    output logic [63:0]       rvfi_csr_mtvec,
+    output logic [63:0]       rvfi_csr_mepc,
+    output logic [63:0]       rvfi_csr_mcause,
+    output logic [63:0]       rvfi_csr_mtval,
+    output logic [63:0]       rvfi_csr_mie,
+    output logic [63:0]       rvfi_csr_mip,
+    output logic [63:0]       rvfi_csr_medeleg,
+    output logic [63:0]       rvfi_csr_mideleg,
+    output logic [63:0]       rvfi_csr_mcounteren,
+    output logic [63:0]       rvfi_csr_mcountinhibit,
+    output logic [63:0]       rvfi_csr_menvcfg,
+    output logic [63:0]       rvfi_csr_senvcfg,
+    output logic [63:0]       rvfi_csr_sscratch,
+    output logic [63:0]       rvfi_csr_stvec,
+    output logic [63:0]       rvfi_csr_sepc,
+    output logic [63:0]       rvfi_csr_scause,
+    output logic [63:0]       rvfi_csr_stval,
+    output logic [63:0]       rvfi_csr_stimecmp,
+    output logic [63:0]       rvfi_csr_satp,
+    output logic [63:0]       rvfi_csr_pmpcfg0,
+    output logic [63:0]       rvfi_csr_pmpaddr0,
+    output logic [63:0]       rvfi_csr_pmpaddr1,
+    output logic [63:0]       rvfi_csr_pmpaddr2,
+    output logic [63:0]       rvfi_csr_pmpaddr3,
+    output logic [63:0]       rvfi_csr_pmpaddr4,
+    output logic [63:0]       rvfi_csr_pmpaddr5,
+    output logic [63:0]       rvfi_csr_pmpaddr6,
+    output logic [63:0]       rvfi_csr_pmpaddr7,
+
+    // ------------------------------------------------------------------
+    // Simulation-only HDMI/PLIC observation taps for the Spike cosim
+    // addon. Pure hierarchical fan-out of existing RTL state/bus signals;
+    // nothing here feeds a functional datapath or the QSys wrapper.
+    // ------------------------------------------------------------------
+    output logic              cosim_bus_gated,
+    output logic              cosim_plic_soft_rst,
+
+    output logic [8:0]        cosim_hdmi_ctrl_address,
+    output logic              cosim_hdmi_ctrl_read,
+    output logic              cosim_hdmi_ctrl_write,
+    output logic [63:0]       cosim_hdmi_ctrl_writedata,
+    output logic [7:0]        cosim_hdmi_ctrl_byteenable,
+    output logic [63:0]       cosim_hdmi_ctrl_readdata,
+    output logic              cosim_hdmi_ctrl_waitrequest,
+    output logic              cosim_hdmi_ctrl_readdatavalid,
+
+    output logic [7:0]        cosim_hdmi_pll_address,
+    output logic              cosim_hdmi_pll_read,
+    output logic              cosim_hdmi_pll_write,
+    output logic [63:0]       cosim_hdmi_pll_writedata,
+    output logic [7:0]        cosim_hdmi_pll_byteenable,
+    output logic [63:0]       cosim_hdmi_pll_readdata,
+    output logic              cosim_hdmi_pll_waitrequest,
+    output logic              cosim_hdmi_pll_readdatavalid,
+    output logic              cosim_hdmi_pll_mode_q,
+    output logic [31:0]       cosim_hdmi_pll_n_q,
+    output logic [31:0]       cosim_hdmi_pll_m_q,
+    output logic [31:0]       cosim_hdmi_pll_c_q,
+    output logic [31:0]       cosim_hdmi_pll_k_q,
+    output logic [31:0]       cosim_hdmi_pll_bw_q,
+    output logic [31:0]       cosim_hdmi_pll_cp_q,
+    output logic [31:0]       cosim_hdmi_pll_vco_q,
+    output logic [3:0]        cosim_hdmi_pll_relock_cnt_q,
+
+    output logic [11:0]       cosim_hdmi_font_address,
+    output logic              cosim_hdmi_font_read,
+    output logic              cosim_hdmi_font_write,
+    output logic [63:0]       cosim_hdmi_font_writedata,
+    output logic [7:0]        cosim_hdmi_font_byteenable,
+    output logic [63:0]       cosim_hdmi_font_readdata,
+    output logic              cosim_hdmi_font_waitrequest,
+    output logic              cosim_hdmi_font_readdatavalid,
+
+    output logic [14:0]       cosim_hdmi_fb_address,
+    output logic              cosim_hdmi_fb_read,
+    output logic              cosim_hdmi_fb_write,
+    output logic [63:0]       cosim_hdmi_fb_writedata,
+    output logic [7:0]        cosim_hdmi_fb_byteenable,
+    output logic [63:0]       cosim_hdmi_fb_readdata,
+    output logic              cosim_hdmi_fb_waitrequest,
+    output logic              cosim_hdmi_fb_readdatavalid,
+
+    output logic              cosim_hdmi_vblank_sync,
+    output logic              cosim_hdmi_vsync_pulse,
+    output logic              cosim_hdmi_cfg_ack_sync,
+    output logic              cosim_hdmi_i2c_cfg_ack_sync,
+    output logic              cosim_hdmi_i2c_done_sync,
+    output logic              cosim_hdmi_hpd_sync,
+    output logic              cosim_hdmi_i2c_nack_sync,
+    output logic              cosim_hdmi_pll_locked_sync,
+    output logic [15:0]       cosim_hdmi_i2c_init_count,
+
+    output logic [7:0]        cosim_hdmi_ctrl_reg,
+    output logic [5:0]        cosim_hdmi_scroll_row_reg,
+    output logic [15:0]       cosim_hdmi_cursor_pos_reg,
+    output logic [17:0]       cosim_hdmi_cursor_shape_reg,
+    output logic [23:0]       cosim_hdmi_border_rgb_reg,
+    output logic [383:0]      cosim_hdmi_palette_reg,
+    output logic [63:0]       cosim_hdmi_mode_timing_h_reg,
+    output logic [63:0]       cosim_hdmi_mode_timing_v_reg,
+    output logic [18:0]       cosim_hdmi_mode_config_reg,
+    output logic [63:0]       cosim_hdmi_frame_count_reg,
+    output logic [2:0]        cosim_hdmi_irq_enable_reg,
+    output logic [2:0]        cosim_hdmi_irq_pending_reg,
+    output logic              cosim_hdmi_cfg_req_tog,
+    output logic              cosim_hdmi_rearm_commit,
+    output logic              cosim_hdmi_prev_in_flight,
+    output logic              cosim_hdmi_i2c_cfg_req_tog,
+    output logic              cosim_hdmi_i2c_cfg_rearm,
+    output logic              cosim_hdmi_i2c_reinit_rearm,
+    output logic              cosim_hdmi_i2c_snap_hdmi_mode,
+    output logic              cosim_hdmi_i2c_snap_hsync_neg,
+    output logic              cosim_hdmi_i2c_snap_vsync_neg,
+    output logic              cosim_hdmi_i2c_snap_aspect_16_9,
+    output logic [6:0]        cosim_hdmi_i2c_snap_avi_vic,
+    output logic              cosim_hdmi_i2c_snap_do_reinit,
+    output logic              cosim_hdmi_prev_hpd,
+    output logic [7:0]        cosim_hdmi_snap_ctrl,
+    output logic [5:0]        cosim_hdmi_snap_scroll,
+    output logic [15:0]       cosim_hdmi_snap_cpos,
+    output logic [17:0]       cosim_hdmi_snap_cshp,
+    output logic [23:0]       cosim_hdmi_snap_border,
+    output logic [383:0]      cosim_hdmi_snap_palette,
+    output logic [63:0]       cosim_hdmi_snap_timing_h,
+    output logic [63:0]       cosim_hdmi_snap_timing_v,
+    output logic [14:0]       cosim_hdmi_snap_mode_cfg,
+    output logic [63:0]       cosim_hdmi_fb_q_a,
+    output logic              cosim_hdmi_fb_rd_valid,
+    output logic [63:0]       cosim_hdmi_font_q_a,
+    output logic              cosim_hdmi_font_rd_valid,
+
+    output logic [21:0]       cosim_plic_address,
+    output logic              cosim_plic_read,
+    output logic              cosim_plic_write,
+    output logic [63:0]       cosim_plic_writedata,
+    output logic [7:0]        cosim_plic_byteenable,
+    output logic [63:0]       cosim_plic_readdata,
+    output logic              cosim_plic_waitrequest,
+    output logic              cosim_plic_readdatavalid,
+    output logic [3:0]        cosim_plic_irq_sources,
+    output logic [2:0]        cosim_plic_prio1,
+    output logic [2:0]        cosim_plic_prio2,
+    output logic [2:0]        cosim_plic_prio3,
+    output logic [2:0]        cosim_plic_prio4,
+    output logic [3:0]        cosim_plic_enable_m,
+    output logic [3:0]        cosim_plic_enable_s,
+    output logic [2:0]        cosim_plic_thresh_m,
+    output logic [2:0]        cosim_plic_thresh_s,
+    output logic [3:0]        cosim_plic_claimed,
+    output logic              cosim_plic_irq_m_external,
+    output logic              cosim_plic_irq_s_external
 );
     // ------------------------------------------------------------------
     // Bring-up <-> Core wrapper conduits and 3-FF mailbox IRQ crosser.
@@ -293,52 +484,53 @@ module ingrid_fabric_sim_top (
     end
 
     // ------------------------------------------------------------------
-    // Dual-port 32 KiB BRAM on `clk_hps` (4096 x 64-bit).
+    // Dual-port 32 KiB BRAM on `clk_hps` (32768 x 8-bit bytes).
     // Retained across both warm core restart and hard `base_reset`.
+    //
+    // The storage is byte-addressed so the Spike co-simulation harness can
+    // expose the *authoritative* array directly as Spike's `addr_to_mem`
+    // backing store (`0x0000_0000..0x0000_7FFF`) with no shadow copy. The
+    // s2 (core, 64-bit word + byte enables) and s1 (HPS, 32-bit byte lanes)
+    // Avalon ports keep the exact same byte-level write semantics as before.
     // ------------------------------------------------------------------
-    logic [63:0] bram_mem [0:4095];
+    logic [7:0] bram_mem [0:32767];
 
     initial begin
-        for (int i = 0; i < 4096; i++) begin
-            bram_mem[i] = 64'd0;
+        for (int i = 0; i < 32768; i++) begin
+            bram_mem[i] = 8'd0;
         end
     end
 
-    wire [11:0] bram_s1_word_idx = bram_s1_address[14:3];
-    wire        bram_s1_high     = bram_s1_address[2];
-    /* verilator lint_off UNUSEDSIGNAL */
-    wire [1:0]  bram_s1_unused_low = bram_s1_address[1:0];
-    /* verilator lint_on UNUSEDSIGNAL */
+    wire [31:0] bram_s2_byte_base = {19'b0, bram_s2_addr, 3'b000};
+    wire [31:0] bram_s1_byte_base = {17'b0, bram_s1_address};
 
     always_ff @(posedge clk_hps) begin
         // Core s2 port (64-bit word-addressed, byte-enabled).
         if (bram_s2_write && (bram_s2_be != 8'b0)) begin
             for (int b = 0; b < 8; b++) begin
                 if (bram_s2_be[b]) begin
-                    bram_mem[bram_s2_addr][8*b +: 8] <= bram_s2_wdata[8*b +: 8];
+                    bram_mem[bram_s2_byte_base + b] <= bram_s2_wdata[8*b +: 8];
                 end
             end
         end
         if (bram_s2_read) begin
-            bram_s2_readdata <= bram_mem[bram_s2_addr];
+            for (int b = 0; b < 8; b++) begin
+                bram_s2_readdata[8*b +: 8] <= bram_mem[bram_s2_byte_base + b];
+            end
         end
 
         // HPS s1 port (32-bit byte-addressed, byte-enabled).
         if (bram_s1_write && (bram_s1_byteenable != 4'b0)) begin
             for (int b = 0; b < 4; b++) begin
                 if (bram_s1_byteenable[b]) begin
-                    if (bram_s1_high) begin
-                        bram_mem[bram_s1_word_idx][32 + 8*b +: 8] <= bram_s1_writedata[8*b +: 8];
-                    end else begin
-                        bram_mem[bram_s1_word_idx][8*b +: 8] <= bram_s1_writedata[8*b +: 8];
-                    end
+                    bram_mem[bram_s1_byte_base + b] <= bram_s1_writedata[8*b +: 8];
                 end
             end
         end
         if (bram_s1_read) begin
-            bram_s1_readdata <= bram_s1_high
-                              ? bram_mem[bram_s1_word_idx][63:32]
-                              : bram_mem[bram_s1_word_idx][31:0];
+            for (int b = 0; b < 4; b++) begin
+                bram_s1_readdata[8*b +: 8] <= bram_mem[bram_s1_byte_base + b];
+            end
         end
     end
 
@@ -776,6 +968,187 @@ module ingrid_fabric_sim_top (
         .hdmi_i2c_sda_oe      (hdmi_i2c_sda_oe),
         .hdmi_i2c_sda_in      (hdmi_i2c_sda_in)
     );
+    // ------------------------------------------------------------------
+    // RVFI-lite tap: read-only hierarchical references into the real Spade
+    // `ingrid_spade_core` inside `ingrid_spade_core_wrapper`. The wrapper's
+    // QSys component port list (`ingrid_spade_core_hw.tcl`) and synthesis
+    // boundary are untouched, so Quartus never sees this observation bundle.
+    // ------------------------------------------------------------------
+    assign rvfi_valid        = u_wrapper.u_ingrid_spade_core.rvfi_valid;
+    assign rvfi_trap         = u_wrapper.u_ingrid_spade_core.rvfi_trap;
+    assign rvfi_intr         = u_wrapper.u_ingrid_spade_core.rvfi_intr;
+    assign rvfi_insn_valid   = u_wrapper.u_ingrid_spade_core.rvfi_insn_valid;
+    assign rvfi_pc           = u_wrapper.u_ingrid_spade_core.rvfi_pc;
+    assign rvfi_next_pc      = u_wrapper.u_ingrid_spade_core.rvfi_next_pc;
+    assign rvfi_insn         = u_wrapper.u_ingrid_spade_core.rvfi_insn;
+    assign rvfi_insn_len     = u_wrapper.u_ingrid_spade_core.rvfi_insn_len;
+    assign rvfi_rd_wen       = u_wrapper.u_ingrid_spade_core.rvfi_rd_wen;
+    assign rvfi_rd_addr      = u_wrapper.u_ingrid_spade_core.rvfi_rd_addr;
+    assign rvfi_rd_wdata     = u_wrapper.u_ingrid_spade_core.rvfi_rd_wdata;
+    assign rvfi_priv         = u_wrapper.u_ingrid_spade_core.rvfi_priv;
+    assign rvfi_cause        = u_wrapper.u_ingrid_spade_core.rvfi_cause;
+    assign rvfi_tval         = u_wrapper.u_ingrid_spade_core.rvfi_tval;
+    assign rvfi_epc          = u_wrapper.u_ingrid_spade_core.rvfi_epc;
+    assign rvfi_trap_to_s    = u_wrapper.u_ingrid_spade_core.rvfi_trap_to_s;
+    assign rvfi_mem_valid    = u_wrapper.u_ingrid_spade_core.rvfi_mem_valid;
+    assign rvfi_mem_write    = u_wrapper.u_ingrid_spade_core.rvfi_mem_write;
+    assign rvfi_mem_size     = u_wrapper.u_ingrid_spade_core.rvfi_mem_size;
+    assign rvfi_mem_addr     = u_wrapper.u_ingrid_spade_core.rvfi_mem_addr;
+    assign rvfi_mem_wdata    = u_wrapper.u_ingrid_spade_core.rvfi_mem_wdata;
+    assign rvfi_mem_rdata    = u_wrapper.u_ingrid_spade_core.rvfi_mem_rdata;
+    assign rvfi_fetch_addr   = u_wrapper.u_ingrid_spade_core.rvfi_fetch_addr;
+    assign rvfi_fetch_addr_plus_2 = u_wrapper.u_ingrid_spade_core.rvfi_fetch_addr_plus_2;
+    assign rvfi_mtime        = clint_mtime_value;
+    assign rvfi_csr_mstatus  = u_wrapper.u_ingrid_spade_core.rvfi_csr_mstatus;
+    assign rvfi_csr_mtvec    = u_wrapper.u_ingrid_spade_core.rvfi_csr_mtvec;
+    assign rvfi_csr_mepc     = u_wrapper.u_ingrid_spade_core.rvfi_csr_mepc;
+    assign rvfi_csr_mcause   = u_wrapper.u_ingrid_spade_core.rvfi_csr_mcause;
+    assign rvfi_csr_mtval    = u_wrapper.u_ingrid_spade_core.rvfi_csr_mtval;
+    assign rvfi_csr_mie      = u_wrapper.u_ingrid_spade_core.rvfi_csr_mie;
+    assign rvfi_csr_mip      = u_wrapper.u_ingrid_spade_core.rvfi_csr_mip;
+    assign rvfi_csr_medeleg  = u_wrapper.u_ingrid_spade_core.rvfi_csr_medeleg;
+    assign rvfi_csr_mideleg  = u_wrapper.u_ingrid_spade_core.rvfi_csr_mideleg;
+    assign rvfi_csr_mcounteren = u_wrapper.u_ingrid_spade_core.rvfi_csr_mcounteren;
+    assign rvfi_csr_mcountinhibit = u_wrapper.u_ingrid_spade_core.rvfi_csr_mcountinhibit;
+    assign rvfi_csr_menvcfg   = u_wrapper.u_ingrid_spade_core.rvfi_csr_menvcfg;
+    assign rvfi_csr_senvcfg   = u_wrapper.u_ingrid_spade_core.rvfi_csr_senvcfg;
+    assign rvfi_csr_sscratch = u_wrapper.u_ingrid_spade_core.rvfi_csr_sscratch;
+    assign rvfi_csr_stvec    = u_wrapper.u_ingrid_spade_core.rvfi_csr_stvec;
+    assign rvfi_csr_sepc     = u_wrapper.u_ingrid_spade_core.rvfi_csr_sepc;
+    assign rvfi_csr_scause   = u_wrapper.u_ingrid_spade_core.rvfi_csr_scause;
+    assign rvfi_csr_stval    = u_wrapper.u_ingrid_spade_core.rvfi_csr_stval;
+    assign rvfi_csr_stimecmp = u_wrapper.u_ingrid_spade_core.rvfi_csr_stimecmp;
+    assign rvfi_csr_satp     = u_wrapper.u_ingrid_spade_core.rvfi_csr_satp;
+    assign rvfi_csr_pmpcfg0  = u_wrapper.u_ingrid_spade_core.rvfi_csr_pmpcfg0;
+    assign rvfi_csr_pmpaddr0 = u_wrapper.u_ingrid_spade_core.rvfi_csr_pmpaddr0;
+    assign rvfi_csr_pmpaddr1 = u_wrapper.u_ingrid_spade_core.rvfi_csr_pmpaddr1;
+    assign rvfi_csr_pmpaddr2 = u_wrapper.u_ingrid_spade_core.rvfi_csr_pmpaddr2;
+    assign rvfi_csr_pmpaddr3 = u_wrapper.u_ingrid_spade_core.rvfi_csr_pmpaddr3;
+    assign rvfi_csr_pmpaddr4 = u_wrapper.u_ingrid_spade_core.rvfi_csr_pmpaddr4;
+    assign rvfi_csr_pmpaddr5 = u_wrapper.u_ingrid_spade_core.rvfi_csr_pmpaddr5;
+    assign rvfi_csr_pmpaddr6 = u_wrapper.u_ingrid_spade_core.rvfi_csr_pmpaddr6;
+    assign rvfi_csr_pmpaddr7 = u_wrapper.u_ingrid_spade_core.rvfi_csr_pmpaddr7;
+
+    // ------------------------------------------------------------------
+    // HDMI/PLIC cosim observation taps (read-only fan-out).
+    // ------------------------------------------------------------------
+    assign cosim_bus_gated          = u_wrapper.bus_gated;
+    assign cosim_plic_soft_rst      = plic_soft_rst;
+
+    assign cosim_hdmi_ctrl_address    = hdmi_ctrl_s_address;
+    assign cosim_hdmi_ctrl_read       = hdmi_ctrl_s_read;
+    assign cosim_hdmi_ctrl_write      = hdmi_ctrl_s_write;
+    assign cosim_hdmi_ctrl_writedata  = hdmi_ctrl_s_writedata;
+    assign cosim_hdmi_ctrl_byteenable = hdmi_ctrl_s_byteenable;
+    assign cosim_hdmi_ctrl_readdata   = hdmi_ctrl_s_readdata;
+    assign cosim_hdmi_ctrl_waitrequest = hdmi_ctrl_s_waitrequest;
+    assign cosim_hdmi_ctrl_readdatavalid = hdmi_ctrl_s_readdatavalid;
+
+    assign cosim_hdmi_pll_address     = avm_address[7:0];
+    assign cosim_hdmi_pll_read        = hdmi_pll_s_read;
+    assign cosim_hdmi_pll_write       = hdmi_pll_s_write;
+    assign cosim_hdmi_pll_writedata   = avm_writedata;
+    assign cosim_hdmi_pll_byteenable  = avm_byteenable;
+    assign cosim_hdmi_pll_readdata    = hdmi_pll_s_readdata;
+    assign cosim_hdmi_pll_waitrequest = hdmi_pll_s_waitrequest;
+    assign cosim_hdmi_pll_readdatavalid = hdmi_pll_s_readdatavalid;
+    assign cosim_hdmi_pll_mode_q      = hdmi_pll_mode_q;
+    assign cosim_hdmi_pll_n_q         = hdmi_pll_n_q;
+    assign cosim_hdmi_pll_m_q         = hdmi_pll_m_q;
+    assign cosim_hdmi_pll_c_q         = hdmi_pll_c_q;
+    assign cosim_hdmi_pll_k_q         = hdmi_pll_k_q;
+    assign cosim_hdmi_pll_bw_q        = hdmi_pll_bw_q;
+    assign cosim_hdmi_pll_cp_q        = hdmi_pll_cp_q;
+    assign cosim_hdmi_pll_vco_q       = hdmi_pll_vco_q;
+    assign cosim_hdmi_pll_relock_cnt_q = hdmi_pll_relock_cnt_q;
+
+    assign cosim_hdmi_font_address    = hdmi_font_s_address;
+    assign cosim_hdmi_font_read       = hdmi_font_s_read;
+    assign cosim_hdmi_font_write      = hdmi_font_s_write;
+    assign cosim_hdmi_font_writedata  = hdmi_font_s_writedata;
+    assign cosim_hdmi_font_byteenable = hdmi_font_s_byteenable;
+    assign cosim_hdmi_font_readdata   = hdmi_font_s_readdata;
+    assign cosim_hdmi_font_waitrequest = hdmi_font_s_waitrequest;
+    assign cosim_hdmi_font_readdatavalid = hdmi_font_s_readdatavalid;
+
+    assign cosim_hdmi_fb_address      = hdmi_fb_s_address;
+    assign cosim_hdmi_fb_read         = hdmi_fb_s_read;
+    assign cosim_hdmi_fb_write        = hdmi_fb_s_write;
+    assign cosim_hdmi_fb_writedata    = hdmi_fb_s_writedata;
+    assign cosim_hdmi_fb_byteenable   = hdmi_fb_s_byteenable;
+    assign cosim_hdmi_fb_readdata     = hdmi_fb_s_readdata;
+    assign cosim_hdmi_fb_waitrequest  = hdmi_fb_s_waitrequest;
+    assign cosim_hdmi_fb_readdatavalid = hdmi_fb_s_readdatavalid;
+
+    assign cosim_hdmi_vblank_sync     = u_hdmi.vblank_sync_c;
+    assign cosim_hdmi_vsync_pulse     = u_hdmi.vsync_pulse_c;
+    assign cosim_hdmi_cfg_ack_sync    = u_hdmi.cfg_ack_sync_c;
+    assign cosim_hdmi_i2c_cfg_ack_sync = u_hdmi.i2c_cfg_ack_sync_c;
+    assign cosim_hdmi_i2c_done_sync   = u_hdmi.i2c_done_sync_c;
+    assign cosim_hdmi_hpd_sync        = u_hdmi.hpd_sync_c;
+    assign cosim_hdmi_i2c_nack_sync   = u_hdmi.i2c_nack_sync_c;
+    assign cosim_hdmi_pll_locked_sync = u_hdmi.pll_locked_sync_c;
+    assign cosim_hdmi_i2c_init_count  = u_hdmi.i2c_init_cnt_capture_c;
+
+    assign cosim_hdmi_ctrl_reg        = u_hdmi.u_hdmi_ctrl.ctrl_reg;
+    assign cosim_hdmi_scroll_row_reg  = u_hdmi.u_hdmi_ctrl.scroll_row_reg;
+    assign cosim_hdmi_cursor_pos_reg  = u_hdmi.u_hdmi_ctrl.cursor_pos_reg;
+    assign cosim_hdmi_cursor_shape_reg = u_hdmi.u_hdmi_ctrl.cursor_shape_reg;
+    assign cosim_hdmi_border_rgb_reg  = u_hdmi.u_hdmi_ctrl.border_rgb_reg;
+    assign cosim_hdmi_palette_reg     = u_hdmi.u_hdmi_ctrl.palette_reg;
+    assign cosim_hdmi_mode_timing_h_reg = u_hdmi.u_hdmi_ctrl.mode_timing_h_reg;
+    assign cosim_hdmi_mode_timing_v_reg = u_hdmi.u_hdmi_ctrl.mode_timing_v_reg;
+    assign cosim_hdmi_mode_config_reg = u_hdmi.u_hdmi_ctrl.mode_config_reg;
+    assign cosim_hdmi_frame_count_reg = u_hdmi.u_hdmi_ctrl.frame_count_r;
+    assign cosim_hdmi_irq_enable_reg  = u_hdmi.u_hdmi_ctrl.irq_enable_r;
+    assign cosim_hdmi_irq_pending_reg = u_hdmi.u_hdmi_ctrl.irq_pending_r;
+    assign cosim_hdmi_cfg_req_tog     = u_hdmi.u_hdmi_ctrl.cfg_req_tog_r;
+    assign cosim_hdmi_rearm_commit    = u_hdmi.u_hdmi_ctrl.rearm_commit_r;
+    assign cosim_hdmi_prev_in_flight  = u_hdmi.u_hdmi_ctrl.prev_in_flight_r;
+    assign cosim_hdmi_i2c_cfg_req_tog = u_hdmi.u_hdmi_ctrl.i2c_cfg_req_tog_r;
+    assign cosim_hdmi_i2c_cfg_rearm   = u_hdmi.u_hdmi_ctrl.i2c_cfg_rearm_r;
+    assign cosim_hdmi_i2c_reinit_rearm = u_hdmi.u_hdmi_ctrl.i2c_reinit_rearm_r;
+    assign cosim_hdmi_i2c_snap_hdmi_mode = u_hdmi.u_hdmi_ctrl.i2c_snap_hdmi_mode_r;
+    assign cosim_hdmi_i2c_snap_hsync_neg = u_hdmi.u_hdmi_ctrl.i2c_snap_hsync_neg_r;
+    assign cosim_hdmi_i2c_snap_vsync_neg = u_hdmi.u_hdmi_ctrl.i2c_snap_vsync_neg_r;
+    assign cosim_hdmi_i2c_snap_aspect_16_9 = u_hdmi.u_hdmi_ctrl.i2c_snap_aspect_16_9_r;
+    assign cosim_hdmi_i2c_snap_avi_vic = u_hdmi.u_hdmi_ctrl.i2c_snap_avi_vic_r;
+    assign cosim_hdmi_i2c_snap_do_reinit = u_hdmi.u_hdmi_ctrl.i2c_snap_do_reinit_r;
+    assign cosim_hdmi_prev_hpd        = u_hdmi.u_hdmi_ctrl.prev_hpd_r;
+    assign cosim_hdmi_snap_ctrl       = u_hdmi.u_hdmi_ctrl.snap_ctrl_r;
+    assign cosim_hdmi_snap_scroll     = u_hdmi.u_hdmi_ctrl.snap_scroll_r;
+    assign cosim_hdmi_snap_cpos       = u_hdmi.u_hdmi_ctrl.snap_cpos_r;
+    assign cosim_hdmi_snap_cshp       = u_hdmi.u_hdmi_ctrl.snap_cshp_r;
+    assign cosim_hdmi_snap_border     = u_hdmi.u_hdmi_ctrl.snap_border_r;
+    assign cosim_hdmi_snap_palette    = u_hdmi.u_hdmi_ctrl.snap_pal_r;
+    assign cosim_hdmi_snap_timing_h   = u_hdmi.u_hdmi_ctrl.snap_timing_h_r;
+    assign cosim_hdmi_snap_timing_v   = u_hdmi.u_hdmi_ctrl.snap_timing_v_r;
+    assign cosim_hdmi_snap_mode_cfg   = u_hdmi.u_hdmi_ctrl.snap_mode_cfg_r;
+    assign cosim_hdmi_fb_q_a          = u_hdmi.fb_q_a;
+    assign cosim_hdmi_fb_rd_valid     = u_hdmi.fb_rd_valid_q;
+    assign cosim_hdmi_font_q_a        = u_hdmi.font_q_a;
+    assign cosim_hdmi_font_rd_valid   = u_hdmi.font_rd_valid_q;
+
+    assign cosim_plic_address         = plic_s_address;
+    assign cosim_plic_read            = plic_s_read;
+    assign cosim_plic_write           = plic_s_write;
+    assign cosim_plic_writedata       = plic_s_writedata;
+    assign cosim_plic_byteenable      = plic_s_byteenable;
+    assign cosim_plic_readdata        = plic_s_readdata;
+    assign cosim_plic_waitrequest     = plic_s_waitrequest;
+    assign cosim_plic_readdatavalid   = plic_s_readdatavalid;
+    assign cosim_plic_irq_sources     = plic_irq_sources;
+    assign cosim_plic_prio1           = u_plic.u_ingrid_plic.prio1;
+    assign cosim_plic_prio2           = u_plic.u_ingrid_plic.prio2;
+    assign cosim_plic_prio3           = u_plic.u_ingrid_plic.prio3;
+    assign cosim_plic_prio4           = u_plic.u_ingrid_plic.prio4;
+    assign cosim_plic_enable_m        = u_plic.u_ingrid_plic.enable_m;
+    assign cosim_plic_enable_s        = u_plic.u_ingrid_plic.enable_s;
+    assign cosim_plic_thresh_m        = u_plic.u_ingrid_plic.thresh_m;
+    assign cosim_plic_thresh_s        = u_plic.u_ingrid_plic.thresh_s;
+    assign cosim_plic_claimed         = u_plic.u_ingrid_plic.claimed;
+    assign cosim_plic_irq_m_external  = plic_irq_m_external;
+    assign cosim_plic_irq_s_external  = plic_irq_s_external;
 endmodule
 
 `default_nettype wire

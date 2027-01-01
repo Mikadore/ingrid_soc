@@ -194,6 +194,37 @@ class TestBuild:
         assert (fake_repo / "build" / "build.ninja").is_file()
         assert not (fake_repo / "build" / "sim" / "verilator-hps").exists()
 
+    def test_build_hps_sim_cosim_dry_run(self, fake_repo: Path, full_env) -> None:
+        env = dict(full_env)
+        env["INGRID_ROOT"] = str(fake_repo)
+        result = _invoke(env, "build", "hps-sim-cosim", "--dry-run")
+        assert result.exit_code == 0, result.output
+        ninja = (fake_repo / "build" / "build.ninja").read_text()
+        assert "--cosim" in ninja
+        assert "--spike-prefix toolchain/spike-7d673bdd2582" in ninja
+        assert "build/sim/verilator-hps-cosim/ingrid_fabric_sim" in ninja
+        assert not (fake_repo / "build" / "sim" / "verilator-hps-cosim").exists()
+
+    def test_build_hps_sim_cosim_blocked_without_spike(
+        self, fake_repo: Path, tmp_path, fake_bin
+    ) -> None:
+        import shutil
+
+        shutil.rmtree(fake_repo / "toolchain" / "spike-7d673bdd2582")
+        env = {
+            "PATH": str(fake_bin),
+            "HOME": str(tmp_path),
+            "INGRID_ROOT": str(fake_repo),
+        }
+        result = _invoke(env, "build", "hps-sim-cosim")
+        assert result.exit_code == 1
+        assert "BLOCKED" in result.output
+        assert "spike" in result.output.lower()
+        assert "install-spike.sh" in result.output
+        # The baseline target is untouched by the missing addon.
+        base = _invoke(env, "build", "hps-sim", "--dry-run")
+        assert base.exit_code == 0, base.output
+
     def test_build_hps_sim_blocked_without_verilator(
         self, fake_repo: Path, tmp_path, fake_bin
     ) -> None:
@@ -214,6 +245,7 @@ class TestBuild:
         result = _invoke(env, "graph", "hps")
         assert result.exit_code == 0, result.output
         assert "hps-sim" in result.output
+        assert "hps-sim-cosim" in result.output
         assert "lint-cpp" in result.output
 
 
@@ -316,6 +348,23 @@ class TestTest:
         result = _invoke(env, "test", "smoke")
         assert result.exit_code == 1
         assert "verilator" in result.output
+
+    def test_hps_sim_cosim_suite_reports_missing_spike_blocker(
+        self, fake_repo: Path, tmp_path, fake_bin
+    ) -> None:
+        import shutil
+
+        shutil.rmtree(fake_repo / "toolchain" / "spike-7d673bdd2582")
+        env = {
+            "PATH": str(fake_bin),
+            "HOME": str(tmp_path),
+            "INGRID_ROOT": str(fake_repo),
+        }
+        result = _invoke(env, "test", "hps-sim-cosim")
+        assert result.exit_code == 1
+        assert "BLOCKED" in result.output
+        assert "test-hps-sim-cosim" in result.output
+        assert "install-spike.sh" in result.output
 
     def test_hps_sim_suite_reports_missing_zig_blocker(
         self, fake_repo: Path, tmp_path, fake_bin
