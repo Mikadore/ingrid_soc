@@ -2,7 +2,7 @@
 
 **Sources:** `src/main.spade`, `src/common.spade`
 
-The top-level entity `ingrid_spade_core` orchestrates variable-length 16-bit/32-bit instruction fetch (`RV64C`/`Zca`+`Zcb`+`Zcmop`), decompression and decode, register-file access, ALU/`Zicond`/`Zba`/`Zbb`/`Zbs`/MDU/atomic (`Zaamo`+`Zalrsc`) execution, `Zifencei` (`FENCE.I`) instruction coherence, `Zicbom` + `Zicboz` cache-block management/zeroing, non-faulting hints (`Zihintntl`/`Zicbop`/`Zihintpause`) and `Zimop`/`Zcmop` may-be-operations, memory transactions, M/S/U privilege with **integrated Bare/Sv39 virtual memory** (`src/mmu.spade`, `satp`, `SFENCE.VMA`) and `Zicntr`/`Zihpm` (0-mapped)/trap CSR updates, shared pre-bus PMP checks (for Sv39 PTW PTE loads as well as final-PA `FetchRequest`, `DataRequest`, and `CboCheck`), trap/interrupt delegation and redirection, and M/S-mode `WFI` sleep as a single-instruction, non-pipelined, in-order state machine. PMP state and the single shared 29-bit matcher (`pmp_access_allowed_pa32`) are implemented in `src/pmp.spade` and consumed through `ingrid_machine_csr` outputs (`src/csr.spade`).
+The top-level entity `ingrid_spade_core` orchestrates variable-length 16-bit/32-bit instruction fetch (`RV64C`/`Zca`+`Zcb`+`Zcmop`), decompression and decode, register-file access, ALU/`Zicond`/`Zba`/`Zbb`/`Zbs`/MDU/atomic (`Zaamo`+`Zalrsc`) execution, `Zifencei` (`FENCE.I`) instruction coherence, `Zicbom` + `Zicboz` cache-block management/zeroing, non-faulting hints (`Zihintntl`/`Zicbop`/`Zihintpause`) and `Zimop`/`Zcmop` may-be-operations, memory transactions, M/S/U privilege with **integrated Bare/Sv39 virtual memory** (`src/mmu.spade`, `satp`, `SFENCE.VMA`) and `Zicntr`/`Zihpm` (0-mapped)/trap CSR updates, shared pre-bus PMP checks (for Sv39 PTW PTE loads as well as final-PA `FetchRequest`, `DataRequest`, and `CboCheck`), trap/interrupt delegation and redirection, and M/S-mode `WFI` sleep as a single-instruction, non-pipelined, in-order state machine. PMP state and the single shared precomputed matcher (`pmp_access_allowed_pa32`, `cmp30_entry`) are implemented in `src/pmp.spade` and consumed through `ingrid_machine_csr` outputs (`src/csr.spade`).
 
 ---
 
@@ -66,11 +66,11 @@ The top-level entity `ingrid_spade_core` orchestrates variable-length 16-bit/32-
 | `in_mmu_translate_r` / `pmp_core_g_r` / `pmp_hi_one_r` / `pmp_two_g_r` / `pmp_is_m_r` / `pmp_access_r` / `pmp_misalign_step_r` | `bool` / `uint<30>` / `bool` × 3 / `PmpAccess` / `bool` | `false` / `0` / `false` / `false` / `true` / `Fetch` / `false` | Pre-registered PMP inputs updated on state transitions; `pmp_core_g_r` directly shadows `mmu.ptw_addr_next` on `mmu.ptw_addr_update_en` so `pmp_access_allowed_pa32` reads pure FFs with **zero** combinational mux ahead of the PMP matcher (0 extra cycles on aligned accesses); `pmp_misalign_step_r` drives sequential multi-granule scans in `DataMisalignPmp`. |
 | `pa_pbmt_r` | `uint<2>` | `0u2` | Latched `Svpbmt` page-based memory type (`00 = PMA`, `01 = NC`, `10 = IO`) from `mmu.rsp_pbmt`, passed into `ingrid_spade_memory_core` (`PendingCmd.avm_pbmt` → registered core sideband `avm_pbmt[1:0]`). |
 
-`ingrid_machine_csr` (`src/csr.spade`) holds the architectural current-privilege register `priv_r` (`M=3`, `S=1`, `U=0`, reset `M`), `mstatus`/`sstatus` (including `TSR`/`TW`/`TVM`/`MXR`/`SUM`/`MPRV`), `misa`, `medeleg`/`mideleg`, `mie`/`sie`/`mip`/`sip`, `mtvec`/`stvec`, `mscratch`/`sscratch`, `mepc`/`sepc`, `mcause`/`scause`, `mtval`/`stval`, `satp` (`Bare`/`Sv39`, `ASIDLEN = 0`, 44-bit `PPN`), `mcounteren`/`scounteren`/`mcountinhibit`, `menvcfg` (`CBIE`/`CBCFE`/`CBZE`/`PBMTE`/`STCE`) / `senvcfg`, `Sstc` `stimecmp` (`0x14D`, reset `0xFFFF_FFFF_FFFF_FFFF`) + 1-cycle registered `sstc_stip_r`, `Zicntr` (`mcycle`/`minstret`/`cycle`/`time`/`instret`) and hardwired-zero `Zihpm` v0 CSRs, read-only Machine Information CSRs (`mvendorid`, `marchid`, `mimpid`, `mhartid`, `mconfigptr`), `pmpcfg0`/`pmpaddr0..7`, and pre-registered 30-bit NAPOT high masks (`pmp_hm0_r..pmp_hm7_r`). `src/pmp.spade` implements PMP WARL/lock helpers and the single shared 29-bit precomputed matcher (`pmp_access_allowed_pa32`).
+`ingrid_machine_csr` (`src/csr.spade`) holds the architectural current-privilege register `priv_r` (`M=3`, `S=1`, `U=0`, reset `M`), `mstatus`/`sstatus` (including `TSR`/`TW`/`TVM`/`MXR`/`SUM`/`MPRV`), `misa`, `medeleg`/`mideleg`, `mie`/`sie`/`mip`/`sip`, `mtvec`/`stvec`, `mscratch`/`sscratch`, `mepc`/`sepc`, `mcause`/`scause`, `mtval`/`stval`, `satp` (`Bare`/`Sv39`, `ASIDLEN = 0`, 44-bit `PPN`), `mcounteren`/`scounteren`/`mcountinhibit`, `menvcfg` (`CBIE`/`CBCFE`/`CBZE`/`PBMTE`/`STCE`) / `senvcfg`, `Sstc` `stimecmp` (`0x14D`, reset `0xFFFF_FFFF_FFFF_FFFF`) + 1-cycle registered `sstc_stip_r`, `Zicntr` (`mcycle`/`minstret`/`cycle`/`time`/`instret`) and hardwired-zero `Zihpm` v0 CSRs, read-only Machine Information CSRs (`mvendorid`, `marchid`, `mimpid`, `mhartid`, `mconfigptr`), `pmpcfg0`/`pmpaddr0..7`, and pre-registered 30-bit NAPOT high masks (`pmp_hm0_r..pmp_hm7_r`). `src/pmp.spade` implements PMP WARL/lock helpers and the single shared precomputed carry-chain matcher (`pmp_access_allowed_pa32`, `cmp30_entry` with direct 31-bit `lt0` and 30-bit `lt_hi`).
 
 ### `PreparedExec` Struct
 
-Splitting `Execute` (decode + parallel M10K regfile read + opcode-fast operand/shift prep) from `Compute` (ALU/`BitManip`/fast `addr_sum`/CSR evaluation + target/range validation) and `CsrCommit`/`TrapEntry` closes the **80 MHz** Cyclone V timing target (`81.87 / 82.22 MHz` 4-corner STA) by isolating combinational decode, ALU, PMP, and CSR paths behind registers. `prepared` captures:
+Splitting `Execute` (decode + parallel M10K regfile read + opcode-fast operand/shift prep) from `Compute` (ALU/`BitManip`/fast `addr_sum`/CSR evaluation + target/range validation) and `CsrCommit`/`TrapEntry` closes the **80 MHz** Cyclone V timing target (`82.39 / 83.09 MHz` 4-corner STA, `TNS = 0.000 ns`) by isolating combinational decode, ALU, PMP, and CSR paths behind registers. `prepared` captures:
 
 - **Operands and write data:** `a: uint<64>` (`pc` or `rs1`), `b: uint<64>` (`immediate` or `rs2`), `write_data: uint<64>` (`rs2` for stores/`AMO`/`SC`), `rd: uint<5>`.
 - **Operation selectors:** `alu_op: AluOp`, `bitmanip_op: BitManipOp`, `mul_op: MulOp`, `div_op: DivOp`, `memory_op: MemoryOp`, `atomic_op: AtomicOp`, `atomic_is_d: bool`, `cbo_op: CboOp`, `system_op: SystemOp`, `csr_address: uint<12>`, `csr_source_field: uint<5>`.
@@ -246,14 +246,14 @@ Every instruction commits its register write, store, CSR mutation, `minstret` in
 
 PMP is evaluated in `FetchRequest`, `FetchResponse`, `DataRequest`,
 `DataMisalignPmp`, `CboCheck`, and Sv39 PTW PTE loads — never inside
-`src/memory_unit.spade` — using **one shared 29-bit carry-chain PMP checker**
-(`pmp_access_allowed_pa32` with pre-registered NAPOT masks across the 8
-entries):
+`src/memory_unit.spade` — using **one shared precomputed carry-chain PMP checker**
+(`pmp_access_allowed_pa32` / `cmp30_entry` with direct 31-bit `lt0`, 30-bit
+`lt_hi`, and pre-registered NAPOT masks across the 8 entries):
 
 - **Zero-latency 80 MHz timing break:** `Compute` registers
   `data_addr_r <= addr_sum` and `pmp_core_*_r` on the `Compute -> DataRequest`
   edge (adding zero extra cycles to normal loads/stores), severing both
-  `ingrid_alu_core` and FSM state muxes from the single shared 29-bit carry-chain
+  `ingrid_alu_core` and FSM state muxes from the single shared carry-chain
   PMP checker (`pmp_access_allowed_pa32`, checking `g0` and `g0 | 1` with zero
   30-bit granule adders for naturally aligned 1/2/4/8-byte accesses).
   Naturally misaligned data accesses spanning multiple 4-byte PMP granules

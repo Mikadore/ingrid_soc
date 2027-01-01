@@ -5,14 +5,22 @@ BusyBox initramfs** build flow (`platform/linux-rv64/`) and supervised live
 DE10-Nano + Raspberry Pi Zero 2 W hardware boot over OpenSBI v1.6.
 
 > [!NOTE]
-> **Verified on live DE10-Nano silicon (`c44bfc2` bitstream, 2026-12-31):**
-> The Buildroot `2026.02.3` LTS + Linux `6.12.91` LTS `Image` (`2,712,552 B` /
-> `2.59 MiB`) boots on the unmodified 50 MHz timing-closed `c44bfc2` FPGA
-> bitstream (`/boot/soc_system.rbf`, SHA-256 `cfd1440e…`, ASM `0x03DE433E`)
-> through OpenSBI v1.6 (`earlycon=sbi` + `console=hvc0`) to an interactive
-> U-mode BusyBox `/bin/sh` prompt in `20.1 s` with `57 MiB` free RAM and zero
-> `ingrid_cache_ctrl` errors. See
-> [Bring-Up Log 38](../history/bringup-log/38-buildroot-linux-rv64-board-bringup.md).
+> **Historical 50 MHz live DE10-Nano silicon run (`c44bfc2`, 2026-12-31) vs.
+> current `master` (`80 MHz` + `Svpbmt` + `Sstc`):**
+> - The baseline Buildroot `2026.02.3` LTS + Linux `6.12.91` LTS `Image`
+>   (`2,712,552 B` / `2.59 MiB`) was verified on live DE10-Nano silicon on the
+>   50 MHz `c44bfc2` FPGA bitstream (`/boot/soc_system.rbf`, SHA-256
+>   `cfd1440e…`, ASM `0x03DE433E`) through OpenSBI v1.6 (`earlycon=sbi` +
+>   `console=hvc0`) to an interactive U-mode BusyBox `/bin/sh` prompt in
+>   `20.1 s` with `57 MiB` free RAM and zero `ingrid_cache_ctrl` errors
+>   ([Bring-Up Log 38](../history/bringup-log/38-buildroot-linux-rv64-board-bringup.md)).
+> - Current `master` enables `CONFIG_RISCV_ISA_SVPBMT=y` and renders
+>   `ingrid-linux.dtb` from `PlatformMapConfig` at `80 MHz` with `zicboz`,
+>   `zicond`, `sstc`, and `svpbmt`. Booting artifacts built by Section 3
+>   requires a **rebuilt 80 MHz `Svpbmt` + `Sstc` FPGA bitstream** (closed at
+>   `82.39 / 83.09 MHz` 4-corner Quartus STA, `TNS = 0.000 ns`) — **not** the
+>   legacy `c44bfc2` bitstream. Live DE10-Nano silicon re-bring-up of the updated
+>   80 MHz `Svpbmt` + `Sstc` Linux build remains an explicit operator step.
 
 ---
 
@@ -104,9 +112,22 @@ Produced artifacts under `build/linux-rv64/`:
 
 ## 4. Supervised Live DE10-Nano + Pi Zero 2 W Boot
 
-Ensure the `c44bfc2` FPGA bitstream (`/boot/soc_system.rbf`, SHA-256
-`cfd1440e…`, ASM `0x03DE433E`) is loaded on the DE10-Nano and OpenSBI v1.6
-(`fw_jump.bin`) + `ingrid-hps` are staged under `/root/opensbi-mvp/` per
+> [!IMPORTANT]
+> **Bitstream compatibility:** Artifacts built by Section 3 enable
+> `CONFIG_RISCV_ISA_SVPBMT=y` and advertise `timebase-frequency = <80000000>`,
+> `zicboz`, `zicond`, `sstc`, and `svpbmt` in `ingrid-linux.dtb`. Program a
+> **rebuilt 80 MHz `Svpbmt` + `Sstc` FPGA bitstream** (`/boot/soc_system.rbf`
+> built from current `master`, 4-corner STA `82.39 / 83.09 MHz`, `TNS = 0.000 ns`)
+> before booting them — do **not** reuse the legacy 50 MHz `c44bfc2` bitstream
+> from [Bring-Up Log 38](../history/bringup-log/38-buildroot-linux-rv64-board-bringup.md),
+> which lacks `Svpbmt` and `Sstc` (and would trap `PageFault` on `PBMT=IO`
+> `ioremap` PTEs and `Illegal Instruction` on `csrw stimecmp` `0x14D`). Live
+> DE10-Nano silicon boot of this updated 80 MHz `Svpbmt` + `Sstc` Linux build
+> has not yet been executed and remains an explicit operator step.
+
+Ensure a rebuilt 80 MHz `Svpbmt` + `Sstc` FPGA bitstream (`/boot/soc_system.rbf`)
+is loaded on the DE10-Nano and OpenSBI v1.6 (`fw_jump.bin`) + `ingrid-hps` are
+staged under `/root/opensbi-mvp/` per
 [opensbi-board-runbook.md](opensbi-board-runbook.md).
 
 1. **Copy the Linux `Image` and `ingrid-linux.dtb` to the DE10-Nano HPS:**

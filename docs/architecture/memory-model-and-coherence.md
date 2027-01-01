@@ -17,12 +17,20 @@ coherence work together on Ingrid's current `master` RTL.
 > **Sv39** `MODE=8`, read-only `Svade`, ratified **`Svpbmt` v1.0** page-based
 > memory types `PMA`/`NC`/`IO` via `menvcfg.PBMTE`, 16-entry unified FF TLB,
 > `SFENCE.VMA`, `mstatus.{MPRV,MXR,SUM,TVM}`, and delegated page faults
-> `12`/`13`/`15`), closed at 80 MHz across all 4 Cyclone V corners and verified
-> on live DE10-Nano silicon with OpenSBI v1.6, the S-mode Zig kernel, and
-> Buildroot Linux 6.12 LTS. See
-> [Sv39 MMU](../core-overview/mmu-sv39.md),
-> [ADR-35: Sv39 MMU Architecture & Contract](../history/decisions/35-sv39-mmu-architecture-and-contract.md),
-> and [Bring-Up Log 37](../history/bringup-log/37-sv39-plic-opensbi-board-bringup.md).
+> `12`/`13`/`15`).
+> - **Baseline Bare + Sv39** is verified on live DE10-Nano silicon with
+>   OpenSBI v1.6, the S-mode Zig kernel, and Buildroot Linux 6.12 LTS (`c44bfc2`
+>   at 50 MHz, [Bring-Up Log 37](../history/bringup-log/37-sv39-plic-opensbi-board-bringup.md)
+>   and [Bring-Up Log 38](../history/bringup-log/38-buildroot-linux-rv64-board-bringup.md))
+>   plus live 80 MHz CoreMark and custom S/M-mode benchmarks (`1ddc25e`,
+>   [Experiment 40](../history/experiments/40-80mhz-fmax-pll-and-live-board-bench.md)).
+> - **`Svpbmt` v1.0 + `Sstc` v1.0** are verified via Verilator cocotb,
+>   Verilator ↔ Rust `hps-sim` E2E (live OpenSBI v1.6 → Sv39 Zig kernel),
+>   `10/10` QSys restart torture, and 4-corner 80 MHz Cyclone V Quartus STA
+>   (**`82.39 / 83.09 MHz`**, `TNS = 0.000 ns`); live DE10-Nano silicon
+>   bring-up for `Svpbmt` + `Sstc` remains an explicit operator step. See
+>   [Sv39 MMU](../core-overview/mmu-sv39.md) and
+>   [ADR-35: Sv39 MMU Architecture & Contract](../history/decisions/35-sv39-mmu-architecture-and-contract.md).
 
 ---
 
@@ -171,7 +179,7 @@ flowchart TD
      paging is enabled, then enter `CboCheck`.
    - `CboCheck` runs 4 cycles (`cbo_chunk_r = 0..3`), scanning all **4 × 8-byte
      chunks = all 8 × 4-byte PMP granules** covering `[pa & ~31, (pa & ~31) + 32)`
-     through the shared 29-bit PMP checker (`PmpAccess::Store` for `cbo.zero`,
+     through the shared precomputed PMP checker (`PmpAccess::Store` for `cbo.zero`,
      `PmpAccess::Load`, i.e., `R == R || W`, for `Zicbom` per CMO v1.0 §2.5.2)
      alongside `data_in_range` and `amo_allowed`. Any failure on any granule
      traps Store/AMO Access Fault (cause `7`) with **exact unmasked `rs1`**
@@ -400,7 +408,7 @@ sequenceDiagram
    - `ingrid_spade_mmu` (`src/mmu.spade`) is integrated into `ingrid_spade_core`:
      PTW PTE reads arbitrate over the 64-bit `ingrid_spade_memory` path
      (benefiting transparently from `ingrid_cache_l1_v0` when page tables
-     reside in DDR3) and share the core's single 29-bit PMP checker
+     reside in DDR3) and share the core's single precomputed PMP checker
      (`pmp_access_allowed_pa32`, always an 8-byte non-M `Load`).
    - `SFENCE.VMA` invalidates the 16-entry FF TLB in 1 cycle without requiring
      L1 cache invalidation or altering the `avm`/`avm_ddr` coherence contract.
@@ -430,8 +438,9 @@ sequenceDiagram
 | Level | Suites / Artifacts | What Is Verified | What Is **Not** Claimed |
 |---|---|---|---|
 | **Verilator & Questa Cocotb (Unit & Wrapper)** | `test_spade_memory.py`, `test_spade_cache_l1_v0.py` (`13/13`), `test_ingrid_cache_ctrl.py`, `test_ingrid_spade_zicbom.py` (`5/5`), `test_ingrid_spade_zicboz.py` (`6/6`), `test_ingrid_spade_hints.py`, `test_ingrid_ddr_wrapper.py` (`7/7`), `test_spade_mmu.py` (`13/13`), `test_ingrid_spade_sv39.py` (`7/7`), `test_ingrid_spade_svpbmt.py` (`2/2`), `test_ingrid_spade_sstc.py` (`6/6`), `test_ingrid_plic.py` | Exact PMA routing, pre-bus fault precedence, 2-beat RV64C fetches, 16 KiB L1 hit/miss/WT/NWA/`inval_line`/`core_uncached` (`Svpbmt` `NC`/`IO` bypass + `IO` dirty-bank drain), `dirty_bank_mask` auto-drain, `FENCE`/`PAUSE`/`FENCE.I`/`Zicbom`/`Zicboz`/`RV64A` (`sc_failed_r`), dual-clock `ingrid_cache_ctrl` CDC, stalled DDR warm restart, standalone + integrated Sv39/Svpbmt MMU, `Sstc` supervisor timer, SiFive PLIC | Not physical Cyclone V SDRAM timing |
-| **Standalone Verilator ↔ Rust HPS E2E** | `uv run ingrid test hps-sim` (`sim/verilator/ingrid_fabric_sim_top.sv`) | Real Spade core + Sv39 MMU + L1 + wrapper + PLIC + peripherals driven by unmodified Rust `ingrid-hps` CLI over Unix socket (BRAM, 64 MiB behavioral DDR3, `cache_ctrl`, OpenSBI v1.6 → Sv39 Zig kernel, PLIC `SEIP`, IPC v2, warm restart) | Not hard ARM Cortex-A9 HPS, real `f2h_sdram0` arbiter, or Linux UIO/GIC driver |
-| **Live DE10-Nano Hardware** | [Bring-Up Log 31](../history/bringup-log/31-hps-uio-irq-and-warm-restart-bringup.md), [Bring-Up Log 32](../history/bringup-log/32-ddr3-smode-rv64imacsu-bringup.md), [Experiment 34](../history/experiments/34-l1-cache-v0-board-results.md), [Bring-Up Log 37](../history/bringup-log/37-sv39-plic-opensbi-board-bringup.md), [Bring-Up Log 38](../history/bringup-log/38-buildroot-linux-rv64-board-bringup.md) | 50 MHz 4-corner timing closure, live 64 MiB `f2h_sdram0` DDR3 + 16 KiB L1 cache execution, triple-stage OpenSBI v1.6 → S-mode Zig kernel with live Sv39 `satp`, **higher-half Sv39 Linux `6.12.91` LTS + U-mode BusyBox `/bin/sh` (`hvc0`, `57 MiB` free RAM)**, direct S-mode PLIC `SEIP` UART RX + Mailbox IPC v2, UIO SPI 43 interrupts, repeatable warm reboot | Write-back L1, multi-hart coherence, and native interrupt-driven Linux UART/mailbox drivers remain future work |
+| **Standalone Verilator ↔ Rust HPS E2E** | `uv run ingrid test hps-sim` (`sim/verilator/ingrid_fabric_sim_top.sv`) | Real Spade core + Sv39/`Svpbmt` MMU + `Sstc` + L1 + wrapper + PLIC + peripherals driven by unmodified Rust `ingrid-hps` CLI over Unix socket (BRAM, 64 MiB behavioral DDR3, `cache_ctrl`, live OpenSBI v1.6 + `sstc`/`svpbmt` DTB → Sv39 Zig kernel, PLIC `SEIP`, IPC v2, warm restart) | Not hard ARM Cortex-A9 HPS, real `f2h_sdram0` arbiter, or Linux UIO/GIC driver |
+| **Quartus 4-Corner 80 MHz STA & QSys Torture** | `DE10_NANO_SoC_GHRD.sta.rpt`, `test-restart-torture-verilator` (`10/10`) | Full Cyclone V (`5CSEBA6U23I7`) 80 MHz 4-corner PVT timing closure including `Svpbmt` v1.0 + `Sstc` v1.0 (`core_pll` `82.39 MHz` Slow 100 °C / `83.09 MHz` Slow −40 °C, `TNS = 0.000 ns` Setup/Hold/Recovery/Removal/MPW, `14,898` ALMs / `36%`), `spade.quartus.sv == submodules/spade.sv`, and `10/10` generated-QSys restart torture | Not a physical DE10-Nano silicon boot of the `Svpbmt` + `Sstc` bitstream |
+| **Live DE10-Nano Hardware (Pre-`Svpbmt`/`Sstc` Baselines)** | [Bring-Up Log 31](../history/bringup-log/31-hps-uio-irq-and-warm-restart-bringup.md), [Bring-Up Log 32](../history/bringup-log/32-ddr3-smode-rv64imacsu-bringup.md), [Experiment 34](../history/experiments/34-l1-cache-v0-board-results.md), [Bring-Up Log 37](../history/bringup-log/37-sv39-plic-opensbi-board-bringup.md), [Bring-Up Log 38](../history/bringup-log/38-buildroot-linux-rv64-board-bringup.md), [Experiment 40](../history/experiments/40-80mhz-fmax-pll-and-live-board-bench.md) | 50 MHz (`c44bfc2`) live 64 MiB `f2h_sdram0` DDR3 + 16 KiB L1 cache execution, triple-stage OpenSBI v1.6 → S-mode Zig kernel with live Sv39 `satp`, **higher-half Sv39 Linux `6.12.91` LTS + U-mode BusyBox `/bin/sh` (`hvc0`, `57 MiB` free RAM)**, direct S-mode PLIC `SEIP` UART RX + Mailbox IPC v2, UIO SPI 43 interrupts, repeatable warm reboot; plus 80 MHz (`1ddc25e`) live CoreMark v1.02 and custom S/M-mode benchmarks | Live DE10-Nano silicon bring-up of **`Svpbmt` v1.0 + `Sstc` v1.0** (and 80 MHz OpenSBI/Linux re-bring-up) remains an explicit operator step; write-back L1, multi-hart coherence, and native interrupt-driven Linux UART/mailbox drivers remain future work |
 
 ---
 

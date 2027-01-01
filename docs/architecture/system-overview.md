@@ -81,7 +81,7 @@ HPS↔core coherence contract, see
 | Core Bus | Single 64-bit Avalon-MM master, split in wrapper | Low valid windows (`0x0..0x7FFF`, `0x20000..0x206FF`, HDMI Font/Cell RAM `0x24000..0x24FFF` / `0x28000..0x2FFFF`, `0x0C00_0000..0x0C3F_FFFF` PLIC) → `avm`; DDR (`0x8000_0000..0x83FF_FFFF`) → `ingrid_cache_l1_v0` → 256-bit `avm_ddr`; unmapped 32-bit addresses intercepted locally (`ERR_UNMAPPED`) |
 | Shared BRAM | 32 KiB true dual-port `onchip_memory2_0` | Port `s1` on HPS LW bridge (`0xFF22_0000..0xFF22_7FFF`, UIO `ghrd-bram`); port `s2` on core `avm` (`0x0..0x7FFF`); holds Zig bootloader (16 KiB) + handoff/result/IPC v2 (16 KiB), uncached |
 | Main Memory (DDR3) | 64 MiB HPS SDRAM carveout (`f2h_sdram0`) | Core alias `0x8000_0000..0x83FF_FFFF` ↔ HPS physical `0x3000_0000..0x33FF_FFFF` (DT `/reserved-memory` `no-map` + UIO `ingrid-ddr`); accessed via 16 KiB direct-mapped write-through `ingrid_cache_l1_v0` and hardware-bounded 256-bit `avm_ddr` with Cyclone V `dirty_bank_mask[7:0]` ordering ([DDR3 & L1 Cache](../features/ddr3-and-l1-cache.md)) |
-| Core Clock | 80 MHz default (`core_pll.outclk0`) | Configured in one place via `PlatformMapConfig.core_clock_hz` in `build.py` (drives staged `soc_system.qsys` PLL, CLINT tick rate, and UART baud divisor; `80 MHz` closed at `81.87 / 82.22 MHz` across all 4 Cyclone V corners); `core_pll` and CDC crossings remain in place for easy reconfiguration; reset release controlled by `ingrid_bringup` |
+| Core Clock | 80 MHz default (`core_pll.outclk0`) | Configured in one place via `PlatformMapConfig.core_clock_hz` in `build.py` (drives staged `soc_system.qsys` PLL, CLINT tick rate, and UART baud divisor; `80 MHz` closed at `82.39 / 83.09 MHz` across all 4 Cyclone V corners with `TNS = 0.000 ns`); `core_pll` and CDC crossings remain in place for easy reconfiguration; reset release controlled by `ingrid_bringup` |
 
 ## Subsystem Ownership Boundaries
 
@@ -128,8 +128,10 @@ HPS↔core coherence contract, see
 - **Hardware (DE10-Nano):** Live board verification has confirmed zero-JTAG
   U-Boot RBF programming (`boot.scr`, `bridge enable 2`), explicit JTAG
   (`quartus_pgm`) flows, 80 MHz 4-corner PVT timing closure (`81.87 / 82.22 MHz`
-  Slow corners, `79.99 MHz` calibrated silicon, `25.70` S-mode / `25.95` M-mode
-  CoreMark `v1.02`), 64 MiB HighMem
+  Slow corners in Experiment 40 on `1ddc25e`, `79.99 MHz` calibrated silicon,
+  `25.70` S-mode / `25.95` M-mode CoreMark `v1.02`; current `Svpbmt` v1.0 +
+  `Sstc` v1.0 RTL closes 4-corner 80 MHz STA at `82.39 / 83.09 MHz`,
+  `TNS = 0.000 ns`, with live silicon bring-up of `Svpbmt` + `Sstc` pending), 64 MiB HighMem
   DDR3 (`f2h_sdram0`) + 16 KiB unified L1 cache execution, Rust `ingrid-hps`
   UIO access across all 4 devices (`ghrd-bram`, `ingrid-mbox` with GIC SPI `43`
   interrupts, `ingrid-cache`, `ingrid-ddr`), repeatable HPS-requested warm core
